@@ -1,8 +1,9 @@
 # Upstream compatibility
 
-The source references below were refreshed from upstream default branches on
-2026-11-22. They are inspection/build inputs; recorded RPC fixtures retain the
-revision or executable that actually produced them.
+Codex, Pi, OpenCode and DeepSeek Harness were refreshed on 2026-11-22. ZCode
+was added on 2026-11-29. These pins identify the upstream source used for
+inspection and builds. Recorded RPC fixtures identify the revision or executable
+that produced them.
 
 | Source | Default branch | Previous reference | Current reference |
 | --- | --- | --- | --- |
@@ -10,6 +11,7 @@ revision or executable that actually produced them.
 | Pi | `main` | `fdbedcad8a` | `9c46526885` |
 | OpenCode | `dev` | `017a5977d2` | `5756d59a68` |
 | DeepSeek Harness | `master` | `99f6f02fec` | `2e39e70496` |
+| ZCode | `main` | — | `a4b4445141` (`v4.0.0`) |
 
 ## Codex
 

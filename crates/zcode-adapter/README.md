@@ -55,4 +55,4 @@ The managed process closes through its input pipe. Saved history remains availab
 through `tokn-session-zcode`.
 
 The native transport was verified against ZCode CLI 0.17.1 bundled with ZCode
-Desktop 3.17.2. See the [upstream app-server contract](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/design/v2/zcode-protocol-agent-server.md).
+Desktop 3.17.2. See the [pinned upstream app-server contract](https://github.com/zai-org/ZCode/blob/a4b4445141eb7d3b3e99eada9292775383bfc44e/apps/zcode-cli/docs/design/v2/zcode-protocol-agent-server.md).

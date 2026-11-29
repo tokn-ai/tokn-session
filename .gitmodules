@@ -10,3 +10,6 @@
 [submodule "vendor/dsh"]
 	path = vendor/dsh
 	url = https://github.com/deepseek-ai/deepseek-harness
+[submodule "vendor/zcode"]
+	path = vendor/zcode
+	url = https://github.com/zai-org/ZCode
