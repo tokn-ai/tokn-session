@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -33,6 +35,62 @@ enum PrintAction {
   Create { prompt: String },
   Continue { prompt: String },
   Session { session_id: String, prompt: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExecutorInput {
+  Inherit,
+  Prompt,
+  CreateDash,
+}
+
+impl ExecutorInput {
+  fn prompt(self, action: &PrintAction) -> Result<Option<Cow<'_, str>>, String> {
+    match self {
+      Self::Inherit => Ok(None),
+      Self::Prompt => Ok(Some(Cow::Borrowed(action_prompt(action)))),
+      Self::CreateDash => {
+        let mut stdin = std::io::stdin().lock();
+        if stdin.is_terminal() {
+          return Ok(Some(Cow::Borrowed("-")));
+        }
+        let mut bytes = Vec::new();
+        stdin
+          .read_to_end(&mut bytes)
+          .map_err(|err| format!("failed to read Codex prompt context from stdin: {err}"))?;
+        let context = decode_codex_stdin_context(&bytes)?;
+        if context.trim().is_empty() {
+          return Ok(Some(Cow::Borrowed("-")));
+        }
+        let newline = if context.ends_with('\n') { "" } else { "\n" };
+        Ok(Some(Cow::Owned(format!("-\n\n<stdin>\n{context}{newline}</stdin>"))))
+      }
+    }
+  }
+}
+
+// Match Codex's native encodings when Tokn has to assemble the dash prompt.
+fn decode_codex_stdin_context(bytes: &[u8]) -> Result<Cow<'_, str>, String> {
+  let invalid = || "Codex stdin context must be valid UTF-8 or UTF-16 with a byte-order mark".to_owned();
+  let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+  if bytes.starts_with(&[0xff, 0xfe, 0, 0]) || bytes.starts_with(&[0, 0, 0xfe, 0xff]) {
+    return Err(invalid());
+  }
+  let decode_unit = if bytes.starts_with(&[0xff, 0xfe]) {
+    u16::from_le_bytes
+  } else if bytes.starts_with(&[0xfe, 0xff]) {
+    u16::from_be_bytes
+  } else {
+    return std::str::from_utf8(bytes).map(Cow::Borrowed).map_err(|_| invalid());
+  };
+  let (units, remainder) = bytes[2..].as_chunks();
+  if !remainder.is_empty() {
+    return Err(invalid());
+  }
+  char::decode_utf16(units.iter().copied().map(decode_unit))
+    .collect::<Result<String, _>>()
+    .map(Cow::Owned)
+    .map_err(|_| invalid())
 }
 
 impl From<AppendAction> for PrintAction {
@@ -72,28 +130,42 @@ fn run_print_session(request: PrintSessionRequest) -> Result<(), String> {
       request.source.as_str()
     ));
   }
-  let executor = request
-    .executor
-    .or_else(|| executor_from_env(request.source))
-    .ok_or_else(|| executor_required_error(request.source))?;
-  let mut command = executor_command(request.source, &executor, &request.action)?;
+  let executor = request.executor.or_else(|| executor_from_env(request.source));
+  let (mut command, input) = executor_command(request.source, executor.as_deref(), &request.action)?;
   if let Some(cwd) = request.cwd {
     command.current_dir(cwd);
   }
 
-  let status = command
-    .stdin(Stdio::inherit())
+  let stdin_prompt = input.prompt(&request.action)?;
+  let program = command.get_program().to_string_lossy().into_owned();
+  let mut child = command
+    .stdin(if stdin_prompt.is_some() {
+      Stdio::piped()
+    } else {
+      Stdio::inherit()
+    })
     .stdout(Stdio::inherit())
     .stderr(Stdio::inherit())
-    .status()
-    .map_err(|err| format!("failed to run executor `{executor}`: {err}"))?;
+    .spawn()
+    .map_err(|err| format!("failed to run executor `{program}`: {err}"))?;
 
+  let prompt_result = stdin_prompt.map_or(Ok(()), |prompt| {
+    child
+      .stdin
+      .take()
+      .ok_or_else(|| "Codex executor stdin is unavailable".to_owned())?
+      .write_all(prompt.as_bytes())
+      .map_err(|err| format!("failed to send the prompt to the Codex executor: {err}"))
+  });
+  let status = child
+    .wait()
+    .map_err(|err| format!("failed to wait for executor `{program}`: {err}"))?;
   if status.success() {
-    return Ok(());
+    return prompt_result;
   }
 
   Err(format!(
-    "executor `{executor}` exited with {}",
+    "executor `{program}` exited with {}",
     status
       .code()
       .map(|code| code.to_string())
@@ -101,16 +173,17 @@ fn run_print_session(request: PrintSessionRequest) -> Result<(), String> {
   ))
 }
 
-fn print_args(source: Source, action: &PrintAction) -> Result<Vec<String>, String> {
-  Ok(match source {
+fn print_args(source: Source, action: &PrintAction) -> Result<(Vec<String>, ExecutorInput), String> {
+  let args = match source {
     Source::Dsh => return Err("dsh create/append are not implemented".into()),
     Source::Pi => pi_print_args(action),
-    Source::Codex => codex_print_args(action),
+    Source::Codex => return codex_print_args(action),
     Source::OpenCode => opencode_print_args(action),
     Source::WorkBuddy => return Err("workbuddy create/append are not implemented".into()),
     Source::ZCode => zcode_print_args(action)?,
     Source::Qoder => return Err("qoder create/append use ACP rather than print arguments".into()),
-  })
+  };
+  Ok((args, ExecutorInput::Inherit))
 }
 
 fn opencode_print_args(action: &PrintAction) -> Vec<String> {
@@ -146,24 +219,34 @@ fn zcode_print_args(action: &PrintAction) -> Result<Vec<String>, String> {
   Ok(args)
 }
 
-fn codex_print_args(action: &PrintAction) -> Vec<String> {
-  match action {
-    PrintAction::Create { prompt } => vec!["exec".to_string(), "--json".to_string(), prompt.clone()],
-    PrintAction::Continue { prompt } => vec![
-      "exec".to_string(),
-      "--json".to_string(),
-      "resume".to_string(),
-      "--last".to_string(),
-      prompt.clone(),
-    ],
-    PrintAction::Session { session_id, prompt } => vec![
-      "exec".to_string(),
-      "--json".to_string(),
-      "resume".to_string(),
-      session_id.clone(),
-      prompt.clone(),
-    ],
+fn codex_print_args(action: &PrintAction) -> Result<(Vec<String>, ExecutorInput), String> {
+  let prompt = action_prompt(action);
+  if prompt.trim().is_empty() {
+    return Err("Codex requires a nonempty prompt".into());
   }
+  let mut args = vec!["exec".to_owned(), "--json".to_owned()];
+  match action {
+    PrintAction::Create { .. } => {
+      if prompt == "-" {
+        args.push("-".into());
+        // Codex interprets a positional dash as its stdin sentinel even after --.
+        return Ok((args, ExecutorInput::CreateDash));
+      }
+      // Let Codex combine the literal positional prompt and any caller stdin.
+      args.extend(["--".into(), prompt.into()]);
+      return Ok((args, ExecutorInput::Inherit));
+    }
+    PrintAction::Continue { .. } => args.extend(["resume".to_owned(), "--last".to_owned()]),
+    PrintAction::Session { session_id, .. } => {
+      if session_id.trim().is_empty() || session_id.starts_with('-') {
+        return Err("Codex requires a nonempty session ID that does not start with '-'".into());
+      }
+      args.extend(["resume".to_owned(), session_id.clone()]);
+    }
+  }
+  // The prompt goes to native stdin so its text cannot select a flag or subcommand.
+  args.push("-".into());
+  Ok((args, ExecutorInput::Prompt))
 }
 
 fn pi_print_args(action: &PrintAction) -> Vec<String> {
@@ -211,33 +294,46 @@ fn executor_required_error(source: Source) -> String {
   )
 }
 
-fn executor_command(source: Source, executor: &str, action: &PrintAction) -> Result<Command, String> {
-  let mut parts = print_argv(source, executor, action)?;
-  let program = parts.remove(0);
-  let mut command = Command::new(program);
-  command.args(parts);
-  Ok(command)
+fn executor_command(
+  source: Source,
+  executor: Option<&str>,
+  action: &PrintAction,
+) -> Result<(Command, ExecutorInput), String> {
+  if let Some(executor) = executor {
+    let (mut parts, input) = print_argv(source, executor, action)?;
+    let mut command = Command::new(parts.remove(0));
+    command.args(parts);
+    return Ok((command, input));
+  }
+  if source != Source::Codex {
+    return Err(executor_required_error(source));
+  }
+
+  let (args, input) = codex_print_args(action)?;
+  let mut command = Command::new(tokn_codex_adapter::executable::resolve_executable()?);
+  command.args(args);
+  Ok((command, input))
 }
 
-fn print_argv(source: Source, executor: &str, action: &PrintAction) -> Result<Vec<String>, String> {
+fn print_argv(source: Source, executor: &str, action: &PrintAction) -> Result<(Vec<String>, ExecutorInput), String> {
   let mut parts = split_command_line(executor)?;
   if parts.is_empty() {
     return Err("executor cannot be empty".to_string());
   }
 
-  let has_prompt_placeholder = parts.iter().any(|part| part == "{prompt}");
-  if has_prompt_placeholder {
+  if parts.iter().any(|part| part == "{prompt}") {
     let prompt = action_prompt(action);
     for part in &mut parts {
       if part == "{prompt}" {
         *part = prompt.to_string();
       }
     }
-  } else {
-    parts.extend(print_args(source, action)?);
+    return Ok((parts, ExecutorInput::Inherit));
   }
 
-  Ok(parts)
+  let (args, input) = print_args(source, action)?;
+  parts.extend(args);
+  Ok((parts, input))
 }
 
 fn action_prompt(action: &PrintAction) -> &str {
@@ -297,7 +393,7 @@ mod qoder;
 
 #[cfg(test)]
 mod tests {
-  use super::{PrintAction, print_args, print_argv, split_command_line};
+  use super::{ExecutorInput, PrintAction, print_args, print_argv, split_command_line};
   use crate::Source;
 
   #[test]
@@ -312,7 +408,7 @@ mod tests {
 
   #[test]
   fn print_argv_appends_opencode_create_args_after_executor_launcher() {
-    let args = print_argv(
+    let (args, input) = print_argv(
       Source::OpenCode,
       "tokn-gateway proxy opencode --npx --",
       &PrintAction::Create {
@@ -321,6 +417,7 @@ mod tests {
     )
     .unwrap();
 
+    assert_eq!(input, ExecutorInput::Inherit);
     assert_eq!(
       args,
       vec![
@@ -339,7 +436,7 @@ mod tests {
 
   #[test]
   fn print_argv_appends_opencode_session_args_after_executor_launcher() {
-    let args = print_argv(
+    let (args, input) = print_argv(
       Source::OpenCode,
       "tokn-gateway proxy opencode --npx --",
       &PrintAction::Session {
@@ -349,6 +446,7 @@ mod tests {
     )
     .unwrap();
 
+    assert_eq!(input, ExecutorInput::Inherit);
     assert_eq!(
       args,
       vec![
@@ -369,7 +467,7 @@ mod tests {
 
   #[test]
   fn print_argv_appends_opencode_continue_args_after_executor_launcher() {
-    let args = print_argv(
+    let (args, input) = print_argv(
       Source::OpenCode,
       "tokn-gateway proxy opencode --npx --",
       &PrintAction::Continue {
@@ -378,6 +476,7 @@ mod tests {
     )
     .unwrap();
 
+    assert_eq!(input, ExecutorInput::Inherit);
     assert_eq!(
       args,
       vec![
@@ -397,7 +496,7 @@ mod tests {
 
   #[test]
   fn print_argv_uses_placeholder_as_advanced_full_command_override() {
-    let args = print_argv(
+    let (args, input) = print_argv(
       Source::OpenCode,
       "custom-agent --message {prompt}",
       &PrintAction::Create {
@@ -406,6 +505,7 @@ mod tests {
     )
     .unwrap();
 
+    assert_eq!(input, ExecutorInput::Inherit);
     assert_eq!(args, vec!["custom-agent", "--message", "create a todo app"]);
   }
 
@@ -444,7 +544,9 @@ mod tests {
         ],
       ),
     ] {
-      assert_eq!(print_argv(Source::ZCode, "zcode", &action).unwrap(), expected);
+      let (args, input) = print_argv(Source::ZCode, "zcode", &action).unwrap();
+      assert_eq!(args, expected);
+      assert_eq!(input, ExecutorInput::Inherit);
     }
   }
 

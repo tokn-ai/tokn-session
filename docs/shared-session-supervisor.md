@@ -25,6 +25,12 @@ profile, the host can discover local Codex/OpenCode/ZCode/DSH executables throug
 configurations do not write saved profiles. An invalid explicit executable
 override does not fall back to another binary.
 
+On macOS, automatic Codex discovery also searches the Codex CLI bundled in
+ChatGPT when `PATH` has no executable. The viewer and CLI preserve the
+discovered launcher name so package-manager shims can dispatch to Codex.
+CLI `create` passes piped context alongside the prompt, including when the
+prompt is a literal `-`.
+
 `interaction-core::runtime_plan` separates configuration identity from a running
 instance. `RuntimePlan` records provider, configuration/revision, ownership,
 reuse scope, lifecycle strategy and working directory. The host uses
@@ -48,6 +54,18 @@ idle, have no pending inputs/questions, and have current recovery proof before
 releasing it. Desktop switching also checks recorded activity. Releasing a
 session does not stop a server shared by other sessions. Stop cancels the native
 turn; it does not mean stopping the runtime or clearing its queued inbox.
+For a healthy bound Codex RPC session, the composer follows live execution
+state to show Stop when the runtime starts a turn. It coalesces status reads
+on slow connections and keeps a failed Stop visible across background updates.
+
+If a locally managed Codex server reports that an exact thread ID is absent
+from its store, Tokn can resume the selected plain legacy rollout after
+rechecking its header. Codex must confirm both the thread ID and the rollout
+path before Tokn binds the session. Paginated history requires its original
+Codex home. A definitive rejection releases a newly acquired session
+reservation so the user can select the correct runtime and retry. An uncertain
+resume keeps its reservation until the runtime closes. An archived thread
+must be unarchived in Codex first.
 
 ## State and ownership
 
