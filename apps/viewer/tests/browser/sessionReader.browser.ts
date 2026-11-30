@@ -21,7 +21,8 @@ test("reads a clipped transcript and retries an interrupted detail request", asy
   await expect(read).toBeVisible();
   expect(detailRequests).toBe(0);
 
-  await read.focus();
+  // The timeline may still be at the live end when the disclosure receives focus.
+  await read.evaluate(button => button.focus({ preventScroll: true }));
   await page.keyboard.press("Enter");
   const retry = page.getByRole("button", { name: "Retry full message" });
   await expect(retry).toBeFocused();
