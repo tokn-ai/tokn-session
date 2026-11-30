@@ -33,6 +33,34 @@ pub struct ProfileDescriptor {
   pub ownership: Ownership,
 }
 
+#[derive(Debug)]
+pub enum HistoryActivationError {
+  /// The provider confirmed that this attempt did not activate the session.
+  NotActivated(String),
+  /// The provider did not establish that this attempt left the session inactive.
+  Unconfirmed(String),
+}
+
+impl HistoryActivationError {
+  pub fn into_message(self) -> String {
+    match self {
+      Self::NotActivated(message) | Self::Unconfirmed(message) => message,
+    }
+  }
+}
+
+impl From<String> for HistoryActivationError {
+  fn from(message: String) -> Self {
+    Self::Unconfirmed(message)
+  }
+}
+
+impl From<&str> for HistoryActivationError {
+  fn from(message: &str) -> Self {
+    Self::Unconfirmed(message.to_owned())
+  }
+}
+
 /// A concrete provider adapter plus its explicit native-session activation.
 /// Generic state inspection must never invoke `bind_native` implicitly.
 pub trait RuntimeHandle: Send + Sync + 'static {
@@ -40,8 +68,17 @@ pub trait RuntimeHandle: Send + Sync + 'static {
   fn bind_native<'a>(&'a self, native_id: &'a str) -> AdapterFuture<'a, Result<(), String>>;
   /// Activate an exact host-verified history. Hosts can use their opaque key
   /// to verify that the selected runtime owns the same history source.
-  fn bind_history<'a>(&'a self, _key: &'a str, native_id: &'a str) -> AdapterFuture<'a, Result<(), String>> {
-    self.bind_native(native_id)
+  fn bind_history<'a>(
+    &'a self,
+    _key: &'a str,
+    native_id: &'a str,
+  ) -> AdapterFuture<'a, Result<(), HistoryActivationError>> {
+    Box::pin(async move {
+      self
+        .bind_native(native_id)
+        .await
+        .map_err(HistoryActivationError::Unconfirmed)
+    })
   }
   /// Explicit native creation. This never sends the first message or resumes an
   /// existing session. Unsupported implementations must reject before writing.
@@ -848,7 +885,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .unwrap_or_else(|error| error.into_inner())
         .binding_owners
         .insert(
-          owner_key,
+          owner_key.clone(),
           BindingOwner {
             runtime_id: target.runtime_id.clone(),
             instance_id: target.instance_id.clone(),
@@ -857,7 +894,19 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         );
     }
     self.ensure_open()?;
-    handle.bind_history(&key, &native_id).await?;
+    if let Err(error) = handle.bind_history(&key, &native_id).await {
+      if needs_lease && matches!(error, HistoryActivationError::NotActivated(_)) {
+        let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state
+          .binding_owners
+          .get(&owner_key)
+          .is_some_and(|owner| owner.runtime_id == target.runtime_id && owner.instance_id == target.instance_id)
+        {
+          state.binding_owners.remove(&owner_key);
+        }
+      }
+      return Err(error.into_message());
+    }
     for (id, command) in [("state", Command::State), ("pending", Command::PendingInteractions)] {
       for attempt in 0..3 {
         self.ensure_open()?;

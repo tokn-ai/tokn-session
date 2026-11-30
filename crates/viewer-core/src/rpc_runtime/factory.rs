@@ -1,4 +1,5 @@
 use super::*;
+use core_runtime::HistoryActivationError;
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 use tokn_codex_adapter::{CodexAdapter, ThreadResumeFailure, classify_thread_resume_failure};
@@ -37,32 +38,36 @@ impl Handle {
   }
   pub(super) async fn bind_native(&self, id: &str) -> Result<(), String> {
     if let Self::Codex(adapter) = self {
-      bind_codex(adapter, id, None).await?;
+      bind_codex(adapter, id, None)
+        .await
+        .map_err(HistoryActivationError::into_message)?;
     }
     Ok(())
   }
 }
 
-fn codex_resume_message(id: &str, error: &InteractionError) -> String {
-  let message = match classify_thread_resume_failure(id, error) {
-    ThreadResumeFailure::Archived => CODEX_ARCHIVED,
-    ThreadResumeFailure::RolloutNotFound => CODEX_ROLLOUT_NOT_FOUND,
-    ThreadResumeFailure::Other => match error.kind {
-      ErrorKind::Unavailable => {
-        "The Codex runtime became unavailable while opening this thread. Reconnect it and try again."
-      }
-      ErrorKind::Uncertain => {
-        "Codex did not confirm it opened the selected thread. Reconnect the runtime before retrying."
-      }
-      _ => {
-        "Codex rejected this thread before message delivery. Check that it opens in Codex and uses the selected runtime's Codex home."
-      }
-    },
-  };
-  message.into()
+fn codex_resume_error(id: &str, error: &InteractionError) -> HistoryActivationError {
+  match classify_thread_resume_failure(id, error) {
+    ThreadResumeFailure::Archived => HistoryActivationError::NotActivated(CODEX_ARCHIVED.into()),
+    ThreadResumeFailure::RolloutNotFound => HistoryActivationError::NotActivated(CODEX_ROLLOUT_NOT_FOUND.into()),
+    ThreadResumeFailure::Other => {
+      let message = match error.kind {
+        ErrorKind::Unavailable => {
+          "The Codex runtime became unavailable while opening this thread. Reconnect it and try again."
+        }
+        ErrorKind::Uncertain => {
+          "Codex did not confirm it opened the selected thread. Reconnect the runtime before retrying."
+        }
+        _ => {
+          "Codex rejected this thread before message delivery. Check that it opens in Codex and uses the selected runtime's Codex home."
+        }
+      };
+      HistoryActivationError::Unconfirmed(message.into())
+    }
+  }
 }
 
-async fn bind_codex(adapter: &CodexAdapter, id: &str, history_key: Option<&str>) -> Result<(), String> {
+async fn bind_codex(adapter: &CodexAdapter, id: &str, history_key: Option<&str>) -> Result<(), HistoryActivationError> {
   let Err(error) = adapter.resume_thread(id).await else {
     return Ok(());
   };
@@ -72,14 +77,16 @@ async fn bind_codex(adapter: &CodexAdapter, id: &str, history_key: Option<&str>)
   {
     // The native lookup definitively rejected this ID. A local app server may
     // recover a verified legacy rollout without selecting another runtime.
-    let path = verified_codex_rollout(key, id).await?;
+    let path = verified_codex_rollout(key, id)
+      .await
+      .map_err(HistoryActivationError::NotActivated)?;
     adapter
       .resume_thread_from_rollout(id, &path)
       .await
-      .map_err(|error| codex_resume_message(id, &error))?;
+      .map_err(|error| codex_resume_error(id, &error))?;
     return Ok(());
   }
-  Err(codex_resume_message(id, &error))
+  Err(codex_resume_error(id, &error))
 }
 
 async fn verified_codex_rollout(key: &str, id: &str) -> Result<PathBuf, String> {
@@ -471,7 +478,7 @@ impl core_runtime::RuntimeHandle for Handle {
     Box::pin(Handle::bind_native(self, id))
   }
 
-  fn bind_history<'a>(&'a self, key: &'a str, id: &'a str) -> AdapterFuture<'a, Result<(), String>> {
+  fn bind_history<'a>(&'a self, key: &'a str, id: &'a str) -> AdapterFuture<'a, Result<(), HistoryActivationError>> {
     Box::pin(async move {
       if let Self::Codex(adapter) = self {
         return bind_codex(adapter, id, Some(key)).await;
@@ -496,7 +503,9 @@ impl core_runtime::RuntimeHandle for Handle {
         return Ok(());
       }
       let Self::ZCode { adapter, history_path } = self else {
-        return Handle::bind_native(self, id).await;
+        return Handle::bind_native(self, id)
+          .await
+          .map_err(HistoryActivationError::Unconfirmed);
       };
       let locator = crate::model::decode_session_key(key)?;
       if locator.provider != crate::model::ViewerProvider::ZCode || locator.session_id != id {
