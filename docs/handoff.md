@@ -177,14 +177,17 @@ binds/resumes through host-selected runtime configuration. Inspection does not
 activate sessions and transport failures never cause fallback or prompt replay.
 `codex-adapter` shares executable discovery between the viewer and CLI
 create/append, including the ChatGPT-bundled CLI on macOS. The CLI builds the
-resolver without the app-server transport and sends each native headless
-prompt through its own stdin pipe.
+resolver without the app-server transport. Discovered launchers keep their
+invoked name for shim dispatch. CLI `create` preserves piped input as Codex
+prompt context.
 A managed Codex runtime can open a verified plain legacy rollout after a
 definitive missing-thread response. Paginated history needs its original Codex
-home. Archived and missing histories have separate error messages. Attached
-runtimes receive only the native ID. On Unix hosts, an attached Codex profile
-can use an explicit `unix:///absolute/path.sock` endpoint. It upgrades the local
-stream to the app-server WebSocket protocol and uses filesystem permissions.
+home. A confirmed activation rejection releases a new session lease, so a user
+can correct the profile and retry. Archived and missing histories have separate
+error messages. Attached runtimes receive only the native ID. On Unix hosts,
+an attached Codex profile can use an explicit `unix:///absolute/path.sock`
+endpoint. It upgrades the local stream to the app-server WebSocket protocol
+and uses filesystem permissions.
 Cross-process provider/native-ID leases coordinate RPC, owned Pi, and explicit
 Desktop control independently of runtime profile leases. Pi retains its existing
 driver; arbitrary Pi history adoption and remote-only RPC history remain
