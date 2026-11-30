@@ -13,6 +13,8 @@ name = "tokn-session"
 path = "src/main.rs"
 
 [dependencies]
+tokn-session-tools.workspace = true
+tokio.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true

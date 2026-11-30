@@ -5,6 +5,7 @@ import type { RpcRuntimeProfile } from "../lib/types";
 import { useRpcRuntimes } from "../lib/useRpcRuntimes";
 import { RpcRuntimeProfileForm } from "./RpcRuntimeProfileForm";
 import { RpcRuntimeAccessSettings } from "./RpcRuntimeAccessSettings";
+import { ToolInventorySettings } from "./ToolInventorySettings";
 import "./RpcRuntimeSettings.css";
 
 interface RpcRuntimeSettingsProps {
@@ -60,6 +61,7 @@ function RpcRuntimeSettingsForMachine({ active, connected, machine_key, machine_
           <details><summary>Runtime details</summary><dl><div><dt>Runtime</dt><dd>{runtime.runtime_id}</dd></div><div><dt>Instance</dt><dd>{runtime.instance_id}</dd></div><div><dt>Profile revision</dt><dd>{runtime.profile_revision}</dd></div></dl><p>{runtime.ownership === "managed" ? "Stopping interrupts this runtime’s active work." : "Detaching leaves the external server running."}</p><p>Supported operations: {Object.entries(runtime.capabilities.operations).filter(([, capability]) => capability.supported).map(([operation]) => operation.replace(/_/g, " ")).join(", ") || "none"}.</p></details>
         </article>)}
       </div>}
+      {machine_key === "local" && isDesktop() && <ToolInventorySettings active={active} />}
     </>}
   </div>;
 }

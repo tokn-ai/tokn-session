@@ -1,11 +1,43 @@
 use crate::Source;
 use serde_json::json;
-use std::io::{IsTerminal, Write};
+use std::{
+  io::{IsTerminal, Write},
+  path::{Path, PathBuf},
+};
 use tokio::sync::broadcast;
 use tokn_interaction_core::{
   Command, DeliveryMode, ExecutionState, InteractionAdapter, InteractionKind, InteractionRequest, InteractionResponse,
   MessageInput, PermissionDecision, Reply, RuntimeEvent, RuntimeEventKind, SessionTarget,
 };
+use tokn_session_tools::{ToolId, ToolLease, ToolStore, bundled_tool_dir, launch_path};
+
+pub(super) fn resolve_executor(
+  source: Source,
+  executor: Option<String>,
+  cwd: Option<&Path>,
+) -> Result<(PathBuf, Vec<String>, Option<ToolLease>), String> {
+  let tool: ToolId = source.as_str().parse()?;
+  let store = ToolStore::for_host()?;
+  let (program, arguments) = if let Some(executor) = executor.or_else(|| super::executor_from_env(source)) {
+    let mut parts = super::split_command_line(&executor)?.into_iter();
+    let program = parts
+      .next()
+      .ok_or_else(|| format!("{} executor cannot be empty", tool.name()))?;
+    (PathBuf::from(program), parts.collect::<Vec<_>>())
+  } else {
+    let program = launch_path(tool, &store, bundled_tool_dir().as_deref())?
+      .ok_or_else(|| super::executor_required_error(source))?;
+    (program, Vec::new())
+  };
+  if program.to_string_lossy().contains("{prompt}") || arguments.iter().any(|argument| argument.contains("{prompt}")) {
+    return Err(format!(
+      "{} ACP sends prompts over JSON-RPC; executor prompt placeholders are not supported",
+      tool.name()
+    ));
+  }
+  let lease = super::executor_lease(&store, tool, &program, cwd)?;
+  Ok((program, arguments, lease))
+}
 
 pub(super) async fn run_prompt(
   adapter: &dyn InteractionAdapter,

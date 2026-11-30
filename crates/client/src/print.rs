@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use tokn_session_tools::{ToolId, ToolLease, ToolStore, bundled_tool_dir, launch_path};
 
 use crate::Source;
 
@@ -134,7 +135,10 @@ fn run_print_session(request: PrintSessionRequest) -> Result<(), String> {
     ));
   }
   let executor = request.executor.or_else(|| executor_from_env(request.source));
-  let (mut command, input) = executor_command(request.source, executor.as_deref(), &request.action)?;
+  let tool: ToolId = request.source.as_str().parse()?;
+  let store = ToolStore::for_host()?;
+  let (mut command, input) = executor_command(request.source, executor.as_deref(), &request.action, tool, &store)?;
+  let _lease = executor_lease(&store, tool, Path::new(command.get_program()), request.cwd.as_deref())?;
   if let Some(cwd) = request.cwd {
     command.current_dir(cwd);
   }
@@ -174,6 +178,30 @@ fn run_print_session(request: PrintSessionRequest) -> Result<(), String> {
       .map(|code| code.to_string())
       .unwrap_or_else(|| "signal".to_string())
   ))
+}
+
+/// An explicit executor may be a PATH shim pointing at a Tokn installation.
+/// Resolve its location for ownership, keeping the invoked spelling for spawn.
+fn executor_lease(
+  store: &ToolStore,
+  tool: ToolId,
+  program: &Path,
+  cwd: Option<&Path>,
+) -> Result<Option<ToolLease>, String> {
+  let path = if program.is_absolute() {
+    program.to_owned()
+  } else if program.components().count() == 1 {
+    let Some(path) = tokn_session_storage::find_executable(program, std::env::var_os("PATH").as_deref()) else {
+      return Ok(None);
+    };
+    path
+  } else {
+    std::env::current_dir()
+      .map_err(|error| error.to_string())?
+      .join(cwd.unwrap_or(Path::new(".")))
+      .join(program)
+  };
+  store.acquire(tool, &path)
 }
 
 fn print_args(source: Source, action: &PrintAction) -> Result<(Vec<String>, ExecutorInput), String> {
@@ -283,18 +311,10 @@ fn executor_from_env(source: Source) -> Option<String> {
 }
 
 fn executor_required_error(source: Source) -> String {
-  if source == Source::ZCode {
-    return "zcode create/append requires --executor or TOKN_SESSION_ZCODE_EXECUTOR, for example: --executor zcode"
-      .to_string();
-  }
-  if source == Source::Qoder {
-    return "qoder create/append requires --executor or TOKN_SESSION_QODER_EXECUTOR, for example: --executor qoder"
-      .into();
-  }
   format!(
-    "create requires --executor or TOKN_SESSION_{}_EXECUTOR, for example: --executor \"tokn-gateway proxy {} --npx --\"",
-    source.as_str().to_ascii_uppercase(),
-    source.as_str()
+    "{} is unavailable. Install the tool or configure --executor or TOKN_SESSION_{}_EXECUTOR.",
+    source.as_str(),
+    source.as_str().to_ascii_uppercase()
   )
 }
 
@@ -302,6 +322,8 @@ fn executor_command(
   source: Source,
   executor: Option<&str>,
   action: &PrintAction,
+  tool: ToolId,
+  store: &ToolStore,
 ) -> Result<(Command, ExecutorInput), String> {
   if let Some(executor) = executor {
     let (mut parts, input) = print_argv(source, executor, action)?;
@@ -309,12 +331,10 @@ fn executor_command(
     command.args(parts);
     return Ok((command, input));
   }
-  if source != Source::Codex {
-    return Err(executor_required_error(source));
-  }
-
-  let (args, input) = codex_print_args(action)?;
-  let mut command = Command::new(tokn_codex_adapter::executable::resolve_executable()?);
+  let executable =
+    launch_path(tool, store, bundled_tool_dir().as_deref())?.ok_or_else(|| executor_required_error(source))?;
+  let (args, input) = print_args(source, action)?;
+  let mut command = Command::new(executable);
   command.args(args);
   Ok((command, input))
 }

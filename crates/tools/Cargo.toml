@@ -1,0 +1,29 @@
+[package]
+name = "tokn-session-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Host-owned tool discovery and verified software installation for Tokn Session."
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dirs.workspace = true
+base64 = "0.22"
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+tokio = { workspace = true, features = ["fs", "process"] }
+tokn-codex-adapter.workspace = true
+tokn-session-storage.workspace = true
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

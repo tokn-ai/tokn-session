@@ -202,18 +202,32 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .map_err(|_| InteractionError::unavailable("Could not recheck model runtime configuration"))?
       .map_err(InteractionError::unavailable)?;
     self.ensure_open().map_err(InteractionError::unavailable)?;
-    let handle = match tokio::time::timeout(PROBE_TIMEOUT, self.0.host.open_metadata(&runtime_id, &resolved)).await {
+    let handle = match tokio::time::timeout(
+      PROBE_TIMEOUT,
+      self.0.host.open_with_cleanup(&runtime_id, &resolved, true),
+    )
+    .await
+    {
       Ok(Ok(handle)) => handle,
       failed => {
-        if descriptor.ownership == Ownership::Managed {
+        let cleanup_unconfirmed = matches!(
+          &failed,
+          Err(_)
+            | Ok(Err(RuntimeOpenError {
+              cleanup_confirmed: false,
+              ..
+            }))
+        ) && descriptor.ownership == Ownership::Managed;
+        if cleanup_unconfirmed {
           self.retain_unconfirmed_start(None, lease, &resolved);
         }
         let mut reason = match failed {
           Err(_) => "Model runtime startup timed out".into(),
-          Ok(Err(error)) => self.0.host.redact_error(&error, &resolved),
+          Ok(Err(error)) if error.cleanup_confirmed => error.message,
+          Ok(Err(error)) => self.0.host.redact_error(&error.message, &resolved),
           Ok(Ok(_)) => unreachable!(),
         };
-        if descriptor.ownership == Ownership::Managed {
+        if cleanup_unconfirmed {
           reason.push_str(" Startup cleanup was not confirmed; this profile remains reserved until host shutdown.");
         }
         return Err(InteractionError::unavailable(reason));

@@ -39,7 +39,7 @@ import type {
   RpcRuntimeProfilesSnapshot, SaveRpcRuntimeProfileRequest, DeleteRpcRuntimeProfileRequest,
   RpcRuntimeProfileInput, RpcRuntimeProfileValidation, RpcRuntimeInventory, RpcRuntimeInfo,
   StartRpcRuntimeRequest, CloseRpcRuntimeRequest, CloseRpcRuntimeResponse,
-  RpcRuntimeAccess,
+  RpcRuntimeAccess, ToolInventory, InstalledToolRequest,
   SessionModelStatusRequest, SessionModelStatus, ListSessionModelsResponse,
   SessionControlRequest, SetSessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
   SessionInteractionsResponse, RespondSessionInteractionRequest,
@@ -71,6 +71,19 @@ export function getRpcRuntimeAccess(): Promise<RpcRuntimeAccess> {
 }
 export function setRpcRuntimeAccess(request: { enabled: boolean }): Promise<RpcRuntimeAccess> {
   return viewerRuntimeCommand("set_rpc_runtime_access", { request });
+}
+
+export function getToolInventory(): Promise<ToolInventory> {
+  return viewerRuntimeCommand("get_tool_inventory");
+}
+export function installTool(request: { tool: string }): Promise<void> {
+  return viewerRuntimeCommand("install_tool", { request });
+}
+export function updateTool(request: InstalledToolRequest): Promise<void> {
+  return viewerRuntimeCommand("update_tool", { request });
+}
+export function removeTool(request: InstalledToolRequest): Promise<void> {
+  return viewerRuntimeCommand("remove_tool", { request });
 }
 
 export function listRegisteredProjects(send: CommandInvoker = invoke): Promise<ProjectWorkspaceSnapshot> {

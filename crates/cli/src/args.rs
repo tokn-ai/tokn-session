@@ -9,6 +9,7 @@ pub struct Cli {
 
 #[derive(Debug)]
 pub enum Command {
+  Tools(crate::tools::ToolCommand),
   Help,
   List {
     source: Source,
@@ -66,6 +67,11 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
   };
   let options = match command.as_str() {
     "--help" | "-h" | "help" => return Ok(Cli { command: Command::Help }),
+    "tools" => {
+      return Ok(Cli {
+        command: Command::Tools(crate::tools::ToolCommand::parse(args)?),
+      });
+    }
     "list" | "show" | "browse" | "create" | "append" => match parse_options(args)? {
       ParsedOptions::Help => return Ok(Cli { command: Command::Help }),
       ParsedOptions::Options(options) => options,
@@ -321,6 +327,8 @@ pub fn help() -> String {
   tokn-session list [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>]
   tokn-session list [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--limit <n>]
   tokn-session show [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--format pretty|jsonl] [--scope self|tree] [--session-dir <dir>] <session-id-or-path>
+  tokn-session tools list [--json]
+  tokn-session tools install|update|remove <tool>
   tokn-session browse [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [session-id-or-path]
   tokn-session create [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] [--] <prompt>
   tokn-session append [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] (--continue|--session <id>) [--] <prompt>"

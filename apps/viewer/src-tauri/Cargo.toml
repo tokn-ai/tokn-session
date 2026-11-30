@@ -15,6 +15,7 @@ serde_json.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tokn-session-tools.workspace = true
 zeroize = "1"
 serde.workspace = true
 serde_json.workspace = true

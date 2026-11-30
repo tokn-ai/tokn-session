@@ -1,6 +1,39 @@
 use super::*;
 
 #[cfg(unix)]
+#[test]
+fn pi_rejects_a_changed_launcher_after_session_creation_admission() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let directory = tempfile::tempdir().unwrap();
+  let launcher = directory.path().join("pi");
+  std::fs::write(&launcher, b"first fixture").unwrap();
+  std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+  let source = ViewerPiLaunchSource {
+    configured: None,
+    store: None,
+    bundled: Some(directory.path().to_owned()),
+    uncertain_leases: Mutex::default(),
+  };
+  let first = ViewerPiLaunchSource::plan(directory.path(), &source.executable().unwrap())
+    .unwrap()
+    .plan_id()
+    .unwrap();
+  assert_eq!(
+    source.resolve(directory.path(), Some(&first)).ok().unwrap().executable,
+    launcher
+  );
+  std::fs::write(&launcher, b"different second fixture").unwrap();
+  assert!(
+    matches!(source.resolve(directory.path(), Some(&first)), Err(message) if message.contains("runtime changed"))
+  );
+  assert_eq!(
+    source.resolve(directory.path(), None).ok().unwrap().executable,
+    launcher
+  );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn shared_supervisor_can_cancel_a_prompt_waiting_for_extension_input() {
   use crate::{

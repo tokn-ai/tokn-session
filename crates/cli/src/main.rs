@@ -1,5 +1,6 @@
 mod args;
 mod browser;
+mod tools;
 
 use args::{AppendTarget, Command, Format, ShowScope};
 use browser::{browse_session, browse_sessions};
@@ -17,6 +18,7 @@ fn run() -> Result<(), String> {
   let cli = args::parse(std::env::args().skip(1).collect())?;
 
   match cli.command {
+    Command::Tools(command) => command.run(),
     Command::Help => {
       println!("{}", args::help());
       Ok(())
