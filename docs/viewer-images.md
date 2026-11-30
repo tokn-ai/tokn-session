@@ -41,8 +41,8 @@ intent and images share one input admission; absent an override, the adapter
 pins the verified current vision model before uploading. Native V4 attachment
 begin/chunk/commit copies bytes into session-owned artifacts. Busy Guide with
 attachments becomes native queued work, retaining its model and images. Upload
-failure leaves an editable draft and never dispatches the prompt. Only the
-verified CLI 0.17.1 attachment schema is supported; unknown schemas fail closed.
+failure leaves an editable draft and never dispatches the prompt. CLI 0.17.1
+and 0.18.0 accept the same attachment payload on a bound session.
 
 Qoder sends validated image content through ACP only when the runtime negotiates
 `promptCapabilities.image`. The generic `image_input` capability records that

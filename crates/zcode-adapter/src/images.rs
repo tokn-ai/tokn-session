@@ -128,8 +128,9 @@ impl Inner {
     begin["totalBytes"] = json!(image.bytes.len());
     begin["totalChunks"] = json!(image.bytes.len().div_ceil(CHUNK_BYTES));
     begin["checksum"] = json!(format!("sha256:{:x}", Sha256::digest(&image.bytes)));
-    // Verified CLI 0.17.1 schema: workspace is not accepted here. The managed
-    // bound session already establishes ownership and project identity.
+    // Common resident-upload shape: CLI 0.17.1 rejects workspace; 0.18.0
+    // accepts its omission. The managed binding already verifies this session
+    // and project, so no upload-time cold-resume override is needed.
     let state: UploadState = wire::decode(self.transport.call("v4/attachment/begin", begin, true).await?, true)?;
     if state.upload_id != upload_id || state.state != "staging" || state.next_chunk_index != 0 {
       return Err(InteractionError::uncertain(

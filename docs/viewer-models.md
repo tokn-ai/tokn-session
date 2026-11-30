@@ -101,8 +101,8 @@ the input mode with their model intent. Older clients cannot silently opt into
 different busy semantics. The picker refreshes actual native state after
 acceptance rather than marking a queued model as currently executing.
 
-ZCode 0.17.1 has no independent full-catalog read. Authorized creation supplies
-the instance's catalog; current-state reads refresh its current model facts.
+ZCode CLI 0.17.1 and 0.18.0 expose the full catalog during authorized creation.
+Current-state reads refresh the instance's current model facts.
 Cold metadata probes return connect-first guidance without creating a session.
 A cold-resumed runtime initially advertises its current model; creating a real
 new conversation in that instance supplies its full choices. Resume retains

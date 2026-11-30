@@ -60,7 +60,14 @@ struct Inner {
   sessions: Mutex<HashSet<String>>,
   model_catalog: Mutex<Option<wire::CapturedCatalog>>,
   active_prompts: Mutex<HashSet<String>>,
+  state_observations: Mutex<BTreeMap<String, StateObservation>>,
   interactions: Mutex<interactions::Interactions>,
+}
+
+#[derive(Default)]
+struct StateObservation {
+  generation: u64,
+  refreshing: bool,
 }
 
 #[derive(Clone)]
@@ -115,6 +122,7 @@ impl ZCodeAdapter {
       sessions: Mutex::new(HashSet::new()),
       model_catalog: Mutex::new(None),
       active_prompts: Mutex::new(HashSet::new()),
+      state_observations: Mutex::new(BTreeMap::new()),
       interactions: Mutex::new(interactions::Interactions::default()),
     });
     inner.transport.start_reader(stdout, Arc::downgrade(&inner));
@@ -263,6 +271,8 @@ impl Inner {
   }
 
   fn verify_session(&self, session: &wire::NativeSession, id: &str) -> Result<(), InteractionError> {
+    // Native forks/workflow parents remain independent roots even with a
+    // parentSessionId. Auxiliary or future kinds never gain root control.
     if session.session_id != id
       || !same_absolute_path(&self.directory, Path::new(&session.workspace.workspace_path))
       || !same_absolute_path(&self.directory, Path::new(&session.workspace.workspace_key))
@@ -271,9 +281,9 @@ impl Inner {
         .workspace_identity
         .as_ref()
         .is_some_and(|value| !same_absolute_path(&self.directory, Path::new(value)))
-      || matches!(
+      || !matches!(
         session.session_kind.as_str(),
-        "subagent_child" | "workflow_child" | "nested_workflow_child"
+        "interactive" | "fork" | "workflow_parent"
       )
     {
       return Err(InteractionError::new(
@@ -452,6 +462,7 @@ impl Inner {
   fn disconnect(&self, reason: &str) {
     self.transport.terminate();
     self.active_prompts.lock().unwrap().clear();
+    self.state_observations.lock().unwrap().clear();
     self.model_catalog.lock().unwrap().take();
     *self.interactions.lock().unwrap() = interactions::Interactions::default();
     self.storage.send_if_modified(|storage| {
@@ -467,9 +478,10 @@ impl Inner {
     }
   }
 
-  async fn receive(&self, frame: Value) -> Result<(), InteractionError> {
+  async fn receive(self: &Arc<Self>, frame: Value) -> Result<(), InteractionError> {
     let Some(method) = frame["method"].as_str() else {
-      if let Some(id) = frame.get("id").cloned() {
+      if wire::is_response(&frame) {
+        let id = frame["id"].clone();
         self.transport.accept_reply(&id, frame);
         return Ok(());
       }
@@ -477,6 +489,11 @@ impl Inner {
         "ZCode returned an invalid app-server envelope",
       ));
     };
+    if frame.get("result").is_some() || frame.get("error").is_some() {
+      return Err(InteractionError::unavailable(
+        "ZCode returned an ambiguous app-server envelope",
+      ));
+    }
     let params = &frame["params"];
     if let Some(id) = frame.get("id") {
       return self.receive_callback(id, method, params).await;
@@ -513,19 +530,24 @@ impl Inner {
       }
       match (method, params["type"].as_str()) {
         ("session/event", Some("turn.started")) => self.publish_state(id, ExecutionState::Running),
+        ("session/event", Some("turn.completed" | "turn.failed")) => {
+          if !self.active_prompts.lock().unwrap().contains(id) {
+            self.refresh_state(id);
+          }
+        }
         ("state.updated", _) => match params["reason"].as_str() {
           Some("prompt_started") => {
             self.active_prompts.lock().unwrap().insert(id.into());
             self.publish_state(id, ExecutionState::Running);
           }
           // Core completion precedes bootstrap finalization and native queue
-          // promotion. Preserve the native ready boundary in host state.
+          // promotion. The notification carries settings, not an idle fact:
+          // a queued/background turn may already have started by this point.
           Some("prompt_completed" | "prompt_failed") => {
-            self.retire_interactions(id, true);
             self.active_prompts.lock().unwrap().remove(id);
-            self.publish_state(id, ExecutionState::Idle);
+            self.refresh_state(id);
           }
-          _ => {}
+          _ => self.refresh_state(id),
         },
         ("session/event", Some("session.closed")) => {
           self.retire_interactions(id, false);
@@ -536,6 +558,7 @@ impl Inner {
             catalog.take();
           }
           self.publish_state(id, ExecutionState::Stopped);
+          self.state_observations.lock().unwrap().remove(id);
         }
         _ => {}
       }
@@ -544,6 +567,9 @@ impl Inner {
   }
 
   fn publish_state(&self, id: &str, status: ExecutionState) {
+    let mut observations = self.state_observations.lock().unwrap();
+    let observation = observations.entry(id.into()).or_default();
+    observation.generation = observation.generation.saturating_add(1);
     self.publish(
       Some(id.into()),
       RuntimeEventKind::State(SessionState {
@@ -554,6 +580,54 @@ impl Inner {
         revision: None,
       }),
     );
+  }
+
+  fn refresh_state(self: &Arc<Self>, id: &str) {
+    let mut observations = self.state_observations.lock().unwrap();
+    let observation = observations.entry(id.into()).or_default();
+    observation.generation = observation.generation.saturating_add(1);
+    if observation.refreshing {
+      return;
+    }
+    observation.refreshing = true;
+    let id = id.to_owned();
+    let weak = Arc::downgrade(self);
+    tokio::spawn(async move {
+      loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let Some(generation) = inner
+          .state_observations
+          .lock()
+          .unwrap()
+          .get(&id)
+          .map(|state| state.generation)
+        else {
+          return;
+        };
+        // The reader must remain free to process this read's reply and newer
+        // native events. Inspection never reactivates a closed native session.
+        let snapshot = inner.snapshot(&id).await;
+        let mut observations = inner.state_observations.lock().unwrap();
+        let Some(observation) = observations.get_mut(&id) else {
+          return;
+        };
+        if let Ok(snapshot) = snapshot {
+          if observation.generation != generation {
+            continue;
+          }
+          observation.refreshing = false;
+          // Keep the generation lock through publication: a newer turn event
+          // cannot be overwritten by this older idle snapshot after the check.
+          inner.publish(
+            Some(id.clone()),
+            RuntimeEventKind::State(inner.session_state(&snapshot)),
+          );
+        } else {
+          observation.refreshing = false;
+        }
+        return;
+      }
+    });
   }
 
   async fn message(
@@ -694,7 +768,25 @@ mod tests {
       IFS= read -r request || exit 3
       case "$request" in *'"method":"runtime/capabilities"'*) ;; *) exit 4 ;; esac
       printf '%s\n' '{"id":1,"result":{"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}}'
-      while IFS= read -r request; do :; done
+      while IFS= read -r request; do
+        case "$request" in
+          *'"method":"session/read"'*)
+            id=${request#*\"id\":}; id=${id%%,*}
+            if [ -n "${FIXTURE_NEW_SNAPSHOT:-}" ]; then
+              printf '%s\n' '{"method":"session/event","params":{"sessionId":"sess_fixture","type":"turn.started","turnId":"turn_new"}}'
+              printf '{"id":%s,"result":%s}\n' "$id" "$FIXTURE_SNAPSHOT"
+              FIXTURE_SNAPSHOT=$FIXTURE_NEW_SNAPSHOT
+              unset FIXTURE_NEW_SNAPSHOT
+              continue
+            fi
+            printf '{"id":%s,"result":%s}\n' "$id" "$FIXTURE_SNAPSHOT"
+            ;;
+          *'"method":"v4/command"'*)
+            id=${request#*\"id\":}; id=${id%%,*}
+            printf '{"id":%s,"result":{},"error":{"code":-32602,"message":"invalid"}}\n' "$id"
+            ;;
+        esac
+      done
     "#;
     LaunchOptions {
       runtime_id: "fixture-runtime".into(),
@@ -702,12 +794,25 @@ mod tests {
       arguments: vec!["-c".into(), script.into()],
       directory: directory.clone(),
       history_path: history_path.clone(),
-      environment: BTreeMap::from([(
-        "FIXTURE_DATABASE_ID".into(),
-        database_id
-          .map(str::to_owned)
-          .unwrap_or_else(|| database_hash(&history_path).unwrap()),
-      )]),
+      environment: BTreeMap::from([
+        (
+          "FIXTURE_DATABASE_ID".into(),
+          database_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| database_hash(&history_path).unwrap()),
+        ),
+        (
+          "FIXTURE_SNAPSHOT".into(),
+          json!({
+            "protocol":{"name":"ZCode Protocol","version":1},
+            "session":{"sessionId":"sess_fixture","sessionKind":"interactive",
+              "workspace":{"workspacePath":directory,"workspaceKey":directory}},
+            "projection":{"sessionId":"sess_fixture","status":"idle","turnCount":1},
+            "runtime":{"stateRevision":1},"settings":{"model":{"available":[]}}
+          })
+          .to_string(),
+        ),
+      ]),
     }
   }
 
@@ -723,6 +828,165 @@ mod tests {
     };
     assert_eq!(error.kind, ErrorKind::Unavailable);
     assert!(error.message.contains("history database"));
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn only_known_root_kinds_can_bind_even_when_a_fork_has_a_parent() {
+    let adapter = ZCodeAdapter::launch(fixture_options(None)).await.unwrap();
+    for kind in [
+      "interactive",
+      "fork",
+      "workflow_parent",
+      "selection_side_chat",
+      "subagent_child",
+      "workflow_child",
+      "nested_workflow_child",
+      "future_kind",
+    ] {
+      let session: wire::NativeSession = serde_json::from_value(json!({
+        "sessionId":"sess_fixture","sessionKind":kind,"parentSessionId":"sess_parent",
+        "workspace":{"workspacePath":adapter.inner.directory,"workspaceKey":adapter.inner.directory}
+      }))
+      .unwrap();
+      assert_eq!(
+        adapter.inner.verify_session(&session, "sess_fixture").is_ok(),
+        matches!(kind, "interactive" | "fork" | "workflow_parent"),
+        "{kind}"
+      );
+    }
+    adapter.close().await.unwrap();
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn prior_completion_reads_current_state_without_retiring_a_newer_turns_permission() {
+    let mut options = fixture_options(None);
+    let mut snapshot: Value = serde_json::from_str(&options.environment["FIXTURE_SNAPSHOT"]).unwrap();
+    snapshot["runtime"]["activeTurnId"] = json!("turn_new");
+    snapshot["runtime"]["pendingRequestIds"] = json!(["request_new"]);
+    snapshot["projection"]["status"] = json!("running");
+    options
+      .environment
+      .insert("FIXTURE_SNAPSHOT".into(), snapshot.to_string());
+    let adapter = ZCodeAdapter::launch(options).await.unwrap();
+    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    let mut events = adapter.subscribe();
+    adapter
+      .inner
+      .receive(json!({"method":"session/event","params":{
+        "sessionId":"sess_fixture","type":"turn.started","turnId":"turn_new"
+      }}))
+      .await
+      .unwrap();
+    assert!(matches!(
+      events.recv().await.unwrap().kind,
+      RuntimeEventKind::State(SessionState {
+        status: ExecutionState::Running,
+        ..
+      })
+    ));
+    adapter
+      .inner
+      .receive(
+        json!({"id":"envelope_new","method":"interaction/requestPermission","params":{
+        "requestId":"request_new","sessionId":"sess_fixture","turnId":"turn_new","toolName":"Bash",
+        "riskLevel":"medium","reason":"Review the new turn command",
+            "toolCallId":"call_new","input":{"command":"cargo check"},"options":[
+              {"kind":"allow_once","response":{"decision":"allow"}},
+              {"kind":"deny","response":{"decision":"deny"}}
+            ]
+          }}),
+      )
+      .await
+      .unwrap();
+    assert!(matches!(
+      events.recv().await.unwrap().kind,
+      RuntimeEventKind::InteractionRequested(_)
+    ));
+    adapter
+      .inner
+      .receive(json!({"method":"state.updated","params":{
+        "sessionId":"sess_fixture","reason":"prompt_completed"
+      }}))
+      .await
+      .unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(2), events.recv())
+      .await
+      .unwrap()
+      .unwrap();
+    assert!(matches!(
+      state.kind,
+      RuntimeEventKind::State(SessionState {
+        status: ExecutionState::Running,
+        ..
+      })
+    ));
+    let Reply::Interactions(pending) = adapter.inner.pending_interactions("sess_fixture").await.unwrap() else {
+      panic!()
+    };
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].interaction_id, "request_new");
+    adapter.close().await.unwrap();
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn a_new_turn_notification_fences_an_older_inflight_idle_snapshot() {
+    let mut options = fixture_options(None);
+    let mut current: Value = serde_json::from_str(&options.environment["FIXTURE_SNAPSHOT"]).unwrap();
+    current["runtime"]["activeTurnId"] = json!("turn_new");
+    current["projection"]["status"] = json!("running");
+    options
+      .environment
+      .insert("FIXTURE_NEW_SNAPSHOT".into(), current.to_string());
+    let adapter = ZCodeAdapter::launch(options).await.unwrap();
+    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    let mut events = adapter.subscribe();
+    adapter
+      .inner
+      .receive(json!({"method":"state.updated","params":{
+        "sessionId":"sess_fixture","reason":"prompt_completed"
+      }}))
+      .await
+      .unwrap();
+    for _ in 0..2 {
+      let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+      assert!(matches!(
+        event.kind,
+        RuntimeEventKind::State(SessionState {
+          status: ExecutionState::Running,
+          ..
+        })
+      ));
+    }
+    assert!(events.try_recv().is_err());
+    adapter.close().await.unwrap();
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn malformed_mutation_reply_is_uncertain_even_if_it_contains_a_native_rejection() {
+    let adapter = ZCodeAdapter::launch(fixture_options(None)).await.unwrap();
+    let error = adapter
+      .inner
+      .message(
+        "sess_fixture",
+        "command_fixture",
+        MessageInput {
+          text: "hello".into(),
+          ..MessageInput::default()
+        },
+        DeliveryMode::Guide,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Uncertain);
+    assert!(!adapter.inner.transport.is_live());
+    adapter.close().await.unwrap();
   }
 
   #[cfg(unix)]

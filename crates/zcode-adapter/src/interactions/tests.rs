@@ -6,9 +6,12 @@ fn permission(id: &str) -> Value {
     "toolCallId":"call_fixture", "toolName":"Bash", "riskLevel":"medium",
     "reason":"Approve this command", "input":{"command":"cargo check"},
     "options":[
-      {"kind":"allow_once","response":{"decision":"allow","reason":"Approved once"}},
-      {"kind":"allow_always","response":{"decision":"allow","permissionUpdates":[{"type":"addRules"}]}},
-      {"kind":"deny","response":{"decision":"deny","reason":"Declined"}}
+      {"optionId":"allow_once","kind":"allow_once","name":"Allow once",
+        "response":{"decision":"allow","reason":"Approved once"}},
+      {"optionId":"allow_project","kind":"allow_always","name":"Always allow in this project",
+        "response":{"decision":"allow","permissionUpdates":[{"type":"addRules","behavior":"allow",
+          "rules":[{"toolName":"Bash","ruleContent":"cargo check"}]}]}},
+      {"optionId":"deny","kind":"deny","name":"Deny","response":{"decision":"deny","reason":"Declined"}}
     ]
   })
 }
@@ -21,13 +24,16 @@ fn questions(id: &str) -> Value {
       {"question":"Which features?", "header":"Features","multiSelect":true,"options":[
         {"label":"A","description":"First"},{"label":"B","description":"Second"}
       ]},
-      {"question":"Which name?","header":"Name","options":[{"label":"One"},{"label":"Two"}]}
+      {"question":"Which name?","header":"Name","options":[
+        {"label":"One","description":"First name"},{"label":"Two","description":"Second name"}]}
     ]},
     "questions":[
       {"question":"Which features?","header":"Features","multiSelect":true,"options":[
         {"label":"A","value":"A","description":"First"},{"label":"B","value":"B","description":"Second"}
       ]},
-      {"question":"Which name?","header":"Name","options":[{"label":"One","value":"One"},{"label":"Two","value":"Two"}]}
+      {"question":"Which name?","header":"Name","options":[
+        {"label":"One","value":"One","description":"First name"},
+        {"label":"Two","value":"Two","description":"Second name"}]}
     ]
   })
 }
@@ -190,6 +196,82 @@ fn per_use_approvals_do_not_apply_native_persistent_rules_or_authorize_another_s
     .prepare_response("sess_fixture", "perm_first", InteractionResponse::Reject)
     .unwrap();
   assert_eq!(denied["decision"], "deny");
+}
+
+#[test]
+fn offered_once_permissions_cannot_hide_rule_updates_or_modified_tool_input() {
+  for extra in [
+    json!({"permissionUpdates":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash"}]}]}),
+    json!({"modifiedInput":{"command":"a different command"}}),
+  ] {
+    let mut params = permission("perm_side_effect");
+    params["options"][0]["response"]
+      .as_object_mut()
+      .unwrap()
+      .extend(extra.as_object().unwrap().clone());
+    let callback = Callback::parse("interaction/requestPermission", &params).unwrap();
+    assert_eq!(callback.view.native["permission_decisions"], json!(["deny"]));
+    assert_eq!(
+      callback
+        .respond(InteractionResponse::Permission {
+          decision: PermissionDecision::AllowOnce,
+        })
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    assert_eq!(
+      callback.respond(InteractionResponse::Reject).unwrap()["decision"],
+      "deny"
+    );
+  }
+}
+
+#[test]
+fn definite_unsent_response_can_use_a_reannounced_envelope_without_replaying_a_dispatched_answer() {
+  let mut registry = Interactions::default();
+  let params = questions("question_retry");
+  register(&mut registry, "server-1", "interaction/requestUserInput", &params);
+  let (envelope, result) = registry
+    .prepare_response("sess_fixture", "question_retry", InteractionResponse::Reject)
+    .unwrap();
+  assert_eq!(envelope, "server-1");
+  assert_eq!(result, json!({"action":"decline"}));
+  // Only the caller's definite pre-write failure releases a response. Native
+  // reannouncements by themselves must never make a sent response replayable.
+  registry.release_response("sess_fixture", "question_retry");
+  register(&mut registry, "server-2", "interaction/requestUserInput", &params);
+  let (envelope, _) = registry
+    .prepare_response("sess_fixture", "question_retry", InteractionResponse::Reject)
+    .unwrap();
+  assert_eq!(envelope, "server-2");
+  register(&mut registry, "server-3", "interaction/requestUserInput", &params);
+  assert_eq!(
+    registry
+      .prepare_response("sess_fixture", "question_retry", InteractionResponse::Reject)
+      .unwrap_err()
+      .kind,
+    ErrorKind::Conflict
+  );
+}
+
+#[test]
+fn optional_native_questions_keep_the_hosts_explicit_complete_batch_contract() {
+  let callback = Callback::parse("interaction/requestUserInput", &questions("question_complete")).unwrap();
+  // Native AskUserQuestion now accepts an explicit empty answers map. The
+  // generic interaction API still requires every displayed question, so no
+  // implicit skip is introduced through this adapter alone.
+  assert_eq!(
+    callback
+      .respond(InteractionResponse::Answers { answers: Vec::new() })
+      .unwrap_err()
+      .kind,
+    ErrorKind::InvalidRequest
+  );
+  assert_eq!(
+    callback.respond(InteractionResponse::Reject).unwrap(),
+    json!({"action":"decline"})
+  );
 }
 
 #[test]

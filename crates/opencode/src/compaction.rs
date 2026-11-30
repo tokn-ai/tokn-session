@@ -14,6 +14,7 @@ pub(crate) fn normalize(
   session_id: &str,
   row: &OpenCodeMessageRow,
   requests: &mut BTreeSet<String>,
+  current_zcode_models: bool,
 ) -> Option<Vec<AgentEvent>> {
   let raw = row.data.native();
   let summary_message = raw["role"] == "assistant" && raw["summary"] == true;
@@ -79,8 +80,13 @@ pub(crate) fn normalize(
       .filter(|id| requests.contains(id))
       .or_else(|| Some(row.id.clone()));
     event.summary = (!summary.is_empty()).then_some(summary);
-    event.model_provider = string(raw, "providerID");
-    event.model_id = string(raw, "modelID");
+    let current_zcode = provider == Provider::ZCode
+      && (current_zcode_models
+        || ["providerId", "modelId", "reasoningLevel"]
+          .iter()
+          .any(|key| raw.get(key).is_some()));
+    event.model_provider = string(raw, if current_zcode { "providerId" } else { "providerID" });
+    event.model_id = string(raw, if current_zcode { "modelId" } else { "modelID" });
     event.timestamp = row.time_created.map(|time| time.to_string());
     event.source_refs.push(row.id.clone());
     event.context.summary_message_ids.push(row.id.clone());

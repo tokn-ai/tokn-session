@@ -5,6 +5,18 @@ use crate::model::{
   SubmitSessionInputResponse,
 };
 
+pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
+  match header.agent_role.as_deref() {
+    // Native forks and workflow parents are independent tasks. Their parent
+    // identifies lineage, not ownership of their live runtime.
+    Some("fork" | "workflow_parent") => true,
+    // Older stores lack task_type. A parented legacy/interactive record must
+    // remain a child until the native kind explicitly establishes independence.
+    None | Some("interactive") => header.parent_session_id.is_none(),
+    Some(_) => false,
+  }
+}
+
 impl ViewerService {
   pub async fn get_session_input_status(
     &self,
@@ -189,7 +201,9 @@ impl ViewerService {
     {
       return Err("Control DSH subagents through their parent session".into());
     }
-    if matches!(locator.provider, ViewerProvider::ZCode | ViewerProvider::Qoder) && header.parent_session_id.is_some() {
+    if locator.provider == ViewerProvider::ZCode && !zcode_is_directly_controllable(&header)
+      || locator.provider == ViewerProvider::Qoder && header.parent_session_id.is_some()
+    {
       return Err(format!(
         "Control {:?} subagents through their parent session",
         locator.provider
@@ -255,11 +269,16 @@ mod tests {
 
   impl ViewerRepository for HeaderRepository {
     fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
-      Ok(if matches!(provider, ViewerProvider::Codex | ViewerProvider::Dsh) {
-        vec![self.0.lock().unwrap().clone()]
-      } else {
-        vec![]
-      })
+      Ok(
+        if matches!(
+          provider,
+          ViewerProvider::Codex | ViewerProvider::Dsh | ViewerProvider::ZCode
+        ) {
+          vec![self.0.lock().unwrap().clone()]
+        } else {
+          vec![]
+        },
+      )
     }
 
     fn session_header_at_path(&self, _provider: ViewerProvider, _path: &Path) -> Result<SessionHeader, String> {
@@ -319,6 +338,78 @@ mod tests {
         .await
         .err()
         .unwrap()
+        .contains("parent session")
+    );
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+    service.shutdown_managed_sessions().await;
+  }
+
+  #[tokio::test]
+  async fn zcode_forks_keep_lineage_and_both_control_gates_recheck_native_kind() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("db.sqlite");
+    std::fs::write(&path, "header-only fixture").unwrap();
+    let header: SessionHeader = serde_json::from_value(json!({
+      "id":"sess_fork", "path":path, "parent_session_id":"sess_ancestor", "agent_role":"fork"
+    }))
+    .unwrap();
+    let key = encode_session_key(&locator_for_header(ViewerProvider::ZCode, &header)).unwrap();
+    let repository = Arc::new(HeaderRepository(Mutex::new(header)));
+    let service = ViewerService::new(repository.clone());
+    service.refresh_provider_catalog(ViewerProvider::ZCode).unwrap();
+    let bind = || crate::rpc_runtime::RpcBindSessionRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      session_key: key.clone(),
+      profile_id: uuid::Uuid::new_v4().to_string(),
+      expected_instance_id: uuid::Uuid::new_v4().to_string(),
+    };
+    for kind in ["fork", "workflow_parent"] {
+      repository.0.lock().unwrap().agent_role = Some(kind.into());
+      assert_eq!(service.resolve_input_target(&key).unwrap().session_id, "sess_fork");
+      // History verification passes before runtime lookup. Neither checking a
+      // root fork nor rejecting a child may start a runtime implicitly.
+      assert_eq!(
+        service.bind_rpc_session(bind()).await.unwrap_err(),
+        "No matching connected runtime instance"
+      );
+      assert_eq!(
+        repository.0.lock().unwrap().parent_session_id.as_deref(),
+        Some("sess_ancestor")
+      );
+    }
+    for kind in [
+      None,
+      Some("interactive"),
+      Some("subagent_child"),
+      Some("workflow_child"),
+      Some("nested_workflow_child"),
+      Some("selection_side_chat"),
+      Some("future_kind"),
+    ] {
+      repository.0.lock().unwrap().agent_role = kind.map(str::to_owned);
+      assert!(
+        service
+          .resolve_input_target(&key)
+          .unwrap_err()
+          .contains("parent session")
+      );
+      assert!(
+        service
+          .bind_rpc_session(bind())
+          .await
+          .unwrap_err()
+          .contains("parent session")
+      );
+    }
+    // Removing a child's parent link does not grant it independent ownership.
+    repository.0.lock().unwrap().parent_session_id = None;
+    repository.0.lock().unwrap().agent_role = Some("subagent_child".into());
+    assert!(service.resolve_input_target(&key).is_err());
+    assert!(
+      service
+        .bind_rpc_session(bind())
+        .await
+        .unwrap_err()
         .contains("parent session")
     );
     assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());

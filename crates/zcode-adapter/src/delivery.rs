@@ -148,6 +148,16 @@ fn validate_ack(ack: &CommandAck, expected_id: &str) -> Result<(), InteractionEr
       "ZCode paused queued messages after Stop. Open ZCode to keep or clear the held queue before sending again.",
     ));
   }
+  if matches!(ack.status.as_str(), "failed" | "rejected")
+    && matches!(ack.reason_code.as_deref(), Some("modelUnavailable" | "restoreWarning"))
+  {
+    // Native preflight rejects these before app.sendInput. The durable input
+    // ledger may be cancelled, but no prompt was admitted or run.
+    return Err(InteractionError::new(
+      ErrorKind::Rejected,
+      "ZCode requires an available model before admitting this input",
+    ));
+  }
   match ack.status.as_str() {
     "accepted" | "duplicate" => Ok(()),
     "rejected" => Err(InteractionError::new(
@@ -181,7 +191,7 @@ fn input_receipt(ack: CommandAck, request_id: &str, delivery: DeliveryMode) -> R
     (DeliveryMode::Queue, "queue") => InputDisposition::Queued,
     // A queued guide can be consumed in the current turn or become a later
     // follow-up. This ACK does not distinguish those native outcomes.
-    (DeliveryMode::Guide, "queue") => InputDisposition::Accepted,
+    (DeliveryMode::Guide, "queue" | "guide") => InputDisposition::Accepted,
     _ => {
       return Err(InteractionError::uncertain(
         "ZCode returned an unexpected native delivery result",

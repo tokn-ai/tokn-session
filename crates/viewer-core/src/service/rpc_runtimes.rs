@@ -148,7 +148,7 @@ impl ViewerService {
     {
       return Err("Control DSH subagents through their parent session".into());
     }
-    if locator.provider == ViewerProvider::ZCode && current.parent_session_id.is_some() {
+    if locator.provider == ViewerProvider::ZCode && !super::input::zcode_is_directly_controllable(&current) {
       return Err("Control ZCode subagents through their parent session".into());
     }
     if locator.provider == ViewerProvider::Codex
