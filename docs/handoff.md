@@ -1781,8 +1781,8 @@ ZCode 3.7.3 persists the same tolerant V1 message/part payload family with
 additional envelope fields, so `tokn-session-zcode` deliberately shares that
 wire decoder while assigning the distinct `zcode` provider identity. The
 historical reader is based on the local schema and retained native records.
-ZCode now publishes its [Agent CLI source](https://github.com/zai-org/ZCode/tree/main/apps/zcode-cli),
-including the app-server protocol and session store.
+The pinned ZCode source under `vendor/zcode/apps/zcode-cli` includes the
+app-server protocol and session store.
 
 Persisted WorkBuddy JSONL wire types live in `tokn-workbuddy-protocol`.
 Messages, reasoning, function calls/results, file-history snapshots, and AI
