@@ -192,6 +192,16 @@ fn configuration_digest(
     ))
     .map_err(|_| "Could not fingerprint local runtime configuration")?,
   );
+  // A Codex shim can run a different command depending on its invoked path.
+  // Keep its launch name in the identity alongside the resolved target.
+  if provider == Provider::Codex && executable != canonical {
+    digest.update(b"\0codex-launcher\0");
+    digest.update(
+      executable
+        .to_str()
+        .ok_or("Runtime executable paths must be valid Unicode")?,
+    );
+  }
   #[cfg(unix)]
   {
     use std::os::unix::fs::MetadataExt;

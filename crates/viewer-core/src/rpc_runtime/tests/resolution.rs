@@ -40,9 +40,47 @@ fn codex_resolves_a_bundled_launcher_without_a_shell_path() {
     .resolver
     .resolve_profile(&selected.profile_id, selected.expected_revision)
     .unwrap();
-  assert_eq!(
-    resolved.profile.executable.as_deref(),
-    launcher.canonicalize().unwrap().to_str()
+  assert_eq!(resolved.profile.executable.as_deref(), launcher.to_str());
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_discovery_keeps_the_shim_and_fences_changes_to_its_target() {
+  use std::os::unix::fs::symlink;
+
+  let manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  let project = tempfile::tempdir().unwrap();
+  let dispatcher = executable(bin.path(), "dispatcher");
+  let launcher = bin.path().join("codex");
+  symlink(&dispatcher, &launcher).unwrap();
+  install_environment(&manager, bin.path());
+
+  let plan = manager.resolve_plan(Provider::Codex, project.path(), None).unwrap();
+  let selected = plan.shared_runtime_selection().unwrap();
+  let profile = manager
+    .0
+    .resolver
+    .resolve_profile(&selected.profile_id, selected.expected_revision)
+    .unwrap();
+  assert_eq!(profile.profile.executable.as_deref(), launcher.to_str());
+  manager.set_discovery_environment(discovery::DiscoveryEnvironment {
+    executables: BTreeMap::from([(
+      tokn_codex_adapter::executable::EXECUTABLE_OVERRIDE.into(),
+      dispatcher.into_os_string(),
+    )]),
+    ..Default::default()
+  });
+  let direct = manager.resolve_plan(Provider::Codex, project.path(), None).unwrap();
+  assert_ne!(plan.configuration, direct.configuration);
+
+  std::fs::remove_file(&launcher).unwrap();
+  symlink(executable(bin.path(), "replacement"), &launcher).unwrap();
+  assert!(
+    manager
+      .resolve_plan(Provider::Codex, project.path(), Some(&selected))
+      .unwrap_err()
+      .contains("changed")
   );
 }
 

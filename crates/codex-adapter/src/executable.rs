@@ -15,22 +15,21 @@ pub fn resolve_executable() -> Result<PathBuf, String> {
   )
 }
 
+/// Return the validated absolute launch path with its invoked name intact.
+/// A package-manager shim can dispatch by the file name used to invoke it.
 pub fn resolve_with_environment(
   configured: Option<&OsStr>,
   search_path: Option<&OsStr>,
   bundled: &[PathBuf],
 ) -> Result<PathBuf, String> {
-  let path = if let Some(configured) = configured {
+  if let Some(configured) = configured {
     find_executable(Path::new(configured), search_path)
-      .ok_or_else(|| format!("The configured Codex executable is unavailable. Check {EXECUTABLE_OVERRIDE}."))?
+      .ok_or_else(|| format!("The configured Codex executable is unavailable. Check {EXECUTABLE_OVERRIDE}."))
   } else {
     find_executable(Path::new("codex"), search_path)
       .or_else(|| bundled.iter().find_map(|candidate| find_executable(candidate, None)))
-      .ok_or_else(|| format!("Codex is unavailable. Install it or set {EXECUTABLE_OVERRIDE}."))?
-  };
-  path
-    .canonicalize()
-    .map_err(|_| "Could not resolve the Codex executable".into())
+      .ok_or_else(|| format!("Codex is unavailable. Install it or set {EXECUTABLE_OVERRIDE}."))
+  }
 }
 
 /// Standard app install locations for the current host. Does not inspect them.
@@ -53,12 +52,15 @@ pub fn bundled_executables() -> Vec<PathBuf> {
 #[cfg(all(unix, test))]
 mod tests {
   use super::*;
-  use std::{fs, os::unix::fs::PermissionsExt};
+  use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+  };
 
   fn executable(path: &Path) -> PathBuf {
     fs::write(path, b"fixture").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    path.canonicalize().unwrap()
+    path.to_owned()
   }
 
   #[test]
@@ -94,6 +96,21 @@ mod tests {
     assert_eq!(
       resolve_with_environment(None, None, &[missing, not_executable, bundled.clone()]).unwrap(),
       bundled
+    );
+  }
+
+  #[test]
+  fn preserves_an_executable_symlink_for_dispatch_by_invocation_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let executable = executable(&directory.path().join("dispatcher"));
+    let launcher = directory.path().join("codex");
+    symlink(executable, &launcher).unwrap();
+    let path = Some(directory.path().as_os_str());
+
+    assert_eq!(resolve_with_environment(None, path, &[]).unwrap(), launcher);
+    assert_eq!(
+      resolve_with_environment(Some(launcher.as_os_str()), None, &[]).unwrap(),
+      launcher
     );
   }
 }

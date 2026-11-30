@@ -28,9 +28,11 @@ Use `--session <id>` for a specific saved conversation. `--executor`,
 `TOKN_SESSION_CODEX_EXECUTOR`, and `TOKN_SESSION_EXECUTOR` can select a custom
 launcher. Otherwise the CLI uses the same local Codex executable discovery as
 the viewer, including `TOKN_SESSION_CODEX_EXECUTABLE` as a path or command name.
-Standard Codex execution sends the supplied prompt through stdin and streams
-native JSONL. A custom executor template with `{prompt}` controls its own arguments
-and stdin.
+Codex `create` passes the prompt as a literal argument and preserves piped stdin
+as additional context. A prompt of `-` is treated as literal text and can also
+include piped context. Codex `append` sends the supplied prompt through stdin.
+Both stream native JSONL. A custom executor template with `{prompt}` controls its
+own arguments and stdin.
 
 For ZCode, configure a native CLI executor with `--executor` or
 `TOKN_SESSION_ZCODE_EXECUTOR`. Use the same working directory and storage for
