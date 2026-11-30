@@ -101,3 +101,28 @@ Read-only support does not reconstruct the compacted model context. Unknown
 plugin events, fields, and content remain inspectable. Custom SQLite routing
 outside the supported local store and new provider-specific optional features
 require explicit follow-up support rather than inferred compatibility.
+
+## ZCode 4.0.0
+
+After the native model-selection migration, user messages and runtime entries
+carry `modelSelection`. Assistant messages record the model selected for that
+call in `providerId` and `modelId`. The reader uses these fields and retains the raw
+rollback snapshots in provenance. Persisted sequences order messages and parts,
+and complete assistant block indices order text, reasoning and tool output.
+Older stores retain their original model and ordering fallbacks.
+The reader summarizes native permission settings and prompt snapshots as
+metadata and preserves their full payloads for inspection.
+
+The app-server adapter refreshes execution state at turn boundaries. A queued
+turn can start before the previous completion arrives, so that completion alone
+cannot establish idle state or retire a newer question or permission request.
+Native task kinds distinguish independent forks and workflow parents from
+owned children and side chats. Model preflight failures return a definite
+rejection when the native reason identifies a failure before submission.
+
+Desktop 4.0.0 ships CLI 0.18.0. An isolated run verified database identity,
+creation, model selection, a PNG reaching a synthetic vision model, and a
+follow-up queued during an active turn. All three replies were readable from
+SQLite, and a fresh app-server resumed the session. A separate 0.18.0 question
+round trip verified that a selected option and its note reached the next model
+call.

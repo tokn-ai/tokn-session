@@ -118,7 +118,7 @@ overrides, shared with the viewer's automatic Relay:
 | Codex | `~/.codex/sessions`, `~/.codex/archived_sessions` | `CODEX_HOME` |
 | Pi | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR` |
 | OpenCode | `~/.local/share/opencode/opencode.db` | `OPENCODE_DB`, `XDG_DATA_HOME` |
-| ZCode | `~/.zcode/cli/db/db.sqlite` | `ZCODE_STORAGE_DIR` |
+| ZCode | `~/.zcode/cli/db/db.sqlite` | `ZCODE_SESSION_DB_PATH` or `ZCODE_SESSION_DB` |
 | Qoder | `~/.qoder/projects` | `QODER_CONFIG_DIR` (configuration root) |
 | WorkBuddy | `~/.workbuddy-ai` catalog and `projects` histories | `WORKBUDDY_CONFIG_DIR`, `CODEBUDDY_CONFIG_DIR` |
 | DSH | `~/.dsh/sessions` | `DSH_HOME` |

@@ -11,6 +11,8 @@ pub struct OpenCodeSessionRow {
   pub model: Option<SessionModel>,
   pub time_created: Option<i64>,
   pub time_updated: Option<i64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub task_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

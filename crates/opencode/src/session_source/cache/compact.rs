@@ -60,13 +60,13 @@ impl OpenCodeCompactCache {
     session_id: &str,
     native: bool,
   ) -> Result<CompactSessionRecords, String> {
-    let (session, raw) = read_snapshot_rows(source, &path, session_id, self.max_source_bytes)?;
+    let (session, raw, current_models) = read_snapshot_rows(source, &path, session_id, self.max_source_bytes)?;
     let identity = (path.clone(), source.flavor.provider(), session_id.to_owned(), native);
     let compatible = self.identity.as_ref() == Some(&identity);
-    let mut normalizer = Arc::new(OpenCodeNormalizer::with_provider(
-      session_id.to_owned(),
-      source.flavor.provider(),
-    ));
+    let mut normalizer = Arc::new(
+      OpenCodeNormalizer::with_provider(session_id.to_owned(), source.flavor.provider())
+        .with_current_zcode_models(current_models),
+    );
     let mut rows = HashMap::new();
     let mut records = Vec::with_capacity(raw.len());
     let mut preview = None;
@@ -89,7 +89,10 @@ impl OpenCodeCompactCache {
             {
               decoded_count += 1;
             }
-            row.decode(&session)?.preview().map(bound_preview)
+            row
+              .decode(&session)?
+              .preview(source.flavor.provider())
+              .map(bound_preview)
           };
           preview = value.map(|value| (row.id.clone(), value));
         }
@@ -120,7 +123,7 @@ impl OpenCodeCompactCache {
           })
           .transpose()
           .map_err(|error| error.to_string())?;
-        let row_preview = decoded.preview().map(bound_preview);
+        let row_preview = decoded.preview(source.flavor.provider()).map(bound_preview);
         let has_preview = row_preview.is_some();
         if preview.is_none() {
           preview = row_preview.map(|value| (row.id.clone(), value));
@@ -158,7 +161,7 @@ impl OpenCodeCompactCache {
       parent_session_id: session.parent_id,
       agent_path: None,
       agent_nickname: None,
-      agent_role: None,
+      agent_role: session.task_type,
       preview: if title.is_none() {
         preview.as_ref().map(|(_, value)| value.clone())
       } else {
@@ -175,7 +178,7 @@ impl OpenCodeCompactCache {
       parent_session_id: reference.parent_session_id.clone(),
       agent_path: None,
       agent_nickname: None,
-      agent_role: None,
+      agent_role: reference.agent_role.clone(),
       title: reference.title.clone(),
       preview: reference.preview.clone(),
       path: reference.path.clone(),

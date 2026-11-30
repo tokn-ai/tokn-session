@@ -60,8 +60,9 @@ Attached Codex servers and headless hosts do not opt in to this protocol.
 
 ZCode requires a configured Agent CLI launcher with `app-server --stdio`
 support. The runtime verifies that the app-server uses the Viewer’s ZCode
-history database, normally `~/.zcode/cli/db/db.sqlite` or the database under
-`ZCODE_STORAGE_DIR`. A desktop bundle with no Agent CLI on `PATH` needs an
+history database. Both honor `ZCODE_SESSION_DB_PATH`, its alias `ZCODE_SESSION_DB`,
+and the user config's `storage.sessionDbPath`. The default is
+`~/.zcode/cli/db/db.sqlite`. A desktop bundle with no Agent CLI on `PATH` needs an
 explicit launcher or profile. See the [ZCode CLI distribution](https://github.com/zai-org/ZCode/blob/main/README.en.md#zcode-cli-distribution).
 
 Qoder requires an installed, signed-in CLI with ACP v1 support. Run `qoder login`

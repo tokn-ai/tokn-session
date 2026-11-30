@@ -324,6 +324,9 @@ Viewing grants and shares receive an empty pending list and cannot respond.
 Native CLI 0.17.1 was verified with an isolated loopback model for creation,
 cold resume, context continuity, questions, per-use permissions, native guidance,
 follow-up queues, model-bound text/images, lazy warm/cold image reads and Stop.
+CLI 0.18.0 from Desktop 4.0.0 was also exercised with an isolated vision model
+through creation, image delivery, busy follow-up delivery, persisted response
+reads and cold resume.
 Selected native creation preserves reasoning in both its model selection and
 thought-level parameters. Guide acknowledgements retain generic acceptance
 when native admission does not identify the eventual consuming turn.
@@ -1682,8 +1685,10 @@ subtype-specific unknown events.
 - OpenCode validates the detected storage generation: V1 `session`/`message`/`part`, earlier inline V2, or current `session_v2`/`session_message` with ordered `session_part` rows. It detects optional columns from the actual SQLite schema and rejects ambiguous ownership across metadata tables.
 - OpenCode accepts schemas both with and without the optional `session.model` column; it never runs migrations against the user database.
 - ZCode reads its extended OpenCode-compatible SQLite store from
-  `--session-dir`, `$ZCODE_STORAGE_DIR/cli/db/db.sqlite`, or
-  `~/.zcode/cli/db/db.sqlite`. Explicit directories may be either the storage
+  `--session-dir`, `ZCODE_SESSION_DB_PATH` or `ZCODE_SESSION_DB`, the user
+  config's `storage.sessionDbPath`, or the default `~/.zcode/cli/db/db.sqlite`.
+  Migrated stores use canonical model fields and native message/part order.
+  Explicit directories may be either the storage
   root or the directory containing `db.sqlite`. The database is opened
   read-only with WAL visibility and the same immutable fallback as OpenCode.
   ZCode message semantics preserve model-only records as hidden provenance,

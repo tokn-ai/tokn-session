@@ -15,6 +15,9 @@ pub(crate) struct OpenCodeCapabilities {
   pub(crate) has_session_title: bool,
   pub(crate) has_session_time_deleted: bool,
   pub(crate) has_session_workspace_id: bool,
+  pub(crate) has_message_sequence: bool,
+  pub(crate) has_part_sequence: bool,
+  pub(crate) has_session_task_type: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +118,9 @@ impl OpenCodeCapabilities {
       has_session_title: session.contains("title"),
       has_session_time_deleted: session.contains("time_deleted"),
       has_session_workspace_id: session.contains("workspace_id"),
+      has_message_sequence: message.contains("sequence"),
+      has_part_sequence: part.contains("sequence"),
+      has_session_task_type: session.contains("task_type"),
     })
   }
 
@@ -165,6 +171,7 @@ pub(super) fn table_columns(connection: &Connection, table: &str) -> Result<BTre
     "message" => "pragma table_info(message)",
     "part" => "pragma table_info(part)",
     "session_entry" => "pragma table_info(session_entry)",
+    "schema_migration" => "pragma table_info(schema_migration)",
     "session_message" => "pragma table_info(session_message)",
     _ => return Err(format!("unsupported session schema table `{table}`")),
   };

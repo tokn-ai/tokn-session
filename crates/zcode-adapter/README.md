@@ -40,8 +40,10 @@ begin/chunk/commit uploads with 512 KiB chunks, checksums, exact upload ACKs and
 session-owned artifact references. Busy guidance with images becomes a queued
 follow-up. A failed upload never submits the prompt; an uncertain commit may
 leave a native artifact. Incomplete staging expires under native policy, while
-committed artifacts use native session retention. The upload schema is verified
-for CLI 0.17.1; incompatible schemas fail closed without a fallback or replay.
+committed artifacts use native session retention. The resident upload payload
+retains the verified CLI 0.17.1 shape; the pinned ZCode 4.0.0 handler also accepts
+that shape because its begin-time workspace is optional. Chunk, commit and abort
+omit workspace. Incompatible schemas fail closed without a fallback or replay.
 
 New sessions use native deferred persistence so the first V4 input admission
 materializes history before its command ledger. Live requests expose
@@ -54,5 +56,9 @@ uncertain writes are never replayed. Unsupported host callbacks are declined.
 The managed process closes through its input pipe. Saved history remains available
 through `tokn-session-zcode`.
 
-The native transport was verified against ZCode CLI 0.17.1 bundled with ZCode
-Desktop 3.17.2. See the [pinned upstream app-server contract](https://github.com/zai-org/ZCode/blob/a4b4445141eb7d3b3e99eada9292775383bfc44e/apps/zcode-cli/docs/design/v2/zcode-protocol-agent-server.md).
+The native transport has been exercised with Desktop 3.17.2 (CLI 0.17.1) and
+Desktop 4.0.0 (CLI 0.18.0). The 0.18.0 smoke used an isolated vision model
+to verify creation, model selection, image delivery, queued follow-up execution
+and cold resume. A separate 0.18.0 run verified an AskUserQuestion choice and
+its option note through to the next model call.
+See the [pinned upstream app-server contract](https://github.com/zai-org/ZCode/blob/a4b4445141eb7d3b3e99eada9292775383bfc44e/apps/zcode-cli/docs/design/v2/zcode-protocol-agent-server.md).

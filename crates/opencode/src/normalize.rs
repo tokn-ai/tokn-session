@@ -9,6 +9,7 @@ use tokn_session_core::{
 };
 
 mod v2;
+mod zcode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenCodeNormalizer {
@@ -18,6 +19,7 @@ pub struct OpenCodeNormalizer {
   current_provider: Option<String>,
   current_model: Option<String>,
   current_model_is_catalog: bool,
+  current_zcode_models: bool,
 }
 
 impl OpenCodeNormalizer {
@@ -33,7 +35,13 @@ impl OpenCodeNormalizer {
       current_provider: None,
       current_model: None,
       current_model_is_catalog: false,
+      current_zcode_models: false,
     }
+  }
+
+  pub(crate) fn with_current_zcode_models(mut self, current: bool) -> Self {
+    self.current_zcode_models = self.provider == Provider::ZCode && current;
+    self
   }
 
   pub fn normalize_session(&mut self, row: &OpenCodeSessionRow) -> Vec<AgentEvent> {
@@ -66,10 +74,17 @@ impl OpenCodeNormalizer {
     events
   }
 
-  pub fn normalize_message(&mut self, row: OpenCodeMessageRow) -> Vec<AgentEvent> {
-    if let Some(mut events) =
-      crate::compaction::normalize(self.provider, &self.session_id, &row, &mut self.compaction_requests)
-    {
+  pub fn normalize_message(&mut self, mut row: OpenCodeMessageRow) -> Vec<AgentEvent> {
+    if self.provider == Provider::ZCode {
+      zcode::order_assistant_blocks(&mut row);
+    }
+    if let Some(mut events) = crate::compaction::normalize(
+      self.provider,
+      &self.session_id,
+      &row,
+      &mut self.compaction_requests,
+      self.current_zcode_models,
+    ) {
       // Reuse accounting validation, but never expose the internal summary as
       // a final assistant reply or change the conversation's active model.
       if let MessageItem::Assistant(message) = row.data.item() {
@@ -213,11 +228,32 @@ impl OpenCodeNormalizer {
       "data": data,
     });
 
+    if self.provider == Provider::ZCode {
+      if let Some((kind, summary)) = zcode::runtime_entry(&native_type, &data) {
+        return AgentEvent::Metadata(MetadataEvent {
+          provider: self.provider,
+          session_id: Some(self.session_id.clone()),
+          kind,
+          native_type,
+          summary,
+          native,
+          timestamp: timestamp(time_created),
+        });
+      }
+    }
+
     match native_type.as_str() {
       "runtime/model_selection" => {
-        let provider_id = string_field(&data, "providerId");
-        let model_id = string_field(&data, "modelId");
-        let thinking_level = string_field(&data, "thoughtLevel");
+        let (provider_id, model_id, thinking_level) =
+          if self.provider == Provider::ZCode && (self.current_zcode_models || data.get("modelSelection").is_some()) {
+            zcode::selection(&data["modelSelection"]).unwrap_or_default()
+          } else {
+            (
+              string_field(&data, "providerId"),
+              string_field(&data, "modelId"),
+              string_field(&data, "thoughtLevel"),
+            )
+          };
         if provider_id.is_none() && model_id.is_none() {
           return unknown_event(
             self.provider,
@@ -343,7 +379,7 @@ impl OpenCodeNormalizer {
   }
 
   fn normalize_model(&mut self, message: &MessageItem, native: &Value, time_created: Option<i64>) -> Vec<AgentEvent> {
-    let (provider_id, model_id) = match message {
+    let (mut provider_id, mut model_id) = match message {
       MessageItem::User(message) => (
         message.model.as_ref().and_then(|model| model.provider_id.clone()),
         message.model.as_ref().and_then(|model| model.model_id.clone()),
@@ -351,6 +387,14 @@ impl OpenCodeNormalizer {
       MessageItem::Assistant(message) => (message.provider_id.clone(), message.model_id.clone()),
       MessageItem::Unknown(_) => model_from_native(native),
     };
+    let mut thinking_level = None;
+    if self.provider == Provider::ZCode {
+      if let Some((provider, model, level)) = zcode::message_model(native, self.current_zcode_models) {
+        provider_id = provider;
+        model_id = model;
+        thinking_level = level;
+      }
+    }
 
     if provider_id == self.current_provider && model_id == self.current_model && !self.current_model_is_catalog {
       return Vec::new();
@@ -373,7 +417,7 @@ impl OpenCodeNormalizer {
       native_parent_id: None,
       model_provider: provider_id,
       model_id,
-      thinking_level: None,
+      thinking_level,
       timestamp: timestamp(time_created),
     })]
   }
@@ -568,7 +612,10 @@ impl OpenCodeNormalizer {
     for part in parts {
       events.extend(self.normalize_assistant_part(message_id, parent_id, &provenance, message_phase, part));
     }
-    annotate_response_messages(&mut events, recorded_response_model(self.provider, message_native));
+    annotate_response_messages(
+      &mut events,
+      recorded_response_model(self.provider, message_native, self.current_zcode_models),
+    );
     events.extend(malformed_usage);
     if let Some(usage) = latest_step_usage.or(fallback_usage) {
       events.push(usage);
@@ -577,11 +624,14 @@ impl OpenCodeNormalizer {
   }
 }
 
-fn recorded_response_model(provider: Provider, native: &Value) -> Option<ResponseMetadata> {
+fn recorded_response_model(provider: Provider, native: &Value, current_zcode_models: bool) -> Option<ResponseMetadata> {
   // These identities record the routing choice for this assistant call, not
   // a backend report of its resolved model. Never inherit session selection.
-  let current_zcode =
-    provider == Provider::ZCode && (native.get("modelId").is_some() || native.get("providerId").is_some());
+  let current_zcode = provider == Provider::ZCode
+    && (current_zcode_models
+      || ["modelId", "providerId", "reasoningLevel"]
+        .iter()
+        .any(|key| native.get(key).is_some()));
   let (provider_key, model_key) = if current_zcode {
     ("providerId", "modelId")
   } else {

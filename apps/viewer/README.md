@@ -276,8 +276,8 @@ Provider storage is resolved as follows:
 - OpenCode: `$OPENCODE_DB`, including paths relative to
   `$XDG_DATA_HOME/opencode`; otherwise `$XDG_DATA_HOME/opencode/opencode.db` or
   the upstream home-directory fallback is used.
-- ZCode: `$ZCODE_STORAGE_DIR/cli/db/db.sqlite`, then the platform home
-  directory's `.zcode/cli/db/db.sqlite` path.
+- ZCode uses `ZCODE_SESSION_DB_PATH` or `ZCODE_SESSION_DB`, then the user
+  config's `storage.sessionDbPath`, then `~/.zcode/cli/db/db.sqlite`.
 - WorkBuddy: `$WORKBUDDY_CONFIG_DIR/workbuddy.db`, then
   `$CODEBUDDY_CONFIG_DIR/workbuddy.db`, then the platform home directory's
   `.workbuddy-ai/workbuddy.db` catalog and its `projects` histories.

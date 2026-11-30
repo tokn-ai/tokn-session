@@ -1,5 +1,20 @@
 use super::*;
 
+pub(super) fn is_response(frame: &Value) -> bool {
+  frame.is_object()
+    && frame.get("method").is_none()
+    && frame.get("id").and_then(Value::as_u64).is_some()
+    && match (frame.get("result"), frame.get("error")) {
+      (Some(_), None) => true,
+      (None, Some(error)) => {
+        error.is_object()
+          && error.get("code").and_then(Value::as_i64).is_some()
+          && error.get("message").and_then(Value::as_str).is_some()
+      }
+      _ => false,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Workspace {
@@ -304,6 +319,27 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn rpc_response_envelopes_must_be_unambiguous_and_errors_must_be_well_formed() {
+    for valid in [
+      json!({"id":1,"result":null}),
+      json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid"}}),
+    ] {
+      assert!(is_response(&valid));
+    }
+    for malformed in [
+      json!({"id":1,"result":{},"error":{"code":-32602,"message":"invalid"}}),
+      json!({"id":1,"error":{"code":-32602}}),
+      json!({"id":1,"error":{"code":"-32602","message":"invalid"}}),
+      json!({"id":1,"error":null}),
+      json!({"id":1,"method":"unexpected","result":{}}),
+      json!({"id":-1,"result":{}}),
+      json!({"id":1}),
+    ] {
+      assert!(!is_response(&malformed), "{malformed}");
+    }
+  }
 
   fn model_identity(id: &str) -> ModelIdentity {
     ModelIdentity {

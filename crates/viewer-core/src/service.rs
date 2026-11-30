@@ -4154,7 +4154,7 @@ fn source_cursor(provider: ViewerProvider, source_path: &Path) -> Result<String,
     // Pi's native body reader now follows session_info renames and clears.
     ViewerProvider::Pi => "source-revision.pi.v5",
     ViewerProvider::OpenCode => "source-revision.opencode.v3",
-    ViewerProvider::ZCode => "source-revision.zcode.v2",
+    ViewerProvider::ZCode => "source-revision.zcode.v3",
     // Explicit native end-turn records now count as final replies.
     ViewerProvider::Qoder => "source-revision.qoder.v2",
     ViewerProvider::WorkBuddy => "source-revision.workbuddy.v2",
@@ -4453,8 +4453,13 @@ fn session_summary_with_child_count(
   is_subagent: bool,
   attention: SessionAttention,
 ) -> Result<SessionSummary, String> {
-  let is_subagent =
-    is_subagent || (provider == ViewerProvider::Dsh && header.agent_role.as_deref() == Some("subagent"));
+  let is_subagent = if provider == ViewerProvider::ZCode {
+    // ZCode's parent link can denote independent task lineage. Keep that tree
+    // relationship while exposing live-control ownership from its native kind.
+    !input::zcode_is_directly_controllable(&header)
+  } else {
+    is_subagent || (provider == ViewerProvider::Dsh && header.agent_role.as_deref() == Some("subagent"))
+  };
   let locator = locator_for_header(provider, &header);
   let project = header.cwd.as_deref().and_then(path_name).map(str::to_string);
   let title = normalize_session_text(header.title, MAX_SESSION_TITLE_CHARS);
@@ -9503,6 +9508,64 @@ mod tests {
       .unwrap();
     assert_eq!(second.sessions[0].session_id, "pi-root");
     assert!(second.next_cursor.is_none());
+  }
+
+  #[test]
+  fn zcode_lineage_children_expose_independent_task_ownership_in_normal_summaries() {
+    for provider in [ViewerProvider::ZCode, ViewerProvider::Codex] {
+      let mut headers = vec![session_header("root", None, "/workspace/project", "1000")];
+      for kind in [
+        "fork",
+        "workflow_parent",
+        "interactive",
+        "subagent_child",
+        "selection_side_chat",
+        "future_kind",
+      ] {
+        let mut child = session_header(kind, Some("root"), "/workspace/project", "2000");
+        child.agent_role = Some(kind.into());
+        headers.push(child);
+      }
+      let service = service_with_indexed_headers(
+        Arc::new(FakeRepository {
+          listings: HashMap::new(),
+          loaded: Mutex::new(None),
+        }),
+        vec![(provider, headers)],
+      );
+      let roots = service
+        .list_sessions(ListSessionsRequest {
+          query: SessionQuery {
+            providers: vec![provider],
+            ..Default::default()
+          },
+          cursor: None,
+          offset: None,
+          limit: None,
+        })
+        .unwrap();
+      assert_eq!(roots.sessions.len(), 1);
+      assert_eq!(roots.sessions[0].child_count, 6);
+      let children = service
+        .list_session_children(ListSessionChildrenRequest {
+          parent_session_key: roots.sessions[0].session_key.clone(),
+          cursor: None,
+          offset: None,
+          limit: None,
+        })
+        .unwrap();
+      assert_eq!(children.sessions.len(), 6);
+      for child in children.sessions {
+        assert_eq!(child.parent_session_id.as_deref(), Some("root"));
+        let independent =
+          provider == ViewerProvider::ZCode && matches!(child.agent_role.as_deref(), Some("fork" | "workflow_parent"));
+        assert_eq!(
+          child.is_subagent, !independent,
+          "provider {provider:?}, child {}",
+          child.session_id
+        );
+      }
+    }
   }
 
   #[test]

@@ -48,10 +48,11 @@ impl OpenCodeSessionCache {
     session_id: &str,
     native: bool,
   ) -> Result<CachedSessionRecords, String> {
-    let (session, raw) = read_snapshot_rows(source, &path, session_id, self.max_source_bytes)?;
+    let (session, raw, current_models) = read_snapshot_rows(source, &path, session_id, self.max_source_bytes)?;
     let identity = (path.clone(), source.flavor.provider(), session_id.to_owned(), native);
     let compatible = self.identity.as_ref() == Some(&identity);
-    let mut normalizer = OpenCodeNormalizer::with_provider(session_id.to_owned(), source.flavor.provider());
+    let mut normalizer = OpenCodeNormalizer::with_provider(session_id.to_owned(), source.flavor.provider())
+      .with_current_zcode_models(current_models);
     let mut rows = HashMap::new();
     let mut records = Vec::with_capacity(raw.len());
     let mut preview = None;
@@ -93,7 +94,7 @@ impl OpenCodeSessionCache {
           })
           .transpose()
           .map_err(|e| e.to_string())?;
-        let preview = decoded.preview();
+        let preview = decoded.preview(source.flavor.provider());
         let record = Arc::new(NormalizedRecord {
           record_id: row.id.clone(),
           native,
@@ -127,7 +128,7 @@ impl OpenCodeSessionCache {
       parent_session_id: session.parent_id,
       agent_path: None,
       agent_nickname: None,
-      agent_role: None,
+      agent_role: session.task_type,
       preview: if title.is_none() { preview } else { None },
       title,
       path,
@@ -149,7 +150,7 @@ impl OpenCodeSessionCache {
       parent_session_id: reference.parent_session_id.clone(),
       agent_path: None,
       agent_nickname: None,
-      agent_role: None,
+      agent_role: reference.agent_role.clone(),
       title: reference.title.clone(),
       preview: reference.preview.clone(),
       path: reference.path.clone(),
@@ -254,7 +255,7 @@ impl RawRecord {
 }
 
 impl DecodedRecord {
-  fn preview(&self) -> Option<String> {
+  fn preview(&self, provider: Provider) -> Option<String> {
     if let Self::V2Message(message) = self {
       return match message.item() {
         tokn_opencode_protocol::v2::MessageItem::User(user) => non_blank(&user.text).map(str::to_owned),
@@ -264,7 +265,7 @@ impl DecodedRecord {
     let Self::Message(message) = self else {
       return None;
     };
-    if !matches!(message.data.item(), MessageItem::User(_)) {
+    if !visible_user_message(&message.data, provider) {
       return None;
     }
     message.parts.iter().find_map(|part| match part.data.item() {
@@ -279,13 +280,18 @@ impl DecodedRecord {
 
 fn read_message_rows(
   connection: &Connection,
+  capabilities: OpenCodeCapabilities,
   session_id: &str,
+  flavor: SessionDatabaseFlavor,
   budget: &mut SourceBudget,
 ) -> Result<Vec<RawRecord>, String> {
   let mut messages = Vec::new();
   let mut indices = HashMap::new();
   let mut statement = connection
-    .prepare("select id, time_created, data from message where session_id = ?1 order by time_created, id")
+    .prepare(&format!(
+      "select id, time_created, data from message where session_id = ?1 order by {}",
+      flavor.message_order(capabilities)
+    ))
     .map_err(|e| e.to_string())?;
   let rows = statement
     .query_map([session_id], |row| {
@@ -309,13 +315,14 @@ fn read_message_rows(
     });
   }
   let mut statement = connection
-    .prepare(
+    .prepare(&format!(
       "select part.id, part.message_id, part.time_created, part.data
        from part join message
          on message.id = part.message_id and message.session_id = part.session_id
        where part.session_id = ?1
-       order by part.time_created, part.id",
-    )
+       order by {}",
+      flavor.part_order(capabilities)
+    ))
     .map_err(|e| e.to_string())?;
   let rows = statement
     .query_map([session_id], |row| {
@@ -347,7 +354,7 @@ fn read_snapshot_rows(
   path: &Path,
   session_id: &str,
   max_source_bytes: Option<usize>,
-) -> Result<(OpenCodeSessionRow, Vec<RawRecord>), String> {
+) -> Result<(OpenCodeSessionRow, Vec<RawRecord>, bool), String> {
   let mut database = connect_database(&path)?;
   let transaction = database
     .transaction()
@@ -372,11 +379,13 @@ fn read_snapshot_rows(
   let mut timeline = if v2 {
     read_v2_message_rows(&transaction, capabilities, session_id, &mut budget)?
   } else {
-    read_message_rows(&transaction, session_id, &mut budget)?
+    read_message_rows(&transaction, capabilities, session_id, source.flavor, &mut budget)?
   };
   if matches!(source.flavor, SessionDatabaseFlavor::ZCode) && capabilities.has_session_entry {
     let mut statement = transaction
-      .prepare("select id, type, time_created, data from session_entry where session_id = ?1")
+      .prepare(
+        "select id, type, time_created, data from session_entry where session_id = ?1 order by time_created, rowid",
+      )
       .map_err(|e| e.to_string())?;
     let rows = statement
       .query_map([session_id], |row| {
@@ -388,10 +397,11 @@ fn read_snapshot_rows(
         ))
       })
       .map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
     for row in rows {
       let (id, kind, time, data) = row.map_err(|e| e.to_string())?;
       budget.add(id.len().saturating_add(kind.len()).saturating_add(data.len()))?;
-      timeline.push(RawRecord {
+      entries.push(RawRecord {
         id: format!("entry:{id}"),
         kind: RawKind::Entry(kind),
         time,
@@ -399,15 +409,17 @@ fn read_snapshot_rows(
         parts: Vec::new(),
       });
     }
+    timeline = merge_zcode_entries(timeline, entries, |row| row.time);
   }
-  if !v2 {
+  if !v2 && !matches!(source.flavor, SessionDatabaseFlavor::ZCode) {
     timeline.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.source_id().cmp(b.source_id())));
   }
   raw.extend(timeline);
+  let current_models = source.flavor.current_zcode_models(&transaction)?;
   transaction
     .commit()
     .map_err(|e| format!("failed to finish session snapshot: {e}"))?;
-  Ok((session, raw))
+  Ok((session, raw, current_models))
 }
 
 pub(super) fn read_v2_message_rows(

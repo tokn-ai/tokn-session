@@ -161,6 +161,37 @@ fn distinguishes_guide_acceptance_from_follow_up_queue_admission() {
       );
     }
   }
+  assert_eq!(
+    input_receipt(ack("guide", "accepted", "guide"), "guide", DeliveryMode::Guide)
+      .unwrap()
+      .disposition,
+    InputDisposition::Accepted
+  );
+  assert_eq!(
+    input_receipt(ack("queue", "accepted", "guide"), "queue", DeliveryMode::Queue)
+      .unwrap_err()
+      .kind,
+    ErrorKind::Uncertain
+  );
+}
+
+#[test]
+fn exact_model_preflight_failures_are_unsent_but_unknown_execution_failures_stay_uncertain() {
+  for status in ["failed", "rejected"] {
+    for reason in ["modelUnavailable", "restoreWarning"] {
+      let mut rejected = ack("request", status, "queue");
+      rejected.reason_code = Some(reason.into());
+      assert_eq!(
+        validate_ack(&rejected, "request").unwrap_err().kind,
+        ErrorKind::Rejected
+      );
+    }
+  }
+  for reason in ["fault.command.executionFailed", "unknown_future_reason", "activePrompt"] {
+    let mut failed = ack("request", "failed", "queue");
+    failed.reason_code = Some(reason.into());
+    assert_eq!(validate_ack(&failed, "request").unwrap_err().kind, ErrorKind::Uncertain);
+  }
 }
 
 #[test]

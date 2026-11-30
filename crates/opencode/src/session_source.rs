@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 mod blob;
 pub use blob::{OpenCodeBlob, media_reference_hash};
 mod cache;
+mod zcode_path;
 pub use cache::{
   CachedSessionRecords, CompactRecord, CompactSessionRecords, OpenCodeCompactCache, OpenCodeSessionCache,
 };
@@ -44,6 +45,63 @@ impl SessionDatabaseFlavor {
   fn supports_soft_delete(self, capabilities: OpenCodeCapabilities) -> bool {
     matches!(self, Self::ZCode) && capabilities.has_session_time_deleted
   }
+
+  fn current_zcode_models(self, connection: &Connection) -> Result<bool, String> {
+    if !matches!(self, Self::ZCode) {
+      return Ok(false);
+    }
+    let migrations = crate::schema::table_columns(connection, "schema_migration")?;
+    if !migrations.contains("id") {
+      return Ok(false);
+    }
+    connection
+      .query_row(
+        "select exists(select 1 from schema_migration where id = '0020_provider_model_selection')",
+        [],
+        |row| row.get(0),
+      )
+      .map_err(|error| format!("failed to inspect ZCode model selection migration: {error}"))
+  }
+
+  fn task_type_projection(self, capabilities: OpenCodeCapabilities) -> &'static str {
+    if matches!(self, Self::ZCode) && capabilities.has_session_task_type {
+      "task_type"
+    } else {
+      "null as task_type"
+    }
+  }
+
+  fn message_order(self, capabilities: OpenCodeCapabilities) -> &'static str {
+    if matches!(self, Self::ZCode) && capabilities.has_message_sequence {
+      "message.sequence is null, message.sequence, message.time_created, message.rowid"
+    } else {
+      "message.time_created, message.id"
+    }
+  }
+
+  fn part_order(self, capabilities: OpenCodeCapabilities) -> &'static str {
+    if matches!(self, Self::ZCode) && capabilities.has_part_sequence {
+      "part.sequence is null, part.sequence, part.time_created, part.id"
+    } else {
+      "part.time_created, part.id"
+    }
+  }
+}
+
+// Entries have their own timestamp order; they do not carry message sequence.
+// Merge them without sorting the conversation back into wall-clock/ID order.
+fn merge_zcode_entries<T>(messages: Vec<T>, entries: Vec<T>, time: impl Fn(&T) -> Option<i64>) -> Vec<T> {
+  let mut merged = Vec::with_capacity(messages.len() + entries.len());
+  let mut messages = messages.into_iter().peekable();
+  let mut entries = entries.into_iter().peekable();
+  while let Some(message) = messages.peek() {
+    while entries.peek().is_some_and(|entry| time(entry) <= time(message)) {
+      merged.push(entries.next().unwrap());
+    }
+    merged.push(messages.next().unwrap());
+  }
+  merged.extend(entries);
+  merged
 }
 
 pub struct OpenCodeSessionSource {
@@ -132,7 +190,7 @@ impl OpenCodeSessionSource {
       parent_session_id: row.parent_id,
       agent_path: None,
       agent_nickname: None,
-      agent_role: None,
+      agent_role: row.task_type,
       title: native_title(row.title),
       preview: None,
       path: self.database_path()?,
@@ -210,12 +268,13 @@ impl OpenCodeSessionSource {
     let capabilities = OpenCodeCapabilities::detect(&connection)?;
     let session = load_session_row(&connection, capabilities, &header.id, self.flavor)?
       .ok_or_else(|| format!("no {} session found for `{}`", self.flavor.name(), header.id))?;
+    header.agent_role = session.task_type;
     header.title = native_title(session.title);
     header.preview = if header.title.is_none() {
       if self.v2_history(&connection, capabilities, &header.id)? {
         v2_preview(&connection, &header.id)?
       } else {
-        first_user_preview(&connection, &header.id, self.flavor.name())?
+        first_user_preview(&connection, capabilities, &header.id, self.flavor)?
       }
     } else {
       None
@@ -256,7 +315,7 @@ impl OpenCodeSessionSource {
         parent_session_id: row.parent_id,
         agent_path: None,
         agent_nickname: None,
-        agent_role: None,
+        agent_role: row.agent_role,
         title: row.title,
         preview: row.preview,
         path: database_path.to_path_buf(),
@@ -346,9 +405,9 @@ impl OpenCodeSessionSource {
       return load_v2_records(connection, capabilities, session, database_path, include_native);
     }
     let title = native_title(session.title.clone());
-    let messages = load_messages(&connection, &session.id, self.flavor.name())?;
+    let messages = load_messages(&connection, capabilities, &session.id, self.flavor)?;
     let preview = if title.is_none() {
-      first_user_preview_from_messages(&messages)
+      first_user_preview_from_messages(&messages, self.flavor.provider())
     } else {
       None
     };
@@ -358,7 +417,7 @@ impl OpenCodeSessionSource {
       parent_session_id: session.parent_id.clone(),
       agent_path: None,
       agent_nickname: None,
-      agent_role: None,
+      agent_role: session.task_type.clone(),
       title,
       preview,
       path: database_path,
@@ -370,7 +429,8 @@ impl OpenCodeSessionSource {
     let mut normalizer = match self.flavor {
       SessionDatabaseFlavor::OpenCode => OpenCodeNormalizer::new(session.id.clone()),
       SessionDatabaseFlavor::ZCode => OpenCodeNormalizer::with_provider(session.id.clone(), self.flavor.provider()),
-    };
+    }
+    .with_current_zcode_models(self.flavor.current_zcode_models(connection)?);
     let mut records = vec![NormalizedRecord {
       record_id: format!("session:{}", session.id),
       native: include_native
@@ -381,18 +441,20 @@ impl OpenCodeSessionSource {
     }];
     let mut timeline: Vec<_> = messages.into_iter().map(SessionTimelineRow::Message).collect();
     if matches!(self.flavor, SessionDatabaseFlavor::ZCode) && capabilities.has_session_entry {
-      timeline.extend(
-        load_session_entries(&connection, &session.id, self.flavor.name())?
-          .into_iter()
-          .map(SessionTimelineRow::Entry),
-      );
+      let entries = load_session_entries(&connection, &session.id, self.flavor.name())?
+        .into_iter()
+        .map(SessionTimelineRow::Entry)
+        .collect();
+      timeline = merge_zcode_entries(timeline, entries, SessionTimelineRow::time_created);
     }
-    timeline.sort_by(|left, right| {
-      left
-        .time_created()
-        .cmp(&right.time_created())
-        .then_with(|| left.id().cmp(right.id()))
-    });
+    if !matches!(self.flavor, SessionDatabaseFlavor::ZCode) {
+      timeline.sort_by(|left, right| {
+        left
+          .time_created()
+          .cmp(&right.time_created())
+          .then_with(|| left.id().cmp(right.id()))
+      });
+    }
     for row in timeline {
       match row {
         SessionTimelineRow::Message(message) => records.push(NormalizedRecord {
@@ -483,12 +545,7 @@ impl OpenCodeSessionSource {
         std::env::var_os("HOME"),
         std::env::var_os("USERPROFILE"),
       ),
-      SessionDatabaseFlavor::ZCode => resolve_zcode_database_path(
-        self.session_dir.clone(),
-        std::env::var_os("ZCODE_STORAGE_DIR"),
-        std::env::var_os("HOME"),
-        std::env::var_os("USERPROFILE"),
-      ),
+      SessionDatabaseFlavor::ZCode => zcode_path::resolve(self.session_dir.clone()),
     }
   }
 }
@@ -522,6 +579,7 @@ struct SessionCatalogRow {
   preview: Option<String>,
   time_created: Option<i64>,
   time_updated: Option<i64>,
+  agent_role: Option<String>,
 }
 
 fn list_session_catalog(
@@ -575,10 +633,11 @@ fn read_session_catalog_table(
   };
   let mut statement = connection
     .prepare(&format!(
-      "select {}
+      "select {}, {}
        from {table} {condition}
        order by time_created desc, id desc",
-      capabilities.session_catalog_projection()
+      capabilities.session_catalog_projection(),
+      flavor.task_type_projection(capabilities)
     ))
     .map_err(|err| format!("failed to prepare {source_name} session query: {err}"))?;
   let rows = statement
@@ -591,6 +650,7 @@ fn read_session_catalog_table(
         preview: None,
         time_created: row.get(4)?,
         time_updated: row.get(5)?,
+        agent_role: row.get(6)?,
       })
     })
     .map_err(|err| format!("failed to query {source_name} sessions: {err}"))?;
@@ -617,7 +677,7 @@ fn catalog_header(row: SessionCatalogRow, path: &Path) -> SessionHeader {
     parent_session_id: row.parent_id,
     agent_path: None,
     agent_nickname: None,
-    agent_role: None,
+    agent_role: row.agent_role,
     title: row.title,
     preview: row.preview,
     path: path.to_path_buf(),
@@ -662,35 +722,6 @@ fn resolve_database_path(
     Some(path) => Ok(data_dir.join(path)),
     None => Ok(data_dir.join("opencode.db")),
   }
-}
-
-fn resolve_zcode_database_path(
-  explicit: Option<PathBuf>,
-  storage_dir: Option<OsString>,
-  home: Option<OsString>,
-  user_profile: Option<OsString>,
-) -> Result<PathBuf, String> {
-  if let Some(path) = explicit {
-    if !path.is_dir() {
-      return Ok(path);
-    }
-    let direct = path.join("db.sqlite");
-    let nested = path.join("cli").join("db").join("db.sqlite");
-    return Ok(if direct.exists() || !nested.exists() {
-      direct
-    } else {
-      nested
-    });
-  }
-
-  let storage_dir = non_empty(storage_dir).map(PathBuf::from).or_else(|| {
-    non_empty(home)
-      .or_else(|| non_empty(user_profile))
-      .map(|home| PathBuf::from(home).join(".zcode"))
-  });
-  storage_dir
-    .map(|root| root.join("cli").join("db").join("db.sqlite"))
-    .ok_or_else(|| "set ZCODE_STORAGE_DIR, HOME, USERPROFILE, or --session-dir to locate zcode sessions".to_string())
 }
 
 fn non_empty(value: Option<OsString>) -> Option<OsString> {
@@ -762,8 +793,9 @@ fn load_session_row_table(
   connection
     .query_row(
       &format!(
-        "select {} from {table} where id = ?1{condition}",
-        capabilities.session_projection()
+        "select {}, {} from {table} where id = ?1{condition}",
+        capabilities.session_projection(),
+        flavor.task_type_projection(capabilities)
       ),
       params![session_id],
       read_session_row,
@@ -782,18 +814,27 @@ fn read_session_row(row: &Row<'_>) -> rusqlite::Result<OpenCodeSessionRow> {
     model: parse_optional_model(model),
     time_created: row.get(5)?,
     time_updated: row.get(6)?,
+    task_type: row.get(7)?,
   })
 }
 
-fn first_user_preview(connection: &Connection, session_id: &str, source_name: &str) -> Result<Option<String>, String> {
+fn first_user_preview(
+  connection: &Connection,
+  capabilities: OpenCodeCapabilities,
+  session_id: &str,
+  flavor: SessionDatabaseFlavor,
+) -> Result<Option<String>, String> {
+  let source_name = flavor.name();
   let mut statement = connection
-    .prepare(
+    .prepare(&format!(
       "select message.data, part.data
        from message
        join part on part.message_id = message.id and part.session_id = message.session_id
        where message.session_id = ?1
-       order by message.time_created asc, message.id asc, part.time_created asc, part.id asc",
-    )
+       order by {}, {}",
+      flavor.message_order(capabilities),
+      flavor.part_order(capabilities)
+    ))
     .map_err(|err| format!("failed to prepare {source_name} preview query for `{session_id}`: {err}"))?;
   let rows = statement
     .query_map(params![session_id], |row| {
@@ -807,7 +848,7 @@ fn first_user_preview(connection: &Connection, session_id: &str, source_name: &s
     let Ok(message) = serde_json::from_str::<MessageData>(&message) else {
       continue;
     };
-    if !matches!(message.item(), MessageItem::User(_)) {
+    if !visible_user_message(&message, flavor.provider()) {
       continue;
     }
     let Ok(part) = serde_json::from_str::<PartData>(&part) else {
@@ -826,9 +867,25 @@ fn first_user_preview(connection: &Connection, session_id: &str, source_name: &s
   Ok(None)
 }
 
-fn first_user_preview_from_messages(messages: &[OpenCodeMessageRow]) -> Option<String> {
+fn visible_user_message(message: &MessageData, provider: Provider) -> bool {
+  (matches!(message.item(), MessageItem::User(_))
+    || (provider == Provider::ZCode && message.native()["role"] == "user"))
+    && (provider != Provider::ZCode
+      || (message
+        .native()
+        .pointer("/semantics/uiVisibility")
+        .and_then(Value::as_str)
+        != Some("hidden")
+        && message
+          .native()
+          .pointer("/semantics/transcriptVisibility")
+          .and_then(Value::as_str)
+          != Some("hidden")))
+}
+
+fn first_user_preview_from_messages(messages: &[OpenCodeMessageRow], provider: Provider) -> Option<String> {
   messages.iter().find_map(|message| {
-    if !matches!(message.data.item(), MessageItem::User(_)) {
+    if !visible_user_message(&message.data, provider) {
       return None;
     }
     message.parts.iter().find_map(|part| {
@@ -844,16 +901,19 @@ fn first_user_preview_from_messages(messages: &[OpenCodeMessageRow]) -> Option<S
 
 fn load_messages(
   connection: &Connection,
+  capabilities: OpenCodeCapabilities,
   session_id: &str,
-  source_name: &str,
+  flavor: SessionDatabaseFlavor,
 ) -> Result<Vec<OpenCodeMessageRow>, String> {
+  let source_name = flavor.name();
   let mut statement = connection
-    .prepare(
+    .prepare(&format!(
       "select id, time_created, data
        from message
        where session_id = ?1
-       order by time_created asc, id asc",
-    )
+       order by {}",
+      flavor.message_order(capabilities)
+    ))
     .map_err(|err| format!("failed to prepare {source_name} message query: {err}"))?;
   let rows = statement
     .query_map(params![session_id], |row| {
@@ -867,7 +927,7 @@ fn load_messages(
     let (id, time_created, data) = row.map_err(|err| format!("failed to read {source_name} message row: {err}"))?;
     let data: MessageData =
       serde_json::from_str(&data).map_err(|err| format!("invalid {source_name} message `{id}`: {err}"))?;
-    let parts = load_parts(connection, session_id, &id, source_name)?;
+    let parts = load_parts(connection, capabilities, session_id, &id, flavor)?;
     messages.push(OpenCodeMessageRow {
       id,
       time_created,
@@ -880,17 +940,20 @@ fn load_messages(
 
 fn load_parts(
   connection: &Connection,
+  capabilities: OpenCodeCapabilities,
   session_id: &str,
   message_id: &str,
-  source_name: &str,
+  flavor: SessionDatabaseFlavor,
 ) -> Result<Vec<OpenCodePartRow>, String> {
+  let source_name = flavor.name();
   let mut statement = connection
-    .prepare(
+    .prepare(&format!(
       "select id, time_created, data
        from part
        where session_id = ?1 and message_id = ?2
-       order by time_created asc, id asc",
-    )
+       order by {}",
+      flavor.part_order(capabilities)
+    ))
     .map_err(|err| format!("failed to prepare {source_name} part query: {err}"))?;
   let rows = statement
     .query_map(params![session_id, message_id], |row| {
@@ -919,7 +982,7 @@ fn load_session_entries(
       "select id, type, time_created, data
        from session_entry
        where session_id = ?1
-       order by time_created asc, id asc",
+       order by time_created asc, rowid asc",
     )
     .map_err(|err| format!("failed to prepare {source_name} session-entry query: {err}"))?;
   let rows = statement
@@ -1580,7 +1643,8 @@ mod tests {
     let connection = Connection::open_in_memory().expect("database should open");
     connection
       .execute_batch(
-        "create table message (
+        "create table session (id text primary key, parent_id text, directory text, time_created integer, time_updated integer);
+         create table message (
            id text primary key,
            session_id text not null,
            time_created integer,
@@ -1621,7 +1685,9 @@ mod tests {
       )
       .expect("part fixture should insert");
 
-    let messages = load_messages(&connection, "ses_1", "opencode").expect("unknown payloads should remain loadable");
+    let capabilities = OpenCodeCapabilities::detect(&connection).unwrap();
+    let messages = load_messages(&connection, capabilities, "ses_1", SessionDatabaseFlavor::OpenCode)
+      .expect("unknown payloads should remain loadable");
     assert_eq!(messages.len(), 1);
     assert!(matches!(
       messages[0].data.item(),
