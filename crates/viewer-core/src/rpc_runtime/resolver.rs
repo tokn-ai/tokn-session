@@ -11,6 +11,7 @@ pub(super) struct RuntimeResolver {
   pub profiles: Arc<RpcProfileStore>,
   pub transient_profiles: Arc<Mutex<BTreeMap<String, RpcResolvedProfile>>>,
   pub discovery_environment: Arc<Mutex<Option<discovery::DiscoveryEnvironment>>>,
+  pub tool_store: Option<tokn_session_tools::ToolStore>,
 }
 
 impl RuntimeResolver {
@@ -40,7 +41,7 @@ impl RuntimeResolver {
           .unwrap_or_else(|error| error.into_inner())
           .clone()
           .unwrap_or_else(discovery::DiscoveryEnvironment::current);
-        let profile = discovery::builtin_profile(provider, &canonical_cwd, &environment)?;
+        let profile = discovery::builtin_profile(provider, &canonical_cwd, &environment, self.tool_store.as_ref())?;
         self.pin_builtin_profile(profile.clone())?;
         profile
       }

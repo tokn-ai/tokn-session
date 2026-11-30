@@ -17,6 +17,11 @@ a root session with its children. Unknown provider records remain visible in
 normalized output. `create` and `append` use a configurable executor for
 supported providers; run `tokn-session --help` for command options.
 
+Use `tokn-session tools list` to see the default launcher and each bundled,
+Tokn-installed and external copy. `tools install <tool>` installs a separate
+host copy. `tools update <tool>` and `tools remove <tool>` act on that copy.
+See [Host tools](../tools/README.md) for discovery order and additional tools.
+
 Codex uses the local executable without requiring an executor configuration:
 
 ```sh
@@ -34,8 +39,8 @@ include piped context. Codex `append` sends the supplied prompt through stdin.
 Both stream native JSONL. A custom executor template with `{prompt}` controls its
 own arguments and stdin.
 
-For ZCode, configure a native CLI executor with `--executor` or
-`TOKN_SESSION_ZCODE_EXECUTOR`. Use the same working directory and storage for
+For ZCode, use the discovered executable or select a launcher with
+`--executor` or `TOKN_SESSION_ZCODE_EXECUTOR`. Use the same working directory and storage for
 both calls. ZCode emits its native JSON event stream for ordinary prompts.
 
 ```sh

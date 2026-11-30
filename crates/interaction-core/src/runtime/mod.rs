@@ -61,6 +61,28 @@ impl From<&str> for HistoryActivationError {
   }
 }
 
+pub struct RuntimeOpenError {
+  pub message: String,
+  pub cleanup_confirmed: bool,
+}
+
+impl RuntimeOpenError {
+  /// Failed before launch. The message must be safe to return to the caller.
+  pub fn not_started(message: impl Into<String>) -> Self {
+    Self {
+      message: message.into(),
+      cleanup_confirmed: true,
+    }
+  }
+
+  pub fn unconfirmed(message: impl Into<String>) -> Self {
+    Self {
+      message: message.into(),
+      cleanup_confirmed: false,
+    }
+  }
+}
+
 /// A concrete provider adapter plus its explicit native-session activation.
 /// Generic state inspection must never invoke `bind_native` implicitly.
 pub trait RuntimeHandle: Send + Sync + 'static {
@@ -125,6 +147,22 @@ pub trait RuntimeHost: Send + Sync + 'static {
     profile: &'a Self::Profile,
   ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, String>> {
     self.open(runtime_id, profile)
+  }
+  /// Hosts may report a proven pre-launch refusal or a confirmed cleanup.
+  fn open_with_cleanup<'a>(
+    &'a self,
+    runtime_id: &'a str,
+    profile: &'a Self::Profile,
+    metadata_only: bool,
+  ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, RuntimeOpenError>> {
+    Box::pin(async move {
+      let result = if metadata_only {
+        self.open_metadata(runtime_id, profile).await
+      } else {
+        self.open(runtime_id, profile).await
+      };
+      result.map_err(RuntimeOpenError::unconfirmed)
+    })
   }
   fn redact_error(&self, error: &str, profile: &Self::Profile) -> String;
 }
@@ -542,11 +580,15 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     tokio::task::spawn_blocking(move || manager.0.host.resolve_profile(&profile_id, revision).map(|_| ()))
       .await
       .map_err(|_| "Could not recheck runtime configuration")??;
-    let handle = match self.0.host.open(&runtime_id, &resolved).await {
+    let handle = match self.0.host.open_with_cleanup(&runtime_id, &resolved, false).await {
       Ok(handle) => handle,
       Err(error) => {
-        let reason = self.0.host.redact_error(&error, &resolved);
-        if self.0.host.describe(&resolved).ownership == Ownership::Managed {
+        let reason = if error.cleanup_confirmed {
+          error.message
+        } else {
+          self.0.host.redact_error(&error.message, &resolved)
+        };
+        if self.0.host.describe(&resolved).ownership == Ownership::Managed && !error.cleanup_confirmed {
           // Launch errors do not currently prove whether a child was spawned
           // and reaped. Reserve ownership rather than risk a second process.
           self.retain_unconfirmed_start(None, lease, &resolved);

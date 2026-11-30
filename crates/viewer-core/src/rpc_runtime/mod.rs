@@ -19,6 +19,8 @@ use tokio::sync::broadcast;
 use tokn_interaction_core::runtime as core_runtime;
 use tokn_interaction_core::*;
 
+pub use discovery::tool_id;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RpcStartRuntimeRequest {
@@ -93,6 +95,7 @@ struct Inner {
 struct Host {
   resolver: resolver::RuntimeResolver,
   codex_human_command_reviewer: Option<crate::CodexHumanCommandReviewer>,
+  uncertain_tool_leases: Arc<Mutex<Vec<Arc<tokn_session_tools::ToolLease>>>>,
 }
 
 impl RpcRuntimeManager {
@@ -196,13 +199,27 @@ impl RpcRuntimeManager {
 
   #[cfg(test)]
   pub(crate) fn new(path: Option<PathBuf>, interactions: InteractionService) -> Self {
-    Self::new_with_codex_human_command_reviewer(path, interactions, None)
+    Self::new_with_tool_store(path, interactions, None, None)
   }
 
   pub(crate) fn new_with_codex_human_command_reviewer(
     path: Option<PathBuf>,
     interactions: InteractionService,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
+  ) -> Self {
+    Self::new_with_tool_store(
+      path,
+      interactions,
+      reviewer,
+      tokn_session_tools::ToolStore::for_host().ok(),
+    )
+  }
+
+  fn new_with_tool_store(
+    path: Option<PathBuf>,
+    interactions: InteractionService,
+    reviewer: Option<crate::CodexHumanCommandReviewer>,
+    tool_store: Option<tokn_session_tools::ToolStore>,
   ) -> Self {
     let parent = path.as_ref().and_then(|path| path.parent());
     let lease_directory = parent.map(|path| path.join("rpc-leases"));
@@ -212,10 +229,12 @@ impl RpcRuntimeManager {
       profiles,
       transient_profiles: Arc::new(Mutex::new(BTreeMap::new())),
       discovery_environment: Arc::new(Mutex::new(None)),
+      tool_store,
     };
     let host = Host {
       resolver: resolver.clone(),
       codex_human_command_reviewer: reviewer,
+      uncertain_tool_leases: Arc::new(Mutex::new(Vec::new())),
     };
     Self(Arc::new(Inner {
       resolver,

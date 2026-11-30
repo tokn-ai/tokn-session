@@ -15,18 +15,24 @@ use tokn_qoder_adapter::{LaunchOptions, QoderAdapter};
 use tokn_session_qoder::QoderSessionSource;
 
 pub(super) fn run(request: PrintSessionRequest) -> Result<(), String> {
-  let executor = request
-    .executor
-    .or_else(|| executor_from_env(request.source))
-    .ok_or_else(|| executor_required_error(request.source))?;
-  let mut argv = split_command_line(&executor)?;
-  if argv.is_empty() {
-    return Err("Qoder executor cannot be empty".into());
-  }
-  if argv.iter().any(|argument| argument.contains("{prompt}")) {
+  let store = tokn_session_tools::ToolStore::for_host()?;
+  let tool = tokn_session_tools::ToolId::Qoder;
+  let executor = request.executor.or_else(|| executor_from_env(request.source));
+  let mut argv = Vec::new();
+  let executable = if let Some(executor) = executor {
+    argv = split_command_line(&executor)?;
+    if argv.is_empty() {
+      return Err("Qoder executor cannot be empty".into());
+    }
+    PathBuf::from(argv.remove(0))
+  } else {
+    tokn_session_tools::launch_path(tool, &store, tokn_session_tools::bundled_tool_dir().as_deref())?
+      .ok_or_else(|| executor_required_error(request.source))?
+  };
+  if executable.to_string_lossy().contains("{prompt}") || argv.iter().any(|argument| argument.contains("{prompt}")) {
     return Err("Qoder ACP sends prompts over JSON-RPC; executor prompt placeholders are not supported".into());
   }
-  let executable = PathBuf::from(argv.remove(0));
+  let _lease = super::executor_lease(&store, tool, &executable, request.cwd.as_deref())?;
   let directory = request
     .cwd
     .unwrap_or(std::env::current_dir().map_err(|err| err.to_string())?)

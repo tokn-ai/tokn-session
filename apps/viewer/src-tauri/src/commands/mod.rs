@@ -33,4 +33,6 @@ pub(crate) mod sessions;
 #[cfg(desktop)]
 pub(crate) mod settings;
 #[cfg(desktop)]
+pub(crate) mod tools;
+#[cfg(desktop)]
 pub(crate) mod translation;

@@ -9,6 +9,7 @@ use std::{
 use tokn_interaction_core::Provider;
 use tokn_session_storage::{read_private_json, update_private_json};
 
+pub(crate) const PROFILE_FILE: &str = "rpc-runtimes.json";
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_PROFILES: usize = 32;
@@ -273,6 +274,26 @@ pub struct RpcProfileStore {
 }
 
 impl RpcProfileStore {
+  /// Inspect configured executable paths for the local software inventory.
+  /// This works before the index or any runtime has started.
+  pub fn local_executables() -> Result<Vec<(tokn_session_tools::ToolId, PathBuf)>, String> {
+    let path = tokn_session_storage::SessionPaths::discover()?
+      .viewer_dir()
+      .join(PROFILE_FILE);
+    let profiles = Self::configured(Some(path)).snapshot()?.profiles;
+    Ok(
+      profiles
+        .into_iter()
+        .filter_map(|profile| {
+          Some((
+            crate::rpc_runtime::tool_id(profile.provider),
+            profile.executable?.into(),
+          ))
+        })
+        .collect(),
+    )
+  }
+
   /// Bind a storage location without reading it. Operations retry inspection on
   /// every access, so an operator can repair invalid files without restarting.
   pub fn configured(path: Option<PathBuf>) -> Self {

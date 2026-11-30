@@ -30,7 +30,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - The CLI binary is `tokn-session`.
 - Commands are top-level. Do not reintroduce a `sessions` namespace.
 - Historical sources today are `pi`, `codex`, `opencode`, `zcode`, `workbuddy`, and `dsh`.
-- Current implemented commands are `list`, `show`, `browse`, `create`, and `append`.
+- Current implemented commands are `list`, `show`, `browse`, `create`, `append`, and `tools`.
 - `attach` is a future CLI command.
 - Provider-native events are normalized for display first; exact round-trip preservation is not a current goal.
 - Unknown events should stay visible enough to discover new provider shapes.
@@ -48,6 +48,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/workbuddy-protocol`: tolerant, lossless wire types for persisted WorkBuddy session JSONL.
 - `crates/dsh-protocol`: tolerant, lossless wire types for persisted DeepSeek Harness session logs.
 - `crates/dsh`: read-only DSH JSONL/Zstandard session discovery and normalization.
+- `crates/tools`: host executable inventory and private tool installations.
 - `crates/client`: source dispatch and public client API.
 - `crates/cli`: argument parsing and terminal rendering.
 - `crates/pi`: Pi JSONL session source and normalization.

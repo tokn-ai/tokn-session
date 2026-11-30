@@ -15,18 +15,90 @@ use crate::{
 };
 use std::{
   path::{Path, PathBuf},
-  sync::Arc,
+  sync::{Arc, Mutex},
   time::Duration,
 };
 use tokn_interaction_core::runtime_plan::{
   RuntimeConfigurationIdentity, RuntimePlan, RuntimeReuseScope, RuntimeStrategy,
 };
 use tokn_interaction_core::{Provider, managed_sessions as shared};
+use tokn_pi_adapter::managed::{PiLaunchConfiguration, PiLaunchSource};
+use tokn_session_tools::{ToolId, ToolStore, discovery::launch_path_with_environment};
 
 #[derive(Clone)]
 pub(crate) struct ManagedSessions {
   manager: shared::ManagedSessions,
-  executable: Option<PathBuf>,
+  launch: Option<Arc<ViewerPiLaunchSource>>,
+}
+
+struct ViewerPiLaunchSource {
+  configured: Option<PathBuf>,
+  store: Option<ToolStore>,
+  bundled: Option<PathBuf>,
+  uncertain_leases: Mutex<Vec<Arc<dyn Send + Sync>>>,
+}
+
+impl ViewerPiLaunchSource {
+  fn executable(&self) -> Result<PathBuf, String> {
+    launch_path_with_environment(
+      ToolId::Pi,
+      self.store.as_ref(),
+      self.bundled.as_deref(),
+      self.configured.as_deref().map(Path::as_os_str),
+      std::env::var_os("PATH").as_deref(),
+      &[],
+    )?
+    .ok_or_else(|| "Pi is unavailable. Install it in Tools or set TOKN_SESSION_PI_EXECUTABLE.".to_owned())
+  }
+
+  fn plan(cwd: &Path, executable: &Path) -> Result<RuntimePlan, String> {
+    let canonical = std::fs::canonicalize(cwd).map_err(|_| "The project folder is unavailable")?;
+    if !canonical.is_dir() {
+      return Err("The project folder is unavailable".into());
+    }
+    let plan = RuntimePlan {
+      provider: Provider::Pi,
+      configuration: RuntimeConfigurationIdentity {
+        id: crate::rpc_runtime::discovery::executable_configuration_id(Provider::Pi, &canonical, executable)?,
+        revision: 0,
+      },
+      ownership: tokn_interaction_core::Ownership::Managed,
+      reuse_scope: RuntimeReuseScope::Session,
+      strategy: RuntimeStrategy::SessionWorker,
+      working_directory: cwd.to_owned(),
+    };
+    plan.validate()?;
+    Ok(plan)
+  }
+}
+
+impl PiLaunchSource for ViewerPiLaunchSource {
+  fn resolve(&self, cwd: &Path, expected_plan_id: Option<&str>) -> Result<PiLaunchConfiguration, String> {
+    let executable = self.executable()?;
+    let lease = self
+      .store
+      .as_ref()
+      .map(|store| store.acquire(ToolId::Pi, &executable))
+      .transpose()?
+      .flatten();
+    if let Some(expected) = expected_plan_id
+      && Self::plan(cwd, &executable)?.plan_id()? != expected
+    {
+      return Err("The Pi runtime changed. Refresh the runtime or model choice before sending.".into());
+    }
+    Ok(PiLaunchConfiguration {
+      executable,
+      lease: lease.map(|lease| Arc::new(lease) as Arc<dyn Send + Sync>),
+    })
+  }
+
+  fn retain_uncertain(&self, lease: Arc<dyn Send + Sync>) {
+    self
+      .uncertain_leases
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .push(lease);
+  }
 }
 
 struct ViewerHost;
@@ -69,25 +141,24 @@ impl ManagedSessions {
     state_path: Option<PathBuf>,
     ownership: SessionOwnership,
   ) -> Result<Self, String> {
-    let executable = std::env::var_os("TOKN_SESSION_PI_EXECUTABLE")
-      .map(PathBuf::from)
-      .unwrap_or_else(|| "pi".into());
-    Self::with_configuration(state_path, executable, ownership)
+    Self::with_configuration(
+      state_path,
+      ViewerPiLaunchSource {
+        configured: std::env::var_os("TOKN_SESSION_PI_EXECUTABLE").map(PathBuf::from),
+        store: ToolStore::for_host().ok(),
+        bundled: tokn_session_tools::bundled_tool_dir(),
+        uncertain_leases: Mutex::default(),
+      },
+      ownership,
+    )
   }
 
   fn with_configuration(
     state_path: Option<PathBuf>,
-    executable: PathBuf,
+    launch: ViewerPiLaunchSource,
     ownership: SessionOwnership,
   ) -> Result<Self, String> {
-    // Resolve once for the lifetime of this driver, so its advertised plan and
-    // the executable used by the preserved worker are the same configuration.
-    let resolved = crate::rpc_runtime::discovery::resolve_executable(
-      Some(executable.as_os_str()),
-      std::env::var_os("PATH").as_deref(),
-      "pi",
-    )
-    .ok();
+    let launch = Arc::new(launch);
     let manager = shared::ManagedSessions::new(
       shared::ManagedSessionConfiguration {
         state_path,
@@ -95,42 +166,25 @@ impl ManagedSessions {
         legacy_provider: Some(Provider::Pi),
         lease_prefix: "managed-pi".into(),
       },
-      Arc::new(tokn_pi_adapter::managed::PiSessionDriver::new(
-        resolved.clone().unwrap_or(executable),
+      Arc::new(tokn_pi_adapter::managed::PiSessionDriver::with_launch_source(
+        launch.clone(),
       )),
       Arc::new(ViewerHost),
       ownership,
     )?;
     Ok(Self {
       manager,
-      executable: resolved,
+      launch: Some(launch),
     })
   }
 
   pub(crate) fn runtime_plan(&self, cwd: &Path) -> Result<RuntimePlan, String> {
     self.manager.available()?;
-    let executable = self
-      .executable
+    let launch = self
+      .launch
       .as_ref()
-      .ok_or("Pi is unavailable. Install it or set TOKN_SESSION_PI_EXECUTABLE, then restart local sessions.")?;
-    crate::rpc_runtime::discovery::resolve_executable(Some(executable.as_os_str()), None, "pi")?;
-    let canonical = std::fs::canonicalize(cwd).map_err(|_| "The project folder is unavailable")?;
-    if !canonical.is_dir() {
-      return Err("The project folder is unavailable".into());
-    }
-    let plan = RuntimePlan {
-      provider: Provider::Pi,
-      configuration: RuntimeConfigurationIdentity {
-        id: crate::rpc_runtime::discovery::executable_configuration_id(Provider::Pi, &canonical, executable)?,
-        revision: 0,
-      },
-      ownership: tokn_interaction_core::Ownership::Managed,
-      reuse_scope: RuntimeReuseScope::Session,
-      strategy: RuntimeStrategy::SessionWorker,
-      working_directory: cwd.to_owned(),
-    };
-    plan.validate()?;
-    Ok(plan)
+      .ok_or("Pi is unavailable. Install it in Tools or set TOKN_SESSION_PI_EXECUTABLE.")?;
+    ViewerPiLaunchSource::plan(cwd, &launch.executable()?)
   }
 
   #[cfg(test)]
@@ -141,13 +195,22 @@ impl ManagedSessions {
         .and_then(|path| path.parent())
         .map(|parent| parent.join("session-leases")),
     )?;
-    Self::with_configuration(state_path, executable, ownership)
+    Self::with_configuration(
+      state_path,
+      ViewerPiLaunchSource {
+        configured: Some(executable),
+        store: None,
+        bundled: None,
+        uncertain_leases: Mutex::default(),
+      },
+      ownership,
+    )
   }
 
   pub(crate) fn disabled(message: String) -> Self {
     Self {
       manager: shared::ManagedSessions::disabled(message, Provider::Pi),
-      executable: None,
+      launch: None,
     }
   }
 

@@ -143,7 +143,9 @@ impl SessionSupervisor {
     )
     .unwrap_or_else(ManagedSessions::disabled);
     let runtimes = RpcRuntimeManager::new_with_codex_human_command_reviewer(
-      directory.as_ref().map(|path| path.join("rpc-runtimes.json")),
+      directory
+        .as_ref()
+        .map(|path| path.join(crate::rpc_profiles::PROFILE_FILE)),
       interactions,
       reviewer,
     )
