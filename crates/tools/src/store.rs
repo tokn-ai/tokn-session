@@ -118,9 +118,15 @@ impl ToolStore {
     if !Self::supports(tool) {
       return Err("There is no managed installation recipe for this tool on this host".into());
     }
-    let directory = self.prepare_tool_directory(tool)?;
+    let directory = if expected.is_some() {
+      self
+        .existing_tool_directory(tool)?
+        .ok_or("This tool is not installed by Tokn")?
+    } else {
+      self.prepare_tool_directory(tool)?
+    };
     let _mutation = mutation_lock(&directory)?;
-    require_generation(&directory, expected)?;
+    require_generation(&directory, tool, expected)?;
     prune_retired(&directory, tool, expected);
 
     let stage = Arc::new(new_stage(&directory)?);
@@ -137,7 +143,7 @@ impl ToolStore {
       .existing_tool_directory(tool)?
       .ok_or("This tool is not installed by Tokn")?;
     let _mutation = mutation_lock(&directory)?;
-    require_generation(&directory, Some(generation))?;
+    require_generation(&directory, tool, Some(generation))?;
     write_current(&directory, None)?;
     prune_retired(&directory, tool, None);
     Ok(())
@@ -335,11 +341,11 @@ fn write_current(directory: &Path, generation: Option<&str>) -> Result<(), Strin
   .map_err(|_| "Could not publish the managed tool selection".into())
 }
 
-fn require_generation(directory: &Path, expected: Option<&str>) -> Result<(), String> {
+fn require_generation(directory: &Path, tool: ToolId, expected: Option<&str>) -> Result<(), String> {
   let current = read_current(directory)?;
   match (current.as_deref(), expected) {
     (None, None) => Ok(()),
-    (Some(current), Some(expected)) if current == expected => Ok(()),
+    (Some(current), Some(expected)) if current == expected => read_manifest(directory, tool, current).map(|_| ()),
     (Some(_), None) => Err("This tool is already installed by Tokn; use Update".into()),
     _ => Err("The managed tool changed; refresh the installation list and retry".into()),
   }

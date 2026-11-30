@@ -80,6 +80,8 @@ pub struct ToolEntry {
   pub id: String,
   pub name: String,
   pub installable: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub issue: Option<String>,
   pub copies: Vec<ToolCopy>,
 }
 
@@ -148,7 +150,7 @@ pub fn host_inventory(configured: &[(ToolId, PathBuf)]) -> Result<ToolInventory,
     &ToolStore::new(paths.tools_dir()),
     bundled_tool_dir().as_deref(),
     configured,
-  )?;
+  );
   external::append(&paths.root().join("external-tools.json"), &mut inventory)?;
   Ok(inventory)
 }

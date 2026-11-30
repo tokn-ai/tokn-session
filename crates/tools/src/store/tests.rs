@@ -9,7 +9,7 @@ fn fixture() -> (tempfile::TempDir, ToolStore) {
 fn install_fixture(store: &ToolStore, tool: ToolId, expected: Option<&str>, version: &str) -> InstalledTool {
   let directory = store.prepare_tool_directory(tool).unwrap();
   let _mutation = mutation_lock(&directory).unwrap();
-  require_generation(&directory, expected).unwrap();
+  require_generation(&directory, tool, expected).unwrap();
   let stage = new_stage(&directory).unwrap();
   let executable = stage.path().join("fixture");
   fs::write(&executable, b"fixture executable").unwrap();
@@ -39,7 +39,7 @@ fn discovery_is_passive_and_only_exact_current_generations_can_be_removed() {
   assert!(!store.root.exists());
 
   let first = install_fixture(&store, ToolId::Codex, None, "1.0.0");
-  assert!(require_generation(&store.root.join("codex"), None).is_err());
+  assert!(require_generation(&store.root.join("codex"), ToolId::Codex, None).is_err());
   assert!(store.remove(ToolId::OpenCode, &first.generation).is_err());
   assert!(store.remove(ToolId::Codex, "../outside").is_err());
   assert_eq!(store.installed(ToolId::Codex).unwrap(), Some(first.clone()));
@@ -108,7 +108,7 @@ fn managed_update_and_removal_preserve_bundled_and_external_copies() {
       (Bundled, &bundled, None, managed.is_none()),
       (External, &external, None, false),
     ]);
-    let inventory = discover_tool(tool, &store, Some(&bundled_dir), &[], None, Some(&search_path)).unwrap();
+    let inventory = discover_tool(tool, &store, Some(&bundled_dir), &[], None, Some(&search_path));
     let actual: Vec<_> = inventory
       .copies
       .iter()
@@ -158,7 +158,7 @@ fn an_intact_receipt_keeps_a_damaged_copy_listed_and_repairable() {
     assert_eq!(copy.version, installed.version);
     assert_eq!(copy.generation, installed.generation);
     assert!(!copy.ready);
-    let entry = discover_tool(tool, &store, None, &[], None, None).unwrap();
+    let entry = discover_tool(tool, &store, None, &[], None, None);
     let managed = entry
       .copies
       .iter()
@@ -169,7 +169,7 @@ fn an_intact_receipt_keeps_a_damaged_copy_listed_and_repairable() {
     assert!(entry.copies.iter().all(|copy| !copy.selected));
     assert!(launch_path_with_environment(tool, Some(&store), None, None, None, &[]).is_err());
     assert!(store.acquire(tool, &installed.path).is_err());
-    assert!(discover(&store, None, &[]).unwrap().tools.iter().any(|entry| {
+    assert!(discover(&store, None, &[]).tools.iter().any(|entry| {
       entry.id == ToolId::OpenCode.as_str() && entry.copies.iter().any(|copy| copy.path == healthy.path && copy.ready)
     }));
   }
@@ -312,4 +312,38 @@ fn an_uninstall_reclaims_after_a_different_process_releases_its_lease() {
   result.unwrap();
   assert!(present_while_leased);
   assert!(!copy.path.exists());
+}
+
+#[tokio::test]
+async fn an_unreadable_receipt_blocks_its_mutations_but_keeps_other_copies_visible() {
+  let (temp, store) = fixture();
+  let tool = ToolId::Codex;
+  let installed = install_fixture(&store, tool, None, "1.0.0");
+  let receipt = installed.path.parent().unwrap().join("tool.json");
+  fs::write(&receipt, b"invalid receipt").unwrap();
+  let external = std::env::current_exe().unwrap();
+  let healthy = install_fixture(&store, ToolId::OpenCode, None, "2.0.0");
+
+  let inventory = crate::discover(&store, None, &[(tool, external.clone())]);
+  let codex = inventory.tools.iter().find(|entry| entry.id == tool.as_str()).unwrap();
+  assert!(codex.issue.is_some() && !codex.installable);
+  assert!(
+    codex
+      .copies
+      .iter()
+      .any(|copy| copy.path == external && copy.source == crate::ToolSource::External)
+  );
+  assert!(
+    inventory
+      .tools
+      .iter()
+      .any(|entry| entry.copies.iter().any(|copy| copy.path == healthy.path))
+  );
+  assert!(store.update(tool, &installed.generation).await.is_err());
+  assert!(store.remove(tool, &installed.generation).is_err());
+  assert!(installed.path.exists());
+  assert_eq!(
+    read_current(&temp.path().join("tools/codex")).unwrap(),
+    Some(installed.generation)
+  );
 }

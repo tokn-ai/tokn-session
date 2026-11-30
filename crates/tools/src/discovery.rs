@@ -8,11 +8,7 @@ use tokn_session_storage::{find_executable, find_executables};
 
 /// Inspect available copies. Configured profile paths are listed, while
 /// `selected` describes the default for automatic launch without a profile.
-pub fn discover(
-  store: &ToolStore,
-  bundled_dir: Option<&Path>,
-  configured: &[(ToolId, PathBuf)],
-) -> Result<ToolInventory, String> {
+pub fn discover(store: &ToolStore, bundled_dir: Option<&Path>, configured: &[(ToolId, PathBuf)]) -> ToolInventory {
   let search_path = std::env::var_os("PATH");
   let mut tools = Vec::new();
   for tool in ToolId::ALL.iter().copied() {
@@ -24,12 +20,12 @@ pub fn discover(
       configured,
       override_value.as_deref(),
       search_path.as_deref(),
-    )?);
+    ));
   }
-  Ok(ToolInventory {
+  ToolInventory {
     tools,
     ..Default::default()
-  })
+  }
 }
 
 pub(super) fn discover_tool(
@@ -39,7 +35,7 @@ pub(super) fn discover_tool(
   configured: &[(ToolId, PathBuf)],
   override_value: Option<&OsStr>,
   search_path: Option<&OsStr>,
-) -> Result<ToolEntry, String> {
+) -> ToolEntry {
   Candidates::read(
     tool,
     Some(store),
@@ -160,7 +156,7 @@ impl Candidates {
     )
   }
 
-  fn inventory(self, tool: ToolId, configured: &[(ToolId, PathBuf)]) -> Result<ToolEntry, String> {
+  fn inventory(self, tool: ToolId, configured: &[(ToolId, PathBuf)]) -> ToolEntry {
     // An explicit but invalid override blocks automatic launch. Other copies
     // can still be shown so the user can understand and repair that choice.
     let selected = self.preferred().ok().flatten().map(Path::to_owned);
@@ -188,7 +184,8 @@ impl Candidates {
         ));
       }
     };
-    if let Some(installed) = self.installed? {
+    let issue = self.installed.as_ref().err().cloned();
+    if let Ok(Some(installed)) = self.installed {
       add(
         installed.path,
         ToolSource::ToknInstalled,
@@ -211,12 +208,13 @@ impl Candidates {
     {
       add(path, ToolSource::External, None, None, true);
     }
-    Ok(ToolEntry {
+    ToolEntry {
       id: tool.as_str().to_owned(),
       name: tool.name().to_owned(),
-      installable: ToolStore::supports(tool),
+      installable: issue.is_none() && ToolStore::supports(tool),
+      issue,
       copies: copies.into_iter().map(|(_, copy)| copy).collect(),
-    })
+    }
   }
 }
 
@@ -264,7 +262,7 @@ mod tests {
     let path = std::env::join_paths([first, second, third]).unwrap();
     let candidates = Candidates::read(ToolId::Codex, None, None, None, Some(&path), &[]);
     assert_eq!(candidates.preferred().unwrap(), Some(selected.as_path()));
-    let entry = candidates.inventory(ToolId::Codex, &configured).unwrap();
+    let entry = candidates.inventory(ToolId::Codex, &configured);
     assert_eq!(entry.copies.len(), 3);
     assert!(entry.copies.iter().any(|copy| copy.path == launcher && !copy.selected));
     assert!(entry.copies.iter().any(|copy| copy.path == selected && copy.selected));
@@ -293,7 +291,7 @@ mod tests {
     assert_eq!(candidates.preferred().unwrap(), Some(external.as_path()));
     candidates.override_path = Some(Err("Override unavailable".into()));
     assert!(candidates.preferred().is_err());
-    let entry = candidates.inventory(ToolId::Codex, &[]).unwrap();
+    let entry = candidates.inventory(ToolId::Codex, &[]);
     assert_eq!(entry.copies.len(), 3);
     assert!(entry.copies.iter().all(|copy| !copy.selected));
     assert_eq!(entry.copies[0].version.as_deref(), Some("1.2.3"));

@@ -58,6 +58,7 @@ pub(super) fn append(path: &Path, inventory: &mut ToolInventory) -> Result<(), S
           id: declaration.id,
           name: declaration.name,
           installable: false,
+          issue: None,
           copies: Vec::new(),
         });
         inventory.tools.last_mut().unwrap()

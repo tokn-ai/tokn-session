@@ -68,6 +68,23 @@ it("groups all executable copies, identifies the default and lists remote MCP se
   expect(invoke.mock.calls).toEqual([["get_tool_inventory", undefined]]);
 });
 
+it("keeps other copies visible and other tools installable when one installation receipt is invalid", async () => {
+  const snapshot = inventory([external, bundled]);
+  const issue = "The installed Search receipt could not be validated.";
+  snapshot.tools[0].issue = issue;
+  snapshot.tools.push({ id: "formatter", name: "Formatter", installable: true, copies: [], issue: null });
+  const invoke = host(async (name) => { if (name === "get_tool_inventory") return snapshot; });
+  render(<ToolInventorySettings active />);
+  const search = within(await screen.findByRole("article", { name: "Search" }));
+  expect(search.getByRole("alert")).toHaveTextContent(issue);
+  expect(search.getByText(external.path)).toBeVisible();
+  expect(search.getByText(bundled.path)).toBeVisible();
+  expect(search.queryByRole("button", { name: "Install Search" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Install Formatter" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("install_tool", { request: { tool: "formatter" } }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Refresh tools" })).toBeEnabled());
+});
+
 it("installs next to an external copy, updates its generation and confirms removal of that exact copy", async () => {
   let copies = [external];
   const invoke = host(async (name) => {

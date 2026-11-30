@@ -715,6 +715,7 @@ export interface InventoryTool {
   name: string;
   installable: boolean;
   copies: ToolCopy[];
+  issue?: string | null;
 }
 
 export interface ToolInventory {

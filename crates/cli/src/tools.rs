@@ -44,7 +44,9 @@ impl ToolCommand {
       }
       for tool in inventory.tools {
         println!("{} ({})", tool.name, tool.id);
-        if tool.copies.is_empty() {
+        if let Some(issue) = tool.issue {
+          println!("  {issue}");
+        } else if tool.copies.is_empty() {
           println!("  No copies found");
         }
         for copy in tool.copies {

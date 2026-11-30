@@ -192,7 +192,7 @@ mod tests {
     .unwrap();
     symlink(&target, root.join("pi")).unwrap();
     let store = crate::ToolStore::new(dir.path().join("store"));
-    let inventory = crate::discover(&store, Some(&root), &[]).unwrap();
+    let inventory = crate::discover(&store, Some(&root), &[]);
     let pi = inventory.tools.iter().find(|entry| entry.id == "pi").unwrap();
     let copy = pi.copies.iter().find(|copy| copy.path == root.join("pi")).unwrap();
     assert_eq!(copy.source, crate::ToolSource::Bundled);

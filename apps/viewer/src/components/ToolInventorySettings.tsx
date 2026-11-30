@@ -61,12 +61,13 @@ function ToolGroup({ tool, disabled, change }: { tool: InventoryTool; disabled: 
       <h4 id={id}>{tool.name}</h4>
       {tool.copies.length > 1 && <span className="tool-inventory__count">{tool.copies.length} copies</span>}
       {!tool.installable && !installed && tool.copies.length > 0 && <span className="tool-inventory__count">Discovery only</span>}
-      {tool.installable && !installed && <button type="button" disabled={disabled} aria-label={`Install ${tool.name}`}
+      {tool.installable && !installed && !tool.issue && <button type="button" disabled={disabled} aria-label={`Install ${tool.name}`}
         onClick={() => change(`Installing ${tool.name}…`, () => installTool({ tool: tool.id }))}>Install</button>}
     </div>
+    {tool.issue && <p className="settings-page__error" role="alert">{tool.issue}</p>}
     {tool.copies.length ? <ul aria-label={`Copies of ${tool.name}`}>{tool.copies.map((copy) =>
       <CopyRow key={JSON.stringify([copy.source, copy.path])} tool={tool} copy={copy} disabled={disabled} change={change} />
-    )}</ul> : <p className="tool-inventory__note">{tool.installable ? "No copies found." : "No copies found. Installation through Tokn is unavailable."}</p>}
+    )}</ul> : !tool.issue && <p className="tool-inventory__note">{tool.installable ? "No copies found." : "No copies found. Installation through Tokn is unavailable."}</p>}
     {tool.copies.length > 0 && !tool.copies.some((copy) => copy.selected) && <p className="tool-inventory__note">No default copy selected.</p>}
   </article>;
 }

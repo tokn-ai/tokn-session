@@ -26,7 +26,8 @@ Discovery reads local files without starting agents.
 **Install** adds a separate copy even when an external or bundled copy already
 exists. The platform catalog provides native Codex and OpenCode releases and
 Pi and DSH npm installations on supported hosts. The npm recipes require Node.js
-and npm. Tokn checks the upstream artifact digest and the executable version
+and npm. After replacing the Node installation used by Pi or DSH, update its
+Tokn copy to rebuild its launcher with the current Node path. Tokn checks the upstream artifact digest and the executable version
 before activating a new generation under `~/.tokn/sessions/tools`. A failed
 update preserves the current generation. Running tools retain the generation
 they started with until their lease ends.

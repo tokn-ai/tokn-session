@@ -201,18 +201,7 @@ pub(super) async fn install(staging: &Path, recipe: Recipe) -> Result<StagedTool
     .map_err(|_| "Could not validate the installed npm package")??;
 
   let launcher = staging.join(recipe.command);
-  let node = node
-    .to_str()
-    .ok_or("The Node.js executable path is not valid Unicode")?;
-  let script = relative_script
-    .to_str()
-    .ok_or("The npm executable path is not valid Unicode")?;
-  let quoted = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-  let wrapper = format!(
-    "#!/bin/sh\nroot=${{0%/*}}\nexec {} \"$root\"/{} \"$@\"\n",
-    quoted(node),
-    quoted(script)
-  );
+  let wrapper = launcher_script(&node, &relative_script)?;
   fs::write(&launcher, wrapper).map_err(|_| "Could not write the managed npm launcher")?;
   super::archive::mark_executable(&launcher)?;
   File::open(&launcher)
@@ -224,6 +213,42 @@ pub(super) async fn install(staging: &Path, recipe: Recipe) -> Result<StagedTool
     version: metadata.version,
     artifact_digest: metadata.dist.integrity,
   })
+}
+
+fn launcher_script(node: &Path, script: &Path) -> Result<String, String> {
+  let node = node
+    .to_str()
+    .ok_or("The Node.js executable path is not valid Unicode")?;
+  let script = script.to_str().ok_or("The npm executable path is not valid Unicode")?;
+  let quoted = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+  let resolve = r#"#!/bin/sh
+launcher=$0
+case "$launcher" in
+  /*) ;;
+  *) launcher=./$launcher ;;
+esac
+hops=0
+while [ -L "$launcher" ]; do
+  if [ "$hops" -eq 40 ]; then
+    printf '%s\n' 'Too many symlinks in the managed npm launcher' >&2
+    exit 1
+  fi
+  hops=$((hops + 1))
+  # Preserve any trailing newlines in the link target.
+  target=$(command -p readlink -n "$launcher" && printf '.') || exit 1
+  target=${target%.}
+  case "$target" in
+    /*) launcher=$target ;;
+    *) launcher=${launcher%/*}/$target ;;
+  esac
+done
+root=${launcher%/*}
+"#;
+  Ok(format!(
+    "{resolve}exec {} \"$root\"/{} \"$@\"\n",
+    quoted(node),
+    quoted(script)
+  ))
 }
 
 fn validate_and_sync(staging: &Path) -> Result<(), String> {
@@ -281,5 +306,49 @@ mod tests {
     );
     assert!(entrypoint(&json!({"pi": "../outside"}), "pi").is_err());
     assert!(entrypoint(&json!({"another": "bin/pi.js"}), "pi").is_err());
+  }
+
+  #[cfg(any(target_os = "macos", target_os = "linux"))]
+  #[test]
+  fn npm_launcher_follows_an_external_link_chain_into_the_published_package() {
+    use std::{os::unix::fs::symlink, process::Command};
+
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join("staging");
+    let published = root.path().join("published package's folder");
+    let interpreter = root.path().join("node's executable");
+    let relative_script = Path::new("package/cli's folder/pi.js");
+    let script = staging.join(relative_script);
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(
+      &script,
+      "[ -f working-directory-marker ] || exit 1\nprintf '%s\\000' \"$@\"\n",
+    )
+    .unwrap();
+    fs::write(&interpreter, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
+    super::super::archive::mark_executable(&interpreter).unwrap();
+    let launcher = staging.join("pi");
+    fs::write(&launcher, launcher_script(&interpreter, relative_script).unwrap()).unwrap();
+    super::super::archive::mark_executable(&launcher).unwrap();
+    fs::rename(staging, &published).unwrap();
+
+    let outside = root.path().join("outside bin");
+    let links = root.path().join("intermediate bin");
+    fs::create_dir(&outside).unwrap();
+    fs::create_dir(&links).unwrap();
+    fs::write(root.path().join("working-directory-marker"), b"").unwrap();
+    symlink("../intermediate bin/first\n", outside.join("pi")).unwrap();
+    symlink(links.join("second"), links.join("first\n")).unwrap();
+    symlink("../published package's folder/pi", links.join("second")).unwrap();
+
+    let output = Command::new("/bin/sh")
+      .args(["-c", r#"exec "./outside bin/pi" "$@""#, "test"])
+      .current_dir(root.path())
+      .env_clear()
+      .args(["--", "", "a quoted ' value", "line one\nline two", "*"])
+      .output()
+      .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"--\0\0a quoted ' value\0line one\nline two\0*\0");
   }
 }
