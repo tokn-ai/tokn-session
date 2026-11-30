@@ -122,12 +122,12 @@ fn all_provider_catalogs_register_existing_launch_folders_without_body_reads() {
 
   for provider in ViewerProvider::ALL {
     let cwd = folder(root.path(), provider.as_str());
-    let session = header(
-      root.path(),
-      &format!("{}.jsonl", provider.as_str()),
-      provider.as_str(),
-      &cwd,
-    );
+    let source_name = if provider == ViewerProvider::Grok {
+      "updates.jsonl".into()
+    } else {
+      format!("{}.jsonl", provider.as_str())
+    };
+    let session = header(root.path(), &source_name, provider.as_str(), &cwd);
     repository.set(provider, vec![session], true);
     service.refresh_provider_catalog(provider).unwrap();
     let project = saved_folder(&service, &cwd);

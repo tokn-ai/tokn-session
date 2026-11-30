@@ -466,6 +466,7 @@ pub enum Provider {
   #[serde(rename = "zcode")]
   ZCode,
   Qoder,
+  Grok,
   #[serde(rename = "workbuddy")]
   WorkBuddy,
 }

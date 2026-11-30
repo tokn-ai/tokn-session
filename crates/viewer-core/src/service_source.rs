@@ -187,6 +187,13 @@ impl SessionReader {
         }
       }
     }
+    if self.snapshot.entry.provider == Provider::Grok {
+      for dependency in tokn_session_grok::storage_dependency_paths(path)? {
+        if dependency != *path {
+          version.extend(versions(&dependency, false));
+        }
+      }
+    }
     if self.snapshot.entry.provider == Provider::WorkBuddy {
       let database = tokn_session_workbuddy::WorkBuddySessionSource::new(Some(self.root.clone())).database_path()?;
       version.extend(versions(&database, true));
@@ -206,7 +213,7 @@ impl SessionReader {
     }
     if matches!(
       self.snapshot.entry.provider,
-      Provider::WorkBuddy | Provider::Dsh | Provider::Qoder
+      Provider::WorkBuddy | Provider::Dsh | Provider::Qoder | Provider::Grok
     ) {
       return self.poll_grouped_file(version);
     }
@@ -382,15 +389,18 @@ impl SessionReader {
   fn poll_grouped_file(&mut self, version: Vec<Option<FileVersion>>) -> Result<bool, String> {
     let entry = &self.snapshot.entry;
     let max_bytes = crate::service_protocol::MAX_MATERIALIZED_SOURCE_BYTES;
-    let loaded = match entry.provider {
-      Provider::WorkBuddy => tokn_session_workbuddy::WorkBuddySessionSource::new(Some(self.root.clone()))
-        .load_session_records_path(&entry.header.path, self.native, max_bytes)?,
-      Provider::Dsh => tokn_session_dsh::DshSessionSource::new(Some(self.root.clone()))
-        .load_session_records_path_with_id(&entry.header.path, &entry.header.id, self.native, max_bytes)?,
-      Provider::Qoder => tokn_session_qoder::QoderSessionSource::new(Some(self.root.clone()))
-        .load_session_records_path(&entry.header.path, self.native, max_bytes)?,
-      _ => unreachable!(),
-    };
+    let loaded =
+      match entry.provider {
+        Provider::WorkBuddy => tokn_session_workbuddy::WorkBuddySessionSource::new(Some(self.root.clone()))
+          .load_session_records_path(&entry.header.path, self.native, max_bytes)?,
+        Provider::Dsh => tokn_session_dsh::DshSessionSource::new(Some(self.root.clone()))
+          .load_session_records_path_with_id(&entry.header.path, &entry.header.id, self.native, max_bytes)?,
+        Provider::Qoder => tokn_session_qoder::QoderSessionSource::new(Some(self.root.clone()))
+          .load_session_records_path(&entry.header.path, self.native, max_bytes)?,
+        Provider::Grok => tokn_session_grok::GrokSessionSource::new(Some(self.root.clone()))
+          .load_session_records_path(&entry.header.path, self.native, max_bytes)?,
+        _ => unreachable!(),
+      };
     if loaded.reference.id != entry.header.id {
       return Err("Relay session identity changed; refresh the catalog".into());
     }

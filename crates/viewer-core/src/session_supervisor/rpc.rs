@@ -25,7 +25,7 @@ impl SessionSupervisor {
       if !binding.capabilities.supports(Operation::Message) {
         return Err(DeliveryError::not_sent("This runtime does not support message input"));
       }
-      let images_available = if target.input.provider == ViewerProvider::Qoder {
+      let images_available = if matches!(target.input.provider, ViewerProvider::Qoder | ViewerProvider::Grok) {
         binding.capabilities.image_input
       } else if inspect_images
         && matches!(
@@ -48,6 +48,8 @@ impl SessionSupervisor {
       return Ok(input::InputCapability {
         message: if provider == Provider::Qoder {
           "Connected through Qoder ACP. Send submits a prompt; Qoder controls how it is scheduled."
+        } else if provider == Provider::Grok {
+          "Connected through Grok Build ACP. Send submits a prompt to the bound session."
         } else if provider == Provider::ZCode {
           "Connected through ZCode. Send starts idle sessions or guides active work; guidance may become a follow-up. Queue waits for the current turn."
         } else {
@@ -64,7 +66,10 @@ impl SessionSupervisor {
       .map_err(DeliveryError::not_sent)?;
     Ok(input::InputCapability {
       message: "Send will connect the configured RPC runtime and resume this session.".into(),
-      images_available: matches!(target.input.provider, ViewerProvider::Codex | ViewerProvider::Qoder),
+      images_available: matches!(
+        target.input.provider,
+        ViewerProvider::Codex | ViewerProvider::Qoder | ViewerProvider::Grok
+      ),
     })
   }
 
@@ -123,9 +128,9 @@ impl SessionSupervisor {
         .await
     }
     .map_err(DeliveryError::not_sent)?;
-    if provider == Provider::Qoder && !images.is_empty() && !binding.capabilities.image_input {
+    if matches!(provider, Provider::Qoder | Provider::Grok) && !images.is_empty() && !binding.capabilities.image_input {
       return Err(DeliveryError::not_sent(
-        "This Qoder runtime did not advertise image input",
+        "This ACP runtime did not advertise image input",
       ));
     }
     let model = if let Some(selection) = &request.model_selection {

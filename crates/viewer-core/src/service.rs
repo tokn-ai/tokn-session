@@ -4112,6 +4112,9 @@ fn source_revision_for(provider: ViewerProvider, source_path: &Path) -> Option<S
       return None;
     }
   }
+  if provider == ViewerProvider::Grok {
+    paths = tokn_session_grok::storage_dependency_paths(source_path).ok()?;
+  }
   if provider == ViewerProvider::Codex
     && let Some(plain_path) = codex_plain_sibling(&primary_path)
   {
@@ -4125,9 +4128,15 @@ fn source_revision_for(provider: ViewerProvider, source_path: &Path) -> Option<S
     paths.push(wal.into());
   }
 
-  let primary = file_revision(&paths[0])?;
-  let mut files = vec![Some(primary)];
+  let primary = file_revision(&paths[0]);
+  if primary.is_none() && provider != ViewerProvider::Grok {
+    return None;
+  }
+  let mut files = vec![primary];
   files.extend(paths[1..].iter().map(|path| file_revision(path)));
+  if files.iter().all(Option::is_none) {
+    return None;
+  }
   Some(SourceRevision { paths, files })
 }
 
@@ -4157,6 +4166,7 @@ fn source_cursor(provider: ViewerProvider, source_path: &Path) -> Result<String,
     ViewerProvider::ZCode => "source-revision.zcode.v3",
     // Explicit native end-turn records now count as final replies.
     ViewerProvider::Qoder => "source-revision.qoder.v2",
+    ViewerProvider::Grok => "source-revision.grok.v1",
     ViewerProvider::WorkBuddy => "source-revision.workbuddy.v2",
     ViewerProvider::Dsh => "source-revision.dsh.v3",
     ViewerProvider::Codex => "source-revision.codex.v2",
@@ -4457,6 +4467,8 @@ fn session_summary_with_child_count(
     // ZCode's parent link can denote independent task lineage. Keep that tree
     // relationship while exposing live-control ownership from its native kind.
     !input::zcode_is_directly_controllable(&header)
+  } else if provider == ViewerProvider::Grok {
+    !tokn_session_grok::is_root_session(&header)
   } else {
     is_subagent || (provider == ViewerProvider::Dsh && header.agent_role.as_deref() == Some("subagent"))
   };
@@ -5809,6 +5821,7 @@ pub(crate) fn viewer_provider(provider: Provider) -> ViewerProvider {
     Provider::OpenCode => ViewerProvider::OpenCode,
     Provider::ZCode => ViewerProvider::ZCode,
     Provider::Qoder => ViewerProvider::Qoder,
+    Provider::Grok => ViewerProvider::Grok,
     Provider::WorkBuddy => ViewerProvider::WorkBuddy,
     Provider::Dsh => ViewerProvider::Dsh,
   }

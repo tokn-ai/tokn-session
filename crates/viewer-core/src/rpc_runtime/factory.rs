@@ -23,6 +23,11 @@ pub(super) enum Handle {
     history_root: PathBuf,
     directory: PathBuf,
   },
+  Grok {
+    adapter: Arc<tokn_grok_adapter::GrokAdapter>,
+    history_root: PathBuf,
+    directory: PathBuf,
+  },
   Dsh(Arc<tokn_dsh_adapter::DshAdapter>),
 }
 impl Handle {
@@ -33,6 +38,7 @@ impl Handle {
       Self::OpenCode(adapter) => adapter.clone(),
       Self::ZCode { adapter, .. } => adapter.clone(),
       Self::Qoder { adapter, .. } => adapter.clone(),
+      Self::Grok { adapter, .. } => adapter.clone(),
       Self::Dsh(adapter) => adapter.clone(),
     }
   }
@@ -273,6 +279,46 @@ pub(super) async fn open(
         directory,
       })
     }
+    Provider::Grok => {
+      if !owned {
+        return Err("Grok Build requires a managed ACP runtime".into());
+      }
+      let history_root = tokn_session_grok::GrokSessionSource::new(None).session_root()?;
+      let directory = cwd(profile)?
+        .canonicalize()
+        .map_err(|_| "Grok Build project folder is unavailable")?;
+      let home = history_root
+        .parent()
+        .filter(|path| path.is_absolute())
+        .ok_or("Grok Build history needs an absolute home directory")?;
+      if let Some(configured) = profile.environment.get("GROK_HOME") {
+        let configured = Path::new(configured);
+        if !configured.is_absolute()
+          || configured.canonicalize().unwrap_or_else(|_| configured.to_owned())
+            != home.canonicalize().unwrap_or_else(|_| home.to_owned())
+        {
+          return Err("This Grok Build runtime configuration uses a different history directory".into());
+        }
+      }
+      let mut environment = profile.environment.clone();
+      environment.insert(
+        "GROK_HOME".into(),
+        home.to_str().ok_or("Grok Build home is not UTF-8")?.into(),
+      );
+      tokn_grok_adapter::GrokAdapter::launch(tokn_grok_adapter::LaunchOptions {
+        runtime_id: id.into(),
+        executable: path(profile)?,
+        arguments: profile.profile.arguments.clone(),
+        directory: directory.clone(),
+        environment,
+      })
+      .await
+      .map(|adapter| Handle::Grok {
+        adapter: Arc::new(adapter),
+        history_root,
+        directory,
+      })
+    }
     Provider::Dsh => {
       let adapter = if owned {
         let mut options = tokn_dsh_adapter::ManagedOptions::new(cwd(profile)?);
@@ -434,6 +480,20 @@ impl core_runtime::RuntimeHandle for Handle {
           let history_path = qoder_history_path(history_root, &created.working_directory, &native_id)?;
           (native_id, created.working_directory, Some(history_path))
         }
+        Self::Grok {
+          adapter, history_root, ..
+        } => {
+          let created = adapter.create_session(request.model.clone()).await?;
+          let native_id = created
+            .target
+            .session_id
+            .ok_or_else(|| InteractionError::uncertain("Grok Build omitted the created session ID"))?;
+          let history_path = tokn_session_grok::session_path(history_root, &created.working_directory, &native_id)
+            .map_err(|_| {
+              InteractionError::uncertain("Grok Build returned a session outside the expected history layout")
+            })?;
+          (native_id, created.working_directory, Some(history_path))
+        }
         Self::Dsh(adapter) => {
           if request.model.is_some() {
             return Err(InteractionError::unsupported(
@@ -502,6 +562,33 @@ impl core_runtime::RuntimeHandle for Handle {
         adapter.resume_session(id).await.map_err(|error| error.message)?;
         return Ok(());
       }
+      if let Self::Grok {
+        adapter,
+        history_root,
+        directory,
+      } = self
+      {
+        let locator = crate::model::decode_session_key(key).map_err(HistoryActivationError::NotActivated)?;
+        if locator.provider != crate::model::ViewerProvider::Grok || locator.session_id != id {
+          return Err(HistoryActivationError::NotActivated(
+            "The selected history does not match the Grok Build session".into(),
+          ));
+        }
+        let root = history_root.clone();
+        let directory = directory.clone();
+        let native_id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+          tokn_session_grok::verify_session_path(&root, &directory, &native_id, &locator.source_path)
+        })
+        .await
+        .map_err(|_| HistoryActivationError::NotActivated("Could not verify Grok Build history".into()))?
+        .map_err(HistoryActivationError::NotActivated)?;
+        adapter
+          .resume_session(id)
+          .await
+          .map_err(|error| HistoryActivationError::Unconfirmed(error.message))?;
+        return Ok(());
+      }
       let Self::ZCode { adapter, history_path } = self else {
         return Handle::bind_native(self, id)
           .await
@@ -568,6 +655,10 @@ impl core_runtime::RuntimeHost for Host {
       Provider::Qoder if model.model_provider.is_none() => Ok(()),
       Provider::Qoder => Err(InteractionError::invalid(
         "Qoder model selection uses its native model identity",
+      )),
+      Provider::Grok if model.model_provider.is_none() => Ok(()),
+      Provider::Grok => Err(InteractionError::invalid(
+        "Grok Build model selection uses its native model identity",
       )),
       _ => Err(InteractionError::unsupported(
         "This runtime uses its default model for new sessions",

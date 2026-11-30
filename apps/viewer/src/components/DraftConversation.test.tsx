@@ -5,6 +5,9 @@ import type { ManagedSessionSnapshot, RegisteredProject, RpcProvider, SessionCre
 import type { SessionDraft } from "../lib/useSessionDrafts";
 import { DraftConversation, type DraftConversationProps } from "./DraftConversation";
 
+vi.mock("./DraftSessionActivity", () => ({ DraftSessionActivity: ({ session }: { session: SessionSummary }) =>
+  <section aria-label="Session activity">Native request controls for {session.session_key}</section> }));
+
 afterEach(cleanup);
 
 const project: RegisteredProject = { project_id: "repo", folder_path: "/repo", group_key: "/repo", name: "Repo", created_at_ms: 1, available: true };
@@ -36,7 +39,7 @@ async function ready() { await waitFor(() => expect(screen.queryByText("Checking
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>((done) => { resolve = done; }); return { promise, resolve }; }
 
 describe("draft conversation", () => {
-  it.each(["pi", "codex", "open_code", "zcode", "qoder", "dsh"] as RpcProvider[])("pins %s automatic availability before first Send without loading models", async (provider) => {
+  it.each(["pi", "codex", "open_code", "zcode", "qoder", "grok", "dsh"] as RpcProvider[])("pins %s automatic availability before first Send without loading models", async (provider) => {
     const available: SessionCreationOptions = { project_id: "repo", providers: [{ provider, available: true, reason: null,
       supports_images: false, default_profile_id: null, runtimes: [], runtime_plan_id: `${provider}-plan` }] };
     const loading = deferred<SessionCreationOptions>();
@@ -130,13 +133,13 @@ describe("draft conversation", () => {
     expect(input.on_send).toHaveBeenCalledOnce();
   });
 
-  it("keeps Qoder images available independently of per-model vision metadata", async () => {
+  it.each(["qoder", "grok"] as const)("keeps negotiated %s images available independently of per-model vision metadata", async (provider) => {
     const chosen = { model: { model_provider: null, model_id: "native", display_name: "Native model" }, supports_images: false };
     const input = props({ on_load_options: vi.fn(async () => ({ project_id: "repo", providers: [
-      { provider: "qoder" as const, available: true, reason: null, supports_images: true, default_profile_id: null, runtimes: [] },
+      { provider, available: true, reason: null, supports_images: true, default_profile_id: null, runtimes: [] },
     ] })), on_load_models: vi.fn(async () => ({ models: [chosen], catalog_revision: "catalog", runtime_profile_id: null, runtime_revision: null, reason: null })) });
     function Stateful() {
-      const [value, setValue] = useState(draft({ selection: { provider: "qoder" }, prompt: "Inspect", images: [
+      const [value, setValue] = useState(draft({ selection: { provider }, prompt: "Inspect", images: [
         { draft_id: "image", file: new File(["png"], "fixture.png", { type: "image/png" }), url: "blob:fixture" },
       ] }));
       return <DraftConversation {...input} draft={value} on_change={(patch) => setValue((previous) => ({ ...previous, ...patch }))} />;
@@ -306,6 +309,31 @@ describe("draft conversation", () => {
     expect(input.on_send).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Open saved conversation" }));
     expect(input.on_open_session).toHaveBeenCalledOnce();
+  });
+
+  it.each(["qoder", "grok"] as const)("keeps %s request controls on its exact saved session while first input is unconfirmed", async (provider) => {
+    const native_session = { session_key: `${provider}:one`, provider, is_subagent: false } as SessionSummary;
+    const retained = draft({ selection: { provider }, prompt: "First task", locked: true, uncertain: true,
+      snapshot: snapshot({ provider, session_key: native_session.session_key, session: native_session,
+        creation_input_state: "uncertain", creation_phase: "first_input_uncertain" }) });
+    const input = props({ draft: retained, on_load_options: vi.fn(async () => ({ project_id: "repo", providers: [
+      { provider, available: true, reason: null, supports_images: false, default_profile_id: null, runtimes: [] },
+    ] })) });
+    const view = render(<DraftConversation {...input} />); await ready();
+    expect(screen.getByRole("region", { name: "Session activity" })).toHaveTextContent(native_session.session_key);
+    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check session start" })).toBeEnabled();
+    expect(input.on_send).not.toHaveBeenCalled();
+    for (const session of [
+      { ...native_session, is_subagent: true },
+      { ...native_session, provider: "codex" as const },
+      { ...native_session, session_key: `${provider}:other` },
+    ]) {
+      view.rerender(<DraftConversation {...input} draft={{ ...retained, snapshot: {
+        ...retained.snapshot!, session,
+      } }} />);
+      expect(screen.queryByRole("region", { name: "Session activity" })).not.toBeInTheDocument();
+    }
   });
 
   it("keeps terminal rejected input visible and allows an explicitly safe discard", async () => {

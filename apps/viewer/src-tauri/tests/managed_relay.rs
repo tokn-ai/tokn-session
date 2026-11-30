@@ -23,6 +23,7 @@ fn command(root: &Path, native: bool) -> Command {
     .env("OPENCODE_DB", root.join("missing-opencode.db"))
     .env_remove("ZCODE_SESSION_DB")
     .env("ZCODE_SESSION_DB_PATH", root.join("missing-zcode.db"))
+    .env("GROK_HOME", root.join("grok"))
     .env("WORKBUDDY_CONFIG_DIR", root.join("workbuddy"))
     .env("DSH_HOME", root.join("dsh"))
     .stdin(Stdio::piped())

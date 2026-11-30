@@ -124,7 +124,7 @@ it("clears live routing proof on disconnect and exposes Stop only for active RPC
   expect(screen.getByText(/Machine disconnected/)).toBeVisible();
 });
 
-it.each(["dsh", "zcode", "qoder"] as const)("offers native %s cancellation using the host capability", async (provider) => {
+it.each(["dsh", "zcode", "qoder", "grok"] as const)("offers native %s cancellation using the host capability", async (provider) => {
   vi.mocked(getSessionControl).mockResolvedValue(status({ provider, can_select: false, can_cancel: true }));
   vi.mocked(cancelSessionTurn).mockImplementation(async (request) => ({ request_id: request.request_id, status: "accepted", message: "Stop requested" }));
   render(<Controls selected={{ ...session, provider, is_running: true }} />);
@@ -143,7 +143,7 @@ it("keeps ZCode composer availability independent of its Stop lookup", async () 
   expect(result.current.blocked).toBe(false);
 });
 
-it.each(["codex", "zcode", "qoder", "opencode", "dsh"] as const)("shows Stop from native %s activity before any historical output and clears it on completion", async (provider) => {
+it.each(["codex", "zcode", "qoder", "grok", "opencode", "dsh"] as const)("shows Stop from native %s activity before any historical output and clears it on completion", async (provider) => {
   const can_select = provider === "codex";
   vi.mocked(getSessionControl).mockResolvedValue(status({ provider, can_select, is_running: false }));
   const view = render(<Controls selected={{ ...session, provider, is_running: false }} />);

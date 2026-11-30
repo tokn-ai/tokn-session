@@ -83,6 +83,24 @@ fn outcome_recovery_cursors_are_scoped_to_the_affected_providers() {
 }
 
 #[test]
+fn grok_revisions_track_summary_before_and_after_transcript_creation() {
+  let directory = tempfile::tempdir().unwrap();
+  let updates = directory.path().join("updates.jsonl");
+  let summary = directory.path().join("summary.json");
+  let cursor = || source_cursor(ViewerProvider::Grok, &updates);
+  assert!(cursor().is_err());
+  std::fs::write(&summary, "{}").unwrap();
+  let created = cursor().unwrap();
+  assert!(created.starts_with("source-revision.grok.v1."));
+
+  std::fs::write(&updates, "{}\n").unwrap();
+  let first_update = cursor().unwrap();
+  assert_ne!(first_update, created);
+  std::fs::write(summary, r#"{"generated_title":"New title"}"#).unwrap();
+  assert_ne!(cursor().unwrap(), first_update);
+}
+
+#[test]
 fn provider_outcome_upgrade_repairs_unchanged_activity_once_without_unread_replies() {
   struct ProviderHistory {
     provider: ViewerProvider,

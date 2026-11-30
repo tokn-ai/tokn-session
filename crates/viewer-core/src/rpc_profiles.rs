@@ -592,8 +592,8 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
       if profile.provider == Provider::ZCode {
         issue(&mut issues, "mode", "ZCode requires a managed stdio process");
       }
-      if profile.provider == Provider::Qoder {
-        issue(&mut issues, "mode", "Qoder requires a managed ACP process");
+      if matches!(profile.provider, Provider::Qoder | Provider::Grok) {
+        issue(&mut issues, "mode", "This provider requires a managed ACP process");
       }
       if profile.executable.is_some() || !profile.arguments.is_empty() {
         issue(
@@ -644,7 +644,7 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
         let scheme_ok = match profile.provider {
           Provider::Codex => matches!(url.scheme(), "ws" | "wss"),
           Provider::OpenCode | Provider::Dsh => matches!(url.scheme(), "http" | "https") && url.path() == "/",
-          Provider::Pi | Provider::ZCode | Provider::Qoder => false,
+          Provider::Pi | Provider::ZCode | Provider::Qoder | Provider::Grok => false,
         };
         scheme_ok
           && url.host_str().is_some()

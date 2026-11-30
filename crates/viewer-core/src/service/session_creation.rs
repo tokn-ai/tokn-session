@@ -75,6 +75,7 @@ impl ViewerService {
       LiveProvider::OpenCode,
       LiveProvider::ZCode,
       LiveProvider::Qoder,
+      LiveProvider::Grok,
       LiveProvider::Dsh,
     ] {
       let mut runtimes = Vec::new();
@@ -415,6 +416,7 @@ fn viewer_provider(provider: LiveProvider) -> ViewerProvider {
     LiveProvider::OpenCode => ViewerProvider::OpenCode,
     LiveProvider::ZCode => ViewerProvider::ZCode,
     LiveProvider::Qoder => ViewerProvider::Qoder,
+    LiveProvider::Grok => ViewerProvider::Grok,
     LiveProvider::Dsh => ViewerProvider::Dsh,
   }
 }
@@ -422,7 +424,12 @@ fn viewer_provider(provider: LiveProvider) -> ViewerProvider {
 fn supports_creation_images(provider: LiveProvider) -> bool {
   matches!(
     provider,
-    LiveProvider::Pi | LiveProvider::Codex | LiveProvider::OpenCode | LiveProvider::ZCode | LiveProvider::Qoder
+    LiveProvider::Pi
+      | LiveProvider::Codex
+      | LiveProvider::OpenCode
+      | LiveProvider::ZCode
+      | LiveProvider::Qoder
+      | LiveProvider::Grok
   )
 }
 
@@ -432,7 +439,7 @@ pub(crate) fn validate_creation_profile(
 ) -> Result<(), String> {
   if matches!(
     profile.profile.provider,
-    LiveProvider::OpenCode | LiveProvider::ZCode | LiveProvider::Qoder
+    LiveProvider::OpenCode | LiveProvider::ZCode | LiveProvider::Qoder | LiveProvider::Grok
   ) {
     let configured = profile
       .profile
@@ -469,7 +476,7 @@ impl CreationHost for Host {
       LiveProvider::OpenCode => Ok(Some(tokn_opencode_adapter::new_session_id())),
       LiveProvider::ZCode => Ok(Some(tokn_zcode_adapter::new_session_id())),
       LiveProvider::Dsh => Ok(Some(tokn_dsh_adapter::new_session_id())),
-      LiveProvider::Codex | LiveProvider::Qoder => Ok(None),
+      LiveProvider::Codex | LiveProvider::Qoder | LiveProvider::Grok => Ok(None),
       LiveProvider::Pi => Err("Pi creation uses its managed-session driver".into()),
     }
   }
@@ -538,12 +545,13 @@ impl CreationHost for Host {
       } else {
         None
       };
-      if created.provider == LiveProvider::Qoder && !input.images.is_empty() && !created.capabilities.image_input {
+      let acp = matches!(created.provider, LiveProvider::Qoder | LiveProvider::Grok);
+      if acp && !input.images.is_empty() && !created.capabilities.image_input {
         return Err(InteractionError::unsupported(
-          "The Qoder runtime did not advertise image input",
+          "The ACP runtime did not advertise image input",
         ));
       }
-      if created.provider != LiveProvider::Qoder && !input.images.is_empty() {
+      if !acp && !input.images.is_empty() {
         let catalog = self
           .runtimes
           .execute_created(created, uuid::Uuid::new_v4().to_string(), Command::Models)

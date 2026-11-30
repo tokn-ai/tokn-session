@@ -169,6 +169,9 @@ impl ViewerRepository for NativeRepository {
     if provider == ViewerProvider::Qoder {
       return tokn_session_qoder::read_session_header_exact(path, session_id);
     }
+    if provider == ViewerProvider::Grok {
+      return tokn_session_grok::read_session_header_exact(path, session_id);
+    }
     if provider == ViewerProvider::OpenCode {
       return tokn_session_opencode::OpenCodeSessionSource::new(Some(path.to_owned())).session_header_exact(session_id);
     }
@@ -214,6 +217,13 @@ impl ViewerRepository for NativeRepository {
     match locator.provider {
       ViewerProvider::Dsh => tokn_session_dsh::DshSessionSource::new(None)
         .load_session_path_with_id(&locator.source_path, &locator.session_id),
+      ViewerProvider::Grok => {
+        let loaded = tokn_session_grok::GrokSessionSource::new(None).load_session_path(&locator.source_path)?;
+        if loaded.reference.id != locator.session_id {
+          return Err("Grok Build session history identity changed".into());
+        }
+        Ok(loaded)
+      }
       ViewerProvider::OpenCode | ViewerProvider::ZCode => AgentClient::load_session(
         locator.provider.source(),
         Some(locator.source_path.clone()),

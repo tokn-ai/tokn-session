@@ -52,8 +52,10 @@ impl ViewerService {
       {
         Ok(models) => (models, None),
         Err(error)
-          if matches!(request.provider, LiveProvider::ZCode | LiveProvider::Qoder)
-            && error.kind == tokn_interaction_core::ErrorKind::Unsupported =>
+          if matches!(
+            request.provider,
+            LiveProvider::ZCode | LiveProvider::Qoder | LiveProvider::Grok
+          ) && error.kind == tokn_interaction_core::ErrorKind::Unsupported =>
         {
           (
             Vec::new(),
@@ -218,7 +220,10 @@ fn validate_selection(request: &CreateProjectSessionRequest, catalog: &SessionCr
     .ok_or("The selected model is no longer available. Choose a model again, or use the runtime default.")?;
   // ACP negotiates image input for the runtime rather than individual models.
   // Creation checks that capability after launch and before its first prompt.
-  if request.provider != LiveProvider::Qoder && !request.image_ids.is_empty() && !choice.supports_images {
+  if !matches!(request.provider, LiveProvider::Qoder | LiveProvider::Grok)
+    && !request.image_ids.is_empty()
+    && !choice.supports_images
+  {
     return Err("The selected model does not support images. Keep the draft and choose an image-capable model.".into());
   }
   Ok(())

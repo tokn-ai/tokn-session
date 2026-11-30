@@ -21,18 +21,20 @@ pub enum ViewerProvider {
   #[serde(rename = "zcode")]
   ZCode,
   Qoder,
+  Grok,
   #[serde(rename = "workbuddy")]
   WorkBuddy,
   Dsh,
 }
 
 impl ViewerProvider {
-  pub const ALL: [Self; 7] = [
+  pub const ALL: [Self; 8] = [
     Self::Codex,
     Self::Pi,
     Self::OpenCode,
     Self::ZCode,
     Self::Qoder,
+    Self::Grok,
     Self::WorkBuddy,
     Self::Dsh,
   ];
@@ -44,6 +46,7 @@ impl ViewerProvider {
       Self::OpenCode => "opencode",
       Self::ZCode => "zcode",
       Self::Qoder => "qoder",
+      Self::Grok => "grok",
       Self::WorkBuddy => "workbuddy",
       Self::Dsh => "dsh",
     }
@@ -56,6 +59,7 @@ impl ViewerProvider {
       Self::OpenCode => Source::OpenCode,
       Self::ZCode => Source::ZCode,
       Self::Qoder => Source::Qoder,
+      Self::Grok => Source::Grok,
       Self::WorkBuddy => Source::WorkBuddy,
       Self::Dsh => Source::Dsh,
     }
@@ -940,6 +944,7 @@ mod tests {
       (ViewerProvider::OpenCode, "opencode"),
       (ViewerProvider::ZCode, "zcode"),
       (ViewerProvider::Qoder, "qoder"),
+      (ViewerProvider::Grok, "grok"),
       (ViewerProvider::WorkBuddy, "workbuddy"),
       (ViewerProvider::Dsh, "dsh"),
     ] {

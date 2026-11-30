@@ -9,7 +9,7 @@ readme = "README.md"
 description = "Managed Qoder ACP interaction adapter."
 
 [dependencies]
-tokn-interaction-core.workspace = true
+tokn-interaction-core = { workspace = true, features = ["acp-stdio"] }
 tokn-acp-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

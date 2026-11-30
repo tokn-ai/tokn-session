@@ -23,7 +23,7 @@ use tokn_interaction_core::{DeliveryMode, InteractionService, Provider};
 pub(crate) fn rpc_message_delivery(provider: Provider) -> DeliveryMode {
   match provider {
     Provider::ZCode => DeliveryMode::Guide,
-    Provider::Qoder => DeliveryMode::Prompt,
+    Provider::Qoder | Provider::Grok => DeliveryMode::Prompt,
     _ => DeliveryMode::StartOrSteer,
   }
 }
@@ -82,6 +82,7 @@ impl VerifiedSession {
       ViewerProvider::OpenCode => Ok(Provider::OpenCode),
       ViewerProvider::ZCode => Ok(Provider::ZCode),
       ViewerProvider::Qoder => Ok(Provider::Qoder),
+      ViewerProvider::Grok => Ok(Provider::Grok),
       ViewerProvider::Dsh => Ok(Provider::Dsh),
       _ => Err("This provider has no live RPC adapter".into()),
     }
@@ -265,7 +266,7 @@ impl SessionSupervisor {
     if let Some(delivery) = request.delivery {
       let supported = match target.input.provider {
         ViewerProvider::ZCode => matches!(delivery, DeliveryMode::Guide | DeliveryMode::Queue),
-        ViewerProvider::Qoder => delivery == DeliveryMode::Prompt,
+        ViewerProvider::Qoder | ViewerProvider::Grok => delivery == DeliveryMode::Prompt,
         _ => false,
       };
       if !supported {

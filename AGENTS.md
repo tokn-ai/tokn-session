@@ -29,7 +29,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 
 - The CLI binary is `tokn-session`.
 - Commands are top-level. Do not reintroduce a `sessions` namespace.
-- Historical sources today are `pi`, `codex`, `opencode`, `zcode`, `workbuddy`, and `dsh`.
+- Historical sources today are `pi`, `codex`, `opencode`, `zcode`, `qoder`, `grok`, `workbuddy`, and `dsh`.
 - Current implemented commands are `list`, `show`, `browse`, `create`, and `append`.
 - `attach` is a future CLI command.
 - Provider-native events are normalized for display first; exact round-trip preservation is not a current goal.
@@ -55,6 +55,8 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/opencode`: OpenCode SQLite session source and normalization.
 - `crates/zcode`: ZCode SQLite session source using the compatible tolerant
   OpenCode V1 wire decoder with ZCode-specific provider semantics.
+- `crates/grok`: read-only Grok Build session summaries and update logs.
+- `crates/{qoder,grok}-adapter`: managed ACP runtimes with provider-specific session and permission handling.
 - `crates/workbuddy`: read-only WorkBuddy SQLite catalog and JSONL session source.
 - `crates/relay`: provider live feeds and stdout/ZeroMQ/managed-stdio transports.
 - `crates/hub`: account-owned machines, host-verified authenticator pairing, saved device trust, encrypted client/host tunnels, and optional passkey administration.

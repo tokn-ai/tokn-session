@@ -13,3 +13,6 @@
 [submodule "vendor/zcode"]
 	path = vendor/zcode
 	url = https://github.com/zai-org/ZCode
+[submodule "vendor/grok-build"]
+	path = vendor/grok-build
+	url = https://github.com/xai-org/grok-build.git

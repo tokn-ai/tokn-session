@@ -875,6 +875,7 @@ fn provider_name(provider: crate::Provider) -> &'static str {
     crate::Provider::OpenCode => "opencode",
     crate::Provider::ZCode => "zcode",
     crate::Provider::Qoder => "qoder",
+    crate::Provider::Grok => "grok",
     crate::Provider::Dsh => "dsh",
   }
 }

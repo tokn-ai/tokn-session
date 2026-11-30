@@ -898,6 +898,7 @@ async fn all_provider_options_share_typed_plans_without_launching_agents() {
         "TOKN_SESSION_OPENCODE_EXECUTABLE",
         "TOKN_SESSION_ZCODE_EXECUTABLE",
         "TOKN_SESSION_QODER_EXECUTABLE",
+        "TOKN_SESSION_GROK_EXECUTABLE",
         "TOKN_SESSION_DSH_EXECUTABLE",
       ]
       .into_iter()
@@ -913,7 +914,10 @@ async fn all_provider_options_share_typed_plans_without_launching_agents() {
     .unwrap();
   for entry in options.providers {
     assert!(entry.available, "{:?}: {:?}", entry.provider, entry.reason);
-    if matches!(entry.provider, LiveProvider::ZCode | LiveProvider::Qoder) {
+    if matches!(
+      entry.provider,
+      LiveProvider::ZCode | LiveProvider::Qoder | LiveProvider::Grok
+    ) {
       assert!(entry.supports_images);
     }
     let plan = service

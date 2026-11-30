@@ -14,6 +14,7 @@ pub enum Provider {
   #[serde(rename = "zcode")]
   ZCode,
   Qoder,
+  Grok,
   Dsh,
 }
 

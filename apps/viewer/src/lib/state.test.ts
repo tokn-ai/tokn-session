@@ -62,6 +62,7 @@ describe("session identity", () => {
 
   it("labels WorkBuddy sessions by their product name", () => {
     expect(providerLabel("workbuddy")).toBe("WorkBuddy");
+    expect(providerLabel("grok")).toBe("Grok Build");
   });
 
   it("prefers a native title over the first-message preview", () => {

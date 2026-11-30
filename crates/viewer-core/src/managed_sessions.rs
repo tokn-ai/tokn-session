@@ -39,6 +39,7 @@ impl shared::ManagedSessionHost for ViewerHost {
       Provider::OpenCode => ViewerProvider::OpenCode,
       Provider::ZCode => ViewerProvider::ZCode,
       Provider::Qoder => ViewerProvider::Qoder,
+      Provider::Grok => ViewerProvider::Grok,
       Provider::Dsh => ViewerProvider::Dsh,
     };
     encode_session_key(&SessionLocator {
