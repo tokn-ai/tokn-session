@@ -126,7 +126,7 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
   let bin = tempfile::tempdir().unwrap();
   let project = tempfile::tempdir().unwrap();
   let cwd = std::fs::canonicalize(project.path()).unwrap();
-  for command in ["codex", "opencode", "zcode", "qodercli", "dsh"] {
+  for command in ["codex", "opencode", "zcode", "qodercli", "grok", "dsh"] {
     executable(bin.path(), command);
   }
   install_environment(&manager, bin.path());
@@ -139,6 +139,7 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
     Provider::OpenCode,
     Provider::ZCode,
     Provider::Qoder,
+    Provider::Grok,
     Provider::Dsh,
   ] {
     let plan = manager.resolve_plan(provider, &cwd, None).unwrap();

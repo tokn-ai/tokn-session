@@ -282,6 +282,8 @@ export function providerLabel(provider: ViewerProvider): string {
       return "ZCode";
     case "qoder":
       return "Qoder";
+    case "grok":
+      return "Grok Build";
     case "workbuddy":
       return "WorkBuddy";
     case "dsh":

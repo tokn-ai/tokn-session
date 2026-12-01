@@ -1,0 +1,20 @@
+{
+  "info": {"id": "session-fixture", "cwd": "/workspace/project"},
+  "agent_id": "fixture-agent",
+  "attempt_id": "fixture-attempt",
+  "session_summary": "Say hello fixture",
+  "created_at": "2026-01-01T00:00:00Z",
+  "updated_at": "2026-01-01T00:00:01Z",
+  "num_messages": 3,
+  "num_chat_messages": 5,
+  "current_model_id": "fixture-model",
+  "next_trace_turn": 1,
+  "chat_format_version": 1,
+  "request_id": "fixture-prompt",
+  "last_active_at": "2026-01-01T00:00:01Z",
+  "generated_title": "Say hello fixture",
+  "agent_name": "grok-build-plan",
+  "sandbox_profile": "off",
+  "last_turn_summary": "Fixture greeting.",
+  "last_turn_summary_prompt_id": "fixture-prompt"
+}

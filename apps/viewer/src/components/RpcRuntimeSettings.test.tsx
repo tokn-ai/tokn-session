@@ -73,6 +73,28 @@ it("creates and deletes a profile with typed argument/environment parsing", asyn
   expect(send).toHaveBeenCalledWith("delete_rpc_runtime_profile", { request: { expected_revision: 4, profile_id: "created" } });
 });
 
+it("configures Grok Build as a managed project ACP runtime without retaining endpoint credentials", async () => {
+  const send = fixture(); bind(send); render(<RpcRuntimeSettings {...props} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Remote Codex" }));
+  fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "grok" } });
+  expect(screen.getByLabelText("Connection")).toHaveValue("managed");
+  expect(screen.getByRole("option", { name: "Connect to an endpoint" })).toBeDisabled();
+  expect(screen.queryByLabelText("RPC endpoint")).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Authentication")).not.toBeInTheDocument();
+  expect(screen.getByText("Grok Build requires a managed ACP process for the selected project folder.")).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Executable"), { target: { value: "/workspace/bin/grok" } });
+  fireEvent.change(screen.getByLabelText("Working directory"), { target: { value: "/workspace/project" } });
+  fireEvent.change(screen.getByLabelText("Arguments"), { target: { value: "[]" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+  await waitFor(() => expect(send).toHaveBeenCalledWith("save_rpc_runtime_profile", { request: {
+    expected_revision: 3, profile: expect.objectContaining({ provider: "grok", mode: "managed",
+      executable: "/workspace/bin/grok", working_directory: "/workspace/project", arguments: [],
+      endpoint: null, credentials: { type: "none" },
+    }),
+  } }));
+  expect(send.mock.calls.some(([command]) => command === "start_rpc_runtime")).toBe(false);
+});
+
 it("connects and detaches an exact external instance without offering process stop", async () => {
   const send = fixture(); bind(send); render(<RpcRuntimeSettings {...props} />);
   await screen.findByRole("button", { name: "Connect Remote Codex" });

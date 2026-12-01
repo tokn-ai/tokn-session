@@ -42,6 +42,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
   const [returnPosition, setReturnPosition] = useState<ScrollPosition | null>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const focusedDisclosure = useRef<HTMLButtonElement | null>(null);
   const rowIndex = useMemo(createTimelineRowIndex, []);
   const inputFrame = useRef<number | null>(null);
   const observation = useRef<{
@@ -148,6 +149,24 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
     return true;
   }
 
+  function keepFocusedDisclosureVisible(timeline: HTMLElement) {
+    const button = focusedDisclosure.current;
+    if (!button) return;
+    // Loading and retry use the same collapsed control. Once it expands,
+    // preserve the reading line so the reader can start at the message body.
+    if (button !== button.ownerDocument.activeElement || !timeline.contains(button)
+      || button.getAttribute("aria-expanded") !== "false") {
+      focusedDisclosure.current = null;
+      return;
+    }
+    const bounds = button.getBoundingClientRect();
+    if (!bounds.height) return;
+    const top = timeline.getBoundingClientRect().top + timeline.clientTop;
+    const bottom = top + timeline.clientHeight;
+    const offset = bounds.top < top ? bounds.top - top : Math.max(0, bounds.bottom - bottom);
+    if (offset) timeline.scrollTop += offset;
+  }
+
   function reconcile() {
     const timeline = timelineRef.current;
     if (!timeline || !state.current.initialized) return;
@@ -159,6 +178,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
     } else if (previous) {
       restorePosition(timeline, previous, contentRef.current ? rowIndex.get(contentRef.current).byKey : undefined);
     }
+    keepFocusedDisclosureVisible(timeline);
     capture();
   }
 
@@ -167,6 +187,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
   useLayoutEffect(() => {
     if (state.current.session_key !== session_key) {
       flushReadingPositions();
+      focusedDisclosure.current = null;
       setIsFollowing(true);
       setReturnPosition(null);
       state.current = { session_key, initialized: false, following: true, user_scroll: false, downward_scroll: false, position: null };
@@ -243,6 +264,7 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
   }
 
   function noteUserScroll(upward?: boolean) {
+    focusedDisclosure.current = null;
     state.current.user_scroll = true;
     state.current.downward_scroll = upward === false;
     if (upward) setFollowing(false);
@@ -254,14 +276,17 @@ export function useTimelineScroll({ session_key, initial_page_loaded, last_event
     });
   }
 
-  function pause() {
+  function pause(disclosure?: HTMLButtonElement) {
+    focusedDisclosure.current = disclosure ?? null;
     state.current.user_scroll = false;
     state.current.downward_scroll = false;
     setFollowing(false);
+    if (timelineRef.current) keepFocusedDisclosureVisible(timelineRef.current);
     capture();
   }
 
   function jumpToLatest() {
+    focusedDisclosure.current = null;
     setReturnPosition(null);
     state.current.user_scroll = false;
     state.current.downward_scroll = false;

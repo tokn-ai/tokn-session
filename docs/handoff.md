@@ -117,7 +117,7 @@ A main-branch manual CI run can also publish the tested artifact to Apell Store
 using the versioned Apell action and a trusted GitHub identity.
 
 Local folders discovered in saved session `cwd` metadata now register
-automatically across all seven historical providers. Migration 13 preserves
+automatically across historical providers. Migration 13 preserves
 existing registrations as manual and tracks per-provider presence separately
 from directory availability. Only complete, stable scans of the same readable
 scope can remove a provider's claim; partial reads and unavailable roots retain
@@ -151,7 +151,7 @@ without replay. Managed Pi now persists its explicit first-input acknowledgement
 independently of history readiness; legacy receipts remain unknown. New session
 can add a project with an empty registry. See [projects and creation](viewer-projects.md).
 
-Pi, Codex, OpenCode, ZCode, Qoder and DSH Viewer creation remains local desktop only.
+Pi, Codex, OpenCode, ZCode, Qoder, Grok Build, and DSH Viewer creation is local desktop only.
 Provider/runtime options are checked without starting agents; lazy model catalogs
 reuse connected runtimes or close temporary metadata processes after querying.
 Automatic prefers a suitable saved default or sole suitable profile, then
@@ -209,7 +209,7 @@ Existing commands, Pi behavior and exclusive supervised transport remain.
 Managed receipt storage migrates legacy version-one Pi catalogs to version two
 with explicit provider identity; the Pi lease namespace is preserved.
 
-Settings → Agent runtimes now manages selected-machine Codex/Pi/OpenCode/ZCode/Qoder/DSH
+Settings → Agent runtimes manages selected-machine Codex/Pi/OpenCode/ZCode/Qoder/Grok Build/DSH
 RPC profiles and real managed/attached adapters through the shared Rust registry.
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads
 redact environment/credential values. Explicit lifecycle actions use instance
@@ -298,6 +298,17 @@ Snapshot following reuses the same record normalization. The published CLI
 authenticated turn execution still requires a signed-in Qoder installation.
 See the [adapter](../crates/qoder-adapter/README.md) and
 [history reader](../crates/qoder/README.md).
+
+Grok Build uses a separate history reader and managed ACP adapter. The reader
+uses `summary.json` for discovery and `updates.jsonl` for the timeline under
+`$GROK_HOME/sessions` (default `~/.grok/sessions`). Both dependencies are
+tracked by the Viewer and Relay. The host verifies the exact native project
+and session path before live resume. The adapter requires negotiated
+`session/resume`, which avoids Grok's code restoration path, and keeps Grok
+metadata separate from the standard ACP wire types. CLI create and append
+and Viewer Send use ordinary native prompts. The Viewer also exposes Stop,
+streamed progress, and advertised per-use approvals. See
+[upstream compatibility](upstream-compatibility.md#grok-build).
 
 ZCode Viewer control uses a managed, project-scoped `zcode app-server --stdio`
 process and verifies its database path against the historical source. It
@@ -638,7 +649,7 @@ Accepted event pages synchronize sidebar question counts, including cached child
 rows; the selected timeline overrides catalog counts while indexing catches up.
 
 `tokn-session` can list and show existing sessions from Pi, Codex, OpenCode,
-ZCode, Qoder, WorkBuddy, and DSH.
+ZCode, Qoder, Grok Build, WorkBuddy, and DSH.
 
 Codex Desktop `token_usage_record` rows now normalize to per-response usage
 cards. Turn/thread totals remain native inspection detail; the separate
@@ -674,6 +685,7 @@ tokn-session show --source codex <session-id> --scope tree
 tokn-session show --source pi <session-id> --format jsonl
 tokn-session list --source zcode --limit 5
 tokn-session list --source qoder --limit 5
+tokn-session list --source grok --limit 5
 tokn-session list --source workbuddy --limit 5
 tokn-session browse --source codex <session-id>
 tokn-session create --source opencode --executor "tokn-gateway proxy opencode --npx --" "create a todo app"
@@ -991,7 +1003,7 @@ tracking remains process-local. The v1 append/reset contract still
 requires replacement generations for mutable OpenCode records; avoiding those
 resets would need a record-update protocol and stable viewer event identities.
 
-`tokn-session-relay` follows all seven providers: Codex, Pi, OpenCode, ZCode, Qoder,
+`tokn-session-relay` follows Codex, Pi, OpenCode, ZCode, Qoder, Grok Build,
 WorkBuddy, and DSH. It requires an output subcommand:
 
 ```sh
@@ -1001,7 +1013,8 @@ tokn-session-relay stdout --format summary
 
 All output modes and the automatic viewer child share provider-owned root
 resolution, including environment overrides. Use `--codex-dir`, `--pi-dir`,
-`--opencode-dir`, `--zcode-dir`, `--workbuddy-dir`, or `--dsh-dir` for explicit
+`--opencode-dir`, `--zcode-dir`, `--qoder-dir`, `--grok-dir`,
+`--workbuddy-dir`, or `--dsh-dir` for explicit
 roots. Codex includes active/archive roots by default. Existing sessions seed
 without replay; `--poll-interval`, `--replay=<count>`, `--replay-all`, and
 `--native` remain shared feed options.
@@ -2023,7 +2036,7 @@ OpenCode has the first live-output normalizer: `OpenCodeLiveNormalizer` parses `
 - Arbitrary Pi history adoption still requires a compatible live bridge or
   viewer-owned Pi runtime. Without Relay, selected timelines refresh from the
   durable index and historical source reads. Relay snapshot/follow supports
-  all seven providers. Relay unread tracking is not persisted yet.
+  all historical providers. Relay unread tracking is not persisted yet.
 - Viewer session-file relocation is deliberately conservative. Repeated or
   overlapping moves can make the retired source ambiguous, in which case the
   later path is treated as a new row instead of transferring prior attention.

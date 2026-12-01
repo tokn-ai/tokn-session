@@ -226,9 +226,15 @@ export function Conversation({
           ref={scroll.timelineRef}
           onClickCapture={(event) => {
             // Pointer and keyboard activation both reach capture before the disclosure changes layout.
-            if (event.target instanceof Element && event.target.closest(
+            if (!(event.target instanceof Element)) return;
+            const toggle = event.target.closest(
               '[data-reading-slot] button[aria-expanded="false"]:not(:disabled), .timeline details:not([open]) > summary',
-            )) scroll.pause();
+            );
+            if (toggle instanceof HTMLButtonElement && toggle.classList.contains("message-disclosure")) {
+              scroll.pause(toggle);
+            } else if (toggle) {
+              scroll.pause();
+            }
           }}
           onScroll={scroll.onScroll}
           onWheel={(event) => {

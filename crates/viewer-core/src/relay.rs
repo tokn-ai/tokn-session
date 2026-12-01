@@ -795,6 +795,7 @@ fn viewer_provider(provider: Provider) -> Option<ViewerProvider> {
     Provider::OpenCode => Some(ViewerProvider::OpenCode),
     Provider::ZCode => Some(ViewerProvider::ZCode),
     Provider::Qoder => Some(ViewerProvider::Qoder),
+    Provider::Grok => Some(ViewerProvider::Grok),
     Provider::WorkBuddy => Some(ViewerProvider::WorkBuddy),
     Provider::Dsh => Some(ViewerProvider::Dsh),
   }

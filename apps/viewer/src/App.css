@@ -35,6 +35,7 @@
   --opencode: #437ca3;
   --zcode: #8a6b2f;
   --qoder: #536e9c;
+  --grok: #575b63;
   --workbuddy: #7a5d9d;
   --dsh: #b46d36;
   --provider-label-tint: 66%;
@@ -67,6 +68,7 @@
     --opencode: #68a0c8;
     --zcode: #c59b4d;
     --qoder: #8ea9d8;
+    --grok: #bdc3cc;
     --workbuddy: #b092d2;
     --dsh: #d28a51;
     --provider-label-tint: 94%;
@@ -1449,6 +1451,7 @@ button:disabled {
 [data-provider="opencode"] { --provider-color: var(--opencode); }
 [data-provider="zcode"] { --provider-color: var(--zcode); }
 [data-provider="qoder"] { --provider-color: var(--qoder); }
+[data-provider="grok"] { --provider-color: var(--grok); }
 [data-provider="workbuddy"] { --provider-color: var(--workbuddy); }
 [data-provider="dsh"] { --provider-color: var(--dsh); }
 

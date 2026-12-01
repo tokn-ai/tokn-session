@@ -137,7 +137,12 @@ impl SessionTailer {
     tailer.snapshots = tailer
       .roots
       .iter()
-      .filter(|root| matches!(root.provider, Provider::WorkBuddy | Provider::Dsh | Provider::Qoder))
+      .filter(|root| {
+        matches!(
+          root.provider,
+          Provider::WorkBuddy | Provider::Dsh | Provider::Qoder | Provider::Grok
+        )
+      })
       .cloned()
       .map(crate::snapshot_tailer::SnapshotTailer::new)
       .collect();
@@ -1032,7 +1037,7 @@ impl SessionNormalizer {
     match provider {
       Provider::Codex => Self::Codex(CodexNormalizer::new()),
       Provider::Pi => Self::Pi(PiNormalizer::new()),
-      Provider::OpenCode | Provider::ZCode | Provider::Qoder | Provider::WorkBuddy | Provider::Dsh => {
+      Provider::OpenCode | Provider::ZCode | Provider::Qoder | Provider::Grok | Provider::WorkBuddy | Provider::Dsh => {
         unreachable!("provider is not supported by the JSONL tailer")
       }
     }
@@ -1152,6 +1157,7 @@ fn provider_name(provider: Provider) -> &'static str {
     Provider::OpenCode => "opencode",
     Provider::ZCode => "zcode",
     Provider::Qoder => "qoder",
+    Provider::Grok => "grok",
     Provider::WorkBuddy => "workbuddy",
     Provider::Dsh => "dsh",
   }

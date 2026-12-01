@@ -46,6 +46,7 @@ export function DraftConversation({ draft, projects, workspace_available, worksp
   const [options_retry, setOptionsRetry] = useState(0);
   const project = projects.find((entry) => entry.project_id === draft.project_id);
   const provider = draft.selection.provider;
+  const acp_provider = provider === "qoder" || provider === "grok";
   const agent_name = DRAFT_AGENT_NAMES[provider];
   const runtime_id = draft.selection.runtime_profile_id ?? "";
   const agent = options?.project_id === draft.project_id ? options.providers.find((entry) => entry.provider === provider) : undefined;
@@ -61,17 +62,17 @@ export function DraftConversation({ draft, projects, workspace_available, worksp
     workspace_available && !!project?.available && agent_available && plan_current && !options_loading && !options_error, on_load_models);
   const model_current = model.selectionValid(draft.model);
   const images_allowed = agent?.supports_images === true
-    && (!draft.model || model_current && (provider === "qoder" || draft.model.choice.supports_images));
+    && (!draft.model || model_current && (acp_provider || draft.model.choice.supports_images));
   const length = Array.from(draft.prompt).length;
   const over_limit = length > MAX_MESSAGE_LENGTH;
   const can_send = workspace_available && !!project?.available && agent_available && !options_loading && !options_error
     && !draft.locked && !draft.sending && !over_limit && (!!draft.prompt.trim() || !!draft.images.length)
     && plan_current && model_current && (!draft.images.length || images_allowed);
   const checking_existing = draft.locked || draft.uncertain;
-  const pending_session = draft.locked && provider === "qoder" && draft.snapshot?.creation_input_state !== "accepted"
+  const pending_session = draft.locked && acp_provider && draft.snapshot?.creation_input_state !== "accepted"
     && draft.snapshot?.creation_input_state !== "rejected" && draft.snapshot?.status !== "failed"
     && draft.snapshot?.status !== "stopped" && draft.snapshot?.creation_phase !== "failed"
-    && draft.snapshot?.session?.provider === "qoder" && !draft.snapshot.session.is_subagent
+    && draft.snapshot?.session?.provider === provider && !draft.snapshot.session.is_subagent
     && draft.snapshot.session.session_key === draft.snapshot.session_key ? draft.snapshot.session : null;
   const unavailable_projects = projects.filter((entry) => !entry.available);
 

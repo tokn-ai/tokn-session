@@ -8,6 +8,9 @@ repository.workspace = true
 readme = "README.md"
 description = "Provider-independent runtime interactions, state, and command admission."
 
+[features]
+acp-stdio = ["tokio/process"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

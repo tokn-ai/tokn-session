@@ -12,6 +12,7 @@ that produced them.
 | OpenCode | `dev` | `017a5977d2` | `5756d59a68` |
 | DeepSeek Harness | `master` | `99f6f02fec` | `2e39e70496` |
 | ZCode | `main` | — | `a4b4445141` (`v4.0.0`) |
+| Grok Build | `main` | — | `2bdd1d6a63` |
 
 ## Codex
 
@@ -126,3 +127,22 @@ follow-up queued during an active turn. All three replies were readable from
 SQLite, and a fresh app-server resumed the session. A separate 0.18.0 question
 round trip verified that a selected option and its note reached the next model
 call.
+
+## Grok Build
+
+The Apache-licensed upstream pin supplies the Rust session storage and ACP
+implementation used for inspection. The released `grok` executable remains the
+managed runtime. Local histories use bounded reads of the native summary and
+update log. The reader retains opaque records when requested and uses durable
+turn completion to settle streamed assistant output.
+
+The adapter uses ACP v1 over stdio and requires native `session/resume` for
+saved sessions. The shared ACP stdio transport also serves Qoder. Grok metadata
+stays in its adapter. The CLI and Viewer both verify exact project and session
+ownership before resuming a saved session.
+
+The official 1.0.96 binary was exercised against a synthetic loopback model
+through ACP creation, exact resume and append, and persisted history reads.
+The Viewer service also verified a cold resume, retained conversation context,
+and a duplicate Send that reused its receipt.
+The public source snapshot predates the staged Grok Build 2.0 rollout.

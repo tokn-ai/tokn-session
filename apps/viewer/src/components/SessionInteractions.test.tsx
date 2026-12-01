@@ -78,7 +78,7 @@ it("submits complete questions with multiple choices, notes and secret input usi
   await waitFor(() => expect(screen.queryByRole("region", { name: "Pending requests" })).not.toBeInTheDocument());
 });
 
-it.each(["zcode", "qoder", "opencode", "dsh"] as const)("shows %s operation details and only permission decisions supplied by the host", async (provider) => {
+it.each(["zcode", "qoder", "grok", "opencode", "dsh"] as const)("shows %s operation details and only permission decisions supplied by the host", async (provider) => {
   vi.mocked(listSessionInteractions).mockResolvedValue(snapshot([{ ...permission, permission_decisions: ["deny"] }]));
   render(<SessionInteractions session={{ ...session, provider }} />); await ready();
   expect(screen.getByText(/printf 'fixture'/).textContent).toBe(permission.details);

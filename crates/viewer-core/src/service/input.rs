@@ -169,6 +169,7 @@ impl ViewerService {
         | ViewerProvider::OpenCode
         | ViewerProvider::ZCode
         | ViewerProvider::Qoder
+        | ViewerProvider::Grok
     ) {
       return Err("This provider has no compatible live history binding yet.".into());
     }
@@ -200,6 +201,9 @@ impl ViewerService {
       && (header.parent_session_id.is_some() || header.agent_role.as_deref() == Some("subagent"))
     {
       return Err("Control DSH subagents through their parent session".into());
+    }
+    if locator.provider == ViewerProvider::Grok && !tokn_session_grok::is_root_session(&header) {
+      return Err("Grok Build only supports direct control of independent sessions".into());
     }
     if locator.provider == ViewerProvider::ZCode && !zcode_is_directly_controllable(&header)
       || locator.provider == ViewerProvider::Qoder && header.parent_session_id.is_some()

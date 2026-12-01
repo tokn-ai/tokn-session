@@ -122,6 +122,7 @@ impl ViewerService {
       ViewerProvider::Pi => tokn_interaction_core::Provider::Pi,
       ViewerProvider::Dsh => tokn_interaction_core::Provider::Dsh,
       ViewerProvider::ZCode => tokn_interaction_core::Provider::ZCode,
+      ViewerProvider::Grok => tokn_interaction_core::Provider::Grok,
       ViewerProvider::OpenCode => {
         self.verify_opencode_control(&locator)?;
         tokn_interaction_core::Provider::OpenCode
@@ -150,6 +151,9 @@ impl ViewerService {
     }
     if locator.provider == ViewerProvider::ZCode && !super::input::zcode_is_directly_controllable(&current) {
       return Err("Control ZCode subagents through their parent session".into());
+    }
+    if locator.provider == ViewerProvider::Grok && !tokn_session_grok::is_root_session(&current) {
+      return Err("Grok Build only supports direct control of independent sessions".into());
     }
     if locator.provider == ViewerProvider::Codex
       && (current.parent_session_id.is_some()

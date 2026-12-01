@@ -32,7 +32,7 @@ questions, transport limits, and ownership.
 A runtime has a host-chosen `runtime_id`, a fresh connection/process
 `instance_id`, a provider, and `Managed` or `Attached` ownership. Commands bind
 both identities and an optional native session ID; mutations require an explicit
-session ID. Multiple sessions can share one Codex/OpenCode/ZCode/Qoder/DSH runtime. Never identify
+session ID. Multiple sessions can share a Codex, OpenCode, ZCode, Qoder, Grok Build, or DSH runtime. Never identify
 a runtime solely by a saved history path, PID, or listening port.
 
 Pi `spawn` owns a headless `--mode rpc` child; `attach` accepts IO handles
@@ -81,6 +81,12 @@ compatibility is isolated in its own adapter module: legacy model catalogs and
 Legacy selection is a pre-dispatch route choice, never a retry after a failed or
 uncertain standard setter. Shared standard wire types do not define these
 compatibility fields or methods.
+
+Grok Build launches `grok agent stdio` with an owned process and uses the
+same standard ACP transport. The host verifies the saved project and session,
+then uses the negotiated `session/resume` method. Grok's separate `session/load`
+method can restore tracked code. Grok-specific session identity and approval
+metadata are handled in `grok-adapter`.
 
 Snapshot inspection does not call a provider, start a process, or resume saved
 work. Initial snapshots require recovery and do not claim a live connection until

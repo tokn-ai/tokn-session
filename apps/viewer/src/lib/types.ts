@@ -132,7 +132,7 @@ export interface TranslateTextResponse {
   texts: string[];
 }
 
-export const PROVIDERS = ["codex", "pi", "opencode", "zcode", "qoder", "workbuddy", "dsh"] as const;
+export const PROVIDERS = ["codex", "pi", "opencode", "zcode", "qoder", "grok", "workbuddy", "dsh"] as const;
 
 export type ViewerProvider = (typeof PROVIDERS)[number];
 
@@ -638,7 +638,7 @@ export interface RuntimeInventory { version: 1; runtimes: RuntimeInfo[]; }
 export interface RuntimeRestartRequest { request_id: string; runtime_id: string; expected_instance_id: string; }
 export interface RuntimeRestartResponse { request_id: string; runtime_id: string; message: string; }
 
-export type RpcProvider = "codex" | "pi" | "open_code" | "zcode" | "qoder" | "dsh";
+export type RpcProvider = "codex" | "pi" | "open_code" | "zcode" | "qoder" | "grok" | "dsh";
 export type RpcRuntimeMode = "managed" | "attached";
 export interface RpcRuntimeProfile {
   profile_id: string;

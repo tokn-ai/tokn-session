@@ -252,7 +252,7 @@ impl RpcRuntimeManager {
   pub(crate) fn record_live_output(&self, event: &RuntimeEvent) -> bool {
     if !matches!(event.kind, RuntimeEventKind::Disconnected { .. })
       && !self.inventory().runtimes.iter().any(|runtime| {
-        runtime.provider == Provider::Qoder
+        matches!(runtime.provider, Provider::Qoder | Provider::Grok)
           && runtime.runtime_id == event.runtime_id
           && runtime.instance_id == event.instance_id
           && runtime.status == "connected"

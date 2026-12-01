@@ -1,7 +1,7 @@
 # Tokn Sessions Viewer
 
 The viewer shares a React UI across desktop, Apell, and browser clients for
-browsing Pi, Codex, OpenCode, ZCode, Qoder, WorkBuddy, and DeepSeek Harness (DSH) sessions in one place. It
+browsing Pi, Codex, OpenCode, ZCode, Qoder, Grok Build, WorkBuddy, and DeepSeek Harness (DSH) sessions in one place. It
 shows root sessions in a searchable, provider-filterable sidebar, expands their
 known subagents on demand, and renders each selected normalized event stream as
 a conversation with inspectable technical events.
@@ -278,6 +278,7 @@ Provider storage is resolved as follows:
   the upstream home-directory fallback is used.
 - ZCode uses `ZCODE_SESSION_DB_PATH` or `ZCODE_SESSION_DB`, then the user
   config's `storage.sessionDbPath`, then `~/.zcode/cli/db/db.sqlite`.
+- Grok Build uses `$GROK_HOME/sessions` or `~/.grok/sessions`.
 - WorkBuddy: `$WORKBUDDY_CONFIG_DIR/workbuddy.db`, then
   `$CODEBUDDY_CONFIG_DIR/workbuddy.db`, then the platform home directory's
   `.workbuddy-ai/workbuddy.db` catalog and its `projects` histories.

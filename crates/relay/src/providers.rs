@@ -3,18 +3,20 @@ use std::path::PathBuf;
 use tokn_session_client::{AgentClient, Source};
 use tokn_session_core::Provider;
 use tokn_session_dsh::DshSessionSource;
+use tokn_session_grok::GrokSessionSource;
 use tokn_session_opencode::OpenCodeSessionSource;
 use tokn_session_qoder::QoderSessionSource;
 use tokn_session_workbuddy::WorkBuddySessionSource;
 
 use crate::ProviderRoot;
 
-pub const PROVIDERS: [Provider; 7] = [
+pub const PROVIDERS: [Provider; 8] = [
   Provider::Codex,
   Provider::Pi,
   Provider::OpenCode,
   Provider::ZCode,
   Provider::Qoder,
+  Provider::Grok,
   Provider::WorkBuddy,
   Provider::Dsh,
 ];
@@ -26,6 +28,7 @@ pub fn source(provider: Provider) -> Source {
     Provider::OpenCode => Source::OpenCode,
     Provider::ZCode => Source::ZCode,
     Provider::Qoder => Source::Qoder,
+    Provider::Grok => Source::Grok,
     Provider::WorkBuddy => Source::WorkBuddy,
     Provider::Dsh => Source::Dsh,
   }
@@ -47,6 +50,7 @@ pub fn provider_roots(provider: Provider, path: Option<PathBuf>) -> Result<Vec<P
     Provider::WorkBuddy => vec![WorkBuddySessionSource::new(path).config_dir()?],
     Provider::Dsh => vec![DshSessionSource::new(path).session_root()?],
     Provider::Qoder => vec![QoderSessionSource::new(path).session_root()?],
+    Provider::Grok => GrokSessionSource::new(path).session_roots()?,
   };
   Ok(
     paths

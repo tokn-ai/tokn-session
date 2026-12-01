@@ -1,4 +1,6 @@
 //! Provider-independent live runtime contracts and orchestration.
+#[cfg(feature = "acp-stdio")]
+pub mod acp_stdio;
 mod contract;
 pub mod managed_sessions;
 mod receipts;

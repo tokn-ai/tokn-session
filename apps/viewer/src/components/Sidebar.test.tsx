@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useState, type ComponentProps } from "react";
-import type { RegisteredProject, SessionOrder, SessionSummary, ViewerProvider } from "../lib/types";
+import { PROVIDERS, type RegisteredProject, type SessionOrder, type SessionSummary, type ViewerProvider } from "../lib/types";
 import type { SessionDraft } from "../lib/useSessionDrafts";
 import { Sidebar } from "./Sidebar";
 
@@ -187,7 +187,7 @@ describe("Sidebar session identity", () => {
   it("keeps provider controls in a disclosure and delegates desktop collapse", () => {
     const collapse = vi.fn();
     renderSidebar([session()], [], null, collapse);
-    const disclosure = screen.getByRole("button", { name: "Providers, 1 of 7 selected" });
+    const disclosure = screen.getByRole("button", { name: `Providers, 1 of ${PROVIDERS.length} selected` });
     expect(disclosure).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("group", { name: "Filter by provider" })).not.toBeInTheDocument();
     fireEvent.click(disclosure);
@@ -316,13 +316,16 @@ describe("Sidebar session identity", () => {
     expect(screen.getByRole("img", { name: "1 unread final reply" })).toBeInTheDocument();
     expect(screen.queryByRole("img", { name: "Running" })).not.toBeInTheDocument();
   });
-  it("offers WorkBuddy as a provider filter", () => {
-    renderSidebar([]);
+  it.each([["workbuddy", "WorkBuddy"], ["grok", "Grok Build"]] as const)("offers %s as a provider filter", (provider, label) => {
+    const toggle = vi.fn();
+    renderSidebar([], [], null, undefined, "time", { on_provider_toggle: toggle });
 
     fireEvent.click(screen.getByRole("button", { name: /^Providers,/ }));
-    const filter = screen.getByRole("button", { name: "WorkBuddy" });
-    expect(filter).toHaveAttribute("data-provider", "workbuddy");
+    const filter = screen.getByRole("button", { name: label });
+    expect(filter).toHaveAttribute("data-provider", provider);
     expect(filter).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(filter);
+    expect(toggle).toHaveBeenCalledExactlyOnceWith(provider);
   });
 
   it("shows an explicit cold-index state instead of treating it as an empty catalog", () => {

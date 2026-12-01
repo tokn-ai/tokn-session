@@ -125,13 +125,14 @@ impl ViewerService {
         tokn_interaction_core::ExecutionState::Unknown => None,
       });
     let readiness = self.sessions.control_readiness(target).await;
-    let live_output = (target.input.provider == ViewerProvider::Qoder && is_running == Some(true))
-      .then(|| {
-        binding
-          .as_ref()
-          .and_then(|binding| self.sessions.runtimes.live_output(binding))
-      })
-      .flatten();
+    let live_output = (matches!(target.input.provider, ViewerProvider::Qoder | ViewerProvider::Grok)
+      && is_running == Some(true))
+    .then(|| {
+      binding
+        .as_ref()
+        .and_then(|binding| self.sessions.runtimes.live_output(binding))
+    })
+    .flatten();
     Ok(SessionControlStatus {
       session_key: target.session_key.clone(),
       provider: target.input.provider,

@@ -203,7 +203,9 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
+          # The socket tests are architecture-independent. Use the Intel pool to
+          # avoid repeated cancellations while waiting for Apple Silicon capacity.
+          - macos-26-intel
           - windows-latest
 
     steps:

@@ -24,6 +24,7 @@ impl DiscoveryEnvironment {
         Provider::OpenCode,
         Provider::ZCode,
         Provider::Qoder,
+        Provider::Grok,
         Provider::Dsh,
       ]
       .into_iter()
@@ -62,6 +63,7 @@ fn provider_command(provider: Provider) -> Result<(&'static str, &'static str, &
     Provider::OpenCode => Ok(("OpenCode", "opencode", "TOKN_SESSION_OPENCODE_EXECUTABLE")),
     Provider::ZCode => Ok(("ZCode", "zcode", "TOKN_SESSION_ZCODE_EXECUTABLE")),
     Provider::Qoder => Ok(("Qoder", "qodercli", "TOKN_SESSION_QODER_EXECUTABLE")),
+    Provider::Grok => Ok(("Grok Build", "grok", "TOKN_SESSION_GROK_EXECUTABLE")),
     Provider::Dsh => Ok(("DSH", "dsh", "TOKN_SESSION_DSH_EXECUTABLE")),
     Provider::Pi => Err("Pi uses its verified managed-session driver".into()),
   }

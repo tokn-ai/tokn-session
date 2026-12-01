@@ -102,16 +102,17 @@ impl SnapshotTailer {
     for header in headers {
       let key = serde_json::to_string(&(&header.path, &header.id)).map_err(|err| err.to_string())?;
       seen.insert(key.clone());
-      if !header.path.is_file() {
+      if self.root.provider != Provider::Grok && !header.path.is_file() {
         continue;
       }
       let mut version = versions(&header.path, false);
-      if self.root.provider == Provider::Dsh {
-        for dependency in tokn_session_dsh::storage_dependency_paths(&header.path)? {
-          if dependency != header.path {
-            version.extend(versions(&dependency, false));
-          }
-        }
+      let dependencies = match self.root.provider {
+        Provider::Dsh => tokn_session_dsh::storage_dependency_paths(&header.path)?,
+        Provider::Grok => tokn_session_grok::storage_dependency_paths(&header.path)?,
+        _ => Vec::new(),
+      };
+      for dependency in dependencies.into_iter().filter(|path| *path != header.path) {
+        version.extend(versions(&dependency, false));
       }
       if self.root.provider == Provider::WorkBuddy {
         version.extend(versions(&self.root.path.join("workbuddy.db"), true));
@@ -126,6 +127,8 @@ impl SnapshotTailer {
         Provider::Dsh => tokn_session_dsh::DshSessionSource::new(Some(self.root.path.clone()))
           .load_session_records_path_with_id(&header.path, &header.id, native, 128 * 1024 * 1024),
         Provider::Qoder => tokn_session_qoder::QoderSessionSource::new(Some(self.root.path.clone()))
+          .load_session_records_path(&header.path, native, 128 * 1024 * 1024),
+        Provider::Grok => tokn_session_grok::GrokSessionSource::new(Some(self.root.path.clone()))
           .load_session_records_path(&header.path, native, 128 * 1024 * 1024),
         _ => unreachable!(),
       };

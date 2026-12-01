@@ -16,6 +16,7 @@ const PROVIDER_LABELS: Record<ViewerProvider, string> = {
   opencode: "OpenCode",
   zcode: "ZCode",
   qoder: "Qoder",
+  grok: "Grok Build",
   workbuddy: "WorkBuddy",
   dsh: "DeepSeek Harness",
 };

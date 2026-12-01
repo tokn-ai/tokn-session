@@ -1,16 +1,11 @@
 use super::{
   PrintAction, PrintSessionRequest, action_prompt, executor_from_env, executor_required_error, split_command_line,
 };
-use serde_json::json;
 use std::{
   collections::BTreeMap,
-  io::{IsTerminal, Write},
   path::{Path, PathBuf},
 };
-use tokn_interaction_core::{
-  Command, DeliveryMode, ExecutionState, InteractionAdapter, InteractionKind, InteractionRequest, InteractionResponse,
-  MessageInput, PermissionDecision, Reply, RuntimeEventKind,
-};
+use tokn_interaction_core::InteractionAdapter;
 use tokn_qoder_adapter::{LaunchOptions, QoderAdapter};
 use tokn_session_qoder::QoderSessionSource;
 
@@ -228,106 +223,20 @@ async fn run_acp(
 }
 
 async fn run_session(adapter: &QoderAdapter, resume: Option<String>, prompt: String) -> Result<(), String> {
-  let mut events = adapter.subscribe();
+  let events = adapter.subscribe();
   let created = match resume {
     Some(id) => adapter.resume_session(&id).await,
     None => adapter.create_session(None).await,
   }
   .map_err(|err| err.to_string())?;
   let target = created.target;
-  emit(&json!({"type":"session_started","provider":"qoder","session_id":target.session_id}))?;
-  let request = InteractionRequest {
-    request_id: uuid::Uuid::new_v4().to_string(),
-    target: target.clone(),
-    command: Command::Message {
-      input: MessageInput {
-        text: prompt,
-        ..MessageInput::default()
-      },
-      delivery: DeliveryMode::Prompt,
-    },
-  };
-  let prompt_id = request.request_id.clone();
-  let admission = adapter.execute(request);
-  tokio::pin!(admission);
-  let mut admitted = false;
-  let mut running = false;
-  let mut finished = false;
-  let mut terminal_status = "idle";
-  let mut stop_reason = None;
-  let mut terminal_error = None;
-  loop {
-    tokio::select! {
-      result = &mut admission, if !admitted => {
-        match result.map_err(|err| err.to_string())? {
-          Reply::Admission(_) | Reply::Acknowledged => admitted = true,
-          _ => return Err("Qoder ACP did not confirm prompt admission".into()),
-        }
-      }
-      event = events.recv() => {
-        let event = event.map_err(|_| "Qoder ACP event stream disconnected or lost updates".to_owned())?;
-        if let RuntimeEventKind::Disconnected { reason } = &event.kind { return Err(format!("Qoder ACP disconnected: {reason}")); }
-        if event.session_id != target.session_id { continue; }
-        match &event.kind {
-          RuntimeEventKind::State(state) => {
-            if state.status == ExecutionState::Running { running = true; }
-            if running && matches!(state.status, ExecutionState::Idle | ExecutionState::Stopped) { finished = true; terminal_status = if state.status == ExecutionState::Stopped { "stopped" } else { "idle" }; }
-          }
-          RuntimeEventKind::InteractionRequested(interaction) => {
-            let terminal = std::io::stdin().is_terminal();
-            let allowed = if terminal && interaction.kind == InteractionKind::Permission {
-              eprint!("Qoder requests permission: {}\nAllow once? [y/N] ", interaction.title);
-              std::io::stderr().flush().map_err(|err| err.to_string())?;
-              tokio::task::spawn_blocking(|| { let mut line = String::new(); std::io::stdin().read_line(&mut line).ok(); line.trim().eq_ignore_ascii_case("y") }).await.unwrap_or(false)
-            } else { false };
-            let response = if interaction.kind == InteractionKind::Permission { InteractionResponse::Permission { decision: if allowed { PermissionDecision::AllowOnce } else { PermissionDecision::Deny } } } else { InteractionResponse::Reject };
-            adapter.execute(InteractionRequest { request_id: uuid::Uuid::new_v4().to_string(), target: target.clone(), command: Command::Respond { interaction_id: interaction.interaction_id.clone(), response } }).await.map_err(|err| err.to_string())?;
-            if !terminal || interaction.kind != InteractionKind::Permission {
-              let _ = adapter.execute(InteractionRequest { request_id: uuid::Uuid::new_v4().to_string(), target: target.clone(), command: Command::CancelTurn }).await;
-              return Err("Qoder requested an interaction that this non-interactive ACP command cannot approve; the request was denied. Run Qoder interactively to continue.".into());
-            }
-          }
-          RuntimeEventKind::Native(value) if value["type"] == "qoder.prompt_result" && value["prompt_id"] == prompt_id => {
-            stop_reason = value["stop_reason"].as_str().map(str::to_owned);
-            terminal_error = match stop_reason.as_deref() {
-              Some("cancelled") => Some("Qoder ACP cancelled the prompt".to_owned()),
-              Some("refusal") => Some("Qoder ACP refused the prompt".to_owned()),
-              _ if value.get("error_kind").is_some() => Some("Qoder ACP prompt failed; its outcome may be uncertain, so it was not retried".to_owned()),
-              _ => None,
-            };
-          }
-          RuntimeEventKind::Disconnected { reason } => return Err(format!("Qoder ACP disconnected: {reason}")),
-          _ => {}
-        }
-        emit(&serde_json::to_value(event).map_err(|err| err.to_string())?)?;
-        if let Some(error) = terminal_error.take() { return Err(error); }
-      }
-    }
-    if admitted && finished && stop_reason.is_some() {
-      emit(
-        &json!({"type":"result","provider":"qoder","session_id":target.session_id,"state":terminal_status,"stop_reason":stop_reason}),
-      )?;
-      return if terminal_status == "stopped" {
-        Err("Qoder ACP stopped before completing the prompt".into())
-      } else {
-        Ok(())
-      };
-    }
-  }
-}
-
-fn emit(value: &serde_json::Value) -> Result<(), String> {
-  let mut output = std::io::stdout().lock();
-  serde_json::to_writer(&mut output, value).map_err(|err| err.to_string())?;
-  output
-    .write_all(b"\n")
-    .and_then(|_| output.flush())
-    .map_err(|err| err.to_string())
+  super::acp::run_prompt(adapter, events, target, prompt, crate::Source::Qoder, "Qoder").await
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
   #[test]
   fn executor_storage_and_mode_flags_are_resolved_before_launch() {
     let cwd = Path::new("/workspace/demo");

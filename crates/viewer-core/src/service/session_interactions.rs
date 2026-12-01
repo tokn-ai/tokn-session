@@ -25,7 +25,11 @@ impl ViewerService {
     // Recorded Codex questions and managed Pi dialogs retain their existing UI.
     if !matches!(
       target.input.provider,
-      ViewerProvider::ZCode | ViewerProvider::Qoder | ViewerProvider::OpenCode | ViewerProvider::Dsh
+      ViewerProvider::ZCode
+        | ViewerProvider::Qoder
+        | ViewerProvider::Grok
+        | ViewerProvider::OpenCode
+        | ViewerProvider::Dsh
     ) {
       return Ok(result);
     }
@@ -77,7 +81,11 @@ impl ViewerService {
     };
     if !matches!(
       target.input.provider,
-      ViewerProvider::ZCode | ViewerProvider::Qoder | ViewerProvider::OpenCode | ViewerProvider::Dsh
+      ViewerProvider::ZCode
+        | ViewerProvider::Qoder
+        | ViewerProvider::Grok
+        | ViewerProvider::OpenCode
+        | ViewerProvider::Dsh
     ) {
       return Ok(rejected("This provider uses its existing interaction controls"));
     }

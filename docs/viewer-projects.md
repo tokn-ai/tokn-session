@@ -1,7 +1,7 @@
 # Viewer projects and session creation
 
 The desktop viewer discovers or manually registers folders and creates Pi, Codex, OpenCode,
-ZCode, Qoder, and DSH sessions on the viewing computer’s local connection. The project registry
+ZCode, Qoder, Grok Build, and DSH sessions on the viewing computer’s local connection. The project registry
 and creation commands remain unavailable to browser, HTTP/Hub remote, session-share
 and External reader connections. ZCode and Qoder also support CLI `create` and `append`.
 
@@ -22,7 +22,7 @@ window closes or reloads. **Discard draft** removes an editable draft immediatel
 
 **Automatic** uses a suitable
 provider default or a single suitable saved profile. Ambiguous profiles require
-an explicit choice. If no suitable saved profile exists, Codex/OpenCode/ZCode/Qoder/DSH can
+an explicit choice. If no suitable saved profile exists, Codex, OpenCode, ZCode, Qoder, Grok Build, and DSH can
 use a local executable discovered through their `TOKN_SESSION_*_EXECUTABLE`
 override or `PATH`; see [runtime configuration](viewer-rpc-runtimes.md).
 An explicit profile or executable override never silently falls back. Missing
@@ -31,8 +31,8 @@ configuration without starting a runtime.
 Unavailable RPC agents offer **Configure agent runtime**, opening Settings at
 **Agent runtimes**. Returning to the draft or saving a runtime profile refreshes
 its configuration without discarding text, images or the selected project.
-OpenCode, ZCode and Qoder saved runtime folders must match the draft's project folder;
-discovered runtimes are scoped to that folder.
+OpenCode, ZCode, Qoder, and Grok Build saved runtime folders must match the draft's
+project folder. Discovered runtimes are scoped to that folder.
 New session remains accessible when no folder is available. Choose **Add project**
 inside the conversation to register an existing directory and return to the same
 provider, prompt and image draft.
@@ -115,7 +115,7 @@ open existing saved history; only a new explicit Send resumes its runtime.
 ## Folder discovery and registration
 
 Every valid absolute `cwd` discovered in saved Codex, Pi, OpenCode, ZCode,
-Qoder, WorkBuddy or DSH session metadata becomes a registered launch folder. Discovery
+Qoder, Grok Build, WorkBuddy, or DSH session metadata becomes a registered launch folder. Discovery
 uses the metadata catalog, never sidebar filters or the currently loaded page.
 A verified index can seed these folders without reopening provider histories.
 Legacy indexes first reread lightweight headers to verify exact paths; older
