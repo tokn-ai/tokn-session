@@ -1,4 +1,6 @@
 //! Read release metadata for the discovered executable without invoking it.
+mod node;
+
 use crate::ToolId;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
@@ -39,6 +41,7 @@ pub(crate) fn read(tool: ToolId, target: &Path) -> Option<String> {
     ToolId::Pi => &["@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"],
     ToolId::Dsh => &["@deepseek-ai/dsh"],
     ToolId::Qoder => &["@qoder-ai/qodercli"],
+    ToolId::Node => return node::read(target),
     ToolId::Npm => &["npm"],
     _ => return None,
   };
@@ -87,9 +90,8 @@ fn matches_entrypoint(directory: &Path, entrypoint: &Path, target: &Path) -> boo
       .is_ok_and(|path| path == target)
 }
 
-fn read_manifest<T: DeserializeOwned>(path: &Path) -> Option<T> {
-  let metadata = fs::symlink_metadata(path).ok()?;
-  if !metadata.is_file() || metadata.len() > METADATA_LIMIT {
+fn open_regular(path: &Path) -> Option<fs::File> {
+  if !fs::symlink_metadata(path).ok()?.is_file() {
     return None;
   }
   let mut options = OpenOptions::new();
@@ -100,8 +102,13 @@ fn read_manifest<T: DeserializeOwned>(path: &Path) -> Option<T> {
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
   }
   let file = options.open(path).ok()?;
+  file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn read_metadata(path: &Path) -> Option<Vec<u8>> {
+  let file = open_regular(path)?;
   let metadata = file.metadata().ok()?;
-  if !metadata.is_file() || metadata.len() > METADATA_LIMIT {
+  if metadata.len() > METADATA_LIMIT {
     return None;
   }
   let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -109,7 +116,11 @@ fn read_manifest<T: DeserializeOwned>(path: &Path) -> Option<T> {
   if bytes.len() as u64 > METADATA_LIMIT {
     return None;
   }
-  serde_json::from_slice(&bytes).ok()
+  Some(bytes)
+}
+
+fn read_manifest<T: DeserializeOwned>(path: &Path) -> Option<T> {
+  serde_json::from_slice(&read_metadata(path)?).ok()
 }
 
 #[cfg(test)]

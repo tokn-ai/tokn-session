@@ -12,10 +12,30 @@ use tokn_session_storage::SessionPaths;
 pub use discovery::{discover, launch_path};
 pub use store::{InstalledTool, ToolLease, ToolStore};
 
-// Keep the wire ID, executable name and provider override together. A registered
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolGroup {
+  Tokn,
+  Agents,
+  Common,
+}
+
+impl ToolGroup {
+  pub const ALL: [Self; 3] = [Self::Tokn, Self::Agents, Self::Common];
+
+  pub const fn label(self) -> &'static str {
+    match self {
+      Self::Tokn => "Tokn",
+      Self::Agents => "Agents",
+      Self::Common => "Common tools",
+    }
+  }
+}
+
+// Keep group, wire ID, executable name and provider override together. A registered
 // external utility can appear in the inventory without an installation recipe.
 macro_rules! tool_catalog {
-  ($( $variant:ident => ($id:literal, $label:literal, $command:literal, $override:expr) ),+ $(,)?) => {
+  ($( $variant:ident => ($group:ident, $id:literal, $label:literal, $command:literal, $override:expr) ),+ $(,)?) => {
     #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
     pub enum ToolId {
       $(#[serde(rename = $id)] $variant),+
@@ -23,6 +43,7 @@ macro_rules! tool_catalog {
 
     impl ToolId {
       pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+      pub const fn group(self) -> ToolGroup { match self { $(Self::$variant => ToolGroup::$group),+ } }
       pub const fn as_str(self) -> &'static str { match self { $(Self::$variant => $id),+ } }
       pub const fn name(self) -> &'static str { match self { $(Self::$variant => $label),+ } }
       pub const fn command(self) -> &'static str { match self { $(Self::$variant => $command),+ } }
@@ -32,19 +53,19 @@ macro_rules! tool_catalog {
 }
 
 tool_catalog! {
-  Codex => ("codex", "Codex", "codex", Some(tokn_codex_adapter::executable::EXECUTABLE_OVERRIDE)),
-  OpenCode => ("opencode", "OpenCode", "opencode", Some("TOKN_SESSION_OPENCODE_EXECUTABLE")),
-  Pi => ("pi", "Pi", "pi", Some("TOKN_SESSION_PI_EXECUTABLE")),
-  Dsh => ("dsh", "DSH", "dsh", Some("TOKN_SESSION_DSH_EXECUTABLE")),
-  ZCode => ("zcode", "ZCode", "zcode", Some("TOKN_SESSION_ZCODE_EXECUTABLE")),
-  Grok => ("grok", "Grok Build", "grok", Some("TOKN_SESSION_GROK_EXECUTABLE")),
-  Qoder => ("qoder", "Qoder", "qodercli", Some("TOKN_SESSION_QODER_EXECUTABLE")),
-  Node => ("node", "Node.js", "node", None),
-  Npm => ("npm", "npm", "npm", None),
-  Git => ("git", "Git", "git", None),
-  Ripgrep => ("ripgrep", "ripgrep", "rg", None),
-  ToknSession => ("tokn-session", "Tokn Session", "tokn-session", None),
-  ToknRelay => ("tokn-session-relay", "Tokn Session Relay", "tokn-session-relay", None),
+  ToknSession => (Tokn, "tokn-session", "Tokn Session", "tokn-session", None),
+  ToknRelay => (Tokn, "tokn-session-relay", "Tokn Session Relay", "tokn-session-relay", None),
+  Codex => (Agents, "codex", "Codex", "codex", Some(tokn_codex_adapter::executable::EXECUTABLE_OVERRIDE)),
+  OpenCode => (Agents, "opencode", "OpenCode", "opencode", Some("TOKN_SESSION_OPENCODE_EXECUTABLE")),
+  Pi => (Agents, "pi", "Pi", "pi", Some("TOKN_SESSION_PI_EXECUTABLE")),
+  Dsh => (Agents, "dsh", "DSH", "dsh", Some("TOKN_SESSION_DSH_EXECUTABLE")),
+  ZCode => (Agents, "zcode", "ZCode", "zcode", Some("TOKN_SESSION_ZCODE_EXECUTABLE")),
+  Grok => (Agents, "grok", "Grok Build", "grok", Some("TOKN_SESSION_GROK_EXECUTABLE")),
+  Qoder => (Agents, "qoder", "Qoder", "qodercli", Some("TOKN_SESSION_QODER_EXECUTABLE")),
+  Node => (Common, "node", "Node.js", "node", None),
+  Npm => (Common, "npm", "npm", "npm", None),
+  Git => (Common, "git", "Git", "git", None),
+  Ripgrep => (Common, "ripgrep", "ripgrep", "rg", None),
 }
 
 impl FromStr for ToolId {
@@ -80,6 +101,7 @@ pub struct ToolCopy {
 pub struct ToolEntry {
   pub id: String,
   pub name: String,
+  pub group: ToolGroup,
   pub installable: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub issue: Option<String>,

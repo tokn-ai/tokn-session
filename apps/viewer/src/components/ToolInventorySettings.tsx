@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { installTool, removeTool, updateTool } from "../lib/tauri";
-import type { InventoryTool, ToolCopy } from "../lib/types";
+import type { InventoryTool, ToolCopy, ToolInventory } from "../lib/types";
 import { useToolInventory } from "../lib/useToolInventory";
 import "./ToolInventorySettings.css";
 
@@ -53,12 +53,12 @@ function CopyRow({ tool, copy, disabled, change }: {
   </li>;
 }
 
-function ToolGroup({ tool, disabled, change }: { tool: InventoryTool; disabled: boolean; change: Change }) {
+function ToolCard({ tool, disabled, change }: { tool: InventoryTool; disabled: boolean; change: Change }) {
   const id = useId();
   const installed = tool.copies.some((copy) => copy.source === "tokn_installed");
   return <article className="tool-inventory__tool" aria-labelledby={id}>
     <div className="tool-inventory__heading">
-      <h4 id={id}>{tool.name}</h4>
+      <h5 id={id}>{tool.name}</h5>
       {tool.copies.length > 1 && <span className="tool-inventory__count">{tool.copies.length} copies</span>}
       {!tool.installable && !installed && tool.copies.length > 0 && <span className="tool-inventory__count">Discovery only</span>}
       {tool.installable && !installed && !tool.issue && <button type="button" disabled={disabled} aria-label={`Install ${tool.name}`}
@@ -70,6 +70,42 @@ function ToolGroup({ tool, disabled, change }: { tool: InventoryTool; disabled: 
     )}</ul> : !tool.issue && <p className="tool-inventory__note">{tool.installable ? "No copies found." : "No copies found. Installation through Tokn is unavailable."}</p>}
     {tool.copies.length > 0 && !tool.copies.some((copy) => copy.selected) && <p className="tool-inventory__note">No default copy selected.</p>}
   </article>;
+}
+
+function InventoryGroups({ inventory, disabled, change }: { inventory: ToolInventory; disabled: boolean; change: Change }) {
+  const id = useId();
+  const groups: Record<InventoryTool["group"], { title: string; tools: InventoryTool[] }> = {
+    tokn: { title: "Tokn", tools: [] },
+    agents: { title: "Agents", tools: [] },
+    common: { title: "Common tools", tools: [] },
+  };
+  for (const tool of inventory.tools) groups[tool.group].tools.push(tool);
+  const endpoints = inventory.endpoints ?? [];
+  if (!inventory.tools.length && !endpoints.length) {
+    return <p className="tool-inventory__note">No executable tools found on this computer.</p>;
+  }
+  return <div className="tool-inventory__groups">{Object.entries(groups).map(([group, { title, tools }]) => {
+    const show_endpoints = group === "common" && endpoints.length > 0;
+    if (!tools.length && !show_endpoints) return null;
+    const heading_id = `${id}-${group}`;
+    return <section key={group} className="tool-inventory__group" aria-labelledby={heading_id}>
+      <h4 id={heading_id}>{title}</h4>
+      {tools.map((tool) => <ToolCard key={tool.id} tool={tool} disabled={disabled} change={change} />)}
+      {show_endpoints && <div className="tool-inventory__tool">
+        <div className="tool-inventory__heading"><h5>Remote MCP servers</h5></div>
+        <ul aria-label="Registered external MCP servers">
+          {endpoints.map((endpoint) =>
+            <li key={JSON.stringify([endpoint.name, endpoint.url])} className="tool-inventory__copy">
+              <div className="tool-inventory__copy-info">
+                <div className="tool-inventory__metadata"><strong>{endpoint.name}</strong><span>External</span></div>
+                <code>{endpoint.url}</code>
+              </div>
+            </li>
+          )}
+        </ul>
+      </div>}
+    </section>;
+  })}</div>;
 }
 
 export function ToolInventorySettings({ active }: { active: boolean }) {
@@ -84,24 +120,6 @@ export function ToolInventorySettings({ active }: { active: boolean }) {
     {status && <p className="tool-inventory__note" role="status">{status}</p>}
     {action_error && <p className="settings-page__error" role="alert">{action_error}</p>}
     {read_error && <p className="settings-page__error" role="alert">Couldn’t refresh tools. {read_error}</p>}
-    {inventory && <div className="tool-inventory__groups">
-      {inventory.tools.map((tool) =>
-        <ToolGroup key={tool.id} tool={tool} disabled={!active || !!status || !!read_error} change={change} />
-      )}
-      {!inventory.tools.length && <p className="tool-inventory__note">No executable tools found on this computer.</p>}
-    </div>}
-    {!!inventory?.endpoints?.length && <div className="tool-inventory__endpoints">
-      <h4>Remote MCP servers</h4>
-      <ul aria-label="Registered external MCP servers">
-        {inventory.endpoints.map((endpoint) =>
-          <li key={JSON.stringify([endpoint.name, endpoint.url])} className="tool-inventory__copy">
-            <div className="tool-inventory__copy-info">
-              <div className="tool-inventory__metadata"><strong>{endpoint.name}</strong><span>External</span></div>
-              <code>{endpoint.url}</code>
-            </div>
-          </li>
-        )}
-      </ul>
-    </div>}
+    {inventory && <InventoryGroups inventory={inventory} disabled={!active || !!status || !!read_error} change={change} />}
   </section>;
 }

@@ -713,6 +713,7 @@ export interface ToolCopy {
 export interface InventoryTool {
   id: string;
   name: string;
+  group: "tokn" | "agents" | "common";
   installable: boolean;
   copies: ToolCopy[];
   issue?: string | null;

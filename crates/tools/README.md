@@ -10,6 +10,11 @@ tokn-session tools update codex
 tokn-session tools remove codex
 ```
 
+The inventory has three groups. **Tokn** contains the session CLI and relay.
+**Agents** contains provider executables such as Codex and Pi. **Common tools**
+contains Node.js, npm, Git, ripgrep, additional utilities and registered MCP
+endpoints. Within each group, executable copies are labeled by their source.
+
 | Copy | Where it comes from | How to change it |
 | --- | --- | --- |
 | Bundled | Executable packaged in Tokn’s tool resources | Update the Tokn distribution |
@@ -17,6 +22,9 @@ tokn-session tools remove codex
 | External | An executable found on PATH, explicitly configured, or supplied by another app | Use its original installer |
 
 Each executable has a path and, when available from package metadata, a version.
+For Node.js, Tokn reads the version from the Windows executable, a runtime
+manifest that names the binary, or the release header in its installation.
+Copies without matching metadata show an unknown version.
 The default for new automatic launches follows the provider executable override,
 Tokn-installed copy, bundled copy, then PATH order. Codex can also use the CLI
 inside ChatGPT on macOS. A saved runtime profile or explicit CLI executor can

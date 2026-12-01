@@ -1,5 +1,5 @@
 //! Optional host declarations for tools outside the built-in catalog.
-use super::{ExternalEndpoint, ToolCopy, ToolEntry, ToolId, ToolInventory, ToolSource};
+use super::{ExternalEndpoint, ToolCopy, ToolEntry, ToolGroup, ToolId, ToolInventory, ToolSource};
 use crate::discovery::LaunchIdentity;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -55,6 +55,10 @@ pub(super) fn append(path: &Path, inventory: &mut ToolInventory) -> Result<(), S
       Some(index) => &mut inventory.tools[index],
       None => {
         inventory.tools.push(ToolEntry {
+          group: declaration
+            .id
+            .parse::<ToolId>()
+            .map_or(ToolGroup::Common, ToolId::group),
           id: declaration.id,
           name: declaration.name,
           installable: false,
@@ -143,6 +147,7 @@ mod tests {
     .unwrap();
     let mut inventory = ToolInventory::default();
     append(&cfg, &mut inventory).unwrap();
+    assert_eq!(inventory.tools[0].group, ToolGroup::Agents);
     let copies = &inventory.tools[0].copies;
     assert_eq!(copies.len(), 2);
     assert_eq!(copies[0].path, dir.path().join("first/dsh"));
@@ -162,6 +167,7 @@ mod tests {
     tokn_session_storage::update_private_json(&cfg, 65536, |_: Option<serde_json::Value>| Ok(record)).unwrap();
     let mut inventory = ToolInventory::default();
     append(&cfg, &mut inventory).unwrap();
+    assert_eq!(inventory.tools[0].group, ToolGroup::Common);
     assert!(!inventory.tools[0].installable);
     assert_eq!(inventory.tools[0].copies[0].source, ToolSource::External);
     assert_eq!(inventory.tools[0].copies[0].path, executable);

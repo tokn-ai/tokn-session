@@ -1,4 +1,4 @@
-use tokn_session_tools::{ToolId, ToolSource, ToolStore, host_inventory};
+use tokn_session_tools::{ToolEntry, ToolGroup, ToolId, ToolInventory, ToolSource, ToolStore, host_inventory};
 
 pub(crate) const USAGE: &str = "tokn-session tools list [--json]\n  tokn-session tools install|update|remove <tool>";
 
@@ -42,36 +42,7 @@ impl ToolCommand {
         );
         return Ok(());
       }
-      for tool in inventory.tools {
-        println!("{} ({})", tool.name, tool.id);
-        if let Some(issue) = tool.issue {
-          println!("  {issue}");
-        } else if tool.copies.is_empty() {
-          println!("  No copies found");
-        }
-        for copy in tool.copies {
-          let source = match copy.source {
-            ToolSource::Bundled => "Bundled",
-            ToolSource::ToknInstalled => "Tokn-installed",
-            ToolSource::External => "External",
-          };
-          let status = if !copy.ready {
-            " [repair needed]"
-          } else if copy.selected {
-            " [default]"
-          } else {
-            ""
-          };
-          println!(
-            "  {source}{status}  {}  {}",
-            copy.version.as_deref().unwrap_or("unknown version"),
-            copy.path.display()
-          );
-        }
-      }
-      for endpoint in inventory.endpoints {
-        println!("{} (external MCP)  {}", endpoint.name, endpoint.url);
-      }
+      print_inventory(&inventory);
       return Ok(());
     }
     let store = ToolStore::for_host()?;
@@ -90,5 +61,50 @@ impl ToolCommand {
       Self::Remove(tool) => store.remove(tool, &current(tool)?.generation),
       _ => unreachable!(),
     }
+  }
+}
+
+fn print_inventory(inventory: &ToolInventory) {
+  for group in ToolGroup::ALL {
+    if group != ToolGroup::Tokn {
+      println!();
+    }
+    println!("{}", group.label());
+    for tool in inventory.tools.iter().filter(|tool| tool.group == group) {
+      print_tool(tool);
+    }
+    if group == ToolGroup::Common {
+      for endpoint in &inventory.endpoints {
+        println!("  {} (external MCP)  {}", endpoint.name, endpoint.url);
+      }
+    }
+  }
+}
+
+fn print_tool(tool: &ToolEntry) {
+  println!("  {} ({})", tool.name, tool.id);
+  if let Some(issue) = &tool.issue {
+    println!("    {issue}");
+  } else if tool.copies.is_empty() {
+    println!("    No copies found");
+  }
+  for copy in &tool.copies {
+    let source = match copy.source {
+      ToolSource::Bundled => "Bundled",
+      ToolSource::ToknInstalled => "Tokn-installed",
+      ToolSource::External => "External",
+    };
+    let status = if !copy.ready {
+      " [repair needed]"
+    } else if copy.selected {
+      " [default]"
+    } else {
+      ""
+    };
+    println!(
+      "    {source}{status}  {}  {}",
+      copy.version.as_deref().unwrap_or("unknown version"),
+      copy.path.display()
+    );
   }
 }

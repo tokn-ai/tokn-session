@@ -211,6 +211,7 @@ impl Candidates {
     ToolEntry {
       id: tool.as_str().to_owned(),
       name: tool.name().to_owned(),
+      group: tool.group(),
       installable: issue.is_none() && ToolStore::supports(tool),
       issue,
       copies: copies.into_iter().map(|(_, copy)| copy).collect(),

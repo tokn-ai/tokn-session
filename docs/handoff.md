@@ -4,8 +4,9 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Current Status
 
-The local desktop and `tokn-session tools` share a host tool inventory and
-generation-scoped installation store. Automatic launches resolve executable
+The local desktop and `tokn-session tools` group the host inventory into Tokn,
+Agents and Common tools. Each executable copy has its own source and version
+when available. Automatic launches resolve executable
 overrides, Tokn-installed copies, bundled tools and external copies in that
 order. Only the current Tokn installation receipt permits an update or removal.
 See [Host tools](../crates/tools/README.md).

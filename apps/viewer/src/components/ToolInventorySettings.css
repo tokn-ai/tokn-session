@@ -13,7 +13,8 @@
   gap: 8px;
 }
 
-.tool-inventory__heading :is(h3, h4) {
+.tool-inventory__heading :is(h3, h5),
+.tool-inventory__group > h4 {
   margin: 0;
   color: var(--text);
   font-size: 14px;
@@ -21,7 +22,7 @@
   overflow-wrap: anywhere;
 }
 
-.tool-inventory__heading h4 { font-size: 13px; }
+.tool-inventory__heading h5 { font-size: 13px; }
 .tool-inventory__heading > button { margin-inline-start: auto; }
 .tool-inventory__intro,
 .tool-inventory__note,
@@ -33,7 +34,8 @@
 
 .tool-inventory__intro { margin: 4px 0 14px; }
 .tool-inventory__note { margin: 7px 0 0; }
-.tool-inventory__groups { display: grid; gap: 10px; }
+.tool-inventory__groups { display: grid; gap: 22px; }
+.tool-inventory__group { display: grid; min-width: 0; gap: 8px; }
 .tool-inventory__tool {
   min-width: 0;
   padding: 12px 14px;
@@ -42,8 +44,6 @@
   border-radius: 10px;
 }
 
-.tool-inventory__endpoints { margin-top: 18px; }
-.tool-inventory__endpoints h4 { margin: 0; font-size: 13px; }
 .tool-inventory ul { padding: 0; margin: 4px 0 0; list-style: none; }
 .tool-inventory__copy {
   display: flex;
