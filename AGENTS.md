@@ -41,7 +41,6 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/interaction-core`: provider-independent live contracts, managed-session and durable multi-provider creation orchestration, runtime lifecycle/bind recovery, native ownership, pending interactions, and bounded admission receipts.
 - `crates/interaction-tests`: private real-agent RPC capture/replay harness and loopback scripted model server.
 - `crates/{codex,pi,opencode,zcode,dsh,qoder,grok,workbuddy}-protocol`: provider wire types. Each `rollout` module describes persisted records. `rpc` describes native live control, `acp` describes provider extensions, and OpenCode also has a `run` module for one-shot command output.
-- `crates/{codex,pi,opencode,dsh}-rpc-protocol`: compatibility re-exports for the published standalone RPC crate names.
 - `crates/acp-protocol`: shared standard ACP types with opaque provider metadata.
 - `crates/{codex,pi,opencode,zcode,dsh}-adapter`: Rust native transports and runtime implementations of the interaction contract.
 - `crates/dsh`: read-only DSH JSONL/Zstandard session discovery and normalization.

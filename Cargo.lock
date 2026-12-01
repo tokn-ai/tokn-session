@@ -6541,13 +6541,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokn-codex-rpc-protocol"
-version = "0.1.1"
-dependencies = [
- "tokn-codex-protocol",
-]
-
-[[package]]
 name = "tokn-dsh-adapter"
 version = "0.1.1"
 dependencies = [
@@ -6570,13 +6563,6 @@ version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "tokn-dsh-rpc-protocol"
-version = "0.1.1"
-dependencies = [
- "tokn-dsh-protocol",
 ]
 
 [[package]]
@@ -6725,13 +6711,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokn-opencode-rpc-protocol"
-version = "0.1.1"
-dependencies = [
- "tokn-opencode-protocol",
-]
-
-[[package]]
 name = "tokn-pi-adapter"
 version = "0.1.1"
 dependencies = [
@@ -6755,13 +6734,6 @@ version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "tokn-pi-rpc-protocol"
-version = "0.1.1"
-dependencies = [
- "tokn-pi-protocol",
 ]
 
 [[package]]

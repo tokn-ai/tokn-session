@@ -22,7 +22,7 @@ while retaining changed files and newly observed paths. `humanCommand` uses the
 [desktop's native review dialog](viewer-rpc-runtimes.md#profiles-and-storage) on
 managed Codex runtimes. Unknown command-approval kinds still reject.
 
-Affected crates: `codex`, `codex-rpc-protocol`, `codex-adapter`, and `viewer-core`,
+Affected crates: `codex`, `codex-protocol`, `codex-adapter`, and `viewer-core`,
 plus the desktop Viewer. Existing app-server sends, questions, turn controls,
 rollout identity/ordinals, and local catalog formats remain compatible.
 Explicit model-provider catalog filtering, account-scoped discovery, moderation
@@ -38,8 +38,8 @@ generic queue acceptance from a promise to run after the current turn.
 Historical top-level usage, context edits, system messages, and compaction system
 text have tolerant views with full native records preserved.
 
-Affected crates: `pi-protocol`, `pi`, `pi-rpc-protocol`, `pi-adapter`,
-`interaction-core`, and Viewer admission mapping. The retained 0.82.1 native
+Affected crates: `pi-protocol`, `pi`, `pi-adapter`, `interaction-core`,
+and Viewer admission mapping. The retained 0.82.1 native
 recording and its preparation revision are intentionally unchanged.
 
 ## OpenCode 2.3
@@ -59,8 +59,8 @@ and can be declined. Explicit workspace attachment rejects where the current
 server cannot attest the requested workspace. A failed mutation never retries
 through the other API.
 
-Affected crates: `opencode-protocol`, `opencode`, `opencode-rpc-protocol`,
-`opencode-adapter`, `interaction-tests`, and `viewer-core`, plus the shared Viewer.
+Affected crates: `opencode-protocol`, `opencode`, `opencode-adapter`,
+`interaction-tests`, and `viewer-core`, plus the shared Viewer.
 A separate current native recording covers creation, output, forms, permissions,
 steering, queueing, and cancellation; the earlier recording remains intact.
 
@@ -84,7 +84,7 @@ Per-use approval requires a bounded same-session, same-call tool input preview;
 unobserved operations remain deny-only. Timed question expiry and uncertain user
 responses share one dispatch reservation, so no competing outcome is replayed.
 
-Affected crates: `dsh-protocol`, `dsh`, `dsh-rpc-protocol`, `dsh-adapter`, `client`,
+Affected crates: `dsh-protocol`, `dsh`, `dsh-adapter`, `client`,
 `relay`, `viewer-core`, and `interaction-tests`, plus the shared Viewer. SDK types
 are updated separately from the Gateway adapter. The legacy source preparation
 script and capture remain tied to their actual old revision; the current native

@@ -82,6 +82,17 @@ spelling.
 To retain the complete envelope, serialize `PiSessionLine` or use `native()`;
 serializing a nested typed item alone is not an envelope round trip.
 
+## Live RPC
+
+The `rpc` module models Pi's headless JSONL requests, responses, notifications,
+session state, and extension dialogs using the pinned `vendor/pi` schema.
+Unknown or malformed inbound records retain their native JSON.
+
+`parse_model`, `parse_model_catalog`, and `State::parsed_model` validate native
+model identities and image support. `ExtensionDialog::response` checks answer
+types, sizes, and selections against the request. `parse_input_disposition`
+distinguishes newer admission results from legacy acceptance-only replies.
+
 ## Maintenance
 
 Use `vendor/pi` and representative historical session files as the schema

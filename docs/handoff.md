@@ -235,8 +235,7 @@ published crate archives.
 Live interaction has a provider-independent `interaction-core` and provider
 adapters. Provider protocol crates expose `rollout` for persisted records,
 `rpc` for supported native live contracts, and `acp` for provider extensions.
-OpenCode exposes `run` for one-shot CLI JSONL. The old standalone RPC crates
-re-export the corresponding provider modules for compatibility.
+OpenCode exposes `run` for one-shot CLI JSONL.
 The core owns instance-bound dispatch, capabilities, live pending
 interactions, cancellation-safe admissions, and bounded receipts; protocol and
 core crates do not import providers. Codex uses app-server stdio, WS(S), and Unix sockets. Pi uses
