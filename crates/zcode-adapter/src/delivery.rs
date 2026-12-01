@@ -1,26 +1,7 @@
 //! Native V4 guidance and follow-up admission, with no host-side delivery guess.
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CommandAck {
-  command_id: String,
-  status: String,
-  #[serde(rename = "revisionAtDecision")]
-  _revision_at_decision: u64,
-  reason_code: Option<String>,
-  result: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InputAccepted {
-  #[serde(rename = "type")]
-  kind: String,
-  delivery: String,
-  input_id: String,
-}
+use tokn_zcode_protocol::rpc::{CommandAck, InputAccepted};
 
 impl Inner {
   pub(super) async fn deliver_followup(

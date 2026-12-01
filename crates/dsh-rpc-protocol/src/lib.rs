@@ -1,5 +1,3 @@
-//! Native DSH wire contracts. ApiProxy and the smaller SDK protocol are separate.
-pub mod api;
-pub mod gateway;
-pub mod sdk;
-pub mod sse;
+//! Compatibility exports for DeepSeek Harness RPC wire types.
+
+pub use tokn_dsh_protocol::rpc::*;

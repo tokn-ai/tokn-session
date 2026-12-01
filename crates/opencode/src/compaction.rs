@@ -1,6 +1,7 @@
 use crate::row::OpenCodeMessageRow;
 use serde_json::Value;
 use std::collections::BTreeSet;
+use tokn_opencode_protocol::rollout::v1::{MessageItem, PartItem};
 use tokn_session_core::{
   AgentEvent, CompactionEvent, CompactionState as State, CompactionTokenScope as Scope, Provider, UnknownEvent,
 };
@@ -43,8 +44,7 @@ pub(crate) fn normalize(
       timestamp: row.time_created.map(|time| time.to_string()),
     })
   };
-  if (summary_message && !matches!(row.data.item(), tokn_opencode_protocol::v1::MessageItem::Assistant(_)))
-    || (zcode_summary && markers.is_empty())
+  if (summary_message && !matches!(row.data.item(), MessageItem::Assistant(_))) || (zcode_summary && markers.is_empty())
   {
     return Some(vec![unknown(serde_json::to_value(row).unwrap(), "compaction.summary")]);
   }
@@ -110,7 +110,7 @@ pub(crate) fn normalize(
     let native = part.data.native();
     let boundary = &native["compactBoundary"];
     let status = native["timelineStatus"].as_str().or_else(|| native["status"].as_str());
-    if matches!(part.data.item(), tokn_opencode_protocol::v1::PartItem::Unknown(_)) && native["type"] == "compaction" {
+    if matches!(part.data.item(), PartItem::Unknown(_)) && native["type"] == "compaction" {
       events.push(unknown(native.clone(), "compaction"));
       continue;
     }

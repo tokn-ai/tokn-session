@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::{ExtraFields, UnknownItem, string_field};
+use super::{ExtraFields, UnknownItem, string_field};
 
 /// One JSON value from OpenCode's V1 `message.data` column.
 #[derive(Debug, Clone, PartialEq)]

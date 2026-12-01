@@ -1,31 +1,8 @@
 use crate::{normalize, storage};
-use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use tokn_grok_protocol::rollout::{self, Summary};
 use tokn_session_core::*;
-
-#[derive(Deserialize)]
-pub(crate) struct Summary {
-  pub info: Info,
-  pub created_at: String,
-  pub updated_at: String,
-  #[serde(default)]
-  pub generated_title: Option<String>,
-  #[serde(default)]
-  pub session_summary: String,
-  #[serde(default)]
-  pub parent_session_id: Option<String>,
-  #[serde(default)]
-  pub session_kind: Option<String>,
-  #[serde(default)]
-  pub num_messages: usize,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct Info {
-  pub id: String,
-  pub cwd: String,
-}
 
 pub struct GrokSessionSource {
   session_dir: Option<PathBuf>,
@@ -176,7 +153,7 @@ impl GrokSessionSource {
       }
       let row: Value =
         serde_json::from_slice(bytes).map_err(|error| format!("invalid Grok row {}: {error}", position + 1))?;
-      let params = normalize::params(&row);
+      let params = rollout::params(&row);
       if params
         .get("sessionId")
         .is_some_and(|id| id.as_str() != Some(&reference.id))

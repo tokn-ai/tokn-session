@@ -1,8 +1,9 @@
 #![doc = include_str!("../README.md")]
 
-mod session;
+pub mod rollout;
+pub mod rpc;
 
-pub use session::{
+pub use rollout::{
   ActiveToolsChangeItem, AssistantMessage, BranchSummaryItem, CompactionItem, ContentBlock, ContextEditItem,
   CustomItem, CustomMessageItem, ErrorItem, ExtraFields, ImageContent, LabelItem, LeafItem, Message, MessageItem,
   ModelChangeItem, PiSessionItem, PiSessionLine, SessionHeader, SessionInfoItem, SystemMessage, TextContent,

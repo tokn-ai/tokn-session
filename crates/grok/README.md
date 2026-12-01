@@ -3,8 +3,9 @@
 Read-only discovery and normalization of `${GROK_HOME:-~/.grok}/sessions`.
 `summary.json` supplies identity, title, working directory, timestamps and native
 session kind. `updates.jsonl` supplies the conversation, including standard ACP
-and `_x.ai/session/update` notifications. Derived `chat_history.jsonl` is never
-merged into the conversation. Summary-only sessions are valid empty histories.
+and `_x.ai/session/update` notifications. Both use the projections in
+`tokn-grok-protocol::rollout`. Derived `chat_history.jsonl` is never merged into
+the conversation. Summary-only sessions are valid empty histories.
 
 `GrokSessionSource::new(Some(root))` takes a **sessions directory**, rather than
 GROK_HOME. `session_path(root, cwd, id)` reproduces native working-directory

@@ -1,3 +1,5 @@
+//! Persisted Pi session records.
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};

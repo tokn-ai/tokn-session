@@ -20,7 +20,7 @@ use tokio::{
   sync::{Mutex, broadcast, watch},
   task::JoinHandle,
 };
-use tokn_dsh_rpc_protocol::api;
+use tokn_dsh_protocol::rpc::{api, gateway::SessionState as GatewaySessionState};
 use tokn_interaction_core::*;
 use transport::Transport;
 
@@ -387,12 +387,7 @@ impl DshAdapter {
           Some(
             inner
               .transport
-              .call::<tokn_dsh_rpc_protocol::gateway::SessionState>(
-                rpc_id,
-                "session.state",
-                json!({"sessionId":session_id}),
-                false,
-              )
+              .call::<GatewaySessionState>(rpc_id, "session.state", json!({"sessionId":session_id}), false)
               .await?,
           )
         } else {

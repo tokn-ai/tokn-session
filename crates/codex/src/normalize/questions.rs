@@ -1,6 +1,6 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokn_codex_protocol::{AsyncUserInputQuestion, FunctionCallItem, RequestUserInputEvent};
+use tokn_codex_protocol::rollout::{AsyncUserInputQuestion, FunctionCallItem, RequestUserInputEvent};
 use tokn_session_core::{AgentEvent, Phase, Provider, QuestionRequestEvent, UserQuestion, UserQuestionOption};
 
 use super::{retention::MAX_CORRELATION_BYTES, string_field};
@@ -123,7 +123,7 @@ impl RepliesNormalizer {
 
   pub(super) fn output(
     &mut self,
-    line: &tokn_codex_protocol::RolloutLine,
+    line: &tokn_codex_protocol::rollout::RolloutLine,
     session_id: Option<String>,
   ) -> Option<Vec<AgentEvent>> {
     let payload = line.native().get("payload")?;
@@ -146,9 +146,9 @@ impl RepliesNormalizer {
       return None;
     };
     let decoded = reply_value(output);
-    let response = decoded
-      .as_ref()
-      .and_then(|value| serde_json::from_value::<tokn_codex_protocol::RequestUserInputResponse>(value.clone()).ok());
+    let response = decoded.as_ref().and_then(|value| {
+      serde_json::from_value::<tokn_codex_protocol::rollout::RequestUserInputResponse>(value.clone()).ok()
+    });
     let Some(response) = response.filter(|response| response.answers.keys().all(|id| !id.trim().is_empty())) else {
       return Some(vec![super::unknown_event(
         session_id,
@@ -614,7 +614,7 @@ mod tests {
     .unwrap()
   }
 
-  fn canonical_output(id: &str, answer: Value) -> tokn_codex_protocol::RolloutLine {
+  fn canonical_output(id: &str, answer: Value) -> tokn_codex_protocol::rollout::RolloutLine {
     serde_json::from_value(json!({"type":"event_msg","payload":{
       "type":"item_completed","item":{"type":"FunctionCallOutput","name":"request_user_input","id":id,"output":answer}
     }}))

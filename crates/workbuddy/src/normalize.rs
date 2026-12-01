@@ -4,7 +4,7 @@ use tokn_session_core::{
   ProviderChanged, ReasoningEvent, ResponseMetadata, Role, SessionStarted, ToolCallEvent, ToolRecordKind,
   ToolTransport, UnknownEvent, UsageEvent, UsageKind, tool_kind_for_optional_name, tool_summary_for_io,
 };
-use tokn_workbuddy_protocol::{ContentBlock, WorkBuddySessionItem, WorkBuddySessionLine};
+use tokn_workbuddy_protocol::rollout::{ContentBlock, MessageItem, WorkBuddySessionItem, WorkBuddySessionLine};
 
 pub(crate) struct WorkBuddyNormalizer {
   session_id: String,
@@ -240,7 +240,7 @@ impl WorkBuddyNormalizer {
 
   fn message(
     &self,
-    item: tokn_workbuddy_protocol::MessageItem,
+    item: MessageItem,
     native: Value,
     session_id: String,
     message_id: Option<String>,

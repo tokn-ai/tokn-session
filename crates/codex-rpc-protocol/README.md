@@ -1,7 +1,7 @@
 # tokn-codex-rpc-protocol
 
-Native Codex app-server wire contracts, separate from the persisted rollout
-format in `tokn-codex-protocol`. Based on upstream source
+Compatibility exports for `tokn_codex_protocol::rpc`. New integrations can
+import native Codex app-server types from that module directly. Based on upstream source
 `357fe240c91563c1e6c9690bb27a2e609282d615`. The independent native capture still
 uses installed `codex-cli 0.163.0-alpha.11` and records its original inspected
 source revision; this source audit does not relabel or regenerate that capture.

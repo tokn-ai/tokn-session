@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-use tokn_opencode_rpc_protocol::SseDecoder;
+use tokn_opencode_protocol::rpc::SseDecoder;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 struct Inner {

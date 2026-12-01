@@ -1,9 +1,3 @@
-//! Codex app-server wire contracts, separate from persisted rollout protocols.
-//!
-//! Native app-server omits the JSON-RPC `jsonrpc` field. Unknown envelope fields,
-//! methods, and notification payloads remain available for inspection.
-mod rpc;
-mod types;
+//! Compatibility exports for the native Codex app-server wire contracts.
 
-pub use rpc::*;
-pub use types::*;
+pub use tokn_codex_protocol::rpc::*;

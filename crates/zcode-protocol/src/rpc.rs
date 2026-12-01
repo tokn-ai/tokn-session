@@ -1,0 +1,301 @@
+//! ZCode app-server JSON wire types.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub fn is_response(frame: &Value) -> bool {
+  frame.is_object()
+    && frame.get("method").is_none()
+    && frame.get("id").and_then(Value::as_u64).is_some()
+    && match (frame.get("result"), frame.get("error")) {
+      (Some(_), None) => true,
+      (None, Some(error)) => {
+        error.is_object()
+          && error.get("code").and_then(Value::as_i64).is_some()
+          && error.get("message").and_then(Value::as_str).is_some()
+      }
+      _ => false,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+  pub workspace_path: String,
+  pub workspace_key: String,
+  pub workspace_identity: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSession {
+  pub session_id: String,
+  pub workspace: Workspace,
+  pub session_kind: String,
+  pub model: Option<ModelSelection>,
+}
+
+#[derive(Deserialize)]
+pub struct SessionDirectory {
+  pub sessions: Vec<NativeSession>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSelection {
+  pub provider_id: String,
+  pub model_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub options: Option<ModelOptions>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOptions {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub reasoning_level: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Snapshot {
+  pub protocol: Protocol,
+  pub session: NativeSession,
+  pub runtime: Runtime,
+  pub settings: Settings,
+  pub projection: Projection,
+  #[serde(rename = "slashCommands", default)]
+  pub commands: Vec<SlashCommand>,
+}
+
+#[derive(Deserialize)]
+pub struct Protocol {
+  pub name: String,
+  pub version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Runtime {
+  pub active_turn_id: Option<String>,
+  pub state_revision: u64,
+  pub pending_request_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Projection {
+  pub session_id: String,
+  pub status: String,
+  pub turn_count: u64,
+}
+
+impl Projection {
+  pub fn matches_session(&self, id: &str) -> bool {
+    // The native reducer has no session event to project before the first turn.
+    // The caller independently checks the authoritative session record's ID.
+    self.session_id == id || (self.session_id == "unknown" && self.turn_count == 0 && self.status == "idle")
+  }
+}
+
+#[derive(Deserialize)]
+pub struct Settings {
+  pub model: ModelSettings,
+}
+
+#[derive(Deserialize)]
+pub struct ModelSettings {
+  pub current: Option<ModelSelection>,
+  pub available: Vec<NativeModel>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeModel {
+  #[serde(rename = "ref")]
+  pub selection: ModelSelection,
+  pub label: String,
+  pub disabled_reason: Option<String>,
+  pub properties: Option<ModelProperties>,
+  pub reasoning: Option<ModelReasoning>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProperties {
+  pub input_format: ModelInputFormat,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInputFormat {
+  #[serde(default)]
+  pub supports_image: bool,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelReasoning {
+  pub levels: Vec<ReasoningLevel>,
+  pub default_level: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+pub struct ReasoningLevel {
+  pub value: String,
+}
+
+impl NativeModel {
+  pub fn same_identity(&self, other: &Self) -> bool {
+    self.selection.provider_id == other.selection.provider_id && self.selection.model_id == other.selection.model_id
+  }
+
+  pub fn same_configuration(&self, other: &Self) -> bool {
+    self.label == other.label
+      && self.disabled_reason == other.disabled_reason
+      && self.properties == other.properties
+      && self.reasoning == other.reasoning
+  }
+
+  pub fn supports_images(&self) -> bool {
+    self
+      .properties
+      .as_ref()
+      .is_some_and(|properties| properties.input_format.supports_image)
+  }
+}
+
+#[derive(Deserialize)]
+pub struct SlashCommand {
+  pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandAck {
+  pub command_id: String,
+  pub status: String,
+  #[serde(rename = "revisionAtDecision")]
+  pub _revision_at_decision: u64,
+  pub reason_code: Option<String>,
+  pub result: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputAccepted {
+  #[serde(rename = "type")]
+  pub kind: String,
+  pub delivery: String,
+  pub input_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadState {
+  pub upload_id: String,
+  pub state: String,
+  pub next_chunk_index: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkState {
+  pub upload_id: String,
+  pub next_chunk_index: usize,
+}
+
+#[derive(Deserialize)]
+pub struct Committed {
+  #[serde(rename = "ref")]
+  pub artifact_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackParams {
+  pub request_id: String,
+  pub session_id: String,
+  pub turn_id: Option<String>,
+  pub tool_call_id: Option<String>,
+  pub tool_name: String,
+  pub reason: Option<String>,
+  pub risk_level: Option<String>,
+  #[serde(default)]
+  pub input: Value,
+  pub options: Option<Vec<PermissionOption>>,
+  pub questions: Option<Vec<NativeQuestion>>,
+  pub schema: Option<Value>,
+  pub origin: Option<Value>,
+}
+
+#[derive(Deserialize)]
+pub struct PermissionOption {
+  pub kind: String,
+  pub response: Value,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeQuestion {
+  pub question: String,
+  pub header: String,
+  pub options: Vec<NativeOption>,
+  #[serde(default)]
+  pub multi_select: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct NativeOption {
+  pub label: String,
+  pub value: String,
+  pub description: Option<String>,
+  pub preview: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct QuestionInput {
+  pub questions: Vec<InputQuestion>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputQuestion {
+  pub question: String,
+  pub header: String,
+  pub options: Vec<InputOption>,
+  #[serde(default)]
+  pub multi_select: bool,
+}
+
+#[derive(Deserialize)]
+pub struct InputOption {
+  pub label: String,
+  pub description: Option<String>,
+  pub preview: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn rpc_response_envelopes_must_be_unambiguous_and_errors_must_be_well_formed() {
+    for valid in [
+      json!({"id":1,"result":null}),
+      json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid"}}),
+    ] {
+      assert!(is_response(&valid));
+    }
+    for malformed in [
+      json!({"id":1,"result":{},"error":{"code":-32602,"message":"invalid"}}),
+      json!({"id":1,"error":{"code":-32602}}),
+      json!({"id":1,"error":{"code":"-32602","message":"invalid"}}),
+      json!({"id":1,"error":null}),
+      json!({"id":1,"method":"unexpected","result":{}}),
+      json!({"id":-1,"result":{}}),
+      json!({"id":1}),
+    ] {
+      assert!(!is_response(&malformed), "{malformed}");
+    }
+  }
+}

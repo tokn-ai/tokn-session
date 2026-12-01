@@ -1,4 +1,4 @@
-use crate::RpcId;
+use super::envelope::RpcId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;

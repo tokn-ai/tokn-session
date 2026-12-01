@@ -13,9 +13,9 @@ use tokio::{
   time::{Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::tungstenite::Message;
-use tokn_dsh_rpc_protocol::{
+use tokn_dsh_protocol::rpc::{
   api,
-  gateway::{ClientFrame, RemoteEvent, ServerFrame},
+  gateway::{ClientFrame, RemoteEvent, ServerFrame, SessionState as GatewaySessionState},
 };
 use tokn_interaction_core::*;
 
@@ -365,8 +365,7 @@ async fn project(inner: &Inner, method: &str, id: &str, payload: Value, native: 
 }
 
 async fn state(inner: &Inner, session: &str, value: Value, native: Value) -> Result<(), String> {
-  let state: tokn_dsh_rpc_protocol::gateway::SessionState =
-    serde_json::from_value(value).map_err(|_| "Invalid DSH passive Session state")?;
+  let state: GatewaySessionState = serde_json::from_value(value).map_err(|_| "Invalid DSH passive Session state")?;
   inner.emit(Some(session.into()), RuntimeEventKind::Native(native));
   let mut cache = inner.state.lock().await;
   if !cache.sessions.contains_key(session) && cache.sessions.len() >= 4096 {

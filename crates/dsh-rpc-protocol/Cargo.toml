@@ -6,8 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Lossless DeepSeek Harness ApiProxy and SDK RPC wire types."
+description = "Compatibility exports for DeepSeek Harness RPC wire types."
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
+tokn-dsh-protocol.workspace = true

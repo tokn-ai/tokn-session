@@ -1,6 +1,15 @@
+//! Persisted Codex rollout records.
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+
+mod questions;
+
+pub use questions::{
+  AsyncQuestionReply, AsyncUserInputQuestion, RequestUserInputAnswer, RequestUserInputEvent, RequestUserInputOption,
+  RequestUserInputQuestion, RequestUserInputResponse,
+};
 
 pub type ExtraFields = Map<String, Value>;
 

@@ -1,8 +1,7 @@
 # tokn-pi-protocol
 
-`tokn-pi-protocol` provides tolerant wire types for persisted Pi session JSONL.
-It is the decoding boundary between Pi-owned session files and consumers in the
-`tokn-session` workspace.
+`tokn-pi-protocol` provides wire types for Pi. `rollout` decodes persisted Pi
+session JSONL and `rpc` describes the live headless JSONL contract.
 
 The crate is deliberately not a Rust mirror of Pi's complete TypeScript API.
 It types stable session fields, keeps extension-owned and fast-changing
@@ -34,7 +33,7 @@ Deserialize one JSONL record at a time. The typed view is available through
 `item()`, while `native()` retains the complete decoded JSON value.
 
 ```rust
-use tokn_pi_protocol::{PiSessionItem, PiSessionLine};
+use tokn_pi_protocol::rollout::{PiSessionItem, PiSessionLine};
 
 let line: PiSessionLine = serde_json::from_str(
   r#"{

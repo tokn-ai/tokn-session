@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use tokn_dsh_protocol::{
+use tokn_dsh_protocol::rollout::{
   ContentBlock, DshSessionItem, DshSessionLine, SessionEvent, SessionHeader, StreamChunk, SurfaceOp, TokenUsage,
 };
 use tokn_session_core::{

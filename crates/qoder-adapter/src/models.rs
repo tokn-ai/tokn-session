@@ -22,6 +22,38 @@ impl Default for Catalog {
   }
 }
 
+pub(super) fn from_legacy(result: &qoder_acp::SessionResult) -> Result<Option<Catalog>, InteractionError> {
+  let Some(models) = result.legacy_models().map_err(|_| invalid_catalog())? else {
+    return Ok(None);
+  };
+  catalog(
+    &models.current_model_id,
+    models
+      .available_models
+      .into_iter()
+      .map(|model| (model.model_id, model.name))
+      .collect(),
+    Route::QoderLegacy,
+  )
+  .map(Some)
+}
+
+pub(super) async fn set_legacy_model(
+  transport: &transport::Transport,
+  session_id: &str,
+  model_id: &str,
+) -> Result<(), InteractionError> {
+  let params = qoder_acp::SetModelParams { session_id, model_id };
+  let response = transport.call(qoder_acp::SET_MODEL_METHOD, json!(params), true).await?;
+  if response.is_object() {
+    Ok(())
+  } else {
+    Err(InteractionError::uncertain(
+      "Qoder did not confirm its legacy model selection",
+    ))
+  }
+}
+
 pub(super) fn from_config(
   options: Option<&[acp::SessionConfigOption]>,
   selected_config: Option<&str>,

@@ -11,19 +11,6 @@ pub(crate) fn session_started(reference: &SessionRef) -> AgentEvent {
   })
 }
 
-pub(crate) fn text_content(value: &Value) -> Option<String> {
-  if let Some(text) = value.as_str() {
-    return Some(text.to_owned());
-  }
-  let blocks = value.as_array()?;
-  let texts: Vec<_> = blocks
-    .iter()
-    .filter(|block| block["type"] == "text")
-    .filter_map(|block| block["text"].as_str())
-    .collect();
-  (!texts.is_empty()).then(|| texts.join("\n"))
-}
-
 pub(crate) fn normalize(reference: &SessionRef, rows: &[Value], active: &HashSet<usize>) -> Vec<Vec<AgentEvent>> {
   let mut normalizer = Normalizer {
     reference,

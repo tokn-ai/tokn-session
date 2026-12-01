@@ -13,5 +13,5 @@ session headers and relationships, and loads normalized histories. It combines
 catalog metadata with messages, reasoning, tool calls/results, and native
 records from JSONL without modifying provider data.
 
-The wire decoder is `tokn-workbuddy-protocol`. For a shared interface across
+The wire decoder is `tokn_workbuddy_protocol::rollout`. For a shared interface across
 providers, use `tokn-session-client`.

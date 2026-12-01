@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::rollout::ExtraFields;
+use super::ExtraFields;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AsyncQuestionReply {

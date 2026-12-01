@@ -10,7 +10,7 @@ use tokn_session_core::{
   FileSessionCatalog, LoadedSession, LoadedSessionRecords, NormalizedRecord, SessionHeader, SessionHeaderCatalog,
   SessionHistoryStatus, SessionRef,
 };
-use tokn_workbuddy_protocol::{WorkBuddySessionItem, WorkBuddySessionLine};
+use tokn_workbuddy_protocol::rollout::{WorkBuddySessionItem, WorkBuddySessionLine};
 
 use crate::normalize::{WorkBuddyNormalizer, timestamp};
 

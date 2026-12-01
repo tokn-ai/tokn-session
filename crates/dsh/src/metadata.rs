@@ -3,7 +3,7 @@
 //! prefix is sufficient evidence that an unfamiliar record is metadata.
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use tokn_dsh_protocol::{ContentBlock, EventRecord, UserMessage};
+use tokn_dsh_protocol::rollout::{ContentBlock, EventRecord, UserMessage};
 use tokn_session_core::MetadataKind;
 
 pub(crate) fn classify(native: &Value) -> Option<(MetadataKind, String)> {

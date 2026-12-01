@@ -2,7 +2,7 @@ use crate::*;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokn_opencode_rpc_protocol::SseDecoder;
+use tokn_opencode_protocol::rpc::SseDecoder;
 
 #[tokio::test]
 async fn local_model_gate_and_recording_proxy_preserve_request_causality() -> TestResult {

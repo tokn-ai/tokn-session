@@ -11,7 +11,7 @@ use tokio_tungstenite::{
   MaybeTlsStream, WebSocketStream,
   tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig},
 };
-use tokn_dsh_rpc_protocol::api;
+use tokn_dsh_protocol::rpc::api;
 use tokn_interaction_core::InteractionError;
 
 pub(crate) struct Transport {

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use tokn_codex_protocol::{HistoryPosition, RolloutItem};
+use tokn_codex_protocol::rollout::{HistoryPosition, RolloutItem};
 use tokn_session_core::{AgentEvent, LoadedSessionRecords, NormalizedRecord};
 
 use crate::CodexSessionSource;

@@ -24,7 +24,7 @@ use tokio::{
   sync::{broadcast, mpsc},
   task::JoinHandle,
 };
-use tokn_codex_rpc_protocol as wire;
+use tokn_codex_protocol::rpc as wire;
 use tokn_interaction_core::*;
 use transport::{Incoming, Transport};
 

@@ -13,8 +13,9 @@ are not native resumable session IDs.
 
 Discovery reads bounded identity records. Exact host verification also streams
 bounded metadata to apply native directory relocation without decoding message
-bodies. Full reads follow the latest committed active-leaf marker, preserve
-compaction ancestry, and retain unsupported records as unknown events. Raw
+bodies. These projections use `tokn-qoder-protocol::rollout`. Full reads follow
+the latest committed active-leaf marker, preserve compaction ancestry, and
+retain unsupported records as unknown events. Raw
 snapshot records retain physical line identities, including superseded native
 message revisions. Partial final lines wait for a later read. Reads are bounded
 to 128 MiB by default and never contact Qoder services or change its files.

@@ -1,7 +1,7 @@
 //! V2 projections are a distinct wire model; normalization never rewrites them
 //! into V1 parts, so Inspector and unknown records retain the actual source.
 use super::*;
-use tokn_opencode_protocol::v2::{ContentItem, FileAttachment, MessageData, MessageItem, ModelRef};
+use tokn_opencode_protocol::rollout::v2::{ContentItem, FileAttachment, MessageData, MessageItem, ModelRef};
 use tokn_session_core::{CompactionEvent, CompactionState, ModelOrigin, ResponseFastMode, ResponseMetadata};
 
 impl OpenCodeNormalizer {
@@ -132,7 +132,7 @@ impl OpenCodeNormalizer {
           }
         }
         if let Some(native_tokens) = &message.tokens {
-          let usage = serde_json::from_value::<tokn_opencode_protocol::v1::TokenUsage>(native_tokens.clone())
+          let usage = serde_json::from_value::<TokenUsage>(native_tokens.clone())
             .ok()
             .and_then(|tokens| {
               usage_event_for_provider(

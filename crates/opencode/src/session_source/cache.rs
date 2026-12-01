@@ -207,7 +207,7 @@ pub(super) enum DecodedRecord {
   Session(OpenCodeSessionRow),
   Message(OpenCodeMessageRow),
   Entry(OpenCodeSessionEntryRow),
-  V2Message(tokn_opencode_protocol::v2::MessageData),
+  V2Message(v2::MessageData),
 }
 struct CachedRow {
   raw: RawRecord,
@@ -258,7 +258,7 @@ impl DecodedRecord {
   fn preview(&self, provider: Provider) -> Option<String> {
     if let Self::V2Message(message) = self {
       return match message.item() {
-        tokn_opencode_protocol::v2::MessageItem::User(user) => non_blank(&user.text).map(str::to_owned),
+        v2::MessageItem::User(user) => non_blank(&user.text).map(str::to_owned),
         _ => None,
       };
     }

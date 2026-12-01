@@ -11,7 +11,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tokn_interaction_core::creation::FirstInputState;
 use tokn_interaction_core::managed_sessions::*;
-use tokn_pi_rpc_protocol as wire;
+use tokn_pi_protocol::rpc as wire;
 
 mod message_input;
 mod model_control;

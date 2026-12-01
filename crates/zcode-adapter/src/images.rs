@@ -1,6 +1,7 @@
 //! Bounded native attachment staging; uploaded artifacts never imply input admission.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use tokn_zcode_protocol::rpc::{ChunkState, Committed, UploadState};
 
 const MAX_IMAGES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -11,27 +12,6 @@ pub(super) struct PreparedImage {
   bytes: Vec<u8>,
   mime: String,
   file_name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UploadState {
-  upload_id: String,
-  state: String,
-  next_chunk_index: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChunkState {
-  upload_id: String,
-  next_chunk_index: usize,
-}
-
-#[derive(Deserialize)]
-struct Committed {
-  #[serde(rename = "ref")]
-  artifact_ref: String,
 }
 
 pub(super) fn prepare(images: Vec<ImageInput>) -> Result<Vec<PreparedImage>, InteractionError> {

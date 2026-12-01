@@ -26,12 +26,10 @@ the opaque configuration ID, flatten standard grouped choices, and use
 the requested selected value. An incomplete or failed standard response never
 triggers a second mutation through a different API.
 
-Qoder compatibility is isolated in `src/qoder.rs`: the retired `models` catalog
-and `session/set_model` are available only when no standard model selector was
-provided. The optional nonstandard root `userMessageId` response field and
-`_meta.qoder.toolName` interpretation also stay in that module. Local wrappers
-flatten the standard ACP response types; these fields do not extend the shared
-protocol crate. Compatibility support does not claim full ACP conformance.
+`tokn-qoder-protocol::acp` defines the legacy `models` catalog and
+`session/set_model` request, plus Qoder's optional `userMessageId` response and
+`_meta.qoder.toolName`. The adapter uses the legacy model methods when the
+session omits a standard model selector.
 
 Image content is enabled only when the agent negotiates prompt image support.
 PNG, JPEG, WebP and GIF inputs use ACP inline base64, at most four images,

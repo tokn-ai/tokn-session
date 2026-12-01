@@ -4,6 +4,7 @@ use std::{
   io::{BufRead, BufReader},
   path::{Path, PathBuf},
 };
+use tokn_qoder_protocol::rollout::Identity;
 use tokn_session_core::FileSessionCatalog;
 
 pub(crate) const MAX_SOURCE_BYTES: usize = 128 * 1024 * 1024;
@@ -113,17 +114,6 @@ pub(crate) fn first_identity(path: &Path) -> Result<Value, String> {
   // Native transcripts have no dedicated header: their first user record may
   // contain a large image. Serde skips unknown message bodies without retaining
   // their strings, rather than allocating an entire image-bearing JSON row.
-  #[derive(serde::Deserialize)]
-  #[serde(rename_all = "camelCase")]
-  struct Identity {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    session_id: Option<String>,
-    cwd: Option<String>,
-    timestamp: Option<Value>,
-    agent_id: Option<String>,
-    is_sidechain: Option<bool>,
-  }
   let reader = BufReader::new(file).take(MAX_SOURCE_BYTES as u64);
   for row in serde_json::Deserializer::from_reader(reader).into_iter::<Identity>() {
     let row = row.map_err(|err| format!("invalid Qoder transcript header: {err}"))?;
@@ -133,9 +123,7 @@ pub(crate) fn first_identity(path: &Path) -> Result<Value, String> {
     ) && row.session_id.as_deref().is_some_and(valid_id)
       && row.cwd.as_deref().is_some_and(native_absolute_path)
     {
-      return Ok(
-        serde_json::json!({"type":row.kind,"sessionId":row.session_id,"cwd":row.cwd,"timestamp":row.timestamp,"agentId":row.agent_id,"isSidechain":row.is_sidechain}),
-      );
+      return serde_json::to_value(row).map_err(|err| format!("invalid Qoder transcript header: {err}"));
     }
   }
   Err("Qoder transcript has no bounded, valid session identity".into())

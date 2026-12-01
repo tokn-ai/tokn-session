@@ -9,7 +9,7 @@ use crate::event::CodexLine;
 use crate::normalize::{CodexHistoryBoundary, CodexNormalizer};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::Deserialize;
-use tokn_codex_protocol::{ContentItem, ResponseItem, RolloutItem};
+use tokn_codex_protocol::rollout::{ContentItem, ResponseItem, RolloutItem};
 use tokn_session_core::{
   FileSessionCatalog, LoadedSession, SessionHeader, SessionHistoryStatus, SessionRef, SessionRelationCatalog,
 };

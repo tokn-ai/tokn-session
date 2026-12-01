@@ -1,6 +1,7 @@
 # tokn-workbuddy-protocol
 
-Tolerant Rust wire types for persisted WorkBuddy session JSONL.
+The `rollout` module provides tolerant Rust wire types for persisted WorkBuddy
+session JSONL.
 
 ```toml
 [dependencies]

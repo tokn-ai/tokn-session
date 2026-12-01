@@ -1,10 +1,10 @@
 # tokn-codex-protocol
 
-`tokn-codex-protocol` provides tolerant, lossless Rust wire types for persisted
-Codex rollout JSONL files.
+`tokn-codex-protocol` provides Rust wire types for Codex. `rollout` decodes
+persisted JSONL records and `rpc` describes the live app-server contract.
 
-It is maintained by the `tokn-session` project and models only the file format
-that session readers need; it does not mirror Codex's internal Rust API.
+It is maintained by the `tokn-session` project and models the wire formats
+that session readers and live adapters consume.
 
 ## Install
 
@@ -43,7 +43,7 @@ Malformed accounting remains inspectable with a parse error and no typed view.
 An unfamiliar record remains inspectable:
 
 ```rust
-use tokn_codex_protocol::{RolloutItem, RolloutLine};
+use tokn_codex_protocol::rollout::{RolloutItem, RolloutLine};
 
 let line: RolloutLine = serde_json::from_str(
   r#"{
@@ -67,7 +67,7 @@ match line.item() {
 Known response items expose typed fields without discarding their extensions:
 
 ```rust
-use tokn_codex_protocol::{ResponseItem, RolloutItem, RolloutLine};
+use tokn_codex_protocol::rollout::{ResponseItem, RolloutItem, RolloutLine};
 
 let line: RolloutLine = serde_json::from_str(
   r#"{

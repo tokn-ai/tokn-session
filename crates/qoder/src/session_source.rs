@@ -7,6 +7,7 @@ use std::{
   path::{Path, PathBuf},
   time::UNIX_EPOCH,
 };
+use tokn_qoder_protocol::rollout::text_content;
 use tokn_session_core::{
   FileSessionCatalog, LoadedSession, LoadedSessionRecords, NormalizedRecord, SessionHeader, SessionHistoryStatus,
   SessionRef, SessionRelationCatalog,
@@ -371,7 +372,7 @@ fn presentation(reference: &mut SessionRef, rows: &[Value], active: &HashSet<usi
       Some("user" | "assistant") if active.contains(&index) => {
         reference.message_count += 1;
         if reference.preview.is_none() && row["type"] == "user" && row["isMeta"] != true {
-          reference.preview = normalize::text_content(&row["message"]["content"]).filter(|text| !text.is_empty());
+          reference.preview = text_content(&row["message"]["content"]).filter(|text| !text.is_empty());
         }
       }
       _ => {}

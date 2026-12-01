@@ -1,4 +1,4 @@
-use tokn_codex_protocol::{RolloutItem, RolloutLine};
+use tokn_codex_protocol::rollout::{RolloutItem, RolloutLine};
 use tokn_session_core::{AgentEvent, CompactionEvent, CompactionState, Provider, UnknownEvent};
 
 #[derive(Default)]
@@ -118,8 +118,8 @@ impl Compactions {
         event.summary = item.message.clone().filter(|text| !text.trim().is_empty());
         event.summary_opaque = item.replacement_history.as_ref().is_some_and(|items| {
           items.iter().any(|item| match item {
-            tokn_codex_protocol::ResponseItem::Compaction(item)
-            | tokn_codex_protocol::ResponseItem::ContextCompaction(item) => item.encrypted_content.is_some(),
+            tokn_codex_protocol::rollout::ResponseItem::Compaction(item)
+            | tokn_codex_protocol::rollout::ResponseItem::ContextCompaction(item) => item.encrypted_content.is_some(),
             _ => false,
           })
         });
@@ -160,11 +160,12 @@ impl Compactions {
       RolloutItem::ResponseItem(item)
         if matches!(
           item,
-          tokn_codex_protocol::ResponseItem::Compaction(_) | tokn_codex_protocol::ResponseItem::ContextCompaction(_)
+          tokn_codex_protocol::rollout::ResponseItem::Compaction(_)
+            | tokn_codex_protocol::rollout::ResponseItem::ContextCompaction(_)
         ) =>
       {
         self.pending = None;
-        if matches!(item, tokn_codex_protocol::ResponseItem::Compaction(control) if control.encrypted_content.is_none())
+        if matches!(item, tokn_codex_protocol::rollout::ResponseItem::Compaction(control) if control.encrypted_content.is_none())
         {
           return Some(vec![AgentEvent::Unknown(UnknownEvent {
             provider: Provider::Codex,

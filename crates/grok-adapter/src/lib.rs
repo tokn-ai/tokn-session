@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_acp_protocol as acp;
+use tokn_grok_protocol::acp as grok_acp;
 use tokn_interaction_core::*;
 
 pub struct LaunchOptions {
@@ -118,10 +119,11 @@ impl GrokAdapter {
       )
       .await;
     let initialization = initialized.and_then(|value| {
-      grok::verify_directory(&value, &inner.directory)?;
+      let metadata = grok_acp::ResponseMetadata::from_response(&value);
+      grok::verify_directory(metadata, &inner.directory)?;
       let mut result = decode::<acp::InitializeResult>(value.clone(), false)?;
       if result.agent_info.is_none() {
-        result.agent_info = grok::agent_info(&value);
+        result.agent_info = grok::agent_info(metadata);
       }
       Ok(result)
     });

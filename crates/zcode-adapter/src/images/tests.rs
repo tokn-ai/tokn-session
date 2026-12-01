@@ -253,7 +253,7 @@ async fn captured_catalog_survives_model_choices_but_retires_changed_capabilitie
   let mut next = snapshot.settings.model.available.remove(1);
   // Guide/Queue changes the active choice and its reasoning setting. The
   // complete catalog survives those ordinary per-input selections.
-  next.selection.options = Some(wire::ModelOptions {
+  next.selection.options = Some(tokn_zcode_protocol::rpc::ModelOptions {
     reasoning_level: Some("high".into()),
   });
   snapshot.settings.model.current = Some(next.selection.clone());

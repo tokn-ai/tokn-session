@@ -2,7 +2,7 @@
 //! Codex does not persist a turn's service tier: its persistent settings can
 //! differ from a turn override. Neither those settings nor usage imply Fast.
 use super::CodexLine;
-use tokn_codex_protocol::{ResponseItem, RolloutItem};
+use tokn_codex_protocol::rollout::{ResponseItem, RolloutItem};
 use tokn_session_core::{ModelOrigin, ResponseMetadata};
 
 #[cfg(test)]

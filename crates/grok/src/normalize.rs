@@ -1,19 +1,8 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tokn_grok_protocol::rollout::{is_provider_update, params, tag, update};
 use tokn_session_core::*;
 
-pub(crate) fn params(row: &Value) -> &Value {
-  row.get("params").unwrap_or(row)
-}
-fn update(row: &Value) -> &Value {
-  &params(row)["update"]
-}
-fn tag(row: &Value) -> Option<&str> {
-  update(row)["sessionUpdate"].as_str()
-}
-fn is_xai(row: &Value) -> bool {
-  row["method"] == "_x.ai/session/update"
-}
 fn string(value: &Value, key: &str) -> Option<String> {
   value[key].as_str().map(str::to_owned)
 }
@@ -37,7 +26,7 @@ fn active_rows(rows: &[Value]) -> Vec<usize> {
   let (mut seen_marker, mut in_user, mut previous_index) = (false, false, None);
   for (index, row) in rows.iter().enumerate() {
     let value = update(row);
-    if is_xai(row) && tag(row) == Some("rewind_marker") {
+    if is_provider_update(row) && tag(row) == Some("rewind_marker") {
       if let Some(target) = value["target_prompt_index"]
         .as_u64()
         .and_then(|value| usize::try_from(value).ok())
@@ -49,7 +38,7 @@ fn active_rows(rows: &[Value]) -> Vec<usize> {
         continue;
       }
     }
-    if !is_xai(row) && tag(row) == Some("user_message_chunk") && value["_meta"]["hostTurn"] != true {
+    if !is_provider_update(row) && tag(row) == Some("user_message_chunk") && value["_meta"]["hostTurn"] != true {
       let prompt_index = value["_meta"]["promptIndex"].as_u64();
       if prompt_index.is_some() {
         seen_marker = true;
@@ -137,7 +126,7 @@ impl Normalizer<'_> {
       }
       self.current_prompt = Some(prompt.to_owned());
     }
-    if !is_xai(row)
+    if !is_provider_update(row)
       && matches!(
         kind,
         "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk"
@@ -147,7 +136,7 @@ impl Normalizer<'_> {
       return;
     }
     self.flush();
-    if !is_xai(row) {
+    if !is_provider_update(row) {
       match kind {
         "tool_call" | "tool_call_update" if value["toolCallId"].is_string() => {
           self.tool(row, index);

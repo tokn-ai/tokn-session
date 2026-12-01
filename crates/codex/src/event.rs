@@ -1,1 +1,1 @@
-pub use tokn_codex_protocol::RolloutLine as CodexLine;
+pub use tokn_codex_protocol::rollout::RolloutLine as CodexLine;

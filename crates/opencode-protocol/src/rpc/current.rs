@@ -1,6 +1,6 @@
 //! OpenCode 2.x session inbox and form wire contracts. Earlier V2 shapes remain
 //! available at the crate root for runtimes that still expose that API.
-use crate::{Delivery, Prompt};
+use super::{Delivery, Prompt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

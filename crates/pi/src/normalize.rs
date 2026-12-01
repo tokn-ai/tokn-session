@@ -531,7 +531,7 @@ fn normalize_assistant_message(
   events
 }
 
-fn recorded_image(index: usize, content: tokn_pi_protocol::ImageContent) -> MessageImage {
+fn recorded_image(index: usize, content: tokn_pi_protocol::rollout::ImageContent) -> MessageImage {
   MessageImage {
     image_id: format!("image.v1.{index}"),
     mime_type: content.mime_type,

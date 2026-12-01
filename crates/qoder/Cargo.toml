@@ -10,8 +10,8 @@ readme = "README.md"
 
 [dependencies]
 dirs.workspace = true
-serde.workspace = true
 serde_json.workspace = true
+tokn-qoder-protocol.workspace = true
 tokn-session-core.workspace = true
 
 [dev-dependencies]

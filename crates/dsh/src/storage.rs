@@ -3,10 +3,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use tokn_dsh_protocol::{DshSessionItem, DshSessionLine};
+use tokn_dsh_protocol::rollout::{DshSessionItem, DshSessionLine, SessionHeader};
 
 pub(crate) struct Snapshot {
-  pub header: tokn_dsh_protocol::SessionHeader,
+  pub header: SessionHeader,
   pub native_header: Value,
   pub rows: Vec<DshSessionLine>,
 }

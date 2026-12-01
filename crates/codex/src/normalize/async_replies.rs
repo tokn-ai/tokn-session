@@ -2,7 +2,7 @@
 //! complete envelopes only; quoted examples and malformed input remain text.
 
 use serde::Deserialize;
-use tokn_codex_protocol::{AsyncQuestionReply, RolloutLine};
+use tokn_codex_protocol::rollout::{AsyncQuestionReply, RolloutLine};
 use tokn_session_core::{AgentEvent, Provider, QuestionReplyEvent, UserQuestionReply};
 
 use super::string_field;

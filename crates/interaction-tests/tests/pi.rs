@@ -19,7 +19,7 @@ use tokio::{
 use tokn_interaction_core::*;
 use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, TestResult};
 use tokn_pi_adapter::{EndpointOptions, PiAdapter};
-use tokn_pi_rpc_protocol as wire;
+use tokn_pi_protocol::rpc as wire;
 
 const REVISION: &str = "fdbedcad8aeb7c1e2ebd3b85f16e60e5fab0b2c3";
 fn fixture_path() -> PathBuf {

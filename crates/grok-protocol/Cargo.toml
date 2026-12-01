@@ -1,0 +1,13 @@
+[package]
+name = "tokn-grok-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Wire types for Grok Build rollouts and Grok-specific ACP extensions."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

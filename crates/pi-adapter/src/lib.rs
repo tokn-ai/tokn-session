@@ -23,7 +23,7 @@ use tokio::{
   time::Instant,
 };
 use tokn_interaction_core::*;
-use tokn_pi_rpc_protocol as wire;
+use tokn_pi_protocol::rpc as wire;
 
 const MAX_INTERACTIONS: usize = 128;
 const MAX_RECEIPTS: usize = 1024;

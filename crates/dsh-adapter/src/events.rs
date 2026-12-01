@@ -11,7 +11,7 @@ use tokio::{
   time::{Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::tungstenite::Message;
-use tokn_dsh_rpc_protocol::api;
+use tokn_dsh_protocol::rpc::api;
 use tokn_interaction_core::*;
 
 const MAX_SESSIONS: usize = 4096;

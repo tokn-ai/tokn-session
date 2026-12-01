@@ -1,5 +1,5 @@
 use serde_json::Value;
-use tokn_codex_protocol::{AgentMessageItem, ContentItem, InterAgentCommunicationItem};
+use tokn_codex_protocol::rollout::{AgentMessageItem, ContentItem, InterAgentCommunicationItem};
 use tokn_session_core::{AgentActivity, AgentCommunication, AgentEvent, Provider};
 
 use super::{json_value, unknown_event};

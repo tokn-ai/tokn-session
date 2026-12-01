@@ -18,11 +18,14 @@ members = [
   "crates/pi",
   "crates/opencode-protocol",
   "crates/opencode",
+  "crates/zcode-protocol",
   "crates/zcode",
   "crates/zcode-adapter",
   "crates/acp-protocol",
+  "crates/qoder-protocol",
   "crates/qoder-adapter",
   "crates/qoder",
+  "crates/grok-protocol",
   "crates/grok",
   "crates/grok-adapter",
   "crates/workbuddy-protocol",
@@ -54,13 +57,9 @@ repository = "https://github.com/tokn-ai/tokn-session"
 
 [workspace.dependencies]
 tokn-interaction-core = { version = "0.1.1", path = "crates/interaction-core" }
-tokn-codex-rpc-protocol = { version = "0.1.1", path = "crates/codex-rpc-protocol" }
 tokn-codex-adapter = { version = "0.1.1", path = "crates/codex-adapter", default-features = false }
-tokn-pi-rpc-protocol = { version = "0.1.1", path = "crates/pi-rpc-protocol" }
 tokn-pi-adapter = { version = "0.1.1", path = "crates/pi-adapter" }
-tokn-opencode-rpc-protocol = { version = "0.1.1", path = "crates/opencode-rpc-protocol" }
 tokn-opencode-adapter = { version = "0.1.1", path = "crates/opencode-adapter" }
-tokn-dsh-rpc-protocol = { version = "0.1.1", path = "crates/dsh-rpc-protocol" }
 tokn-dsh-adapter = { version = "0.1.1", path = "crates/dsh-adapter" }
 tokn-zcode-adapter = { version = "0.1.1", path = "crates/zcode-adapter" }
 tokn-acp-protocol = { version = "0.1.1", path = "crates/acp-protocol" }
@@ -83,6 +82,9 @@ tokn-codex-protocol = { version = "0.1.1", path = "crates/codex-protocol" }
 tokn-dsh-protocol = { version = "0.1.1", path = "crates/dsh-protocol" }
 tokn-opencode-protocol = { version = "0.1.1", path = "crates/opencode-protocol" }
 tokn-pi-protocol = { version = "0.1.1", path = "crates/pi-protocol" }
+tokn-zcode-protocol = { version = "0.1.1", path = "crates/zcode-protocol" }
+tokn-qoder-protocol = { version = "0.1.1", path = "crates/qoder-protocol" }
+tokn-grok-protocol = { version = "0.1.1", path = "crates/grok-protocol" }
 tokn-workbuddy-protocol = { version = "0.1.1", path = "crates/workbuddy-protocol" }
 tokn-session-client = { version = "0.1.1", path = "crates/client" }
 tokn-session-hub = { version = "0.1.1", path = "crates/hub" }

@@ -1,5 +1,5 @@
 //! Bounded incremental SSE decoding, including CRLF and split UTF-8 chunks.
-use crate::api::Request;
+use super::api::Request;
 
 pub struct Decoder {
   line: Vec<u8>,

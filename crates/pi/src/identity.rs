@@ -4,7 +4,7 @@ use std::{
   io::{BufRead, BufReader, Read},
   path::{Path, PathBuf},
 };
-use tokn_pi_protocol::PiSessionLine;
+use tokn_pi_protocol::rollout::PiSessionLine;
 
 pub const MAX_SESSION_HEADER_BYTES: usize = 64 * 1024;
 

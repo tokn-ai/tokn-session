@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use tokn_codex_protocol::{MessageItem, ResponseItem, RolloutItem};
+use tokn_codex_protocol::rollout::{MessageItem, ResponseItem, RolloutItem};
 use tokn_session_core::{
   AgentEvent, GoalUpdated, MessageDelivery, MessageEvent, MessageProvenance, Phase, Provider, Role,
 };

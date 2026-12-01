@@ -1,6 +1,6 @@
 //! Lossless OpenCode V2 `session_message` projections. SQL supplies `id` and
 //! `type`; callers combine them with `data` before decoding this wire value.
-use crate::{ExtraFields, UnknownItem, string_field};
+use super::{ExtraFields, UnknownItem, string_field};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
