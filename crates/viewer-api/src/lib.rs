@@ -21,6 +21,7 @@ use tower_http::{
   services::{ServeDir, ServeFile},
 };
 
+pub mod runtime_control;
 mod shared;
 
 #[derive(Clone)]
@@ -128,6 +129,14 @@ async fn command(
     .clone()
     .try_acquire_owned()
     .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "Viewer is busy; retry shortly"))?;
+  if let Some(command) = runtime_control::RuntimeControlCommand::parse(&command) {
+    let _permit = permit;
+    return command
+      .invoke(&state.service, payload)
+      .await
+      .map(Json)
+      .map_err(|(status, message)| error(status, message));
+  }
   // Live input uses bounded async sockets. Target validation is shared with
   // desktop in viewer-core; dropping this HTTP request never resends input.
   if matches!(
@@ -144,13 +153,9 @@ async fn command(
       | "respond_session_interaction"
       | "set_session_control"
       | "cancel_session_turn"
-      | "get_rpc_runtime_profiles"
       | "validate_rpc_runtime_profile"
       | "save_rpc_runtime_profile"
       | "delete_rpc_runtime_profile"
-      | "list_rpc_runtimes"
-      | "start_rpc_runtime"
-      | "close_rpc_runtime"
   ) {
     let _permit = permit;
     let request = payload.get("request").cloned().unwrap_or_else(|| json!({}));
@@ -173,25 +178,9 @@ async fn command(
       "respond_session_interaction" => rpc_call!(respond_session_interaction),
       "set_session_control" => rpc_call!(set_session_control),
       "cancel_session_turn" => rpc_call!(cancel_session_turn),
-      "get_rpc_runtime_profiles" => serde_json::to_value(
-        state
-          .service
-          .get_rpc_runtime_profiles()
-          .await
-          .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-      ),
       "validate_rpc_runtime_profile" => rpc_call!(validate_rpc_runtime_profile),
       "save_rpc_runtime_profile" => rpc_call!(save_rpc_runtime_profile),
       "delete_rpc_runtime_profile" => rpc_call!(delete_rpc_runtime_profile),
-      "list_rpc_runtimes" => serde_json::to_value(
-        state
-          .service
-          .list_rpc_runtimes()
-          .await
-          .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-      ),
-      "start_rpc_runtime" => rpc_call!(start_rpc_runtime),
-      "close_rpc_runtime" => rpc_call!(close_rpc_runtime),
       "get_session_model_status" => {
         let request = serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
         serde_json::to_value(
@@ -565,6 +554,7 @@ mod tests {
       "list_rpc_runtimes",
       "start_rpc_runtime",
       "close_rpc_runtime",
+      "restart_rpc_session_worker",
     ] {
       let response = app.clone().oneshot(request(command, json!({}), false)).await.unwrap();
       assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{command}");
@@ -603,6 +593,15 @@ mod tests {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), saved);
+    let response = app
+      .clone()
+      .oneshot(request("list_rpc_runtimes", json!({}), true))
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let inventory: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(inventory["session_workers"], json!([]));
     let response = app
       .oneshot(request(
         "validate_rpc_runtime_profile",
@@ -790,6 +789,7 @@ mod tests {
         json!({"subscription_id":"viewer:timeline","snapshot":true,"items":["x".repeat(65536)]}),
       ),
       ("session-notification", json!({"session_key":"one"})),
+      ("rpc-session-workers-changed", json!({})),
     ] {
       events.send(ViewerEvent::new(name, payload)).unwrap();
     }
@@ -807,6 +807,10 @@ mod tests {
     );
     for stream in [&mut mine, &mut other, &mut general] {
       assert!(next_frame(stream).await.starts_with("event: session-notification\n"));
+      assert_eq!(
+        next_frame(stream).await,
+        "event: rpc-session-workers-changed\ndata: {}\n\n"
+      );
     }
   }
 

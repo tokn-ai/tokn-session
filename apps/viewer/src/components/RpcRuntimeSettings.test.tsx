@@ -2,16 +2,22 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RpcRuntimeSettings } from "./RpcRuntimeSettings";
 import { captureTransport, type CommandInvoker } from "../lib/transport";
-import type { RpcRuntimeInfo, RpcRuntimeProfile, RpcRuntimeProfilesSnapshot } from "../lib/types";
+import type { RpcRuntimeInfo, RpcRuntimeProfile, RpcRuntimeProfilesSnapshot, RuntimeInfo, RuntimeRestartRequest } from "../lib/types";
 vi.mock("../lib/transport", async (original) => ({ ...await original<typeof import("../lib/transport")>(), captureTransport: vi.fn(), isDesktop: () => false }));
 const profile: RpcRuntimeProfile = { profile_id: "primary", name: "Remote Codex", provider: "codex", mode: "attached", executable: null,
   arguments: [], working_directory: null, endpoint: "ws://127.0.0.1:9876", environment_keys: [], credential_kind: "bearer", is_default: true };
 const runtime: RpcRuntimeInfo = { runtime_id: "runtime-a", instance_id: "instance-a", profile_id: "primary", profile_revision: 3,
   name: "Remote Codex", provider: "codex", ownership: "attached", status: "connected", session_count: 0, last_error: null,
   capabilities: { operations: { models: { supported: true, reason: null } }, atomic_model_on_send: false } };
+const worker: RuntimeInfo = {
+  runtime_id: "pi:conversation", instance_id: "worker-a", name: "Pi session worker", kind: "pi", execution_kind: "subprocess",
+  ownership: "viewer", status: "running", pid: 4321, started_at_ms: null, session_key: "conversation-key", session_id: "conversation",
+  project_id: "project", working_directory: "/workspace/project", endpoint: null, detail: null, last_error: null,
+  can_restart: true, restart_disabled_reason: null,
+};
 const props = { active: true, connected: true, machine_key: "host-a", machine_label: "Host A", heading_id: "rpc-title" };
-function bind(send: ReturnType<typeof vi.fn>) {
-  vi.mocked(captureTransport).mockReturnValue({ invoke: send as CommandInvoker, listen: vi.fn().mockResolvedValue(() => {}), release: vi.fn(), on_close: () => () => {} });
+function bind(send: ReturnType<typeof vi.fn>, listen = vi.fn().mockResolvedValue(() => {})) {
+  vi.mocked(captureTransport).mockReturnValue({ invoke: send as CommandInvoker, listen, release: vi.fn(), on_close: () => () => {} });
 }
 function fixture(profiles: RpcRuntimeProfile[] = [profile]) {
   let snapshot: RpcRuntimeProfilesSnapshot = { version: 1, revision: 3, profiles };
@@ -105,6 +111,66 @@ it("connects and detaches an exact external instance without offering process st
   fireEvent.click(screen.getByRole("button", { name: "Detach Remote Codex" }));
   await screen.findByRole("button", { name: "Connect Remote Codex" });
   expect(send).toHaveBeenCalledWith("close_rpc_runtime", { request: { request_id: expect.any(String), runtime_id: "runtime-a", expected_instance_id: "instance-a" } });
+});
+
+it("refreshes live Pi workers on host changes and restarts exactly the instance displayed", async () => {
+  const base = fixture([]);
+  let workers: RuntimeInfo[] = [];
+  let invalidate!: () => void;
+  let finish!: () => void;
+  const listen = vi.fn(async (event, handler) => {
+    if (event === "rpc-session-workers-changed") invalidate = () => handler({ payload: {} });
+    return () => {};
+  });
+  const send = vi.fn(async (command: string, payload?: Record<string, unknown>) => {
+    if (command === "list_rpc_runtimes") return { version: 1, runtimes: [], session_workers: workers };
+    if (command === "restart_rpc_session_worker") {
+      const request = payload!.request as RuntimeRestartRequest;
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return { request_id: request.request_id, runtime_id: request.runtime_id, message: "Restarted" };
+    }
+    return base(command, payload);
+  });
+  bind(send, listen);
+  render(<RpcRuntimeSettings {...props} />);
+  await screen.findByText("No agent runtimes connected.");
+  expect(listen).toHaveBeenCalledWith("rpc-runtimes-changed", expect.any(Function));
+  expect(listen).toHaveBeenCalledWith("rpc-session-workers-changed", expect.any(Function));
+  await act(async () => { workers = [worker]; invalidate(); });
+  const row = within(await screen.findByRole("article", { name: worker.name }));
+  expect(row.getByText("Restart interrupts the current turn.")).toBeVisible();
+  expect(row.getByText("4321")).not.toBeVisible();
+  fireEvent.click(row.getByText("Details"));
+  expect(row.getByText("4321")).toBeVisible();
+  fireEvent.click(row.getByRole("button", { name: `Restart ${worker.name}` }));
+  expect(row.getByRole("button", { name: `Restarting ${worker.name}` })).toBeDisabled();
+  expect(send).toHaveBeenCalledWith("restart_rpc_session_worker", {
+    request: { request_id: expect.any(String), runtime_id: worker.runtime_id, expected_instance_id: worker.instance_id },
+  });
+  await act(async () => { workers = [{ ...worker, instance_id: "worker-b", pid: 4322, status: "idle" }]; finish(); });
+  await row.findByText("4322");
+  expect(row.getByRole("button", { name: `Restart ${worker.name}` })).toBeEnabled();
+  expect(row.getByText("worker-b")).toBeInTheDocument();
+  await act(async () => { workers = []; invalidate(); });
+  expect(screen.queryByRole("region", { name: "Pi session workers" })).not.toBeInTheDocument();
+});
+
+it("reports a rejected Pi restart even if the worker stopped before the request reached the host", async () => {
+  const base = fixture([]);
+  let workers = [worker];
+  const send = vi.fn(async (command: string, payload?: Record<string, unknown>) => {
+    if (command === "list_rpc_runtimes") return { version: 1, runtimes: [], session_workers: workers };
+    if (command === "restart_rpc_session_worker") {
+      workers = [];
+      throw new Error("The Pi worker has already stopped.");
+    }
+    return base(command, payload);
+  });
+  bind(send);
+  render(<RpcRuntimeSettings {...props} />);
+  fireEvent.click(await screen.findByRole("button", { name: `Restart ${worker.name}` }));
+  await waitFor(() => expect(screen.queryByRole("article", { name: worker.name })).not.toBeInTheDocument());
+  expect(screen.getByRole("alert")).toHaveTextContent("The Pi worker has already stopped.");
 });
 
 it("retains start request identity on a delivery failure so retry cannot launch twice", async () => {

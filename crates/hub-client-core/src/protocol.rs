@@ -175,6 +175,7 @@ pub fn runtime_management_route(method: &str, path: &str) -> bool {
         | "/api/v1/list_rpc_runtimes"
         | "/api/v1/start_rpc_runtime"
         | "/api/v1/close_rpc_runtime"
+        | "/api/v1/restart_rpc_session_worker"
     )
 }
 
@@ -282,6 +283,7 @@ mod tests {
       "list_rpc_runtimes",
       "start_rpc_runtime",
       "close_rpc_runtime",
+      "restart_rpc_session_worker",
     ] {
       let path = format!("/api/v1/{command}");
       assert!(runtime_management_route("POST", &path));

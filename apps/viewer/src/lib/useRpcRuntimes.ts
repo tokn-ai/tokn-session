@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useActionNotification } from "../components/ActionNotifications";
 import { createUuid } from "./id";
 import { captureTransport } from "./transport";
 import {
   closeRpcRuntime, deleteRpcRuntimeProfile, getRpcRuntimeProfiles, listRpcRuntimes,
-  saveRpcRuntimeProfile, startRpcRuntime, validateRpcRuntimeProfile,
+  restartRpcSessionWorker, saveRpcRuntimeProfile, startRpcRuntime, validateRpcRuntimeProfile,
 } from "./tauri";
-import type { RpcRuntimeInfo, RpcRuntimeInventory, RpcRuntimeProfileInput, RpcRuntimeProfilesSnapshot } from "./types";
+import type { RpcRuntimeInfo, RpcRuntimeInventory, RpcRuntimeProfileInput, RpcRuntimeProfilesSnapshot, RuntimeInfo } from "./types";
 
 const describe = (failure: unknown) => failure instanceof Error ? failure.message : String(failure);
 interface StartFailure {
@@ -17,6 +18,7 @@ interface StartFailure {
 /** Mount with a machine key: every delayed read and mutation keeps its original transport. */
 export function useRpcRuntimes(active: boolean, connected: boolean) {
   const [transport] = useState(captureTransport);
+  const notify = useActionNotification();
   const alive = useRef(true);
   const reads = useRef(0);
   const pending = useRef(false);
@@ -29,6 +31,7 @@ export function useRpcRuntimes(active: boolean, connected: boolean) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [live_error, setLiveError] = useState<string | null>(null);
+  const [worker_restart_error, setWorkerRestartError] = useState<{ runtime_id: string; name: string; message: string } | null>(null);
 
   const acceptProfiles = useCallback((snapshot: RpcRuntimeProfilesSnapshot) => {
     if (snapshot.version !== 1) throw new Error("This host uses an unsupported runtime profile format.");
@@ -75,17 +78,19 @@ export function useRpcRuntimes(active: boolean, connected: boolean) {
     const stops: (() => void)[] = [];
     setLiveError(null);
     void refresh();
-    void transport.listen("rpc-runtimes-changed", () => { if (!cancelled) void refresh(); }).then((stop) => {
-      if (cancelled) stop(); else stops.push(stop);
-    }).catch(() => {
-      if (!cancelled) setLiveError("Live runtime status is unavailable. Refresh to check changes.");
-    });
+    const refresh_current = () => { if (!cancelled) void refresh(); };
+    for (const event of ["rpc-runtimes-changed", "rpc-session-workers-changed"]) {
+      void transport.listen(event, refresh_current).then((stop) => {
+        if (cancelled) stop(); else stops.push(stop);
+      }).catch(() => {
+        if (!cancelled) setLiveError("Live runtime status is unavailable. Refresh to check changes.");
+      });
+    }
     stops.push(transport.on_close(() => {
       if (!cancelled) setLiveError("The connection closed. Reconnect to this machine to manage its runtimes.");
     }));
-    const focus = () => { if (!cancelled) void refresh(); };
-    window.addEventListener("focus", focus);
-    return () => { cancelled = true; stops.forEach((stop) => stop()); window.removeEventListener("focus", focus); };
+    window.addEventListener("focus", refresh_current);
+    return () => { cancelled = true; stops.forEach((stop) => stop()); window.removeEventListener("focus", refresh_current); };
   }, [active, connected, refresh, transport]);
 
   async function mutate<T>(key: string, operation: () => Promise<T>, report_error = true): Promise<T> {
@@ -132,7 +137,7 @@ export function useRpcRuntimes(active: boolean, connected: boolean) {
         if (alive.current) {
           const next = new Map(failed_starts.current); next.delete(profile_id);
           failed_starts.current = next; setStartFailures(next);
-          setInventory((before) => ({ version: 1, runtimes: [...(before?.runtimes ?? []).filter((row) => row.runtime_id !== runtime.runtime_id), runtime] }));
+          setInventory((before) => ({ ...before, version: 1, runtimes: [...(before?.runtimes ?? []).filter((row) => row.runtime_id !== runtime.runtime_id), runtime] }));
           await refresh();
         }
       });
@@ -167,5 +172,26 @@ export function useRpcRuntimes(active: boolean, connected: boolean) {
       }
     });
   }
-  return { profiles, inventory, loading, busy, error, live_error, start_failures, refresh, save, remove, validate, start, startNewAttempt, close };
+  async function restartWorker(worker: RuntimeInfo) {
+    if (!active || !connected || pending.current || !worker.can_restart || worker.ownership !== "viewer") return;
+    await mutate(`restart-worker:${worker.runtime_id}`, async () => {
+      setWorkerRestartError(null);
+      try {
+        const request_id = createUuid();
+        const response = await restartRpcSessionWorker({
+          request_id, runtime_id: worker.runtime_id, expected_instance_id: worker.instance_id,
+        }, transport.invoke);
+        if (response.request_id !== request_id || response.runtime_id !== worker.runtime_id) {
+          throw new Error("The restart response did not match this request.");
+        }
+        notify({ title: worker.name, message: response.message });
+      } catch (failure) {
+        if (alive.current) setWorkerRestartError({ runtime_id: worker.runtime_id, name: worker.name, message: describe(failure) });
+      } finally {
+        if (alive.current) await refresh();
+      }
+    }, false);
+  }
+  return { profiles, inventory, loading, busy, error, live_error, start_failures, worker_restart_error,
+    refresh, save, remove, validate, start, startNewAttempt, close, restartWorker };
 }

@@ -23,6 +23,25 @@ copies. Each copy is marked **Bundled**, **Managed**, or **External**.
 `tools remove <tool>` act on the copy installed by Tokn.
 See [Host tools](../tools/README.md) for discovery order and additional tools.
 
+With Tokn Desktop open, the CLI and **Settings → Agent runtimes** control
+the same agent processes and connections. This works with hosting off.
+
+```sh
+tokn-session runtime list
+tokn-session runtime list --json
+tokn-session runtime start <profile-id-or-name>
+tokn-session runtime connect <profile-id-or-name>
+tokn-session runtime stop <instance-id>
+tokn-session runtime detach <instance-id>
+tokn-session runtime restart <pi-worker-instance-id>
+```
+
+Use the instance ID from `runtime list` to target a live runtime or Pi worker.
+`stop` closes a process owned by the desktop. `detach` closes its connection
+to an external server. `restart` replaces a live Pi worker and resumes its
+conversation. Restart interrupts any active turn. Save launch profiles in
+**Agent runtimes**.
+
 Codex uses the local executable without requiring an executor configuration:
 
 ```sh

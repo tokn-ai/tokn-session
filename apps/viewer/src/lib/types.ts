@@ -695,7 +695,7 @@ export interface RpcRuntimeInfo {
   session_count: number;
   last_error: string | null;
 }
-export interface RpcRuntimeInventory { version: 1; runtimes: RpcRuntimeInfo[]; }
+export interface RpcRuntimeInventory { version: 1; runtimes: RpcRuntimeInfo[]; session_workers?: RuntimeInfo[]; }
 export interface StartRpcRuntimeRequest { request_id: string; profile_id: string; expected_revision: number; }
 export interface CloseRpcRuntimeRequest { request_id: string; runtime_id: string; expected_instance_id: string; }
 export interface CloseRpcRuntimeResponse { runtime_id: string; instance_id: string; closed: true; }

@@ -218,6 +218,9 @@ with explicit provider identity; the Pi lease namespace is preserved.
 
 Settings → Agent runtimes manages selected-machine Codex/Pi/OpenCode/ZCode/Qoder/Grok Build/DSH
 RPC profiles and real managed/attached adapters through the shared Rust registry.
+It also inventories live Pi workers, with exact-instance restart. Local
+`tokn-session runtime` connects to the same desktop service over a private
+loopback listener that remains available with hosting off.
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads
 redact environment/credential values. Explicit lifecycle actions use instance
 fences, cross-process profile leases, cancellation-safe receipts, and awaited
@@ -466,15 +469,13 @@ Non-Git folders remain independent projects; explicit worktrees can still share
 a repository. Migration 12 tracks alias provenance and repairs legacy ancestor
 mappings while preserving registered identities, launch folders, and ownership.
 
-Settings → Runtimes inventories this desktop viewer's Pi workers/saved sessions,
-reader/Relay, hosting, active Hub connections, and known background services,
+Settings → Viewer services inventories this desktop viewer's reader/Relay,
+hosting, active Hub connections, and known background services,
 independently of the selected machine. Inspection does not start runtimes or
 create identities. Restart controls follow backend ownership/capabilities and
 target the exact displayed instance, with bounded cancellation-safe UUID
-receipts. Pi replacement waits for process cleanup and resumes verified history
-without replaying prompts; Send waits for a concurrent replacement. External
-services remain read-only. Native Automatic reader mode is embedded rather than
-a separate Relay process. Restart acknowledgments use dismissible five-second
+receipts. External services remain read-only. Native Automatic reader mode runs
+inside the viewer. Restart acknowledgments use dismissible five-second
 notifications that survive closing Settings; progress and errors stay in the row.
 See [runtime management](viewer-runtimes.md).
 Native Quit needs separate follow-up: a desktop preview hung with the main

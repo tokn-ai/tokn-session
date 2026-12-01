@@ -2,6 +2,7 @@
 //! through the authenticated HTTP/Hub adapter, never this local state directly.
 use crate::local_viewer::LocalViewer;
 use tauri::{AppHandle, State};
+use tokn_viewer_core::runtimes::{RuntimeRestartRequest, RuntimeRestartResponse};
 use tokn_viewer_core::{rpc_profiles::*, rpc_runtime::*};
 
 #[tauri::command]
@@ -60,4 +61,13 @@ pub async fn close_rpc_runtime(
   request: RpcCloseRuntimeRequest,
 ) -> Result<RpcCloseRuntimeResponse, String> {
   state.service(&app).await?.close_rpc_runtime(request).await
+}
+
+#[tauri::command]
+pub async fn restart_rpc_session_worker(
+  app: AppHandle,
+  state: State<'_, LocalViewer>,
+  request: RuntimeRestartRequest,
+) -> Result<RuntimeRestartResponse, String> {
+  state.service(&app).await?.restart_rpc_session_worker(request).await
 }

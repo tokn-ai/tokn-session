@@ -616,6 +616,7 @@ mod tests {
       "list_rpc_runtimes",
       "start_rpc_runtime",
       "close_rpc_runtime",
+      "restart_rpc_session_worker",
       "get_rpc_runtime_access",
       "set_rpc_runtime_access",
       "list_registered_projects",

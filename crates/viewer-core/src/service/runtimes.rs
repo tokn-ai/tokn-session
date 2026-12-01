@@ -6,16 +6,7 @@ impl ViewerService {
     if self.session_scope.is_some() {
       return Vec::new();
     }
-    let mut runtimes = vec![self.relay.runtime_info()];
-    let mut pi = self.sessions.managed.list_runtimes().await;
-    if let Err(reason) = self.check_managed_workspace() {
-      for runtime in &mut pi {
-        runtime.can_restart = false;
-        runtime.restart_disabled_reason = Some(reason.clone());
-      }
-    }
-    runtimes.extend(pi);
-    runtimes
+    vec![self.relay.runtime_info()]
   }
 
   pub async fn restart_runtime(&self, request: RuntimeRestartRequest) -> Result<(), String> {
@@ -25,11 +16,8 @@ impl ViewerService {
     uuid::Uuid::parse_str(&request.request_id).map_err(|_| "Invalid runtime restart request ID")?;
     if request.runtime_id == "reader" {
       self.relay.restart_runtime(&request.expected_instance_id).await
-    } else if request.runtime_id.starts_with("pi:") {
-      self.check_managed_workspace()?;
-      self.sessions.managed.restart_runtime(&request).await
     } else {
-      Err("Unknown viewer runtime".into())
+      Err("Unknown viewer service".into())
     }
   }
 }
@@ -51,7 +39,7 @@ mod tests {
       })
       .unwrap();
     let result = service
-      .restart_runtime(RuntimeRestartRequest {
+      .restart_rpc_session_worker(RuntimeRestartRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
         runtime_id: format!("pi:{}", uuid::Uuid::new_v4()),
         expected_instance_id: "untrusted-instance".into(),

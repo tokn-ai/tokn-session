@@ -6822,13 +6822,17 @@ version = "0.1.1"
 dependencies = [
  "crossterm",
  "ratatui",
+ "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokn-session-client",
  "tokn-session-core",
  "tokn-session-render",
+ "tokn-session-storage",
  "tokn-session-tools",
+ "uuid",
 ]
 
 [[package]]

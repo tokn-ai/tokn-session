@@ -152,7 +152,7 @@ async fn forward_events(mut events: broadcast::Receiver<ViewerEvent>, app: AppHa
       // Only the grant stream can route this internal address to its reader.
       Ok(event) if event.event == "session-subscription-invalidated" => continue,
       Ok(event) => {
-        if matches!(event.event.as_str(), "managed-session-changed" | "relay-status") {
+        if event.event == "relay-status" {
           crate::runtime_management::changed(&app);
         }
         for event in event.for_local_viewer() {

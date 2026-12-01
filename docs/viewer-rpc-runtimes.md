@@ -1,8 +1,8 @@
 # Viewer agent runtimes
 
 **Settings → Agent runtimes** configures the selected machine's native RPC
-processes and server connections. This is separate from **Runtimes**, which
-inventories the local desktop's reader, hosting, and existing Pi workers.
+processes and server connections and lists its live Pi workers. The desktop's
+reader, hosting, and connections appear under **Viewer services**.
 Opening settings, inspecting profiles, and validating configuration never launch
 an agent, resume history, or send a prompt.
 
@@ -156,10 +156,32 @@ allows configuring executables and their environment on the host. Shares,
 enrollment clients, and legacy grants cannot manage runtimes. See
 [Hub pairing](hub-pairing.md) for connector compatibility and permission storage.
 
-`rpc-runtimes-changed` carries only an empty invalidation. The visible settings
-page reloads bounded public inventory; native events and credentials do not
-become timeline traffic. Delayed requests remain bound to their original
-machine, and profile revisions reject stale edits.
+`rpc-runtimes-changed` and `rpc-session-workers-changed` carry empty
+invalidations. The visible settings page reloads bounded public inventory.
+Delayed requests remain bound to their original machine, and profile revisions
+reject stale edits.
+
+## Pi session workers
+
+Each active managed Pi conversation owns a worker. Settled workers exit after
+five idle minutes. Saved conversations remain available in the session list.
+Restart targets the displayed live instance, interrupts its current turn,
+waits for its process to exit, and resumes the verified conversation. The next
+Send waits for a concurrent restart and submits only its new prompt.
+
+## CLI control
+
+With Tokn Desktop open, `tokn-session runtime list` lists the same profiles,
+active runtimes, and Pi workers as Settings. Use `start` or `connect` with a
+profile name or ID, and `stop`, `detach`, or Pi `restart` with the live
+instance ID from the list. The desktop owns the resulting processes and
+connections for its lifetime.
+
+The desktop publishes a private, authenticated loopback endpoint for these
+commands at startup. It is independent of hosting and the remote management
+opt-in. The first desktop process to acquire the registration lock owns the CLI
+endpoint. The listener accepts only agent runtime commands and resolves the
+same local supervisor used by Settings.
 
 ## Current integration boundary
 
