@@ -715,6 +715,7 @@ export interface InventoryTool {
   name: string;
   group: "tokn" | "agents" | "common";
   installable: boolean;
+  install_changes_default?: boolean;
   copies: ToolCopy[];
   issue?: string | null;
 }

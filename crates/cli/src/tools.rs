@@ -91,7 +91,7 @@ fn print_tool(tool: &ToolEntry) {
   for copy in &tool.copies {
     let source = match copy.source {
       ToolSource::Bundled => "Bundled",
-      ToolSource::ToknInstalled => "Tokn-installed",
+      ToolSource::ToknInstalled => "Managed",
       ToolSource::External => "External",
     };
     let status = if !copy.ready {

@@ -4,10 +4,10 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Current Status
 
-The local desktop and `tokn-session tools` group the host inventory into Tokn,
-Agents and Common tools. Each executable copy has its own source and version
-when available. Automatic launches resolve executable
-overrides, Tokn-installed copies, bundled tools and external copies in that
+The local desktop’s **Settings → Tools** and `tokn-session tools` group the host
+inventory into Tokn, Agents and Common tools. Desktop rows show the default
+copy and expand to show paths and available actions. Automatic launches resolve
+executable overrides, managed copies, bundled tools and external copies in that
 order. Only the current Tokn installation receipt permits an update or removal.
 See [Host tools](../crates/tools/README.md).
 

@@ -2,18 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, expect, it, vi } from "vitest";
 import { installViewerHost, viewerHost, type ViewerHost } from "../lib/platform";
 import type { ToolCopy, ToolInventory } from "../lib/types";
-import { RpcRuntimeSettings } from "./RpcRuntimeSettings";
 import { ToolInventorySettings } from "./ToolInventorySettings";
-
-vi.mock("../lib/transport", async (load) => ({
-  ...await load<typeof import("../lib/transport")>(),
-  captureTransport: () => ({
-    invoke: async (command: string) => command === "get_rpc_runtime_profiles"
-      ? { version: 1, revision: 0, profiles: [] } : { version: 1, runtimes: [] },
-    listen: async () => () => {},
-    on_close: () => () => {},
-  }),
-}));
 
 let restore: (() => void) | undefined;
 function host(command: (name: string, payload?: Record<string, unknown>) => Promise<unknown>, kind: ViewerHost["kind"] = "desktop") {
@@ -29,12 +18,12 @@ afterEach(() => { cleanup(); restore?.(); restore = undefined; });
 const external: ToolCopy = { source: "external", path: "/opt/tools/search", version: null, generation: null, selected: true, ready: true };
 const managed: ToolCopy = { source: "tokn_installed", path: "/data/tools/search", version: "2.1", generation: "installed-a", selected: false, ready: true };
 const bundled: ToolCopy = { source: "bundled", path: "/app/resources/bin/search", version: "2.0", generation: null, selected: false, ready: true };
-function inventory(copies: ToolCopy[]): ToolInventory {
-  return { tools: [{ id: "search", name: "Search", group: "common", installable: true, copies }] };
+function inventory(copies: ToolCopy[], install_changes_default = false): ToolInventory {
+  return { tools: [{ id: "search", name: "Search", group: "common", installable: true, install_changes_default, copies }] };
 }
 
 it("orders tools by purpose, identifies the default copy and lists read-only MCP servers with common tools", async () => {
-  const snapshot = inventory([external, managed, bundled]);
+  const snapshot = inventory([managed, bundled, external]);
   snapshot.tools.push({ id: "agent", name: "Agent CLI", group: "agents", installable: true, copies: [external] });
   snapshot.tools.push({ id: "relay", name: "Tokn Relay", group: "tokn", installable: false, copies: [] });
   snapshot.tools.push({ id: "unavailable", name: "Other utility", group: "common", installable: false, copies: [] });
@@ -43,11 +32,16 @@ it("orders tools by purpose, identifies the default copy and lists read-only MCP
   const invoke = host(async () => snapshot);
   render(<ToolInventorySettings active />);
   const common = within(await screen.findByRole("region", { name: "Common tools" }));
-  expect(screen.getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent)).toEqual(["Tokn", "Agents", "Common tools"]);
+  expect(screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual(["Tokn", "Agents", "Common tools"]);
   expect(within(screen.getByRole("region", { name: "Tokn" })).getByRole("article", { name: "Tokn Relay" })).toBeVisible();
   expect(within(screen.getByRole("region", { name: "Agents" })).getByRole("article", { name: "Agent CLI" })).toBeVisible();
   const tool = within(common.getByRole("article", { name: "Search" }));
-  expect(tool.getByText("3 copies")).toBeVisible();
+  const toggle = tool.getByRole("button", { name: "Search" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(toggle).toHaveAccessibleDescription("Version unknown External 3 copies");
+  expect(tool.queryByText(external.path)).toBeNull();
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
   const rows = tool.getAllByRole("listitem").map((row) => within(row));
   for (const [index, copy] of [external, managed, bundled].entries()) {
     expect(rows[index].getByText(copy.path)).toBeVisible();
@@ -56,16 +50,18 @@ it("orders tools by purpose, identifies the default copy and lists read-only MCP
   }
   expect(rows[0].getByText("External")).toBeVisible();
   expect(rows[0].getByText("Default")).toBeVisible();
-  expect(rows[1].getByText("Tokn-installed")).toBeVisible();
+  expect(rows[1].getByText("Managed")).toBeVisible();
   expect(rows[2].getByText("Bundled")).toBeVisible();
-  expect(tool.queryByRole("button", { name: "Install Search" })).toBeNull();
+  expect(tool.queryByRole("button", { name: "Install with Tokn (Search)" })).toBeNull();
+  fireEvent.click(toggle);
+  expect(tool.queryByRole("list", { name: "Copies of Search" })).toBeNull();
   const missing = within(screen.getByRole("article", { name: "Other utility" }));
-  expect(missing.getByText(/Installation through Tokn is unavailable/)).toBeVisible();
+  expect(missing.getByText("Not found")).toBeVisible();
   expect(missing.queryByRole("button")).toBeNull();
   const formatter = within(screen.getByRole("article", { name: "Formatter" }));
-  expect(formatter.getByText("Discovery only")).toBeVisible();
-  expect(formatter.getByText("No default copy selected.")).toBeVisible();
-  expect(formatter.queryByRole("button")).toBeNull();
+  expect(formatter.getByText("No default")).toBeVisible();
+  expect(formatter.queryByRole("button", { name: "Install with Tokn (Formatter)" })).toBeNull();
+  fireEvent.click(common.getByRole("button", { name: "Remote MCP servers" }));
   const servers = within(common.getByRole("list", { name: "Registered external MCP servers" }));
   expect(servers.getByText("Docs server")).toBeVisible();
   expect(servers.getByText("https://tools.example.test/mcp")).toBeVisible();
@@ -78,7 +74,7 @@ it("shows an endpoint-only common group and omits empty groups", async () => {
   host(async () => ({ tools: [], endpoints: [{ name: "Docs", url: "https://docs.example.test/mcp" }] }));
   render(<ToolInventorySettings active />);
   const group = within(await screen.findByRole("region", { name: "Common tools" }));
-  expect(group.getByRole("heading", { name: "Remote MCP servers" })).toBeVisible();
+  expect(group.getByRole("button", { name: "Remote MCP servers" })).toHaveAccessibleDescription("1 server");
   expect(screen.queryByRole("region", { name: "Agents" })).toBeNull();
   expect(screen.queryByRole("region", { name: "Tokn" })).toBeNull();
   expect(screen.queryByText("No executable tools found on this computer.")).toBeNull();
@@ -93,27 +89,37 @@ it("keeps other copies visible and other tools installable when one installation
   render(<ToolInventorySettings active />);
   const search = within(await screen.findByRole("article", { name: "Search" }));
   expect(search.getByRole("alert")).toHaveTextContent(issue);
+  fireEvent.click(search.getByRole("button", { name: "Search" }));
   expect(search.getByText(external.path)).toBeVisible();
   expect(search.getByText(bundled.path)).toBeVisible();
-  expect(search.queryByRole("button", { name: "Install Search" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Install Formatter" }));
+  expect(search.queryByRole("button", { name: "Install with Tokn (Search)" })).toBeNull();
+  const install_formatter = screen.getByRole("button", { name: "Install with Tokn (Formatter)" });
+  expect(install_formatter).not.toHaveAccessibleDescription();
+  fireEvent.click(install_formatter);
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("install_tool", { request: { tool: "formatter" } }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Refresh tools" })).toBeEnabled());
 });
 
-it("installs next to an external copy, updates its generation and confirms removal of that exact copy", async () => {
+it("explains a change to the default, installs alongside an external copy and manages only the Tokn copy", async () => {
   let copies = [external];
   const invoke = host(async (name) => {
     switch (name) {
-      case "get_tool_inventory": return inventory(copies);
-      case "install_tool": copies = [external, managed]; return;
-      case "update_tool": copies = [external, { ...managed, generation: "installed-b", version: "2.2" }]; return;
+      case "get_tool_inventory": return inventory(copies, copies.length === 1);
+      case "install_tool": copies = [{ ...external, selected: false }, { ...managed, selected: true }]; return;
+      case "update_tool": copies = [{ ...external, selected: false }, { ...managed, selected: true, generation: "installed-b", version: "2.2" }]; return;
       case "remove_tool": copies = [external]; return;
       default: throw new Error(name);
     }
   });
   render(<ToolInventorySettings active />);
-  fireEvent.click(await screen.findByRole("button", { name: "Install Search" }));
+  const install = await screen.findByRole("button", { name: "Install with Tokn (Search)" });
+  expect(install).toHaveAccessibleDescription("Becomes Tokn’s default for new launches without an override.");
+  fireEvent.click(install);
+  await screen.findByText("2 copies");
+  const toggle = screen.getByRole("button", { name: "Search" });
+  expect(toggle).toHaveAccessibleDescription("2.1 Managed 2 copies");
+  expect(screen.queryByText(external.path)).toBeNull();
+  fireEvent.click(toggle);
   fireEvent.click(await screen.findByRole("button", { name: "Update Search" }));
   await screen.findByText("Version 2.2");
   const remove = screen.getByRole("button", { name: "Remove Search" });
@@ -124,7 +130,7 @@ it("installs next to an external copy, updates its generation and confirms remov
   expect(invoke).not.toHaveBeenCalledWith("remove_tool", expect.anything());
   fireEvent.click(remove);
   fireEvent.click(screen.getByRole("button", { name: "Remove copy" }));
-  await screen.findByRole("button", { name: "Install Search" });
+  await screen.findByRole("button", { name: "Install with Tokn (Search)" });
   expect(screen.getByText(external.path)).toBeVisible();
   expect(invoke.mock.calls).toEqual([
     ["get_tool_inventory", undefined], ["install_tool", { request: { tool: "search" } }], ["get_tool_inventory", undefined],
@@ -142,6 +148,7 @@ it("retires a stale removal confirmation and only allows changes after a success
     return snapshot;
   });
   render(<ToolInventorySettings active />);
+  fireEvent.click(await screen.findByRole("button", { name: "Search" }));
   fireEvent.click(await screen.findByRole("button", { name: "Remove Search" }));
   snapshot = inventory([{ ...managed, version: "3.0", generation: "replaced" }]);
   fireEvent.click(screen.getByRole("button", { name: "Refresh tools" }));
@@ -166,9 +173,12 @@ it("keeps a damaged managed copy actionable until an update repairs it", async (
     return inventory([{ ...managed, ready }]);
   });
   render(<ToolInventorySettings active />);
-  const notice = await screen.findByText("The executable is missing or damaged. Update to repair it.");
+  const toggle = await screen.findByRole("button", { name: "Search" });
+  expect(toggle).toHaveAccessibleDescription(/Managed copy needs repair/);
+  fireEvent.click(toggle);
+  const notice = await screen.findByText("The executable is missing or damaged.");
   expect(screen.getByRole("button", { name: "Remove Search" })).toBeEnabled();
-  fireEvent.click(screen.getByRole("button", { name: "Update Search" }));
+  fireEvent.click(screen.getByRole("button", { name: "Repair Search" }));
   await waitFor(() => expect(notice).not.toBeInTheDocument());
 });
 
@@ -181,7 +191,7 @@ it("waits for a pending native install when Settings is reopened", async () => {
     return inventory(copies);
   });
   const view = render(<ToolInventorySettings active />);
-  const button = await screen.findByRole("button", { name: "Install Search" });
+  const button = await screen.findByRole("button", { name: "Install with Tokn (Search)" });
   fireEvent.click(button);
   fireEvent.click(button);
   expect(button).toBeDisabled();
@@ -191,25 +201,6 @@ it("waits for a pending native install when Settings is reopened", async () => {
   expect(screen.getByRole("button", { name: "Refresh tools" })).toBeDisabled();
   expect(invoke.mock.calls.map(([name]) => name)).toEqual(["get_tool_inventory", "install_tool"]);
   await act(async () => { finish(); await install; });
-  await screen.findByRole("button", { name: "Update Search" });
+  await screen.findByRole("button", { name: "Search" });
   expect(invoke.mock.calls.map(([name]) => name)).toEqual(["get_tool_inventory", "install_tool", "get_tool_inventory"]);
-});
-
-it("queries inventory only for active local desktop settings", async () => {
-  const settings = { active: true, connected: true, machine_key: "local", machine_label: "This computer", heading_id: "runtimes" };
-  const read = async (name: string) => name === "get_tool_inventory" ? inventory([]) : { available: true, enabled: false, reason: null };
-  const browser = host(read, "browser");
-  const view = render(<RpcRuntimeSettings {...settings} />);
-  expect(screen.queryByRole("heading", { name: "Tools" })).toBeNull();
-  expect(browser).not.toHaveBeenCalled();
-  const desktop = host(read);
-  view.rerender(<RpcRuntimeSettings {...settings} machine_key="remote" />);
-  expect(screen.queryByRole("heading", { name: "Tools" })).toBeNull();
-  view.rerender(<RpcRuntimeSettings {...settings} connected={false} />);
-  expect(screen.queryByRole("heading", { name: "Tools" })).toBeNull();
-  view.rerender(<RpcRuntimeSettings {...settings} active={false} />);
-  expect(desktop).not.toHaveBeenCalledWith("get_tool_inventory", undefined);
-  view.rerender(<RpcRuntimeSettings {...settings} />);
-  await screen.findByRole("button", { name: "Install Search" });
-  expect(desktop).toHaveBeenCalledWith("get_tool_inventory", undefined);
 });

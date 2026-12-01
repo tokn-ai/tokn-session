@@ -42,16 +42,16 @@ reconnecting. Unindexed embeddings still support the managed-stdio Relay child.
 ## Tools on this computer
 
 In the desktop app, open **This machine** from the machine picker, then go to
-**Settings → Agent runtimes → Tools**. The inventory groups tools under **Tokn**,
-**Agents**, and **Common tools**. Each executable copy shows its full path,
-source, and version when available. **Default** marks the copy Tokn resolves on
-this computer. A project or runtime profile can override that choice. Registered
-remote MCP servers appear under **Common tools** with their endpoint addresses.
+**Settings → Tools**. Tools appear under **Tokn**, **Agents**, and **Common
+tools**. Each row shows the default copy’s version and source. Expand a tool
+to see all discovered copies and their full paths. A project or runtime profile
+can override the default for new automatic launches. Registered remote MCP
+servers appear under **Common tools**.
 
-Choose **Install** to add a Tokn-managed copy of a supported tool, including
-alongside an existing external copy. **Update** and **Remove** apply to the
-specific Tokn-installed copy. Choose **Refresh tools** after making changes
-outside the viewer.
+Choose **Install with Tokn** to add a private copy of a supported tool, including
+alongside an existing external copy. **Managed** marks copies installed by
+Tokn. **Update** and **Remove** apply to the specific managed copy. Choose
+**Refresh tools** after making changes outside the viewer.
 
 ## Development
 

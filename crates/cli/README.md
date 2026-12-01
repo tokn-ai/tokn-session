@@ -17,9 +17,10 @@ a root session with its children. Unknown provider records remain visible in
 normalized output. `create` and `append` use a configurable executor for
 supported providers; run `tokn-session --help` for command options.
 
-Use `tokn-session tools list` to see the default launcher and each bundled,
-Tokn-installed and external copy. `tools install <tool>` installs a separate
-host copy. `tools update <tool>` and `tools remove <tool>` act on that copy.
+Use `tokn-session tools list` to see the default launcher and its available
+copies. Each copy is marked **Bundled**, **Managed**, or **External**.
+`tools install <tool>` adds a managed copy. `tools update <tool>` and
+`tools remove <tool>` act on the copy installed by Tokn.
 See [Host tools](../tools/README.md) for discovery order and additional tools.
 
 Codex uses the local executable without requiring an executor configuration:

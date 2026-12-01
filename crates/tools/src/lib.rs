@@ -103,6 +103,9 @@ pub struct ToolEntry {
   pub name: String,
   pub group: ToolGroup,
   pub installable: bool,
+  /// Installing a Tokn copy would replace the current default for automatic launches.
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  pub install_changes_default: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub issue: Option<String>,
   pub copies: Vec<ToolCopy>,
@@ -195,7 +198,7 @@ pub struct InstalledCopyRequest {
 impl InstalledCopyRequest {
   fn validate(&self) -> Result<(), String> {
     if self.source != ToolSource::ToknInstalled {
-      return Err("Only a Tokn-installed copy can be updated or removed".into());
+      return Err("Only copies installed by Tokn can be updated or removed".into());
     }
     Ok(())
   }
@@ -222,9 +225,9 @@ mod tests {
     for source in ["external", "bundled"] {
       let payload = json!({ "tool": "codex", "generation": "current", "source": source });
       let request: InstalledCopyRequest = serde_json::from_value(payload.clone()).unwrap();
-      assert!(request.update(&store).await.unwrap_err().contains("Tokn-installed"));
+      assert!(request.update(&store).await.unwrap_err().contains("installed by Tokn"));
       let request: InstalledCopyRequest = serde_json::from_value(payload).unwrap();
-      assert!(request.remove(&store).unwrap_err().contains("Tokn-installed"));
+      assert!(request.remove(&store).unwrap_err().contains("installed by Tokn"));
     }
     assert!(
       serde_json::from_value::<InstalledCopyRequest>(json!({

@@ -62,6 +62,7 @@ pub(super) fn append(path: &Path, inventory: &mut ToolInventory) -> Result<(), S
           id: declaration.id,
           name: declaration.name,
           installable: false,
+          install_changes_default: false,
           issue: None,
           copies: Vec::new(),
         });

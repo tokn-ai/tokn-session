@@ -160,6 +160,10 @@ impl Candidates {
     // An explicit but invalid override blocks automatic launch. Other copies
     // can still be shown so the user can understand and repair that choice.
     let selected = self.preferred().ok().flatten().map(Path::to_owned);
+    let issue = self.installed.as_ref().err().cloned();
+    let installable = issue.is_none() && ToolStore::supports(tool);
+    let install_changes_default =
+      installable && matches!(self.installed, Ok(None)) && self.override_path.is_none() && selected.is_some();
     let mut copies: Vec<(LaunchIdentity, ToolCopy)> = Vec::new();
     let mut add = |path: PathBuf, source, version: Option<String>, generation, ready| {
       let is_selected = ready && selected.as_ref() == Some(&path);
@@ -184,7 +188,6 @@ impl Candidates {
         ));
       }
     };
-    let issue = self.installed.as_ref().err().cloned();
     if let Ok(Some(installed)) = self.installed {
       add(
         installed.path,
@@ -212,7 +215,8 @@ impl Candidates {
       id: tool.as_str().to_owned(),
       name: tool.name().to_owned(),
       group: tool.group(),
-      installable: issue.is_none() && ToolStore::supports(tool),
+      installable,
+      install_changes_default,
       issue,
       copies: copies.into_iter().map(|(_, copy)| copy).collect(),
     }
@@ -296,6 +300,30 @@ mod tests {
     assert_eq!(entry.copies.len(), 3);
     assert!(entry.copies.iter().all(|copy| !copy.selected));
     assert_eq!(entry.copies[0].version.as_deref(), Some("1.2.3"));
+  }
+
+  #[test]
+  fn predicts_replacing_bundled_and_external_defaults_but_keeps_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let bundled = root.path().join("bundle");
+    fs::create_dir(&bundled).unwrap();
+    executable(bundled.join("codex"));
+    let external = executable(root.path().join("codex"));
+    let entry = |bundled, override_path, fallbacks: &[PathBuf]| {
+      Candidates::read(ToolId::Codex, None, bundled, override_path, None, fallbacks).inventory(ToolId::Codex, &[])
+    };
+    let fallbacks = std::slice::from_ref(&external);
+    let bundled_entry = entry(Some(bundled.as_path()), None, fallbacks);
+    let external_entry = entry(None, None, fallbacks);
+    assert_eq!(bundled_entry.install_changes_default, bundled_entry.installable);
+    assert_eq!(external_entry.install_changes_default, external_entry.installable);
+    assert!(
+      !entry(None, Some(external.as_os_str()), fallbacks).install_changes_default,
+      "an executable override still takes precedence after installation"
+    );
+    let missing = root.path().join("missing");
+    assert!(!entry(None, Some(missing.as_os_str()), fallbacks).install_changes_default);
+    assert!(!entry(None, None, &[]).install_changes_default);
   }
 
   #[test]

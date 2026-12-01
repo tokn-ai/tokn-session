@@ -51,8 +51,8 @@ profile:
 | DSH | `TOKN_SESSION_DSH_EXECUTABLE` | `dsh` |
 
 **Tools** shows the copies available on the local machine. For automatic
-launches the host first checks the override, then the Tokn-installed copy,
-the Tokn bundle and PATH. An install or update affects future launches.
+launches the host first checks the override, then the managed copy installed
+by Tokn, the Tokn bundle and PATH. An install or update affects future launches.
 See [Host tools](../crates/tools/README.md) for inventory and installation.
 
 Overrides are executable paths or names, without shell syntax or arguments. An
