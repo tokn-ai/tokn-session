@@ -1,5 +1,109 @@
 use super::*;
 use tokn_interaction_core::runtime_plan::{RuntimeReuseScope, RuntimeStrategy};
+use tokn_session_tools::{ToolId, discovery::launch_path_with_environment};
+
+#[cfg(unix)]
+fn managed_codex_fixture(root: &Path) -> (PathBuf, String) {
+  use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+  };
+
+  let generation = uuid::Uuid::new_v4().to_string();
+  let installation = root.join("codex");
+  let directory = installation.join("generations").join(&generation);
+  let leases = installation.join("leases");
+  fs::DirBuilder::new()
+    .mode(0o700)
+    .recursive(true)
+    .create(&directory)
+    .unwrap();
+  fs::DirBuilder::new().mode(0o700).create(&leases).unwrap();
+  for path in [root, &installation, directory.parent().unwrap(), &directory, &leases] {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+  }
+  let launcher = directory.join("codex");
+  let script = br#"#!/bin/sh
+while IFS= read -r input; do
+  case "$input" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$input" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
+      printf '{"id":%s,"result":{"userAgent":"fixture"}}\n' "$id" ;;
+  esac
+done
+"#;
+  fs::write(&launcher, script).unwrap();
+  fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+  for (path, value) in [
+    (
+      directory.join("tool.json"),
+      serde_json::json!({
+        "schema":1,"tool":"codex","generation":generation,"version":"0.1.0",
+        "entrypoint":"codex","entrypoint_size":script.len(),"artifact_digest":"0123456789abcdef".repeat(4),
+      }),
+    ),
+    (
+      installation.join("current.json"),
+      serde_json::json!({"schema":1,"generation":generation}),
+    ),
+  ] {
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+  }
+  (launcher, generation)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_agent_keeps_its_lease_until_close_and_prelaunch_refusal_can_retry() {
+  use std::{fs, os::unix::fs::OpenOptionsExt};
+  use tokn_session_tools::ToolStore;
+
+  let root = tempfile::tempdir().unwrap();
+  let store = ToolStore::new(root.path().to_path_buf());
+  if !ToolStore::supports(ToolId::Codex) {
+    return;
+  }
+  let (launcher, generation) = managed_codex_fixture(root.path());
+  let manager = RpcRuntimeManager::new_with_tool_store(None, InteractionService::default(), None, Some(store.clone()));
+  let bin = tempfile::tempdir().unwrap();
+  executable(bin.path(), "codex");
+  install_environment(&manager, bin.path());
+  let project = tempfile::tempdir().unwrap();
+  let selection = manager
+    .resolve_plan(Provider::Codex, project.path(), None)
+    .unwrap()
+    .shared_runtime_selection()
+    .unwrap();
+  let locked = fs::OpenOptions::new()
+    .create(true)
+    .read(true)
+    .write(true)
+    .truncate(false)
+    .mode(0o600)
+    .open(root.path().join("codex/leases").join(format!("{generation}.lock")))
+    .unwrap();
+  locked.try_lock().unwrap();
+  let request = || RpcStartRuntimeRequest {
+    request_id: uuid::Uuid::new_v4().to_string(),
+    profile_id: selection.profile_id.clone(),
+    expected_revision: selection.expected_revision,
+  };
+  let error = manager.start(request()).await.unwrap_err();
+  assert!(!error.contains("reserved"), "{error}");
+  assert!(manager.inventory().runtimes.is_empty());
+  locked.unlock().unwrap();
+
+  let info = manager.start(request()).await.unwrap();
+  store.remove(ToolId::Codex, &generation).unwrap();
+  assert!(
+    launcher.exists(),
+    "retiring this generation must protect the already-running child"
+  );
+  assert!(locked.try_lock().is_err());
+  manager.close(close_request(&info)).await.unwrap();
+  locked.try_lock().unwrap();
+}
 
 fn executable(directory: &Path, name: &str) -> PathBuf {
   let path = directory.join(if cfg!(windows) {
@@ -98,10 +202,7 @@ async fn qoder_discovery_accepts_both_official_commands_without_overriding_expli
     .resolver
     .resolve_profile(&selected.profile_id, selected.expected_revision)
     .unwrap();
-  assert_eq!(
-    resolved.profile.executable.as_deref(),
-    qoder.canonicalize().unwrap().to_str()
-  );
+  assert_eq!(resolved.profile.executable.as_deref(), qoder.to_str());
   manager.set_discovery_environment(discovery::DiscoveryEnvironment {
     path: Some(std::env::join_paths([bin.path()]).unwrap()),
     executables: BTreeMap::from([(
@@ -133,6 +234,7 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
   let host = Host {
     resolver: manager.0.resolver.clone(),
     codex_human_command_reviewer: None,
+    uncertain_tool_leases: Default::default(),
   };
   for provider in [
     Provider::Codex,
@@ -349,11 +451,9 @@ fn invalid_explicit_executable_override_does_not_search_for_a_different_binary()
   let valid = executable(bin.path(), "dsh");
   let path = std::env::join_paths([bin.path()]).unwrap();
   let missing = bin.path().join("missing");
-  assert!(discovery::resolve_executable(Some(missing.as_os_str()), Some(&path), "dsh").is_err());
-  assert_eq!(
-    discovery::resolve_executable(None, Some(&path), "dsh").unwrap(),
-    std::fs::canonicalize(valid).unwrap()
-  );
+  let resolve = |value| launch_path_with_environment(ToolId::Dsh, None, None, value, Some(&path), &[]);
+  assert!(resolve(Some(missing.as_os_str())).is_err());
+  assert_eq!(resolve(None).unwrap(), Some(valid));
 }
 
 #[cfg(windows)]
@@ -361,29 +461,25 @@ fn invalid_explicit_executable_override_does_not_search_for_a_different_binary()
 fn windows_bare_commands_find_native_binaries_and_package_manager_shims() {
   let bin = tempfile::tempdir().unwrap();
   let path = std::env::join_paths([bin.path()]).unwrap();
-  for (command, extension) in [
-    ("pi", "exe"),
-    ("codex", "cmd"),
-    ("opencode", "bat"),
-    ("zcode", "exe"),
-    ("dsh", "com"),
+  for (tool, extension) in [
+    (ToolId::Pi, "exe"),
+    (ToolId::Codex, "cmd"),
+    (ToolId::OpenCode, "bat"),
+    (ToolId::ZCode, "exe"),
+    (ToolId::Dsh, "com"),
   ] {
-    let executable = bin.path().join(command).with_extension(extension);
+    let command = tool.command();
+    let absolute = bin.path().join(command);
+    let executable = absolute.with_extension(extension);
     std::fs::write(&executable, b"metadata fixture; never launch").unwrap();
-    let canonical = std::fs::canonicalize(&executable).unwrap();
+    let resolve = |value, search_path| launch_path_with_environment(tool, None, None, value, search_path, &[]);
     assert_eq!(
-      discovery::resolve_executable(Some(command.as_ref()), Some(&path), command).unwrap(),
-      canonical
+      resolve(Some(command.as_ref()), Some(&path)).unwrap(),
+      Some(executable.clone())
     );
-    assert_eq!(
-      discovery::resolve_executable(None, Some(&path), command).unwrap(),
-      canonical
-    );
-    assert_eq!(
-      discovery::resolve_executable(Some(bin.path().join(command).as_os_str()), None, command).unwrap(),
-      canonical
-    );
-    let wrong_extension = bin.path().join(command).with_extension("missing");
-    assert!(discovery::resolve_executable(Some(wrong_extension.as_os_str()), Some(&path), command).is_err());
+    assert_eq!(resolve(None, Some(&path)).unwrap(), Some(executable.clone()));
+    assert_eq!(resolve(Some(absolute.as_os_str()), None).unwrap(), Some(executable));
+    let wrong_extension = absolute.with_extension("missing");
+    assert!(resolve(Some(wrong_extension.as_os_str()), Some(&path)).is_err());
   }
 }

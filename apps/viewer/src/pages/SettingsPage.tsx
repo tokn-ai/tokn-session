@@ -1,11 +1,12 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { BellIcon, ChevronIcon, CloseIcon, PanelIcon, TechnicalIcon } from "../components/Icons";
+import { BellIcon, ChevronIcon, CloseIcon, PanelIcon, TechnicalIcon, ToolIcon } from "../components/Icons";
 import { providerLabel } from "../lib/state";
 import type { MachineSettingsSnapshot, RelaySettings, RelayStatus, ViewerPreferences } from "../lib/types";
 import { RuntimeSettings } from "../components/RuntimeSettings";
 import { RpcRuntimeSettings } from "../components/RpcRuntimeSettings";
+import { ToolInventorySettings } from "../components/ToolInventorySettings";
 import "./SettingsPage.css";
-import { viewerCapabilities } from "../lib/platform";
+import { isDesktopHost, viewerCapabilities } from "../lib/platform";
 
 export interface SettingsPageProps {
   initial_section?: SettingsSection;
@@ -24,7 +25,7 @@ export interface SettingsPageProps {
   hosting: ReactNode;
 }
 
-export type SettingsSection = "viewer" | "sources" | "hosting" | "runtimes" | "agent_runtimes";
+export type SettingsSection = "viewer" | "sources" | "hosting" | "tools" | "runtimes" | "agent_runtimes";
 
 const READER_PHASES: Record<RelayStatus["phase"], string> = {
   local: "Local history", starting: "Starting", connecting: "Connecting", live: "Live",
@@ -159,19 +160,25 @@ function SourceLocations({ settings }: { settings: MachineSettingsSnapshot }) {
 
 export function SettingsPage({ on_close, initial_section = "viewer", machine_label, machine_key, machine_connected = true, preferences, on_preferences_change, on_preferences_reset, settings, settings_loading, settings_error, on_settings_retry, on_reader_apply, hosting }: SettingsPageProps) {
   const id = useId();
-  const [section, setSection] = useState<SettingsSection>(initial_section);
-  const sections: { key: SettingsSection; label: string; detail: string; icon: ReactNode }[] = [
+  const tools_available = machine_key === "local" && isDesktopHost();
+  const [selected_section, setSection] = useState<SettingsSection>(initial_section);
+  const section = selected_section === "tools" && !tools_available ? "viewer" : selected_section;
+  useEffect(() => {
+    if (!tools_available) setSection((current) => current === "tools" ? "viewer" : current);
+  }, [tools_available]);
+  const sections: { key: SettingsSection; label: string; detail: string; icon: ReactNode; available?: boolean }[] = [
     { key: "viewer", label: "Viewer preferences", detail: "This device", icon: <PanelIcon /> },
     { key: "sources", label: "Sources & reader", detail: machine_label, icon: <TechnicalIcon /> },
     { key: "hosting", label: "Hosting & access", detail: machine_label, icon: <BellIcon /> },
+    { key: "tools", label: "Tools", detail: machine_label, icon: <ToolIcon />, available: tools_available },
     { key: "agent_runtimes", label: "Agent runtimes", detail: machine_label, icon: <TechnicalIcon /> },
-    { key: "runtimes", label: "Runtimes", detail: "This viewer", icon: <TechnicalIcon /> },
+    { key: "runtimes", label: "Runtimes", detail: "This viewer", icon: <TechnicalIcon />, available: viewerCapabilities().runtime_management },
   ];
   return <div className="settings-page">
     <header className="settings-page__header"><h1>Settings</h1><button aria-label="Close settings" className="icon-button" onClick={on_close} type="button"><CloseIcon /></button></header>
     <div className="settings-page__layout">
       <nav aria-label="Settings sections" className="settings-page__nav">
-        {sections.filter((item) => item.key !== "runtimes" || viewerCapabilities().runtime_management).map((item) => <button aria-controls={`${id}-${item.key}`} aria-current={section === item.key ? "page" : undefined} className="settings-page__nav-item" key={item.key} onClick={() => setSection(item.key)} type="button">{item.icon}<span><strong>{item.label}</strong><small>{item.detail}</small></span></button>)}
+        {sections.filter((item) => item.available !== false).map((item) => <button aria-controls={`${id}-${item.key}`} aria-current={section === item.key ? "page" : undefined} className="settings-page__nav-item" key={item.key} onClick={() => setSection(item.key)} type="button">{item.icon}<span><strong>{item.label}</strong><small>{item.detail}</small></span></button>)}
       </nav>
       <div className="settings-page__content">
         <section aria-labelledby={`${id}-viewer-title`} className="settings-page__section" hidden={section !== "viewer"} id={`${id}-viewer`}>
@@ -188,6 +195,9 @@ export function SettingsPage({ on_close, initial_section = "viewer", machine_lab
           <div className="settings-page__section-heading"><span className="settings-page__scope">{machine_label}</span><h2 id={`${id}-hosting-title`}>Hosting & access</h2><p>Availability and access for the selected machine.</p></div>
           {hosting ?? <div className="settings-page__card"><p className="settings-page__notice">{settings?.hosting.reason ?? "Hosting settings are unavailable on this machine."}</p></div>}
         </section>
+        {tools_available && <section aria-labelledby={`${id}-tools-title`} className="settings-page__section" hidden={section !== "tools"} id={`${id}-tools`}>
+          <ToolInventorySettings active={section === "tools"} heading_id={`${id}-tools-title`} machine_label={machine_label} />
+        </section>}
         <section aria-labelledby={`${id}-runtimes-title`} className="settings-page__section" hidden={section !== "runtimes"} id={`${id}-runtimes`}>
           <RuntimeSettings active={section === "runtimes"} heading_id={`${id}-runtimes-title`} />
         </section>

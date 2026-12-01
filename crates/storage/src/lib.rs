@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 mod executable;
-pub use executable::find_executable;
+pub use executable::{find_executable, find_executables};
 mod migration;
 pub use migration::{
   directory_for_inspection, migrate_directory_with_alias, migrate_directory_with_alias_and_locks,
@@ -38,6 +38,10 @@ impl SessionPaths {
 
   pub fn root(&self) -> PathBuf {
     self.home.join(".tokn/sessions")
+  }
+
+  pub fn tools_dir(&self) -> PathBuf {
+    self.root().join("tools")
   }
 
   pub fn index_path(&self) -> PathBuf {

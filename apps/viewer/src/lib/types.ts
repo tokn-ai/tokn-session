@@ -701,6 +701,31 @@ export interface CloseRpcRuntimeRequest { request_id: string; runtime_id: string
 export interface CloseRpcRuntimeResponse { runtime_id: string; instance_id: string; closed: true; }
 export interface RpcRuntimeAccess { available: boolean; enabled: boolean; reason: string | null; }
 
+export interface ToolCopy {
+  source: "bundled" | "tokn_installed" | "external";
+  path: string;
+  version: string | null;
+  generation: string | null;
+  selected: boolean;
+  ready: boolean;
+}
+
+export interface InventoryTool {
+  id: string;
+  name: string;
+  group: "tokn" | "agents" | "common";
+  installable: boolean;
+  install_changes_default?: boolean;
+  copies: ToolCopy[];
+  issue?: string | null;
+}
+
+export interface ToolInventory {
+  tools: InventoryTool[];
+  endpoints?: { name: string; url: string }[];
+}
+export interface InstalledToolRequest { tool: string; source: "tokn_installed"; generation: string; }
+
 /**
  * One in-memory operational snapshot for the durable session index.
  *

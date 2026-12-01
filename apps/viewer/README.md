@@ -39,6 +39,20 @@ their external endpoint, and explicit disabled settings remain Local. Missing
 settings default to Automatic. External snapshots retain last-good content while
 reconnecting. Unindexed embeddings still support the managed-stdio Relay child.
 
+## Tools on this computer
+
+In the desktop app, open **This machine** from the machine picker, then go to
+**Settings → Tools**. Tools appear under **Tokn**, **Agents**, and **Common
+tools**. Each row shows the default copy’s version and source. Expand a tool
+to see all discovered copies and their full paths. A project or runtime profile
+can override the default for new automatic launches. Registered remote MCP
+servers appear under **Common tools**.
+
+Choose **Install with Tokn** to add a private copy of a supported tool, including
+alongside an existing external copy. **Managed** marks copies installed by
+Tokn. **Update** and **Remove** apply to the specific managed copy. Choose
+**Refresh tools** after making changes outside the viewer.
+
 ## Development
 
 Install the platform prerequisites from the

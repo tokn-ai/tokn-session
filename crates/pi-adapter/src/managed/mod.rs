@@ -3,21 +3,50 @@ mod actor;
 mod catalog;
 mod protocol;
 
-use std::path::{Path, PathBuf};
+use std::{
+  path::{Path, PathBuf},
+  sync::Arc,
+};
 use tokn_interaction_core::{AdapterFuture, Provider, managed_sessions::*};
 
 /// Pi-specific worker factory. All durable lifecycle and admission ownership
 /// is provided by the common managed-session manager.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PiSessionDriver {
-  executable: PathBuf,
+  launch: Arc<dyn PiLaunchSource>,
+}
+
+pub struct PiLaunchConfiguration {
+  pub executable: PathBuf,
+  /// Host-owned reservation that keeps the selected executable available.
+  pub lease: Option<Arc<dyn Send + Sync>>,
+}
+
+pub trait PiLaunchSource: Send + Sync {
+  fn resolve(&self, cwd: &Path, expected_plan_id: Option<&str>) -> Result<PiLaunchConfiguration, String>;
+  fn retain_uncertain(&self, lease: Arc<dyn Send + Sync>);
+}
+
+struct FixedLauncher(PathBuf);
+
+impl PiLaunchSource for FixedLauncher {
+  fn resolve(&self, _: &Path, _: Option<&str>) -> Result<PiLaunchConfiguration, String> {
+    Ok(PiLaunchConfiguration {
+      executable: self.0.clone(),
+      lease: None,
+    })
+  }
+
+  fn retain_uncertain(&self, _: Arc<dyn Send + Sync>) {}
 }
 
 impl PiSessionDriver {
   pub fn new(executable: impl Into<PathBuf>) -> Self {
-    Self {
-      executable: executable.into(),
-    }
+    Self::with_launch_source(Arc::new(FixedLauncher(executable.into())))
+  }
+
+  pub fn with_launch_source(launch: Arc<dyn PiLaunchSource>) -> Self {
+    Self { launch }
   }
 }
 
@@ -38,15 +67,14 @@ impl ManagedSessionDriver for PiSessionDriver {
   }
 
   fn spawn(&self, worker: ManagedWorker) -> AdapterFuture<'static, ()> {
-    let executable = self.executable.clone();
-    Box::pin(actor::run(executable, worker))
+    Box::pin(actor::run(self.launch.clone(), worker))
   }
 
   fn creation_models(
     &self,
     working_directory: PathBuf,
   ) -> AdapterFuture<'static, Result<Vec<tokn_interaction_core::ModelChoice>, String>> {
-    Box::pin(catalog::models(self.executable.clone(), working_directory))
+    Box::pin(catalog::models(self.launch.clone(), working_directory))
   }
 
   fn validate_history(

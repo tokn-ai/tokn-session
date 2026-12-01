@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { installViewerHost, viewerHost, type ViewerHost } from "../lib/platform";
 import type { MachineSettingsSnapshot, ViewerPreferences } from "../lib/types";
 import { SettingsPage, type SettingsPageProps } from "./SettingsPage";
 
@@ -49,6 +50,59 @@ it("opens directly at Agent runtimes for draft configuration recovery", () => {
   expect(screen.getByRole("button", { name: /^Agent runtimes/ })).toHaveAttribute("aria-current", "page");
   expect(screen.getByRole("heading", { name: "Agent runtimes" })).toBeVisible();
   expect(screen.getByText("Connect to a machine to manage its agent runtimes.")).toBeVisible();
+});
+
+it("loads Tools only when opened for the local desktop and returns to preferences after switching machines", async () => {
+  const invoke = vi.fn(async (command: string) => {
+    switch (command) {
+      case "get_rpc_runtime_access": return { enabled: false, available: true };
+      case "get_rpc_runtime_profiles": return { version: 1, revision: 0, profiles: [] };
+      case "list_rpc_runtimes": return { version: 1, runtimes: [] };
+      case "get_tool_inventory": return { tools: [] };
+      default: throw new Error(`Unexpected command ${command}`);
+    }
+  });
+  const original_host = viewerHost();
+  const restore = installViewerHost({
+    ...original_host,
+    kind: "desktop",
+    capabilities: { ...original_host.capabilities, local_machine: true, runtime_management: true },
+    invoke: invoke as ViewerHost["invoke"],
+    listen: async () => () => {},
+  });
+  try {
+    const current = props();
+    const view = render(<SettingsPage {...current} />);
+    expect(invoke).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /^Agent runtimes/ }));
+    expect(await screen.findByRole("heading", { name: "Connected runtimes" })).toBeVisible();
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain("get_tool_inventory");
+
+    const tools = screen.getByRole("button", { name: /^Tools/ });
+    fireEvent.click(tools);
+    const panel = screen.getByRole("region", { name: "Tools" });
+    expect(tools).toHaveAttribute("aria-current", "page");
+    expect(tools).toHaveAttribute("aria-controls", panel.id);
+    expect(within(panel).getByRole("heading", { name: "Tools" })).toBeVisible();
+    await within(panel).findByText("No executable tools found on this computer.");
+    expect(invoke).toHaveBeenCalledWith("get_tool_inventory", undefined);
+
+    view.rerender(<SettingsPage {...current} machine_key="remote" machine_label="Remote machine" />);
+    expect(screen.queryByRole("button", { name: /^Tools/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Tools", hidden: true })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Viewer preferences/ })).toHaveAttribute("aria-current", "page");
+    view.rerender(<SettingsPage {...current} />);
+    expect(screen.getByRole("button", { name: /^Viewer preferences/ })).toHaveAttribute("aria-current", "page");
+    expect(invoke.mock.calls.filter(([command]) => command === "get_tool_inventory")).toHaveLength(1);
+  } finally {
+    restore();
+  }
+});
+
+it("falls back to preferences if Tools is unavailable in the browser", () => {
+  render(<SettingsPage {...props({ initial_section: "tools" })} />);
+  expect(screen.queryByRole("button", { name: /^Tools/ })).not.toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Viewer preferences" })).toBeVisible();
 });
 
 describe("SettingsPage", () => {

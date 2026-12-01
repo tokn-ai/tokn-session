@@ -1,9 +1,10 @@
 //! Pi-native managed workflow driver. Generic ownership, receipts, and
 //! lifecycle persistence live in `tokn_interaction_core::managed_sessions`.
+use super::PiLaunchSource;
 use super::protocol::{RpcState, parse_extension_dialog, parse_state, pi_choices};
 use crate::{EndpointOptions, LaunchOptions, PiAdapter, SupervisedSession};
 use serde_json::Value;
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
   sync::{OwnedMutexGuard, mpsc, oneshot, watch},
   time::{Instant, MissedTickBehavior},
@@ -48,7 +49,7 @@ struct Pending {
   kind: PendingKind,
 }
 
-pub(super) async fn run(executable: PathBuf, worker: ManagedWorker) {
+pub(super) async fn run(launch: Arc<dyn PiLaunchSource>, worker: ManagedWorker) {
   let ManagedWorker {
     host,
     lease,
@@ -61,9 +62,24 @@ pub(super) async fn run(executable: PathBuf, worker: ManagedWorker) {
     termination,
   } = worker;
   let lifecycle = ManagedWorkerLifecycle::new(host.clone(), lease, native_lease.clone(), worker_state.clone());
+  let expected_plan = if resume {
+    None
+  } else {
+    receipt.runtime_plan_id.as_deref()
+  };
+  let configuration = match launch.resolve(&receipt.folder, expected_plan) {
+    Ok(configuration) => configuration,
+    Err(error) => {
+      lifecycle.close_admission(&mut commands, Some(error.clone()), &error);
+      drop(native_lease);
+      lifecycle.complete(Some(error), true, None, None).await;
+      return;
+    }
+  };
+  let tool_lease = configuration.lease;
   let mut actor = match Actor::spawn(
     host.clone(),
-    executable,
+    configuration.executable,
     receipt,
     prompt,
     resume,
@@ -75,6 +91,9 @@ pub(super) async fn run(executable: PathBuf, worker: ManagedWorker) {
   {
     Ok(actor) => actor,
     Err(error) => {
+      if let Some(lease) = tool_lease {
+        launch.retain_uncertain(lease);
+      }
       lifecycle.close_admission(&mut commands, Some(error.clone()), &error);
       drop(native_lease);
       lifecycle.complete(Some(error), true, None, None).await;
@@ -117,6 +136,9 @@ pub(super) async fn run(executable: PathBuf, worker: ManagedWorker) {
   // metadata are complete, then publish the stopped observation.
   let cleanup = actor.session.close().await;
   let cleanup_confirmed = cleanup.is_ok();
+  if !cleanup_confirmed && let Some(lease) = tool_lease {
+    launch.retain_uncertain(lease);
+  }
   let error = result.err().or_else(|| cleanup.err().map(|error| error.to_string()));
   let error = error.map(|error| actor.exit_message(error));
   let stopped = actor.stop_reply.take();

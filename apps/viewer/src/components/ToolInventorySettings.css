@@ -1,0 +1,129 @@
+.tool-inventory { min-width: 0; }
+
+.tool-inventory__title,
+.tool-inventory__metadata,
+.tool-inventory__actions,
+.tool-inventory__confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool-inventory__title {
+  justify-content: space-between;
+  align-items: flex-end;
+  margin-bottom: 8px;
+}
+
+.tool-inventory__group > h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.tool-inventory__intro,
+.tool-inventory__note,
+.tool-inventory__count,
+.tool-inventory__impact {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.tool-inventory__intro { margin: 0 0 20px; }
+.tool-inventory__note { margin: 7px 0 0; }
+.tool-inventory__groups { display: grid; gap: 24px; }
+.tool-inventory__group { display: grid; min-width: 0; gap: 8px; }
+.tool-inventory__list {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.tool-inventory__tool { min-width: 0; }
+.tool-inventory__tool + .tool-inventory__tool { border-top: 1px solid var(--border); }
+.tool-inventory__row { display: flex; align-items: center; min-width: 0; }
+.tool-inventory button.tool-inventory__toggle,
+.tool-inventory__static {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding: 9px 12px;
+  text-align: start;
+}
+
+.tool-inventory button.tool-inventory__toggle {
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+}
+
+.tool-inventory button.tool-inventory__toggle:hover { background: var(--surface-hover); }
+.tool-inventory button.tool-inventory__toggle:focus-visible {
+  outline: 2px solid var(--text-soft);
+  outline-offset: -2px;
+}
+
+.tool-inventory__summary {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tool-inventory__name { color: var(--text); font-size: 13px; font-weight: 600; }
+.tool-inventory__summary-meta { font-weight: 400; }
+.tool-inventory__version { color: var(--text-soft); font-variant-numeric: tabular-nums; }
+.tool-inventory__attention { color: var(--text-soft); }
+.tool-inventory__count, .tool-inventory__chevron { flex: 0 0 auto; }
+.tool-inventory__count { font-variant-numeric: tabular-nums; font-weight: 400; }
+.tool-inventory__chevron { color: var(--text-muted); }
+.tool-inventory__toggle[aria-expanded="false"] .tool-inventory__chevron { transform: rotate(-90deg); }
+.tool-inventory__install { flex: 0 0 auto; margin-inline-end: 8px; }
+.tool-inventory__impact, .tool-inventory__issue { margin: 0; padding: 0 12px 9px; }
+.tool-inventory__details { padding: 0 12px 10px; border-top: 1px solid var(--border); }
+
+.tool-inventory ul { padding: 0; margin: 4px 0 0; list-style: none; }
+.tool-inventory__copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 0;
+}
+
+.tool-inventory__copy + .tool-inventory__copy,
+.tool-inventory__confirm { border-top: 1px solid var(--border); }
+.tool-inventory__copy:last-child { padding-bottom: 0; }
+.tool-inventory__copy > .tool-inventory__note { flex-basis: 100%; margin: 0; }
+.tool-inventory__copy-info { min-width: 0; flex: 1 1 220px; }
+.tool-inventory__metadata { color: var(--text-muted); font-size: 12px; }
+.tool-inventory__metadata strong { color: var(--text-soft); font-weight: 600; }
+.tool-inventory__default { color: var(--text); font-weight: 600; }
+.tool-inventory__copy code {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-soft);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, monospace;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.tool-inventory__confirm { flex-basis: 100%; padding-top: 8px; }
+.tool-inventory__confirm p { flex: 1 1 180px; margin: 0; font-size: 12px; }
+.tool-inventory .settings-page__error { overflow-wrap: anywhere; }
+
+@media (max-width: 640px) {
+  .tool-inventory button.tool-inventory__toggle,
+  .tool-inventory__static { min-height: 44px; }
+  .tool-inventory__summary { flex-direction: column; align-items: flex-start; }
+}

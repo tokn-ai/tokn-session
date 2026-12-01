@@ -1,8 +1,9 @@
 use super::*;
-use core_runtime::HistoryActivationError;
+use core_runtime::{HistoryActivationError, RuntimeHandle, RuntimeOpenError};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 use tokn_codex_adapter::{CodexAdapter, ThreadResumeFailure, classify_thread_resume_failure};
+use tokn_session_tools::ToolLease;
 
 const CODEX_ARCHIVED: &str = "This Codex thread is archived. Unarchive it in Codex, then try again.";
 const CODEX_ROLLOUT_NOT_FOUND: &str =
@@ -29,6 +30,32 @@ pub(super) enum Handle {
     directory: PathBuf,
   },
   Dsh(Arc<tokn_dsh_adapter::DshAdapter>),
+}
+
+struct InstalledHandle {
+  handle: Handle,
+  _lease: Arc<ToolLease>,
+}
+
+impl RuntimeHandle for InstalledHandle {
+  fn adapter(&self) -> Arc<dyn InteractionAdapter> {
+    self.handle.adapter()
+  }
+
+  fn bind_native<'a>(&'a self, id: &'a str) -> AdapterFuture<'a, Result<(), String>> {
+    RuntimeHandle::bind_native(&self.handle, id)
+  }
+
+  fn bind_history<'a>(&'a self, key: &'a str, id: &'a str) -> AdapterFuture<'a, Result<(), HistoryActivationError>> {
+    self.handle.bind_history(key, id)
+  }
+
+  fn create_native<'a>(
+    &'a self,
+    request: &'a core_runtime::CreateNativeSessionRequest,
+  ) -> AdapterFuture<'a, Result<core_runtime::NativeSessionDescriptor, InteractionError>> {
+    self.handle.create_native(request)
+  }
 }
 impl Handle {
   pub(super) fn adapter(&self) -> Arc<dyn InteractionAdapter> {
@@ -617,6 +644,73 @@ impl core_runtime::RuntimeHandle for Handle {
   }
 }
 
+impl Host {
+  async fn open_installed(
+    &self,
+    runtime_id: &str,
+    profile: &RpcResolvedProfile,
+    reviewer: Option<crate::CodexHumanCommandReviewer>,
+  ) -> Result<Arc<dyn RuntimeHandle>, RuntimeOpenError> {
+    let lease = match (&self.resolver.tool_store, profile.profile.mode) {
+      (Some(store), RpcRuntimeMode::Managed) => {
+        let store = store.clone();
+        let executable = path(profile).map_err(RuntimeOpenError::not_started)?;
+        let tool = discovery::tool_id(profile.profile.provider);
+        tokio::task::spawn_blocking(move || store.acquire(tool, &executable))
+          .await
+          .map_err(|_| RuntimeOpenError::not_started("Could not verify the selected tool installation"))?
+          .map_err(RuntimeOpenError::not_started)?
+      }
+      _ => None,
+    };
+    let Some(lease) = lease.map(Arc::new) else {
+      return open(runtime_id, profile, reviewer)
+        .await
+        .map(|handle| Arc::new(handle) as Arc<dyn RuntimeHandle>)
+        .map_err(RuntimeOpenError::unconfirmed);
+    };
+
+    let id = runtime_id.to_owned();
+    let profile = profile.clone();
+    let reservations = self.uncertain_tool_leases.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let (accept, accepted) = tokio::sync::oneshot::channel();
+    // A cancelled catalog request cannot release the binary before startup or
+    // reaping completes. Keep ownership until the receiving task accepts it.
+    tokio::spawn(async move {
+      let retain = || {
+        reservations
+          .lock()
+          .unwrap_or_else(|error| error.into_inner())
+          .push(lease.clone());
+      };
+      match open(&id, &profile, reviewer).await {
+        Ok(handle) => {
+          let pinned = Arc::new(InstalledHandle {
+            handle,
+            _lease: lease.clone(),
+          });
+          if send.send(Ok(pinned.clone())).is_ok() && accepted.await.is_ok() {
+            return;
+          }
+          if pinned.adapter().close().await.is_err() {
+            retain();
+          }
+        }
+        Err(error) => {
+          retain();
+          let _ = send.send(Err(RuntimeOpenError::unconfirmed(error)));
+        }
+      }
+    });
+    let handle = receive
+      .await
+      .map_err(|_| RuntimeOpenError::unconfirmed("Tool runtime startup was interrupted"))??;
+    let _ = accept.send(());
+    Ok(handle)
+  }
+}
+
 impl core_runtime::RuntimeHost for Host {
   type Profile = RpcResolvedProfile;
 
@@ -688,9 +782,10 @@ impl core_runtime::RuntimeHost for Host {
     profile: &'a Self::Profile,
   ) -> AdapterFuture<'a, Result<Arc<dyn core_runtime::RuntimeHandle>, String>> {
     Box::pin(async move {
-      open(runtime_id, profile, self.codex_human_command_reviewer.clone())
+      self
+        .open_installed(runtime_id, profile, self.codex_human_command_reviewer.clone())
         .await
-        .map(|handle| Arc::new(handle) as Arc<dyn core_runtime::RuntimeHandle>)
+        .map_err(|error| error.message)
     })
   }
 
@@ -700,10 +795,25 @@ impl core_runtime::RuntimeHost for Host {
     profile: &'a Self::Profile,
   ) -> AdapterFuture<'a, Result<Arc<dyn core_runtime::RuntimeHandle>, String>> {
     Box::pin(async move {
-      open(runtime_id, profile, None)
+      self
+        .open_installed(runtime_id, profile, None)
         .await
-        .map(|handle| Arc::new(handle) as Arc<dyn core_runtime::RuntimeHandle>)
+        .map_err(|error| error.message)
     })
+  }
+
+  fn open_with_cleanup<'a>(
+    &'a self,
+    runtime_id: &'a str,
+    profile: &'a Self::Profile,
+    metadata_only: bool,
+  ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, RuntimeOpenError>> {
+    let reviewer = if metadata_only {
+      None
+    } else {
+      self.codex_human_command_reviewer.clone()
+    };
+    Box::pin(self.open_installed(runtime_id, profile, reviewer))
   }
 
   fn redact_error(&self, error: &str, profile: &Self::Profile) -> String {

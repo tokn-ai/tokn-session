@@ -1,24 +1,13 @@
-use super::{PrintAction, PrintSessionRequest, action_prompt, executor_from_env, split_command_line};
+use super::{PrintAction, PrintSessionRequest, action_prompt};
 use crate::Source;
-use std::{
-  collections::BTreeMap,
-  path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::Path};
 use tokn_grok_adapter::{GrokAdapter, LaunchOptions};
 use tokn_interaction_core::InteractionAdapter;
 use tokn_session_grok::{GrokSessionSource, session_path, verify_session_path};
 
 pub(super) fn run(request: PrintSessionRequest) -> Result<(), String> {
-  let executor = request
-    .executor
-    .or_else(|| executor_from_env(Source::Grok))
-    .unwrap_or_else(|| "grok".into());
-  let mut argv = split_command_line(&executor)?.into_iter();
-  let executable = PathBuf::from(argv.next().ok_or("Grok Build executor cannot be empty")?);
-  let arguments: Vec<_> = argv.collect();
-  if arguments.iter().any(|argument| argument.contains("{prompt}")) {
-    return Err("Grok Build sends prompts over ACP; executor prompt placeholders are unsupported".into());
-  }
+  let (executable, arguments, _lease) =
+    super::acp::resolve_executor(request.source, request.executor, request.cwd.as_deref())?;
   let directory = request
     .cwd
     .unwrap_or(std::env::current_dir().map_err(|error| error.to_string())?)
