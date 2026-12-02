@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{
   ffi::OsStr,
   fs::File,
+  mem::MaybeUninit,
   os::{
     fd::AsRawFd,
     unix::fs::{FileTypeExt, MetadataExt},
@@ -22,6 +23,7 @@ use tokn_session_storage::viewer_host::{MAX_ENDPOINT_BYTES, ViewerHostEndpoint};
 
 const MASTER_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(180);
+const TERMINAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(35);
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_LIMIT: u64 = 8192;
@@ -42,19 +44,26 @@ impl SshViewer {
   /// Resolve the alias with OpenSSH, ensure a remote service, and authenticate
   /// the viewer endpoint before returning a usable connection.
   pub async fn connect(alias: &str) -> Result<Self, String> {
-    Self::connect_native(alias, Authentication::Batch).await
+    validate_alias(alias)?;
+    let ssh = OsStr::new("ssh");
+    let mut tunnel = Tunnel::spawn(ssh, alias, private_socket_dir()?, Authentication::Batch)?;
+    tunnel.wait_ready(MASTER_TIMEOUT).await?;
+    Self::from_tunnel(alias, ssh, tunnel).await
   }
 
   /// Let OpenSSH use its normal terminal prompts when the caller has a TTY.
   pub async fn connect_terminal(alias: &str) -> Result<Self, String> {
-    let interactive =
-      File::open("/dev/tty").is_ok_and(|tty| unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() });
-    let authentication = if interactive {
-      Authentication::Terminal
-    } else {
-      Authentication::Batch
+    let Some(terminal) = ForegroundTerminal::open() else {
+      return Self::connect(alias).await;
     };
-    Self::connect_native(alias, authentication).await
+    validate_alias(alias)?;
+    let ssh = OsStr::new("ssh");
+    let mut tunnel = Tunnel::spawn(ssh, alias, private_socket_dir()?, Authentication::Terminal)?;
+    if let Err(error) = tunnel.wait_ready(INTERACTIVE_TIMEOUT).await {
+      tunnel.cancel_terminal(&terminal).await;
+      return Err(error);
+    }
+    Self::from_tunnel(alias, ssh, tunnel).await
   }
 
   pub async fn connect_with_prompt<F, R>(alias: &str, prompt: F) -> Result<Self, String>
@@ -72,19 +81,6 @@ impl SshViewer {
       result = askpass.serve(prompt) => return Err(result.err().unwrap_or_else(|| "SSH authentication was interrupted".into())),
     }
     drop(askpass);
-    Self::from_tunnel(alias, ssh, tunnel).await
-  }
-
-  async fn connect_native(alias: &str, authentication: Authentication<'_>) -> Result<Self, String> {
-    validate_alias(alias)?;
-    let ssh = OsStr::new("ssh");
-    let timeout = if matches!(authentication, Authentication::Terminal) {
-      INTERACTIVE_TIMEOUT
-    } else {
-      MASTER_TIMEOUT
-    };
-    let mut tunnel = Tunnel::spawn(ssh, alias, private_socket_dir()?, authentication)?;
-    tunnel.wait_ready(timeout).await?;
     Self::from_tunnel(alias, ssh, tunnel).await
   }
 
@@ -169,6 +165,38 @@ enum Authentication<'a> {
   Askpass(&'a Askpass),
 }
 
+struct ForegroundTerminal {
+  tty: File,
+  settings: libc::termios,
+}
+
+impl ForegroundTerminal {
+  fn open() -> Option<Self> {
+    let tty = File::open("/dev/tty").ok()?;
+    let mut settings = MaybeUninit::uninit();
+    let fd = tty.as_raw_fd();
+    // Save the terminal modes before OpenSSH can switch off echo.
+    unsafe {
+      if libc::tcgetpgrp(fd) != libc::getpgrp() || libc::tcgetattr(fd, settings.as_mut_ptr()) != 0 {
+        return None;
+      }
+      Some(Self {
+        tty,
+        settings: settings.assume_init(),
+      })
+    }
+  }
+
+  fn restore(&self) {
+    let fd = self.tty.as_raw_fd();
+    unsafe {
+      if libc::tcgetpgrp(fd) == libc::getpgrp() {
+        libc::tcsetattr(fd, libc::TCSAFLUSH, &self.settings);
+      }
+    }
+  }
+}
+
 impl Tunnel {
   fn spawn(
     ssh: &OsStr,
@@ -229,6 +257,21 @@ impl Tunnel {
     tokio::time::timeout(timeout, self.poll_ready())
       .await
       .map_err(|_| "Timed out connecting to the SSH alias")?
+  }
+
+  async fn cancel_terminal(&mut self, terminal: &ForegroundTerminal) {
+    if let Some(pid) = self.child.id().and_then(|pid| i32::try_from(pid).ok()) {
+      // Give readpassphrase time to restore echo and OpenSSH time to close
+      // any proxy child before falling back to a forced shutdown.
+      unsafe { libc::kill(pid, libc::SIGTERM) };
+      if !matches!(
+        tokio::time::timeout(TERMINAL_SHUTDOWN_GRACE, self.child.wait()).await,
+        Ok(Ok(_))
+      ) {
+        let _ = self.child.kill().await;
+        terminal.restore();
+      }
+    }
   }
 
   async fn poll_ready(&mut self) -> Result<(), String> {
