@@ -9,6 +9,10 @@ mod askpass;
 #[cfg(unix)]
 mod http;
 #[cfg(unix)]
+mod release;
+#[cfg(unix)]
+mod remote;
+#[cfg(unix)]
 mod ssh;
 
 #[cfg(unix)]

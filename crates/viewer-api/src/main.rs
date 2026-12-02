@@ -14,7 +14,7 @@ use tokn_viewer_core::{
 };
 
 #[derive(Parser)]
-#[command(about = "Viewer web server and HTTP API")]
+#[command(version, about = "Viewer web server and HTTP API")]
 struct Args {
   #[command(subcommand)]
   command: Option<Command>,
@@ -51,6 +51,8 @@ enum Command {
   },
   /// Start or discover the private native viewer for an SSH client.
   SshBootstrap,
+  /// Print the supported viewer protocol without starting the supervisor.
+  SshInfo,
   #[command(hide = true)]
   SshServe,
 }
@@ -70,6 +72,10 @@ async fn run(mut args: Args) -> Result<(), String> {
       return tokn_viewer_core::service_server::serve(&bind, config).await;
     }
     Some(Command::SshBootstrap) => return ssh_bootstrap::run().await,
+    Some(Command::SshInfo) => {
+      println!("{}", tokn_viewer_api::VIEWER_PROTOCOL_VERSION);
+      return Ok(());
+    }
     Some(Command::SshServe) => return run_ssh_host().await,
     None => {}
   }

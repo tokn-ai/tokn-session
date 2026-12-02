@@ -15,9 +15,10 @@ tokio-util.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
 tempfile = "3"
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["fs", "process"] }
 tokn-session-storage.workspace = true
 zeroize = "1"
 

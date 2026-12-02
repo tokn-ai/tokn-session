@@ -2,9 +2,9 @@ use crate::ViewerEvent;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{fmt, path::Path, time::Duration};
+use tokn_session_storage::viewer_host::{VIEWER_PROTOCOL_VERSION, ViewerHostHealth};
 
-const VIEWER_PROTOCOL_VERSION: u64 = 4;
 const API: &str = "http://127.0.0.1/api/v1";
 const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 const EVENT_LIMIT: usize = 2 * 1024 * 1024;
@@ -16,6 +16,24 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// HTTP/SSE stays the same regardless of how the socket reaches the host.
 pub(super) struct HttpViewer(Client);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VerifyError {
+  Unavailable(String),
+  Incompatible { remote: u32 },
+}
+
+impl fmt::Display for VerifyError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Unavailable(message) => formatter.write_str(message),
+      Self::Incompatible { remote } => write!(
+        formatter,
+        "The running remote Tokn supervisor uses viewer protocol {remote}. This client requires protocol {VIEWER_PROTOCOL_VERSION}. Use a compatible client or finish active agent work before changing the remote service version."
+      ),
+    }
+  }
+}
 
 impl HttpViewer {
   pub(super) fn unix(socket: &Path, token: &str) -> Result<Self, String> {
@@ -36,26 +54,30 @@ impl HttpViewer {
       .map_err(|_| "Could not initialize the native viewer HTTP client".into())
   }
 
-  pub(super) async fn verify(&self, expected_instance: &str) -> Result<(), String> {
+  pub(super) async fn verify(&self, expected_instance: &str) -> Result<(), VerifyError> {
     let check = async {
       let response = self
         .0
         .get(format!("{API}/health"))
         .send()
         .await
-        .map_err(|_| "Could not reach the remote Tokn service through SSH".to_string())?;
-      let health = read_response(response, 4096).await?;
-      if health["version"].as_u64() != Some(VIEWER_PROTOCOL_VERSION) {
-        return Err("The remote machine uses an unsupported Tokn viewer API version".into());
+        .map_err(|_| VerifyError::Unavailable("Could not reach the remote Tokn service through SSH".into()))?;
+      let status = response.status();
+      if !status.is_success() {
+        let message = match status {
+          StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            "The remote Tokn service rejected the SSH connection's authorization".into()
+          }
+          _ => format!("The remote Tokn readiness check returned HTTP {}", status.as_u16()),
+        };
+        return Err(VerifyError::Unavailable(message));
       }
-      if health["instance_id"].as_str() != Some(expected_instance) {
-        return Err("The remote Tokn supervisor changed while opening the connection. Reconnect to try again.".into());
-      }
-      Ok(())
+      let health = read_response(response, 4096).await.map_err(VerifyError::Unavailable)?;
+      verify_health(health, expected_instance)
     };
     tokio::time::timeout(HEALTH_TIMEOUT, check)
       .await
-      .map_err(|_| "The remote Tokn service did not answer its readiness check")?
+      .map_err(|_| VerifyError::Unavailable("The remote Tokn service did not answer its readiness check".into()))?
   }
 
   pub(super) async fn request(&self, command: &str, payload: Value) -> Result<Value, String> {
@@ -140,6 +162,23 @@ impl HttpViewer {
         handler(event)
       })?;
     }
+  }
+}
+
+fn verify_health(health: Value, expected_instance: &str) -> Result<(), VerifyError> {
+  let health = serde_json::from_value::<ViewerHostHealth>(health)
+    .map_err(|_| VerifyError::Unavailable("The remote Tokn service returned invalid readiness information".into()))?;
+  if health.instance_id != expected_instance {
+    return Err(VerifyError::Unavailable(
+      "The remote Tokn supervisor changed while opening the connection. Reconnect to try again.".into(),
+    ));
+  }
+  match health.version {
+    0 => Err(VerifyError::Unavailable(
+      "The remote Tokn service returned an invalid viewer protocol version".into(),
+    )),
+    VIEWER_PROTOCOL_VERSION => Ok(()),
+    remote => Err(VerifyError::Incompatible { remote }),
   }
 }
 
@@ -246,6 +285,30 @@ impl SseDecoder {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn checks_protocol_only_for_the_registered_supervisor() {
+    let health = |version, instance_id| json!({"version": version, "instance_id": instance_id});
+    let other_version = VIEWER_PROTOCOL_VERSION + 1;
+    assert_eq!(
+      verify_health(health(VIEWER_PROTOCOL_VERSION, "current"), "current"),
+      Ok(())
+    );
+    assert_eq!(
+      verify_health(health(other_version, "current"), "current"),
+      Err(VerifyError::Incompatible { remote: other_version })
+    );
+    for stale in [
+      health(other_version, "previous"),
+      health(0, "current"),
+      json!({"version": other_version}),
+    ] {
+      assert!(matches!(
+        verify_health(stale, "current"),
+        Err(VerifyError::Unavailable(_))
+      ));
+    }
+  }
 
   #[test]
   fn sse_frames_survive_crlf_multiline_and_split_unicode() {

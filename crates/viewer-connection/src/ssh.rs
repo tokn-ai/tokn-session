@@ -1,6 +1,6 @@
 use crate::askpass::Askpass;
-use crate::http::HttpViewer;
-use crate::{SshPrompt, ViewerEvent, validate_alias};
+use crate::http::{HttpViewer, VerifyError};
+use crate::{SshPrompt, ViewerEvent, release, remote, validate_alias};
 use serde_json::Value;
 use std::{
   ffi::OsStr,
@@ -26,8 +26,8 @@ const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(180);
 const TERMINAL_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(35);
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 const STDERR_LIMIT: u64 = 8192;
-const BOOTSTRAP: &[&str] = &["tokn-viewer-api", "ssh-bootstrap"];
 
 #[derive(Clone)]
 pub struct SshViewer(Arc<Inner>);
@@ -85,17 +85,43 @@ impl SshViewer {
   }
 
   async fn from_tunnel(alias: &str, ssh: &OsStr, tunnel: Tunnel) -> Result<Self, String> {
-    let endpoint = tunnel.bootstrap(ssh, alias).await?;
-    let socket = tunnel.forward(ssh, alias, endpoint.port).await?;
+    Self::from_tunnel_with(alias, ssh, tunnel, |target| release::download(target)).await
+  }
+
+  async fn from_tunnel_with<F, R>(alias: &str, ssh: &OsStr, tunnel: Tunnel, download: F) -> Result<Self, String>
+  where
+    F: FnOnce(&'static str) -> R + Send,
+    R: Future<Output = Result<release::DownloadedServer, String>> + Send,
+  {
+    // A running supervisor can belong to Desktop and have no separate
+    // installed server binary. Check its authenticated identity first.
+    if let Some(endpoint) = tunnel.registration(ssh, alias).await? {
+      let socket = tunnel.forward(ssh, alias, endpoint.port, "run").await?;
+      let http = HttpViewer::unix(&socket, &endpoint.token)?;
+      match http.verify(&endpoint.instance_id).await {
+        Ok(()) => return Ok(Self::connected(alias, tunnel, endpoint, http)),
+        Err(error @ VerifyError::Incompatible { .. }) => return Err(error.to_string()),
+        Err(VerifyError::Unavailable(_)) => tunnel.cancel_forward(ssh, alias, endpoint.port, "run").await?,
+      }
+    }
+    let endpoint = tunnel.bootstrap(ssh, alias, download).await?;
+    let socket = tunnel.forward(ssh, alias, endpoint.port, "api").await?;
     let http = HttpViewer::unix(&socket, &endpoint.token)?;
-    http.verify(&endpoint.instance_id).await?;
-    Ok(Self(Arc::new(Inner {
+    http
+      .verify(&endpoint.instance_id)
+      .await
+      .map_err(|error| error.to_string())?;
+    Ok(Self::connected(alias, tunnel, endpoint, http))
+  }
+
+  fn connected(alias: &str, tunnel: Tunnel, endpoint: ViewerHostEndpoint, http: HttpViewer) -> Self {
+    Self(Arc::new(Inner {
       alias: alias.to_owned(),
       instance_id: endpoint.instance_id,
       http,
       closed: CancellationToken::new(),
       tunnel: Mutex::new(Some(tunnel)),
-    })))
+    }))
   }
 
   pub fn alias(&self) -> &str {
@@ -150,6 +176,18 @@ fn read_endpoint(bytes: &[u8]) -> Result<ViewerHostEndpoint, String> {
     .validate()
     .map_err(|_| "The remote Tokn bootstrap returned an unsupported endpoint")?;
   Ok(endpoint)
+}
+
+enum BootstrapReply {
+  Endpoint(ViewerHostEndpoint),
+  Install(&'static str),
+}
+
+fn read_bootstrap_reply(bytes: &[u8]) -> Result<BootstrapReply, String> {
+  match bytes.strip_prefix(b"install\n") {
+    Some(platform) => remote::release_target(platform).map(BootstrapReply::Install),
+    None => read_endpoint(bytes).map(BootstrapReply::Endpoint),
+  }
 }
 
 struct Tunnel {
@@ -302,24 +340,90 @@ impl Tunnel {
     }
   }
 
-  async fn bootstrap(&self, ssh: &OsStr, alias: &str) -> Result<ViewerHostEndpoint, String> {
+  fn remote_command(&self, ssh: &OsStr, alias: &str, program: String) -> Result<Command, String> {
     let mut command = self.multiplex(ssh)?;
     command
       .args(["-T", "-o", "ClearAllForwardings=yes", "--", alias])
-      .args(BOOTSTRAP);
-    let reply = capture(command, BOOTSTRAP_TIMEOUT, MAX_ENDPOINT_BYTES).await?;
-    if !reply.status.success() {
-      return Err(ssh_failure(
-        &reply.stderr,
-        "The remote Tokn bootstrap failed. Check that a compatible tokn-viewer-api is installed on the SSH account's PATH.",
-      ));
-    }
-    read_endpoint(&reply.stdout)
+      .arg(program);
+    Ok(command)
   }
 
-  async fn forward(&self, ssh: &OsStr, alias: &str, port: u16) -> Result<PathBuf, String> {
-    let socket = self.sockets.path().join("api");
-    let target = format!("{}:127.0.0.1:{port}", socket_path(&socket)?);
+  async fn registration(&self, ssh: &OsStr, alias: &str) -> Result<Option<ViewerHostEndpoint>, String> {
+    let command = self.remote_command(ssh, alias, remote::registration())?;
+    let reply = capture(command, FORWARD_TIMEOUT, MAX_ENDPOINT_BYTES).await?;
+    if !reply.status.success() {
+      return Err("Could not inspect the private Tokn service on the SSH host".into());
+    }
+    match reply.stdout.as_slice() {
+      [] => Ok(None),
+      bytes => read_endpoint(bytes).map(Some),
+    }
+  }
+
+  async fn bootstrap<F, R>(&self, ssh: &OsStr, alias: &str, download: F) -> Result<ViewerHostEndpoint, String>
+  where
+    F: FnOnce(&'static str) -> R,
+    R: Future<Output = Result<release::DownloadedServer, String>>,
+  {
+    let target = match self.bootstrap_once(ssh, alias).await? {
+      BootstrapReply::Endpoint(endpoint) => return Ok(endpoint),
+      BootstrapReply::Install(target) => target,
+    };
+    let server = download(target).await?;
+    self.install(ssh, alias, server.path(), server.sha256()).await?;
+    match self.bootstrap_once(ssh, alias).await? {
+      BootstrapReply::Endpoint(endpoint) => Ok(endpoint),
+      BootstrapReply::Install(_) => Err("The installed Tokn server could not run on the SSH host".into()),
+    }
+  }
+
+  async fn bootstrap_once(&self, ssh: &OsStr, alias: &str) -> Result<BootstrapReply, String> {
+    let command = self.remote_command(ssh, alias, remote::bootstrap())?;
+    let reply = capture(command, BOOTSTRAP_TIMEOUT, MAX_ENDPOINT_BYTES).await?;
+    if !reply.status.success() {
+      return Err("The remote Tokn service could not start or report its running supervisor".into());
+    }
+    read_bootstrap_reply(&reply.stdout)
+  }
+
+  async fn install(&self, ssh: &OsStr, alias: &str, path: &Path, digest: &str) -> Result<(), String> {
+    let mut command = self.remote_command(ssh, alias, remote::install(digest))?;
+    let input = File::open(path).map_err(|_| "Could not open the verified Tokn server for upload")?;
+    command.stdin(input);
+    let reply = capture(command, INSTALL_TIMEOUT, MAX_ENDPOINT_BYTES).await?;
+    match reply.status.code() {
+      Some(0) => Ok(()),
+      Some(71) => Err("The remote host needs sha256sum or shasum to verify the Tokn server".into()),
+      Some(72) => Err("The remote account has a conflicting file in Tokn's SSH server directory".into()),
+      Some(73) => Err("The uploaded Tokn server failed SHA-256 verification on the remote host".into()),
+      _ => Err("Could not install Tokn in the remote account's private directory".into()),
+    }
+  }
+
+  async fn forward(&self, ssh: &OsStr, alias: &str, port: u16, name: &str) -> Result<PathBuf, String> {
+    let socket = self.sockets.path().join(name);
+    self.change_forward(ssh, alias, port, &socket, "forward").await?;
+    if !std::fs::symlink_metadata(&socket).is_ok_and(|metadata| metadata.file_type().is_socket()) {
+      return Err("OpenSSH did not open the private viewer socket".into());
+    }
+    Ok(socket)
+  }
+
+  async fn cancel_forward(&self, ssh: &OsStr, alias: &str, port: u16, name: &str) -> Result<(), String> {
+    self
+      .change_forward(ssh, alias, port, &self.sockets.path().join(name), "cancel")
+      .await
+  }
+
+  async fn change_forward(
+    &self,
+    ssh: &OsStr,
+    alias: &str,
+    port: u16,
+    socket: &Path,
+    operation: &str,
+  ) -> Result<(), String> {
+    let target = format!("{}:127.0.0.1:{port}", socket_path(socket)?);
     let mut command = self.multiplex(ssh)?;
     command.args([
       "-o",
@@ -327,7 +431,7 @@ impl Tunnel {
       "-o",
       "ExitOnForwardFailure=yes",
       "-O",
-      "forward",
+      operation,
       "-L",
       &target,
       "--",
@@ -340,10 +444,7 @@ impl Tunnel {
         "Could not forward the private Tokn endpoint through SSH",
       ));
     }
-    if !std::fs::symlink_metadata(&socket).is_ok_and(|metadata| metadata.file_type().is_socket()) {
-      return Err("OpenSSH did not open the private viewer socket".into());
-    }
-    Ok(socket)
+    Ok(())
   }
 
   fn multiplex(&self, ssh: &OsStr) -> Result<Command, String> {
@@ -515,6 +616,34 @@ fn ssh_failure(stderr: &[u8], fallback: &str) -> String {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[tokio::test]
+  #[ignore = "requires a disposable SSH host and a compatible server binary for that host"]
+  async fn provisions_and_reuses_verified_server_over_openssh() {
+    let alias = std::env::var("TOKN_TEST_SSH_ALIAS").unwrap();
+    let binary = std::env::var_os("TOKN_TEST_SSH_SERVER").unwrap();
+    validate_alias(&alias).unwrap();
+    let ssh = OsStr::new("ssh");
+    let mut tunnel = Tunnel::spawn(ssh, &alias, private_socket_dir().unwrap(), Authentication::Batch).unwrap();
+    tunnel.wait_ready(MASTER_TIMEOUT).await.unwrap();
+    let mut uploaded = false;
+    let viewer = SshViewer::from_tunnel_with(&alias, ssh, tunnel, |_| {
+      uploaded = true;
+      std::future::ready(release::DownloadedServer::test_fixture(Path::new(&binary)))
+    })
+    .await
+    .unwrap();
+    assert!(
+      uploaded,
+      "the fixture must start without an installed or running server"
+    );
+    viewer.request("list_rpc_runtimes", json!({})).await.unwrap();
+    let instance = viewer.instance_id().to_owned();
+    viewer.close();
+    let reopened = SshViewer::connect(&alias).await.unwrap();
+    assert_eq!(reopened.instance_id(), instance);
+    reopened.close();
+  }
 
   #[test]
   fn remote_endpoint_shape_is_validated_without_echoing_secrets() {

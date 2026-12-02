@@ -8,7 +8,6 @@ pub use unix::run;
 
 #[cfg(unix)]
 mod unix {
-  use serde::Deserialize;
   use std::{
     io::{self, Write},
     os::unix::process::CommandExt,
@@ -18,16 +17,10 @@ mod unix {
   use tokio::time::{Instant, sleep};
   use tokn_session_storage::{
     SessionPaths,
-    viewer_host::{self, MAX_ENDPOINT_BYTES, ViewerHostEndpoint},
+    viewer_host::{self, MAX_ENDPOINT_BYTES, ViewerHostEndpoint, ViewerHostHealth},
   };
 
   const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-
-  #[derive(Deserialize)]
-  struct Health {
-    version: u32,
-    instance_id: String,
-  }
 
   pub async fn run() -> Result<(), String> {
     let paths = SessionPaths::discover()?;
@@ -100,9 +93,10 @@ mod unix {
         _ => return false,
       }
     }
-    serde_json::from_slice::<Health>(&bytes).is_ok_and(|health| {
-      health.version == tokn_viewer_api::VIEWER_PROTOCOL_VERSION && health.instance_id == endpoint.instance_id
-    })
+    // Bootstrap proves which supervisor is ready. The connecting client
+    // decides whether it can speak that supervisor's protocol.
+    serde_json::from_slice::<ViewerHostHealth>(&bytes)
+      .is_ok_and(|health| health.version > 0 && health.instance_id == endpoint.instance_id)
   }
 
   fn spawn_owner() -> Result<Child, String> {

@@ -8,6 +8,7 @@ use std::{
 };
 
 pub const BOOTSTRAP_VERSION: u8 = 1;
+pub const VIEWER_PROTOCOL_VERSION: u32 = 4;
 pub const MAX_ENDPOINT_BYTES: u64 = 1024;
 const ENDPOINT_FILE: &str = "viewer-host.json";
 const OWNER_LOCK: &str = "viewer-host-owner.lock";
@@ -19,6 +20,13 @@ pub struct ViewerHostEndpoint {
   pub version: u8,
   pub port: u16,
   pub token: String,
+  pub instance_id: String,
+}
+
+/// Stable identity fields in the private viewer's authenticated health reply.
+#[derive(Deserialize)]
+pub struct ViewerHostHealth {
+  pub version: u32,
   pub instance_id: String,
 }
 

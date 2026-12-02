@@ -80,8 +80,35 @@ availability. If a run stops after some uploads, rerun the script: it checks
 crates.io again and passes only the remaining versions to Cargo.
 Published versions are immutable: fix any shipped mistake with a new version.
 After confirming all packages are available, tag the same commit `v0.1.1` and
-record the release on GitHub. Install the four executable packages into a fresh
-directory with `cargo install --version 0.1.1 --locked` and repeat the smoke tests.
+prepare the release on GitHub. Attach the [SSH server binaries](#ssh-server-binaries)
+before publishing it. Install the four executable packages into a fresh directory
+with `cargo install --version 0.1.1 --locked` and repeat the smoke tests.
+
+## SSH server binaries
+
+The [SSH server release workflow](../.github/workflows/ssh-server-release.yml)
+builds `tokn-viewer-api` from the same tag as Desktop and CLI. It exercises the
+staged binary against a temporary viewer supervisor on each target and saves
+the tested binaries as workflow artifacts. Run the workflow with
+**Attach the tested binaries…** unchecked to validate a branch or tag.
+
+For a stable release, create the Git tag and a matching GitHub draft release.
+Dispatch the workflow on the tag with attachment enabled, then publish the
+release after all four assets appear. Attachment checks that the tag still
+points to the built commit, reuses matching assets on retry, and reports
+conflicting assets to the release operator.
+
+Each raw executable is named `tokn-viewer-api-{target}`. Clients look up the
+exact version tag and asset name and verify the SHA-256 that GitHub records for
+that asset before uploading it through SSH. Keep release tags and assets
+immutable after publication. Enable immutable releases in GitHub when available.
+
+| Target | Build baseline |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Ubuntu 22.04, glibc 2.35 |
+| `aarch64-unknown-linux-gnu` | Ubuntu 22.04, glibc 2.35 |
+| `x86_64-apple-darwin` | macOS 13 deployment target |
+| `aarch64-apple-darwin` | macOS 13 deployment target |
 
 ## Mobile delivery through Apell
 

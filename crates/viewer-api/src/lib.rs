@@ -35,7 +35,7 @@ struct ApiState {
   shutdown: CancellationToken,
 }
 
-pub const VIEWER_PROTOCOL_VERSION: u32 = 4;
+pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
 type ApiError = (StatusCode, Json<Value>);
 fn error(status: StatusCode, message: impl Into<String>) -> ApiError {
@@ -68,10 +68,15 @@ fn router_with_instance(
     subscribers: Arc::new(Semaphore::new(32)),
     shutdown,
   };
-  let mut health = json!({"version": VIEWER_PROTOCOL_VERSION});
-  if let Some(instance_id) = instance_id {
-    health["instance_id"] = Value::String(instance_id);
-  }
+  let health = match instance_id {
+    Some(instance_id) => json!({
+      "version": VIEWER_PROTOCOL_VERSION,
+      "instance_id": instance_id,
+      "release": env!("CARGO_PKG_VERSION"),
+      "capabilities": ["runtime_management", "session_control"],
+    }),
+    None => json!({"version": VIEWER_PROTOCOL_VERSION}),
+  };
   Router::new()
     .route("/api/v1/health", get(move || async move { Json(health) }))
     .route("/api/v1/events", get(general_events).post(scoped_events))

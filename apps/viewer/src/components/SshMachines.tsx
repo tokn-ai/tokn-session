@@ -42,7 +42,7 @@ export function SshMachines({ aliases, error, retry_alias, on_open, on_forget }:
         <button type="button" onClick={() => { setAdding(false); add.current?.focus(); }}>Cancel</button>
       </div>
       <p id={`${id}-hint`}>{destination && !valid ? "Enter an SSH alias or user@host."
-        : "Use an SSH alias or user@host with Tokn installed on the remote machine."}</p>
+        : "Tokn sets up the remote service after SSH sign-in."}</p>
     </form>}
     {aliases.length > 0 && <ul className="ssh-machines__list">
       {aliases.map((saved) => <li key={saved}>

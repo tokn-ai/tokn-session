@@ -10,7 +10,7 @@ use std::{
 };
 use tokn_session_storage::{
   SessionPaths,
-  viewer_host::{self, ViewerHostEndpoint},
+  viewer_host::{self, BOOTSTRAP_VERSION, VIEWER_PROTOCOL_VERSION, ViewerHostEndpoint, ViewerHostOwner},
 };
 
 struct ApiProcess(Child);
@@ -26,6 +26,72 @@ fn api(home: &Path) -> Command {
   let mut command = Command::new(env!("CARGO_BIN_EXE_tokn-viewer-api"));
   command.env_clear().env("HOME", home);
   command
+}
+
+#[test]
+fn ssh_info_reports_the_wire_protocol_without_creating_a_viewer() {
+  let directory = tempfile::tempdir().unwrap();
+  let output = api(directory.path()).arg("ssh-info").output().unwrap();
+  assert!(output.status.success());
+  assert_eq!(output.stdout, format!("{VIEWER_PROTOCOL_VERSION}\n").as_bytes());
+  assert!(output.stderr.is_empty());
+  assert!(!SessionPaths::from_home(directory.path()).viewer_dir().exists());
+}
+
+#[tokio::test]
+async fn bootstrap_preserves_a_supervisor_speaking_a_different_viewer_protocol() {
+  use axum::{Json, Router, http::HeaderMap, routing::get};
+  use serde_json::json;
+
+  let directory = tempfile::tempdir().unwrap();
+  let paths = SessionPaths::from_home(directory.path());
+  let owner = ViewerHostOwner::try_claim(&paths).unwrap().unwrap();
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let endpoint = ViewerHostEndpoint {
+    version: BOOTSTRAP_VERSION,
+    port: listener.local_addr().unwrap().port(),
+    token: "x".repeat(43),
+    instance_id: "9e7a30aa-62cc-4f6f-91d8-7bf0d66efe36".into(),
+  };
+  owner.publish(&endpoint).unwrap();
+  let health = json!({"version": VIEWER_PROTOCOL_VERSION + 1, "instance_id": endpoint.instance_id});
+  let expected_auth = format!("Bearer {}", endpoint.token);
+  let router = Router::new().route(
+    "/api/v1/health",
+    get(move |headers: HeaderMap| async move {
+      assert!(
+        headers
+          .get(axum::http::header::AUTHORIZATION)
+          .is_some_and(|value| value == expected_auth.as_str())
+      );
+      Json(health)
+    }),
+  );
+  let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+  let mut bootstrap = ApiProcess(
+    api(directory.path())
+      .arg("ssh-bootstrap")
+      .stdout(Stdio::piped())
+      .spawn()
+      .unwrap(),
+  );
+  let status = tokio::time::timeout(Duration::from_secs(8), async {
+    loop {
+      if let Some(status) = bootstrap.0.try_wait().unwrap() {
+        break status;
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  })
+  .await
+  .expect("bootstrap should return the existing supervisor without waiting for a replacement");
+  assert!(status.success());
+  let discovered: ViewerHostEndpoint = serde_json::from_reader(bootstrap.0.stdout.take().unwrap()).unwrap();
+  assert_eq!(discovered.instance_id, endpoint.instance_id);
+  assert_eq!(discovered.port, endpoint.port);
+  assert!(discovered.token == endpoint.token);
+  assert!(viewer_host::owner_active(&paths).unwrap());
+  server.abort();
 }
 
 #[tokio::test]
@@ -118,6 +184,12 @@ async fn ssh_bootstrap_reuses_the_running_api_and_preserves_its_configured_acces
   assert!(private.status().is_success());
   let private = serde_json::from_slice::<Value>(&private.bytes().await.unwrap()).unwrap();
   assert_eq!(private["instance_id"], first.instance_id);
+  assert_eq!(private["version"], VIEWER_PROTOCOL_VERSION);
+  assert_eq!(private["release"], env!("CARGO_PKG_VERSION"));
+  assert_eq!(
+    private["capabilities"],
+    serde_json::json!(["runtime_management", "session_control"])
+  );
 
   let duplicate = api(directory.path())
     .args(["--api-only", "--bind", "127.0.0.1:0"])
