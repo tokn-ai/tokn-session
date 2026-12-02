@@ -66,27 +66,6 @@ impl ViewerProvider {
   }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CliSessionControlRequest {
-  pub request_id: String,
-  pub provider: ViewerProvider,
-  pub session_id: String,
-  pub source_path: PathBuf,
-  pub action: CliSessionAction,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CliSessionAction {
-  Steer { text: String },
-  Edit { text: String, expected_message_id: String },
-}
-
-#[derive(Debug, Serialize)]
-pub struct CliSessionControlResponse {
-  pub message: String,
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionOrder {

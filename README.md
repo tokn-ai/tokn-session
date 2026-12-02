@@ -6,9 +6,9 @@ Qoder, Grok Build, WorkBuddy, and DeepSeek Harness (DSH), while preserving provi
 needed for display and debugging.
 
 The Rust CLI lists and shows sessions, opens them in the interactive `resume`
-screen, and can create or append to supported providers. Native steering and
-message editing use Tokn Desktop's local runtime controls. A relay provides
-normalized live events to the terminal and Discord pet applications.
+screen, and can create or append to supported providers. Steering and message
+editing connect directly to native agents through the Rust adapters. A relay
+provides normalized live events to the terminal and Discord pet applications.
 
 ## Installation
 
@@ -61,11 +61,11 @@ cargo run -p tokn-session-cli -- create --source zcode --executor zcode "Summari
 cargo run -p tokn-session-cli -- list --source workbuddy --limit 5
 ```
 
-With Tokn Desktop open, steer an active Codex App Server turn or edit the last
-user message in a ZCode session through its native app-server:
+Supply the endpoint of the Codex App Server that owns the active turn. ZCode
+editing starts a native app-server for the selected saved session.
 
 ```sh
-tokn-session steer --source codex <session-id> "Focus on the failing test"
+tokn-session steer --source codex --endpoint unix:///path/to/codex.sock <session-id> "Focus on the failing test"
 tokn-session edit --source zcode <session-id> "Summarize this project in three bullets"
 ```
 

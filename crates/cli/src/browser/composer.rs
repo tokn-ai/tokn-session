@@ -6,7 +6,6 @@ use ratatui::{
   text::{Line, Span},
   widgets::{Block, Borders, Paragraph},
 };
-use uuid::Uuid;
 
 use crate::session_control::{ControlKind, ControlTarget};
 
@@ -15,7 +14,6 @@ pub(super) struct Composer {
   target: ControlTarget,
   text: String,
   cursor: usize,
-  request_id: Option<Uuid>,
 }
 
 pub(super) enum ComposerAction {
@@ -32,7 +30,6 @@ impl Composer {
       target,
       text,
       cursor,
-      request_id: None,
     }
   }
 
@@ -49,7 +46,6 @@ impl Composer {
         if !text.is_empty() {
           self.text.insert_str(self.cursor, &text);
           self.cursor += text.len();
-          self.request_id = None;
         }
         ComposerAction::Continue
       }
@@ -59,7 +55,11 @@ impl Composer {
 
   fn key(&mut self, key: KeyEvent) -> ComposerAction {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-      return ComposerAction::Submit;
+      return if key.kind == KeyEventKind::Press {
+        ComposerAction::Submit
+      } else {
+        ComposerAction::Continue
+      };
     }
     match key.code {
       KeyCode::Esc => return ComposerAction::Cancel,
@@ -80,14 +80,12 @@ impl Composer {
         if previous < self.cursor {
           self.text.replace_range(previous..self.cursor, "");
           self.cursor = previous;
-          self.request_id = None;
         }
       }
       KeyCode::Delete => {
         let next = self.next_column();
         if next > self.cursor {
           self.text.replace_range(self.cursor..next, "");
-          self.request_id = None;
         }
       }
       _ => {}
@@ -98,7 +96,6 @@ impl Composer {
   fn insert(&mut self, character: char) {
     self.text.insert(self.cursor, character);
     self.cursor += character.len_utf8();
-    self.request_id = None;
   }
 
   fn previous_column(&self) -> usize {
@@ -112,9 +109,8 @@ impl Composer {
     self.cursor + self.text[self.cursor..].chars().next().map_or(0, char::len_utf8)
   }
 
-  pub(super) fn submission(&mut self) -> (Uuid, ControlTarget, String) {
-    let request_id = *self.request_id.get_or_insert_with(Uuid::new_v4);
-    (request_id, self.target.clone(), self.text.clone())
+  pub(super) fn submission(&self) -> (ControlTarget, String) {
+    (self.target.clone(), self.text.clone())
   }
 
   pub(super) fn draw(&self, frame: &mut Frame<'_>, status: &str) {
@@ -199,15 +195,20 @@ mod tests {
       ComposerAction::Continue
     ));
     assert!(matches!(
+      composer.handle(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Repeat,
+      ))),
+      ComposerAction::Continue
+    ));
+    assert!(matches!(
       composer.handle(Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))),
       ComposerAction::Submit
     ));
-    let (request_id, target, text) = composer.submission();
+    let (target, text) = composer.submission();
     assert_eq!(text, "original\n🌱\nline");
     assert!(matches!(target, ControlTarget::LastMessage(id) if id == "initial-user"));
-    assert_eq!(composer.submission().0, request_id);
-    composer.handle(Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)));
-    assert_ne!(composer.submission().0, request_id);
     assert!(matches!(
       composer.handle(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
       ComposerAction::Cancel

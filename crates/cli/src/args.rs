@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use tokn_session_client::Source;
 
-use crate::session_control::ControlKind;
+use crate::session_control::{ControlKind, ControlOptions};
 
 #[derive(Debug)]
 pub struct Cli {
@@ -30,6 +30,7 @@ pub enum Command {
     source: Source,
     session: Option<String>,
     session_dir: Option<PathBuf>,
+    control: ControlOptions,
   },
   Control {
     kind: ControlKind,
@@ -37,6 +38,7 @@ pub enum Command {
     session: String,
     session_dir: Option<PathBuf>,
     text: String,
+    control: ControlOptions,
   },
   Create {
     source: Source,
@@ -99,11 +101,15 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
     session_dir,
     limit,
     executor,
+    endpoint,
     cwd,
     append_target,
     scope,
     mut positionals,
   } = options;
+  if endpoint.is_some() && !matches!(command.as_str(), "resume" | "steer") {
+    return Err("--endpoint is available for steer and resume".into());
+  }
 
   let command = match command.as_str() {
     "list" => {
@@ -145,6 +151,7 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
         source,
         session: positionals.pop(),
         session_dir,
+        control: ControlOptions::new(source, endpoint, executor)?,
       }
     }
     "steer" | "edit" => {
@@ -163,6 +170,7 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
         session: positionals.remove(0),
         session_dir,
         text: positionals.remove(0),
+        control: ControlOptions::new(source, endpoint, executor)?,
       }
     }
     "create" => {
@@ -203,6 +211,7 @@ struct Options {
   session_dir: Option<PathBuf>,
   limit: usize,
   executor: Option<String>,
+  endpoint: Option<String>,
   cwd: Option<PathBuf>,
   append_target: Option<AppendTarget>,
   scope: Option<ShowScope>,
@@ -220,6 +229,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
   let mut session_dir = None;
   let mut limit = 20;
   let mut executor = None;
+  let mut endpoint = None;
   let mut cwd = None;
   let mut append_target = None;
   let mut scope = None;
@@ -258,6 +268,13 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
           .get(index)
           .ok_or_else(|| "--executor requires a value".to_string())?;
         executor = Some(value.to_string());
+      }
+      "--endpoint" => {
+        index += 1;
+        let value = args
+          .get(index)
+          .ok_or_else(|| "--endpoint requires a value".to_string())?;
+        endpoint = Some(value.to_string());
       }
       "--cwd" => {
         index += 1;
@@ -302,6 +319,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
     session_dir,
     limit,
     executor,
+    endpoint,
     cwd,
     append_target,
     scope,
@@ -365,9 +383,9 @@ pub fn help() -> String {
   tokn-session runtime list [--json]
   tokn-session runtime start|connect <profile-id-or-name>
   tokn-session runtime stop|detach|restart <instance-id>
-  tokn-session resume [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [session-id-or-path]
-  tokn-session steer --source codex [--session-dir <dir>] [--] <session-id-or-path> <message>
-  tokn-session edit --source zcode [--session-dir <dir>] [--] <session-id-or-path> <replacement>
+  tokn-session resume [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [--endpoint <codex-endpoint>|--executor <zcode-executable>] [session-id-or-path]
+  tokn-session steer --source codex [--session-dir <dir>] [--endpoint <codex-endpoint>] [--] <session-id-or-path> <message>
+  tokn-session edit --source zcode [--session-dir <dir>] [--executor <zcode-executable>] [--] <session-id-or-path> <replacement>
   tokn-session create [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] [--] <prompt>
   tokn-session append [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] (--continue|--session <id>) [--] <prompt>"
     .to_string()
@@ -538,5 +556,40 @@ mod tests {
       Command::Control { kind: ControlKind::Edit, source: Source::ZCode, session, text, .. }
         if session == "session" && text == "-literal\nreplacement"
     ));
+  }
+
+  #[test]
+  fn live_options_follow_the_selected_source() {
+    let endpoint = "unix:///run/codex.sock";
+    let options = ControlOptions::new(Source::Codex, Some(endpoint.into()), None).unwrap();
+    let cli = parse(
+      ["steer", "--source", "codex", "--endpoint", endpoint, "session", "hello"]
+        .map(str::to_string)
+        .into(),
+    )
+    .unwrap();
+    assert!(matches!(
+      cli.command,
+      Command::Control { kind: ControlKind::Steer, control, .. } if control == options
+    ));
+    let cli = parse(
+      ["resume", "--source", "zcode", "--executor", "/fixture/zcode"]
+        .map(str::to_string)
+        .into(),
+    )
+    .unwrap();
+    assert!(matches!(
+      cli.command,
+      Command::Resume { control, .. }
+        if control == ControlOptions::new(Source::ZCode, None, Some("/fixture/zcode".into())).unwrap()
+    ));
+    assert!(
+      parse(
+        ["resume", "--source", "zcode", "--endpoint", endpoint]
+          .map(str::to_string)
+          .into()
+      )
+      .is_err()
+    );
   }
 }

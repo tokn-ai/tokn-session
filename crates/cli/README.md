@@ -18,21 +18,25 @@ normalized output. `create` and `append` use a configurable executor for
 supported providers; run `tokn-session --help` for command options.
 
 `resume` opens the terminal session picker. Supply a session ID or path to open
-its history directly. Press `r` to refresh the transcript. With Tokn Desktop
-open, press `s` to steer an active Codex turn or `e` to edit the last user
-message in a ZCode session. The edit composer starts with the message text.
-Press Ctrl+S to submit or Esc to cancel.
+its history directly. Press `r` to refresh the transcript. Press `s` to steer
+an active Codex turn or `e` to edit the last user message in a ZCode session.
+The edit composer starts with the message text. Press Ctrl+S to submit or Esc
+to cancel.
 
 ```sh
-tokn-session steer --source codex <session-id-or-path> "Focus on the tests"
+tokn-session steer --source codex --endpoint unix:///path/to/codex.sock <session-id-or-path> "Focus on the tests"
 tokn-session edit --source zcode <session-id-or-path> "Use a local fixture"
 ```
 
-Both commands resolve sessions in Tokn Desktop's catalog. Steering uses the
-existing App Server binding for the active Codex turn. For Edit, Tokn can open
-the configured ZCode runtime and resume the session before invoking ZCode's
-native edit. ZCode preserves project files while replacing the conversation
-from the edited user message onward.
+Both actions talk directly to their native runtime. Steering connects to the
+Codex App Server that owns the active turn. Use `--endpoint` on `steer` or
+`resume`, or set `TOKN_SESSION_CODEX_ENDPOINT`. Edit launches a project-scoped
+ZCode app server and verifies the saved session before invoking its native
+edit. Use `--executor <zcode-executable>` on `edit` or `resume` to select an
+executable. The native edit replaces the conversation from the edited message
+onward and preserves project files. The CLI keeps ZCode running until the
+replacement turn finishes. If it needs a tool approval or an answer, the CLI
+stops the owned run and reports what happened.
 
 Use `tokn-session tools list` to see the default launcher and its available
 copies. Each copy is marked **Bundled**, **Managed**, or **External**.

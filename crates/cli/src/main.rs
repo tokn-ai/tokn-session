@@ -63,20 +63,22 @@ fn run() -> Result<(), String> {
       source,
       session,
       session_dir,
-    } => browser::resume(source, session_dir, session),
+      control,
+    } => browser::resume(source, session_dir, session, &control),
     Command::Control {
       kind,
       source,
       session,
       session_dir,
       text,
+      control,
     } => {
       kind.ensure_supported(source)?;
       let loaded = AgentClient::load_session(source, session_dir, &session)?;
       let (target, _) = kind.prepare(&loaded)?;
       println!(
         "{}",
-        session_control::submit(source, &loaded.reference, uuid::Uuid::new_v4(), target, text)?
+        session_control::submit(source, &loaded.reference, &control, target, text)?
       );
       Ok(())
     }

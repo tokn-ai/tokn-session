@@ -1,14 +1,48 @@
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+mod codex;
+mod zcode;
+
+use tokn_interaction_core::admission::MAX_INPUT_LENGTH;
 use tokn_session_client::Source;
 use tokn_session_core::{AgentEvent, LoadedSession, Role, SessionRef};
-use tokn_session_storage::runtime_control;
 use uuid::Uuid;
 
-use crate::runtime::RuntimeClient;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ControlOptions {
+  endpoint: Option<String>,
+  executor: Option<String>,
+}
 
-const MAX_REQUEST_BYTES: usize = 128 * 1024;
-const MAX_TEXT_CHARACTERS: usize = 16_384;
+impl ControlOptions {
+  pub(crate) fn new(source: Source, endpoint: Option<String>, executor: Option<String>) -> Result<Self, String> {
+    if endpoint.is_some() && source != Source::Codex {
+      return Err("--endpoint requires --source codex".into());
+    }
+    if executor.is_some() && source != Source::ZCode {
+      return Err("--executor for resume or edit requires --source zcode".into());
+    }
+    if endpoint.as_deref().is_some_and(|value| value.trim().is_empty()) {
+      return Err("--endpoint requires a nonempty endpoint".into());
+    }
+    if executor.as_deref().is_some_and(|value| value.trim().is_empty()) {
+      return Err("--executor requires a nonempty executable".into());
+    }
+    Ok(Self { endpoint, executor })
+  }
+
+  fn codex_endpoint(&self) -> Result<String, String> {
+    self
+      .endpoint
+      .clone()
+      .or_else(|| {
+        std::env::var("TOKN_SESSION_CODEX_ENDPOINT")
+          .ok()
+          .filter(|endpoint| !endpoint.trim().is_empty())
+      })
+      .ok_or_else(|| {
+        "Steering requires a running Codex App Server. Set --endpoint or TOKN_SESSION_CODEX_ENDPOINT.".into()
+      })
+  }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ControlKind {
@@ -73,61 +107,41 @@ pub(crate) enum ControlTarget {
   LastMessage(String),
 }
 
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum ControlAction {
-  Steer { text: String },
-  Edit { text: String, expected_message_id: String },
-}
-
-#[derive(Deserialize)]
-struct ControlResponse {
-  message: String,
-}
-
 pub(crate) fn submit(
   source: Source,
   session: &SessionRef,
-  request_id: Uuid,
+  options: &ControlOptions,
   target: ControlTarget,
   text: String,
 ) -> Result<String, String> {
   validate_text(&text)?;
-  let action = match target {
-    ControlTarget::ActiveTurn => ControlAction::Steer { text },
-    ControlTarget::LastMessage(expected_message_id) => ControlAction::Edit {
-      text,
-      expected_message_id,
-    },
+  let kind = match &target {
+    ControlTarget::ActiveTurn => ControlKind::Steer,
+    ControlTarget::LastMessage(_) => ControlKind::Edit,
   };
-  let path =
-    std::path::absolute(&session.path).map_err(|error| format!("Could not resolve the saved session path: {error}"))?;
-  let path = path.to_str().ok_or("The saved session path must be valid UTF-8")?;
-  let payload = json!({ "request": {
-    "request_id": request_id.to_string(),
-    "provider": source.as_str(),
-    "session_id": session.id,
-    "source_path": path,
-    "action": action,
-  } });
-  if serde_json::to_vec(&payload)
-    .map_err(|_| "Could not encode session control request")?
-    .len()
-    > MAX_REQUEST_BYTES
-  {
-    return Err("The message is too large for Tokn Desktop's local runtime connection".into());
-  }
-
-  let endpoint = runtime_control::read()?.ok_or("Open Tokn Desktop to control a live session from the CLI")?;
+  kind.ensure_supported(source)?;
   let runtime = tokio::runtime::Builder::new_current_thread()
     .enable_all()
     .build()
     .map_err(|error| error.to_string())?;
-  runtime.block_on(async move {
-    let response: ControlResponse = RuntimeClient::new(endpoint)?
-      .call("control_cli_session", payload)
-      .await?;
-    Ok(response.message)
+  let request_id = Uuid::new_v4();
+  runtime.block_on(async {
+    match target {
+      ControlTarget::ActiveTurn => {
+        let endpoint = options.codex_endpoint()?;
+        codex::steer(session, request_id, &endpoint, text).await
+      }
+      ControlTarget::LastMessage(expected_message_id) => {
+        zcode::edit(
+          session,
+          request_id,
+          options.executor.as_deref(),
+          expected_message_id,
+          text,
+        )
+        .await
+      }
+    }
   })
 }
 
@@ -135,8 +149,8 @@ pub(crate) fn validate_text(text: &str) -> Result<(), String> {
   if text.trim().is_empty() {
     return Err("Enter a message before submitting".into());
   }
-  if text.chars().take(MAX_TEXT_CHARACTERS + 1).count() > MAX_TEXT_CHARACTERS {
-    return Err(format!("Enter at most {MAX_TEXT_CHARACTERS} characters"));
+  if text.chars().take(MAX_INPUT_LENGTH + 1).count() > MAX_INPUT_LENGTH {
+    return Err(format!("Enter at most {MAX_INPUT_LENGTH} characters"));
   }
   Ok(())
 }
@@ -144,6 +158,7 @@ pub(crate) fn validate_text(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
 
   #[test]
   fn edit_targets_the_last_visible_user_message_and_preserves_its_text() {

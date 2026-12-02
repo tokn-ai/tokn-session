@@ -3,6 +3,7 @@ mod delivery;
 mod images;
 mod interactions;
 mod transport;
+mod turns;
 mod wire;
 
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_interaction_core::*;
 use tokn_zcode_protocol::rpc::{NativeSession, SessionDirectory, Snapshot, is_response};
 use transport::Transport;
+pub use turns::{TurnProgress, TurnResult};
 use wire::SnapshotExt;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -534,6 +536,9 @@ impl Inner {
     {
       if method == "session/event" {
         self.native_interaction_event(id, params);
+        if let Some(progress) = turns::native_turn_progress(params) {
+          self.publish(Some(id.into()), progress);
+        }
       }
       match (method, params["type"].as_str()) {
         ("session/event", Some("turn.started")) => self.publish_state(id, ExecutionState::Running),

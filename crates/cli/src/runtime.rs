@@ -228,13 +228,13 @@ impl RuntimeCommand {
   }
 }
 
-pub(crate) struct RuntimeClient {
+struct RuntimeClient {
   client: Client,
   port: u16,
 }
 
 impl RuntimeClient {
-  pub(crate) fn new(endpoint: RuntimeControlEndpoint) -> Result<Self, String> {
+  fn new(endpoint: RuntimeControlEndpoint) -> Result<Self, String> {
     let mut authorization = HeaderValue::from_str(&format!("Bearer {}", endpoint.token))
       .map_err(|_| "Invalid token in Tokn Desktop's local runtime record")?;
     authorization.set_sensitive(true);
@@ -254,7 +254,7 @@ impl RuntimeClient {
     })
   }
 
-  pub(crate) async fn call<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, String> {
+  async fn call<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, String> {
     let mut response = self
       .client
       .post(format!("http://127.0.0.1:{}/api/v1/{command}", self.port))

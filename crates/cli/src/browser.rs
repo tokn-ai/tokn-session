@@ -21,36 +21,47 @@ use tokn_session_client::{AgentClient, Source};
 use tokn_session_core::{AgentEvent, LoadedSession, SessionHistoryStatus, SessionRef};
 use tokn_session_render::{EventDisplay, display_event};
 
-use crate::session_control::{self, ControlKind};
+use crate::session_control::{self, ControlKind, ControlOptions};
 use composer::{Composer, ComposerAction};
 
-pub fn resume(source: Source, session_dir: Option<PathBuf>, selector: Option<String>) -> Result<(), String> {
+pub fn resume(
+  source: Source,
+  session_dir: Option<PathBuf>,
+  selector: Option<String>,
+  control: &ControlOptions,
+) -> Result<(), String> {
   let load = |selector: &str| AgentClient::load_session(source, session_dir.clone(), selector);
   if let Some(selector) = selector {
-    return resume_session(source, || load(&selector));
+    return resume_session(source, control, || load(&selector));
   }
   let sessions = AgentClient::list_sessions(source, session_dir.clone())?;
-  resume_sessions(source, sessions, load)
+  resume_sessions(source, control, sessions, load)
 }
 
 fn resume_session(
   source: Source,
+  control: &ControlOptions,
   mut load_session: impl FnMut() -> Result<LoadedSession, String>,
 ) -> Result<(), String> {
   let mut session = load_session()?;
   ensure_browsable_history(&session)?;
   let mut terminal = BrowserTerminal::enter()?;
-  let result = EventBrowser::new(&session).run(&mut terminal.terminal, source, &mut session, load_session);
+  let result = EventBrowser::new(&session).run(&mut terminal.terminal, source, control, &mut session, load_session);
   terminal.leave()?;
   result
 }
 
-fn resume_sessions<F>(source: Source, sessions: Vec<SessionRef>, mut load_session: F) -> Result<(), String>
+fn resume_sessions<F>(
+  source: Source,
+  control: &ControlOptions,
+  sessions: Vec<SessionRef>,
+  mut load_session: F,
+) -> Result<(), String>
 where
   F: FnMut(&str) -> Result<LoadedSession, String>,
 {
   let mut terminal = BrowserTerminal::enter()?;
-  let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, source, &mut load_session);
+  let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, source, control, &mut load_session);
   terminal.leave()?;
   result
 }
@@ -145,6 +156,7 @@ impl SessionBrowser {
     &mut self,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     source: Source,
+    control: &ControlOptions,
     load_session: &mut F,
   ) -> Result<(), String>
   where
@@ -168,7 +180,7 @@ impl SessionBrowser {
         SessionBrowserAction::Open(id) => {
           let mut loaded = load_session(&id)?;
           ensure_browsable_history(&loaded)?;
-          EventBrowser::new(&loaded).run(terminal, source, &mut loaded, || load_session(&id))?;
+          EventBrowser::new(&loaded).run(terminal, source, control, &mut loaded, || load_session(&id))?;
         }
       }
     }
@@ -312,6 +324,7 @@ impl EventBrowser {
     &mut self,
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     source: Source,
+    control: &ControlOptions,
     session: &mut LoadedSession,
     mut load_session: impl FnMut() -> Result<LoadedSession, String>,
   ) -> Result<(), String> {
@@ -361,19 +374,20 @@ impl EventBrowser {
             status.clear();
           }
           ComposerAction::Submit => {
-            let (request_id, target, text) = draft.submission();
+            let (target, text) = draft.submission();
             if let Err(error) = session_control::validate_text(&text) {
               status = error;
               continue;
             }
             let reference = session.reference.clone();
+            let control = control.clone();
             let (sender, receiver) = mpsc::channel();
             match std::thread::Builder::new().spawn(move || {
-              let _ = sender.send(session_control::submit(source, &reference, request_id, target, text));
+              let _ = sender.send(session_control::submit(source, &reference, &control, target, text));
             }) {
               Ok(_) => {
                 pending = composer.take().map(|draft| (receiver, draft));
-                status = "Waiting for Tokn Desktop…".into();
+                status = "Waiting for the native runtime…".into();
               }
               Err(error) => status = format!("Could not send the session action: {error}"),
             }
@@ -384,6 +398,9 @@ impl EventBrowser {
       let Event::Key(key) = event else { continue };
       if key.kind == KeyEventKind::Release {
         continue;
+      }
+      if pending.is_some() && key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return Err("Interrupted while waiting for the agent. Check the session before retrying.".into());
       }
       if pending.is_some() && matches!(key.code, KeyCode::Char('q' | 's' | 'e' | 'r') | KeyCode::Esc) {
         continue;

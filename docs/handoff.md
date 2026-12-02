@@ -182,11 +182,10 @@ now route through one Rust `SessionSupervisor`. Codex defaults to app-server
 RPC with explicit per-thread Desktop selection; first Send verifies history and
 binds/resumes through host-selected runtime configuration. Inspection does not
 activate sessions and transport failures never cause fallback or prompt replay.
-`codex-adapter` shares executable discovery between the viewer and CLI
-create/append, including the ChatGPT-bundled CLI on macOS. The CLI builds the
-resolver without the app-server transport. Discovered launchers keep their
-invoked name for shim dispatch. CLI `create` preserves piped input as Codex
-prompt context.
+`codex-adapter` shares executable discovery between the Viewer and CLI
+create/append, including the ChatGPT-bundled CLI on macOS. Discovered launchers
+keep their invoked name for shim dispatch. CLI `create` preserves piped input
+as Codex prompt context. CLI `steer` uses the adapter's App Server connection.
 A managed Codex runtime can open a verified plain legacy rollout after a
 definitive missing-thread response. Paginated history needs its original Codex
 home. A confirmed activation rejection releases a new session lease, so a user
@@ -1927,13 +1926,14 @@ Unknown events preserve raw provider-native payloads when available and pretty r
 
 `resume` opens a terminal session picker or opens a transcript directly when
 given a session ID or path. Each normalized event has an expandable row.
-The standalone `steer` and `edit` commands share the terminal's session controls
-through Tokn Desktop's authenticated loopback endpoint. Steering requires a
-bound, active Codex App Server turn. Edit uses ZCode's native latest-message
-command with workspace preservation and native history fences. The ZCode
-reader follows the native active conversation after an edit, including in
-previews and cached reads. The host verifies the indexed provider, session and
-source before dispatch. Unsupported operations return an error.
+The standalone `steer` and `edit` commands share the terminal's direct Rust
+adapter controls. Steer connects to the configured Codex App Server endpoint,
+verifies the saved thread and fences the write to its active turn. Edit owns a
+ZCode app-server for the verified session and uses the native latest-message
+command with workspace preservation and native history fences. The CLI holds
+the session lease through the correlated replacement turn and runtime shutdown.
+The ZCode reader follows the active conversation in previews and cached reads.
+Unsupported operations return an error.
 
 Current browser keys:
 

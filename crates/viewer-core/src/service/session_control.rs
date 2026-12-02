@@ -3,13 +3,7 @@ use crate::session_supervisor::{
   CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, SessionTransport, SetSessionControlRequest,
   VerifiedSession,
 };
-use crate::{
-  input::{InputTarget, MAX_INPUT_LENGTH},
-  model::{CliSessionAction, CliSessionControlRequest, CliSessionControlResponse, SubmitSessionInputResponse},
-};
-use tokn_interaction_core::{
-  Command, DeliveryMode, InputDisposition, MessageInput, Operation, Reply, validate_edit_last_message,
-};
+use crate::{input::InputTarget, model::SubmitSessionInputResponse};
 
 impl ViewerService {
   /// Catalog/header verification is kept at the host boundary. No full history
@@ -86,77 +80,6 @@ impl ViewerService {
     tokio::task::spawn_blocking(move || service.verified_control_target(&key))
       .await
       .map_err(|_| "Could not verify session control target".to_string())?
-  }
-
-  /// The private Desktop endpoint accepts the CLI's persisted identity and
-  /// verifies it against the same host catalog used by the Viewer.
-  pub async fn control_cli_session(
-    &self,
-    request: CliSessionControlRequest,
-  ) -> Result<CliSessionControlResponse, String> {
-    uuid::Uuid::parse_str(&request.request_id).map_err(|_| "Invalid session control request ID")?;
-    let command = match request.action {
-      CliSessionAction::Steer { text } if request.provider == ViewerProvider::Codex => {
-        if text.trim().is_empty() || text.chars().count() > MAX_INPUT_LENGTH {
-          return Err(format!("Enter a message of 1 to {MAX_INPUT_LENGTH} characters"));
-        }
-        Command::Message {
-          input: MessageInput {
-            text,
-            ..Default::default()
-          },
-          delivery: DeliveryMode::Steer,
-        }
-      }
-      CliSessionAction::Edit {
-        text,
-        expected_message_id,
-      } if request.provider == ViewerProvider::ZCode => {
-        validate_edit_last_message(&text, &expected_message_id).map_err(|error| error.message)?;
-        Command::EditLastMessage {
-          text,
-          expected_message_id,
-        }
-      }
-      CliSessionAction::Steer { .. } => {
-        return Err(format!(
-          "{} does not support native steering through Tokn",
-          request.provider.as_str()
-        ));
-      }
-      CliSessionAction::Edit { .. } => {
-        return Err(format!(
-          "{} does not support native message editing through Tokn",
-          request.provider.as_str()
-        ));
-      }
-    };
-    let source_path =
-      std::path::absolute(&request.source_path).map_err(|_| "Could not resolve the session source path")?;
-    let key = encode_session_key(&SessionLocator {
-      version: 1,
-      provider: request.provider,
-      session_id: request.session_id,
-      source_path,
-    })?;
-    let target = self.control_target(key).await?;
-    let operation = command.operation();
-    let reply = self
-      .sessions
-      .cli_session_command(&target, request.request_id, command)
-      .await?;
-    let message = match (operation, reply) {
-      (Operation::Steer, Reply::Admission(receipt)) if receipt.disposition == InputDisposition::Steered => {
-        "Steering accepted for the active turn"
-      }
-      (Operation::EditLastMessage, Reply::Acknowledged) => "Edited the last user message and resubmitted it",
-      _ => {
-        return Err("The runtime did not confirm the requested action. Check the session before trying again.".into());
-      }
-    };
-    Ok(CliSessionControlResponse {
-      message: message.into(),
-    })
   }
 
   pub async fn get_session_control(&self, request: SessionControlRequest) -> Result<SessionControlStatus, String> {

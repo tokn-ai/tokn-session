@@ -92,6 +92,31 @@ pub struct CreatedThread {
   pub ephemeral: bool,
 }
 
+/// An already running thread and turn observed on this connection. It can
+/// authorize only an active-turn steer, with the native turn ID as a fence.
+pub struct ActiveThread {
+  target: SessionTarget,
+  turn_id: String,
+  working_directory: Option<PathBuf>,
+  history_path: Option<PathBuf>,
+}
+
+impl ActiveThread {
+  pub fn working_directory(&self) -> Option<&Path> {
+    self.working_directory.as_deref()
+  }
+
+  pub fn history_path(&self) -> Option<&Path> {
+    self.history_path.as_deref()
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlScope {
+  BoundThread,
+  ObservedActiveTurn,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadResumeFailure {
   Archived,
@@ -482,7 +507,7 @@ impl CodexAdapter {
     })
   }
 
-  async fn read_thread(&self, id: &str, include_turns: bool) -> Result<SessionRecord, InteractionError> {
+  async fn read_thread_metadata(&self, id: &str, include_turns: bool) -> Result<wire::Thread, InteractionError> {
     let epoch = self.inner.epoch();
     let result = self
       .inner
@@ -494,7 +519,7 @@ impl CodexAdapter {
         Some(epoch),
       )
       .await?;
-    let parsed: wire::ThreadReadResponse = serde_json::from_value(result.clone())
+    let parsed: wire::ThreadReadResponse = serde_json::from_value(result)
       .map_err(|_| InteractionError::unavailable("Codex returned an incompatible thread response"))?;
     if parsed.thread.id != id {
       return Err(InteractionError::new(
@@ -502,6 +527,10 @@ impl CodexAdapter {
         "Codex returned a different thread",
       ));
     }
+    Ok(parsed.thread)
+  }
+
+  fn thread_record(&self, id: &str) -> Result<SessionRecord, InteractionError> {
     self
       .inner
       .snapshot
@@ -513,10 +542,85 @@ impl CodexAdapter {
       .ok_or_else(|| InteractionError::unavailable("Codex thread state is unavailable"))
   }
 
-  async fn perform(&self, request: &InteractionRequest) -> Result<Reply, InteractionError> {
+  async fn read_thread(&self, id: &str, include_turns: bool) -> Result<SessionRecord, InteractionError> {
+    self.read_thread_metadata(id, include_turns).await?;
+    self.thread_record(id)
+  }
+
+  /// Inspect a live turn without loading or subscribing to the saved thread.
+  pub async fn inspect_active_thread(&self, id: &str) -> Result<ActiveThread, InteractionError> {
+    self.inner.ensure_open()?;
+    if !mapping::valid_id(id) {
+      return Err(InteractionError::invalid("Invalid Codex thread ID"));
+    }
+    let native = self.read_thread_metadata(id, false).await?;
+    let record = self.thread_record(id)?;
+    if record.state.status != ExecutionState::Running {
+      return Err(no_active_turn());
+    }
+    let turn_id = match record.turn_id {
+      Some(turn_id) => turn_id,
+      None => {
+        self.read_latest_turn(id).await?;
+        self.cached_active_turn(id).ok_or_else(no_active_turn)?
+      }
+    };
+    if !mapping::valid_id(&turn_id) {
+      return Err(InteractionError::unavailable(
+        "Codex returned an invalid active turn ID",
+      ));
+    }
+    Ok(ActiveThread {
+      target: SessionTarget {
+        runtime_id: self.inner.descriptor.runtime_id.clone(),
+        instance_id: self.inner.descriptor.instance_id.clone(),
+        session_id: Some(native.id),
+      },
+      turn_id,
+      working_directory: native.cwd.map(PathBuf::from),
+      history_path: native.path.map(PathBuf::from),
+    })
+  }
+
+  /// Steer the exact turn observed by `inspect_active_thread` on this connection.
+  pub async fn steer_active_thread(
+    &self,
+    thread: ActiveThread,
+    request_id: String,
+    text: String,
+  ) -> Result<InputReceipt, InteractionError> {
+    let request = InteractionRequest {
+      request_id,
+      target: thread.target,
+      command: Command::Message {
+        input: MessageInput {
+          text,
+          expected_revision: Some(thread.turn_id.clone()),
+          ..Default::default()
+        },
+        delivery: DeliveryMode::Steer,
+      },
+    };
+    match self
+      .execute_scoped_request(request, ControlScope::ObservedActiveTurn)
+      .await?
+    {
+      Reply::Admission(receipt)
+        if receipt.disposition == InputDisposition::Steered
+          && receipt.native_id.as_deref() == Some(thread.turn_id.as_str()) =>
+      {
+        Ok(receipt)
+      }
+      _ => Err(InteractionError::uncertain(
+        "Codex did not confirm steering for the selected turn",
+      )),
+    }
+  }
+
+  async fn perform(&self, request: &InteractionRequest, scope: ControlScope) -> Result<Reply, InteractionError> {
     self.inner.check_target(&request.target)?;
     let session = request.target.session_id.as_deref();
-    if request.command.is_mutation() {
+    if scope == ControlScope::BoundThread && request.command.is_mutation() {
       let id = session.ok_or_else(|| InteractionError::invalid("Codex mutations require an explicit thread ID"))?;
       if !self
         .inner
@@ -742,25 +846,31 @@ impl CodexAdapter {
   }
 
   async fn active_turn(&self, id: &str) -> Result<String, InteractionError> {
-    let active = || {
-      self
-        .inner
-        .snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .sessions
-        .get(id)
-        .filter(|record| record.state.status == ExecutionState::Running)
-        .and_then(|record| record.turn_id.clone())
-    };
-    if let Some(turn) = active() {
+    if let Some(turn) = self.cached_active_turn(id) {
       return Ok(turn);
     }
     // Late attachments inspect one turn's metadata, never a full history.
     self.read_thread(id, false).await?;
-    if let Some(turn) = active() {
+    if let Some(turn) = self.cached_active_turn(id) {
       return Ok(turn);
     }
+    self.read_latest_turn(id).await?;
+    self.cached_active_turn(id).ok_or_else(no_active_turn)
+  }
+
+  fn cached_active_turn(&self, id: &str) -> Option<String> {
+    self
+      .inner
+      .snapshot
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .sessions
+      .get(id)
+      .filter(|record| record.state.status == ExecutionState::Running)
+      .and_then(|record| record.turn_id.clone())
+  }
+
+  async fn read_latest_turn(&self, id: &str) -> Result<(), InteractionError> {
     let epoch = self.inner.epoch();
     self
       .inner
@@ -772,21 +882,24 @@ impl CodexAdapter {
         Some(epoch),
       )
       .await?;
-    active().ok_or_else(|| {
-      InteractionError::new(
-        ErrorKind::Conflict,
-        "Codex has no known active turn to steer or interrupt",
-      )
-    })
+    Ok(())
   }
 
   async fn execute_request(&self, request: InteractionRequest) -> Result<Reply, InteractionError> {
+    self.execute_scoped_request(request, ControlScope::BoundThread).await
+  }
+
+  async fn execute_scoped_request(
+    &self,
+    request: InteractionRequest,
+    scope: ControlScope,
+  ) -> Result<Reply, InteractionError> {
     self.inner.check_identity(&request.target)?;
     if !mapping::valid_id(&request.request_id) {
       return Err(InteractionError::invalid("Invalid Codex request ID"));
     }
     if !request.command.is_mutation() {
-      return self.perform(&request).await;
+      return self.perform(&request, scope).await;
     }
     let fingerprint: [u8; 32] =
       Sha256::digest(serde_json::to_vec(&request).map_err(|_| InteractionError::invalid("Invalid Codex request"))?)
@@ -813,7 +926,7 @@ impl CodexAdapter {
     }
     let adapter = self.clone();
     tokio::spawn(async move {
-      let result = adapter.perform(&request).await;
+      let result = adapter.perform(&request, scope).await;
       let mut snapshot = adapter.inner.snapshot.lock().unwrap_or_else(|error| error.into_inner());
       if result
         .as_ref()
@@ -829,6 +942,13 @@ impl CodexAdapter {
     .await
     .map_err(|_| InteractionError::uncertain("Codex admission task was interrupted"))?
   }
+}
+
+fn no_active_turn() -> InteractionError {
+  InteractionError::new(
+    ErrorKind::Conflict,
+    "Codex has no known active turn to steer or interrupt",
+  )
 }
 
 fn params_session(native: &Value) -> Option<String> {
