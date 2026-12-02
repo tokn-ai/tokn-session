@@ -7142,6 +7142,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tokn-session-storage",
+ "zeroize",
 ]
 
 [[package]]

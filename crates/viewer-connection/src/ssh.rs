@@ -1,9 +1,14 @@
+use crate::askpass::Askpass;
 use crate::http::HttpViewer;
-use crate::{ViewerEvent, validate_alias};
+use crate::{SshPrompt, ViewerEvent, validate_alias};
 use serde_json::Value;
 use std::{
   ffi::OsStr,
-  os::unix::fs::{FileTypeExt, MetadataExt},
+  fs::File,
+  os::{
+    fd::AsRawFd,
+    unix::fs::{FileTypeExt, MetadataExt},
+  },
   path::{Path, PathBuf},
   process::{ExitStatus, Stdio},
   sync::{Arc, Mutex},
@@ -16,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tokn_session_storage::viewer_host::{MAX_ENDPOINT_BYTES, ViewerHostEndpoint};
 
 const MASTER_TIMEOUT: Duration = Duration::from_secs(15);
+const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(180);
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(35);
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_LIMIT: u64 = 8192;
@@ -36,12 +42,53 @@ impl SshViewer {
   /// Resolve the alias with OpenSSH, ensure a remote service, and authenticate
   /// the viewer endpoint before returning a usable connection.
   pub async fn connect(alias: &str) -> Result<Self, String> {
-    Self::connect_with(alias, OsStr::new("ssh")).await
+    Self::connect_native(alias, Authentication::Batch).await
   }
 
-  async fn connect_with(alias: &str, ssh: &OsStr) -> Result<Self, String> {
+  /// Let OpenSSH use its normal terminal prompts when the caller has a TTY.
+  pub async fn connect_terminal(alias: &str) -> Result<Self, String> {
+    let interactive =
+      File::open("/dev/tty").is_ok_and(|tty| unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() });
+    let authentication = if interactive {
+      Authentication::Terminal
+    } else {
+      Authentication::Batch
+    };
+    Self::connect_native(alias, authentication).await
+  }
+
+  pub async fn connect_with_prompt<F, R>(alias: &str, prompt: F) -> Result<Self, String>
+  where
+    F: Fn(SshPrompt) -> R + Send + Sync,
+    R: Future<Output = Result<String, String>> + Send,
+  {
     validate_alias(alias)?;
-    let tunnel = Tunnel::open(ssh, alias).await?;
+    let ssh = OsStr::new("ssh");
+    let sockets = private_socket_dir()?;
+    let askpass = Askpass::bind(sockets.path().join("ask"))?;
+    let mut tunnel = Tunnel::spawn(ssh, alias, sockets, Authentication::Askpass(&askpass))?;
+    tokio::select! {
+      result = tunnel.wait_ready(INTERACTIVE_TIMEOUT) => result?,
+      result = askpass.serve(prompt) => return Err(result.err().unwrap_or_else(|| "SSH authentication was interrupted".into())),
+    }
+    drop(askpass);
+    Self::from_tunnel(alias, ssh, tunnel).await
+  }
+
+  async fn connect_native(alias: &str, authentication: Authentication<'_>) -> Result<Self, String> {
+    validate_alias(alias)?;
+    let ssh = OsStr::new("ssh");
+    let timeout = if matches!(authentication, Authentication::Terminal) {
+      INTERACTIVE_TIMEOUT
+    } else {
+      MASTER_TIMEOUT
+    };
+    let mut tunnel = Tunnel::spawn(ssh, alias, private_socket_dir()?, authentication)?;
+    tunnel.wait_ready(timeout).await?;
+    Self::from_tunnel(alias, ssh, tunnel).await
+  }
+
+  async fn from_tunnel(alias: &str, ssh: &OsStr, tunnel: Tunnel) -> Result<Self, String> {
     let endpoint = tunnel.bootstrap(ssh, alias).await?;
     let socket = tunnel.forward(ssh, alias, endpoint.port).await?;
     let http = HttpViewer::unix(&socket, &endpoint.token)?;
@@ -111,16 +158,47 @@ fn read_endpoint(bytes: &[u8]) -> Result<ViewerHostEndpoint, String> {
 
 struct Tunnel {
   child: Child,
-  diagnostics: JoinHandle<Result<Vec<u8>, String>>,
+  diagnostics: Option<JoinHandle<Result<Vec<u8>, String>>>,
+  owns_process_group: bool,
   sockets: tempfile::TempDir,
 }
 
+enum Authentication<'a> {
+  Batch,
+  Terminal,
+  Askpass(&'a Askpass),
+}
+
 impl Tunnel {
-  async fn open(ssh: &OsStr, alias: &str) -> Result<Self, String> {
-    let sockets = private_socket_dir()?;
+  fn spawn(
+    ssh: &OsStr,
+    alias: &str,
+    sockets: tempfile::TempDir,
+    authentication: Authentication<'_>,
+  ) -> Result<Self, String> {
     let control = sockets.path().join("ctl");
     let control_path = socket_path(&control)?;
-    let mut child = ssh_command(ssh)
+    let mut command = ssh_command(ssh);
+    // OpenSSH has to be in the terminal foreground group for readpassphrase
+    // to read from the controlling terminal. Other masters own a group so
+    // canceling a connection also stops any proxy or askpass children.
+    let owns_process_group = !matches!(authentication, Authentication::Terminal);
+    if owns_process_group {
+      command.process_group(0);
+    }
+    match authentication {
+      Authentication::Batch => {
+        command.args(["-o", "BatchMode=yes"]);
+      }
+      Authentication::Terminal => {
+        command.args(["-o", "BatchMode=no"]).stderr(Stdio::inherit());
+      }
+      Authentication::Askpass(askpass) => {
+        command.args(["-o", "BatchMode=no"]);
+        askpass.configure(&mut command);
+      }
+    }
+    let mut child = command
       .args([
         "-M",
         "-N",
@@ -135,23 +213,26 @@ impl Tunnel {
       .stdout(Stdio::null())
       .spawn()
       .map_err(|_| "Could not start OpenSSH. Install the system SSH client and try again.")?;
-    let stderr = child
+    let diagnostics = child
       .stderr
       .take()
-      .ok_or("Could not read OpenSSH startup diagnostics")?;
-    let diagnostics = tokio::spawn(read_limited(stderr, STDERR_LIMIT));
-    let mut tunnel = Self {
+      .map(|stderr| tokio::spawn(read_limited(stderr, STDERR_LIMIT)));
+    Ok(Self {
       child,
       diagnostics,
+      owns_process_group,
       sockets,
-    };
-    tokio::time::timeout(MASTER_TIMEOUT, tunnel.wait_ready(&control))
-      .await
-      .map_err(|_| "Timed out connecting to the SSH alias")??;
-    Ok(tunnel)
+    })
   }
 
-  async fn wait_ready(&mut self, control: &Path) -> Result<(), String> {
+  async fn wait_ready(&mut self, timeout: Duration) -> Result<(), String> {
+    tokio::time::timeout(timeout, self.poll_ready())
+      .await
+      .map_err(|_| "Timed out connecting to the SSH alias")?
+  }
+
+  async fn poll_ready(&mut self) -> Result<(), String> {
+    let control = self.sockets.path().join("ctl");
     loop {
       if self
         .child
@@ -159,15 +240,19 @@ impl Tunnel {
         .map_err(|_| "Could not inspect the OpenSSH process")?
         .is_some()
       {
-        let diagnostics = tokio::time::timeout(Duration::from_millis(250), &mut self.diagnostics)
-          .await
-          .ok()
-          .and_then(Result::ok)
-          .and_then(Result::ok)
-          .unwrap_or_default();
+        let diagnostics = if let Some(task) = &mut self.diagnostics {
+          tokio::time::timeout(Duration::from_millis(250), task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(Result::ok)
+            .unwrap_or_default()
+        } else {
+          Vec::new()
+        };
         return Err(ssh_failure(&diagnostics, "Could not open the SSH connection"));
       }
-      if std::fs::symlink_metadata(control).is_ok_and(|metadata| metadata.file_type().is_socket()) {
+      if std::fs::symlink_metadata(&control).is_ok_and(|metadata| metadata.file_type().is_socket()) {
         return Ok(());
       }
       tokio::time::sleep(Duration::from_millis(25)).await;
@@ -226,6 +311,8 @@ impl Tunnel {
     // The master already read SSH configuration. A fresh config read could
     // send unrelated LocalForward or RemoteForward entries to the master.
     command.args([
+      "-o",
+      "BatchMode=yes",
       "-F",
       "/dev/null",
       "-S",
@@ -241,12 +328,16 @@ impl Tunnel {
 
 impl Drop for Tunnel {
   fn drop(&mut self) {
-    if let Some(pid) = self.child.id().and_then(|pid| i32::try_from(pid).ok()) {
+    if self.owns_process_group
+      && let Some(pid) = self.child.id().and_then(|pid| i32::try_from(pid).ok())
+    {
       // The unreaped child leads a process group created for this connection.
       // Stop helpers such as ProxyJump along with the master when closing it.
       unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    self.diagnostics.abort();
+    if let Some(task) = &self.diagnostics {
+      task.abort();
+    }
   }
 }
 
@@ -286,8 +377,6 @@ fn ssh_command(ssh: &OsStr) -> Command {
   command
     .args([
       "-o",
-      "BatchMode=yes",
-      "-o",
       "StrictHostKeyChecking=yes",
       "-o",
       "ForwardAgent=no",
@@ -320,7 +409,8 @@ fn ssh_command(ssh: &OsStr) -> Command {
       "-o",
       "StreamLocalBindMask=0177",
     ])
-    .process_group(0)
+    .env_remove("SSH_ASKPASS")
+    .env("SSH_ASKPASS_REQUIRE", "never")
     .kill_on_drop(true)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -368,7 +458,7 @@ fn ssh_failure(stderr: &[u8], fallback: &str) -> String {
   if stderr.contains("Host key verification failed") || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
     "OpenSSH could not verify the host key. Review the SSH alias in your terminal before reconnecting.".into()
   } else if stderr.contains("Permission denied") {
-    "OpenSSH rejected the login. Check that the SSH alias works without an interactive prompt.".into()
+    "OpenSSH rejected the login. Check the SSH alias and your credentials, then reconnect.".into()
   } else if stderr.contains("Could not resolve hostname") {
     "OpenSSH could not resolve the SSH alias".into()
   } else if stderr.contains("Connection refused") || stderr.contains("No route to host") {

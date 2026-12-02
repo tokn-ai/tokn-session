@@ -154,6 +154,7 @@ pub fn run() {
       commands::runtimes::restart_viewer_runtime,
       ssh_viewer::ssh_viewer_supported,
       ssh_viewer::ssh_viewer_open,
+      ssh_viewer::ssh_viewer_answer,
       ssh_viewer::ssh_viewer_request,
       ssh_viewer::ssh_viewer_listen,
       ssh_viewer::ssh_viewer_close,

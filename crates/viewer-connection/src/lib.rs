@@ -5,12 +5,44 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
+mod askpass;
+#[cfg(unix)]
 mod http;
 #[cfg(unix)]
 mod ssh;
 
 #[cfg(unix)]
+pub use askpass::run_ssh_askpass_if_requested;
+#[cfg(unix)]
 pub use ssh::SshViewer;
+
+#[cfg(not(unix))]
+pub fn run_ssh_askpass_if_requested() {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshPromptKind {
+  Input,
+  Confirm,
+  Notice,
+}
+
+pub struct SshPrompt {
+  pub kind: SshPromptKind,
+  pub text: String,
+}
+
+// OpenSSH takes at most 1023 bytes from the askpass helper and treats CR,
+// LF and NUL as terminators. Refuse answers it would silently truncate.
+pub fn validate_ssh_prompt_answer(kind: SshPromptKind, answer: &str) -> Result<(), String> {
+  match kind {
+    SshPromptKind::Input if answer.len() <= 1023 && !answer.contains(['\r', '\n', '\0']) => Ok(()),
+    SshPromptKind::Input => Err("Enter an SSH response of at most 1023 bytes on one line".into()),
+    SshPromptKind::Confirm if matches!(answer, "yes" | "no") => Ok(()),
+    SshPromptKind::Notice if answer.is_empty() => Ok(()),
+    _ => Err("Invalid response to the SSH prompt".into()),
+  }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ViewerEvent {
@@ -48,6 +80,18 @@ impl SshViewer {
   pub async fn connect(alias: &str) -> Result<Self, String> {
     validate_alias(alias)?;
     Err("SSH connections require a native client with Unix socket forwarding".into())
+  }
+
+  pub async fn connect_terminal(alias: &str) -> Result<Self, String> {
+    Self::connect(alias).await
+  }
+
+  pub async fn connect_with_prompt<F, R>(alias: &str, _prompt: F) -> Result<Self, String>
+  where
+    F: Fn(SshPrompt) -> R + Send + Sync,
+    R: Future<Output = Result<String, String>> + Send,
+  {
+    Self::connect(alias).await
   }
 
   pub fn alias(&self) -> &str {

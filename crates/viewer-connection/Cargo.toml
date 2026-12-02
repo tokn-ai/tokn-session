@@ -19,6 +19,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["process"] }
 tokn-session-storage.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 tokio.workspace = true

@@ -4,10 +4,11 @@ import { NativeDevicePreferencesProvider } from "../components/NativeDevicePrefe
 import { HubAccess } from "../components/HubAccess";
 import { NativeHubAccountEntry } from "../components/NativeHubAccountEntry";
 import { RemoteConnection } from "../components/RemoteConnection";
+import { SshLoginPrompt } from "../components/SshLoginPrompt";
 import { SshMachines } from "../components/SshMachines";
 import { hubErrorMessage } from "../lib/hub";
 import { forgetSshAlias, preferredHub, rememberHub, rememberMachine, useMachinePreferences } from "../lib/machinePreferences";
-import { openSshViewer, supportsSshViewer } from "../lib/sshNativeClient";
+import { openSshViewer, supportsSshViewer, type SshPrompt } from "../lib/sshNativeClient";
 import { initializeLocalViewer } from "../lib/tauri";
 import { deselectMachine, selectMachine, type ConnectionState, type ViewerClient } from "../lib/transport";
 import type { HubMachineSelection } from "../lib/types";
@@ -44,6 +45,7 @@ function DesktopWorkspaceContent({ on_local_ready }: { on_local_ready: () => voi
   const [ssh_error, setSshError] = useState<string>();
   const [ssh_retry_alias, setSshRetryAlias] = useState<string>();
   const [ssh_state, setSshState] = useState<ConnectionState>("connecting");
+  const [ssh_prompt, setSshPrompt] = useState<SshPrompt>();
   const active_ssh = useRef<ViewerClient>(undefined);
   const opening_alias = view.kind === "opening_ssh" ? view.alias : undefined;
   const [hub_url, setHubUrl] = useState<string>();
@@ -52,6 +54,7 @@ function DesktopWorkspaceContent({ on_local_ready }: { on_local_ready: () => voi
   function showMachines() {
     active_ssh.current = undefined;
     selectMachine();
+    setSshPrompt(undefined);
     setHubUrl(undefined);
     setView({ kind: "machines", hub_url: preferredHub(preferences_ref.current), startup_host_id: null });
   }
@@ -61,7 +64,9 @@ function DesktopWorkspaceContent({ on_local_ready }: { on_local_ready: () => voi
     setView({ kind: "opening_local" });
   }
   function openSsh(alias: string) {
+    active_ssh.current = undefined;
     selectMachine();
+    setSshPrompt(undefined);
     setSshError(undefined);
     setSshRetryAlias(alias);
     setSshState("connecting");
@@ -103,9 +108,10 @@ function DesktopWorkspaceContent({ on_local_ready }: { on_local_ready: () => voi
     const { signal } = controller;
     void Promise.resolve().then(async () => {
       if (signal.aborted) return;
-      const client = await openSshViewer(opening_alias, signal);
+      const client = await openSshViewer(opening_alias, signal, setSshPrompt);
       if (signal.aborted) { client.close(); return; }
       active_ssh.current = client;
+      setSshPrompt(undefined);
       client.setStateListener((state) => { if (active_ssh.current === client) setSshState(state); });
       client.onClose(() => {
         if (active_ssh.current !== client) return;
@@ -136,12 +142,15 @@ function DesktopWorkspaceContent({ on_local_ready }: { on_local_ready: () => voi
   if (view.kind === "local") return <ViewerPage key="local" on_open_machines={showMachines} />;
   if (view.kind === "ssh") return <ViewerPage key={view.client.endpoint} remote machine_label={view.alias} machine_key={view.client.endpoint}
     connection={<RemoteConnection method="ssh" name={view.alias} state={ssh_state}>
+      {ssh_state === "reconnecting" && <button type="button" onClick={() => openSsh(view.alias)}>Reconnect</button>}
       <button type="button" onClick={showMachines}>Disconnect</button>
     </RemoteConnection>} />;
   if (view.kind === "opening_ssh") return <main className="hub-home hub-access"><div className="hub-content">
     <header className="hub-header"><div><p className="hub-eyebrow">SSH</p><h1 className="ssh-connection-title">{view.alias}</h1>
-      <p role="status">Connecting over SSH…</p></div></header>
-    <button type="button" onClick={showMachines}>Cancel</button>
+      {!ssh_prompt && <p role="status">Connecting over SSH…</p>}</div></header>
+    {ssh_prompt ? <SshLoginPrompt key={ssh_prompt.prompt_id} prompt={ssh_prompt} on_cancel={showMachines}
+      on_answered={() => setSshPrompt((current) => current === ssh_prompt ? undefined : current)} />
+      : <button type="button" onClick={showMachines}>Cancel</button>}
   </div></main>;
   if (view.kind === "opening_local") return <main className="hub-home hub-access"><div className="hub-content">
     <header className="hub-header"><div><p className="hub-eyebrow">Tokn</p><h1>This machine</h1><p role="status">Opening this machine…</p></div></header>

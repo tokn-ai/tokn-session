@@ -44,7 +44,8 @@ conversation. Restart interrupts any active turn. Save launch profiles in
 
 Use `tokn-session runtime --ssh <alias> list` for a remote machine. The same
 SSH option works with start, connect, stop, detach and restart. Tokn starts or
-reuses the remote service. See [SSH connections](../../docs/ssh-connections.md).
+reuses the remote service. OpenSSH shows interactive login prompts in the
+terminal. See [SSH connections](../../docs/ssh-connections.md).
 
 Codex uses the local executable without requiring an executor configuration:
 

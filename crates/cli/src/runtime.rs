@@ -88,7 +88,7 @@ impl RuntimeCommand {
       .map_err(|error| error.to_string())?;
     runtime.block_on(async move {
       let client = match self.alias {
-        Some(alias) => RuntimeClient::Ssh(SshViewer::connect(&alias).await?),
+        Some(alias) => RuntimeClient::Ssh(SshViewer::connect_terminal(&alias).await?),
         None => {
           let endpoint = runtime_control::read()?.ok_or("Open Tokn Desktop to manage runtimes from the CLI")?;
           RuntimeClient::Local(LocalRuntimeClient::new(endpoint)?)

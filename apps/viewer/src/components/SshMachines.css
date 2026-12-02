@@ -33,3 +33,18 @@
 .ssh-machines__list li:last-child { padding-bottom: 0; }
 
 .ssh-connection-title { overflow-wrap: anywhere; }
+
+.ssh-login-prompt {
+  display: grid;
+  gap: 12px;
+  max-width: 560px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px 20px;
+}
+
+.ssh-login-prompt label,
+.ssh-login-prompt p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.ssh-login-prompt input { width: 100%; min-width: 0; }
+.ssh-login-prompt__actions { display: flex; flex-wrap: wrap; gap: 8px; }

@@ -1,5 +1,5 @@
 import { StrictMode } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DesktopWorkspace } from "./DesktopWorkspace";
 import { initializeLocalViewer } from "../lib/tauri";
@@ -124,6 +124,87 @@ it("waits for native SSH events before remembering the new machine", async () =>
   ready();
   expect(await screen.findByText("Remote sessions opened on build-box")).toBeInTheDocument();
   expect(readMachinePreferences().selected_machine).toEqual({ kind: "ssh", alias: "build-box" });
+});
+
+it("answers sequential SSH challenges and clears each response before sending it", async () => {
+  let prompt_event!: (event: { payload: unknown }) => void;
+  let finish_open!: () => void;
+  let finish_password!: () => void;
+  vi.mocked(listenHost).mockImplementationOnce(async (event, handler, scope) => {
+    expect(event).toBe("ssh-viewer-prompt");
+    expect(scope).toBe("current_window");
+    prompt_event = handler as typeof prompt_event;
+    return vi.fn<() => void>();
+  });
+  vi.mocked(invoke).mockImplementation((command, payload) => {
+    if (command === "ssh_viewer_supported") return Promise.resolve(true);
+    if (command === "ssh_viewer_open") return new Promise((resolve) => { finish_open = () => resolve(undefined); });
+    if (command === "ssh_viewer_answer" && payload?.prompt_id === "password") {
+      return new Promise((resolve) => { finish_password = () => resolve(undefined); });
+    }
+    return Promise.resolve(undefined);
+  });
+  render(<DesktopWorkspace />);
+  fireEvent.click(await screen.findByRole("button", { name: "Add SSH machine" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "SSH alias" }), { target: { value: "build-box" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  await waitFor(() => expect(finish_open).toBeDefined());
+  const connection_id = vi.mocked(invoke).mock.calls.find(([command]) => command === "ssh_viewer_open")?.[1]?.connection_id;
+  act(() => prompt_event({ payload: { connection_id, prompt_id: "password", kind: "input", text: "Password:" } }));
+  const password = screen.getByLabelText("Password:");
+  expect(password).toHaveAttribute("type", "password");
+  expect(password).toHaveFocus();
+  fireEvent.change(password, { target: { value: "fixture-password" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect(password).toHaveValue("");
+  expect(invoke).toHaveBeenCalledWith("ssh_viewer_answer", { connection_id, prompt_id: "password", answer: "fixture-password" });
+  expect(readMachinePreferences().selected_machine).toBeNull();
+
+  // OpenSSH can deliver the next question before the first IPC answer returns.
+  act(() => prompt_event({ payload: { connection_id, prompt_id: "code", kind: "input", text: "Verification code:" } }));
+  await act(async () => finish_password());
+  const code = screen.getByLabelText("Verification code:");
+  expect(code).toHaveFocus();
+  expect(code).toHaveValue("");
+  fireEvent.change(code, { target: { value: "012345" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect(invoke).toHaveBeenCalledWith("ssh_viewer_answer", { connection_id, prompt_id: "code", answer: "012345" });
+  act(() => prompt_event({ payload: { connection_id, prompt_id: "confirm", kind: "confirm", text: "Use this security key?" } }));
+  expect(screen.getByRole("form", { name: "SSH sign-in" })).toHaveAccessibleDescription("Use this security key?");
+  expect(screen.getByRole("button", { name: "Decline" })).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  expect(invoke).toHaveBeenCalledWith("ssh_viewer_answer", { connection_id, prompt_id: "confirm", answer: "yes" });
+  await act(async () => finish_open());
+  expect(await screen.findByText("Remote sessions opened on build-box")).toBeInTheDocument();
+  expect(readMachinePreferences().selected_machine).toEqual({ kind: "ssh", alias: "build-box" });
+  expect(JSON.stringify(localStorage)).not.toMatch(/fixture-password|012345/);
+});
+
+it("cancels the pending SSH login without sending an unfinished response", async () => {
+  let prompt_event!: (event: { payload: unknown }) => void;
+  let finish_open!: () => void;
+  vi.mocked(listenHost).mockImplementationOnce(async (_event, handler) => {
+    prompt_event = handler as typeof prompt_event;
+    return vi.fn<() => void>();
+  });
+  vi.mocked(invoke).mockImplementation((command) => {
+    if (command === "ssh_viewer_supported") return Promise.resolve(true);
+    if (command === "ssh_viewer_open") return new Promise((resolve) => { finish_open = () => resolve(undefined); });
+    return Promise.resolve(undefined);
+  });
+  rememberMachine(readMachinePreferences(), { kind: "ssh", alias: "build-box" });
+  render(<DesktopWorkspace />);
+  await waitFor(() => expect(finish_open).toBeDefined());
+  const connection_id = vi.mocked(invoke).mock.calls.find(([command]) => command === "ssh_viewer_open")?.[1]?.connection_id;
+  const prompt = { connection_id, prompt_id: "password", kind: "input", text: "Password:" };
+  act(() => prompt_event({ payload: prompt }));
+  fireEvent.change(screen.getByLabelText("Password:"), { target: { value: "unfinished" } });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.getByRole("heading", { name: "Machines" })).toBeInTheDocument();
+  await act(async () => { prompt_event({ payload: { ...prompt, prompt_id: "late" } }); finish_open(); });
+  expect(screen.queryByLabelText("Password:")).not.toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledWith("ssh_viewer_close", { connection_id });
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "ssh_viewer_answer")).toBe(false);
 });
 
 it("keeps the picker available on a desktop without native SSH support", async () => {
