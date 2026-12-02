@@ -111,12 +111,36 @@ impl Inner {
     }
   }
 
-  async fn reconcile_interactions(&self, session: &str) -> Result<(), InteractionError> {
+  async fn reconcile_interactions(&self, session: &str) -> Result<Snapshot, InteractionError> {
     let cutoff = self.interactions.lock().unwrap().revision;
     let snapshot = self.snapshot(session).await?;
-    if let Some(pending) = snapshot.runtime.pending_request_ids {
-      let retired = self.interactions.lock().unwrap().reconcile(session, &pending, cutoff);
+    if let Some(pending) = &snapshot.runtime.pending_request_ids {
+      let retired = self.interactions.lock().unwrap().reconcile(session, pending, cutoff);
       self.publish_retired(retired);
+    }
+    Ok(snapshot)
+  }
+
+  /// Editing must also respect waits owned by another native client which
+  /// appear in the snapshot but have no callback envelope on this connection.
+  pub(super) async fn check_edit_ready(&self, session: &str) -> Result<(), InteractionError> {
+    let snapshot = self.reconcile_interactions(session).await?;
+    if !matches!(
+      self.session_state(&snapshot).status,
+      ExecutionState::Idle | ExecutionState::Stopped
+    ) {
+      return Err(InteractionError::new(
+        ErrorKind::Conflict,
+        "Wait for the current ZCode turn to finish before editing",
+      ));
+    }
+    if snapshot.runtime.pending_request_ids.is_some_and(|ids| !ids.is_empty())
+      || !self.interactions.lock().unwrap().list(session).is_empty()
+    {
+      return Err(InteractionError::new(
+        ErrorKind::Conflict,
+        "Resolve the pending ZCode interactions before editing",
+      ));
     }
     Ok(())
   }

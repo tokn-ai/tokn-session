@@ -20,7 +20,8 @@ Historical generated images now accept durable `fileId` references without
 inventing a local path. Canonical/legacy fanout deduplicates identical references
 while retaining changed files and newly observed paths. `humanCommand` uses the
 [desktop's native review dialog](viewer-rpc-runtimes.md#profiles-and-storage) on
-managed Codex runtimes. Unknown command-approval kinds still reject.
+daemon-managed Codex runtimes. A dedicated local connection binds the native
+review to its pending request. Unknown command-approval kinds still reject.
 
 Affected crates: `codex`, `codex-protocol`, `codex-adapter`, and `viewer-core`,
 plus the desktop Viewer. Existing app-server sends, questions, turn controls,

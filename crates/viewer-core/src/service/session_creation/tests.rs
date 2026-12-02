@@ -932,7 +932,7 @@ async fn all_provider_options_share_typed_plans_without_launching_agents() {
     assert!(entry.runtimes.is_empty());
   }
   assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
-  assert!(service.sessions.managed.list_workers().is_empty());
+  assert!(service.session_workers().is_empty());
   service.sessions.shutdown().await;
 }
 

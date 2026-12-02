@@ -30,7 +30,7 @@ impl ViewerRelay {
       ownership: if external {
         RuntimeOwnership::External
       } else {
-        RuntimeOwnership::Viewer
+        self.owner
       },
       status: if self.closed.load(Ordering::Acquire) {
         "stopped".into()
@@ -54,9 +54,9 @@ impl ViewerRelay {
         if external {
           "Configured external session source"
         } else if embedded {
-          "Session snapshots run inside the viewer; provider adapters share this reader"
+          "Provider adapters share an in-process session reader"
         } else {
-          "Bundled Relay subprocess owned by the viewer"
+          "Bundled Relay subprocess"
         }
         .into(),
       ),

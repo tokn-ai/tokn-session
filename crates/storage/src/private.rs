@@ -146,11 +146,16 @@ pub(crate) fn private_directory(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn acquire_lock(path: &Path) -> Result<File, String> {
+  try_acquire_lock(path)?.ok_or_else(|| "Storage is in use; stop the owning process and retry".into())
+}
+
+pub(crate) fn try_acquire_lock(path: &Path) -> Result<Option<File>, String> {
   let file = open_private(path, true)?.ok_or("Could not create storage lock")?;
-  file
-    .try_lock()
-    .map_err(|error| format!("Storage is in use; stop the owning process and retry: {error}"))?;
-  Ok(file)
+  match file.try_lock() {
+    Ok(()) => Ok(Some(file)),
+    Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+    Err(error) => Err(error.to_string()),
+  }
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {

@@ -28,7 +28,9 @@ tokn-session steer --source codex --endpoint unix:///path/to/codex.sock <session
 tokn-session edit --source zcode <session-id-or-path> "Use a local fixture"
 ```
 
-Both actions talk directly to their native runtime. Steering connects to the
+Both actions use an existing daemon binding when available. A daemon-managed edit
+returns after native acceptance and its replacement turn can continue with the
+CLI closed. For a standalone session, steering connects directly to the
 Codex App Server that owns the active turn. Use `--endpoint` on `steer` or
 `resume`, or set `TOKN_SESSION_CODEX_ENDPOINT`. Edit launches a project-scoped
 ZCode app server and verifies the saved session before invoking its native
@@ -44,12 +46,16 @@ copies. Each copy is marked **Bundled**, **Managed**, or **External**.
 `tools remove <tool>` act on the copy installed by Tokn.
 See [Host tools](../tools/README.md) for discovery order and additional tools.
 
-With Tokn Desktop open, the CLI and **Settings → Agent runtimes** control
-the same agent processes and connections. This works with hosting off.
+The CLI and **Settings → Agent runtimes** connect to the same per-user daemon.
+The first local runtime command starts it automatically. Closing either client
+keeps managed agents running. Use `tokn-session daemon` to run the host in
+the foreground and `tokn-session daemon stop` to shut it down and reap its
+managed processes.
 
 ```sh
 tokn-session runtime list
 tokn-session runtime list --json
+tokn-session runtime status <instance-id>
 tokn-session runtime start <profile-id-or-name>
 tokn-session runtime connect <profile-id-or-name>
 tokn-session runtime stop <instance-id>
@@ -58,7 +64,9 @@ tokn-session runtime restart <pi-worker-instance-id>
 ```
 
 Use the instance ID from `runtime list` to target a live runtime or Pi worker.
-`stop` closes a process owned by the desktop. `detach` closes its connection
+On the local daemon, `status` prints its bound sessions, current execution state
+and pending interactions as JSON. An unavailable baseline is reported as null.
+`stop` closes a process owned by the daemon. `detach` closes its connection
 to an external server. `restart` replaces a live Pi worker and resumes its
 conversation. Restart interrupts any active turn. Save launch profiles in
 **Agent runtimes**.

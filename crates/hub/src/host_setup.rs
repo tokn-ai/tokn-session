@@ -142,6 +142,7 @@ pub fn prepare_host(options: HostOptions) -> Result<PreparedHost, String> {
     key_file: key_file.clone(),
     name: profile.name.clone(),
     local_token: options.viewer_token,
+    viewer_dispatch: None,
     allow_control: profile.allow_control,
     insecure_loopback: profile.insecure_loopback,
     ice_servers: profile.ice_servers.clone(),

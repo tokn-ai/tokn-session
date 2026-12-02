@@ -8,12 +8,12 @@ pub(super) fn show(
   app: &AppHandle,
   parent: WebviewWindow,
   body: String,
-  approval: Approval,
+  cancellation: CancellationToken,
   slot: ReviewSlots,
   reply: oneshot::Sender<Decision>,
 ) {
   let _ = app.run_on_main_thread(move || {
-    if !still_available(&parent, &approval) || parent.is_focused().ok() != Some(true) {
+    if !still_available(&parent, &cancellation) || parent.is_focused().ok() != Some(true) {
       let _ = reply.send(Decision::Decline);
       return;
     }
@@ -37,11 +37,11 @@ pub(super) fn show(
     dialog.set_default_response(gtk::ResponseType::Reject);
     let completion = Rc::new(RefCell::new(Some((reply, slot))));
     let responded = completion.clone();
-    let mut cancellation = approval.cancellation.clone();
+    let retirement = cancellation.clone();
     let (closed, mut closing) = tokio::sync::watch::channel(false);
     let closed_response = closed.clone();
     dialog.connect_response(move |dialog, response| {
-      let decision = if still_available(&parent, &approval) {
+      let decision = if still_available(&parent, &cancellation) {
         gtk_result(response)
       } else {
         Decision::Decline
@@ -66,7 +66,7 @@ pub(super) fn show(
     glib::MainContext::default().spawn_local(async move {
       tokio::select! {
         biased;
-        _ = cancellation.cancelled() => {
+        _ = retirement.cancelled() => {
           if !*closing.borrow() {
             if let Some(dialog) = weak.upgrade() { dialog.response(gtk::ResponseType::Reject); }
           }

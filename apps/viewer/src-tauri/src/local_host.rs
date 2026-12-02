@@ -1,7 +1,6 @@
 //! App-owned hosting reuses local trust, never installs a background service.
 use crate::local_viewer::LocalViewer;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{
   future::Future,
@@ -29,6 +28,79 @@ use zeroize::Zeroize;
 
 const HOST_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_HANDOFF_POLL: Duration = Duration::from_millis(100);
+
+/// A connector holds a credential for one hosted endpoint. A skipped Desktop
+/// event can reconnect to the same daemon, but replacing the daemon retires it.
+async fn wait_for_daemon_exit(
+  clients: &mut tokio::sync::watch::Receiver<Option<tokn_session_daemon::DaemonClient>>,
+  expected: &tokn_session_daemon::DaemonClient,
+) {
+  loop {
+    let current = clients.borrow_and_update().clone();
+    if let Some(current) = current {
+      if !current.same_instance(expected) || clients.changed().await.is_err() {
+        return;
+      }
+    } else {
+      if !matches!(tokn_session_daemon::discover().await, Ok(Some(current)) if current.same_instance(expected)) {
+        return;
+      }
+      tokio::select! {
+        result = clients.changed() => if result.is_err() { return; },
+        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+      }
+    }
+  }
+}
+
+async fn configure_hosted_endpoint(
+  config: &mut connector::ConnectorConfig,
+  client: &tokn_session_daemon::DaemonClient,
+) -> Result<(), String> {
+  let endpoint = client.hosted_client().await?;
+  config.local_url = url::Url::parse(&format!("http://127.0.0.1:{}", endpoint.port())).map_err(|e| e.to_string())?;
+  config.local_token = None;
+  config.viewer_dispatch = Some(Arc::new(move |method, path, body| {
+    let endpoint = endpoint.clone();
+    Box::pin(async move { endpoint.request(method, &path, body).await })
+  }));
+  Ok(())
+}
+
+async fn host_through_daemon(
+  mut config: connector::ConnectorConfig,
+  lease: HostLease,
+  mut client: tokn_session_daemon::DaemonClient,
+  mut clients: tokio::sync::watch::Receiver<Option<tokn_session_daemon::DaemonClient>>,
+  shutdown: CancellationToken,
+  status: connector::StatusSink,
+) -> Result<(), String> {
+  loop {
+    let instance = shutdown.child_token();
+    let connector = connector::run_owned(config.clone(), instance.clone(), &lease, Some(status.clone()));
+    tokio::pin!(connector);
+    tokio::select! {
+      result = &mut connector => return result,
+      _ = wait_for_daemon_exit(&mut clients, &client) => {
+        instance.cancel();
+        connector.await?;
+      }
+    }
+    status(ConnectorStatus::Reconnecting {
+      error: "Waiting for the local daemon to return".into(),
+    });
+    tokio::select! {
+      biased;
+      _ = shutdown.cancelled() => return Ok(()),
+      result = async {
+        let next = clients.wait_for(|candidate| candidate.is_some())
+          .await.map_err(|_| "Local Viewer disconnected")?.clone().ok_or("Local Viewer disconnected")?;
+        configure_hosted_endpoint(&mut config, &next).await?;
+        Ok::<_, String>(next)
+      } => client = result?,
+    }
+  }
+}
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -328,11 +400,7 @@ impl LocalHost {
     if cancellation.is_cancelled() {
       return Err("Hosting setup canceled".into());
     }
-    let mut random = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut random);
-    let token = STANDARD.encode(random);
     let path = state_dir.clone();
-    let config_token = token.clone();
     let configured_hub = hub.clone();
     let insecure_loopback = hub.scheme() == "http";
     let prepared = tokio::task::spawn_blocking(move || {
@@ -343,7 +411,7 @@ impl LocalHost {
         passkey_origin: None,
         state_dir: path,
         totp_secret_file: None,
-        viewer_token: Some(config_token),
+        viewer_token: None,
         allow_control: Some(request.allow_control),
         insecure_loopback,
         ice_servers: None,
@@ -391,18 +459,14 @@ impl LocalHost {
       return Err("Hosting setup canceled".into());
     }
     let (account_username, machine_name) = tokn_hub_client_core::address::parse_machine_address(&machine_address)?;
-    let (service, events) = app.state::<LocalViewer>().api(&app).await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-      .await
-      .map_err(|error| error.to_string())?;
-    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let local = app.state::<LocalViewer>();
+    let client = local.service(&app).await?;
+    let clients = local.clients()?;
+    let mut config = prepared.config;
+    configure_hosted_endpoint(&mut config, &client).await?;
     if cancellation.is_cancelled() {
       return Err("Hosting setup canceled".into());
     }
-    let mut config = prepared.config;
-    // The persisted CLI target stays intact. The app serves its own existing
-    // reader on an ephemeral, token-protected loopback port only while hosting.
-    config.local_url = url::Url::parse(&format!("http://{address}")).map_err(|e| e.to_string())?;
     let status = HostStatus {
       phase: HostPhase::Connecting,
       hub_url: config.hub_url.origin().ascii_serialization(),
@@ -420,7 +484,6 @@ impl LocalHost {
     };
     publish(&app, &self.status, status);
     let shutdown = CancellationToken::new();
-    let router = tokn_viewer_api::router(service, events, Some(token), Vec::new(), shutdown.clone());
     let callback_app = app.clone();
     let callback_state = self.status.clone();
     let callback_shutdown = shutdown.clone();
@@ -450,12 +513,7 @@ impl LocalHost {
     let task_app = app.clone();
     let task_connection = connection.clone();
     let task = tokio::spawn(async move {
-      let stop = task_shutdown.clone();
-      let api = axum::serve(listener, router).with_graceful_shutdown(async move { stop.cancelled().await });
-      let result = tokio::select! {
-        result = api => result.map_err(|e| e.to_string()),
-        result = connector::run_owned(config, task_shutdown.clone(), lease, Some(sink)) => result,
-      };
+      let result = host_through_daemon(config, lease, client, clients, task_shutdown.clone(), sink).await;
       let stopped = task_shutdown.is_cancelled();
       task_shutdown.cancel();
       if !stopped {
@@ -865,7 +923,7 @@ fn hosting_runtime(status: HostStatus, owned: Option<&RunningHost>) -> RuntimeIn
     endpoint: crate::runtime_management::public_endpoint(&status.hub_url),
     detail: Some(
       if owned.is_some() {
-        "Viewer-owned API and connector; stops when the viewer quits"
+        "The Desktop Hub connector stops when you quit the app"
       } else if external {
         "Hosting is owned outside this viewer"
       } else {

@@ -20,6 +20,14 @@ pub fn acquire_private_lock(path: &Path) -> Result<std::fs::File, String> {
   private::acquire_lock(path)
 }
 
+/// Nonblocking variant for callers coordinating a shared bootstrap. Contention
+/// is expected; unsafe paths and I/O failures still propagate to the caller.
+pub fn try_acquire_private_lock(path: &Path) -> Result<Option<std::fs::File>, String> {
+  let parent = path.parent().ok_or("Private lock needs a parent directory")?;
+  private::private_directory(parent)?;
+  private::try_acquire_lock(path)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionPaths {
   home: PathBuf,

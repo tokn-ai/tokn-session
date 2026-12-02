@@ -525,9 +525,14 @@ async fn forward_device(
         .map_err(|_| "Could not encode input status")?,
     ));
   }
+  let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "Invalid request method")?;
+  if let Some(dispatch) = &config.viewer_dispatch {
+    return tokio::time::timeout(super::LOCAL_READ_TIMEOUT, dispatch(method, path.into(), body))
+      .await
+      .map_err(|_| "Local API request timed out; delivery may be uncertain")?;
+  }
   let mut url = config.local_url.clone();
   url.set_path(path);
-  let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "Invalid request method")?;
   let mut request = client
     .request(method, url)
     .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -562,6 +567,7 @@ mod tests {
       key_file: directory.join("host-enrollment.key"),
       name: "Workstation".into(),
       local_token: None,
+      viewer_dispatch: None,
       allow_control: false,
       insecure_loopback: false,
       ice_servers: Vec::new(),
@@ -664,6 +670,55 @@ mod tests {
     };
     assert_eq!(stream_id, id);
     *frame
+  }
+
+  #[tokio::test]
+  async fn managed_viewer_verification_failure_cannot_fall_back_to_plain_http() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = paired_host(directory.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.local_url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+    let (sent, mut received) = mpsc::channel(1);
+    config.viewer_dispatch = Some(Arc::new(move |method, path, body| {
+      sent.try_send((method, path, body)).unwrap();
+      Box::pin(async { Err("Hosted endpoint identity changed".into()) })
+    }));
+    let client = reqwest::Client::new();
+    let path = "/api/v1/submit_session_input";
+    let body = br#"{"text":"local viewer input"}"#;
+    config.allow_control = false;
+    assert!(
+      forward_device(&config, &client, "POST", path, body.to_vec())
+        .await
+        .is_err()
+    );
+    assert!(received.try_recv().is_err());
+    config.allow_control = true;
+    assert!(
+      forward_device(&config, &client, "POST", "/api/v1/get_hosted_endpoint", Vec::new())
+        .await
+        .is_err()
+    );
+    assert!(received.try_recv().is_err());
+    assert_eq!(
+      tokio::time::timeout(
+        Duration::from_secs(2),
+        forward_device(&config, &client, "POST", path, body.to_vec())
+      )
+      .await
+      .expect("The connector must stop after failed verification")
+      .unwrap_err(),
+      "Hosted endpoint identity changed"
+    );
+    assert_eq!(
+      received.try_recv().unwrap(),
+      (reqwest::Method::POST, path.into(), body.to_vec())
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(30), listener.accept())
+        .await
+        .is_err()
+    );
   }
 
   #[tokio::test]

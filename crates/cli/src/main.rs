@@ -9,6 +9,7 @@ use tokn_session_client::{AgentClient, AppendAction, AppendSessionRequest, Creat
 use tokn_session_render::{render_pretty, render_session_jsonl, render_session_list, render_session_tree};
 
 fn main() {
+  tokn_session_daemon::run_relay_child_if_requested();
   if let Err(err) = run() {
     eprintln!("error: {err}");
     std::process::exit(1);
@@ -19,6 +20,14 @@ fn run() -> Result<(), String> {
   let cli = args::parse(std::env::args().skip(1).collect())?;
 
   match cli.command {
+    Command::Daemon { stop } => {
+      let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+      if stop {
+        runtime.block_on(tokn_session_daemon::stop())
+      } else {
+        runtime.block_on(tokn_session_daemon::serve())
+      }
+    }
     Command::Runtime(command) => command.run(),
     Command::Tools(command) => command.run(),
     Command::Help => {

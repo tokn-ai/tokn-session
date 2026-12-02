@@ -61,8 +61,13 @@ cargo run -p tokn-session-cli -- create --source zcode --executor zcode "Summari
 cargo run -p tokn-session-cli -- list --source workbuddy --limit 5
 ```
 
-Supply the endpoint of the Codex App Server that owns the active turn. ZCode
-editing starts a native app-server for the selected saved session.
+Desktop and `tokn-session runtime` share an on-demand per-user daemon. Managed
+agents keep running when a client exits. Use `tokn-session runtime list` to find
+an instance, `tokn-session runtime status <instance-id>` to inspect its sessions,
+and `tokn-session daemon stop` to shut down the local host.
+
+Steer and Edit reuse a daemon-bound session. For standalone control, specify
+the owning Codex App Server endpoint or edit the verified saved ZCode session.
 
 ```sh
 tokn-session steer --source codex --endpoint unix:///path/to/codex.sock <session-id> "Focus on the failing test"

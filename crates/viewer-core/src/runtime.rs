@@ -298,7 +298,7 @@ impl ViewerRuntime {
     let mut managed_changes = service.sessions.managed.subscribe();
     let managed_service = service.clone();
     let managed_events = events.clone();
-    let mut session_workers = service.sessions.managed.list_workers();
+    let mut session_workers = service.session_workers();
     tasks.push(tokio::spawn(async move {
       loop {
         let snapshot = match managed_changes.recv().await {
@@ -306,7 +306,7 @@ impl ViewerRuntime {
           Err(broadcast::error::RecvError::Lagged(_)) => None,
           Err(_) => return,
         };
-        let current_workers = managed_service.sessions.managed.list_workers();
+        let current_workers = managed_service.session_workers();
         if current_workers != session_workers {
           session_workers = current_workers;
           let _ = emit(&managed_events, "rpc-session-workers-changed", serde_json::json!({}));

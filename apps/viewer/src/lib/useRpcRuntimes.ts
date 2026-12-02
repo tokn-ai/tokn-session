@@ -1,3 +1,4 @@
+import { canRestartRuntime } from "./types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useActionNotification } from "../components/ActionNotifications";
 import { createUuid } from "./id";
@@ -173,7 +174,7 @@ export function useRpcRuntimes(active: boolean, connected: boolean) {
     });
   }
   async function restartWorker(worker: RuntimeInfo) {
-    if (!active || !connected || pending.current || !worker.can_restart || worker.ownership !== "viewer") return;
+    if (!active || !connected || pending.current || !canRestartRuntime(worker)) return;
     await mutate(`restart-worker:${worker.runtime_id}`, async () => {
       setWorkerRestartError(null);
       try {

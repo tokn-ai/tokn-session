@@ -68,8 +68,7 @@ impl PrivateViewerHost {
       Some(self.endpoint.instance_id.clone()),
     );
     self.owner.publish(&self.endpoint)?;
-    let result = axum::serve(listener, router)
-      .with_graceful_shutdown(shutdown.cancelled_owned())
+    let result = super::serve_loopback(listener, router, shutdown)
       .await
       .map_err(|error| format!("Private viewer API stopped ({error})"));
     self.owner.withdraw();

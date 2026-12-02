@@ -3,7 +3,7 @@ use tokn_viewer_core::runtimes::{RuntimeInventory, RuntimeRestartRequest, Runtim
 
 #[tauri::command]
 pub async fn list_viewer_runtimes(app: AppHandle) -> Result<RuntimeInventory, String> {
-  Ok(crate::runtime_management::inventory(&app).await)
+  crate::runtime_management::inventory(&app).await
 }
 
 #[tauri::command]

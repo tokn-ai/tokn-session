@@ -62,6 +62,10 @@ fn ssh_runtime_help_and_invalid_destinations_do_not_connect() {
     run(&["runtime", "--ssh", "-oProxyCommand=invalid", "list"]),
     "Enter an SSH alias",
   );
+  assert_error(
+    run(&["runtime", "--ssh", "test-host", "status", "instance"]),
+    "Instance status is available on the local daemon",
+  );
 }
 
 #[test]

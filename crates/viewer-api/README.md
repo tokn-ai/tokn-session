@@ -25,7 +25,9 @@ On Unix, Tokn's SSH client can provision `tokn-viewer-api` from its own release.
 the service. `tokn-viewer-api ssh-bootstrap` reuses the default workspace's
 registered supervisor or starts it with an authenticated loopback API. Clients
 check the running supervisor's protocol before sending viewer commands. The
-supervisor lives independently of the SSH connection. Host policies that
+supervisor lives independently of the SSH connection. When Desktop or the CLI
+has already started the per-user daemon, SSH uses that daemon's supervisor.
+Host policies that
 terminate user processes at logout can still stop it.
 
 The default-index HTTP server registers the same supervisor for SSH access.

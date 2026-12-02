@@ -172,7 +172,7 @@ impl SessionSupervisor {
     self.coordinator.gate(&format!("creation:{request_id}")).await
   }
 
-  async fn gate(&self, target: &VerifiedSession) -> OwnedMutexGuard<()> {
+  pub(crate) async fn gate(&self, target: &VerifiedSession) -> OwnedMutexGuard<()> {
     self.coordinator.gate(&target.identity()).await
   }
 

@@ -25,9 +25,9 @@ pub fn public_endpoint(value: &str) -> Option<String> {
   matches!(url.scheme(), "http" | "https" | "ws" | "wss").then(|| url.origin().ascii_serialization())
 }
 
-pub async fn inventory(app: &AppHandle) -> RuntimeInventory {
-  let mut runtimes = match app.state::<crate::local_viewer::LocalViewer>().existing() {
-    Some(service) => service.list_runtimes().await,
+pub async fn inventory(app: &AppHandle) -> Result<RuntimeInventory, String> {
+  let mut runtimes = match app.state::<crate::local_viewer::LocalViewer>().existing().await? {
+    Some(client) => client.call("list_reader_runtimes", serde_json::json!({})).await?,
     None => vec![uninitialized_reader()],
   };
   runtimes.extend(app.state::<crate::local_host::LocalHost>().runtime_inventory().await);
@@ -64,7 +64,7 @@ pub async fn inventory(app: &AppHandle) -> RuntimeInventory {
       restart_disabled_reason: Some("Remote processes are not owned by this viewer".into()),
     });
   }
-  RuntimeInventory { version: 1, runtimes }
+  Ok(RuntimeInventory { version: 1, runtimes })
 }
 
 fn uninitialized_reader() -> RuntimeInfo {
@@ -74,7 +74,7 @@ fn uninitialized_reader() -> RuntimeInfo {
     name: "Session reader / Relay".into(),
     kind: RuntimeKind::Reader,
     execution_kind: RuntimeExecutionKind::Embedded,
-    ownership: RuntimeOwnership::Viewer,
+    ownership: RuntimeOwnership::Daemon,
     status: "stopped".into(),
     pid: None,
     started_at_ms: None,
@@ -83,7 +83,7 @@ fn uninitialized_reader() -> RuntimeInfo {
     project_id: None,
     working_directory: None,
     endpoint: None,
-    detail: Some("Local session services have not been initialized".into()),
+    detail: Some("The local daemon is stopped".into()),
     last_error: None,
     can_restart: false,
     restart_disabled_reason: Some("Open the local machine to start its session reader".into()),
@@ -103,9 +103,16 @@ pub async fn restart(app: AppHandle, request: RuntimeRestartRequest) -> RestartR
           .restart(action_app.clone(), &action_request.expected_instance_id)
           .await
       } else if action_request.runtime_id == "reader" {
-        match action_app.state::<crate::local_viewer::LocalViewer>().existing() {
-          Some(service) => service.restart_runtime(action_request).await,
-          None => Err("Local session services have not been initialized".into()),
+        match action_app
+          .state::<crate::local_viewer::LocalViewer>()
+          .existing()
+          .await?
+        {
+          Some(client) => client
+            .invoke("restart_reader_runtime", serde_json::json!({"request":action_request}))
+            .await
+            .map(|_| ()),
+          None => Err("The local daemon is stopped".into()),
         }
       } else {
         Err("This runtime cannot be restarted by the viewer".into())

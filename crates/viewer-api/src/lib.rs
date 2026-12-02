@@ -21,9 +21,34 @@ use tower_http::{
   services::{ServeDir, ServeFile},
 };
 
+pub mod daemon;
 pub mod runtime_control;
 mod shared;
 pub mod ssh_host;
+
+/// Serve a supervisor's loopback listener, giving open requests a bounded
+/// drain before releasing the native processes and publication leases.
+pub async fn serve_loopback(
+  listener: tokio::net::TcpListener,
+  router: Router,
+  shutdown: CancellationToken,
+) -> Result<(), String> {
+  use std::{future::IntoFuture, time::Duration};
+
+  let server = axum::serve(listener, router)
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+    .into_future();
+  tokio::pin!(server);
+  tokio::select! {
+    result = &mut server => result.map_err(|error| error.to_string()),
+    _ = shutdown.cancelled() => {
+      match tokio::time::timeout(Duration::from_secs(5), server).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Ok(()),
+      }
+    }
+  }
+}
 
 #[derive(Clone)]
 struct ApiState {
@@ -142,11 +167,31 @@ async fn command(
   Path(command): Path<String>,
   Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+  serve_command(state, command, payload, Audience::Hosted).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Audience {
+  Local,
+  Hosted,
+}
+
+async fn serve_command(
+  state: ApiState,
+  command: String,
+  payload: Value,
+  audience: Audience,
+) -> Result<Json<Value>, ApiError> {
   let permit = state
     .requests
     .clone()
     .try_acquire_owned()
     .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "Viewer is busy; retry shortly"))?;
+  if audience == Audience::Local
+    && let Some(result) = daemon::local_command(&state, &command, &payload).await
+  {
+    return result.map(Json);
+  }
   if let Some(command) = runtime_control::RuntimeControlCommand::parse(&command) {
     let _permit = permit;
     return command
@@ -157,132 +202,62 @@ async fn command(
   }
   // Live input uses bounded async sockets. Target validation is shared with
   // desktop in viewer-core; dropping this HTTP request never resends input.
-  if matches!(
-    command.as_str(),
-    "get_session_input_status"
-      | "submit_session_input"
-      | "get_session_question_status"
-      | "submit_session_question_answers"
-      | "upload_image_chunk"
-      | "get_session_model_status"
-      | "list_session_models"
-      | "get_session_control"
-      | "list_session_interactions"
-      | "respond_session_interaction"
-      | "set_session_control"
-      | "cancel_session_turn"
-      | "validate_rpc_runtime_profile"
-      | "save_rpc_runtime_profile"
-      | "delete_rpc_runtime_profile"
-  ) {
-    let _permit = permit;
-    let request = payload.get("request").cloned().unwrap_or_else(|| json!({}));
-    macro_rules! rpc_call {
-      ($method:ident) => {{
-        let request =
-          serde_json::from_value(request).map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid runtime request"))?;
-        serde_json::to_value(
-          state
-            .service
-            .$method(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }};
-    }
-    let response = match command.as_str() {
-      "get_session_control" => rpc_call!(get_session_control),
-      "list_session_interactions" => rpc_call!(list_session_interactions),
-      "respond_session_interaction" => rpc_call!(respond_session_interaction),
-      "set_session_control" => rpc_call!(set_session_control),
-      "cancel_session_turn" => rpc_call!(cancel_session_turn),
-      "validate_rpc_runtime_profile" => rpc_call!(validate_rpc_runtime_profile),
-      "save_rpc_runtime_profile" => rpc_call!(save_rpc_runtime_profile),
-      "delete_rpc_runtime_profile" => rpc_call!(delete_rpc_runtime_profile),
-      "get_session_model_status" => {
-        let request = serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-        serde_json::to_value(
-          state
-            .service
-            .get_session_model_status(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }
-      "list_session_models" => {
-        let request = serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-        serde_json::to_value(
-          state
-            .service
-            .list_session_models(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }
-      "get_session_input_status" => {
-        let request = serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-        serde_json::to_value(
-          state
-            .service
-            .get_session_input_status(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }
-      "upload_image_chunk" => {
-        let request: tokn_viewer_core::images::UploadImageChunkRequest =
-          serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-        validate_remote_image_target(&request.target)?;
-        serde_json::to_value(
-          state
-            .service
-            .upload_image_chunk(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }
-      "get_session_question_status" => {
-        let request = serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-        serde_json::to_value(
-          state
-            .service
-            .get_session_question_status(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }
-      "submit_session_question_answers" => {
-        let request = serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-        serde_json::to_value(
-          state
-            .service
-            .submit_session_question_answers(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }
-      _ => {
-        let request = serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-        serde_json::to_value(
-          state
-            .service
-            .submit_session_input(request)
-            .await
-            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        )
-      }
-    };
-    return response
-      .map(Json)
-      .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Could not encode input response"));
+  let request = payload.get("request").cloned().unwrap_or_else(|| json!({}));
+  macro_rules! call {
+    ($method:ident) => {{
+      let request =
+        serde_json::from_value(request).map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid runtime request"))?;
+      serde_json::to_value(
+        state
+          .service
+          .$method(request)
+          .await
+          .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
+      )
+    }};
   }
-  // The permit lives with blocking work even when the HTTP caller disconnects.
-  tokio::task::spawn_blocking(move || {
-    let _permit = permit;
-    dispatch(&state.service, &command, payload).map(Json)
-  })
-  .await
-  .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Viewer request failed"))?
+  let response = match command.as_str() {
+    "get_session_control" => call!(get_session_control),
+    "list_session_interactions" => call!(list_session_interactions),
+    "respond_session_interaction" => call!(respond_session_interaction),
+    "set_session_control" => call!(set_session_control),
+    "cancel_session_turn" => call!(cancel_session_turn),
+    "validate_rpc_runtime_profile" => call!(validate_rpc_runtime_profile),
+    "save_rpc_runtime_profile" => call!(save_rpc_runtime_profile),
+    "delete_rpc_runtime_profile" => call!(delete_rpc_runtime_profile),
+    "get_session_model_status" => call!(get_session_model_status),
+    "list_session_models" => call!(list_session_models),
+    "get_session_input_status" => call!(get_session_input_status),
+    "get_session_question_status" => call!(get_session_question_status),
+    "submit_session_question_answers" => call!(submit_session_question_answers),
+    "submit_session_input" => call!(submit_session_input),
+    "upload_image_chunk" => {
+      let request: tokn_viewer_core::images::UploadImageChunkRequest =
+        serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
+      if audience == Audience::Hosted {
+        validate_remote_image_target(&request.target)?;
+      }
+      serde_json::to_value(
+        state
+          .service
+          .upload_image_chunk(request)
+          .await
+          .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
+      )
+    }
+    _ => {
+      // Blocking reads retain their admission permit if the HTTP caller disconnects.
+      return tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        dispatch(&state.service, &command, payload, audience).map(Json)
+      })
+      .await
+      .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Viewer request failed"))?;
+    }
+  };
+  response
+    .map(Json)
+    .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Could not encode input response"))
 }
 
 fn validate_remote_image_target(target: &tokn_viewer_core::images::ImageTarget) -> Result<(), ApiError> {
@@ -295,18 +270,20 @@ fn validate_remote_image_target(target: &tokn_viewer_core::images::ImageTarget) 
   }
 }
 
-fn dispatch(service: &ViewerService, command: &str, payload: Value) -> Result<Value, ApiError> {
+fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Audience) -> Result<Value, ApiError> {
   let request = payload.get("request").cloned().unwrap_or_else(|| json!({}));
-  if matches!(
-    command,
-    "list_session_children"
-      | "load_event_page"
-      | "inspect_session_event"
-      | "load_event_detail"
-      | "load_trajectory_event_page"
-      | "acknowledge_session_attention"
-      | "load_session_image"
-  ) {
+  if audience == Audience::Hosted
+    && matches!(
+      command,
+      "list_session_children"
+        | "load_event_page"
+        | "inspect_session_event"
+        | "load_event_detail"
+        | "load_trajectory_event_page"
+        | "acknowledge_session_attention"
+        | "load_session_image"
+    )
+  {
     let field = if command == "list_session_children" {
       "parent_session_key"
     } else {
@@ -341,6 +318,7 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value) -> Result<Va
   let result = match command {
     "list_sessions" => call!(list_sessions),
     "list_session_children" => call!(list_session_children),
+    "open_session_list" if audience == Audience::Local => call!(open_local_session_list),
     "open_session_list" => call!(open_session_list),
     "release_session_list" => call!(release_session_list),
     "load_event_page" => call!(load_event_page),
@@ -353,7 +331,9 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value) -> Result<Va
     "release_image_upload" => {
       let request: tokn_viewer_core::images::ReleaseImageUploadRequest =
         serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-      validate_remote_image_target(&request.target)?;
+      if audience == Audience::Hosted {
+        validate_remote_image_target(&request.target)?;
+      }
       serde_json::to_value(
         service
           .release_image_upload(request)
@@ -396,11 +376,22 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value) -> Result<Va
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
     ),
     "get_relay_status" => serde_json::to_value(service.relay.status()),
-    "get_machine_settings" => serde_json::to_value(
-      service
+    "get_machine_settings" => {
+      let mut settings = service
         .get_machine_settings()
-        .map_err(|e| error(StatusCode::FORBIDDEN, e))?,
-    ),
+        .map_err(|e| error(StatusCode::FORBIDDEN, e))?;
+      if audience == Audience::Local {
+        settings.reader.editable = true;
+        settings.reader.edit_reason = None;
+        settings.hosting.available = true;
+        settings.hosting.editable = true;
+        settings.hosting.reason = None;
+      }
+      serde_json::to_value(settings)
+    }
+    "list_registered_projects" if audience == Audience::Local => {
+      serde_json::to_value(service.list_registered_projects().map_err(command_error)?)
+    }
     _ => return Err(error(StatusCode::NOT_FOUND, "Unknown viewer command")),
   };
   result.map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Could not encode viewer response"))
@@ -439,6 +430,9 @@ impl StreamSubscription {
 }
 
 fn stream_event(mut event: ViewerEvent, prefix: Option<&str>) -> Option<ViewerEvent> {
+  if event.event == "registered-projects-changed" {
+    return None;
+  }
   if matches!(
     event.event.as_str(),
     "session-updated" | "background-session-updated" | "session-list-updated" | "session-subscription-invalidated"

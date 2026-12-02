@@ -19,6 +19,18 @@ impl ManagedSessions {
     result
   }
 
+  pub fn live_instance(&self, instance_id: &str) -> Option<(ManagedRuntimeInfo, ManagedSessionSnapshot)> {
+    let unavailable = self.available().err();
+    let records = self.inner.records.lock().unwrap();
+    let record = records
+      .values()
+      .find(|record| record.instance_id == instance_id && (record.sender.is_some() || restart_pending(record)))?;
+    Some((
+      runtime_info(record, self.inner.provider, unavailable),
+      record.receipt.snapshot(),
+    ))
+  }
+
   pub async fn list_runtimes(&self) -> Vec<ManagedRuntimeInfo> {
     let ids: Vec<_> = self.inner.records.lock().unwrap().keys().cloned().collect();
     let mut result = Vec::with_capacity(ids.len());

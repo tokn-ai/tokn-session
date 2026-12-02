@@ -9,12 +9,8 @@ mod human_command;
 #[cfg(desktop)]
 mod local_host;
 #[cfg(desktop)]
-mod local_runtime_control;
-#[cfg(desktop)]
 mod local_viewer;
 mod native_remote;
-#[cfg(desktop)]
-mod relay_settings;
 #[cfg(desktop)]
 mod runtime_management;
 #[cfg(desktop)]
@@ -49,12 +45,13 @@ pub fn run() {
       app.manage(hub_passkey::PasskeyCallbacks::default());
       app.manage(runtime_management::RuntimeRestartBroker::default());
       app.manage(ssh_viewer::SshConnections::default());
-      app.manage(
-        local_runtime_control::LocalRuntimeControl::start(app.handle().clone(), &paths).unwrap_or_else(|error| {
-          eprintln!("Desktop runtime control is unavailable: {error}");
-          local_runtime_control::LocalRuntimeControl::default()
-        }),
-      );
+      #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+      match human_command::listen(app.handle(), &paths) {
+        Ok(guard) => {
+          app.manage(guard);
+        }
+        Err(error) => eprintln!("Native Codex approval is unavailable: {error}"),
+      }
       Ok(())
     })
     .invoke_handler(tauri::generate_handler![
@@ -94,62 +91,62 @@ pub fn run() {
       commands::hub_account::hub_account_login_cancel,
       commands::hub_account::hub_account_login_open,
       commands::hub_account::hub_account_logout,
-      commands::sessions::list_sessions,
-      commands::sessions::open_session_list,
-      commands::sessions::renew_session_lists,
-      commands::sessions::release_session_list,
-      commands::projects::list_registered_projects,
-      commands::projects::get_session_creation_options,
-      commands::projects::list_session_creation_models,
-      commands::projects::register_project,
-      commands::projects::create_project_session,
-      commands::projects::get_managed_session,
-      commands::projects::stop_managed_session,
-      commands::projects::resume_managed_session,
-      commands::projects::respond_managed_session_dialog,
-      commands::sessions::list_session_children,
-      commands::background::subscribe_background_updates,
-      commands::background::renew_background_subscriptions,
-      commands::events::load_event_page,
-      commands::events::open_session,
-      commands::events::release_session,
-      commands::events::load_session_details,
-      commands::events::inspect_session_event,
-      commands::events::renew_session_subscriptions,
-      commands::events::update_session_view,
-      commands::events::load_event_detail,
-      commands::events::load_trajectory_event_page,
-      commands::events::acknowledge_session_attention,
-      commands::indexing::get_session_index_progress,
-      commands::indexing::retry_session_index,
-      commands::images::load_session_image,
-      commands::images::upload_image_chunk,
-      commands::images::release_image_upload,
-      commands::models::get_session_model_status,
-      commands::models::list_session_models,
-      commands::input::get_session_input_status,
-      commands::input::submit_session_input,
-      commands::input::get_session_question_status,
-      commands::input::submit_session_question_answers,
-      commands::session_control::get_session_control,
-      commands::session_control::list_session_interactions,
-      commands::session_control::respond_session_interaction,
-      commands::session_control::set_session_control,
-      commands::session_control::cancel_session_turn,
-      commands::relay::get_relay_status,
-      commands::settings::get_machine_settings,
-      commands::tools::get_tool_inventory,
+      commands::local::list_sessions,
+      commands::local::open_session_list,
+      commands::local::renew_session_lists,
+      commands::local::release_session_list,
+      commands::local::list_registered_projects,
+      commands::local::get_session_creation_options,
+      commands::local::list_session_creation_models,
+      commands::local::register_project,
+      commands::local::create_project_session,
+      commands::local::get_managed_session,
+      commands::local::stop_managed_session,
+      commands::local::resume_managed_session,
+      commands::local::respond_managed_session_dialog,
+      commands::local::list_session_children,
+      commands::local::subscribe_background_updates,
+      commands::local::renew_background_subscriptions,
+      commands::local::load_event_page,
+      commands::local::open_session,
+      commands::local::release_session,
+      commands::local::load_session_details,
+      commands::local::inspect_session_event,
+      commands::local::renew_session_subscriptions,
+      commands::local::update_session_view,
+      commands::local::load_event_detail,
+      commands::local::load_trajectory_event_page,
+      commands::local::acknowledge_session_attention,
+      commands::local::get_session_index_progress,
+      commands::local::retry_session_index,
+      commands::local::load_session_image,
+      commands::local::upload_image_chunk,
+      commands::local::release_image_upload,
+      commands::local::get_session_model_status,
+      commands::local::list_session_models,
+      commands::local::get_session_input_status,
+      commands::local::submit_session_input,
+      commands::local::get_session_question_status,
+      commands::local::submit_session_question_answers,
+      commands::local::get_session_control,
+      commands::local::list_session_interactions,
+      commands::local::respond_session_interaction,
+      commands::local::set_session_control,
+      commands::local::cancel_session_turn,
+      commands::local::get_relay_status,
+      commands::local::get_machine_settings,
+      commands::local::get_tool_inventory,
       commands::tools::install_tool,
       commands::tools::update_tool,
       commands::tools::remove_tool,
-      commands::rpc_runtimes::get_rpc_runtime_profiles,
-      commands::rpc_runtimes::validate_rpc_runtime_profile,
-      commands::rpc_runtimes::save_rpc_runtime_profile,
-      commands::rpc_runtimes::delete_rpc_runtime_profile,
-      commands::rpc_runtimes::list_rpc_runtimes,
-      commands::rpc_runtimes::start_rpc_runtime,
-      commands::rpc_runtimes::close_rpc_runtime,
-      commands::rpc_runtimes::restart_rpc_session_worker,
+      commands::local::get_rpc_runtime_profiles,
+      commands::local::validate_rpc_runtime_profile,
+      commands::local::save_rpc_runtime_profile,
+      commands::local::delete_rpc_runtime_profile,
+      commands::local::list_rpc_runtimes,
+      commands::local::start_rpc_runtime,
+      commands::local::close_rpc_runtime,
+      commands::local::restart_rpc_session_worker,
       commands::runtimes::list_viewer_runtimes,
       commands::runtimes::restart_viewer_runtime,
       ssh_viewer::ssh_viewer_supported,
@@ -158,7 +155,7 @@ pub fn run() {
       ssh_viewer::ssh_viewer_request,
       ssh_viewer::ssh_viewer_listen,
       ssh_viewer::ssh_viewer_close,
-      commands::relay::configure_relay,
+      commands::local::configure_relay,
       commands::translation::get_translation_status,
       commands::translation::translate_text,
       commands::translation::cancel_translation,
@@ -169,7 +166,10 @@ pub fn run() {
     .run(|app, event| {
       if matches!(event, tauri::RunEvent::Exit) {
         app.state::<ssh_viewer::SshConnections>().shutdown();
-        app.state::<local_runtime_control::LocalRuntimeControl>().close();
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(reviewer) = app.try_state::<human_command::DesktopReview>() {
+          reviewer.close();
+        }
         app.state::<runtime_management::RuntimeRestartBroker>().close();
         tauri::async_runtime::block_on(app.state::<local_host::LocalHost>().shutdown(app));
         tauri::async_runtime::block_on(app.state::<local_viewer::LocalViewer>().shutdown());

@@ -1,17 +1,7 @@
-//! Limited runtime commands shared by the hosted API and private desktop API.
-use axum::{
-  Json, Router,
-  extract::{DefaultBodyLimit, Path, Request},
-  http::{StatusCode, header},
-  middleware::{self, Next},
-  response::IntoResponse,
-  routing::post,
-};
+//! Runtime management commands shared by the hosted API and the local daemon.
+use axum::http::StatusCode;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{future::Future, sync::Arc};
-use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
 use tokn_viewer_core::ViewerService;
 
 type CommandError = (StatusCode, String);
@@ -64,89 +54,39 @@ fn response<T: Serialize>(result: Result<T, String>) -> Result<Value, CommandErr
   })
 }
 
-/// This router is mounted only on the local loopback listener. The service is
-/// resolved after authorization, so listening does not initialize the reader.
-pub fn local_router<F, Fut>(token: String, shutdown: CancellationToken, service: F) -> Router
-where
-  F: Fn() -> Fut + Clone + Send + Sync + 'static,
-  Fut: Future<Output = Result<ViewerService, String>> + Send,
-{
-  let token = Arc::new(token);
-  let requests = Arc::new(Semaphore::new(16));
-  Router::new()
-    .route(
-      "/api/v1/{command}",
-      post(move |Path(command): Path<String>, Json(payload): Json<Value>| {
-        let service = service.clone();
-        let requests = requests.clone();
-        async move {
-          let command = RuntimeControlCommand::parse(&command)
-            .ok_or_else(|| super::error(StatusCode::NOT_FOUND, "Unknown runtime command"))?;
-          let _permit = requests
-            .try_acquire()
-            .map_err(|_| super::error(StatusCode::TOO_MANY_REQUESTS, "Viewer is busy; retry shortly"))?;
-          let service = service()
-            .await
-            .map_err(|error| super::error(StatusCode::SERVICE_UNAVAILABLE, error))?;
-          command
-            .invoke(&service, payload)
-            .await
-            .map(Json)
-            .map_err(|(status, error)| super::error(status, error))
-        }
-      }),
-    )
-    .layer(DefaultBodyLimit::max(16 * 1024))
-    .layer(middleware::from_fn(move |request: Request, next: Next| {
-      let token = token.clone();
-      let shutdown = shutdown.clone();
-      async move {
-        if request.headers().contains_key(header::ORIGIN) {
-          return super::error(
-            StatusCode::FORBIDDEN,
-            "Runtime control is available to local applications",
-          )
-          .into_response();
-        }
-        let supplied = request
-          .headers()
-          .get(header::AUTHORIZATION)
-          .and_then(|value| value.to_str().ok())
-          .and_then(|value| value.strip_prefix("Bearer "));
-        if !supplied.is_some_and(|value| super::same_token(value.as_bytes(), token.as_bytes())) {
-          return super::error(StatusCode::UNAUTHORIZED, "Invalid runtime control token").into_response();
-        }
-        if shutdown.is_cancelled() {
-          return super::error(StatusCode::SERVICE_UNAVAILABLE, "Runtime control is shutting down").into_response();
-        }
-        next.run(request).await
-      }
-    }))
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
-  use axum::{body::Body, http::Request};
+  use crate::daemon::{HostedEndpoint, router};
+  use axum::{
+    body::Body,
+    http::{Request, header},
+  };
   use http_body_util::BodyExt;
-  use std::sync::atomic::{AtomicUsize, Ordering};
+  use tokio::sync::broadcast;
+  use tokio_util::sync::CancellationToken;
   use tower::ServiceExt;
 
+  fn app(service: ViewerService, shutdown: CancellationToken) -> axum::Router {
+    let events = broadcast::channel(8).0;
+    router(
+      service,
+      events,
+      "test-token".into(),
+      shutdown,
+      HostedEndpoint {
+        port: 1,
+        token: "hosted-only".into(),
+      },
+    )
+  }
+
   #[tokio::test]
-  async fn loopback_router_resolves_shared_service_only_for_authorized_runtime_commands() {
+  async fn private_daemon_routes_require_native_credentials_and_stop_at_shutdown() {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
     let shutdown = CancellationToken::new();
-    let app = local_router("test-token".into(), shutdown.clone(), {
-      let calls = calls.clone();
-      let service = service.clone();
-      move || {
-        calls.fetch_add(1, Ordering::SeqCst);
-        let service = service.clone();
-        async move { Ok(service) }
-      }
-    });
+    let app = app(service.clone(), shutdown.clone());
     let ask = |command: &str, auth: &str, origin: bool| {
       let mut request = Request::post(format!("/api/v1/{command}"))
         .header(header::CONTENT_TYPE, "application/json")
@@ -167,13 +107,22 @@ mod tests {
         .status(),
       StatusCode::FORBIDDEN
     );
-    for unrelated in ["list_sessions", "save_rpc_runtime_profile"] {
+    for command in [
+      "get_hosted_endpoint",
+      "get_tool_inventory",
+      "stop_daemon",
+      "configure_relay",
+      "register_project",
+    ] {
       assert_eq!(
-        ask(unrelated, "Bearer test-token", false).await.unwrap().status(),
-        StatusCode::NOT_FOUND
+        ask(command, "Bearer hosted-only", false).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
       );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+      ask("unknown", "Bearer test-token", false).await.unwrap().status(),
+      StatusCode::NOT_FOUND
+    );
     let response = ask("list_rpc_runtimes", "Bearer test-token", false).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -181,6 +130,31 @@ mod tests {
       body,
       serde_json::to_value(service.list_rpc_runtimes().await.unwrap()).unwrap()
     );
+    let hosted = crate::router(
+      service.clone(),
+      broadcast::channel(8).0,
+      Some("hosted-only".into()),
+      vec![],
+      shutdown.clone(),
+    );
+    for command in [
+      "get_hosted_endpoint",
+      "get_tool_inventory",
+      "register_project",
+      "submit_bound_input",
+      "get_runtime_instance_status",
+      "stop_daemon",
+    ] {
+      let request = Request::post(format!("/api/v1/{command}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer hosted-only")
+        .body(Body::from("{}"))
+        .unwrap();
+      assert_eq!(
+        hosted.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+      );
+    }
     shutdown.cancel();
     assert_eq!(
       ask("list_rpc_runtimes", "Bearer test-token", false)
@@ -189,7 +163,6 @@ mod tests {
         .status(),
       StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
   }
 
   #[cfg(unix)]
@@ -234,13 +207,7 @@ done
       .await
       .unwrap();
     let shutdown = CancellationToken::new();
-    let router = local_router("test-token".into(), shutdown.clone(), {
-      let service = service.clone();
-      move || {
-        let service = service.clone();
-        async move { Ok(service) }
-      }
-    });
+    let router = app(service.clone(), shutdown.clone());
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
       .await
       .unwrap();

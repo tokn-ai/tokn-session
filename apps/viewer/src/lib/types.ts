@@ -488,7 +488,7 @@ export interface MessageModelResult {
 export interface SessionInputStatus {
   available: boolean;
   message: string;
-  /** Sending will start the saved viewer-owned process before delivering text. */
+  /** Sending will start the saved managed process before delivering text. */
   resume_required?: boolean;
   /** Maximum number of Unicode code points in one message. */
   max_length: number;
@@ -626,7 +626,7 @@ export interface RuntimeInfo {
   name: string;
   kind: RuntimeKind;
   execution_kind: "subprocess" | "embedded" | "external";
-  ownership: "viewer" | "external";
+  ownership: "daemon" | "viewer" | "external";
   status: string;
   pid: number | null;
   started_at_ms: number | null;
@@ -639,6 +639,10 @@ export interface RuntimeInfo {
   last_error: string | null;
   can_restart: boolean;
   restart_disabled_reason: string | null;
+}
+/** Older Viewer hosts report their own managed runtimes as "viewer". */
+export function canRestartRuntime(runtime: RuntimeInfo): boolean {
+  return runtime.can_restart && (runtime.ownership === "daemon" || runtime.ownership === "viewer");
 }
 export interface RuntimeInventory { version: 1; runtimes: RuntimeInfo[]; }
 export interface RuntimeRestartRequest { request_id: string; runtime_id: string; expected_instance_id: string; }

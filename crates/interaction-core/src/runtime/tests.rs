@@ -888,6 +888,12 @@ async fn cancelled_start_is_owned_until_shutdown_finishes_its_cleanup() {
 #[tokio::test]
 async fn disconnected_native_owner_requires_its_exact_runtime_close() {
   let (runtime, shared) = fixture();
+  assert!(
+    runtime
+      .native_bindings(Provider::Codex, "native-id")
+      .unwrap()
+      .is_empty()
+  );
   let binding = runtime
     .ensure_session(
       &uuid::Uuid::new_v4().to_string(),
@@ -899,6 +905,10 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
     .await
     .unwrap();
   let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  assert_eq!(
+    runtime.native_bindings(Provider::Codex, "native-id").unwrap()[0].target,
+    binding.target
+  );
   adapter
     .events
     .send(RuntimeEvent {
@@ -913,6 +923,7 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
     .unwrap();
   wait_until(|| runtime.inventory().runtimes[0].status == "disconnected").await;
   assert!(runtime.binding("opaque-key").is_none());
+  assert!(runtime.native_bindings(Provider::Codex, "native-id").is_err());
   assert!(
     runtime
       .0
@@ -940,6 +951,12 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
     })
     .await
     .unwrap();
+  assert!(
+    runtime
+      .native_bindings(Provider::Codex, "native-id")
+      .unwrap()
+      .is_empty()
+  );
   assert!(
     runtime
       .0

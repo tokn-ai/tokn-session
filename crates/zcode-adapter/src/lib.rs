@@ -921,6 +921,48 @@ mod tests {
 
   #[cfg(unix)]
   #[tokio::test]
+  async fn editing_requires_an_idle_snapshot_without_unresolved_native_requests() {
+    for (runtime, expected) in [
+      (
+        json!({"stateRevision":1,"activeTurnId":"turn-one"}),
+        "current ZCode turn",
+      ),
+      (
+        json!({"stateRevision":1,"pendingRequestIds":["other-native-client"]}),
+        "pending ZCode interactions",
+      ),
+    ] {
+      let mut options = fixture_options(None);
+      let mut snapshot: Value = serde_json::from_str(&options.environment["FIXTURE_SNAPSHOT"]).unwrap();
+      snapshot["runtime"] = runtime;
+      options
+        .environment
+        .insert("FIXTURE_SNAPSHOT".into(), snapshot.to_string());
+      options.environment.insert("FIXTURE_EDIT_ROWS".into(), json!({
+        "rows":[{"kind":"userInput","origin":"realUser","rowId":58,"entityId":"msg_latest","actions":{"canEdit":true,"editDisposition":"rewind"}}],
+        "atRevision":7,"atLogEpoch":"log-epoch","hasMore":false
+      }).to_string());
+      let adapter = ZCodeAdapter::launch(options).await.unwrap();
+      adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+      let failure = adapter
+        .execute(InteractionRequest {
+          request_id: "must-not-edit".into(),
+          target: adapter.inner.target("sess_fixture"),
+          command: Command::EditLastMessage {
+            text: "replacement".into(),
+            expected_message_id: "msg_latest".into(),
+          },
+        })
+        .await
+        .unwrap_err();
+      assert_eq!(failure.kind, ErrorKind::Conflict);
+      assert!(failure.message.contains(expected), "{}", failure.message);
+      adapter.close().await.unwrap();
+    }
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
   async fn only_known_root_kinds_can_bind_even_when_a_fork_has_a_parent() {
     let adapter = ZCodeAdapter::launch(fixture_options(None)).await.unwrap();
     for kind in [

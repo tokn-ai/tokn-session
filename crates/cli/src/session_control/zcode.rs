@@ -2,8 +2,8 @@
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::sync::broadcast;
 use tokn_interaction_core::{
-  Command, ErrorKind, ExecutionState, InteractionAdapter, InteractionRequest, Operation, Provider, Reply, RuntimeEvent,
-  RuntimeEventKind, SessionState, SessionTarget, session_ownership::SessionOwnership,
+  Command, ErrorKind, InteractionAdapter, InteractionRequest, Operation, Provider, Reply, RuntimeEvent,
+  RuntimeEventKind, SessionTarget, session_ownership::SessionOwnership,
 };
 use tokn_session_core::SessionRef;
 use tokn_session_storage::{SessionPaths, find_executable};
@@ -126,25 +126,7 @@ async fn edit_and_wait(
     .await
     .map_err(|error| error.message)?
     .target;
-  let state = adapter.execute(request(&target, Uuid::new_v4(), Command::State)).await;
-  if !matches!(
-    state,
-    Ok(Reply::State(SessionState {
-      status: ExecutionState::Idle | ExecutionState::Stopped,
-      ..
-    }))
-  ) {
-    return Err(
-      "ZCode's resumed session could not be verified as idle. Wait for active work to finish before editing".into(),
-    );
-  }
   let mut events = adapter.subscribe();
-  let pending = adapter
-    .execute(request(&target, Uuid::new_v4(), Command::PendingInteractions))
-    .await;
-  if !matches!(pending, Ok(Reply::Interactions(interactions)) if interactions.is_empty()) {
-    return Err("ZCode's resumed session has unresolved questions or permissions, or could not verify them".into());
-  }
   let reply = adapter
     .execute(request(
       &target,
@@ -259,7 +241,7 @@ async fn wait_for_replacement(
 mod tests {
   use super::*;
   use serde_json::{Value, json};
-  use tokn_interaction_core::{InteractionKind, PendingInteraction};
+  use tokn_interaction_core::{ExecutionState, InteractionKind, PendingInteraction, SessionState};
 
   fn target() -> SessionTarget {
     SessionTarget {

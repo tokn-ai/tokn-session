@@ -26,6 +26,15 @@ pub fn save(path: &Path, settings: &RelaySettings) -> Result<(), String> {
   Ok(())
 }
 
+/// Tauri uses the platform configuration directory and the app's bundle identifier.
+pub fn native_path(paths: &SessionPaths) -> Result<PathBuf, String> {
+  let legacy = dirs::config_dir()
+    .ok_or("Cannot resolve the legacy Viewer configuration directory")?
+    .join("dev.tokn.session.viewer")
+    .join("relay.json");
+  resolve(paths, &legacy)
+}
+
 pub fn resolve(paths: &SessionPaths, legacy: &Path) -> Result<PathBuf, String> {
   let path = paths.viewer_dir().join("relay.json");
   // Read first, so an existing malformed native configuration is never replaced

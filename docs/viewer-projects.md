@@ -203,8 +203,9 @@ previous turn's failure because it does not retry the prompt.
   process lease. Cleanup rechecks Pi's native streaming, compaction, and queue
   state, and waits for pending RPCs and extension dialogs. The saved conversation
   remains available; sending another message starts a fresh worker.
-- Viewer shutdown stops and reaps its managed processes and prevents further
-  starts. After restart, idle cleanup, or a process failure, **Send** opens the
+- Daemon shutdown stops and reaps its managed processes and prevents further
+  starts. Quitting Desktop disconnects the client. After restart, idle cleanup,
+  or a process failure, **Send** opens the
   exact saved file with `pi --mode rpc --session <file>` automatically. The
   optional **Resume Pi** action starts it without sending a message. Both check
   the registered folder and native identity again and never replay an old prompt.
@@ -238,7 +239,7 @@ the selected folder and Pi configuration determine the code and tools Pi runs.
 The viewer can select a configured model, but does not store provider credentials. Set up Pi
 on this machine before starting a session.
 
-The executable defaults to `pi` resolved from the desktop process's `PATH`.
+The executable defaults to `pi` resolved from the daemon process's `PATH`.
 Set `TOKN_SESSION_PI_EXECUTABLE` in that process's environment to choose another
 executable, for example `/absolute/path/to/pi`. This value is an executable path
 only, not a shell command or a place to append arguments. The viewer supplies

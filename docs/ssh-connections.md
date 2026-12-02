@@ -46,8 +46,11 @@ running supervisor. A protocol mismatch reports both numbers and leaves the
 supervisor running. Use a compatible client, or finish active work before
 stopping the old supervisor and reconnecting to provision the desired release.
 
-A registered desktop or default headless API serves SSH from its existing
-supervisor. With a cold host, SSH starts a separate user process that owns its
-runtimes until it exits. Closing the local tunnel releases the connection.
+When the per-user daemon is running, SSH reaches the same runtime inventory
+as Desktop and the local CLI through its own authenticated listener. An existing
+default headless API can also serve SSH. With a cold host, SSH starts a headless
+supervisor that owns the default workspace until it exits. To switch that workspace
+to the daemon, finish active work and stop the headless supervisor first.
+Closing the local tunnel releases the connection.
 The remote operating system's login and service policies govern how long a
 user process can remain active after logout.

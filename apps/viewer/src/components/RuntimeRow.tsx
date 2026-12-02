@@ -1,8 +1,10 @@
+import { canRestartRuntime } from "../lib/types";
 import { useId } from "react";
 import type { RuntimeInfo } from "../lib/types";
 import { ActivityIcon, ConnectionIcon, RestartIcon, ServerIcon, TechnicalIcon, TerminalIcon } from "./Icons";
 import "./RuntimeSettings.css";
 
+const OWNER_LABELS = { daemon: "Daemon-managed", viewer: "Viewer-managed", external: "Externally managed" };
 const EXECUTION_LABELS = { subprocess: "Subprocess", embedded: "In-process", external: "External connection" };
 const RUNTIME_ICONS = { pi: TerminalIcon, reader: ActivityIcon, hosting: ServerIcon, hub_connection: ConnectionIcon, background_api: ServerIcon, background_connector: ConnectionIcon };
 function statusLabel(runtime: RuntimeInfo): string {
@@ -29,7 +31,7 @@ export function RuntimeRow({ runtime, heading: Heading = "h3", restarting = fals
   on_restart: () => void;
 }) {
   const id = useId();
-  const restartable = runtime.ownership === "viewer" && runtime.can_restart;
+  const restartable = canRestartRuntime(runtime);
   const RuntimeIcon = RUNTIME_ICONS[runtime.kind] ?? TechnicalIcon;
   const fields = [
     ["Process ID", runtime.pid === null ? null : String(runtime.pid)],
@@ -54,7 +56,7 @@ export function RuntimeRow({ runtime, heading: Heading = "h3", restarting = fals
     {runtime.last_error && <p className="settings-page__error" role="alert"><strong>Last error: </strong>{runtime.last_error}</p>}
     {restart_error && <p className="settings-page__error" role="alert"><strong>Restart failed. </strong>{restart_error}</p>}
     <details className="runtime-row__details"><summary>Details</summary><div className="runtime-row__metadata">
-      <p className="runtime-row__ownership">{runtime.ownership === "viewer" ? "Viewer-managed" : "Externally managed"} · {EXECUTION_LABELS[runtime.execution_kind]}</p>
+      <p className="runtime-row__ownership">{OWNER_LABELS[runtime.ownership] ?? "Unknown owner"} · {EXECUTION_LABELS[runtime.execution_kind]}</p>
       {runtime.detail && <p className="runtime-row__detail">{runtime.detail}</p>}
       {!restartable && <p className="runtime-row__reason">{runtime.restart_disabled_reason ?? "This runtime cannot be restarted by this viewer."}</p>}
       <dl>{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>

@@ -19,9 +19,10 @@ serde_json.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
-tokn-session-storage.workspace = true
 tokn-viewer-core.workspace = true
 tokn-session-relay.workspace = true
+tokn-session-storage.workspace = true
+tokn-session-tools.workspace = true
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 uuid = { version = "1", features = ["v4"] }
 

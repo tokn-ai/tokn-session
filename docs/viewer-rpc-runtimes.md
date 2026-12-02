@@ -66,13 +66,21 @@ When macOS launches the app without a shell `PATH` containing `codex`,
 automatic discovery can use the Codex CLI in the system or user's
 Applications folder inside ChatGPT.
 
-For a Codex app-server launched by the desktop Viewer, a managed `prompt-user`
-rule opens a native command review dialog when the local app is in the
-foreground. Review the command, working directory and any additional permissions
-before choosing **Allow once**, **Decline**, or **Cancel**. Each choice applies to
-that pending request. The desktop handles the decision locally, including when
-the machine is shared. A request the dialog cannot present in full is declined.
-Attached Codex servers and headless hosts do not opt in to this protocol.
+For a daemon-managed Codex app-server, a managed `prompt-user` rule can open
+a native command review dialog in the focused local Desktop window. The dialog
+shows the command, working directory, and requested permissions. **Allow once**,
+**Decline**, and **Cancel** apply to the single live Codex request. Closing Desktop
+or retiring the request invalidates the response. The daemon declines a checkpoint
+when the reviewer is unavailable or the operation cannot be displayed in full.
+
+The daemon verifies the native Desktop process over a per-user Unix socket or a
+Windows named pipe. At startup it records the identity of the Desktop executable
+installed beside it or in the platform's standard installation directories.
+A daemon launched by a portable Desktop also trusts that running Desktop binary.
+The daemon enables native approval when it finds an installed reviewer. Restart
+the daemon after installing or replacing Desktop to recognize the new reviewer.
+Attached Codex servers and the standalone Viewer HTTP server keep their own
+approval policy.
 
 ZCode requires a configured Agent CLI launcher with `app-server --stdio`
 support. The runtime verifies that the app-server uses the Viewer’s ZCode
@@ -171,17 +179,25 @@ Send waits for a concurrent restart and submits only its new prompt.
 
 ## CLI control
 
-With Tokn Desktop open, `tokn-session runtime list` lists the same profiles,
-active runtimes, and Pi workers as Settings. Use `start` or `connect` with a
-profile name or ID, and `stop`, `detach`, or Pi `restart` with the live
-instance ID from the list. The desktop owns the resulting processes and
-connections for its lifetime.
+`tokn-session runtime list` and **Settings → Agent runtimes** use the same
+per-user daemon. Either client can start it on demand. Use `start` or
+`connect` with a profile name or ID. Use `status`, `stop`, `detach`, or Pi
+`restart` with the live instance ID from the list. Closing Desktop or ending
+a CLI command keeps the daemon, its runtime instances and pending interactions
+available to the next client.
 
-The desktop publishes a private, authenticated loopback endpoint for these
-commands at startup. It is independent of hosting and the remote management
-opt-in. The first desktop process to acquire the registration lock owns the CLI
-endpoint. The listener accepts only agent runtime commands and resolves the
-same local supervisor used by Settings.
+Run `tokn-session daemon` to serve in the foreground. Use `tokn-session daemon
+stop` for an orderly shutdown that reaps managed processes, detaches external
+connections, and removes the discovery record. A restart assigns new live
+instance IDs.
+
+The daemon acquires the runtime owner lock before opening the service and
+publishes a private loopback endpoint under `viewer/daemon-control.json`.
+Clients verify a fresh challenge from the registered endpoint before sending
+its bearer. A separate loopback listener and credential serve the existing
+Hub connector under its configured remote permissions. When upgrading from
+an older Desktop that still owns the registry, exit that version before
+starting the daemon.
 
 ## Current integration boundary
 

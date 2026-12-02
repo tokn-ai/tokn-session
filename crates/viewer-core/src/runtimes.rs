@@ -23,14 +23,15 @@ pub enum RuntimeExecutionKind {
   External,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeOwnership {
   Viewer,
+  Daemon,
   External,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeInfo {
   pub runtime_id: String,
   pub instance_id: String,

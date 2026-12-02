@@ -16,13 +16,13 @@ environment variables, prompts, and private credentials are not inventory data.
 
 ## Listed runtimes
 
-- **Session reader / Relay:** the native indexed reader runs inside the viewer,
+- **Session reader / Relay:** the native indexed reader runs inside the local daemon,
   including Automatic mode. It is not a process per provider. Legacy unindexed
   Automatic embeddings may own a bundled Relay child. An explicitly external
   Relay is shown without process restart controls.
-- **Hub hosting:** the app-owned API and connector restart together using their
-  existing hosting configuration and identity. Known background API/connector
-  services remain external and read-only in this view.
+- **Hub hosting:** the Desktop connector restarts with its existing hosting
+  configuration and identity. It connects to the daemon’s dedicated hosted API.
+  Known background API/connector services remain external and read-only in this view.
 - **Hub connections:** registered open machine connections show their current
   direct or encrypted-relay carrier. Carrier metadata does not assert that the
   remote host is healthy. Use Machines to manage these connections.
@@ -50,5 +50,6 @@ Runtime lifecycle events refresh the visible inventory. Ordinary chat appends
 do not trigger inventory scans. Refresh failures retain the last known rows and
 offer Retry; restart progress and errors belong to the affected row. Restart
 acknowledgments appear as dismissible notifications that expire automatically
-and remain available when Settings closes. Viewer quit closes restart admission
-and stops its owned services.
+and remain available when Settings closes. Quitting Viewer closes its connector
+and stops accepting restart requests from that window. The daemon keeps its
+reader and managed agents running.

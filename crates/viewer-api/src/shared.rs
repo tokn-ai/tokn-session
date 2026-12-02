@@ -107,7 +107,7 @@ pub(super) async fn command(State(state): State<ApiState>, Json(mut share): Json
           "completed_in_run": 0, "stale_in_run": 0, "batch_size": 0, "providers": [] },
         "worker_error": null, "retry_at_ms": null
       })),
-      _ => dispatch(&service, &share.command, share.payload),
+      _ => dispatch(&service, &share.command, share.payload, Audience::Hosted),
     }
   })
   .await;

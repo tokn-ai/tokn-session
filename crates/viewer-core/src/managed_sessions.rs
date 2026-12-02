@@ -304,13 +304,24 @@ impl ManagedSessions {
     ManagedSessionEvents(self.manager.subscribe())
   }
 
-  pub(crate) fn list_workers(&self) -> Vec<RuntimeInfo> {
+  pub(crate) fn list_workers(&self, owner: RuntimeOwnership) -> Vec<RuntimeInfo> {
     self
       .manager
       .list_live_runtimes()
       .into_iter()
-      .map(runtime_info)
+      .map(|info| runtime_info(info, owner))
       .collect()
+  }
+
+  pub(crate) fn worker_instance(
+    &self,
+    instance_id: &str,
+    owner: RuntimeOwnership,
+  ) -> Option<(RuntimeInfo, shared::ManagedSessionSnapshot)> {
+    self
+      .manager
+      .live_instance(instance_id)
+      .map(|(info, session)| (runtime_info(info, owner), session))
   }
 
   pub(crate) async fn restart_worker(&self, request: RuntimeRestartRequest) -> RestartResult {
@@ -346,7 +357,7 @@ pub(crate) fn image_input(image: ResolvedImage) -> shared::ResolvedImage {
   }
 }
 
-fn runtime_info(info: shared::ManagedRuntimeInfo) -> RuntimeInfo {
+fn runtime_info(info: shared::ManagedRuntimeInfo, ownership: RuntimeOwnership) -> RuntimeInfo {
   RuntimeInfo {
     runtime_id: info.runtime_id,
     instance_id: info.instance_id,
@@ -357,7 +368,7 @@ fn runtime_info(info: shared::ManagedRuntimeInfo) -> RuntimeInfo {
       .unwrap_or_else(|| "Pi session starting".into()),
     kind: RuntimeKind::Pi,
     execution_kind: RuntimeExecutionKind::Subprocess,
-    ownership: RuntimeOwnership::Viewer,
+    ownership,
     status: info.status,
     pid: info.pid,
     started_at_ms: info.started_at_ms,
