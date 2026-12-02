@@ -1,6 +1,4 @@
-set -eu
-
-servers="${HOME:?}/.tokn/sessions/viewer/ssh"
+servers="$viewer/ssh"
 version=$1
 protocol=$2
 
@@ -10,7 +8,14 @@ bootstrap_if_compatible() {
   fi
 }
 
-bootstrap_if_compatible "$servers/$version/tokn-viewer-api"
+bootstrap_managed() {
+  if private_viewer_directory && private_directory "$servers" &&
+      private_directory "${1%/*}" && private_server "$1"; then
+    bootstrap_if_compatible "$1"
+  fi
+}
+
+bootstrap_managed "$servers/$version/tokn-viewer-api"
 if external=$(command -v tokn-viewer-api); then
   # A shell alias or function is not a remote executable.
   case "$external" in
@@ -19,7 +24,7 @@ if external=$(command -v tokn-viewer-api); then
 fi
 for cached in "$servers"/v*/tokn-viewer-api; do
   [ "$cached" != "$servers/$version/tokn-viewer-api" ] || continue
-  bootstrap_if_compatible "$cached"
+  bootstrap_managed "$cached"
 done
 
 os=$(uname -s)

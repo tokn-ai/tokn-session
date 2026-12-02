@@ -23,9 +23,9 @@ remote account. For a clean host, the client downloads the SSH server asset
 from its exact Tokn release, verifies its size and SHA-256, and transfers it
 through the authenticated SSH connection. The host verifies the bytes before
 publishing the executable under `~/.tokn/sessions/viewer/ssh/<release>/`.
-Tokn launches it by absolute path. The remote account needs a writable home
-directory, `sha256sum` or `shasum`, and permission to forward to its own
-loopback interface.
+Tokn launches it by absolute path. The remote account needs exclusive write
+access to its home and Tokn directories, `sha256sum` or `shasum`, and permission
+to forward to its own loopback interface.
 
 Prebuilt hosts support macOS 13 or later and GNU/Linux with glibc 2.35 or
 later on x86_64 and arm64. An existing compatible service can still

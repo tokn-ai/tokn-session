@@ -5,7 +5,8 @@ use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 // fixed POSIX program and each positional argument separately.
 fn command(script: &str, args: &[&str]) -> String {
   let mut command = String::from("sh -c");
-  for arg in std::iter::once(script)
+  let script = format!("{}\n{script}", include_str!("remote/private.sh"));
+  for arg in std::iter::once(script.as_str())
     .chain(std::iter::once("sh"))
     .chain(args.iter().copied())
   {
@@ -150,6 +151,27 @@ mod tests {
       Some(72)
     );
     assert_eq!(fs::read_dir(binary).unwrap().count(), 0);
+  }
+
+  #[test]
+  fn ignores_shared_managed_files_and_requires_a_private_registration() {
+    let home = tempfile::tempdir().unwrap();
+    let viewer = home.path().join(".tokn/sessions/viewer");
+    let location = viewer.join("ssh").join(RELEASE_TAG);
+    fs::create_dir_all(&location).unwrap();
+    let binary = location.join("tokn-viewer-api");
+    fs::write(&binary, fixture(VIEWER_PROTOCOL_VERSION)).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o722)).unwrap();
+    assert!(run(bootstrap(), home.path(), b"").stdout.starts_with(b"install\n"));
+
+    let descriptor = viewer.join("viewer-host.json");
+    fs::write(&descriptor, "fixture registration").unwrap();
+    fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(run(registration(), home.path(), b"").stdout.is_empty());
+    fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(run(registration(), home.path(), b"").stdout, b"fixture registration");
+    fs::hard_link(&descriptor, viewer.join("another-link.json")).unwrap();
+    assert!(run(registration(), home.path(), b"").stdout.is_empty());
   }
 
   #[test]

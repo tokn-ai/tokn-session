@@ -369,8 +369,8 @@ impl Tunnel {
       BootstrapReply::Endpoint(endpoint) => return Ok(endpoint),
       BootstrapReply::Install(target) => target,
     };
-    let server = download(target).await?;
-    self.install(ssh, alias, server.path(), server.sha256()).await?;
+    let (server, digest) = download(target).await?.into_parts();
+    self.install(ssh, alias, server, &digest).await?;
     match self.bootstrap_once(ssh, alias).await? {
       BootstrapReply::Endpoint(endpoint) => Ok(endpoint),
       BootstrapReply::Install(_) => Err("The installed Tokn server could not run on the SSH host".into()),
@@ -386,10 +386,9 @@ impl Tunnel {
     read_bootstrap_reply(&reply.stdout)
   }
 
-  async fn install(&self, ssh: &OsStr, alias: &str, path: &Path, digest: &str) -> Result<(), String> {
+  async fn install(&self, ssh: &OsStr, alias: &str, server: File, digest: &str) -> Result<(), String> {
     let mut command = self.remote_command(ssh, alias, remote::install(digest))?;
-    let input = File::open(path).map_err(|_| "Could not open the verified Tokn server for upload")?;
-    command.stdin(input);
+    command.stdin(server);
     let reply = capture(command, INSTALL_TIMEOUT, MAX_ENDPOINT_BYTES).await?;
     match reply.status.code() {
       Some(0) => Ok(()),

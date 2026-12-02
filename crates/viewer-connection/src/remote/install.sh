@@ -1,7 +1,5 @@
-set -eu
 umask 077
 
-viewer="${HOME:?}/.tokn/sessions/viewer"
 root="$viewer/ssh"
 directory="$root/$1"
 expected=$2
@@ -15,10 +13,13 @@ else
   exit 71
 fi
 
+private_directory "$HOME" || exit 72
 for parent in "$HOME/.tokn" "$HOME/.tokn/sessions" "$viewer" "$root" "$directory"; do
-  [ ! -L "$parent" ] || exit 72
+  if [ ! -e "$parent" ] && [ ! -L "$parent" ]; then
+    mkdir "$parent" 2>/dev/null || [ -d "$parent" ]
+  fi
+  private_directory "$parent" || exit 72
 done
-mkdir -p "$directory"
 [ ! -d "$binary" ] && [ ! -L "$binary" ] || exit 72
 temporary=$(mktemp "$directory/.server.XXXXXXXX")
 trap 'rm -f "$temporary"' EXIT
@@ -31,6 +32,6 @@ chmod 700 "$temporary"
 # Publish only the fully verified file. Concurrent transfers of the same
 # immutable release can reuse the winner. Never replace an existing binary.
 ln "$temporary" "$binary" 2>/dev/null || :
-[ -f "$binary" ] && [ ! -L "$binary" ] && [ -x "$binary" ] || exit 72
+private_server "$binary" || exit 72
 existing=$(hash_file "$binary")
 [ "${existing%% *}" = "$expected" ] || exit 72

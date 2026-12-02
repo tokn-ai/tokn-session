@@ -1,9 +1,8 @@
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
-use tempfile::TempPath;
-use tokio::io::AsyncWriteExt;
+use std::{fs::File, io::SeekFrom, time::Duration};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 const REPOSITORY: &str = "tokn-ai/tokn-session";
 pub(super) const RELEASE_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -11,29 +10,26 @@ const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(super) struct DownloadedServer {
-  path: TempPath,
+  file: File,
   sha256: String,
 }
 
 impl DownloadedServer {
-  pub(super) fn path(&self) -> &Path {
-    self.path.as_ref()
-  }
-
-  pub(super) fn sha256(&self) -> &str {
-    &self.sha256
+  pub(super) fn into_parts(self) -> (File, String) {
+    (self.file, self.sha256)
   }
 
   #[cfg(test)]
-  pub(super) fn test_fixture(source: &Path) -> Result<Self, String> {
-    use std::io::Write;
+  pub(super) fn test_fixture(source: &std::path::Path) -> Result<Self, String> {
+    use std::io::{Seek, Write};
 
     let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
-    let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    let mut file = tempfile::tempfile().map_err(|error| error.to_string())?;
     file.write_all(&bytes).map_err(|error| error.to_string())?;
+    file.rewind().map_err(|error| error.to_string())?;
     Ok(Self {
       sha256: format!("{:x}", Sha256::digest(&bytes)),
-      path: file.into_temp_path(),
+      file,
     })
   }
 }
@@ -176,9 +172,9 @@ async fn save_artifact(client: &Client, artifact: Artifact) -> Result<Downloaded
   if response.content_length().is_some_and(|length| length != artifact.size) {
     return Err("The Tokn SSH server does not match its expected download size".into());
   }
-  let (file, path) = tempfile::NamedTempFile::new()
-    .map_err(|_| "Could not create private Tokn download storage")?
-    .into_parts();
+  // Keep the verified file open so the upload never reopens a path that
+  // could have been replaced in a shared temporary directory.
+  let file = tempfile::tempfile().map_err(|_| "Could not create private Tokn download storage")?;
   let mut file = tokio::fs::File::from_std(file);
   let mut size = 0;
   let mut digest = Sha256::new();
@@ -202,8 +198,12 @@ async fn save_artifact(client: &Client, artifact: Artifact) -> Result<Downloaded
     .flush()
     .await
     .map_err(|_| "Could not finish saving the downloaded Tokn SSH server")?;
+  file
+    .seek(SeekFrom::Start(0))
+    .await
+    .map_err(|_| "Could not rewind the verified Tokn SSH server for upload")?;
   Ok(DownloadedServer {
-    path,
+    file: file.into_std().await,
     sha256: artifact.sha256,
   })
 }
