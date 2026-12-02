@@ -11,7 +11,9 @@ license.workspace = true
 [dependencies]
 axum = "0.8"
 async-stream = "0.3"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+rand = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
@@ -22,6 +24,11 @@ tokn-session-relay.workspace = true
 tokn-session-storage.workspace = true
 tokn-session-tools.workspace = true
 tower-http = { version = "0.6", features = ["cors", "fs"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+reqwest = { version = "0.12", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1"

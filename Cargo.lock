@@ -6810,6 +6810,7 @@ dependencies = [
  "crossterm",
  "hmac 0.12.1",
  "ratatui",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6826,6 +6827,7 @@ dependencies = [
  "tokn-session-storage",
  "tokn-session-tools",
  "tokn-session-zcode",
+ "tokn-viewer-connection",
  "tokn-zcode-adapter",
  "uuid",
 ]
@@ -7111,6 +7113,7 @@ dependencies = [
  "tokn-session-relay",
  "tokn-session-storage",
  "tokn-session-tools",
+ "tokn-viewer-connection",
  "tokn-viewer-core",
  "url",
  "uuid",
@@ -7145,8 +7148,12 @@ version = "0.1.1"
 dependencies = [
  "async-stream",
  "axum",
+ "base64 0.22.1",
  "clap",
  "http-body-util",
+ "libc",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7159,6 +7166,23 @@ dependencies = [
  "tokn-viewer-core",
  "tower",
  "tower-http",
+ "uuid",
+]
+
+[[package]]
+name = "tokn-viewer-connection"
+version = "0.1.1"
+dependencies = [
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tokn-session-storage",
+ "zeroize",
 ]
 
 [[package]]

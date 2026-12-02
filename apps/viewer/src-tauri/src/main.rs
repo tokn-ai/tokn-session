@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+  tokn_viewer_connection::run_ssh_askpass_if_requested();
   #[cfg(desktop)]
   {
     tokn_session_viewer::relay_child::run_if_requested();

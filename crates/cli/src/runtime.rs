@@ -1,16 +1,24 @@
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokn_session_daemon::DaemonClient;
+use tokn_viewer_connection::{SshViewer, validate_alias};
 use uuid::Uuid;
 
 const USAGE: &str = "usage:
   tokn-session runtime list [--json]
   tokn-session runtime status <instance-id>
   tokn-session runtime start|connect <profile-id-or-name>
-  tokn-session runtime stop|detach|restart <instance-id>";
+  tokn-session runtime stop|detach|restart <instance-id>
+  tokn-session runtime --ssh <alias> <command> [arguments]";
 
 #[derive(Debug)]
-pub(crate) enum RuntimeCommand {
+pub(crate) struct RuntimeCommand {
+  alias: Option<String>,
+  action: RuntimeAction,
+}
+
+#[derive(Debug)]
+enum RuntimeAction {
   Help,
   List { json: bool },
   Status { instance: String },
@@ -51,6 +59,47 @@ impl RuntimeMode {
 
 impl RuntimeCommand {
   pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+    let (alias, args) = match args {
+      [flag, alias, rest @ ..] if flag == "--ssh" => {
+        validate_alias(alias)?;
+        (Some(alias.clone()), rest)
+      }
+      _ => (None, args),
+    };
+    let action = RuntimeAction::parse(args)?;
+    if alias.is_some() && matches!(action, RuntimeAction::Status { .. }) {
+      return Err(
+        "Instance status is available on the local daemon. Use the SSH runtime list for remote inventory.".into(),
+      );
+    }
+    Ok(Self { alias, action })
+  }
+
+  pub(crate) fn run(self) -> Result<(), String> {
+    if matches!(self.action, RuntimeAction::Help) {
+      println!("{USAGE}");
+      return Ok(());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .map_err(|error| error.to_string())?;
+    runtime.block_on(async move {
+      let client = match self.alias {
+        Some(alias) => RuntimeClient::Ssh(SshViewer::connect_terminal(&alias).await?),
+        None => RuntimeClient::Local(tokn_session_daemon::ensure().await?),
+      };
+      let result = self.action.run_with(&client).await;
+      if let RuntimeClient::Ssh(connection) = &client {
+        connection.close();
+      }
+      result
+    })
+  }
+}
+
+impl RuntimeAction {
+  fn parse(args: &[String]) -> Result<Self, String> {
     match args {
       [] => Ok(Self::List { json: false }),
       [action] if action == "list" => Ok(Self::List { json: false }),
@@ -95,19 +144,7 @@ impl RuntimeCommand {
     }
   }
 
-  pub(crate) fn run(self) -> Result<(), String> {
-    if matches!(self, Self::Help) {
-      println!("{USAGE}");
-      return Ok(());
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-      .enable_all()
-      .build()
-      .map_err(|e| e.to_string())?;
-    runtime.block_on(async move { self.run_with(&tokn_session_daemon::ensure().await?).await })
-  }
-
-  async fn run_with(self, client: &DaemonClient) -> Result<(), String> {
+  async fn run_with(self, client: &RuntimeClient) -> Result<(), String> {
     match self {
       Self::Help => unreachable!(),
       Self::List { json: as_json } => {
@@ -122,27 +159,26 @@ impl RuntimeCommand {
               .map_err(|_| "Could not render runtime inventory")?
           );
         } else {
-          let profiles =
-            serde_json::from_value(profiles).map_err(|_| "Invalid runtime profiles from the Tokn daemon")?;
-          let inventory =
-            serde_json::from_value(inventory).map_err(|_| "Invalid runtime inventory from the Tokn daemon")?;
+          let profiles = serde_json::from_value(profiles).map_err(|_| "Invalid profiles from the Tokn host")?;
+          let inventory = serde_json::from_value(inventory).map_err(|_| "Invalid inventory from the Tokn host")?;
           print_inventory(profiles, inventory);
         }
       }
       Self::Status { instance } => {
         let status = client
-          .invoke("get_runtime_instance_status", json!({"instance_id": instance}))
+          .call::<Value>("get_runtime_instance_status", json!({"instance_id": instance}))
           .await?;
         println!("{}", serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?);
       }
       Self::Open { mode, profile } => {
         let profiles: Profiles = client.call("get_rpc_runtime_profiles", json!({})).await?;
-        let profile = select_profile(&profiles.profiles, &profile)?;
+        let profile = select_profile(&profiles.profiles, &profile, client)?;
         if profile.mode != mode {
           return Err(format!(
-            "The {} profile uses {} mode. Use `tokn-session runtime {} <profile-id>`.",
+            "The {} profile uses {} mode. Use `{} {} <profile-id>`.",
             profile.name,
             profile.mode.label().to_lowercase(),
+            client.command_prefix(),
             profile.mode.open_command()
           ));
         }
@@ -169,12 +205,13 @@ impl RuntimeCommand {
           .runtimes
           .iter()
           .find(|runtime| runtime.instance_id == instance)
-          .ok_or("No connected runtime has that instance ID. Run `tokn-session runtime list` for current IDs.")?;
+          .ok_or_else(|| client.refresh_error("No connected runtime has that instance ID"))?;
         if runtime.ownership != mode {
           return Err(format!(
-            "{} has {} ownership. Use `tokn-session runtime {} <instance-id>`.",
+            "{} has {} ownership. Use `{} {} <instance-id>`.",
             runtime.name,
             runtime.ownership.label().to_lowercase(),
+            client.command_prefix(),
             runtime.ownership.close_command()
           ));
         }
@@ -189,7 +226,7 @@ impl RuntimeCommand {
           )
           .await?;
         if !response.closed {
-          return Err("the Tokn daemon did not close the runtime".into());
+          return Err("The Tokn host did not close the runtime".into());
         }
         let result = if mode == RuntimeMode::Managed {
           "Stopped"
@@ -204,7 +241,7 @@ impl RuntimeCommand {
           .session_workers
           .iter()
           .find(|worker| worker.instance_id == instance)
-          .ok_or("No live Pi worker has that instance ID. Run `tokn-session runtime list` for current IDs.")?;
+          .ok_or_else(|| client.refresh_error("No live Pi worker has that instance ID"))?;
         if !worker.can_restart {
           return Err(
             worker
@@ -227,6 +264,32 @@ impl RuntimeCommand {
       }
     }
     Ok(())
+  }
+}
+
+enum RuntimeClient {
+  Local(DaemonClient),
+  Ssh(SshViewer),
+}
+
+impl RuntimeClient {
+  fn command_prefix(&self) -> String {
+    match self {
+      Self::Local(_) => "tokn-session runtime".into(),
+      Self::Ssh(connection) => format!("tokn-session runtime --ssh {}", connection.alias()),
+    }
+  }
+
+  fn refresh_error(&self, message: &str) -> String {
+    format!("{message}. Run `{} list` for current IDs.", self.command_prefix())
+  }
+
+  async fn call<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, String> {
+    match self {
+      Self::Local(client) => client.call(command, payload).await,
+      Self::Ssh(connection) => serde_json::from_value(connection.request(command, payload).await?)
+        .map_err(|_| "Invalid runtime response from the remote Tokn host".into()),
+    }
   }
 }
 
@@ -284,16 +347,22 @@ struct RestartResponse {
   message: String,
 }
 
-fn select_profile<'a>(profiles: &'a [Profile], selector: &str) -> Result<&'a Profile, String> {
+fn select_profile<'a>(profiles: &'a [Profile], selector: &str, client: &RuntimeClient) -> Result<&'a Profile, String> {
   if let Some(profile) = profiles.iter().find(|profile| profile.profile_id == selector) {
     return Ok(profile);
   }
   let mut matches = profiles.iter().filter(|profile| profile.name == selector);
-  let profile = matches
-    .next()
-    .ok_or("No runtime profile matches. Run `tokn-session runtime list` for profile IDs.")?;
+  let profile = matches.next().ok_or_else(|| {
+    format!(
+      "No runtime profile matches. Run `{} list` for profile IDs.",
+      client.command_prefix()
+    )
+  })?;
   if matches.next().is_some() {
-    return Err("Multiple runtime profiles share that name. Use a profile ID from `tokn-session runtime list`.".into());
+    return Err(format!(
+      "Multiple runtime profiles share that name. Use a profile ID from `{} list`.",
+      client.command_prefix()
+    ));
   }
   Ok(profile)
 }

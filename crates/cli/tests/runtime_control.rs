@@ -18,6 +18,18 @@ use tokn_session_storage::{
 };
 
 #[test]
+fn daemon_respects_an_existing_default_ssh_supervisor() {
+  let home = tempfile::tempdir().unwrap();
+  let paths = SessionPaths::from_home(home.path());
+  let owner = tokn_session_storage::viewer_host::ViewerHostOwner::try_claim(&paths)
+    .unwrap()
+    .unwrap();
+  assert!(stderr(run(home.path(), &["list"])).contains("Another viewer supervisor owns the default workspace"));
+  assert!(read_from(&paths).unwrap().is_none());
+  drop(owner);
+}
+
+#[test]
 fn runtime_commands_use_the_daemon_inventory_and_fence_actions() {
   let home = tempfile::tempdir().unwrap();
   let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

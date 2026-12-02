@@ -24,6 +24,31 @@ use tower_http::{
 pub mod daemon;
 pub mod runtime_control;
 mod shared;
+pub mod ssh_host;
+
+/// Serve a supervisor's loopback listener, giving open requests a bounded
+/// drain before releasing the native processes and publication leases.
+pub async fn serve_loopback(
+  listener: tokio::net::TcpListener,
+  router: Router,
+  shutdown: CancellationToken,
+) -> Result<(), String> {
+  use std::{future::IntoFuture, time::Duration};
+
+  let server = axum::serve(listener, router)
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+    .into_future();
+  tokio::pin!(server);
+  tokio::select! {
+    result = &mut server => result.map_err(|error| error.to_string()),
+    _ = shutdown.cancelled() => {
+      match tokio::time::timeout(Duration::from_secs(5), server).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Ok(()),
+      }
+    }
+  }
+}
 
 #[derive(Clone)]
 struct ApiState {
@@ -35,7 +60,7 @@ struct ApiState {
   shutdown: CancellationToken,
 }
 
-const VIEWER_PROTOCOL_VERSION: u32 = 4;
+pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
 type ApiError = (StatusCode, Json<Value>);
 fn error(status: StatusCode, message: impl Into<String>) -> ApiError {
@@ -49,6 +74,17 @@ pub fn router(
   origins: Vec<HeaderValue>,
   shutdown: CancellationToken,
 ) -> Router {
+  router_with_instance(service, events, token, origins, shutdown, None)
+}
+
+fn router_with_instance(
+  service: ViewerService,
+  events: broadcast::Sender<ViewerEvent>,
+  token: Option<String>,
+  origins: Vec<HeaderValue>,
+  shutdown: CancellationToken,
+  instance_id: Option<String>,
+) -> Router {
   let state = ApiState {
     service,
     events,
@@ -57,11 +93,17 @@ pub fn router(
     subscribers: Arc::new(Semaphore::new(32)),
     shutdown,
   };
+  let health = match instance_id {
+    Some(instance_id) => json!({
+      "version": VIEWER_PROTOCOL_VERSION,
+      "instance_id": instance_id,
+      "release": env!("CARGO_PKG_VERSION"),
+      "capabilities": ["runtime_management", "session_control"],
+    }),
+    None => json!({"version": VIEWER_PROTOCOL_VERSION}),
+  };
   Router::new()
-    .route(
-      "/api/v1/health",
-      get(|| async { Json(json!({"version": VIEWER_PROTOCOL_VERSION})) }),
-    )
+    .route("/api/v1/health", get(move || async move { Json(health) }))
     .route("/api/v1/events", get(general_events).post(scoped_events))
     .route(
       "/api/v1/shared",

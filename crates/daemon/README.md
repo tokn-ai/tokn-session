@@ -4,7 +4,8 @@ This library provides the per-user host for managed agent processes, attached
 connections, session bindings, pending interactions, and Viewer events. Both
 the CLI and native Desktop executable include it. Each can start a headless
 instance by relaunching its own executable with the `daemon` argument. An
-existing daemon can serve clients launched from either installation.
+existing daemon can serve clients launched from either installation. On Unix
+it also publishes a dedicated SSH viewer endpoint for the same supervisor.
 
 ```sh
 tokn-session runtime list

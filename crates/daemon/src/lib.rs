@@ -17,6 +17,7 @@ use std::net::Ipv4Addr;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokn_session_storage::{SessionPaths, runtime_control::RuntimeControlOwner};
+use tokn_viewer_api::ssh_host::PrivateViewerHost;
 use tokn_viewer_core::{ViewerService, relay_settings, runtime::ViewerRuntime};
 
 fn random_secret() -> Result<String, String> {
@@ -74,6 +75,11 @@ pub async fn serve_from_desktop() -> Result<(), String> {
 async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   let paths = SessionPaths::discover()?;
   let owner = RuntimeControlOwner::acquire(&paths)?;
+  let mut ssh = PrivateViewerHost::bind(&paths).await?;
+  #[cfg(unix)]
+  if ssh.is_none() {
+    return Err("The default viewer workspace is already served by another process. Stop that supervisor before starting the daemon.".into());
+  }
   let (private_listener, private_port) = listener().await?;
   let (hosted_listener, hosted_port) = listener().await?;
   let token = random_secret()?;
@@ -112,35 +118,25 @@ async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   .merge(readiness_router(hosted_token));
   let signal = tokio::spawn(shutdown_on_signal(shutdown.clone()));
   let result = tokio::try_join!(
-    listen(private_listener, private_api, shutdown.clone()),
-    listen(hosted_listener, hosted_api, shutdown.clone()),
+    tokn_viewer_api::serve_loopback(private_listener, private_api, shutdown.clone()),
+    tokn_viewer_api::serve_loopback(hosted_listener, hosted_api, shutdown.clone()),
+    async {
+      if let Some(host) = &mut ssh {
+        host
+          .serve(service.clone(), workers.events.clone(), shutdown.clone())
+          .await?;
+      }
+      Ok(())
+    },
   );
   signal.abort();
   shutdown.cancel();
   drop(workers);
   service.shutdown_managed_sessions().await;
   service.relay.shutdown().await;
+  drop(ssh);
   drop(registration);
   result.map(|_| ())
-}
-
-async fn listen(listener: TcpListener, router: Router, shutdown: CancellationToken) -> Result<(), String> {
-  use std::{future::IntoFuture, time::Duration};
-
-  let server = axum::serve(listener, router)
-    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-    .into_future();
-  tokio::pin!(server);
-  tokio::select! {
-    result = &mut server => result.map_err(|error| error.to_string()),
-    _ = shutdown.cancelled() => {
-      // An idle TCP peer or a half-uploaded HTTP body cannot hold up native cleanup.
-      match tokio::time::timeout(Duration::from_secs(5), server).await {
-        Ok(result) => result.map_err(|error| error.to_string()),
-        Err(_) => Ok(()),
-      }
-    }
-  }
 }
 
 async fn shutdown_on_signal(shutdown: CancellationToken) {

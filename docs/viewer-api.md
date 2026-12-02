@@ -1,5 +1,8 @@
 # Remote session viewer
 
+Tokn Desktop and CLI can bootstrap the remote API over SSH.
+See [SSH connections](ssh-connections.md).
+
 For one endpoint spanning multiple hosts, use the [Session Hub](hub.md).
 Each host retains this API on loopback and connects outward to the Hub.
 Clients use [encrypted machine access](hub-e2ee.md), with decryption on the
@@ -15,6 +18,7 @@ a browser frontend and its HTTP/SSE API independently.
 Desktop → Tauri           → private daemon API ─┐
 CLI runtime commands      → private daemon API ─┼→ daemon-owned viewer-core
 Desktop's Hub connector   → hosted HTTP/SSE ────┘
+SSH → registered HTTP/SSE → daemon or standalone default viewer-api
 Browser → standalone viewer-api → viewer-core
 ```
 

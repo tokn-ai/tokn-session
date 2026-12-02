@@ -64,12 +64,17 @@ tokn-session runtime restart <pi-worker-instance-id>
 ```
 
 Use the instance ID from `runtime list` to target a live runtime or Pi worker.
-`status` prints its bound sessions, current execution state and pending interactions
-as JSON. An unavailable baseline is reported as null.
+On the local daemon, `status` prints its bound sessions, current execution state
+and pending interactions as JSON. An unavailable baseline is reported as null.
 `stop` closes a process owned by the daemon. `detach` closes its connection
 to an external server. `restart` replaces a live Pi worker and resumes its
 conversation. Restart interrupts any active turn. Save launch profiles in
 **Agent runtimes**.
+
+Use `tokn-session runtime --ssh <alias> list` for a remote machine. The same
+SSH option works with start, connect, stop, detach and restart. Tokn provisions
+the remote service when needed. OpenSSH shows interactive login prompts in the
+terminal. See [SSH connections](../../docs/ssh-connections.md).
 
 Codex uses the local executable without requiring an executor configuration:
 

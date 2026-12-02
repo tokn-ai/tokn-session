@@ -50,6 +50,25 @@ fn help_after_valid_options_skips_execution_and_required_arguments() {
 }
 
 #[test]
+fn ssh_runtime_help_and_invalid_destinations_do_not_connect() {
+  let output = run(&["runtime", "--ssh", "user@test-host", "--help"]);
+  assert!(output.status.success());
+  assert!(
+    String::from_utf8(output.stdout)
+      .unwrap()
+      .contains("runtime --ssh <alias>")
+  );
+  assert_error(
+    run(&["runtime", "--ssh", "-oProxyCommand=invalid", "list"]),
+    "Enter an SSH alias",
+  );
+  assert_error(
+    run(&["runtime", "--ssh", "test-host", "status", "instance"]),
+    "Instance status is available on the local daemon",
+  );
+}
+
+#[test]
 fn empty_and_invalid_invocations_remain_errors() {
   for (args, expected) in [
     (vec![], "usage:"),

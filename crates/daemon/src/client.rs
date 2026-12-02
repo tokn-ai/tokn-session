@@ -220,6 +220,12 @@ pub async fn ensure() -> Result<DaemonClient, String> {
     if let Some((_, exited)) = &mut launch {
       let child_done = !matches!(exited.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
       if child_done && RuntimeControlOwner::try_acquire(&paths)?.is_some() {
+        #[cfg(unix)]
+        if tokn_session_storage::viewer_host::owner_active(&paths)? {
+          return Err(
+            "Another viewer supervisor owns the default workspace. Stop it before starting the local daemon.".into(),
+          );
+        }
         return Err("Daemon startup failed. Run `tokn-session daemon` for the startup error.".into());
       }
     } else if let Some(start) = try_acquire_private_lock(&paths.viewer_dir().join("daemon-start.lock"))? {

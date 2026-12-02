@@ -64,6 +64,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/viewer-core`: shared viewer domain, index scheduler, snapshot/follow readers, and Relay supervision.
 - `crates/daemon`: per-user native runtime owner, private daemon client, Desktop review channel, and independently authenticated hosted listener.
 - `crates/viewer-api`: HTTP/SSE adapter and optional static web UI host for browser clients.
+- `crates/viewer-connection`: native SSH bootstrap and transport for Desktop and CLI clients.
 - `apps/viewer`: shared React UI; local desktop connects to the daemon, remote app/browser clients reach the host through encrypted Hub tunnels.
 - `apps/apell` and `crates/apell-client`: Apell package entry and portable Rust guest, sharing the viewer and Hub core with desktop; iOS/Android run this applet.
 - `vendor/`: source-of-truth checkouts for upstream projects. Do not edit vendored code unless explicitly asked.

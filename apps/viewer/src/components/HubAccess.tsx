@@ -32,6 +32,7 @@ export interface HubAccessProps {
   startup_host_id?: string | null;
   on_local?: () => void;
   local_error?: string;
+  desktop_machines?: (before_open: () => void) => ReactNode;
   on_machine_open?: (selection: HubMachineSelection) => void;
   on_hub_ready?: (hub_url: string) => void;
   on_hub_closed?: () => void;
@@ -40,7 +41,7 @@ export interface HubAccessProps {
   account_control?: ReactNode;
 }
 
-export function HubAccess({ visible = true, browser_view, initial_hub_url = window.location.origin, startup_host_id, on_local, local_error, on_machine_open, on_hub_ready, on_hub_closed, known_hub_urls = [], account_roster, account_control }: HubAccessProps) {
+export function HubAccess({ visible = true, browser_view, initial_hub_url = window.location.origin, startup_host_id, on_local, local_error, desktop_machines, on_machine_open, on_hub_ready, on_hub_closed, known_hub_urls = [], account_roster, account_control }: HubAccessProps) {
   const [draft_hub_url, setDraftHubUrl] = useState(initial_hub_url);
   const [service, setService] = useState<HubAccessService>();
   const [hosts, setHosts] = useState<SavedHubHost[]>([]);
@@ -319,6 +320,7 @@ export function HubAccess({ visible = true, browser_view, initial_hub_url = wind
       <div className="hub-this-machine-actions"><button aria-label="Open This machine" disabled={!on_local} onClick={() => { changeHost(); on_local?.(); }}>{local_error ? "Retry" : "Open"}</button>
       <HostSetup /></div>
     </section>}
+    {desktop && desktop_machines?.(changeHost)}
     {native && known_hubs.length > 0 && <nav className="hub-known-hubs" aria-label="Saved Hubs"><span className="hub-field-label">Remote machines through</span>
       {known_hubs.map((url) => <button key={url} aria-pressed={service?.hub_url === url} disabled={busy} onClick={() => { changeHost(); setDraftHubUrl(url); void action("loading_hub", (signal) => loadService(url, signal, null)); }}>{url}</button>)}
     </nav>}

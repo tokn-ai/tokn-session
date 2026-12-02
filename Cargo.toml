@@ -43,6 +43,7 @@ members = [
   "crates/hub-transport",
   "crates/viewer-core",
   "crates/viewer-api",
+  "crates/viewer-connection",
 ]
 resolver = "2"
 
@@ -103,4 +104,5 @@ tokn-session-storage = { version = "0.1.1", path = "crates/storage" }
 tokn-session-daemon = { version = "0.1.1", path = "crates/daemon" }
 tokn-viewer-api = { version = "0.1.1", path = "crates/viewer-api" }
 tokn-viewer-core = { version = "0.1.1", path = "crates/viewer-core" }
+tokn-viewer-connection = { version = "0.1.1", path = "crates/viewer-connection" }
 zeromq = "0.6.0"

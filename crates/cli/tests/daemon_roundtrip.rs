@@ -11,7 +11,7 @@ use std::{
   time::Duration,
 };
 use tokn_session_daemon::{DaemonClient, discover_in};
-use tokn_session_storage::SessionPaths;
+use tokn_session_storage::{SessionPaths, runtime_control, viewer_host};
 use uuid::Uuid;
 
 struct Fixture {
@@ -95,6 +95,63 @@ async fn until<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
   .expect("fixture did not reach expected state")
 }
 
+async fn assert_ssh_viewer_shares_runtime(paths: &SessionPaths, instance: &str) {
+  let ssh = until(async || viewer_host::read(paths).unwrap()).await;
+  let native = runtime_control::read_from(paths).unwrap().unwrap();
+  assert_ne!(ssh.port, native.port);
+  assert!(ssh.token != native.token);
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .timeout(Duration::from_secs(5))
+    .build()
+    .unwrap();
+  let command = |port: u16, path: &str, token: &str| {
+    client
+      .post(format!("http://127.0.0.1:{port}/api/v1/{path}"))
+      .bearer_auth(token)
+      .json(&json!({}))
+  };
+
+  let health = client
+    .get(format!("http://127.0.0.1:{}/api/v1/health", ssh.port))
+    .bearer_auth(&ssh.token)
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json::<viewer_host::ViewerHostHealth>()
+    .await
+    .unwrap();
+  assert_eq!(health.version, viewer_host::VIEWER_PROTOCOL_VERSION);
+  assert_eq!(health.instance_id, ssh.instance_id);
+  let inventory = command(ssh.port, "list_rpc_runtimes", &ssh.token)
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+  assert!(
+    inventory["runtimes"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .any(|runtime| runtime["instance_id"] == instance)
+  );
+
+  for (port, token) in [(ssh.port, &native.token), (native.port, &ssh.token)] {
+    let response = command(port, "list_rpc_runtimes", token).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+  }
+  for path in ["get_hosted_endpoint", "stop_daemon"] {
+    let response = command(ssh.port, path, &ssh.token).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+  }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_and_pending_permission_survive_disconnecting_the_viewer() {
   let fixture = Fixture::new();
@@ -134,6 +191,8 @@ async fn runtime_and_pending_permission_survive_disconnecting_the_viewer() {
   fixture.cli(&["runtime", "start", profile]);
   let inventory: Value = serde_json::from_str(&fixture.cli(&["runtime", "list", "--json"])).unwrap();
   let instance = inventory["inventory"]["runtimes"][0]["instance_id"].as_str().unwrap();
+  let paths = SessionPaths::from_home(fixture.home.path());
+  assert_ssh_viewer_shares_runtime(&paths, instance).await;
   let viewer = fixture.viewer().await;
   let key = until(async || {
     let page = viewer
@@ -227,4 +286,6 @@ async fn runtime_and_pending_permission_survive_disconnecting_the_viewer() {
     );
   }
   assert!(trace.contains("allow-fixture"));
+  fixture.cli(&["daemon", "stop"]);
+  assert!(viewer_host::read(&paths).unwrap().is_none());
 }

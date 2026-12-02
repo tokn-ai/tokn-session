@@ -399,6 +399,7 @@ pub fn help() -> String {
   tokn-session runtime status <instance-id>
   tokn-session runtime start|connect <profile-id-or-name>
   tokn-session runtime stop|detach|restart <instance-id>
+  tokn-session runtime --ssh <alias> <command> [arguments]
   tokn-session resume [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [--endpoint <codex-endpoint>|--executor <zcode-executable>] [session-id-or-path]
   tokn-session steer --source codex [--session-dir <dir>] [--endpoint <codex-endpoint>] [--] <session-id-or-path> <message>
   tokn-session edit --source zcode [--session-dir <dir>] [--executor <zcode-executable>] [--] <session-id-or-path> <replacement>

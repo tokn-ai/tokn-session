@@ -13,9 +13,14 @@ export interface HubMachineSelection {
   host_id: string;
 }
 
-export type MachineSelection = { kind: "local" } | HubMachineSelection;
+export interface SshMachineSelection {
+  kind: "ssh";
+  alias: string;
+}
 
-/** Network path is independent of viewer lifecycle and always carries Noise E2EE. */
+export type MachineSelection = { kind: "local" } | HubMachineSelection | SshMachineSelection;
+
+/** Network path inside a Hub connection, independent of viewer lifecycle. */
 export interface TransportState {
   kind: "direct" | "relay";
   reason?: string;
@@ -26,6 +31,7 @@ export interface MachinePreferences {
   version: 1;
   selected_machine: MachineSelection | null;
   hub_urls: string[];
+  ssh_aliases?: string[];
 }
 
 /** Display defaults owned by this viewing device, never by a session host. */
