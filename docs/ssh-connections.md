@@ -14,7 +14,10 @@ SSH connections use system OpenSSH on Unix. Verify the alias in OpenSSH first
 and configure key or agent authentication for a non-interactive connection.
 The remote account needs a compatible `tokn-viewer-api` on its
 non-interactive SSH PATH and permission to forward to its own loopback interface.
-Tokn invokes the installed binary to start or reuse a user-owned service.
+To install the binary from a Tokn checkout on the remote machine, run
+`cargo install --path crates/viewer-api --locked` and make sure the install
+directory is on that account’s SSH PATH. Tokn invokes the binary to start or
+reuse a user-owned service.
 
 The service holds an exclusive publication lock for the default workspace and
 publishes a private authenticated viewer endpoint. The SSH client forwards that

@@ -223,7 +223,11 @@ impl Tunnel {
     let mut command = ssh_command(ssh);
     // A second SSH session could connect to a different host if DNS or the
     // alias configuration changes. Fail closed if this master cannot be used.
+    // The master already read SSH configuration. A fresh config read could
+    // send unrelated LocalForward or RemoteForward entries to the master.
     command.args([
+      "-F",
+      "/dev/null",
       "-S",
       socket_path(&control)?,
       "-o",
