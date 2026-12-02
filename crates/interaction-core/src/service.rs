@@ -345,6 +345,13 @@ impl InteractionService {
         ));
       }
     }
+    if let Command::EditLastMessage {
+      text,
+      expected_message_id,
+    } = &request.command
+    {
+      validate_edit_last_message(text, expected_message_id)?;
+    }
     if !request.command.is_mutation() {
       let generation = entry.cache.lock().unwrap_or_else(|error| error.into_inner()).generation;
       let reply = entry.adapter.execute(request.clone()).await?;
@@ -368,7 +375,10 @@ impl InteractionService {
     let fingerprint: [u8; 32] =
       Sha256::digest(serde_json::to_vec(&request.command).map_err(|_| InteractionError::invalid("Invalid command"))?)
         .into();
-    let message = matches!(request.command, Command::Message { .. });
+    let message = matches!(
+      request.command,
+      Command::Message { .. } | Command::EditLastMessage { .. }
+    );
     {
       let mut admission = self.0.admission.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(response) = admission
@@ -391,7 +401,7 @@ impl InteractionService {
       if message && admission.messages.contains(&scope) {
         return Err(InteractionError::new(
           ErrorKind::Conflict,
-          "A message is already awaiting native admission",
+          "A message or edit is already awaiting native admission",
         ));
       }
       if let Command::Respond { interaction_id, .. } = &request.command {
@@ -576,7 +586,7 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
         && (request.target.session_id.is_none() || item.session_id == request.target.session_id)
     }),
     (Command::Message { .. }, Reply::Admission(_))
-    | (Command::Respond { .. } | Command::CancelTurn, Reply::Acknowledged) => true,
+    | (Command::EditLastMessage { .. } | Command::Respond { .. } | Command::CancelTurn, Reply::Acknowledged) => true,
     _ => false,
   };
   if matches {
@@ -777,6 +787,16 @@ fn validate_response(pending: &PendingInteraction, response: &InteractionRespons
       "Response kind does not match the live interaction",
     )),
   }
+}
+
+pub fn validate_edit_last_message(text: &str, expected_message_id: &str) -> Result<(), InteractionError> {
+  let max_length = crate::managed_sessions::MAX_INPUT_LENGTH;
+  if text.trim().is_empty() || text.chars().count() > max_length {
+    return Err(InteractionError::invalid(format!(
+      "The replacement message must contain between 1 and {max_length} characters"
+    )));
+  }
+  validate_id(expected_message_id).map_err(|_| InteractionError::invalid("Invalid native user message identity"))
 }
 
 fn validate_id(id: &str) -> Result<(), InteractionError> {

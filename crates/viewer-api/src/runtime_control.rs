@@ -48,6 +48,28 @@ impl RuntimeControlCommand {
   }
 }
 
+enum LocalCommand {
+  Runtime(RuntimeControlCommand),
+  Session,
+}
+
+impl LocalCommand {
+  fn parse(command: &str) -> Option<Self> {
+    if command == "control_cli_session" {
+      Some(Self::Session)
+    } else {
+      RuntimeControlCommand::parse(command).map(Self::Runtime)
+    }
+  }
+
+  async fn invoke(self, service: &ViewerService, payload: Value) -> Result<Value, CommandError> {
+    match self {
+      Self::Runtime(command) => command.invoke(service, payload).await,
+      Self::Session => response(service.control_cli_session(request(payload)?).await),
+    }
+  }
+}
+
 fn request<T: DeserializeOwned>(mut payload: Value) -> Result<T, CommandError> {
   let request = payload.as_object_mut().and_then(|object| object.remove("request"));
   serde_json::from_value(request.unwrap_or(Value::Null))
@@ -80,7 +102,7 @@ where
         let service = service.clone();
         let requests = requests.clone();
         async move {
-          let command = RuntimeControlCommand::parse(&command)
+          let command = LocalCommand::parse(&command)
             .ok_or_else(|| super::error(StatusCode::NOT_FOUND, "Unknown runtime command"))?;
           let _permit = requests
             .try_acquire()
@@ -96,7 +118,8 @@ where
         }
       }),
     )
-    .layer(DefaultBodyLimit::max(16 * 1024))
+    // Bound the encoded envelope, including escape expansion of message text.
+    .layer(DefaultBodyLimit::max(128 * 1024))
     .layer(middleware::from_fn(move |request: Request, next: Next| {
       let token = token.clone();
       let shutdown = shutdown.clone();
@@ -174,6 +197,14 @@ mod tests {
       );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(RuntimeControlCommand::parse("control_cli_session").is_none());
+    assert_eq!(
+      ask("control_cli_session", "Bearer test-token", true)
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::FORBIDDEN
+    );
     let response = ask("list_rpc_runtimes", "Bearer test-token", false).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();

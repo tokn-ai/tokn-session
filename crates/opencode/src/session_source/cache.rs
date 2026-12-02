@@ -285,6 +285,7 @@ fn read_message_rows(
   flavor: SessionDatabaseFlavor,
   budget: &mut SourceBudget,
 ) -> Result<Vec<RawRecord>, String> {
+  let branch = ActiveBranch::load(connection, capabilities, flavor, session_id)?;
   let mut messages = Vec::new();
   let mut indices = HashMap::new();
   let mut statement = connection
@@ -304,6 +305,9 @@ fn read_message_rows(
     .map_err(|e| e.to_string())?;
   for row in rows {
     let (id, time, data) = row.map_err(|e| e.to_string())?;
+    if branch.as_ref().is_some_and(|branch| branch.position(&id).is_none()) {
+      continue;
+    }
     budget.add(id.len().saturating_add(data.len()))?;
     indices.insert(id.clone(), messages.len());
     messages.push(RawRecord {
@@ -336,8 +340,11 @@ fn read_message_rows(
     .map_err(|e| e.to_string())?;
   for row in rows {
     let (id, message_id, time, data) = row.map_err(|e| e.to_string())?;
-    budget.add(id.len().saturating_add(message_id.len()).saturating_add(data.len()))?;
-    if let Some(&index) = indices.get(&message_id) {
+    let index = indices.get(&message_id);
+    if branch.is_none() || index.is_some() {
+      budget.add(id.len().saturating_add(message_id.len()).saturating_add(data.len()))?;
+    }
+    if let Some(&index) = index {
       messages[index].parts.push(RawPart {
         id,
         time,
@@ -345,6 +352,9 @@ fn read_message_rows(
         kind: None,
       });
     }
+  }
+  if let Some(branch) = branch {
+    messages.sort_unstable_by_key(|message| branch.position(message.source_id()));
   }
   Ok(messages)
 }

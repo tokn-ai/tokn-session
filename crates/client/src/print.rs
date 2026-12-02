@@ -130,7 +130,7 @@ fn run_print_session(request: PrintSessionRequest) -> Result<(), String> {
   }
   if matches!(request.source, Source::Dsh | Source::WorkBuddy) {
     return Err(format!(
-      "{} currently supports historical list/show/browse only; create/append are not implemented",
+      "{} currently supports historical list/show/resume only; create/append are not implemented",
       request.source.as_str()
     ));
   }

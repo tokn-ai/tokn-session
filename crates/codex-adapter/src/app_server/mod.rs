@@ -671,6 +671,9 @@ impl CodexAdapter {
           native_id: Some(turn_id),
         }))
       }
+      Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
+        "Codex adapter does not support editing the last user message",
+      )),
       Command::CancelTurn => {
         let id =
           session.ok_or_else(|| InteractionError::invalid("Codex cancellation requires an explicit thread ID"))?;

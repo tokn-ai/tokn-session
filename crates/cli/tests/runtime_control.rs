@@ -120,6 +120,63 @@ fn help_works_without_desktop_and_commands_do_not_create_runtime_storage() {
   assert!(!SessionPaths::from_home(home.path()).viewer_dir().exists());
 }
 
+#[test]
+fn steer_sends_one_fenced_command_to_desktop_with_the_exact_saved_session() {
+  let home = tempfile::tempdir().unwrap();
+  let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  listener.set_nonblocking(true).unwrap();
+  let token = "d".repeat(43);
+  let _registration = RuntimeControlRegistration::publish(
+    &SessionPaths::from_home(home.path()),
+    listener.local_addr().unwrap().port(),
+    token.clone(),
+  )
+  .unwrap();
+  let rollout = home.path().join("fixture.jsonl");
+  let session_id = "019c7fe3-52f5-7c61-aa71-c7341f8dfa10";
+  let history = json!({"type": "session_meta", "payload": {"id": session_id, "cwd": "/fixture"}});
+  std::fs::write(&rollout, format!("{history}\n")).unwrap();
+
+  let host = thread::spawn(move || {
+    let mut stream = accept(&listener);
+    let request = read_request(&stream, &token);
+    let body = r#"{"message":"Active turn steered"}"#;
+    write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    )
+    .unwrap();
+    request
+  });
+  let output = Command::new(env!("CARGO_BIN_EXE_tokn-session"))
+    .args(["steer", "--source", "codex", "--"])
+    .arg(&rollout)
+    .arg("-Literal\nUnicode 🌱")
+    .env("HOME", home.path())
+    .output()
+    .unwrap();
+  assert_eq!(stdout(output).trim(), "Active turn steered");
+  let (command, mut payload) = host.join().unwrap();
+  assert_eq!(command, "control_cli_session");
+  let request_id = payload["request"]
+    .as_object_mut()
+    .unwrap()
+    .remove("request_id")
+    .unwrap();
+  assert!(uuid::Uuid::parse_str(request_id.as_str().unwrap()).is_ok());
+  assert_eq!(
+    payload,
+    json!({ "request": {
+    "provider": "codex",
+    "session_id": session_id,
+    "source_path": std::path::absolute(&rollout).unwrap(),
+    "action": { "kind": "steer", "text": "-Literal\nUnicode 🌱" },
+  } })
+  );
+  assert_eq!(std::fs::read_to_string(&rollout).unwrap(), format!("{history}\n"));
+}
+
 fn run(home: &Path, args: &[&str]) -> Output {
   Command::new(env!("CARGO_BIN_EXE_tokn-session"))
     .arg("runtime")

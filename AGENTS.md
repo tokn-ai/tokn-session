@@ -30,7 +30,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - The CLI binary is `tokn-session`.
 - Commands are top-level. Do not reintroduce a `sessions` namespace.
 - Historical sources today are `pi`, `codex`, `opencode`, `zcode`, `qoder`, `grok`, `workbuddy`, and `dsh`.
-- Current implemented commands are `list`, `show`, `browse`, `create`, `append`, `tools`, and `runtime`.
+- Current implemented commands are `list`, `show`, `resume`, `steer`, `edit`, `create`, `append`, `tools`, and `runtime`.
 - `attach` is a future CLI command.
 - Provider-native events are normalized for display first; exact round-trip preservation is not a current goal.
 - Unknown events should stay visible enough to discover new provider shapes.

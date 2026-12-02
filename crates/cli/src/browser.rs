@@ -1,8 +1,14 @@
+mod composer;
+
 use std::collections::BTreeSet;
 use std::io::{self, Stdout};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+  self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
@@ -11,23 +17,40 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use tokn_session_client::{AgentClient, Source};
 use tokn_session_core::{AgentEvent, LoadedSession, SessionHistoryStatus, SessionRef};
 use tokn_session_render::{EventDisplay, display_event};
 
-pub fn browse_session(session: &LoadedSession) -> Result<(), String> {
-  ensure_browsable_history(session)?;
+use crate::session_control::{self, ControlKind};
+use composer::{Composer, ComposerAction};
+
+pub fn resume(source: Source, session_dir: Option<PathBuf>, selector: Option<String>) -> Result<(), String> {
+  let load = |selector: &str| AgentClient::load_session(source, session_dir.clone(), selector);
+  if let Some(selector) = selector {
+    return resume_session(source, || load(&selector));
+  }
+  let sessions = AgentClient::list_sessions(source, session_dir.clone())?;
+  resume_sessions(source, sessions, load)
+}
+
+fn resume_session(
+  source: Source,
+  mut load_session: impl FnMut() -> Result<LoadedSession, String>,
+) -> Result<(), String> {
+  let mut session = load_session()?;
+  ensure_browsable_history(&session)?;
   let mut terminal = BrowserTerminal::enter()?;
-  let result = EventBrowser::new(session).run(&mut terminal.terminal);
+  let result = EventBrowser::new(&session).run(&mut terminal.terminal, source, &mut session, load_session);
   terminal.leave()?;
   result
 }
 
-pub fn browse_sessions<F>(sessions: Vec<SessionRef>, mut load_session: F) -> Result<(), String>
+fn resume_sessions<F>(source: Source, sessions: Vec<SessionRef>, mut load_session: F) -> Result<(), String>
 where
   F: FnMut(&str) -> Result<LoadedSession, String>,
 {
   let mut terminal = BrowserTerminal::enter()?;
-  let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, &mut load_session);
+  let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, source, &mut load_session);
   terminal.leave()?;
   result
 }
@@ -41,9 +64,21 @@ impl BrowserTerminal {
   fn enter() -> Result<Self, String> {
     enable_raw_mode().map_err(|err| format!("failed to enable raw mode: {err}"))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).map_err(|err| format!("failed to enter alternate screen: {err}"))?;
-    let terminal =
-      Terminal::new(CrosstermBackend::new(stdout)).map_err(|err| format!("failed to create terminal: {err}"))?;
+    let terminal = execute!(stdout, EnterAlternateScreen)
+      .and_then(|()| {
+        if let Err(error) = execute!(stdout, EnableBracketedPaste)
+          && error.kind() != io::ErrorKind::Unsupported
+        {
+          return Err(error);
+        }
+        Terminal::new(CrosstermBackend::new(stdout))
+      })
+      .map_err(|error| {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+        format!("failed to set up the session terminal: {error}")
+      })?;
     Ok(Self {
       terminal,
       restored: false,
@@ -54,11 +89,20 @@ impl BrowserTerminal {
     if self.restored {
       return Ok(());
     }
-    disable_raw_mode().map_err(|err| format!("failed to disable raw mode: {err}"))?;
-    execute!(self.terminal.backend_mut(), LeaveAlternateScreen)
-      .map_err(|err| format!("failed to leave alternate screen: {err}"))?;
+    let paste = execute!(self.terminal.backend_mut(), DisableBracketedPaste).or_else(|error| {
+      if error.kind() == io::ErrorKind::Unsupported {
+        Ok(())
+      } else {
+        Err(error)
+      }
+    });
+    let screen = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+    let raw_mode = disable_raw_mode();
     self.restored = true;
-    Ok(())
+    paste
+      .and(screen)
+      .and(raw_mode)
+      .map_err(|err| format!("failed to restore the session terminal: {err}"))
   }
 }
 
@@ -97,7 +141,12 @@ impl SessionBrowser {
     }
   }
 
-  fn run<F>(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>, load_session: &mut F) -> Result<(), String>
+  fn run<F>(
+    &mut self,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    source: Source,
+    load_session: &mut F,
+  ) -> Result<(), String>
   where
     F: FnMut(&str) -> Result<LoadedSession, String>,
   {
@@ -117,9 +166,9 @@ impl SessionBrowser {
         SessionBrowserAction::Continue => {}
         SessionBrowserAction::Quit => return Ok(()),
         SessionBrowserAction::Open(id) => {
-          let loaded = load_session(&id)?;
+          let mut loaded = load_session(&id)?;
           ensure_browsable_history(&loaded)?;
-          EventBrowser::new(&loaded).run(terminal)?;
+          EventBrowser::new(&loaded).run(terminal, source, &mut loaded, || load_session(&id))?;
         }
       }
     }
@@ -259,27 +308,142 @@ impl EventBrowser {
     }
   }
 
-  fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<(), String> {
+  fn run(
+    &mut self,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    source: Source,
+    session: &mut LoadedSession,
+    mut load_session: impl FnMut() -> Result<LoadedSession, String>,
+  ) -> Result<(), String> {
+    let mut composer: Option<Composer> = None;
+    let mut pending: Option<(Receiver<Result<String, String>>, Composer)> = None;
+    let mut status = String::new();
     loop {
+      let reply = match pending.as_ref().map(|(receiver, _)| receiver.try_recv()) {
+        Some(Ok(reply)) => Some(reply),
+        Some(Err(TryRecvError::Disconnected)) => Some(Err("Could not confirm the session action".into())),
+        _ => None,
+      };
+      if let Some(reply) = reply
+        && let Some((_, draft)) = pending.take()
+      {
+        status = match reply {
+          Ok(message) => match self.refresh(session, &mut load_session) {
+            Ok(()) => message,
+            Err(error) => format!("{message}. Could not refresh history: {error}"),
+          },
+          Err(error) => {
+            composer = Some(draft);
+            error
+          }
+        };
+      }
       terminal
-        .draw(|frame| self.draw(frame))
+        .draw(|frame| {
+          if let Some(composer) = &composer {
+            composer.draw(frame, &status);
+          } else {
+            self.draw(frame, source, &status);
+          }
+        })
         .map_err(|err| format!("failed to draw browser: {err}"))?;
 
       if !event::poll(Duration::from_millis(200)).map_err(|err| format!("failed to poll events: {err}"))? {
         continue;
       }
 
-      if let Event::Key(key) = event::read().map_err(|err| format!("failed to read event: {err}"))? {
-        if self.handle_key(key) {
-          return Ok(());
+      let event = event::read().map_err(|err| format!("failed to read event: {err}"))?;
+      if let Some(draft) = &mut composer {
+        match draft.handle(event) {
+          ComposerAction::Continue => {}
+          ComposerAction::Cancel => {
+            composer = None;
+            status.clear();
+          }
+          ComposerAction::Submit => {
+            let (request_id, target, text) = draft.submission();
+            if let Err(error) = session_control::validate_text(&text) {
+              status = error;
+              continue;
+            }
+            let reference = session.reference.clone();
+            let (sender, receiver) = mpsc::channel();
+            match std::thread::Builder::new().spawn(move || {
+              let _ = sender.send(session_control::submit(source, &reference, request_id, target, text));
+            }) {
+              Ok(_) => {
+                pending = composer.take().map(|draft| (receiver, draft));
+                status = "Waiting for Tokn Desktop…".into();
+              }
+              Err(error) => status = format!("Could not send the session action: {error}"),
+            }
+          }
         }
+        continue;
+      }
+      let Event::Key(key) = event else { continue };
+      if key.kind == KeyEventKind::Release {
+        continue;
+      }
+      if pending.is_some() && matches!(key.code, KeyCode::Char('q' | 's' | 'e' | 'r') | KeyCode::Esc) {
+        continue;
+      }
+      let kind = match key.code {
+        KeyCode::Char('s') => ControlKind::Steer,
+        KeyCode::Char('e') => ControlKind::Edit,
+        KeyCode::Char('r') => {
+          status = self.refresh(session, &mut load_session).err().unwrap_or_default();
+          continue;
+        }
+        _ => {
+          if self.handle_key(key) {
+            return Ok(());
+          }
+          continue;
+        }
+      };
+      let prepared = kind.ensure_supported(source).and_then(|()| {
+        if matches!(kind, ControlKind::Edit) {
+          self.refresh(session, &mut load_session)?;
+        }
+        kind.prepare(session)
+      });
+      match prepared {
+        Ok((target, text)) => {
+          composer = Some(Composer::new(kind, target, text));
+          status.clear();
+        }
+        Err(error) => status = error,
       }
     }
   }
 
-  fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
+  fn refresh(
+    &mut self,
+    session: &mut LoadedSession,
+    load_session: &mut impl FnMut() -> Result<LoadedSession, String>,
+  ) -> Result<(), String> {
+    let updated = load_session()?;
+    ensure_browsable_history(&updated)?;
+    if updated.reference.id != session.reference.id || updated.reference.path != session.reference.path {
+      return Err("The saved session selection changed. Reopen the session before continuing.".into());
+    }
+    *session = updated;
+    // Row indices can change after a native edit. Refresh the view when the
+    // durable transcript differs and keep the selected index in range.
+    let rows: Vec<_> = session.events.iter().enumerate().map(EventRow::new).collect();
+    if self.rows != rows {
+      self.rows = rows;
+      self.expanded.clear();
+      self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+      self.scroll = self.scroll.min(self.selected);
+    }
+    Ok(())
+  }
+
+  fn draw(&mut self, frame: &mut ratatui::Frame<'_>, source: Source, status: &str) {
     let area = frame.area();
-    let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+    let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]).split(area);
     let help = format!(
       "Session {}  {}/{}  j/k move  h/l collapse/expand  Enter toggle  z solo  C collapse all  q quit",
       self.session_id,
@@ -295,6 +459,17 @@ impl EventBrowser {
     self.keep_selected_visible(height);
     let lines = self.visible_lines(height);
     frame.render_widget(Paragraph::new(lines), chunks[1]);
+    let controls = if status.is_empty() {
+      match source {
+        Source::Codex => "s steer  r refresh",
+        Source::ZCode => "e edit last message  r refresh",
+        _ => "r refresh",
+      }
+      .into()
+    } else {
+      composer::display_text(status)
+    };
+    frame.render_widget(Paragraph::new(controls), chunks[2]);
   }
 
   fn handle_key(&mut self, key: KeyEvent) -> bool {
@@ -411,6 +586,7 @@ impl EventBrowser {
   }
 }
 
+#[derive(PartialEq)]
 struct EventRow {
   kind: &'static str,
   summary: String,

@@ -744,6 +744,9 @@ impl InteractionAdapter for OpenCodeAdapter {
           interaction_id,
           response,
         } => self.respond(session, interaction_id, response).await,
+        Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
+          "OpenCode adapter does not support editing the last user message",
+        )),
         Command::CancelTurn => {
           self.require_v2_session(session).await?;
           self.ensure_open()?;

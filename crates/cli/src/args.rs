@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use tokn_session_client::Source;
 
+use crate::session_control::ControlKind;
+
 #[derive(Debug)]
 pub struct Cli {
   pub command: Command,
@@ -24,10 +26,17 @@ pub enum Command {
     scope: ShowScope,
     session_dir: Option<PathBuf>,
   },
-  Browse {
+  Resume {
     source: Source,
     session: Option<String>,
     session_dir: Option<PathBuf>,
+  },
+  Control {
+    kind: ControlKind,
+    source: Source,
+    session: String,
+    session_dir: Option<PathBuf>,
+    text: String,
   },
   Create {
     source: Source,
@@ -78,7 +87,7 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
         command: Command::Tools(crate::tools::ToolCommand::parse(args)?),
       });
     }
-    "list" | "show" | "browse" | "create" | "append" => match parse_options(args)? {
+    "list" | "show" | "resume" | "steer" | "edit" | "create" | "append" => match parse_options(args)? {
       ParsedOptions::Help => return Ok(Cli { command: Command::Help }),
       ParsedOptions::Options(options) => options,
     },
@@ -126,16 +135,34 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
         session_dir,
       }
     }
-    "browse" => {
-      reject_append_target("browse", append_target)?;
-      reject_show_scope("browse", scope)?;
+    "resume" => {
+      reject_append_target("resume", append_target)?;
+      reject_show_scope("resume", scope)?;
       if positionals.len() > 1 {
-        return Err("browse accepts at most one session id or path".to_string());
+        return Err("resume accepts at most one session id or path".to_string());
       }
-      Command::Browse {
+      Command::Resume {
         source,
         session: positionals.pop(),
         session_dir,
+      }
+    }
+    "steer" | "edit" => {
+      reject_append_target(command, append_target)?;
+      reject_show_scope(command, scope)?;
+      if positionals.len() != 2 {
+        return Err(format!("{command} requires a session id or path and a message"));
+      }
+      Command::Control {
+        kind: if command == "steer" {
+          ControlKind::Steer
+        } else {
+          ControlKind::Edit
+        },
+        source,
+        session: positionals.remove(0),
+        session_dir,
+        text: positionals.remove(0),
       }
     }
     "create" => {
@@ -338,7 +365,9 @@ pub fn help() -> String {
   tokn-session runtime list [--json]
   tokn-session runtime start|connect <profile-id-or-name>
   tokn-session runtime stop|detach|restart <instance-id>
-  tokn-session browse [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [session-id-or-path]
+  tokn-session resume [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [session-id-or-path]
+  tokn-session steer --source codex [--session-dir <dir>] [--] <session-id-or-path> <message>
+  tokn-session edit --source zcode [--session-dir <dir>] [--] <session-id-or-path> <replacement>
   tokn-session create [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] [--] <prompt>
   tokn-session append [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] (--continue|--session <id>) [--] <prompt>"
     .to_string()
@@ -477,22 +506,37 @@ mod tests {
   }
 
   #[test]
-  fn browse_accepts_workbuddy_as_a_historical_source() {
+  fn resume_accepts_workbuddy_as_a_historical_source() {
     let cli = parse(vec![
-      "browse".to_string(),
+      "resume".to_string(),
       "--source".to_string(),
       "workbuddy".to_string(),
       "wb-chat-basic".to_string(),
     ])
-    .expect("workbuddy browse should parse");
+    .expect("workbuddy resume should parse");
 
     assert!(matches!(
       cli.command,
-      Command::Browse {
+      Command::Resume {
         source: Source::WorkBuddy,
         session: Some(session),
         ..
       } if session == "wb-chat-basic"
+    ));
+  }
+
+  #[test]
+  fn edit_accepts_literal_multiline_text() {
+    let cli = parse(
+      ["edit", "--source", "zcode", "--", "session", "-literal\nreplacement"]
+        .map(str::to_string)
+        .into(),
+    )
+    .unwrap();
+    assert!(matches!(
+      cli.command,
+      Command::Control { kind: ControlKind::Edit, source: Source::ZCode, session, text, .. }
+        if session == "session" && text == "-literal\nreplacement"
     ));
   }
 }

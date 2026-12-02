@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::{ListSessionModelsResponse, ModelInputMode, SessionModelState, SessionModelStatus};
+use crate::rpc_runtime::RpcSessionBinding;
 use tokn_interaction_core::{
   Command, ErrorKind, ImageInput, InputDisposition, InteractionError, MessageInput, Operation, PendingInteraction,
   Reply,
@@ -102,32 +103,10 @@ impl SessionSupervisor {
       }
     }
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
-    let binding = if self.runtimes.binding(&target.session_key).is_some() {
-      self
-        .runtimes
-        .ensure_session(
-          &request.request_id,
-          &target.session_key,
-          provider,
-          &target.input.session_id,
-          &target.cwd,
-        )
-        .await
-    } else {
-      let descriptor = target.runtime_descriptor().map_err(DeliveryError::not_sent)?;
-      let supervisor = self.clone();
-      let cwd = target.cwd.clone();
-      let provider = descriptor.provider();
-      let plan = tokio::task::spawn_blocking(move || supervisor.resolve_runtime_plan(provider, &cwd, None))
-        .await
-        .map_err(|_| DeliveryError::not_sent("Could not resolve the session runtime"))?
-        .map_err(DeliveryError::not_sent)?;
-      self
-        .runtimes
-        .ensure_verified_session(&request.request_id, &target.session_key, plan, descriptor)
-        .await
-    }
-    .map_err(DeliveryError::not_sent)?;
+    let binding = self
+      .activate_rpc_session(target, &request.request_id, provider)
+      .await
+      .map_err(DeliveryError::not_sent)?;
     if matches!(provider, Provider::Qoder | Provider::Grok) && !images.is_empty() && !binding.capabilities.image_input {
       return Err(DeliveryError::not_sent(
         "This ACP runtime did not advertise image input",
@@ -175,6 +154,81 @@ impl SessionSupervisor {
       .await
       .map_err(delivery_error)?;
     admission(reply)
+  }
+
+  async fn activate_rpc_session(
+    &self,
+    target: &VerifiedSession,
+    request_id: &str,
+    provider: Provider,
+  ) -> Result<RpcSessionBinding, String> {
+    if self.runtimes.binding(&target.session_key).is_some() {
+      return self
+        .runtimes
+        .ensure_session(
+          request_id,
+          &target.session_key,
+          provider,
+          &target.input.session_id,
+          &target.cwd,
+        )
+        .await;
+    }
+    let descriptor = target.runtime_descriptor()?;
+    let supervisor = self.clone();
+    let cwd = target.cwd.clone();
+    let plan = tokio::task::spawn_blocking(move || supervisor.resolve_runtime_plan(provider, &cwd, None))
+      .await
+      .map_err(|_| "Could not resolve the session runtime".to_string())??;
+    self
+      .runtimes
+      .ensure_verified_session(request_id, &target.session_key, plan, descriptor)
+      .await
+  }
+
+  pub(crate) async fn cli_session_command(
+    &self,
+    target: &VerifiedSession,
+    request_id: String,
+    command: Command,
+  ) -> Result<Reply, String> {
+    let _guard = self.gate(target).await;
+    if self.transport(target).await? != SessionTransport::Rpc {
+      return Err("Steering requires a connected Codex App Server runtime".into());
+    }
+    let operation = command.operation();
+    let binding = match (operation, self.runtimes.binding(&target.session_key)) {
+      (Operation::Steer | Operation::EditLastMessage, Some(binding)) => binding,
+      (Operation::Steer, None) => {
+        return Err("Steering requires an active turn in a connected Codex App Server session".into());
+      }
+      (Operation::EditLastMessage, None) => {
+        self
+          .activate_rpc_session(target, &request_id, target.provider()?)
+          .await?
+      }
+      _ => return Err("Unsupported terminal session action".into()),
+    };
+    if !binding.capabilities.supports(operation) {
+      return Err("This native runtime does not support the requested action".into());
+    }
+    if !self
+      .runtimes
+      .binding_snapshot(&target.session_key)
+      .is_some_and(|snapshot| {
+        snapshot.descriptor.instance_id == binding.target.instance_id
+          && snapshot.connected
+          && !snapshot.recovery_required
+          && !snapshot.reattach_required
+      })
+    {
+      return Err("The session runtime is disconnected or recovering. Refresh its state before trying again.".into());
+    }
+    self
+      .runtimes
+      .execute_binding(&binding, request_id, command)
+      .await
+      .map_err(|error| error.message)
   }
 
   /// Query only an existing binding. Model inspection never resumes a thread.

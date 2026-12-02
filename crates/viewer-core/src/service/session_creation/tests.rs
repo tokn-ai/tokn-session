@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
   images::{ImageTarget, UploadImageChunkRequest},
-  model::{InputDeliveryStatus, SubmitSessionInputRequest},
+  model::{CliSessionAction, CliSessionControlRequest, InputDeliveryStatus, SubmitSessionInputRequest},
   repository::ViewerRepository,
   rpc_profiles::{RpcCredentials, RpcRuntimeProfileInput, RpcSaveProfileRequest},
   session_supervisor::{CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus},
@@ -251,6 +251,13 @@ impl CodexPeer {
                 active = true;
                 json!({"turn":{"id":"test-turn","status":"inProgress","items":[]}})
               },
+              "turn/steer" => {
+                assert!(active);
+                assert_eq!(request["params"]["threadId"], "created-codex");
+                assert_eq!(request["params"]["expectedTurnId"], "test-turn");
+                assert_eq!(request["params"]["input"][0]["text"], "adjust the active turn");
+                json!({"turnId":"test-turn"})
+              },
               "turn/interrupt" => { active = false; json!({}) },
               other => panic!("unexpected creation RPC {other}"),
             };
@@ -420,7 +427,7 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
   peer.notify_turn("turn/started", "inProgress");
   let running = control_running(&service, &key, true).await;
   assert!(running.available && running.can_cancel);
-  assert_eq!(std::fs::read_to_string(history).unwrap().lines().count(), 1);
+  assert_eq!(std::fs::read_to_string(&history).unwrap().lines().count(), 1);
   assert_eq!(
     peer.count("thread/read"),
     thread_reads,
@@ -431,6 +438,21 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
     model_reads,
     "Stop readiness does not load a model catalog"
   );
+  let steer = |request_id: String| CliSessionControlRequest {
+    request_id,
+    provider: ViewerProvider::Codex,
+    session_id: "created-codex".into(),
+    source_path: history.clone(),
+    action: CliSessionAction::Steer {
+      text: "adjust the active turn".into(),
+    },
+  };
+  let steer_id = uuid::Uuid::new_v4().to_string();
+  let first_steer = service.control_cli_session(steer(steer_id.clone())).await.unwrap();
+  let repeated_steer = service.control_cli_session(steer(steer_id)).await.unwrap();
+  assert_eq!(first_steer.message, repeated_steer.message);
+  assert_eq!(peer.count("turn/steer"), 1);
+  assert_eq!(peer.count("turn/start"), 2);
   let cancellation = service
     .cancel_session_turn(CancelSessionTurnRequest {
       request_id: uuid::Uuid::new_v4().to_string(),
@@ -443,6 +465,14 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
   peer.notify_turn("turn/completed", "interrupted");
   let idle = control_running(&service, &key, false).await;
   assert_eq!(idle.instance_id, running.instance_id);
+  assert!(
+    service
+      .control_cli_session(steer(uuid::Uuid::new_v4().to_string()))
+      .await
+      .is_err()
+  );
+  assert_eq!(peer.count("turn/steer"), 1);
+  assert_eq!(peer.count("turn/start"), 2);
   assert_eq!(
     peer.count("thread/resume"),
     0,

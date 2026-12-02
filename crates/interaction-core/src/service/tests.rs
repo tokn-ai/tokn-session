@@ -182,6 +182,50 @@ async fn per_input_model_intent_has_a_distinct_capability_from_idle_only_selecti
   }
 }
 
+#[tokio::test]
+async fn last_message_edit_shares_the_message_admission_gate_and_exact_receipts() {
+  let service = InteractionService::default();
+  let mut adapter = FakeAdapter::new();
+  let capabilities = &mut Arc::get_mut(&mut adapter).unwrap().descriptor.capabilities;
+  *capabilities = capabilities.clone().with(Operation::EditLastMessage);
+  let (release, wait) = oneshot::channel();
+  *adapter.waiting.lock().unwrap() = Some(wait);
+  service.register(adapter.clone()).unwrap();
+  let send = {
+    let service = service.clone();
+    tokio::spawn(async move { service.execute(message("write", "running admission")).await })
+  };
+  adapter.started.notified().await;
+  let edit = |expected_message_id: &str| {
+    request(
+      "edit",
+      Command::EditLastMessage {
+        text: "replacement".into(),
+        expected_message_id: expected_message_id.into(),
+      },
+    )
+  };
+  assert_eq!(
+    service.execute(edit("native-message")).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+  release.send(()).unwrap();
+  assert!(matches!(send.await.unwrap().unwrap(), Reply::Admission(_)));
+  for _ in 0..2 {
+    assert!(matches!(
+      service.execute(edit("native-message")).await.unwrap(),
+      Reply::Acknowledged
+    ));
+  }
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+  assert_eq!(
+    service.execute(edit("different-message")).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  service.shutdown().await;
+}
+
 #[test]
 fn old_runtime_descriptors_do_not_gain_unnegotiated_capabilities() {
   let capabilities: Capabilities = serde_json::from_value(serde_json::json!({

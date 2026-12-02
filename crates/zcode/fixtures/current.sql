@@ -5,7 +5,7 @@
 create table session (
   id text primary key, parent_id text, directory text not null, title text,
   time_created integer not null, time_updated integer not null, time_deleted integer,
-  task_type text not null default 'interactive'
+  task_type text not null default 'interactive', revert text
 );
 create table message (
   id text primary key, session_id text not null, time_created integer not null,

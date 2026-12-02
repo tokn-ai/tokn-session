@@ -20,7 +20,7 @@ tokn-session show --source dsh <session-id> --scope tree
 
 Discovery searches `$DSH_HOME/sessions`, falling back to `~/.dsh/sessions`.
 `--session-dir` overrides that root. `show` also accepts an explicit file path,
-an exact session ID, or an unambiguous ID prefix. `browse --source dsh` uses
+an exact session ID, or an unambiguous ID prefix. `resume --source dsh` uses
 the same reader.
 
 The source reads released JSONL generations `0` through `4`, including

@@ -5,9 +5,10 @@ discover and normalize historical sessions from Pi, Codex, OpenCode, ZCode,
 Qoder, Grok Build, WorkBuddy, and DeepSeek Harness (DSH), while preserving provider-native detail
 needed for display and debugging.
 
-The Rust CLI currently supports listing, showing, and browsing sessions, plus
-the initial configurable create/append path. A relay provides normalized live
-events to the terminal and Discord pet applications.
+The Rust CLI lists and shows sessions, opens them in the interactive `resume`
+screen, and can create or append to supported providers. Native steering and
+message editing use Tokn Desktop's local runtime controls. A relay provides
+normalized live events to the terminal and Discord pet applications.
 
 ## Installation
 
@@ -50,7 +51,7 @@ publication procedure. From a source checkout, run:
 ```sh
 cargo run -p tokn-session-cli -- list --source codex --limit 5
 cargo run -p tokn-session-cli -- show --source pi <session-id>
-cargo run -p tokn-session-cli -- browse --source dsh
+cargo run -p tokn-session-cli -- resume --source dsh
 cargo run -p tokn-session-cli -- list --source zcode --limit 5
 cargo run -p tokn-session-cli -- list --source qoder --limit 5
 cargo run -p tokn-session-cli -- create --source qoder --executor qoder "Summarize this project"
@@ -59,6 +60,17 @@ cargo run -p tokn-session-cli -- create --source grok "Summarize this project"
 cargo run -p tokn-session-cli -- create --source zcode --executor zcode "Summarize this project"
 cargo run -p tokn-session-cli -- list --source workbuddy --limit 5
 ```
+
+With Tokn Desktop open, steer an active Codex App Server turn or edit the last
+user message in a ZCode session through its native app-server:
+
+```sh
+tokn-session steer --source codex <session-id> "Focus on the failing test"
+tokn-session edit --source zcode <session-id> "Summarize this project in three bullets"
+```
+
+The same actions are available in the `resume` screen. See the
+[CLI guide](crates/cli/README.md) for the keys and runtime requirements.
 
 ## Native interaction libraries
 

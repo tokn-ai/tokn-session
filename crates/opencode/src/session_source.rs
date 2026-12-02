@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 mod blob;
 pub use blob::{OpenCodeBlob, media_reference_hash};
 mod cache;
+mod zcode_branch;
 mod zcode_path;
 pub use cache::{
   CachedSessionRecords, CompactRecord, CompactSessionRecords, OpenCodeCompactCache, OpenCodeSessionCache,
@@ -23,6 +24,7 @@ use tokn_session_core::{
   LoadedSession, LoadedSessionRecords, NormalizedRecord, Provider, SessionHeader, SessionHeaderCatalog,
   SessionHistoryStatus, SessionRef,
 };
+use zcode_branch::ActiveBranch;
 
 #[derive(Clone, Copy)]
 enum SessionDatabaseFlavor {
@@ -267,7 +269,10 @@ impl OpenCodeSessionSource {
   /// OpenCode generated its title after the catalog was listed; only a still
   /// untitled session needs to inspect message parts for a preview.
   pub fn hydrate_session_header(&self, mut header: SessionHeader) -> Result<SessionHeader, String> {
-    let connection = connect_database(&header.path)?;
+    let mut database = connect_database(&header.path)?;
+    let connection = database
+      .transaction()
+      .map_err(|error| format!("failed to start session snapshot: {error}"))?;
     let capabilities = OpenCodeCapabilities::detect(&connection)?;
     let session = load_session_row(&connection, capabilities, &header.id, self.flavor)?
       .ok_or_else(|| format!("no {} session found for `{}`", self.flavor.name(), header.id))?;
@@ -302,6 +307,11 @@ impl OpenCodeSessionSource {
     include_message_count: bool,
     database_path: &Path,
   ) -> Result<Vec<SessionRef>, String> {
+    let branch_snapshot = (include_message_count && ActiveBranch::supported(capabilities, self.flavor))
+      .then(|| connection.unchecked_transaction())
+      .transpose()
+      .map_err(|error| format!("failed to start ZCode catalog snapshot: {error}"))?;
+    let connection = branch_snapshot.as_deref().unwrap_or(connection);
     let message_counts = include_message_count
       .then(|| message_counts(connection, capabilities, self.flavor))
       .transpose()?;
@@ -828,9 +838,10 @@ fn first_user_preview(
   flavor: SessionDatabaseFlavor,
 ) -> Result<Option<String>, String> {
   let source_name = flavor.name();
+  let branch = ActiveBranch::load(connection, capabilities, flavor, session_id)?;
   let mut statement = connection
     .prepare(&format!(
-      "select message.data, part.data
+      "select message.id, message.data, part.data
        from message
        join part on part.message_id = message.id and part.session_id = message.session_id
        where message.session_id = ?1
@@ -841,13 +852,27 @@ fn first_user_preview(
     .map_err(|err| format!("failed to prepare {source_name} preview query for `{session_id}`: {err}"))?;
   let rows = statement
     .query_map(params![session_id], |row| {
-      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+      Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+      ))
     })
     .map_err(|err| format!("failed to query {source_name} preview for `{session_id}`: {err}"))?;
 
+  let mut first: Option<(usize, String)> = None;
   for row in rows {
-    let (message, part) =
+    let (id, message, part) =
       row.map_err(|err| format!("failed to read {source_name} preview row for `{session_id}`: {err}"))?;
+    let position = if let Some(branch) = &branch {
+      let Some(position) = branch.position(&id) else { continue };
+      if first.as_ref().is_some_and(|(best, _)| *best <= position) {
+        continue;
+      }
+      position
+    } else {
+      0
+    };
     let Ok(message) = serde_json::from_str::<MessageData>(&message) else {
       continue;
     };
@@ -863,11 +888,14 @@ fn first_user_preview(
       _ => None,
     };
     if let Some(preview) = preview.and_then(non_blank) {
-      return Ok(Some(preview.to_string()));
+      if position == 0 {
+        return Ok(Some(preview.to_string()));
+      }
+      first = Some((position, preview.to_string()));
     }
   }
 
-  Ok(None)
+  Ok(first.map(|(_, preview)| preview))
 }
 
 fn visible_user_message(message: &MessageData, provider: Provider) -> bool {
@@ -909,6 +937,7 @@ fn load_messages(
   flavor: SessionDatabaseFlavor,
 ) -> Result<Vec<OpenCodeMessageRow>, String> {
   let source_name = flavor.name();
+  let branch = ActiveBranch::load(connection, capabilities, flavor, session_id)?;
   let mut statement = connection
     .prepare(&format!(
       "select id, time_created, data
@@ -928,6 +957,9 @@ fn load_messages(
   let mut messages = Vec::new();
   for row in rows {
     let (id, time_created, data) = row.map_err(|err| format!("failed to read {source_name} message row: {err}"))?;
+    if branch.as_ref().is_some_and(|branch| branch.position(&id).is_none()) {
+      continue;
+    }
     let data: MessageData =
       serde_json::from_str(&data).map_err(|err| format!("invalid {source_name} message `{id}`: {err}"))?;
     let parts = load_parts(connection, capabilities, session_id, &id, flavor)?;
@@ -937,6 +969,9 @@ fn load_messages(
       data,
       parts,
     });
+  }
+  if let Some(branch) = branch {
+    messages.sort_unstable_by_key(|message| branch.position(&message.id));
   }
   Ok(messages)
 }
@@ -1036,14 +1071,34 @@ fn message_counts(
   let rows = statement
     .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
     .map_err(|err| format!("failed to query {source_name} message counts: {err}"))?;
-  rows
+  let mut counts: HashMap<String, usize> = rows
     .map(|row| {
       let (session_id, count) = row.map_err(|err| format!("failed to read {source_name} message count: {err}"))?;
       let count = usize::try_from(count)
         .map_err(|err| format!("invalid {source_name} message count for `{session_id}`: {err}"))?;
       Ok((session_id, count))
     })
-    .collect()
+    .collect::<Result<_, String>>()?;
+  if ActiveBranch::supported(capabilities, flavor) {
+    let query = if flavor.supports_soft_delete(capabilities) {
+      "select id, revert from session where revert is not null and time_deleted is null"
+    } else {
+      "select id, revert from session where revert is not null"
+    };
+    let mut statement = connection
+      .prepare(query)
+      .map_err(|error| format!("failed to prepare ZCode conversation branch counts: {error}"))?;
+    let rows = statement
+      .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+      .map_err(|error| format!("failed to query ZCode conversation branch counts: {error}"))?;
+    for row in rows {
+      let (id, revert) = row.map_err(|error| format!("failed to read ZCode conversation branch count: {error}"))?;
+      if let Some(branch) = ActiveBranch::from_revert(connection, capabilities, &id, &revert)? {
+        counts.insert(id, branch.len());
+      }
+    }
+  }
+  Ok(counts)
 }
 
 fn history_format(
