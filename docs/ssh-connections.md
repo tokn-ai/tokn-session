@@ -10,8 +10,9 @@ tokn-session runtime --ssh build-server start "Project agent"
 tokn-session runtime --ssh build-server stop <instance-id>
 ```
 
-SSH connections use system OpenSSH on Unix. Configure and verify the alias in
-OpenSSH first. The remote account needs a compatible `tokn-viewer-api` on its
+SSH connections use system OpenSSH on Unix. Verify the alias in OpenSSH first
+and configure key or agent authentication for a non-interactive connection.
+The remote account needs a compatible `tokn-viewer-api` on its
 non-interactive SSH PATH and permission to forward to its own loopback interface.
 Tokn invokes the installed binary to start or reuse a user-owned service.
 

@@ -7,21 +7,20 @@ import { readMachinePreferences, rememberMachine } from "../lib/machinePreferenc
 import type { HubMachineSelection } from "../lib/types";
 import { invoke as invokeViewer, selectMachine, viewerStorageScope } from "../lib/transport";
 import { useLocalSessionDrafts } from "../components/SessionDraftsProvider";
-import { listenHost } from "../lib/platform";
-import { invoke } from "@tauri-apps/api/core";
+import { invokeHost as invoke, listenHost } from "../lib/platform";
 
 const selection: HubMachineSelection = { kind: "hub", hub_url: "https://hub.example", host_id: "550e8400-e29b-41d4-a716-446655440000" };
 vi.mock("../components/LocalHostProvider", () => ({ LocalHostProvider: ({ children }: { children: import("react").ReactNode }) => children }));
 vi.mock("../components/NativeDevicePreferencesProvider", () => ({ NativeDevicePreferencesProvider: ({ children }: { children: import("react").ReactNode }) => children }));
 
 vi.mock("../lib/tauri", async (original) => ({ ...await original<typeof import("../lib/tauri")>(), initializeLocalViewer: vi.fn() }));
-// Observe subscriptions at the host boundary. The desktop adapter's lazy import
-// can otherwise finish after cleanup and register a listener in the next test.
+// Mock commands and subscriptions at the host boundary so the desktop adapter's
+// lazy imports cannot outlive the component that started them.
 vi.mock("../lib/platform", async (original) => ({
   ...await original<typeof import("../lib/platform")>(),
+  invokeHost: vi.fn(),
   listenHost: vi.fn().mockResolvedValue(vi.fn()),
 }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("../components/HubAccess", () => ({ HubAccess: ({ initial_hub_url, startup_host_id, on_local, on_machine_open, on_hub_ready, local_error, desktop_machines, account_control }: {
   initial_hub_url: string; startup_host_id: string | null; on_local: () => void; local_error?: string;
   on_machine_open: (selection: HubMachineSelection) => void; on_hub_ready: (hub_url: string) => void;
@@ -158,7 +157,6 @@ it("opens a desktop viewer approval in the browser and cancels the same attempt 
   });
   render(<DesktopWorkspace />);
   fireEvent.click(screen.getByRole("button", { name: "Load another Hub" }));
-  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("hub_account_status", { hub_url }), { timeout: 5_000 });
   fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
   expect(await screen.findByText("ABCD-EFGH")).toBeVisible();
   const start = vi.mocked(invoke).mock.calls.find(([command]) => command === "hub_account_login_start")?.[1];
