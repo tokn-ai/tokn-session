@@ -5,6 +5,7 @@ use tokn_session_storage::{SessionPaths, read_private_json, update_private_json}
 
 const VIEWER_LIMIT: u64 = 4096;
 const MACHINES_LIMIT: u64 = 32_768;
+const MAX_SSH_ALIASES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +75,7 @@ impl ViewerPreferences {
 pub enum MachineSelection {
   Local,
   Hub { hub_url: String, host_id: String },
+  Ssh { alias: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -82,6 +84,8 @@ pub struct MachinePreferences {
   pub version: u8,
   pub selected_machine: Option<MachineSelection>,
   pub hub_urls: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub ssh_aliases: Vec<String>,
 }
 
 impl Default for MachinePreferences {
@@ -90,6 +94,7 @@ impl Default for MachinePreferences {
       version: 1,
       selected_machine: None,
       hub_urls: Vec::new(),
+      ssh_aliases: Vec::new(),
     }
   }
 }
@@ -109,6 +114,9 @@ impl MachinePreferences {
     if self.hub_urls.len() > 16 {
       return Err("Saved machine preferences exceed the Hub count limit".into());
     }
+    if self.ssh_aliases.len() > MAX_SSH_ALIASES {
+      return Err("Saved machine preferences exceed the SSH alias count limit".into());
+    }
     let mut hubs = Vec::new();
     for value in &self.hub_urls {
       let value = canonical_hub(value)?;
@@ -126,6 +134,20 @@ impl MachinePreferences {
       hubs.truncate(16);
     }
     self.hub_urls = hubs;
+    let mut aliases = Vec::new();
+    for alias in self.ssh_aliases {
+      tokn_viewer_connection::validate_alias(&alias)?;
+      if !aliases.contains(&alias) {
+        aliases.push(alias);
+      }
+    }
+    if let Some(MachineSelection::Ssh { alias }) = &self.selected_machine {
+      tokn_viewer_connection::validate_alias(alias)?;
+      aliases.retain(|value| value != alias);
+      aliases.insert(0, alias.clone());
+      aliases.truncate(MAX_SSH_ALIASES);
+    }
+    self.ssh_aliases = aliases;
     Ok(self)
   }
 }
@@ -349,6 +371,7 @@ mod tests {
         host_id: "550e8400-e29b-41d4-a716-446655440000".into(),
       }),
       hub_urls: vec!["https://hub.example".into(), "https://other.example/".into()],
+      ..Default::default()
     };
     assert_eq!(
       valid.clone().validated().unwrap().hub_urls,
@@ -381,5 +404,39 @@ mod tests {
       *host_id = "other-machine".into();
     }
     assert!(invalid.validated().is_err());
+  }
+
+  #[test]
+  fn ssh_bookmarks_round_trip_only_valid_aliases() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = SessionPaths::from_home(directory.path());
+    initialize(&paths, request()).unwrap();
+    let path = paths.viewer_dir().join("machines.json");
+    let saved = save_machines(
+      &path,
+      MachinePreferences {
+        selected_machine: Some(MachineSelection::Ssh {
+          alias: "dev@build-box".into(),
+        }),
+        ssh_aliases: vec!["lab".into(), "dev@build-box".into(), "lab".into()],
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert_eq!(saved.ssh_aliases, ["dev@build-box", "lab"]);
+    assert_eq!(
+      read_private_json::<MachinePreferences>(&path, MACHINES_LIMIT).unwrap(),
+      Some(saved)
+    );
+    assert!(
+      save_machines(
+        &path,
+        MachinePreferences {
+          ssh_aliases: vec!["-invalid".into()],
+          ..Default::default()
+        }
+      )
+      .is_err()
+    );
   }
 }

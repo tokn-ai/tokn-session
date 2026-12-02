@@ -11,6 +11,7 @@ pub use migration::{
 mod private;
 pub use private::{read_private_json, update_private_json};
 pub mod runtime_control;
+pub mod viewer_host;
 
 /// Hold a private cross-process lease until the returned file is dropped.
 pub fn acquire_private_lock(path: &Path) -> Result<std::fs::File, String> {

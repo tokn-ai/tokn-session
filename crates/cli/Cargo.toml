@@ -28,6 +28,7 @@ tokn-session-core.workspace = true
 tokn-session-render.workspace = true
 tokn-session-storage.workspace = true
 tokn-session-zcode.workspace = true
+tokn-viewer-connection.workspace = true
 tokn-zcode-adapter.workspace = true
 uuid = { version = "1", features = ["v4"] }
 

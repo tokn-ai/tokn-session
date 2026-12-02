@@ -12,7 +12,7 @@ export interface ViewerHost {
     hosting: boolean;
   };
   invoke<T>(command: string, payload?: Record<string, unknown>): Promise<T>;
-  listen<T>(name: string, handler: (event: { payload: T }) => void): Promise<HostUnlisten>;
+  listen<T>(name: string, handler: (event: { payload: T }) => void, scope?: "current_window"): Promise<HostUnlisten>;
   dispose?(): void;
 }
 
@@ -26,7 +26,13 @@ const desktop: ViewerHost = {
     const { invoke } = await import("@tauri-apps/api/core");
     return payload === undefined ? invoke(command) : invoke(command, payload);
   },
-  listen: async (name, handler) => (await import("@tauri-apps/api/event")).listen(name, handler),
+  listen: async (name, handler, scope) => {
+    if (scope === "current_window") {
+      const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+      return getCurrentWebviewWindow().listen(name, handler);
+    }
+    return (await import("@tauri-apps/api/event")).listen(name, handler);
+  },
 };
 const browser: ViewerHost = {
   kind: "browser",
@@ -49,4 +55,4 @@ export function viewerHost(): ViewerHost {
 export const viewerCapabilities = () => viewerHost().capabilities;
 export const isDesktopHost = () => viewerHost().kind === "desktop";
 export const invokeHost: ViewerHost["invoke"] = (command, payload) => viewerHost().invoke(command, payload);
-export const listenHost: ViewerHost["listen"] = (name, handler) => viewerHost().listen(name, handler);
+export const listenHost: ViewerHost["listen"] = (...args) => viewerHost().listen(...args);

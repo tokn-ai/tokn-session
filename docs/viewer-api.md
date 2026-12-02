@@ -1,5 +1,8 @@
 # Remote session viewer
 
+Tokn Desktop and CLI can bootstrap the remote API over SSH.
+See [SSH connections](ssh-connections.md).
+
 For one endpoint spanning multiple hosts, use the [Session Hub](hub.md).
 Each host retains this API on loopback and connects outward to the Hub.
 Clients use [encrypted machine access](hub-e2ee.md), with decryption on the

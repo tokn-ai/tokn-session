@@ -2,6 +2,8 @@
 use std::{future::Future, path::PathBuf, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{OnceCell, RwLock, broadcast};
+use tokio_util::sync::CancellationToken;
+use tokn_viewer_api::ssh_host::PrivateViewerHost;
 use tokn_viewer_core::{
   ViewerService, relay,
   runtime::{ViewerEvent, ViewerRuntime, session_index_path},
@@ -69,10 +71,14 @@ struct StartedViewer {
 struct Background {
   runtime: Option<ViewerRuntime>,
   forwarding: tokio::task::JoinHandle<()>,
+  private_api_shutdown: CancellationToken,
+  // The completed task holds the publication lease through supervisor cleanup.
+  _private_api: Option<tokio::task::JoinHandle<PrivateViewerHost>>,
 }
 
 impl Drop for Background {
   fn drop(&mut self) {
+    self.private_api_shutdown.cancel();
     self.forwarding.abort();
     // ViewerRuntime's drop aborts its owned workers.
   }
@@ -80,8 +86,9 @@ impl Drop for Background {
 
 impl StartedViewer {
   async fn shutdown(&self) {
-    let background = self.background.lock().unwrap_or_else(|error| error.into_inner()).take();
-    if let Some(mut background) = background {
+    let mut background = self.background.lock().unwrap_or_else(|error| error.into_inner()).take();
+    if let Some(background) = &mut background {
+      background.private_api_shutdown.cancel();
       background.forwarding.abort();
       background.runtime.take();
       let _ = (&mut background.forwarding).await;
@@ -117,6 +124,14 @@ async fn start(app: AppHandle) -> Result<StartedViewer, String> {
     .app_config_dir()
     .map(|path| path.join("relay.json"))
     .map_err(|error| error.to_string());
+  let private_host = match tokn_session_storage::SessionPaths::discover() {
+    Ok(paths) => PrivateViewerHost::bind(&paths).await,
+    Err(error) => Err(error),
+  };
+  let private_host = private_host.unwrap_or_else(|error| {
+    eprintln!("Private viewer API unavailable: {error}");
+    None
+  });
   let (service, settings) = tokio::task::spawn_blocking(move || {
     let settings_path = legacy_settings
       .and_then(|legacy| crate::relay_settings::resolve(&tokn_session_storage::SessionPaths::discover()?, &legacy));
@@ -135,6 +150,16 @@ async fn start(app: AppHandle) -> Result<StartedViewer, String> {
     Err(error) => service.relay.configuration_failed(error),
   }
   let runtime = ViewerRuntime::start(service.clone());
+  let private_api_shutdown = CancellationToken::new();
+  let private_api = private_host.map(|mut endpoint| {
+    let (service, events, shutdown) = (service.clone(), runtime.events.clone(), private_api_shutdown.clone());
+    tokio::spawn(async move {
+      if let Err(error) = endpoint.serve(service, events, shutdown).await {
+        eprintln!("Private viewer API stopped: {error}");
+      }
+      endpoint
+    })
+  });
   let forwarding = tokio::spawn(forward_events(runtime.events.subscribe(), app));
   Ok(StartedViewer {
     events: runtime.events.clone(),
@@ -142,6 +167,8 @@ async fn start(app: AppHandle) -> Result<StartedViewer, String> {
     background: Mutex::new(Some(Background {
       runtime: Some(runtime),
       forwarding,
+      private_api_shutdown,
+      _private_api: private_api,
     })),
   })
 }
@@ -334,6 +361,8 @@ mod tests {
             *started.background.lock().unwrap() = Some(Background {
               runtime: None,
               forwarding,
+              private_api_shutdown: CancellationToken::new(),
+              _private_api: None,
             });
             worker_started.notified().await;
             Ok(started)

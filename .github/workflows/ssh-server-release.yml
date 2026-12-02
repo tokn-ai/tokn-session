@@ -1,0 +1,182 @@
+name: SSH server release
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ssh-server-release.yml
+  workflow_dispatch:
+    inputs:
+      attach_to_release:
+        description: Attach the tested binaries to the existing release for the selected version tag
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ssh-server-release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build and test ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+
+      - name: Check native target and release version
+        id: version
+        shell: bash
+        env:
+          ATTACH_RELEASE: ${{ inputs.attach_to_release }}
+        run: |
+          native_target=$(rustc -vV | awk '$1 == "host:" { print $2 }')
+          test "$native_target" = "$TARGET"
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "tokn-viewer-api") | .version')
+          if [[ "$ATTACH_RELEASE" == true ]]; then
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+              echo "Select the stable v$version tag to attach SSH server binaries." >&2
+              exit 1
+            fi
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ssh-server-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          cargo build --locked --release --target "$TARGET" --package tokn-viewer-api
+          mkdir -p ssh-server-artifacts
+          install -m 0755 "target/$TARGET/release/tokn-viewer-api" "ssh-server-artifacts/tokn-viewer-api-$TARGET"
+
+      - name: Exercise the release binary
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          binary="$PWD/ssh-server-artifacts/tokn-viewer-api-$TARGET"
+          [[ "$("$binary" --version)" == *" $RELEASE_VERSION" ]]
+          protocol=$("$binary" ssh-info)
+          [[ "$protocol" =~ ^[1-9][0-9]*$ ]]
+
+          umask 077
+          server_home=$(mktemp -d)
+          supervisor_pid=
+          cleanup() {
+            if [[ -n "$supervisor_pid" ]]; then
+              kill -TERM "$supervisor_pid" 2>/dev/null || true
+              wait "$supervisor_pid" || true
+            fi
+            rm -rf -- "$server_home"
+          }
+          trap cleanup EXIT
+          env HOME="$server_home" "$binary" ssh-serve > "$server_home/supervisor.log" 2>&1 &
+          supervisor_pid=$!
+          registration="$server_home/.tokn/sessions/viewer/viewer-host.json"
+          for ((attempt = 0; attempt < 100; attempt++)); do
+            if [[ -s "$registration" ]]; then
+              break
+            fi
+            kill -0 "$supervisor_pid"
+            sleep 0.2
+          done
+          test -s "$registration"
+          cp "$registration" "$server_home/expected.json"
+          env HOME="$server_home" "$binary" ssh-bootstrap > "$server_home/observed.json"
+          jq -se 'length == 2 and .[0] == .[1]' "$server_home/expected.json" "$server_home/observed.json" > /dev/null
+
+      - name: Save tested SSH server
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-server-${{ matrix.target }}
+          path: ssh-server-artifacts/tokn-viewer-api-${{ matrix.target }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  attach:
+    name: Attach assets to the selected release
+    if: inputs.attach_to_release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Confirm the tag still points to the built commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Download tested SSH servers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ssh-server-*
+          merge-multiple: true
+          path: ssh-server-artifacts
+
+      - name: Attach verified assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          release=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isPrerelease,assets)
+          jq -e --arg tag "$GITHUB_REF_NAME" '.tagName == $tag and .isPrerelease == false' <<< "$release" > /dev/null
+
+          pending=()
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+            name="tokn-viewer-api-$target"
+            file="ssh-server-artifacts/$name"
+            test -s "$file"
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            existing=$(jq -c --arg name "$name" '[.assets[] | select(.name == $name)]' <<< "$release")
+            if [[ "$existing" == '[]' ]]; then
+              pending+=("$file")
+            elif ! jq -e --arg digest "$digest" \
+              'length == 1 and .[0].state == "uploaded" and .[0].digest == $digest' <<< "$existing" > /dev/null; then
+              echo "The release already has a different or unverified $name asset." >&2
+              exit 1
+            fi
+          done
+          if (( ${#pending[@]} > 0 )); then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${pending[@]}"
+          fi

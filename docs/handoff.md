@@ -836,6 +836,15 @@ requests, pagination and events capture their machine transport so delayed work 
 Hub mode uses `hub-remote` through async Tauri commands/events; browser Hub mode
 uses WebRTC with encrypted WebSocket fallback. Both select one machine and share the same
 viewer command interface, host-scoped caches, cancellation, and live updates.
+On Unix, Desktop **Machines** and `tokn-session runtime --ssh <alias>` can
+connect through OpenSSH. A remote bootstrap starts or reuses a user-owned
+viewer service, and the native SSH connection forwards its authenticated
+HTTP/SSE API through a private socket. For a cold host, both clients can
+verify and upload the prebuilt server from their exact release. Compatibility
+depends on the wire protocol. An incompatible live supervisor keeps running.
+Desktop displays interactive OpenSSH
+prompts, and CLI users answer in their terminal. Automatic reconnects stay
+non-interactive. See [SSH connections](ssh-connections.md).
 Standalone browser development can still connect directly to
 `crates/viewer-api` over HTTP/SSE. `viewer-api` serves the compiled `apps/viewer/dist` frontend
 with SPA fallback as well as authenticated `/api/v1` data routes. Build with
