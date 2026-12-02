@@ -361,6 +361,8 @@ mod tests {
             *started.background.lock().unwrap() = Some(Background {
               runtime: None,
               forwarding,
+              private_api_shutdown: CancellationToken::new(),
+              _private_api: None,
             });
             worker_started.notified().await;
             Ok(started)
