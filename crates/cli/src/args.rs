@@ -338,6 +338,7 @@ pub fn help() -> String {
   tokn-session runtime list [--json]
   tokn-session runtime start|connect <profile-id-or-name>
   tokn-session runtime stop|detach|restart <instance-id>
+  tokn-session runtime --ssh <alias> <command> [arguments]
   tokn-session browse [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [session-id-or-path]
   tokn-session create [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] [--] <prompt>
   tokn-session append [--source pi|codex|opencode|zcode|qoder|grok] [--executor <command>] [--cwd <dir>] (--continue|--session <id>) [--] <prompt>"

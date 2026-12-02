@@ -24,6 +24,7 @@ tokn-session-client.workspace = true
 tokn-session-core.workspace = true
 tokn-session-render.workspace = true
 tokn-session-storage.workspace = true
+tokn-viewer-connection.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

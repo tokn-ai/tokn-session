@@ -18,6 +18,8 @@ mod relay_settings;
 #[cfg(desktop)]
 mod runtime_management;
 #[cfg(desktop)]
+mod ssh_viewer;
+#[cfg(desktop)]
 mod translation;
 #[cfg(desktop)]
 use tauri::Manager;
@@ -46,6 +48,7 @@ pub fn run() {
       app.manage(device_preferences::DevicePreferences::default());
       app.manage(hub_passkey::PasskeyCallbacks::default());
       app.manage(runtime_management::RuntimeRestartBroker::default());
+      app.manage(ssh_viewer::SshConnections::default());
       app.manage(
         local_runtime_control::LocalRuntimeControl::start(app.handle().clone(), &paths).unwrap_or_else(|error| {
           eprintln!("Desktop runtime control is unavailable: {error}");
@@ -149,6 +152,11 @@ pub fn run() {
       commands::rpc_runtimes::restart_rpc_session_worker,
       commands::runtimes::list_viewer_runtimes,
       commands::runtimes::restart_viewer_runtime,
+      ssh_viewer::ssh_viewer_supported,
+      ssh_viewer::ssh_viewer_open,
+      ssh_viewer::ssh_viewer_request,
+      ssh_viewer::ssh_viewer_listen,
+      ssh_viewer::ssh_viewer_close,
       commands::relay::configure_relay,
       commands::translation::get_translation_status,
       commands::translation::translate_text,
@@ -159,6 +167,7 @@ pub fn run() {
     .expect("error while building tokn session viewer")
     .run(|app, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        app.state::<ssh_viewer::SshConnections>().shutdown();
         app.state::<local_runtime_control::LocalRuntimeControl>().close();
         app.state::<runtime_management::RuntimeRestartBroker>().close();
         tauri::async_runtime::block_on(app.state::<local_host::LocalHost>().shutdown(app));

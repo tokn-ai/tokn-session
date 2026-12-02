@@ -25,7 +25,7 @@ tokn-session-storage.workspace = true
 tokn-hub-client-core.workspace = true
 tokn-hub-remote.workspace = true
 url = "2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 
 axum = "0.8"
 base64 = "0.22"
@@ -36,6 +36,7 @@ rand = "0.8"
 tauri-plugin-opener = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokn-viewer-core.workspace = true
+tokn-viewer-connection.workspace = true
 tokn-session-relay.workspace = true
 tokn-session-hub = { path = "../../../crates/hub" }
 

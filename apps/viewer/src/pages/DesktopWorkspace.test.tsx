@@ -5,7 +5,7 @@ import { DesktopWorkspace } from "./DesktopWorkspace";
 import { initializeLocalViewer } from "../lib/tauri";
 import { readMachinePreferences, rememberMachine } from "../lib/machinePreferences";
 import type { HubMachineSelection } from "../lib/types";
-import { selectMachine } from "../lib/transport";
+import { invoke as invokeViewer, selectMachine, viewerStorageScope } from "../lib/transport";
 import { useLocalSessionDrafts } from "../components/SessionDraftsProvider";
 import { listenHost } from "../lib/platform";
 import { invoke } from "@tauri-apps/api/core";
@@ -22,17 +22,23 @@ vi.mock("../lib/platform", async (original) => ({
   listenHost: vi.fn().mockResolvedValue(vi.fn()),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("../components/HubAccess", () => ({ HubAccess: ({ initial_hub_url, startup_host_id, on_local, on_machine_open, on_hub_ready, local_error, account_control }: {
+vi.mock("../components/HubAccess", () => ({ HubAccess: ({ initial_hub_url, startup_host_id, on_local, on_machine_open, on_hub_ready, local_error, desktop_machines, account_control }: {
   initial_hub_url: string; startup_host_id: string | null; on_local: () => void; local_error?: string;
-  on_machine_open: (selection: HubMachineSelection) => void; on_hub_ready: (hub_url: string) => void; account_control?: import("react").ReactNode;
+  on_machine_open: (selection: HubMachineSelection) => void; on_hub_ready: (hub_url: string) => void;
+  account_control?: import("react").ReactNode;
+  desktop_machines?: (before_open: () => void) => import("react").ReactNode;
 }) => <main><h1>Machines</h1><p>Hub: {initial_hub_url}</p><p>Reopen: {startup_host_id ?? "none"}</p>
   {account_control}
+  {desktop_machines?.(() => {})}
   {local_error && <p role="alert">{local_error}</p>}<button onClick={on_local}>Open This machine</button>
   <button onClick={() => on_machine_open(selection)}>Open remote machine</button>
   <button onClick={() => on_hub_ready("https://other.example")}>Load another Hub</button>
 </main> }));
-vi.mock("./ViewerPage", () => ({ ViewerPage: ({ on_open_machines }: { on_open_machines: () => void }) => {
+vi.mock("./ViewerPage", () => ({ ViewerPage: ({ on_open_machines, remote, machine_label, connection }: {
+  on_open_machines: () => void; remote?: boolean; machine_label?: string; connection?: import("react").ReactNode;
+}) => {
   const drafts = useLocalSessionDrafts();
+  if (remote) return <><p>Remote sessions opened on {machine_label}</p>{connection}</>;
   return <><p>Local sessions opened</p><button onClick={on_open_machines}>Machines</button>
     <button onClick={() => drafts?.createDraft("project")}>New draft</button>
     {drafts?.drafts.map((draft) => <label key={draft.draft_id}>Draft message<input value={draft.prompt}
@@ -40,7 +46,11 @@ vi.mock("./ViewerPage", () => ({ ViewerPage: ({ on_open_machines }: { on_open_ma
   </>;
 } }));
 
-beforeEach(() => { vi.stubGlobal("__TAURI_INTERNALS__", {}); vi.mocked(initializeLocalViewer).mockResolvedValue(undefined); });
+beforeEach(() => {
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  vi.mocked(initializeLocalViewer).mockResolvedValue(undefined);
+  vi.mocked(invoke).mockImplementation(async (command) => command === "ssh_viewer_supported" ? true : undefined);
+});
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); selectMachine(); localStorage.clear(); vi.restoreAllMocks(); vi.clearAllMocks(); });
 
 it("starts in Machines without initializing local sessions on a new installation", () => {
@@ -49,6 +59,81 @@ it("starts in Machines without initializing local sessions on a new installation
   expect(initializeLocalViewer).not.toHaveBeenCalled();
   expect(listenHost).not.toHaveBeenCalled();
   expect(screen.getByText("Reopen: none")).toBeInTheDocument();
+});
+
+it("opens and remembers an SSH machine, then reopens it without switching to Local or Hub", async () => {
+  const view = render(<DesktopWorkspace />);
+  fireEvent.click(await screen.findByRole("button", { name: "Add SSH machine" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "SSH alias" }), { target: { value: "build-box" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  expect(await screen.findByText("Remote sessions opened on build-box")).toBeInTheDocument();
+  expect(readMachinePreferences().selected_machine).toEqual({ kind: "ssh", alias: "build-box" });
+  expect(viewerStorageScope()).toBe("ssh:build-box");
+  await invokeViewer("list_rpc_runtimes");
+  const first = vi.mocked(invoke).mock.calls.find(([command]) => command === "ssh_viewer_open")?.[1] as { connection_id: string } | undefined;
+  expect(first).toMatchObject({ alias: "build-box", connection_id: expect.any(String) });
+  expect(invoke).toHaveBeenCalledWith("ssh_viewer_request", { connection_id: first?.connection_id, command: "list_rpc_runtimes", payload: {} });
+
+  fireEvent.click(screen.getByRole("button", { name: /build-box.*connection settings/i }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("SSH");
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  expect(await screen.findByRole("button", { name: "Open SSH machine build-box" })).toBeInTheDocument();
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("ssh_viewer_close", { connection_id: first?.connection_id }));
+  view.unmount();
+
+  render(<DesktopWorkspace />);
+  expect(await screen.findByText("Remote sessions opened on build-box")).toBeInTheDocument();
+  const opens = vi.mocked(invoke).mock.calls.filter(([command]) => command === "ssh_viewer_open");
+  expect(opens).toHaveLength(2);
+  expect(opens[1][1]).toEqual({ alias: "build-box", connection_id: expect.any(String) });
+  expect(opens[1][1]).not.toEqual(first);
+  expect(initializeLocalViewer).not.toHaveBeenCalled();
+});
+
+it("keeps the remembered machine when opening an unsaved SSH alias fails", async () => {
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "ssh_viewer_supported") return true;
+    if (command === "ssh_viewer_open") throw new Error("Tokn is unavailable on this SSH host.");
+    return undefined;
+  });
+  rememberMachine(readMachinePreferences(), selection);
+  render(<DesktopWorkspace />);
+  fireEvent.click(await screen.findByRole("button", { name: "Add SSH machine" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "SSH alias" }), { target: { value: "build-box" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Tokn is unavailable on this SSH host.");
+  expect(screen.getByRole("textbox", { name: "SSH alias" })).toHaveValue("build-box");
+  expect(readMachinePreferences().selected_machine).toEqual(selection);
+  expect(readMachinePreferences().ssh_aliases).toBeUndefined();
+});
+
+it("waits for native SSH events before remembering the new machine", async () => {
+  let ready!: () => void;
+  vi.mocked(invoke).mockImplementation((command) => {
+    if (command === "ssh_viewer_supported") return Promise.resolve(true);
+    if (command === "ssh_viewer_listen") return new Promise((resolve) => { ready = () => resolve(undefined); });
+    return Promise.resolve(undefined);
+  });
+  rememberMachine(readMachinePreferences(), selection);
+  render(<DesktopWorkspace />);
+  fireEvent.click(await screen.findByRole("button", { name: "Add SSH machine" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "SSH alias" }), { target: { value: "build-box" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  await waitFor(() => expect(ready).toBeDefined());
+  expect(screen.getByRole("status")).toHaveTextContent("Connecting over SSH");
+  expect(readMachinePreferences().selected_machine).toEqual(selection);
+  ready();
+  expect(await screen.findByText("Remote sessions opened on build-box")).toBeInTheDocument();
+  expect(readMachinePreferences().selected_machine).toEqual({ kind: "ssh", alias: "build-box" });
+});
+
+it("keeps the picker available on a desktop without native SSH support", async () => {
+  vi.mocked(invoke).mockResolvedValue(false);
+  rememberMachine(readMachinePreferences(), { kind: "ssh", alias: "build-box" });
+  render(<DesktopWorkspace />);
+  expect(await screen.findByRole("heading", { name: "Machines" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Add SSH machine" })).not.toBeInTheDocument();
+  expect(invoke).not.toHaveBeenCalledWith("ssh_viewer_open", expect.anything());
 });
 
 it("reopens the exact remembered remote without initializing local sessions", () => {
@@ -73,6 +158,7 @@ it("opens a desktop viewer approval in the browser and cancels the same attempt 
   });
   render(<DesktopWorkspace />);
   fireEvent.click(screen.getByRole("button", { name: "Load another Hub" }));
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("hub_account_status", { hub_url }), { timeout: 5_000 });
   fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
   expect(await screen.findByText("ABCD-EFGH")).toBeVisible();
   const start = vi.mocked(invoke).mock.calls.find(([command]) => command === "hub_account_login_start")?.[1];

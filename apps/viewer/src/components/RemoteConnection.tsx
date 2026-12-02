@@ -7,10 +7,11 @@ import { CloseIcon } from "./Icons";
 import "./ConnectionPanel.css";
 
 /** The same compact connection entry point for direct, Hub, and paired viewers. */
-export function RemoteConnection({ name, state, hub_url, encrypted = false, transport, children }: {
+export function RemoteConnection({ name, state, hub_url, method, encrypted = false, transport, children }: {
   name: string;
   state: ConnectionState;
   hub_url?: string;
+  method?: "ssh";
   encrypted?: boolean;
   transport?: TransportState;
   children: ReactNode;
@@ -21,7 +22,7 @@ export function RemoteConnection({ name, state, hub_url, encrypted = false, tran
   const close = useCallback(() => setOpen(false), []);
   const panel_ref = useFloatingPanel(is_open, close, trigger_ref);
   const label = state === "connected" ? "Connected" : state === "reconnecting" ? "Reconnecting" : "Connecting";
-  const path_label = transport?.kind === "direct" ? "Direct" : transport?.kind === "relay" ? "Relayed" : undefined;
+  const path_label = method === "ssh" ? "SSH" : transport?.kind === "direct" ? "Direct" : transport?.kind === "relay" ? "Relayed" : undefined;
   return (
     <div className="relay-connection">
       <button
@@ -53,7 +54,7 @@ export function RemoteConnection({ name, state, hub_url, encrypted = false, tran
           </dl>
           {transport?.kind === "relay" && transport.reason && <p className="connection-state">{transport.reason}</p>}
           <p className="connection-state" role="status">{state === "reconnecting" ? "Reconnecting · showing last received data" : label}</p>
-          <HostQuickControl on_open_settings={close} return_focus={trigger_ref} />
+          {method !== "ssh" && <HostQuickControl on_open_settings={close} return_focus={trigger_ref} />}
           <div className="remote-connection__actions">{children}</div>
         </div>
       </div>}

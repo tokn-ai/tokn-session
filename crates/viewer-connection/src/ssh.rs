@@ -1,0 +1,416 @@
+use crate::http::HttpViewer;
+use crate::{ViewerEvent, validate_alias};
+use serde_json::Value;
+use std::{
+  ffi::OsStr,
+  os::unix::fs::{FileTypeExt, MetadataExt},
+  path::{Path, PathBuf},
+  process::{ExitStatus, Stdio},
+  sync::{Arc, Mutex},
+  time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tokn_session_storage::viewer_host::{MAX_ENDPOINT_BYTES, ViewerHostEndpoint};
+
+const MASTER_TIMEOUT: Duration = Duration::from_secs(15);
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(35);
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+const STDERR_LIMIT: u64 = 8192;
+const BOOTSTRAP: &[&str] = &["tokn-viewer-api", "ssh-bootstrap"];
+
+#[derive(Clone)]
+pub struct SshViewer(Arc<Inner>);
+
+struct Inner {
+  alias: String,
+  instance_id: String,
+  http: HttpViewer,
+  closed: CancellationToken,
+  tunnel: Mutex<Option<Tunnel>>,
+}
+
+impl SshViewer {
+  /// Resolve the alias with OpenSSH, ensure a remote service, and authenticate
+  /// the viewer endpoint before returning a usable connection.
+  pub async fn connect(alias: &str) -> Result<Self, String> {
+    Self::connect_with(alias, OsStr::new("ssh")).await
+  }
+
+  async fn connect_with(alias: &str, ssh: &OsStr) -> Result<Self, String> {
+    validate_alias(alias)?;
+    let tunnel = Tunnel::open(ssh, alias).await?;
+    let endpoint = tunnel.bootstrap(ssh, alias).await?;
+    let socket = tunnel.forward(ssh, alias, endpoint.port).await?;
+    let http = HttpViewer::unix(&socket, &endpoint.token)?;
+    http.verify(&endpoint.instance_id).await?;
+    Ok(Self(Arc::new(Inner {
+      alias: alias.to_owned(),
+      instance_id: endpoint.instance_id,
+      http,
+      closed: CancellationToken::new(),
+      tunnel: Mutex::new(Some(tunnel)),
+    })))
+  }
+
+  pub fn alias(&self) -> &str {
+    &self.0.alias
+  }
+
+  pub fn instance_id(&self) -> &str {
+    &self.0.instance_id
+  }
+
+  pub async fn request(&self, command: &str, payload: Value) -> Result<Value, String> {
+    tokio::select! {
+      biased;
+      _ = self.0.closed.cancelled() => Err("SSH connection closed".into()),
+      result = self.0.http.request(command, payload) => result,
+    }
+  }
+
+  /// Deliver one scoped SSE connection, beginning with `ready`. A lost
+  /// stream returns an error. The connection owner can open a replacement and
+  /// resynchronize state without replaying viewer commands.
+  pub async fn subscribe(
+    &self,
+    subscription_prefix: &str,
+    handler: impl FnMut(ViewerEvent) -> Result<(), String> + Send,
+    cancel: CancellationToken,
+  ) -> Result<(), String> {
+    tokio::select! {
+      biased;
+      _ = self.0.closed.cancelled() => Ok(()),
+      _ = cancel.cancelled() => Ok(()),
+      result = self.0.http.subscribe(subscription_prefix, handler) => result,
+    }
+  }
+
+  pub fn close(&self) {
+    self.0.closed.cancel();
+    let tunnel = self
+      .0
+      .tunnel
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .take();
+    drop(tunnel);
+  }
+}
+
+fn read_endpoint(bytes: &[u8]) -> Result<ViewerHostEndpoint, String> {
+  let endpoint: ViewerHostEndpoint =
+    serde_json::from_slice(bytes).map_err(|_| "The remote Tokn bootstrap returned an invalid endpoint")?;
+  endpoint
+    .validate()
+    .map_err(|_| "The remote Tokn bootstrap returned an unsupported endpoint")?;
+  Ok(endpoint)
+}
+
+struct Tunnel {
+  child: Child,
+  diagnostics: JoinHandle<Result<Vec<u8>, String>>,
+  sockets: tempfile::TempDir,
+}
+
+impl Tunnel {
+  async fn open(ssh: &OsStr, alias: &str) -> Result<Self, String> {
+    let sockets = private_socket_dir()?;
+    let control = sockets.path().join("ctl");
+    let control_path = socket_path(&control)?;
+    let mut child = ssh_command(ssh)
+      .args([
+        "-M",
+        "-N",
+        "-T",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-S",
+        control_path,
+        "--",
+        alias,
+      ])
+      .stdout(Stdio::null())
+      .spawn()
+      .map_err(|_| "Could not start OpenSSH. Install the system SSH client and try again.")?;
+    let stderr = child
+      .stderr
+      .take()
+      .ok_or("Could not read OpenSSH startup diagnostics")?;
+    let diagnostics = tokio::spawn(read_limited(stderr, STDERR_LIMIT));
+    let mut tunnel = Self {
+      child,
+      diagnostics,
+      sockets,
+    };
+    tokio::time::timeout(MASTER_TIMEOUT, tunnel.wait_ready(&control))
+      .await
+      .map_err(|_| "Timed out connecting to the SSH alias")??;
+    Ok(tunnel)
+  }
+
+  async fn wait_ready(&mut self, control: &Path) -> Result<(), String> {
+    loop {
+      if self
+        .child
+        .try_wait()
+        .map_err(|_| "Could not inspect the OpenSSH process")?
+        .is_some()
+      {
+        let diagnostics = tokio::time::timeout(Duration::from_millis(250), &mut self.diagnostics)
+          .await
+          .ok()
+          .and_then(Result::ok)
+          .and_then(Result::ok)
+          .unwrap_or_default();
+        return Err(ssh_failure(&diagnostics, "Could not open the SSH connection"));
+      }
+      if std::fs::symlink_metadata(control).is_ok_and(|metadata| metadata.file_type().is_socket()) {
+        return Ok(());
+      }
+      tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+  }
+
+  async fn bootstrap(&self, ssh: &OsStr, alias: &str) -> Result<ViewerHostEndpoint, String> {
+    let mut command = self.multiplex(ssh)?;
+    command
+      .args(["-T", "-o", "ClearAllForwardings=yes", "--", alias])
+      .args(BOOTSTRAP);
+    let reply = capture(command, BOOTSTRAP_TIMEOUT, MAX_ENDPOINT_BYTES).await?;
+    if !reply.status.success() {
+      return Err(ssh_failure(
+        &reply.stderr,
+        "The remote Tokn bootstrap failed. Check that a compatible tokn-viewer-api is installed on the SSH account's PATH.",
+      ));
+    }
+    read_endpoint(&reply.stdout)
+  }
+
+  async fn forward(&self, ssh: &OsStr, alias: &str, port: u16) -> Result<PathBuf, String> {
+    let socket = self.sockets.path().join("api");
+    let target = format!("{}:127.0.0.1:{port}", socket_path(&socket)?);
+    let mut command = self.multiplex(ssh)?;
+    command.args([
+      "-o",
+      "ClearAllForwardings=no",
+      "-o",
+      "ExitOnForwardFailure=yes",
+      "-O",
+      "forward",
+      "-L",
+      &target,
+      "--",
+      alias,
+    ]);
+    let reply = capture(command, FORWARD_TIMEOUT, MAX_ENDPOINT_BYTES).await?;
+    if !reply.status.success() {
+      return Err(ssh_failure(
+        &reply.stderr,
+        "Could not forward the private Tokn endpoint through SSH",
+      ));
+    }
+    if !std::fs::symlink_metadata(&socket).is_ok_and(|metadata| metadata.file_type().is_socket()) {
+      return Err("OpenSSH did not open the private viewer socket".into());
+    }
+    Ok(socket)
+  }
+
+  fn multiplex(&self, ssh: &OsStr) -> Result<Command, String> {
+    let control = self.sockets.path().join("ctl");
+    let mut command = ssh_command(ssh);
+    // A second SSH session could connect to a different host if DNS or the
+    // alias configuration changes. Fail closed if this master cannot be used.
+    command.args([
+      "-S",
+      socket_path(&control)?,
+      "-o",
+      "ControlMaster=no",
+      "-o",
+      "ProxyCommand=false",
+    ]);
+    Ok(command)
+  }
+}
+
+impl Drop for Tunnel {
+  fn drop(&mut self) {
+    if let Some(pid) = self.child.id().and_then(|pid| i32::try_from(pid).ok()) {
+      // The unreaped child leads a process group created for this connection.
+      // Stop helpers such as ProxyJump along with the master when closing it.
+      unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    self.diagnostics.abort();
+  }
+}
+
+fn private_socket_dir() -> Result<tempfile::TempDir, String> {
+  let root = std::env::temp_dir();
+  let root = if socket_path(&root.join("tokn-ssh-XXXXXX/ctl")).is_ok() {
+    root.as_path()
+  } else {
+    let short = Path::new("/tmp");
+    if !short
+      .metadata()
+      .is_ok_and(|entry| entry.is_dir() && entry.uid() == 0 && entry.mode() & 0o1000 != 0)
+    {
+      return Err("The temporary directory path is not suitable for an OpenSSH control socket".into());
+    }
+    short
+  };
+  tempfile::Builder::new()
+    .prefix("tokn-ssh-")
+    .tempdir_in(root)
+    .map_err(|_| "Could not create a private directory for the SSH connection".into())
+}
+
+fn socket_path(path: &Path) -> Result<&str, String> {
+  if let Some(path) = path.to_str() {
+    // OpenSSH appends its own suffix when creating a control socket. Leave
+    // room under macOS's 104-byte Unix-domain socket path limit.
+    if path.starts_with('/') && path.len() <= 80 && !path.contains([':', '%']) {
+      return Ok(path);
+    }
+  }
+  Err("The temporary directory path is not suitable for an OpenSSH control socket".into())
+}
+
+fn ssh_command(ssh: &OsStr) -> Command {
+  let mut command = Command::new(ssh);
+  command
+    .args([
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "StrictHostKeyChecking=yes",
+      "-o",
+      "ForwardAgent=no",
+      "-o",
+      "ForwardX11=no",
+      "-o",
+      "PermitLocalCommand=no",
+      "-o",
+      "RemoteCommand=none",
+      "-o",
+      "ForkAfterAuthentication=no",
+      "-o",
+      "ControlPersist=no",
+      "-o",
+      "UpdateHostKeys=no",
+      "-o",
+      "ConnectTimeout=10",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=2",
+      "-o",
+      "EscapeChar=none",
+      "-o",
+      "RequestTTY=no",
+      "-o",
+      "Tunnel=no",
+      "-o",
+      "StreamLocalBindUnlink=no",
+      "-o",
+      "StreamLocalBindMask=0177",
+    ])
+    .process_group(0)
+    .kill_on_drop(true)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  command
+}
+
+struct Output {
+  status: ExitStatus,
+  stdout: Vec<u8>,
+  stderr: Vec<u8>,
+}
+
+async fn capture(mut command: Command, timeout: Duration, limit: u64) -> Result<Output, String> {
+  let mut child = command.spawn().map_err(|_| "Could not start an OpenSSH channel")?;
+  let stdout = child.stdout.take().ok_or("Could not capture OpenSSH output")?;
+  let stderr = child.stderr.take().ok_or("Could not capture OpenSSH diagnostics")?;
+  let (status, stdout, stderr) = tokio::time::timeout(timeout, async {
+    tokio::try_join!(
+      async { child.wait().await.map_err(|_| "Could not wait for OpenSSH".to_string()) },
+      read_limited(stdout, limit),
+      read_limited(stderr, STDERR_LIMIT),
+    )
+  })
+  .await
+  .map_err(|_| "An OpenSSH channel did not respond in time")??;
+  Ok(Output { status, stdout, stderr })
+}
+
+async fn read_limited(reader: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>, String> {
+  let mut bytes = Vec::new();
+  reader
+    .take(limit + 1)
+    .read_to_end(&mut bytes)
+    .await
+    .map_err(|_| "Could not read OpenSSH output")?;
+  if bytes.len() as u64 > limit {
+    return Err("An OpenSSH channel exceeded its output limit".into());
+  }
+  Ok(bytes)
+}
+
+fn ssh_failure(stderr: &[u8], fallback: &str) -> String {
+  let stderr = String::from_utf8_lossy(stderr);
+  if stderr.contains("Host key verification failed") || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+    "OpenSSH could not verify the host key. Review the SSH alias in your terminal before reconnecting.".into()
+  } else if stderr.contains("Permission denied") {
+    "OpenSSH rejected the login. Check that the SSH alias works without an interactive prompt.".into()
+  } else if stderr.contains("Could not resolve hostname") {
+    "OpenSSH could not resolve the SSH alias".into()
+  } else if stderr.contains("Connection refused") || stderr.contains("No route to host") {
+    "OpenSSH could not reach the remote machine".into()
+  } else {
+    fallback.into()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn remote_endpoint_shape_is_validated_without_echoing_secrets() {
+    let mut response = json!({
+      "version": 1,
+      "port": 31337,
+      "token": "x".repeat(43),
+      "instance_id": "99cb5bf6-ba48-4581-be7b-85f7abfc2d42",
+    });
+    let valid = read_endpoint(response.to_string().as_bytes()).unwrap();
+    assert_eq!(valid.port, 31337);
+    response["port"] = json!(0);
+    let secret = response["token"].as_str().unwrap();
+    assert!(
+      !read_endpoint(response.to_string().as_bytes())
+        .err()
+        .unwrap()
+        .contains(secret)
+    );
+  }
+
+  #[test]
+  fn ssh_diagnostics_do_not_forward_untrusted_text() {
+    let fallback = "Could not start the remote service";
+    assert_eq!(ssh_failure(b"token: never-print-this", fallback), fallback);
+    assert!(ssh_failure(b"Host key verification failed.", fallback).contains("host key"));
+  }
+
+  #[test]
+  fn control_path_is_safe_to_use_as_an_openssh_argument() {
+    assert!(socket_path(Path::new("/tmp/tokn-test/ctl")).is_ok());
+    for path in ["relative/ctl", "/tmp/folder:name/ctl", "/tmp/%r/ctl"] {
+      assert!(socket_path(Path::new(path)).is_err(), "{path}");
+    }
+  }
+}

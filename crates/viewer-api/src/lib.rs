@@ -23,6 +23,7 @@ use tower_http::{
 
 pub mod runtime_control;
 mod shared;
+pub mod ssh_host;
 
 #[derive(Clone)]
 struct ApiState {
@@ -34,7 +35,7 @@ struct ApiState {
   shutdown: CancellationToken,
 }
 
-const VIEWER_PROTOCOL_VERSION: u32 = 4;
+pub const VIEWER_PROTOCOL_VERSION: u32 = 4;
 
 type ApiError = (StatusCode, Json<Value>);
 fn error(status: StatusCode, message: impl Into<String>) -> ApiError {
@@ -48,6 +49,17 @@ pub fn router(
   origins: Vec<HeaderValue>,
   shutdown: CancellationToken,
 ) -> Router {
+  router_with_instance(service, events, token, origins, shutdown, None)
+}
+
+fn router_with_instance(
+  service: ViewerService,
+  events: broadcast::Sender<ViewerEvent>,
+  token: Option<String>,
+  origins: Vec<HeaderValue>,
+  shutdown: CancellationToken,
+  instance_id: Option<String>,
+) -> Router {
   let state = ApiState {
     service,
     events,
@@ -56,11 +68,12 @@ pub fn router(
     subscribers: Arc::new(Semaphore::new(32)),
     shutdown,
   };
+  let mut health = json!({"version": VIEWER_PROTOCOL_VERSION});
+  if let Some(instance_id) = instance_id {
+    health["instance_id"] = Value::String(instance_id);
+  }
   Router::new()
-    .route(
-      "/api/v1/health",
-      get(|| async { Json(json!({"version": VIEWER_PROTOCOL_VERSION})) }),
-    )
+    .route("/api/v1/health", get(move || async move { Json(health) }))
     .route("/api/v1/events", get(general_events).post(scoped_events))
     .route(
       "/api/v1/shared",

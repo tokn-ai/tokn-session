@@ -42,6 +42,10 @@ to an external server. `restart` replaces a live Pi worker and resumes its
 conversation. Restart interrupts any active turn. Save launch profiles in
 **Agent runtimes**.
 
+Use `tokn-session runtime --ssh <alias> list` for a remote machine. The same
+SSH option works with start, connect, stop, detach and restart. Tokn starts or
+reuses the remote service. See [SSH connections](../../docs/ssh-connections.md).
+
 Codex uses the local executable without requiring an executor configuration:
 
 ```sh

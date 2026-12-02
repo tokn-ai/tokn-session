@@ -1,5 +1,12 @@
+mod ssh_bootstrap;
+
+use axum::Router;
 use clap::{Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tokn_session_storage::SessionPaths;
+use tokn_viewer_api::ssh_host::PrivateViewerHost;
 use tokn_viewer_core::{
   ViewerService,
   relay::{RelayMode, RelaySettings},
@@ -42,6 +49,10 @@ enum Command {
     #[arg(long)]
     native: bool,
   },
+  /// Start or discover the private native viewer for an SSH client.
+  SshBootstrap,
+  #[command(hide = true)]
+  SshServe,
 }
 fn main() {
   tokn_session_relay::stdio::run_if_requested();
@@ -51,11 +62,16 @@ fn main() {
     std::process::exit(1);
   }
 }
-async fn run(args: Args) -> Result<(), String> {
-  if let Some(Command::Snapshot { bind, native }) = args.command {
-    let mut config = tokn_session_relay::stdio::default_config(native)?;
-    config.poll_interval = std::time::Duration::from_millis(500);
-    return tokn_viewer_core::service_server::serve(&bind, config).await;
+async fn run(mut args: Args) -> Result<(), String> {
+  match args.command.take() {
+    Some(Command::Snapshot { bind, native }) => {
+      let mut config = tokn_session_relay::stdio::default_config(native)?;
+      config.poll_interval = std::time::Duration::from_millis(500);
+      return tokn_viewer_core::service_server::serve(&bind, config).await;
+    }
+    Some(Command::SshBootstrap) => return ssh_bootstrap::run().await,
+    Some(Command::SshServe) => return run_ssh_host().await,
+    None => {}
   }
   let token = args.token.filter(|token| !token.is_empty());
   if !args.bind.ip().is_loopback() && token.is_none() {
@@ -71,25 +87,23 @@ async fn run(args: Args) -> Result<(), String> {
       origin.parse().map_err(|_| "Invalid browser origin".to_string())
     })
     .collect::<Result<Vec<_>, _>>()?;
+  let default_path = session_index_path();
   let path = match args.index_path {
     Some(path) => path,
-    None => session_index_path()?,
+    None => default_path.clone()?,
   };
-  if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-  }
-  let service = ViewerService::native(path)?;
-  service.relay.configure(RelaySettings {
-    mode: if args.local {
-      RelayMode::Local
-    } else {
-      RelayMode::Automatic
-    },
-    include_native: args.native,
-    ..Default::default()
-  })?;
-  let runtime = ViewerRuntime::start(service.clone());
-  let shutdown = tokio_util::sync::CancellationToken::new();
+  let private = if cfg!(unix) && default_path.is_ok_and(|default| same_index(&path, &default)) {
+    let paths = SessionPaths::discover()?;
+    Some(
+      PrivateViewerHost::bind(&paths)
+        .await?
+        .ok_or("The default Tokn viewer supervisor is already running. Use that service or a separate --index-path.")?,
+    )
+  } else {
+    None
+  };
+  let (service, runtime) = start_supervisor(path, args.local, args.native)?;
+  let shutdown = CancellationToken::new();
   let app = tokn_viewer_api::router(
     service.clone(),
     runtime.events.clone(),
@@ -102,21 +116,99 @@ async fn run(args: Args) -> Result<(), String> {
   } else {
     tokn_viewer_api::with_web_ui(app, args.web_root)?
   };
-  let listener = tokio::net::TcpListener::bind(args.bind)
-    .await
-    .map_err(|e| e.to_string())?;
+  let listener = TcpListener::bind(args.bind).await.map_err(|error| error.to_string())?;
   eprintln!(
     "Viewer listening on http://{}",
-    listener.local_addr().map_err(|e| e.to_string())?
+    listener.local_addr().map_err(|error| error.to_string())?
   );
-  let result = axum::serve(listener, app)
-    .with_graceful_shutdown(async move {
-      let _ = tokio::signal::ctrl_c().await;
+  serve(service, runtime, Some((listener, app)), private, shutdown).await
+}
+
+fn same_index(candidate: &std::path::Path, default: &std::path::Path) -> bool {
+  candidate == default
+    || candidate
+      .canonicalize()
+      .is_ok_and(|candidate| default.canonicalize().is_ok_and(|default| candidate == default))
+}
+
+async fn run_ssh_host() -> Result<(), String> {
+  if !cfg!(unix) {
+    return Err("Tokn SSH hosting requires a Unix machine".into());
+  }
+  let paths = SessionPaths::discover()?;
+  let Some(private) = PrivateViewerHost::bind(&paths).await? else {
+    // A Desktop or ordinary API owner may have won the race after bootstrap.
+    return Ok(());
+  };
+  let (service, runtime) = start_supervisor(paths.index_path(), false, false)?;
+  serve(service, runtime, None, Some(private), CancellationToken::new()).await
+}
+
+fn start_supervisor(path: PathBuf, local: bool, native: bool) -> Result<(ViewerService, ViewerRuntime), String> {
+  if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+  }
+  let service = ViewerService::native(path)?;
+  service.relay.configure(RelaySettings {
+    mode: if local { RelayMode::Local } else { RelayMode::Automatic },
+    include_native: native,
+    ..Default::default()
+  })?;
+  let runtime = ViewerRuntime::start(service.clone());
+  Ok((service, runtime))
+}
+
+async fn serve(
+  service: ViewerService,
+  runtime: ViewerRuntime,
+  public: Option<(TcpListener, Router)>,
+  mut private: Option<PrivateViewerHost>,
+  shutdown: CancellationToken,
+) -> Result<(), String> {
+  let stop = shutdown.clone();
+  let signals = tokio::spawn(async move {
+    shutdown_signal().await;
+    stop.cancel();
+  });
+  let public = async {
+    if let Some((listener, app)) = public {
+      let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+        .await
+        .map_err(|error| format!("Viewer server stopped ({error})"));
       shutdown.cancel();
-    })
-    .await
-    .map_err(|e| e.to_string());
+      result
+    } else {
+      Ok(())
+    }
+  };
+  let private_serve = async {
+    if let Some(host) = &mut private {
+      let result = host
+        .serve(service.clone(), runtime.events.clone(), shutdown.clone())
+        .await;
+      shutdown.cancel();
+      result
+    } else {
+      Ok(())
+    }
+  };
+  let (public_result, private_result) = tokio::join!(public, private_serve);
+  signals.abort();
+  service.shutdown_managed_sessions().await;
   service.relay.shutdown().await;
   drop(runtime);
-  result
+  public_result.and(private_result)
+}
+
+async fn shutdown_signal() {
+  #[cfg(unix)]
+  if let Ok(mut terminate) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+    tokio::select! {
+      _ = tokio::signal::ctrl_c() => {}
+      _ = terminate.recv() => {}
+    }
+    return;
+  }
+  let _ = tokio::signal::ctrl_c().await;
 }

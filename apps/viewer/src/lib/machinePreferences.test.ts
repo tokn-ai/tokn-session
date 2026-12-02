@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { preferredHub, readMachinePreferences, rememberHub, rememberMachine } from "./machinePreferences";
+import { forgetSshAlias, preferredHub, readMachinePreferences, rememberHub, rememberMachine } from "./machinePreferences";
 
 const host_id = "550e8400-e29b-41d4-a716-446655440000";
 afterEach(() => { localStorage.clear(); vi.restoreAllMocks(); });
@@ -53,4 +53,21 @@ it("keeps navigation usable if localStorage is unavailable", () => {
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Storage full"); });
   const preferences = rememberMachine(readMachinePreferences(), { kind: "local" });
   expect(preferences.selected_machine).toEqual({ kind: "local" });
+});
+
+it("reopens and forgets SSH bookmarks separately from Hub and local selection", () => {
+  let preferences = rememberHub(readMachinePreferences(), "https://first.example");
+  preferences = rememberMachine(preferences, { kind: "ssh", alias: "dev@build-box" });
+  preferences = rememberMachine(preferences, { kind: "ssh", alias: "lab" });
+  expect(readMachinePreferences()).toEqual({
+    version: 1, selected_machine: { kind: "ssh", alias: "lab" }, hub_urls: ["https://first.example"],
+    ssh_aliases: ["lab", "dev@build-box"],
+  });
+  preferences = forgetSshAlias(preferences, "lab");
+  expect(preferences.selected_machine).toBeNull();
+  expect(preferences.ssh_aliases).toEqual(["dev@build-box"]);
+  preferences = rememberMachine(preferences, { kind: "local" });
+  expect(forgetSshAlias(preferences, "dev@build-box")).toEqual({
+    version: 1, selected_machine: { kind: "local" }, hub_urls: ["https://first.example"],
+  });
 });
