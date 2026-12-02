@@ -190,6 +190,49 @@ pub struct InputAccepted {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConversationRowsRange {
+  pub rows: Vec<ConversationRow>,
+  pub has_more: bool,
+  #[serde(flatten)]
+  pub revision: ConversationRevision,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRevision {
+  pub at_revision: u64,
+  pub at_log_epoch: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRow {
+  pub row_id: u64,
+  pub entity_id: Option<String>,
+  pub kind: String,
+  pub origin: Option<String>,
+  pub actions: Option<ConversationRowActions>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationRowActions {
+  #[serde(default)]
+  pub can_edit: bool,
+  pub edit_disposition: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditUserQueryResult {
+  #[serde(rename = "type")]
+  pub kind: String,
+  pub disposition: String,
+  pub session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UploadState {
   pub upload_id: String,
   pub state: String,

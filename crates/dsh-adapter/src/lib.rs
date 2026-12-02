@@ -491,6 +491,9 @@ impl DshAdapter {
           native_id: Some(rpc_id.clone()),
         }))
       }
+      Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
+        "DeepSeek Harness adapter does not support editing the last user message",
+      )),
       Command::CancelTurn => {
         let session_id = require_session(session_id)?;
         inner.ensure_live()?;

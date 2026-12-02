@@ -6813,12 +6813,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokn-codex-adapter",
+ "tokn-interaction-core",
  "tokn-session-client",
+ "tokn-session-codex",
  "tokn-session-core",
  "tokn-session-render",
  "tokn-session-storage",
  "tokn-session-tools",
+ "tokn-session-zcode",
  "tokn-viewer-connection",
+ "tokn-zcode-adapter",
  "uuid",
 ]
 

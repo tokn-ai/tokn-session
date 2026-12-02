@@ -357,6 +357,9 @@ impl InteractionAdapter for QoderAdapter {
             .message(required_session(id)?, input, delivery, request.request_id)
             .await
         }
+        Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
+          "Qoder adapter does not support editing the last user message",
+        )),
         Command::CancelTurn => self.inner.cancel(required_session(id)?).await,
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),

@@ -1,10 +1,10 @@
 mod args;
 mod browser;
 mod runtime;
+mod session_control;
 mod tools;
 
 use args::{AppendTarget, Command, Format, ShowScope};
-use browser::{browse_session, browse_sessions};
 use tokn_session_client::{AgentClient, AppendAction, AppendSessionRequest, CreateSessionRequest};
 use tokn_session_render::{render_pretty, render_session_jsonl, render_session_list, render_session_tree};
 
@@ -59,20 +59,28 @@ fn run() -> Result<(), String> {
       }
       Ok(())
     }
-    Command::Browse {
+    Command::Resume {
       source,
       session,
       session_dir,
+      control,
+    } => browser::resume(source, session_dir, session, &control),
+    Command::Control {
+      kind,
+      source,
+      session,
+      session_dir,
+      text,
+      control,
     } => {
-      if let Some(session) = session {
-        let loaded = AgentClient::load_session(source, session_dir, &session)?;
-        return browse_session(&loaded);
-      }
-
-      let sessions = AgentClient::list_sessions(source, session_dir.clone())?;
-      browse_sessions(sessions, |session| {
-        AgentClient::load_session(source, session_dir.clone(), session)
-      })
+      kind.ensure_supported(source)?;
+      let loaded = AgentClient::load_session(source, session_dir, &session)?;
+      let (target, _) = kind.prepare(&loaded)?;
+      println!(
+        "{}",
+        session_control::submit(source, &loaded.reference, &control, target, text)?
+      );
+      Ok(())
     }
     Command::Create {
       source,

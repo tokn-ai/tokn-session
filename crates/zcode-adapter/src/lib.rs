@@ -3,6 +3,7 @@ mod delivery;
 mod images;
 mod interactions;
 mod transport;
+mod turns;
 mod wire;
 
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_interaction_core::*;
 use tokn_zcode_protocol::rpc::{NativeSession, SessionDirectory, Snapshot, is_response};
 use transport::Transport;
+pub use turns::{TurnProgress, TurnResult};
 use wire::SnapshotExt;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,6 +58,7 @@ struct Inner {
   events: broadcast::Sender<RuntimeEvent>,
   sequence: Mutex<u64>,
   disconnected: AtomicBool,
+  edit_supported: AtomicBool,
   // Serialize residency transitions while allowing independent controls.
   binding: AsyncMutex<()>,
   sessions: Mutex<HashSet<String>>,
@@ -119,6 +122,7 @@ impl ZCodeAdapter {
       events,
       sequence: Mutex::new(0),
       disconnected: AtomicBool::new(false),
+      edit_supported: AtomicBool::new(false),
       binding: AsyncMutex::new(()),
       sessions: Mutex::new(HashSet::new()),
       model_catalog: Mutex::new(None),
@@ -143,6 +147,11 @@ impl ZCodeAdapter {
           "ZCode app-server does not support verified workspace activation",
         ));
       }
+      // The inspected ZCode releases introduced residentRowsRange after the
+      // same-session edit implementation. Older protocols could fork on edit.
+      inner
+        .edit_supported
+        .store(capabilities["residentRowsRange"] == true, Ordering::Release);
       if !*verified
         .wait_for(|value| value.is_some())
         .await
@@ -527,6 +536,9 @@ impl Inner {
     {
       if method == "session/event" {
         self.native_interaction_event(id, params);
+        if let Some(progress) = turns::native_turn_progress(params) {
+          self.publish(Some(id.into()), progress);
+        }
       }
       match (method, params["type"].as_str()) {
         ("session/event", Some("turn.started")) => self.publish_state(id, ExecutionState::Running),
@@ -657,7 +669,11 @@ impl Inner {
 
 impl InteractionAdapter for ZCodeAdapter {
   fn descriptor(&self) -> RuntimeDescriptor {
-    self.inner.descriptor.clone()
+    let mut descriptor = self.inner.descriptor.clone();
+    if self.inner.edit_supported.load(Ordering::Acquire) {
+      descriptor.capabilities = descriptor.capabilities.with(Operation::EditLastMessage);
+    }
+    descriptor
   }
 
   fn execute(&self, request: InteractionRequest) -> AdapterFuture<'_, Result<Reply, InteractionError>> {
@@ -692,6 +708,15 @@ impl InteractionAdapter for ZCodeAdapter {
         Command::State => Ok(Reply::State(self.inner.session_state(&self.inner.snapshot(id).await?))),
         Command::Models => Ok(Reply::Models(self.inner.snapshot(id).await?.models())),
         Command::Message { input, delivery } => self.inner.message(id, &request.request_id, input, delivery).await,
+        Command::EditLastMessage {
+          text,
+          expected_message_id,
+        } => {
+          self
+            .inner
+            .edit_last_message(id, &request.request_id, &expected_message_id, &text)
+            .await
+        }
         Command::CancelTurn => self.inner.stop_turn(id, &request.request_id).await,
         Command::PendingInteractions => self.inner.pending_interactions(id).await,
         Command::Respond {
@@ -767,7 +792,11 @@ mod tests {
       printf '{"method":"startup/storageState","params":{"databaseKind":"session","phase":"ready","databaseId":"%s"}}\n' "$FIXTURE_DATABASE_ID"
       IFS= read -r request || exit 3
       case "$request" in *'"method":"runtime/capabilities"'*) ;; *) exit 4 ;; esac
-      printf '%s\n' '{"id":1,"result":{"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}}'
+      if [ -n "${FIXTURE_EDIT_ROWS:-}" ]; then
+        printf '%s\n' '{"id":1,"result":{"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true,"residentRowsRange":true}}'
+      else
+        printf '%s\n' '{"id":1,"result":{"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}}'
+      fi
       while IFS= read -r request; do
         case "$request" in
           *'"method":"session/read"'*)
@@ -780,6 +809,26 @@ mod tests {
               continue
             fi
             printf '{"id":%s,"result":%s}\n' "$id" "$FIXTURE_SNAPSHOT"
+            ;;
+          *'"method":"v4/conversation/rowsRange"'*)
+            id=${request#*\"id\":}; id=${id%%,*}
+            case "$request" in
+              *'"beforeRowId":62,'*'"residency":"resident-only"'*)
+                printf '{"id":%s,"result":%s}\n' "$id" "$FIXTURE_EDIT_ROWS" ;;
+              *'"beforeRowId"'*) exit 9 ;;
+              *'"residency":"resident-only"'*)
+                printf '{"id":%s,"result":{"rows":[{"rowId":62,"kind":"assistantText"}],"atRevision":7,"atLogEpoch":"log-epoch","hasMore":true}}\n' "$id" ;;
+              *) exit 10 ;;
+            esac
+            ;;
+          *'"method":"v4/command"'*'"type":"editUserQuery"'*)
+            id=${request#*\"id\":}; id=${id%%,*}
+            case "$request" in
+              *'"attachments":'*) exit 11 ;;
+              *'"baseLogEpoch":"log-epoch","baseRevision":7,'*'"commandId":"edit-correct"'*'"newText":"replacement","target":{"entityId":"msg_latest","rowId":58},"workspaceMode":"preserve"'*) ;;
+              *) exit 12 ;;
+            esac
+            printf '{"id":%s,"result":{"commandId":"edit-correct","status":"accepted","revisionAtDecision":7,"result":{"type":"editUserQuery","sessionId":"sess_fixture","disposition":"rewind"}}}\n' "$id"
             ;;
           *'"method":"v4/command"'*)
             id=${request#*\"id\":}; id=${id%%,*}
@@ -821,6 +870,7 @@ mod tests {
   async fn verifies_the_native_storage_identity_before_exposing_the_runtime() {
     let adapter = ZCodeAdapter::launch(fixture_options(None)).await.unwrap();
     assert_eq!(adapter.descriptor().provider, Provider::ZCode);
+    assert!(!adapter.descriptor().capabilities.supports(Operation::EditLastMessage));
     adapter.close().await.unwrap();
     let mismatched = ZCodeAdapter::launch(fixture_options(Some("unexpected-native-database"))).await;
     let Err(error) = mismatched else {
@@ -828,6 +878,45 @@ mod tests {
     };
     assert_eq!(error.kind, ErrorKind::Unavailable);
     assert!(error.message.contains("history database"));
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn edits_the_verified_latest_user_row_with_native_revision_fences() {
+    let mut options = fixture_options(None);
+    options.environment.insert(
+      "FIXTURE_EDIT_ROWS".into(),
+      json!({
+        "rows":[
+          {"kind":"userInput","origin":"realUser","rowId":54,"entityId":"msg_old"},
+          {"kind":"userInput","origin":"realUser","rowId":58,"entityId":"msg_latest","actions":{"canEdit":true,"editDisposition":"rewind"}},
+          {"kind":"userInput","origin":"synthetic","rowId":61,"entityId":"synthetic"},
+        ],
+        "atRevision":7,"atLogEpoch":"log-epoch","hasMore":false,
+      })
+      .to_string(),
+    );
+    let adapter = ZCodeAdapter::launch(options).await.unwrap();
+    assert!(adapter.descriptor().capabilities.supports(Operation::EditLastMessage));
+    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    let target = adapter.inner.target("sess_fixture");
+    let edit = |request_id: &str, expected_message_id: &str| InteractionRequest {
+      request_id: request_id.into(),
+      target: target.clone(),
+      command: Command::EditLastMessage {
+        text: "replacement".into(),
+        expected_message_id: expected_message_id.into(),
+      },
+    };
+    assert_eq!(
+      adapter.execute(edit("edit-stale", "msg_old")).await.unwrap_err().kind,
+      ErrorKind::StaleTarget
+    );
+    assert!(matches!(
+      adapter.execute(edit("edit-correct", "msg_latest")).await.unwrap(),
+      Reply::Acknowledged
+    ));
+    adapter.close().await.unwrap();
   }
 
   #[cfg(unix)]

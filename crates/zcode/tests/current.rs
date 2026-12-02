@@ -1,6 +1,6 @@
 use rusqlite::Connection;
-use serde_json::Value;
-use tokn_session_core::{AgentEvent, NormalizedRecord};
+use serde_json::{Value, json};
+use tokn_session_core::{AgentEvent, NormalizedRecord, Role};
 use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSessionCache, OpenCodeSessionSource};
 use tokn_session_zcode::ZCodeSessionSource;
 
@@ -142,6 +142,151 @@ fn sequence_only_reordering_is_observed_by_follow_and_compact_caches() {
     .collect();
   assert_eq!(records_json(materialized), records_json(&direct.records));
   assert_eq!(cached.reference.preview.as_deref(), Some("Visible second prompt"));
+}
+
+#[test]
+fn append_only_edits_replace_the_visible_branch_on_all_read_paths() {
+  let (_root, path) = database();
+  let source = OpenCodeSessionSource::for_zcode(Some(path.clone()));
+  let headers = ZCodeSessionSource::new(Some(path.clone()));
+  let connection = Connection::open(&path).unwrap();
+  let mut cache = OpenCodeSessionCache::default();
+  let mut compact = OpenCodeCompactCache::default();
+  let mut previous = source.load_session_records_exact("sess_current", true).unwrap().records;
+  source
+    .load_session_records_cached_exact("sess_current", true, &mut cache)
+    .unwrap();
+  source
+    .load_session_records_compact_exact("sess_current", true, &mut compact)
+    .unwrap();
+
+  for (generation, target, replacement, text) in [
+    (1, "b_second", "edited_1", "First edit"),
+    (2, "edited_1", "edited_2", "Second edit"),
+  ] {
+    let revert = json!({
+      "targetMessageID": target,
+      "keptMessageIDs": ["hidden", "z_user", "a_reply"],
+      "branchCutAfterMessageID": target,
+      "branchGeneration": generation,
+    });
+    connection
+      .execute(
+        "update session set revert = ?1 where id = 'sess_current'",
+        [revert.to_string()],
+      )
+      .unwrap();
+    let pending = source.load_session_records_exact("sess_current", true).unwrap();
+    assert_eq!(
+      pending.reference.message_count, 3,
+      "a cut can be visible before its replacement is written"
+    );
+    connection
+      .execute(
+        "insert into message values (?1, 'sess_current', 1, 1, '{\"role\":\"user\"}', ?2)",
+        rusqlite::params![replacement, generation + 3],
+      )
+      .unwrap();
+    connection
+      .execute(
+        "insert into part values (?1, ?2, 'sess_current', 1, 1, ?3, 0)",
+        rusqlite::params![
+          format!("{replacement}_text"),
+          replacement,
+          json!({"type":"text","text":text}).to_string()
+        ],
+      )
+      .unwrap();
+
+    let direct = source.load_session_records_exact("sess_current", true).unwrap();
+    let ids: Vec<_> = direct
+      .records
+      .iter()
+      .filter_map(|record| record.record_id.strip_prefix("message:"))
+      .collect();
+    assert_eq!(ids, ["hidden", "z_user", "a_reply", replacement]);
+    let latest_user = direct
+      .records
+      .iter()
+      .flat_map(|record| &record.events)
+      .filter_map(|event| match event {
+        AgentEvent::Message(message) if message.role == Role::User && !event.is_hidden() => Some(message),
+        _ => None,
+      })
+      .last()
+      .unwrap();
+    assert_eq!(latest_user.message_id.as_deref(), Some(replacement));
+    assert_eq!(latest_user.text, text);
+    assert_eq!(headers.list_sessions().unwrap()[0].message_count, 4);
+    let header = headers.session_header_exact("sess_current").unwrap();
+    assert_eq!(
+      headers.hydrate_session_header(header).unwrap().preview.as_deref(),
+      Some("Visible first prompt")
+    );
+
+    let cached = source
+      .load_session_records_cached_exact("sess_current", true, &mut cache)
+      .unwrap();
+    assert_eq!(
+      records_json(cached.records.iter().map(AsRef::as_ref)),
+      records_json(&direct.records)
+    );
+    let next = source
+      .load_session_records_compact_exact("sess_current", true, &mut compact)
+      .unwrap();
+    let materialized = next.records.iter().map(|record| match record {
+      CompactRecord::Changed(record) => record.as_ref(),
+      CompactRecord::Reused(position) => &previous[*position],
+    });
+    assert_eq!(records_json(materialized), records_json(&direct.records));
+    previous = direct.records;
+  }
+
+  let physical_count: i64 = connection
+    .query_row("select count(*) from message", [], |row| row.get(0))
+    .unwrap();
+  let opencode = OpenCodeSessionSource::new(Some(path));
+  assert_eq!(physical_count, 6);
+  assert_eq!(
+    opencode
+      .load_session_exact("sess_current")
+      .unwrap()
+      .reference
+      .message_count,
+    6
+  );
+}
+
+#[test]
+fn legacy_and_missing_branch_anchors_follow_native_prefix_rules() {
+  let (_root, path) = database();
+  let source = OpenCodeSessionSource::for_zcode(Some(path.clone()));
+  let connection = Connection::open(&path).unwrap();
+  for (revert, expected) in [
+    (
+      json!({"targetMessageID":"z_user","createdMessageID":"b_second"}),
+      vec!["hidden", "b_second"],
+    ),
+    (
+      json!({"targetMessageID":"z_user","keptMessageIDs":["hidden"],"branchCutAfterMessageID":"missing"}),
+      vec!["hidden"],
+    ),
+    (
+      json!({"targetMessageID":"missing","createdMessageID":"b_second"}),
+      vec!["hidden", "z_user", "a_reply", "b_second"],
+    ),
+  ] {
+    connection
+      .execute("update session set revert = ?1", [revert.to_string()])
+      .unwrap();
+    let direct = source.load_session_records_exact("sess_current", true).unwrap();
+    let ids: Vec<_> = direct
+      .records
+      .iter()
+      .filter_map(|record| record.record_id.strip_prefix("message:"))
+      .collect();
+    assert_eq!(ids, expected);
+  }
 }
 
 #[test]

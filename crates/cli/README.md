@@ -1,7 +1,7 @@
 # tokn-session CLI
 
-List, inspect, and browse agent sessions from Pi, Codex, OpenCode, ZCode, Qoder,
-WorkBuddy, and DeepSeek Harness.
+List and inspect agent sessions from Pi, Codex, OpenCode, ZCode, Qoder, Grok,
+WorkBuddy, and DeepSeek Harness. Control supported live sessions from the terminal.
 
 The package is `tokn-session-cli`; the installed executable is `tokn-session`.
 
@@ -9,13 +9,34 @@ The package is `tokn-session-cli`; the installed executable is `tokn-session`.
 cargo install tokn-session-cli --version 0.1.1 --locked
 tokn-session list --source codex --limit 5
 tokn-session show --source pi <session-id> --format jsonl
-tokn-session browse --source opencode
+tokn-session resume --source opencode
 ```
 
 Use `--session-dir` to override provider storage and `--scope tree` when showing
 a root session with its children. Unknown provider records remain visible in
 normalized output. `create` and `append` use a configurable executor for
 supported providers; run `tokn-session --help` for command options.
+
+`resume` opens the terminal session picker. Supply a session ID or path to open
+its history directly. Press `r` to refresh the transcript. Press `s` to steer
+an active Codex turn or `e` to edit the last user message in a ZCode session.
+The edit composer starts with the message text. Press Ctrl+S to submit or Esc
+to cancel.
+
+```sh
+tokn-session steer --source codex --endpoint unix:///path/to/codex.sock <session-id-or-path> "Focus on the tests"
+tokn-session edit --source zcode <session-id-or-path> "Use a local fixture"
+```
+
+Both actions talk directly to their native runtime. Steering connects to the
+Codex App Server that owns the active turn. Use `--endpoint` on `steer` or
+`resume`, or set `TOKN_SESSION_CODEX_ENDPOINT`. Edit launches a project-scoped
+ZCode app server and verifies the saved session before invoking its native
+edit. Use `--executor <zcode-executable>` on `edit` or `resume` to select an
+executable. The native edit replaces the conversation from the edited message
+onward and preserves project files. The CLI keeps ZCode running until the
+replacement turn finishes. If it needs a tool approval or an answer, the CLI
+stops the owned run and reports what happened.
 
 Use `tokn-session tools list` to see the default launcher and its available
 copies. Each copy is marked **Bundled**, **Managed**, or **External**.

@@ -182,11 +182,10 @@ now route through one Rust `SessionSupervisor`. Codex defaults to app-server
 RPC with explicit per-thread Desktop selection; first Send verifies history and
 binds/resumes through host-selected runtime configuration. Inspection does not
 activate sessions and transport failures never cause fallback or prompt replay.
-`codex-adapter` shares executable discovery between the viewer and CLI
-create/append, including the ChatGPT-bundled CLI on macOS. The CLI builds the
-resolver without the app-server transport. Discovered launchers keep their
-invoked name for shim dispatch. CLI `create` preserves piped input as Codex
-prompt context.
+`codex-adapter` shares executable discovery between the Viewer and CLI
+create/append, including the ChatGPT-bundled CLI on macOS. Discovered launchers
+keep their invoked name for shim dispatch. CLI `create` preserves piped input
+as Codex prompt context. CLI `steer` uses the adapter's App Server connection.
 A managed Codex runtime can open a verified plain legacy rollout after a
 definitive missing-thread response. Paginated history needs its original Codex
 home. A confirmed activation rejection releases a new session lease, so a user
@@ -697,7 +696,7 @@ tokn-session list --source zcode --limit 5
 tokn-session list --source qoder --limit 5
 tokn-session list --source grok --limit 5
 tokn-session list --source workbuddy --limit 5
-tokn-session browse --source codex <session-id>
+tokn-session resume --source codex <session-id>
 tokn-session create --source opencode --executor "tokn-gateway proxy opencode --npx --" "create a todo app"
 tokn-session append --source opencode --executor "tokn-gateway proxy opencode --npx --" --session <session-id> "next turn"
 tokn-session append --source opencode --executor "tokn-gateway proxy opencode --npx --" --continue "next turn"
@@ -1714,7 +1713,7 @@ subtype-specific unknown events.
   expand a leading `~` like the upstream agent.
 - DSH reads legacy and versioned `session[.vN].jsonl[.zstd]` recursively from
   `$DSH_HOME/sessions` or `~/.dsh/sessions`, with `--session-dir` overriding it.
-  `show` accepts paths and exact/unambiguous-prefix IDs; `browse` and tree scope
+  `show` accepts paths and exact/unambiguous-prefix IDs. `resume` and tree scope
   also work. Compressed files support concatenated frames. Invalid JSON,
   corrupt/truncated frames, invalid packed runs, and unsupported format versions
   are reported, never repaired. Current `.segments/sessions.sqlite` traces use
@@ -1934,7 +1933,16 @@ read crates/cli/src/render.rs #call_abc
 Unknown tools still render their raw input/output so new provider shapes remain discoverable.
 Unknown events preserve raw provider-native payloads when available and pretty rendering shows that native payload.
 
-`browse` is the first interactive historical-session view. Without a session id, it opens an alternate-screen session list; Enter opens the selected session. With a session id, it opens the event browser directly. The event browser uses one row per normalized event. Rows are collapsed by default; expanded rows reuse the same per-event pretty rendering as linear output.
+`resume` opens a terminal session picker or opens a transcript directly when
+given a session ID or path. Each normalized event has an expandable row.
+The standalone `steer` and `edit` commands share the terminal's direct Rust
+adapter controls. Steer connects to the configured Codex App Server endpoint,
+verifies the saved thread and fences the write to its active turn. Edit owns a
+ZCode app-server for the verified session and uses the native latest-message
+command with workspace preservation and native history fences. The CLI holds
+the session lease through the correlated replacement turn and runtime shutdown.
+The ZCode reader follows the active conversation in previews and cached reads.
+Unsupported operations return an error.
 
 Current browser keys:
 
@@ -1946,6 +1954,9 @@ Current browser keys:
 - `C` collapses all rows.
 - `g`/Home and `G`/End jump to the first/last event.
 - Ctrl-D/Ctrl-U move by a coarse page.
+- `r` refreshes the saved transcript.
+- `s` opens the steering composer. `e` opens the latest user message for editing.
+  Ctrl-S submits the draft and Esc cancels it.
 - In the event browser opened from the session list, `q`/Esc returns to the session list.
 - In direct event browsing and the session list, `q`/Esc quits.
 
