@@ -5,7 +5,6 @@ mod interactions;
 mod transport;
 mod wire;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,7 +18,9 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_interaction_core::*;
+use tokn_zcode_protocol::rpc::{NativeSession, SessionDirectory, Snapshot, is_response};
 use transport::Transport;
+use wire::SnapshotExt;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 128;
@@ -204,8 +205,7 @@ impl ZCodeAdapter {
       params["model"] =
         serde_json::to_value(selection).map_err(|_| InteractionError::invalid("Invalid ZCode model selection"))?;
     }
-    let snapshot: wire::Snapshot =
-      wire::decode(self.inner.transport.call("session/create", params, true).await?, true)?;
+    let snapshot: Snapshot = wire::decode(self.inner.transport.call("session/create", params, true).await?, true)?;
     self.inner.verify_snapshot(&snapshot, session_id, true)?;
     let created = self.inner.bind(session_id).await.map_err(|_| {
       InteractionError::uncertain("ZCode created a session but its live event subscription could not be verified")
@@ -270,7 +270,7 @@ impl Inner {
     }
   }
 
-  fn verify_session(&self, session: &wire::NativeSession, id: &str) -> Result<(), InteractionError> {
+  fn verify_session(&self, session: &NativeSession, id: &str) -> Result<(), InteractionError> {
     // Native forks/workflow parents remain independent roots even with a
     // parentSessionId. Auxiliary or future kinds never gain root control.
     if session.session_id != id
@@ -294,7 +294,7 @@ impl Inner {
     Ok(())
   }
 
-  fn verify_snapshot(&self, snapshot: &wire::Snapshot, id: &str, mutation: bool) -> Result<(), InteractionError> {
+  fn verify_snapshot(&self, snapshot: &Snapshot, id: &str, mutation: bool) -> Result<(), InteractionError> {
     if snapshot.protocol.name != "ZCode Protocol"
       || snapshot.protocol.version != 1
       || !snapshot.projection.matches_session(id)
@@ -313,7 +313,7 @@ impl Inner {
   }
 
   async fn lookup_session(&self, id: &str) -> Result<(), InteractionError> {
-    let sessions: wire::SessionDirectory = wire::decode(
+    let sessions: SessionDirectory = wire::decode(
       self
         .transport
         .call("session/list", json!({"sessionIds": [id]}), false)
@@ -329,8 +329,8 @@ impl Inner {
     self.verify_session(session, id)
   }
 
-  async fn snapshot(&self, id: &str) -> Result<wire::Snapshot, InteractionError> {
-    let mut snapshot: wire::Snapshot = wire::decode(
+  async fn snapshot(&self, id: &str) -> Result<Snapshot, InteractionError> {
+    let mut snapshot: Snapshot = wire::decode(
       self
         .transport
         .call(
@@ -348,7 +348,7 @@ impl Inner {
     Ok(snapshot)
   }
 
-  fn merge_model_catalog(&self, snapshot: &mut wire::Snapshot) {
+  fn merge_model_catalog(&self, snapshot: &mut Snapshot) {
     let mut cache = self.model_catalog.lock().unwrap();
     let Some(captured) = cache.as_ref() else { return };
     if snapshot.settings.model.available.iter().any(|fresh| {
@@ -374,7 +374,7 @@ impl Inner {
     snapshot.settings.model.available = merged;
   }
 
-  async fn catalog_snapshot(&self) -> Result<wire::Snapshot, InteractionError> {
+  async fn catalog_snapshot(&self) -> Result<Snapshot, InteractionError> {
     // App-server has no sessionless catalog RPC. Reuse only an already bound
     // resident session in this verified project; inspection never activates one.
     let id = self.sessions.lock().unwrap().iter().min().cloned().ok_or_else(|| {
@@ -383,7 +383,7 @@ impl Inner {
     self.snapshot(&id).await
   }
 
-  fn session_state(&self, snapshot: &wire::Snapshot) -> SessionState {
+  fn session_state(&self, snapshot: &Snapshot) -> SessionState {
     let mut state = snapshot.state();
     if self
       .active_prompts
@@ -480,7 +480,7 @@ impl Inner {
 
   async fn receive(self: &Arc<Self>, frame: Value) -> Result<(), InteractionError> {
     let Some(method) = frame["method"].as_str() else {
-      if wire::is_response(&frame) {
+      if is_response(&frame) {
         let id = frame["id"].clone();
         self.transport.accept_reply(&id, frame);
         return Ok(());
@@ -844,7 +844,7 @@ mod tests {
       "nested_workflow_child",
       "future_kind",
     ] {
-      let session: wire::NativeSession = serde_json::from_value(json!({
+      let session: NativeSession = serde_json::from_value(json!({
         "sessionId":"sess_fixture","sessionKind":kind,"parentSessionId":"sess_parent",
         "workspace":{"workspacePath":adapter.inner.directory,"workspaceKey":adapter.inner.directory}
       }))
@@ -994,7 +994,7 @@ mod tests {
   async fn waits_for_the_native_ready_boundary_after_turn_completion_and_failure() {
     let adapter = ZCodeAdapter::launch(fixture_options(None)).await.unwrap();
     adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
-    let snapshot: wire::Snapshot = wire::decode(
+    let snapshot: Snapshot = wire::decode(
       json!({
         "protocol": {"name":"ZCode Protocol","version":1},
         "session": {

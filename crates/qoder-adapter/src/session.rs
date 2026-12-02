@@ -57,7 +57,7 @@ impl Inner {
     if let Some(id) = native_id {
       params["sessionId"] = json!(id);
     }
-    let result: qoder::SessionResult = decode(self.transport.call(method, params, true).await?, true)?;
+    let result: qoder_acp::SessionResult = decode(self.transport.call(method, params, true).await?, true)?;
     let id = match native_id {
       Some(id) if result.standard.session_id.as_ref().is_none_or(|actual| actual == id) => id.to_owned(),
       None => result
@@ -75,7 +75,7 @@ impl Inner {
     let catalog = models::from_config(result.standard.config_options.as_deref(), None)
       .and_then(|catalog| match catalog {
         Some(catalog) => Ok(catalog),
-        None => result.legacy_catalog().map(Option::unwrap_or_default),
+        None => models::from_legacy(&result).map(Option::unwrap_or_default),
       })
       .map_err(|_| {
         InteractionError::uncertain("Qoder created or resumed a session but returned an invalid model catalog")
@@ -118,7 +118,7 @@ impl Inner {
           apply_catalog(&mut session, catalog);
         }
         models::Route::QoderLegacy => {
-          qoder::set_legacy_model(&self.transport, &id, &model.model_id)
+          models::set_legacy_model(&self.transport, &id, &model.model_id)
             .await
             .map_err(|_| {
               InteractionError::uncertain("Qoder created a session but did not confirm its requested model")
@@ -194,7 +194,7 @@ impl Inner {
           Some(dispatch),
         )
         .await
-        .and_then(|value| decode::<qoder::PromptResult>(value, true));
+        .and_then(|value| decode::<qoder_acp::PromptResult>(value, true));
       inner.finish_prompt(&id, &token, result);
     });
     let native_id = loop {
@@ -214,9 +214,13 @@ impl Inner {
     }))
   }
 
-  fn finish_prompt(&self, id: &str, token: &str, result: Result<qoder::PromptResult, InteractionError>) {
+  fn finish_prompt(&self, id: &str, token: &str, result: Result<qoder_acp::PromptResult, InteractionError>) {
     let result = result.and_then(|result| {
-      if result.native_message_id().is_some_and(|id| validate_id(id).is_err()) {
+      if result
+        .user_message_id
+        .as_deref()
+        .is_some_and(|id| validate_id(id).is_err())
+      {
         return Err(InteractionError::uncertain(
           "Qoder returned an invalid native message identity",
         ));
@@ -259,7 +263,7 @@ impl Inner {
         *admitted = Some(
           result
             .as_ref()
-            .map(|result| result.native_message_id().map(str::to_owned))
+            .map(|result| result.user_message_id.clone())
             .map_err(Clone::clone),
         );
         true

@@ -4,12 +4,13 @@ The live interaction layer is Rust-owned and separate from historical session
 reading. Provider-native protocols flow through adapters into common contracts:
 
 ```text
-Pi JSONL ─────────── pi-rpc-protocol ───────── pi-adapter ───────┐
-Codex app-server ── codex-rpc-protocol ────── codex-adapter ────┤
-OpenCode V2 HTTP/SSE ─ opencode-rpc-protocol ─ opencode-adapter ─┼─ InteractionService ─ host API/UI
-DSH HTTP/WebSocket ─ dsh-rpc-protocol ──────── dsh-adapter ─────┤
-ZCode app-server NDJSON ──────────────────── zcode-adapter ────┤
-Qoder ACP stdio ────────── acp-protocol ───── qoder-adapter ────┘
+Pi JSONL ──────────── pi-protocol::rpc ──────── pi-adapter ───────┐
+Codex app-server ──── codex-protocol::rpc ───── codex-adapter ────┤
+OpenCode HTTP/SSE ─── opencode-protocol::rpc ── opencode-adapter ─┤
+DSH HTTP/WebSocket ── dsh-protocol::rpc ─────── dsh-adapter ──────┼─ InteractionService ─ host API/UI
+ZCode app-server ──── zcode-protocol::rpc ───── zcode-adapter ────┤
+Qoder ACP stdio ───── qoder-protocol::acp ───── qoder-adapter ────┤
+Grok ACP stdio ────── grok-protocol::acp ────── grok-adapter ─────┘
 ```
 
 Dependencies point inward: the core defines `InteractionAdapter`, commands,
@@ -17,7 +18,9 @@ replies, capabilities, model identities, and normalized runtime events. The
 protocol crates contain native wire types without core or viewer dependencies.
 Adapters depend on the core contract. The host composes
 them with `InteractionService::register(Arc<dyn InteractionAdapter>)`.
-Historical `*-protocol` crates and `AgentEvent` keep their existing role.
+Each provider's `rollout` module models its persisted records. Session readers
+use those types to produce `AgentEvent`. Both ACP adapters use `acp-protocol`
+for the shared standard wire types.
 
 Codex uses managed stdio or explicit attached stdio, WS(S), and Unix sockets.
 Create/resume binds and subscribes a thread before control. Metadata and state
@@ -75,9 +78,9 @@ advertised by this client.
 
 `acp-protocol` models current standard session configuration and keeps `_meta`
 opaque. The adapter prefers `configOptions` and `session/set_config_option` for
-creation model selection, checking the complete returned configuration. Qoder
-compatibility is isolated in its own adapter module: legacy model catalogs and
-`session/set_model`, optional `userMessageId`, and `_meta.qoder.toolName` policy.
+creation model selection, checking the complete returned configuration.
+`qoder-protocol::acp` describes legacy model catalogs and `session/set_model`,
+the optional `userMessageId`, and `_meta.qoder.toolName`.
 Legacy selection is a pre-dispatch route choice, never a retry after a failed or
 uncertain standard setter. Shared standard wire types do not define these
 compatibility fields or methods.
@@ -85,8 +88,8 @@ compatibility fields or methods.
 Grok Build launches `grok agent stdio` with an owned process and uses the
 same standard ACP transport. The host verifies the saved project and session,
 then uses the negotiated `session/resume` method. Grok's separate `session/load`
-method can restore tracked code. Grok-specific session identity and approval
-metadata are handled in `grok-adapter`.
+method can restore tracked code. `grok-protocol::acp` decodes Grok-specific
+session identity and approval metadata, which `grok-adapter` applies.
 
 Snapshot inspection does not call a provider, start a process, or resume saved
 work. Initial snapshots require recovery and do not claim a live connection until

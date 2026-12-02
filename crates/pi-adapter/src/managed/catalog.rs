@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokn_interaction_core::ModelChoice;
-use tokn_pi_rpc_protocol as wire;
+use tokn_pi_protocol::rpc as wire;
 
 const DEADLINE: Duration = Duration::from_secs(15);
 static PROBE_SLOTS: Semaphore = Semaphore::const_new(2);

@@ -24,7 +24,7 @@ use tokio::{
   task::JoinHandle,
 };
 use tokn_interaction_core::*;
-use tokn_opencode_rpc_protocol::{self as wire, Envelope};
+use tokn_opencode_protocol::rpc::{self as wire, Envelope};
 pub use transport::Credentials;
 use transport::Transport;
 

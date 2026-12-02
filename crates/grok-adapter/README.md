@@ -26,10 +26,11 @@ host prompt generation; consumers must project safe display fields.
 
 Per-use permissions expose the offered allow-once and deny choices, with bounded
 native operation previews. Without an operation preview only denial is offered.
-Always-allow and Grok's enable-always-approve option are excluded. Grok-specific
-`_meta.yoloMode=false` and `autoMode=false` are confined to `grok.rs` and keep new
-and resumed sessions in ask mode. Unsupported reverse requests receive an ACP
-method error. Structured questions and plan-mode transitions are not advertised.
+Always-allow and Grok's enable-always-approve option are excluded. The adapter
+uses `tokn-grok-protocol::acp` to set `_meta.yoloMode=false` and `autoMode=false`,
+which keeps new and resumed sessions in ask mode. Unsupported reverse requests
+receive an ACP method error. Structured questions and plan-mode transitions are
+not advertised.
 Pending responses are retained until native tool/prompt termination; a pipe write
 does not assert resolution. Conflicting request envelopes are cancelled without
 redirecting an approval. Unknown/partial writes are never retried.

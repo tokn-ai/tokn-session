@@ -40,13 +40,9 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/core`: shared historical/display IR types such as `AgentEvent`, `SessionRef`, and `LoadedSession`.
 - `crates/interaction-core`: provider-independent live contracts, managed-session and durable multi-provider creation orchestration, runtime lifecycle/bind recovery, native ownership, pending interactions, and bounded admission receipts.
 - `crates/interaction-tests`: private real-agent RPC capture/replay harness and loopback scripted model server.
-- `crates/{codex,pi,opencode,dsh}-rpc-protocol`: native live wire contracts, separate from historical protocol crates.
+- `crates/{codex,pi,opencode,zcode,dsh,qoder,grok,workbuddy}-protocol`: provider wire types. Each `rollout` module describes persisted records. `rpc` describes native live control, `acp` describes provider extensions, and OpenCode also has a `run` module for one-shot command output.
+- `crates/acp-protocol`: shared standard ACP types with opaque provider metadata.
 - `crates/{codex,pi,opencode,zcode,dsh}-adapter`: Rust native transports and runtime implementations of the interaction contract.
-- `crates/codex-protocol`: tolerant, lossless wire types for persisted Codex rollout JSONL.
-- `crates/pi-protocol`: tolerant, lossless wire types for persisted Pi session JSONL.
-- `crates/opencode-protocol`: tolerant, lossless wire types for OpenCode V1 payloads and run JSONL.
-- `crates/workbuddy-protocol`: tolerant, lossless wire types for persisted WorkBuddy session JSONL.
-- `crates/dsh-protocol`: tolerant, lossless wire types for persisted DeepSeek Harness session logs.
 - `crates/dsh`: read-only DSH JSONL/Zstandard session discovery and normalization.
 - `crates/tools`: host executable inventory and private tool installations.
 - `crates/client`: source dispatch and public client API.

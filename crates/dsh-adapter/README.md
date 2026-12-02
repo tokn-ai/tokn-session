@@ -58,6 +58,6 @@ dispatch remain uncertain. No mutation is retried, replayed, or sent through
 another protocol. Event loss requires explicit reconnection and a fresh history
 baseline. Runtime instance IDs and publication sequences fence stale callers.
 
-The native stdio SDK is described separately by `tokn-dsh-rpc-protocol::sdk`.
+The native stdio SDK is described by `tokn_dsh_protocol::rpc::sdk`.
 The adapter uses Gateway for its richer interactive contract. Scripted tests
 exercise both generations without accounts or hosted model requests.

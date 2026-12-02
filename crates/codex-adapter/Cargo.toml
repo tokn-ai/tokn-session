@@ -12,7 +12,7 @@ description = "Codex executable discovery and app-server runtime adapter."
 default = ["app-server"]
 app-server = [
   "dep:tokn-interaction-core",
-  "dep:tokn-codex-rpc-protocol",
+  "dep:tokn-codex-protocol",
   "dep:serde_json",
   "dep:tokio",
   "dep:uuid",
@@ -25,7 +25,7 @@ app-server = [
 [dependencies]
 tokn-session-storage.workspace = true
 tokn-interaction-core = { workspace = true, optional = true }
-tokn-codex-rpc-protocol = { workspace = true, optional = true }
+tokn-codex-protocol = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["process"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }

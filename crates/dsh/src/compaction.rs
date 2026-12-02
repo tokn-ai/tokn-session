@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::Value;
-use tokn_dsh_protocol::{ContentBlock, EventRecord, TokenUsage};
+use tokn_dsh_protocol::rollout::{ContentBlock, EventRecord, TokenUsage};
 use tokn_session_core::{
   AgentEvent, CompactionEvent, CompactionState as State, CompactionTokenScope, Provider, UsageEvent, UsageKind,
 };

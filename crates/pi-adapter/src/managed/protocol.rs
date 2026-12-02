@@ -16,7 +16,7 @@ pub(super) struct RpcState {
 }
 
 pub(super) fn parse_state(data: &Value) -> Result<RpcState, String> {
-  let state = tokn_pi_rpc_protocol::parse_state(data)?;
+  let state = tokn_pi_protocol::rpc::parse_state(data)?;
   let model = state.parsed_model().map(model_identity);
   Ok(RpcState {
     session_id: state.session_id,
@@ -31,7 +31,7 @@ pub(super) fn parse_state(data: &Value) -> Result<RpcState, String> {
 
 pub(super) fn pi_choices(value: &Value) -> Result<Vec<ModelChoice>, String> {
   Ok(
-    tokn_pi_rpc_protocol::parse_model_catalog(value)?
+    tokn_pi_protocol::rpc::parse_model_catalog(value)?
       .into_iter()
       .map(|model| {
         let supports_images = model.supports_images;
@@ -46,7 +46,7 @@ pub(super) fn pi_choices(value: &Value) -> Result<Vec<ModelChoice>, String> {
 
 pub(super) fn parse_extension_dialog(value: &Value) -> Result<Option<ManagedSessionDialog>, String> {
   Ok(
-    tokn_pi_rpc_protocol::parse_extension_dialog(value)?.map(|dialog| ManagedSessionDialog {
+    tokn_pi_protocol::rpc::parse_extension_dialog(value)?.map(|dialog| ManagedSessionDialog {
       dialog_id: dialog.dialog_id,
       kind: dialog.kind,
       title: dialog.title,
@@ -64,7 +64,7 @@ mod tests {
 
   use super::*;
   use crate::framing::{MAX_FRAME_BYTES, RpcReader, STDERR_TAIL_BYTES, StderrTail};
-  use tokn_pi_rpc_protocol::{MAX_DIALOG_OPTIONS, MAX_DIALOG_TEXT_BYTES, is_cosmetic_extension_method};
+  use tokn_pi_protocol::rpc::{MAX_DIALOG_OPTIONS, MAX_DIALOG_TEXT_BYTES, is_cosmetic_extension_method};
 
   #[tokio::test]
   async fn reads_lf_crlf_and_multiple_buffered_frames_without_losing_bytes() {

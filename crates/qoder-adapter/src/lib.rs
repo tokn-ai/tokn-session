@@ -1,7 +1,6 @@
 //! Managed Qoder CLI interaction through ACP v1.
 mod models;
 mod permissions;
-mod qoder;
 mod session;
 mod transport;
 
@@ -18,6 +17,7 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_acp_protocol as acp;
 use tokn_interaction_core::*;
+use tokn_qoder_protocol::acp as qoder_acp;
 
 pub struct LaunchOptions {
   pub runtime_id: String,

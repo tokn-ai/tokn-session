@@ -208,7 +208,7 @@ route transitions, and configured runtime lifecycle/bind recovery. The core
 accepts host/factory traits and does not import viewers or provider crates.
 `pi-adapter::managed::PiSessionDriver` owns Pi model-on-send, native dialogs,
 stream/error interpretation and workflow deadlines; `pi-adapter::bridge` owns
-the independently running Pi bridge protocol. `pi-rpc-protocol` owns native
+the independently running Pi bridge protocol. `pi-protocol::rpc` owns native
 model/dialog parsing and `pi::verify_session_identity` verifies persisted headers.
 The old viewer `managed_pi` module is removed. Viewer composition supplies
 configuration, verified keys/projects, authorization, indexing and display DTOs.
@@ -239,8 +239,10 @@ Prepare upstream snapshots outside vendor with `scripts/rpc/prepare-*.sh` and ru
 covered scenarios, and replay ordering. The private harness is excluded from
 published crate archives.
 
-Live interaction has a provider-independent `interaction-core`, dedicated
-Codex/Pi/OpenCode/DSH RPC protocol crates, and native adapters including ZCode.
+Live interaction has a provider-independent `interaction-core` and provider
+adapters. Provider protocol crates expose `rollout` for persisted records,
+`rpc` for supported native live contracts, and `acp` for provider extensions.
+OpenCode exposes `run` for one-shot CLI JSONL.
 The core owns instance-bound dispatch, capabilities, live pending
 interactions, cancellation-safe admissions, and bounded receipts; protocol and
 core crates do not import providers. Codex uses app-server stdio, WS(S), and Unix sockets. Pi uses
@@ -277,8 +279,8 @@ interaction. `qoder-adapter` depends on the core-independent `acp-protocol` wire
 crate, which contains current standard ACP types and opaque metadata only.
 Standard model configuration uses typed `configOptions`, opaque config IDs and
 `session/set_config_option`, with complete returned-state verification.
-Qoder's legacy model catalog/setter, optional `userMessageId`, and interpretation
-of `_meta.qoder.toolName` live in `qoder-adapter::qoder`. A legacy setter is chosen
+`qoder-protocol::acp` describes the legacy model catalog and setter, optional
+`userMessageId`, and `_meta.qoder.toolName`. The adapter chooses a legacy setter
 only before dispatch when no standard model selector is advertised; an uncertain
 standard mutation never falls back or retries. CLI create/append and Viewer
 creation/resume use `--acp`; there is no
@@ -311,8 +313,8 @@ uses `summary.json` for discovery and `updates.jsonl` for the timeline under
 `$GROK_HOME/sessions` (default `~/.grok/sessions`). Both dependencies are
 tracked by the Viewer and Relay. The host verifies the exact native project
 and session path before live resume. The adapter requires negotiated
-`session/resume`, which avoids Grok's code restoration path, and keeps Grok
-metadata separate from the standard ACP wire types. CLI create and append
+`session/resume`, which avoids Grok's code restoration path. Grok metadata
+is decoded by `grok-protocol::acp`. CLI create and append
 and Viewer Send use ordinary native prompts. The Viewer also exposes Stop,
 streamed progress, and advertised per-use approvals. See
 [upstream compatibility](upstream-compatibility.md#grok-build).
@@ -1795,8 +1797,8 @@ timestamps into a single timeline.
 
 The shared IR is `AgentEvent`.
 
-Persisted Codex rollout wire types live in the standalone
-`tokn-codex-protocol` crate. The crate is intentionally decode-oriented:
+Persisted Codex wire types live in `tokn_codex_protocol::rollout`.
+The rollout module is designed for decoding:
 stable session, response, agent-communication, turn-context, and world-state
 fields are typed; volatile subtrees remain JSON values; and unknown tags retain
 their original payloads. It does not mirror Codex's internal Rust API.
@@ -1804,14 +1806,14 @@ their original payloads. It does not mirror Codex's internal Rust API.
 `tokn-session-codex` uses those local wire types directly. The published
 `codex-protocol` dependency is no longer part of the workspace.
 
-Persisted Pi session wire types similarly live in `tokn-pi-protocol`.
+Persisted Pi session wire types live in `tokn_pi_protocol::rollout`.
 Top-level entries, nested message roles, and content blocks all fall back to
 lossless unknown values when Pi adds or changes a shape. `tokn-session-pi`
 owns their normalization into `AgentEvent`.
 
-OpenCode wire types live in `tokn-opencode-protocol`. Its `v1` module models
+OpenCode wire types live in `tokn-opencode-protocol`. Its `rollout::v1` module models
 the JSON payloads stored in the SQLite `message.data` and `part.data` columns;
-`v2` models current content chunks and `run` models JSONL from
+`rollout::v2` models current content chunks and `run` models JSONL from
 `opencode run --format json`. These decode through
 native-JSON-first wrappers: unknown tags and malformed known variants remain
 inspectable instead of preventing the rest of a session from loading. The
@@ -1825,7 +1827,7 @@ historical reader is based on the local schema and retained native records.
 The pinned ZCode source under `vendor/zcode/apps/zcode-cli` includes the
 app-server protocol and session store.
 
-Persisted WorkBuddy JSONL wire types live in `tokn-workbuddy-protocol`.
+Persisted WorkBuddy JSONL wire types live in `tokn_workbuddy_protocol::rollout`.
 Messages, reasoning, function calls/results, file-history snapshots, and AI
 titles have tolerant typed views while every record retains its exact native
 JSON. Future tags, malformed known shapes, nested unknown content, and duplicate

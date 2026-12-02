@@ -2,7 +2,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use tokn_codex_protocol::{ContentItem, ResponseItem, RolloutItem};
+use tokn_codex_protocol::rollout::{ContentItem, ResponseItem, RolloutItem};
 use tokn_session_core::{MessageImage, MessageImageSource, RecordedImage, RecordedImageSource};
 
 fn image_id(index: usize) -> String {

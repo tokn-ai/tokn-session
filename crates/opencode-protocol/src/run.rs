@@ -3,8 +3,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::v1::{PartData, PartItem, ReasoningPart, StepFinishPart, StepStartPart, TextPart, ToolPart};
-use crate::{ExtraFields, UnknownItem, string_field};
+use crate::rollout::v1::{PartData, PartItem, ReasoningPart, StepFinishPart, StepStartPart, TextPart, ToolPart};
+use crate::rollout::{ExtraFields, UnknownItem, string_field};
 
 /// One JSONL record emitted by `opencode run --format json`.
 #[derive(Debug, Clone, PartialEq)]

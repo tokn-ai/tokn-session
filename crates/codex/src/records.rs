@@ -1,7 +1,7 @@
 //! Persisted context, per-response accounting, and session snapshots.
 use serde::Deserialize;
 use serde_json::Value;
-use tokn_codex_protocol::{RolloutItem, RolloutLine, TokenUsageRecordItem};
+use tokn_codex_protocol::rollout::{RolloutItem, RolloutLine, TokenUsageRecordItem};
 use tokn_session_core::{AgentEvent, MetadataEvent, MetadataKind, Provider, UnknownEvent, UsageEvent, UsageKind};
 
 #[derive(Default)]

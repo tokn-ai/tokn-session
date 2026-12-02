@@ -1,6 +1,7 @@
 //! The native business request ID survives reannouncement; envelope IDs do not.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
+use tokn_zcode_protocol::rpc::{CallbackParams, NativeQuestion, QuestionInput};
 
 const MAX_PENDING: usize = 64;
 const MAX_CALLBACK_BYTES: usize = 256 * 1024;
@@ -40,70 +41,6 @@ enum ResponseKind {
     native_questions: Vec<NativeQuestion>,
     plan: bool,
   },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CallbackParams {
-  request_id: String,
-  session_id: String,
-  turn_id: Option<String>,
-  tool_call_id: Option<String>,
-  tool_name: String,
-  reason: Option<String>,
-  risk_level: Option<String>,
-  #[serde(default)]
-  input: Value,
-  options: Option<Vec<PermissionOption>>,
-  questions: Option<Vec<NativeQuestion>>,
-  schema: Option<Value>,
-  origin: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct PermissionOption {
-  kind: String,
-  response: Value,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NativeQuestion {
-  question: String,
-  header: String,
-  options: Vec<NativeOption>,
-  #[serde(default)]
-  multi_select: bool,
-}
-
-#[derive(Clone, Deserialize)]
-struct NativeOption {
-  label: String,
-  value: String,
-  description: Option<String>,
-  preview: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct QuestionInput {
-  questions: Vec<InputQuestion>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InputQuestion {
-  question: String,
-  header: String,
-  options: Vec<InputOption>,
-  #[serde(default)]
-  multi_select: bool,
-}
-
-#[derive(Deserialize)]
-struct InputOption {
-  label: String,
-  description: Option<String>,
-  preview: Option<String>,
 }
 
 enum Registration {

@@ -1,6 +1,6 @@
 use serde::Serialize;
 use serde_json::Value;
-use tokn_opencode_protocol::v1::{MessageData, PartData, SessionModel};
+use tokn_opencode_protocol::rollout::v1::{MessageData, PartData, SessionModel};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct OpenCodeSessionRow {

@@ -1,60 +1,14 @@
 use super::*;
+use tokn_zcode_protocol::rpc::{ModelOptions, ModelSelection, NativeModel};
 
-pub(super) fn is_response(frame: &Value) -> bool {
-  frame.is_object()
-    && frame.get("method").is_none()
-    && frame.get("id").and_then(Value::as_u64).is_some()
-    && match (frame.get("result"), frame.get("error")) {
-      (Some(_), None) => true,
-      (None, Some(error)) => {
-        error.is_object()
-          && error.get("code").and_then(Value::as_i64).is_some()
-          && error.get("message").and_then(Value::as_str).is_some()
-      }
-      _ => false,
-    }
+trait ModelSelectionExt: Sized {
+  fn into_model(self, display_name: Option<String>) -> ModelIdentity;
+  fn from_model(model: ModelIdentity) -> Result<Self, InteractionError>;
+  fn matches(&self, model: &ModelIdentity) -> bool;
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Workspace {
-  pub workspace_path: String,
-  pub workspace_key: String,
-  pub workspace_identity: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct NativeSession {
-  pub session_id: String,
-  pub workspace: Workspace,
-  pub session_kind: String,
-  pub model: Option<ModelSelection>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct SessionDirectory {
-  pub sessions: Vec<NativeSession>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ModelSelection {
-  pub provider_id: String,
-  pub model_id: String,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub options: Option<ModelOptions>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ModelOptions {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub reasoning_level: Option<String>,
-}
-
-impl ModelSelection {
-  pub fn into_model(self, display_name: Option<String>) -> ModelIdentity {
+impl ModelSelectionExt for ModelSelection {
+  fn into_model(self, display_name: Option<String>) -> ModelIdentity {
     ModelIdentity {
       model_provider: Some(self.provider_id),
       model_id: self.model_id,
@@ -62,7 +16,7 @@ impl ModelSelection {
     }
   }
 
-  pub fn from_model(model: ModelIdentity) -> Result<Self, InteractionError> {
+  fn from_model(model: ModelIdentity) -> Result<Self, InteractionError> {
     let model_id = model.model_id;
     let provider_id = model
       .model_provider
@@ -85,122 +39,9 @@ impl ModelSelection {
   }
 }
 
-#[derive(Deserialize)]
-pub(super) struct Snapshot {
-  pub protocol: Protocol,
-  pub session: NativeSession,
-  pub runtime: Runtime,
-  pub settings: Settings,
-  pub projection: Projection,
-  #[serde(rename = "slashCommands", default)]
-  pub commands: Vec<SlashCommand>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Protocol {
-  pub name: String,
-  pub version: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Runtime {
-  pub active_turn_id: Option<String>,
-  pub state_revision: u64,
-  pub pending_request_ids: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Projection {
-  pub session_id: String,
-  pub status: String,
-  pub turn_count: u64,
-}
-
-impl Projection {
-  pub fn matches_session(&self, id: &str) -> bool {
-    // The native reducer has no session event to project before the first turn.
-    // The caller independently checks the authoritative session record's ID.
-    self.session_id == id || (self.session_id == "unknown" && self.turn_count == 0 && self.status == "idle")
-  }
-}
-
-#[derive(Deserialize)]
-pub(super) struct Settings {
-  pub model: ModelSettings,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ModelSettings {
-  pub current: Option<ModelSelection>,
-  pub available: Vec<NativeModel>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct NativeModel {
-  #[serde(rename = "ref")]
-  pub selection: ModelSelection,
-  pub label: String,
-  pub disabled_reason: Option<String>,
-  pub properties: Option<ModelProperties>,
-  pub reasoning: Option<ModelReasoning>,
-}
-
-#[derive(Clone, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ModelProperties {
-  pub input_format: ModelInputFormat,
-}
-
-#[derive(Clone, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ModelInputFormat {
-  #[serde(default)]
-  pub supports_image: bool,
-}
-
-#[derive(Clone, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ModelReasoning {
-  pub levels: Vec<ReasoningLevel>,
-  pub default_level: Option<String>,
-}
-
-#[derive(Clone, Deserialize, PartialEq)]
-pub(super) struct ReasoningLevel {
-  pub value: String,
-}
-
-impl NativeModel {
-  pub fn same_identity(&self, other: &Self) -> bool {
-    self.selection.provider_id == other.selection.provider_id && self.selection.model_id == other.selection.model_id
-  }
-
-  pub fn same_configuration(&self, other: &Self) -> bool {
-    self.label == other.label
-      && self.disabled_reason == other.disabled_reason
-      && self.properties == other.properties
-      && self.reasoning == other.reasoning
-  }
-
-  fn supports_images(&self) -> bool {
-    self
-      .properties
-      .as_ref()
-      .is_some_and(|properties| properties.input_format.supports_image)
-  }
-}
-
 pub(super) struct CapturedCatalog {
   pub source_session: String,
   pub models: Vec<NativeModel>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct SlashCommand {
-  pub name: String,
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value, mutation: bool) -> Result<T, InteractionError> {
@@ -222,8 +63,18 @@ pub(super) fn status(value: &str) -> ExecutionState {
   }
 }
 
-impl Snapshot {
-  pub fn input_model(
+pub(super) trait SnapshotExt {
+  fn input_model(
+    &self,
+    requested: Option<&ModelIdentity>,
+    images: bool,
+  ) -> Result<(ModelSelection, ModelIdentity), InteractionError>;
+  fn state(&self) -> SessionState;
+  fn models(self) -> Vec<ModelChoice>;
+}
+
+impl SnapshotExt for Snapshot {
+  fn input_model(
     &self,
     requested: Option<&ModelIdentity>,
     images: bool,
@@ -277,7 +128,7 @@ impl Snapshot {
     Ok((selection, identity))
   }
 
-  pub fn state(&self) -> SessionState {
+  fn state(&self) -> SessionState {
     SessionState {
       session_id: Some(self.session.session_id.clone()),
       status: if self.runtime.active_turn_id.is_some() {
@@ -298,7 +149,7 @@ impl Snapshot {
     }
   }
 
-  pub fn models(self) -> Vec<ModelChoice> {
+  fn models(self) -> Vec<ModelChoice> {
     self
       .settings
       .model
@@ -319,27 +170,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn rpc_response_envelopes_must_be_unambiguous_and_errors_must_be_well_formed() {
-    for valid in [
-      json!({"id":1,"result":null}),
-      json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid"}}),
-    ] {
-      assert!(is_response(&valid));
-    }
-    for malformed in [
-      json!({"id":1,"result":{},"error":{"code":-32602,"message":"invalid"}}),
-      json!({"id":1,"error":{"code":-32602}}),
-      json!({"id":1,"error":{"code":"-32602","message":"invalid"}}),
-      json!({"id":1,"error":null}),
-      json!({"id":1,"method":"unexpected","result":{}}),
-      json!({"id":-1,"result":{}}),
-      json!({"id":1}),
-    ] {
-      assert!(!is_response(&malformed), "{malformed}");
-    }
-  }
+  use tokn_zcode_protocol::rpc::Projection;
 
   fn model_identity(id: &str) -> ModelIdentity {
     ModelIdentity {

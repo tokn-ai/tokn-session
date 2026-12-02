@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use tokn_interaction_core::*;
-use tokn_opencode_rpc_protocol as wire;
+use tokn_opencode_protocol::rpc as wire;
 
 pub(crate) fn model(model: &wire::ModelRef) -> ModelIdentity {
   ModelIdentity {

@@ -4,10 +4,10 @@ The `executable` module resolves the Codex launcher for both CLI and viewer
 hosts. It checks an explicit override, the process PATH, and standard ChatGPT
 install locations on macOS. Disable default features to use discovery alone.
 
-Rust adapter for Codex's public `app-server` RPC. Depends on the standalone
-`tokn-codex-rpc-protocol` wire types and the provider-independent
-`tokn-interaction-core` contract. Historical rollouts and the viewer's existing
-Codex Desktop IPC input path remain separate.
+Rust adapter for Codex's public `app-server` RPC. It uses wire types from
+`tokn_codex_protocol::rpc` and the provider-independent
+`tokn-interaction-core` contract. The viewer also has a Codex Desktop IPC input
+path.
 
 The default `app-server` feature enables live control. `CodexAdapter::spawn`
 owns an explicitly configured `codex app-server --listen

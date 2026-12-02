@@ -19,7 +19,7 @@ use tokio_tungstenite::{
   WebSocketStream,
   tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
-use tokn_codex_rpc_protocol::{self as wire, RpcId};
+use tokn_codex_protocol::rpc::{self as wire, RpcId};
 use tokn_interaction_core::{ErrorKind, InteractionError};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);

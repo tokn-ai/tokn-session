@@ -165,7 +165,7 @@ impl Driver<'_> {
       .json(&json!({"type":"client-request","rpcId":format!("create-{session}"),"method":"session.create","payload":{"sessionId":session,"agentPreset":"standard"}}))
       .send().await?.error_for_status()?.json().await?;
     assert_eq!(result["result"]["ok"], true, "native create: {result}");
-    let created: tokn_dsh_rpc_protocol::api::SessionCreateResponse =
+    let created: tokn_dsh_protocol::rpc::api::SessionCreateResponse =
       serde_json::from_value(result["result"]["value"].clone())?;
     assert_eq!(created.session_id, session);
     assert_eq!(created.agent_preset.as_deref(), Some("standard"));

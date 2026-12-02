@@ -1,10 +1,10 @@
 # tokn-codex-protocol
 
-`tokn-codex-protocol` provides tolerant, lossless Rust wire types for persisted
-Codex rollout JSONL files.
+`tokn-codex-protocol` provides Rust wire types for Codex. `rollout` decodes
+persisted JSONL records and `rpc` describes the live app-server contract.
 
-It is maintained by the `tokn-session` project and models only the file format
-that session readers need; it does not mirror Codex's internal Rust API.
+It is maintained by the `tokn-session` project and models the wire formats
+that session readers and live adapters consume.
 
 ## Install
 
@@ -43,7 +43,7 @@ Malformed accounting remains inspectable with a parse error and no typed view.
 An unfamiliar record remains inspectable:
 
 ```rust
-use tokn_codex_protocol::{RolloutItem, RolloutLine};
+use tokn_codex_protocol::rollout::{RolloutItem, RolloutLine};
 
 let line: RolloutLine = serde_json::from_str(
   r#"{
@@ -67,7 +67,7 @@ match line.item() {
 Known response items expose typed fields without discarding their extensions:
 
 ```rust
-use tokn_codex_protocol::{ResponseItem, RolloutItem, RolloutLine};
+use tokn_codex_protocol::rollout::{ResponseItem, RolloutItem, RolloutLine};
 
 let line: RolloutLine = serde_json::from_str(
   r#"{
@@ -122,16 +122,36 @@ whitespace, duplicate object keys, or original number spelling.
 To retain the complete envelope, serialize `RolloutLine` or use `native()`;
 serializing a nested typed item alone is not an envelope round trip.
 
-## Non-goals
+## Live RPC
 
-- Codex app-server request and notification types
-- OpenAI Responses API client types
-- Codex command or configuration types
-- normalization into `tokn_session_core::AgentEvent`
-- exact reproduction of Codex's internal implementation
+The `rpc` module follows Codex upstream revision
+`357fe240c91563c1e6c9690bb27a2e609282d615`. Recorded fixtures identify the
+separately installed `codex-cli 0.163.0-alpha.11` and their original source
+revision.
 
-Provider normalization belongs in `tokn-session-codex`. This crate only
-decodes the persisted wire format.
+`RpcMessage` classifies requests, responses, and notifications while retaining
+the native JSON. String and integer IDs remain distinct. Ambiguous envelopes
+remain inspectable as `Unknown`. The app-server wire omits the `jsonrpc` field.
+Typed projections cover initialization, model discovery, thread and turn
+control, questions, and approvals. Added fields are available through `extra`
+or native JSON. `UserInput` uses `text_elements` for text and `url` for images.
+
+`turn/start` acknowledges start-or-steer admission without distinguishing the
+two outcomes. Model overrides can change future thread settings even when a
+prompt steers an active turn. `turn/steer` checks `expectedTurnId`.
+
+`item/tool/requestUserInput` uses `isBlocking` to distinguish blocking and
+nonblocking questions. Older peers default to blocking. Replies use the
+original server request ID and map native question IDs to answer arrays.
+`request_user_input_async` appears as native assistant item data.
+Approval choices retain `availableDecisions`, including policy amendments.
+`InitializeCapabilities::required_human_approval` is a client trust assertion
+for managed hosts with dedicated human review. Omitted input modalities use
+the legacy text-and-image default. An explicit list supplies the supported
+modalities.
+
+`tokn-session-codex` normalizes rollout data into `AgentEvent`.
+`tokn-codex-adapter` owns live transport, runtime ownership, and approval policy.
 
 ## Maintenance
 

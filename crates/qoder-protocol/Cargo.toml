@@ -1,0 +1,14 @@
+[package]
+name = "tokn-qoder-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Wire types for Qoder rollouts and Qoder-specific ACP extensions."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokn-acp-protocol.workspace = true

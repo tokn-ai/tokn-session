@@ -1,7 +1,7 @@
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use tokn_codex_rpc_protocol as wire;
+use tokn_codex_protocol::rpc as wire;
 use tokn_interaction_core::*;
 
 pub(super) fn valid_id(id: &str) -> bool {

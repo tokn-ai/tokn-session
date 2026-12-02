@@ -7,6 +7,7 @@ use std::{
   path::Path,
   time::UNIX_EPOCH,
 };
+use tokn_dsh_protocol::rollout::SessionHeader as DshSessionHeader;
 use tokn_session_core::SessionHeader;
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
@@ -39,7 +40,7 @@ pub fn read_session_header_exact(path: &Path, expected_session_id: &str) -> Resu
   presentation(path, &native)
 }
 
-pub(crate) fn read_file_header(path: &Path) -> Result<tokn_dsh_protocol::SessionHeader, String> {
+pub(crate) fn read_file_header(path: &Path) -> Result<DshSessionHeader, String> {
   let file = File::open(path).map_err(|error| format!("Could not inspect DSH history {}: {error}", path.display()))?;
   let metadata = file.metadata().map_err(|error| error.to_string())?;
   if !metadata.is_file() {
@@ -73,7 +74,7 @@ pub(crate) fn read_file_header(path: &Path) -> Result<tokn_dsh_protocol::Session
   session_source::header(storage::parse(&line, path, 1)?, path)
 }
 
-fn presentation(path: &Path, native: &tokn_dsh_protocol::SessionHeader) -> Result<SessionHeader, String> {
+fn presentation(path: &Path, native: &DshSessionHeader) -> Result<SessionHeader, String> {
   let reference = session_source::reference(path, native);
   // Native immutable trace headers do not have an activity timestamp. Shared
   // database/WAL writes are invalidation evidence, never activity of this trace.

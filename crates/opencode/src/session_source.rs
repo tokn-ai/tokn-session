@@ -15,7 +15,10 @@ use crate::row::{OpenCodeMessageRow, OpenCodePartRow, OpenCodeSessionEntryRow, O
 use crate::schema::OpenCodeCapabilities;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde_json::Value;
-use tokn_opencode_protocol::v1::{MessageData, MessageItem, PartData, PartItem, SessionModel};
+use tokn_opencode_protocol::rollout::{
+  v1::{MessageData, MessageItem, PartData, PartItem, SessionModel},
+  v2,
+};
 use tokn_session_core::{
   LoadedSession, LoadedSessionRecords, NormalizedRecord, Provider, SessionHeader, SessionHeaderCatalog,
   SessionHistoryStatus, SessionRef,
@@ -1075,12 +1078,7 @@ fn history_format(
   })
 }
 
-fn decode_v2_message(
-  id: &str,
-  kind: &str,
-  data: &str,
-  parts: &[cache::RawPart],
-) -> Result<tokn_opencode_protocol::v2::MessageData, String> {
+fn decode_v2_message(id: &str, kind: &str, data: &str, parts: &[cache::RawPart]) -> Result<v2::MessageData, String> {
   let mut data: Value =
     serde_json::from_str(data).map_err(|error| format!("invalid OpenCode V2 message `{id}`: {error}"))?;
   if let Some(object) = data.as_object_mut() {
@@ -1224,7 +1222,7 @@ mod tests {
 
   use rusqlite::{Connection, params};
   use tempfile::tempdir;
-  use tokn_opencode_protocol::v1::{MessageItem, PartItem};
+  use tokn_opencode_protocol::rollout::v1::{MessageItem, PartItem};
   use tokn_session_core::AgentEvent;
 
   use crate::schema::OpenCodeCapabilities;

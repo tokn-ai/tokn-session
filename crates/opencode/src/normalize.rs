@@ -1,6 +1,9 @@
 use crate::row::{OpenCodeMessageRow, OpenCodePartRow, OpenCodeSessionEntryRow, OpenCodeSessionRow};
 use serde_json::{Value, json};
-use tokn_opencode_protocol::v1::{MessageItem, PartItem, TokenUsage, ToolState, ToolStateItem};
+use tokn_opencode_protocol::rollout::{
+  UnknownItem,
+  v1::{FilePart, MessageItem, PartItem, TokenUsage, ToolState, ToolStateItem},
+};
 use tokn_session_core::{
   AgentEvent, MessageDelivery, MessageEvent, MessageImage, MessageImageSource, MessageProvenance, MetadataEvent,
   MetadataKind, ModelOrigin, Phase, Provider, ProviderChanged, ReasoningEvent, ResponseMetadata, Role, SessionStarted,
@@ -315,7 +318,7 @@ impl OpenCodeNormalizer {
     }
   }
 
-  fn unknown_message(&self, item: tokn_opencode_protocol::UnknownItem, time_created: Option<i64>) -> AgentEvent {
+  fn unknown_message(&self, item: UnknownItem, time_created: Option<i64>) -> AgentEvent {
     unknown_event(
       self.provider,
       Some(self.session_id.clone()),
@@ -658,12 +661,12 @@ fn annotate_response_messages(events: &mut [AgentEvent], metadata: Option<Respon
   }
 }
 
-fn is_image_file(file: &tokn_opencode_protocol::v1::FilePart) -> bool {
+fn is_image_file(file: &FilePart) -> bool {
   file.mime.as_deref().is_some_and(|mime| mime.starts_with("image/"))
     || file.url.as_deref().is_some_and(|url| url.starts_with("data:image/"))
 }
 
-fn recorded_file_image(file: tokn_opencode_protocol::v1::FilePart, part_id: String) -> MessageImage {
+fn recorded_file_image(file: FilePart, part_id: String) -> MessageImage {
   let image_id = file.identity.id.unwrap_or(part_id);
   if let Some(url) = file.url {
     return MessageImage::from_url(image_id, url, file.mime, file.filename);
@@ -875,7 +878,7 @@ fn attachment_images(attachments: Option<&[Value]>) -> Vec<tokn_session_core::Re
         return None;
       }
       let image_id = format!("image.v1.{index}");
-      match serde_json::from_value::<tokn_opencode_protocol::v1::FilePart>(value.clone()) {
+      match serde_json::from_value::<FilePart>(value.clone()) {
         Ok(file) if is_image_file(&file) => Some(recorded_file_image(file, image_id)),
         Err(_)
           if value
@@ -988,7 +991,8 @@ fn unknown_event(
 #[cfg(test)]
 mod tests {
   use serde_json::{Value, json};
-  use tokn_opencode_protocol::v1::{MessageData, PartData, TokenUsage};
+  use tokn_opencode_protocol::rollout::v1::{MessageData, PartData, TokenUsage};
+  use tokn_opencode_protocol::rollout::v2::MessageData as V2MessageData;
   use tokn_session_core::{AgentEvent, MessageDelivery, Phase, Role, UsageKind};
 
   use super::OpenCodeNormalizer;
@@ -1103,7 +1107,7 @@ mod tests {
       if finished {
         native["time"]["completed"] = json!(2);
       }
-      let row = serde_json::from_value::<tokn_opencode_protocol::v2::MessageData>(native).unwrap();
+      let row = serde_json::from_value::<V2MessageData>(native).unwrap();
       let events = normalizer.normalize_v2_message(&row);
       let metadata = response_message(&events).response_metadata.as_ref().unwrap();
       let model = metadata.model.as_ref().unwrap();
@@ -1125,7 +1129,7 @@ mod tests {
     failed["native"] = json!({"responseId":"resp_failed","serviceTier":"priority"});
     failed["error"] = json!({"name":"APIError","data":{"message":"failed"}});
     for native in [request_only, failed] {
-      let row = serde_json::from_value::<tokn_opencode_protocol::v2::MessageData>(native).unwrap();
+      let row = serde_json::from_value::<V2MessageData>(native).unwrap();
       let events = normalizer.normalize_v2_message(&row);
       assert_eq!(
         response_message(&events).response_metadata.as_ref().unwrap().fast_mode,

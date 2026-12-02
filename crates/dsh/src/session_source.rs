@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use tokn_dsh_protocol::{DshSessionItem, DshSessionLine, SessionHeader as DshSessionHeader};
+use tokn_dsh_protocol::rollout::{
+  ContentBlock, DshSessionItem, DshSessionLine, SessionEvent, SessionHeader as DshSessionHeader,
+};
 use tokn_session_core::{
   FileSessionCatalog, LoadedSession, LoadedSessionRecords, NormalizedRecord, SessionHeader, SessionHistoryStatus,
   SessionRef, SessionRelationCatalog,
@@ -494,7 +496,7 @@ impl DshSessionSummary {
 }
 
 fn dsh_user_preview(line: &DshSessionLine) -> Option<String> {
-  let DshSessionItem::Event(tokn_dsh_protocol::SessionEvent::UserMessage(event)) = line.item() else {
+  let DshSessionItem::Event(SessionEvent::UserMessage(event)) = line.item() else {
     return None;
   };
   if event.data.role != "user" || event.data.source.kind != "user" {
@@ -506,7 +508,7 @@ fn dsh_user_preview(line: &DshSessionLine) -> Option<String> {
       .content
       .iter()
       .filter_map(|block| match block {
-        tokn_dsh_protocol::ContentBlock::Text(text) => Some(text.text.as_str()),
+        ContentBlock::Text(text) => Some(text.text.as_str()),
         _ => None,
       })
       .collect::<Vec<_>>()
@@ -526,9 +528,7 @@ fn message_count(lines: &[DshSessionLine]) -> usize {
 fn is_message(line: &DshSessionLine) -> bool {
   matches!(
     line.item(),
-    DshSessionItem::Event(
-      tokn_dsh_protocol::SessionEvent::UserMessage(_) | tokn_dsh_protocol::SessionEvent::AssistantMessage(_)
-    )
+    DshSessionItem::Event(SessionEvent::UserMessage(_) | SessionEvent::AssistantMessage(_))
   )
 }
 

@@ -53,11 +53,17 @@ impl Inner {
         ));
       }
     };
-    let mut params = grok::session_params(&self.directory);
-    if let Some(id) = native_id {
-      params["sessionId"] = json!(id);
-    }
-    let value = self.transport.call(method, params, true).await?;
+    let params = grok_acp::SessionParams {
+      cwd: &self.directory,
+      mcp_servers: &[],
+      session_id: native_id,
+      // Grok otherwise inherits the configured always-approve and auto modes.
+      options: grok_acp::SessionOptions {
+        yolo_mode: false,
+        auto_mode: false,
+      },
+    };
+    let value = self.transport.call(method, json!(params), true).await?;
     let result: acp::SessionResult = decode(value.clone(), true)?;
     let id = match native_id {
       Some(id) if result.session_id.as_ref().is_none_or(|actual| actual == id) => id.to_owned(),
@@ -70,17 +76,15 @@ impl Inner {
       }
     };
     validate_id(&id).map_err(|_| InteractionError::uncertain("Grok returned an invalid session identity"))?;
-    grok::verify_session(&value, &id, &self.directory)?;
+    let metadata = grok_acp::ResponseMetadata::from_response(&value);
+    grok::verify_session(metadata, &id, &self.directory)?;
     let catalog = models::from_config(result.config_options.as_deref(), None)
       .map_err(|_| {
         InteractionError::uncertain("Grok created or resumed a session but returned an invalid model catalog")
       })?
       .unwrap_or_default();
     let mut session = make_session(&id, catalog);
-    if value
-      .pointer("/_meta/x.ai~1runningPromptId")
-      .is_some_and(|id| !id.is_null())
-    {
+    if metadata.running_prompt_id.is_some_and(|id| !id.is_null()) {
       session.state.status = ExecutionState::Unknown;
     }
     if let Some(model) = model {

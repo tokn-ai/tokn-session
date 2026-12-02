@@ -6549,7 +6549,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.26.2",
- "tokn-codex-rpc-protocol",
+ "tokn-codex-protocol",
  "tokn-interaction-core",
  "tokn-session-storage",
  "uuid",
@@ -6557,14 +6557,6 @@ dependencies = [
 
 [[package]]
 name = "tokn-codex-protocol"
-version = "0.1.1"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "tokn-codex-rpc-protocol"
 version = "0.1.1"
 dependencies = [
  "serde",
@@ -6583,21 +6575,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",
- "tokn-dsh-rpc-protocol",
+ "tokn-dsh-protocol",
  "tokn-interaction-core",
  "uuid",
 ]
 
 [[package]]
 name = "tokn-dsh-protocol"
-version = "0.1.1"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "tokn-dsh-rpc-protocol"
 version = "0.1.1"
 dependencies = [
  "serde",
@@ -6615,8 +6599,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokn-acp-protocol",
+ "tokn-grok-protocol",
  "tokn-interaction-core",
  "uuid",
+]
+
+[[package]]
+name = "tokn-grok-protocol"
+version = "0.1.1"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6708,14 +6701,13 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tokn-codex-adapter",
- "tokn-codex-rpc-protocol",
  "tokn-dsh-adapter",
- "tokn-dsh-rpc-protocol",
+ "tokn-dsh-protocol",
  "tokn-interaction-core",
  "tokn-opencode-adapter",
- "tokn-opencode-rpc-protocol",
+ "tokn-opencode-protocol",
  "tokn-pi-adapter",
- "tokn-pi-rpc-protocol",
+ "tokn-pi-protocol",
  "uuid",
 ]
 
@@ -6729,20 +6721,12 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokn-interaction-core",
- "tokn-opencode-rpc-protocol",
+ "tokn-opencode-protocol",
  "uuid",
 ]
 
 [[package]]
 name = "tokn-opencode-protocol"
-version = "0.1.1"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "tokn-opencode-rpc-protocol"
 version = "0.1.1"
 dependencies = [
  "serde",
@@ -6762,21 +6746,13 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tokn-interaction-core",
- "tokn-pi-rpc-protocol",
+ "tokn-pi-protocol",
  "tokn-session-pi",
  "uuid",
 ]
 
 [[package]]
 name = "tokn-pi-protocol"
-version = "0.1.1"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "tokn-pi-rpc-protocol"
 version = "0.1.1"
 dependencies = [
  "serde",
@@ -6795,7 +6771,17 @@ dependencies = [
  "tokio",
  "tokn-acp-protocol",
  "tokn-interaction-core",
+ "tokn-qoder-protocol",
  "uuid",
+]
+
+[[package]]
+name = "tokn-qoder-protocol"
+version = "0.1.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokn-acp-protocol",
 ]
 
 [[package]]
@@ -6900,9 +6886,9 @@ dependencies = [
  "blake3",
  "chrono",
  "dirs 6.0.0",
- "serde",
  "serde_json",
  "tempfile",
+ "tokn-grok-protocol",
  "tokn-session-core",
  "urlencoding",
 ]
@@ -6985,9 +6971,9 @@ name = "tokn-session-qoder"
 version = "0.1.1"
 dependencies = [
  "dirs 6.0.0",
- "serde",
  "serde_json",
  "tempfile",
+ "tokn-qoder-protocol",
  "tokn-session-core",
 ]
 
@@ -7159,7 +7145,6 @@ dependencies = [
  "tokn-interaction-core",
  "tokn-opencode-adapter",
  "tokn-pi-adapter",
- "tokn-pi-rpc-protocol",
  "tokn-qoder-adapter",
  "tokn-session-client",
  "tokn-session-codex",
@@ -7200,7 +7185,17 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokn-interaction-core",
+ "tokn-zcode-protocol",
  "uuid",
+]
+
+[[package]]
+name = "tokn-zcode-protocol"
+version = "0.1.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokn-opencode-protocol",
 ]
 
 [[package]]

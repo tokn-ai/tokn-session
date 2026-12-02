@@ -91,7 +91,7 @@ types:
 Provider adapters retain native transport, state interpretation and command
 sequencing. Pi's managed workflow lives in `pi-adapter::managed`, and its bridge
 protocol lives in `pi-adapter::bridge`. Typed native models and dialog validation
-live in `pi-rpc-protocol`; persisted header validation lives in `tokn-session-pi`.
+live in `pi-protocol::rpc`. Persisted header validation lives in `tokn-session-pi`.
 The former viewer `managed_pi` module no longer exists. Pi now resolves through
 the common plan boundary as a session-scoped worker, while retaining its driver,
 catalog, lifecycle and receipt strategy. Saved Pi RPC profiles do not replace

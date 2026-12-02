@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
-use tokn_codex_protocol::{
+use tokn_codex_protocol::rollout::{
   ContentItem, EventMessage, MessageItem, ReasoningItem, ResponseItem, RolloutItem, SessionMetaItem, UnknownItem,
 };
 use tokn_session_core::{
@@ -419,7 +419,7 @@ impl CodexNormalizer {
 
   fn normalize_custom_tool_call(
     &mut self,
-    item: tokn_codex_protocol::CustomToolCallItem,
+    item: tokn_codex_protocol::rollout::CustomToolCallItem,
     timestamp: Option<String>,
   ) -> Vec<AgentEvent> {
     let native = json_value(&item);
@@ -500,7 +500,7 @@ impl CodexNormalizer {
 
   fn normalize_custom_tool_call_output(
     &mut self,
-    item: tokn_codex_protocol::CustomToolCallOutputItem,
+    item: tokn_codex_protocol::rollout::CustomToolCallOutputItem,
     timestamp: Option<String>,
   ) -> Vec<AgentEvent> {
     let native = json_value(&item);

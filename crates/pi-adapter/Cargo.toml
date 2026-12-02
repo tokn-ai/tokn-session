@@ -10,7 +10,7 @@ description = "Rust Pi headless runtime adapter and bounded JSONL transport."
 
 [dependencies]
 tokn-interaction-core = { version = "0.1.1", path = "../interaction-core" }
-tokn-pi-rpc-protocol = { version = "0.1.1", path = "../pi-rpc-protocol" }
+tokn-pi-protocol.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 libc.workspace = true
