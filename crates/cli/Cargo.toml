@@ -17,10 +17,14 @@ tokn-session-tools.workspace = true
 tokio.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde.workspace = true
 serde_json.workspace = true
 tokn-session-client.workspace = true
 tokn-session-core.workspace = true
 tokn-session-render.workspace = true
+tokn-session-storage.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"

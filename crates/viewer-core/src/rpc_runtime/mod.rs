@@ -59,6 +59,7 @@ pub struct RpcRuntimeInfo {
 pub struct RpcRuntimeInventory {
   pub version: u32,
   pub runtimes: Vec<RpcRuntimeInfo>,
+  pub session_workers: Vec<crate::runtimes::RuntimeInfo>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -318,6 +319,7 @@ impl RpcRuntimeManager {
     RpcRuntimeInventory {
       version: inventory.version,
       runtimes: inventory.runtimes.into_iter().map(Into::into).collect(),
+      session_workers: Vec::new(),
     }
   }
 

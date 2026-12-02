@@ -1,8 +1,8 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { BellIcon, ChevronIcon, CloseIcon, PanelIcon, TechnicalIcon, ToolIcon } from "../components/Icons";
+import { ActivityIcon, BellIcon, ChevronIcon, CloseIcon, PanelIcon, TechnicalIcon, ToolIcon } from "../components/Icons";
 import { providerLabel } from "../lib/state";
 import type { MachineSettingsSnapshot, RelaySettings, RelayStatus, ViewerPreferences } from "../lib/types";
-import { RuntimeSettings } from "../components/RuntimeSettings";
+import { ViewerServicesSettings } from "../components/ViewerServicesSettings";
 import { RpcRuntimeSettings } from "../components/RpcRuntimeSettings";
 import { ToolInventorySettings } from "../components/ToolInventorySettings";
 import "./SettingsPage.css";
@@ -25,7 +25,7 @@ export interface SettingsPageProps {
   hosting: ReactNode;
 }
 
-export type SettingsSection = "viewer" | "sources" | "hosting" | "tools" | "runtimes" | "agent_runtimes";
+export type SettingsSection = "viewer" | "sources" | "hosting" | "tools" | "viewer_services" | "agent_runtimes";
 
 const READER_PHASES: Record<RelayStatus["phase"], string> = {
   local: "Local history", starting: "Starting", connecting: "Connecting", live: "Live",
@@ -161,18 +161,21 @@ function SourceLocations({ settings }: { settings: MachineSettingsSnapshot }) {
 export function SettingsPage({ on_close, initial_section = "viewer", machine_label, machine_key, machine_connected = true, preferences, on_preferences_change, on_preferences_reset, settings, settings_loading, settings_error, on_settings_retry, on_reader_apply, hosting }: SettingsPageProps) {
   const id = useId();
   const tools_available = machine_key === "local" && isDesktopHost();
+  const services_available = viewerCapabilities().runtime_management;
   const [selected_section, setSection] = useState<SettingsSection>(initial_section);
-  const section = selected_section === "tools" && !tools_available ? "viewer" : selected_section;
+  const section_unavailable = (selected_section === "tools" && !tools_available)
+    || (selected_section === "viewer_services" && !services_available);
+  const section = section_unavailable ? "viewer" : selected_section;
   useEffect(() => {
-    if (!tools_available) setSection((current) => current === "tools" ? "viewer" : current);
-  }, [tools_available]);
+    if (section_unavailable) setSection("viewer");
+  }, [section_unavailable]);
   const sections: { key: SettingsSection; label: string; detail: string; icon: ReactNode; available?: boolean }[] = [
     { key: "viewer", label: "Viewer preferences", detail: "This device", icon: <PanelIcon /> },
     { key: "sources", label: "Sources & reader", detail: machine_label, icon: <TechnicalIcon /> },
     { key: "hosting", label: "Hosting & access", detail: machine_label, icon: <BellIcon /> },
     { key: "tools", label: "Tools", detail: machine_label, icon: <ToolIcon />, available: tools_available },
     { key: "agent_runtimes", label: "Agent runtimes", detail: machine_label, icon: <TechnicalIcon /> },
-    { key: "runtimes", label: "Runtimes", detail: "This viewer", icon: <TechnicalIcon />, available: viewerCapabilities().runtime_management },
+    { key: "viewer_services", label: "Viewer services", detail: "This viewer", icon: <ActivityIcon />, available: services_available },
   ];
   return <div className="settings-page">
     <header className="settings-page__header"><h1>Settings</h1><button aria-label="Close settings" className="icon-button" onClick={on_close} type="button"><CloseIcon /></button></header>
@@ -198,9 +201,9 @@ export function SettingsPage({ on_close, initial_section = "viewer", machine_lab
         {tools_available && <section aria-labelledby={`${id}-tools-title`} className="settings-page__section" hidden={section !== "tools"} id={`${id}-tools`}>
           <ToolInventorySettings active={section === "tools"} heading_id={`${id}-tools-title`} machine_label={machine_label} />
         </section>}
-        <section aria-labelledby={`${id}-runtimes-title`} className="settings-page__section" hidden={section !== "runtimes"} id={`${id}-runtimes`}>
-          <RuntimeSettings active={section === "runtimes"} heading_id={`${id}-runtimes-title`} />
-        </section>
+        {services_available && <section aria-labelledby={`${id}-viewer-services-title`} className="settings-page__section" hidden={section !== "viewer_services"} id={`${id}-viewer_services`}>
+          <ViewerServicesSettings active={section === "viewer_services"} heading_id={`${id}-viewer-services-title`} />
+        </section>}
         <section aria-labelledby={`${id}-agent-runtimes-title`} className="settings-page__section" hidden={section !== "agent_runtimes"} id={`${id}-agent_runtimes`}>
           <RpcRuntimeSettings key={machine_key} active={section === "agent_runtimes"} connected={machine_connected} machine_key={machine_key} machine_label={machine_label} heading_id={`${id}-agent-runtimes-title`} />
         </section>

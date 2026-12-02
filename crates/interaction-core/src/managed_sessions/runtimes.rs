@@ -2,6 +2,23 @@ use super::*;
 use tokio::sync::OwnedMutexGuard;
 
 impl ManagedSessions {
+  /// Process inventory for this supervisor. Durable stopped sessions and
+  /// records owned by a different supervisor are intentionally absent.
+  pub fn list_live_runtimes(&self) -> Vec<ManagedRuntimeInfo> {
+    let unavailable = self.available().err();
+    let mut result: Vec<_> = self
+      .inner
+      .records
+      .lock()
+      .unwrap()
+      .values()
+      .filter(|record| record.sender.is_some() || restart_pending(record))
+      .map(|record| runtime_info(record, self.inner.provider, unavailable.clone()))
+      .collect();
+    sort_runtimes(&mut result);
+    result
+  }
+
   pub async fn list_runtimes(&self) -> Vec<ManagedRuntimeInfo> {
     let ids: Vec<_> = self.inner.records.lock().unwrap().keys().cloned().collect();
     let mut result = Vec::with_capacity(ids.len());
@@ -26,13 +43,7 @@ impl ManagedSessions {
         ));
       }
     }
-    result.sort_by(|left, right| {
-      let dormant = |runtime: &ManagedRuntimeInfo| matches!(runtime.status.as_str(), "stopped" | "failed");
-      dormant(left)
-        .cmp(&dormant(right))
-        .then_with(|| right.started_at_ms.cmp(&left.started_at_ms))
-        .then_with(|| left.runtime_id.cmp(&right.runtime_id))
-    });
+    sort_runtimes(&mut result);
     result
   }
 
@@ -64,14 +75,24 @@ impl ManagedSessions {
   }
 
   pub async fn restart_runtime(&self, request: &RuntimeRestartRequest) -> Result<(), String> {
+    self.restart(request, false).await
+  }
+
+  /// Replace only a worker owned by this supervisor. Saved sessions resume
+  /// through the session API, even when their durable request ID is known.
+  pub async fn restart_live_runtime(&self, request: &RuntimeRestartRequest) -> Result<(), String> {
+    self.restart(request, true).await
+  }
+
+  async fn restart(&self, request: &RuntimeRestartRequest, require_live: bool) -> Result<(), String> {
     let manager = self.clone();
     let request = request.clone();
-    tokio::spawn(async move { manager.restart_inner(request).await })
+    tokio::spawn(async move { manager.restart_inner(request, require_live).await })
       .await
       .map_err(|error| error.to_string())?
   }
 
-  async fn restart_inner(&self, request: RuntimeRestartRequest) -> Result<(), String> {
+  async fn restart_inner(&self, request: RuntimeRestartRequest, require_live: bool) -> Result<(), String> {
     validate_uuid(&request.request_id, "runtime restart request")?;
     self.available()?;
     let id = request
@@ -91,13 +112,22 @@ impl ManagedSessions {
       if restart_pending(record) {
         return Err("This agent worker is already restarting".into());
       }
+      if require_live && record.sender.is_none() {
+        return Err("This agent worker is no longer running. Resume the conversation to start it.".into());
+      }
       record.receipt.clone()
     };
     // Do not terminate an active worker if its conversation cannot be resumed.
     let store = self.inner.store.clone();
-    tokio::task::spawn_blocking(move || store.validate_resume_target(&receipt))
+    let validation = tokio::task::spawn_blocking(move || store.validate_resume_target(&receipt))
       .await
-      .map_err(|error| error.to_string())??;
+      .map_err(|error| error.to_string())
+      .and_then(|result| result);
+    if require_live {
+      validation.map_err(|_| "Could not verify the saved conversation for this agent worker")?;
+    } else {
+      validation?;
+    }
     self.available()?;
     let (done, completion) = watch::channel(false);
     let (termination, state, snapshot) = {
@@ -129,7 +159,12 @@ impl ManagedSessions {
     if let Some(snapshot) = snapshot {
       let _ = self.inner.events.send(snapshot);
     }
-    result
+    if require_live {
+      // The worker's native diagnostics can contain provider credentials.
+      result.map_err(|_| "Could not restart the agent worker. Open its conversation for details.".into())
+    } else {
+      result
+    }
   }
 
   async fn replace_worker(
@@ -201,6 +236,16 @@ impl ManagedSessions {
       }
     }
   }
+}
+
+fn sort_runtimes(result: &mut [ManagedRuntimeInfo]) {
+  result.sort_by(|left, right| {
+    let dormant = |runtime: &ManagedRuntimeInfo| matches!(runtime.status.as_str(), "stopped" | "failed");
+    dormant(left)
+      .cmp(&dormant(right))
+      .then_with(|| right.started_at_ms.cmp(&left.started_at_ms))
+      .then_with(|| left.runtime_id.cmp(&right.runtime_id))
+  });
 }
 
 fn restart_pending(record: &Record) -> bool {

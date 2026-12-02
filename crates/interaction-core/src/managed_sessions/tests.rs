@@ -402,21 +402,57 @@ async fn concurrent_creation_and_resume_share_one_worker_and_never_replay_initia
 async fn restart_fences_instance_and_resumes_without_replaying_creation() {
   let directory = tempfile::tempdir().unwrap();
   let driver = Arc::new(TestDriver::default());
-  let manager = test_manager(Some(directory.path().join("managed.json")), &driver);
+  let path = directory.path().join("managed.json");
+  let manager = test_manager(Some(path.clone()), &driver);
   let (request, project) = request(directory.path());
   manager.create(request.clone(), project).await.unwrap();
   wait_status(&manager, &request.request_id, ManagedSessionStatus::Idle).await;
-  let runtime = manager.list_runtimes().await.pop().unwrap();
+  let runtime = manager.list_live_runtimes().pop().unwrap();
   let restart = RuntimeRestartRequest {
     request_id: uuid::Uuid::new_v4().to_string(),
     runtime_id: runtime.runtime_id,
     expected_instance_id: runtime.instance_id,
   };
-  manager.restart_runtime(&restart).await.unwrap();
+  let history = directory.path().join("history.txt");
+  let saved_identity = std::fs::read(&history).unwrap();
+  std::fs::write(&history, "wrong identity").unwrap();
+  assert_eq!(
+    manager.restart_live_runtime(&restart).await.unwrap_err(),
+    "Could not verify the saved conversation for this agent worker"
+  );
+  assert_eq!(
+    manager.list_live_runtimes()[0].instance_id,
+    restart.expected_instance_id
+  );
+  std::fs::write(&history, saved_identity).unwrap();
+  manager.restart_live_runtime(&restart).await.unwrap();
   assert_eq!(driver.starts.load(Ordering::SeqCst), 2);
   assert_eq!(driver.prompts.lock().unwrap().len(), 1);
-  assert!(manager.restart_runtime(&restart).await.unwrap_err().contains("changed"));
+  assert!(
+    manager
+      .restart_live_runtime(&restart)
+      .await
+      .unwrap_err()
+      .contains("changed")
+  );
   manager.shutdown().await;
+  let reopened = test_manager(Some(path), &driver);
+  assert!(reopened.list_live_runtimes().is_empty());
+  let saved = reopened.list_runtimes().await.pop().unwrap();
+  assert_eq!(saved.runtime_id, restart.runtime_id);
+  let request = RuntimeRestartRequest {
+    request_id: uuid::Uuid::new_v4().to_string(),
+    runtime_id: saved.runtime_id,
+    expected_instance_id: saved.instance_id,
+  };
+  assert!(
+    reopened
+      .restart_live_runtime(&request)
+      .await
+      .unwrap_err()
+      .contains("no longer running")
+  );
+  assert_eq!(driver.starts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

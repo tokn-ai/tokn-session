@@ -9,6 +9,8 @@ mod human_command;
 #[cfg(desktop)]
 mod local_host;
 #[cfg(desktop)]
+mod local_runtime_control;
+#[cfg(desktop)]
 mod local_viewer;
 mod native_remote;
 #[cfg(desktop)]
@@ -35,7 +37,7 @@ pub fn run() {
       let paths = tokn_session_storage::SessionPaths::discover()?;
       app.manage(local_host::LocalHost::unified(paths.clone()));
       app.manage(native_remote::NativeRemote::new(
-        paths,
+        paths.clone(),
         app.path().app_config_dir()?.join("hub-client"),
       ));
       app.manage(commands::hub_account::DesktopHubAccount::new(
@@ -44,6 +46,12 @@ pub fn run() {
       app.manage(device_preferences::DevicePreferences::default());
       app.manage(hub_passkey::PasskeyCallbacks::default());
       app.manage(runtime_management::RuntimeRestartBroker::default());
+      app.manage(
+        local_runtime_control::LocalRuntimeControl::start(app.handle().clone(), &paths).unwrap_or_else(|error| {
+          eprintln!("Desktop runtime control is unavailable: {error}");
+          local_runtime_control::LocalRuntimeControl::default()
+        }),
+      );
       Ok(())
     })
     .invoke_handler(tauri::generate_handler![
@@ -138,6 +146,7 @@ pub fn run() {
       commands::rpc_runtimes::list_rpc_runtimes,
       commands::rpc_runtimes::start_rpc_runtime,
       commands::rpc_runtimes::close_rpc_runtime,
+      commands::rpc_runtimes::restart_rpc_session_worker,
       commands::runtimes::list_viewer_runtimes,
       commands::runtimes::restart_viewer_runtime,
       commands::relay::configure_relay,
@@ -150,6 +159,7 @@ pub fn run() {
     .expect("error while building tokn session viewer")
     .run(|app, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        app.state::<local_runtime_control::LocalRuntimeControl>().close();
         app.state::<runtime_management::RuntimeRestartBroker>().close();
         tauri::async_runtime::block_on(app.state::<local_host::LocalHost>().shutdown(app));
         tauri::async_runtime::block_on(app.state::<local_viewer::LocalViewer>().shutdown());

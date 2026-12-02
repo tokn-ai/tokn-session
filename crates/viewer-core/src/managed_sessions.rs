@@ -6,7 +6,10 @@ use crate::{
   input::{Admission, DeliveryError},
   model::{SessionLocator, ViewerProvider, decode_session_key, encode_session_key},
   models::MessageModelSelection,
-  runtimes::{RuntimeExecutionKind, RuntimeInfo, RuntimeKind, RuntimeOwnership, RuntimeRestartRequest},
+  runtimes::{
+    RestartResult, RuntimeExecutionKind, RuntimeInfo, RuntimeKind, RuntimeOwnership, RuntimeRestartBroker,
+    RuntimeRestartRequest,
+  },
   session_ownership::SessionOwnership,
   workspace::{
     CreateProjectSessionRequest, ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionSnapshot,
@@ -29,6 +32,7 @@ use tokn_session_tools::{ToolId, ToolStore, discovery::launch_path_with_environm
 pub(crate) struct ManagedSessions {
   manager: shared::ManagedSessions,
   launch: Option<Arc<ViewerPiLaunchSource>>,
+  restarts: RuntimeRestartBroker,
 }
 
 struct ViewerPiLaunchSource {
@@ -176,6 +180,7 @@ impl ManagedSessions {
     Ok(Self {
       manager,
       launch: Some(launch),
+      restarts: RuntimeRestartBroker::default(),
     })
   }
 
@@ -212,6 +217,7 @@ impl ManagedSessions {
     Self {
       manager: shared::ManagedSessions::disabled(message, Provider::Pi),
       launch: None,
+      restarts: RuntimeRestartBroker::default(),
     }
   }
 
@@ -298,25 +304,29 @@ impl ManagedSessions {
     ManagedSessionEvents(self.manager.subscribe())
   }
 
-  pub(crate) async fn list_runtimes(&self) -> Vec<RuntimeInfo> {
+  pub(crate) fn list_workers(&self) -> Vec<RuntimeInfo> {
     self
       .manager
-      .list_runtimes()
-      .await
+      .list_live_runtimes()
       .into_iter()
       .map(runtime_info)
       .collect()
   }
 
-  pub(crate) async fn restart_runtime(&self, request: &RuntimeRestartRequest) -> Result<(), String> {
+  pub(crate) async fn restart_worker(&self, request: RuntimeRestartRequest) -> RestartResult {
+    let manager = self.manager.clone();
+    let action_request = request.clone();
     self
-      .manager
-      .restart_runtime(&shared::RuntimeRestartRequest {
-        request_id: request.request_id.clone(),
-        runtime_id: request.runtime_id.clone(),
-        expected_instance_id: request.expected_instance_id.clone(),
+      .restarts
+      .restart(request, move || async move {
+        manager.restart_live_runtime(&action_request).await
       })
       .await
+  }
+
+  pub(crate) async fn shutdown(&self) {
+    self.restarts.close();
+    self.manager.shutdown().await;
   }
 }
 
@@ -347,11 +357,7 @@ fn runtime_info(info: shared::ManagedRuntimeInfo) -> RuntimeInfo {
       .unwrap_or_else(|| "Pi session starting".into()),
     kind: RuntimeKind::Pi,
     execution_kind: RuntimeExecutionKind::Subprocess,
-    ownership: if info.externally_owned {
-      RuntimeOwnership::External
-    } else {
-      RuntimeOwnership::Viewer
-    },
+    ownership: RuntimeOwnership::Viewer,
     status: info.status,
     pid: info.pid,
     started_at_ms: info.started_at_ms,
@@ -360,17 +366,10 @@ fn runtime_info(info: shared::ManagedRuntimeInfo) -> RuntimeInfo {
     project_id: Some(info.project_id),
     working_directory: Some(info.working_directory),
     endpoint: None,
-    detail: Some(
-      if info.externally_owned {
-        "Owned by another viewer process"
-      } else if info.has_worker {
-        "Viewer-owned Pi RPC worker; stops when the viewer quits"
-      } else {
-        "Saved conversation; no Pi worker is running in this viewer"
-      }
-      .into(),
-    ),
-    last_error: info.last_error,
+    detail: Some("Pi RPC worker for a managed conversation".into()),
+    last_error: info
+      .last_error
+      .map(|_| "Pi reported an error. Open its conversation for details.".into()),
     can_restart: info.can_restart,
     restart_disabled_reason: info.restart_disabled_reason,
   }

@@ -1383,8 +1383,8 @@ describe("useViewerState refresh after message input", () => {
     const subscriptions = vi.mocked(listenForSessionUpdates).mock.calls.length;
     const reads = vi.mocked(openSession).mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
-    fireEvent.click(screen.getByRole("button", { name: /^Runtimes/ }));
-    expect(screen.getByRole("heading", { name: "Runtimes" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Viewer services/ }));
+    expect(screen.getByRole("heading", { name: "Viewer services" })).toBeInTheDocument();
     expect(container.querySelector(".conversation__timeline")).toBe(timeline);
     expect(timeline.scrollTop).toBe(77);
     expect(input).toHaveValue("Keep this conversation draft");

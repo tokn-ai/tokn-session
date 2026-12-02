@@ -61,7 +61,7 @@ export function useViewerRuntimes(active: boolean) {
           if (!read.again) {
             const message = errorMessage(failure);
             setError(/unknown.*command|unknown viewer api route|command.*not found/i.test(message)
-              ? "This viewer does not expose runtime management. Update the desktop app to use it." : message);
+              ? "This app version does not expose viewer services. Update the desktop app to use them." : message);
           }
         }
       } while (read.again && observing.current && lifetime.current === epoch);
@@ -95,7 +95,7 @@ export function useViewerRuntimes(active: boolean) {
         stop = unlisten;
       } catch {
         if (!observing.current || lifetime.current !== epoch) return;
-        setLiveError("Live runtime updates are unavailable. Refresh to check current status.");
+        setLiveError("Live service updates are unavailable. Refresh to check current status.");
       }
       await refresh();
     })();

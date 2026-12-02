@@ -283,6 +283,6 @@ Automated lifecycle tests use a synthetic RPC executable without contacting a
 model. Successful real work still depends on the local Pi installation, model,
 authentication, and project configuration.
 
-**Settings → Runtimes** lists these workers and saved conversations alongside
-the viewer's other runtimes. Its Restart action replaces a worker without
-replaying a prompt; see [runtime management](viewer-runtimes.md).
+**Settings → Agent runtimes** lists live Pi workers. Its Restart action replaces
+the worker and resumes its conversation without replaying a prompt. Saved
+conversations stay in the session list. See [agent runtimes](viewer-rpc-runtimes.md).

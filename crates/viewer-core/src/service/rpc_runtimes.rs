@@ -1,7 +1,11 @@
 //! Machine-facing RPC configuration and runtime composition; transport auth is
 //! enforced by the desktop/HTTP/Hub command adapters before these methods run.
 use super::*;
-use crate::{rpc_profiles::*, rpc_runtime::*};
+use crate::{
+  rpc_profiles::*,
+  rpc_runtime::*,
+  runtimes::{RuntimeRestartRequest, RuntimeRestartResponse},
+};
 
 impl ViewerService {
   pub async fn get_rpc_runtime_profiles(&self) -> Result<RpcRuntimeProfilesSnapshot, String> {
@@ -42,7 +46,9 @@ impl ViewerService {
   }
   pub async fn list_rpc_runtimes(&self) -> Result<RpcRuntimeInventory, String> {
     self.check_managed_workspace()?;
-    Ok(self.sessions.runtimes.inventory())
+    let mut inventory = self.sessions.runtimes.inventory();
+    inventory.session_workers = self.sessions.managed.list_workers();
+    Ok(inventory)
   }
   pub async fn start_rpc_runtime(&self, request: RpcStartRuntimeRequest) -> Result<RpcRuntimeInfo, String> {
     self.check_managed_workspace()?;
@@ -51,6 +57,17 @@ impl ViewerService {
   pub async fn close_rpc_runtime(&self, request: RpcCloseRuntimeRequest) -> Result<RpcCloseRuntimeResponse, String> {
     self.check_managed_workspace()?;
     self.sessions.runtimes.close(request).await
+  }
+
+  pub async fn restart_rpc_session_worker(
+    &self,
+    request: RuntimeRestartRequest,
+  ) -> Result<RuntimeRestartResponse, String> {
+    self.check_managed_workspace()?;
+    if !request.runtime_id.starts_with("pi:") {
+      return Err("Unknown Pi session worker".into());
+    }
+    self.sessions.managed.restart_worker(request).await
   }
   /// Internal composition API for a host-verified history selection. Session
   /// controls will consume these bindings without replacing historical readers.

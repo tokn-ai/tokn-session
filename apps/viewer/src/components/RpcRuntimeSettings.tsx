@@ -5,6 +5,7 @@ import type { RpcRuntimeProfile } from "../lib/types";
 import { useRpcRuntimes } from "../lib/useRpcRuntimes";
 import { RpcRuntimeProfileForm } from "./RpcRuntimeProfileForm";
 import { RpcRuntimeAccessSettings } from "./RpcRuntimeAccessSettings";
+import { RuntimeRow } from "./RuntimeRow";
 import "./RpcRuntimeSettings.css";
 
 interface RpcRuntimeSettingsProps {
@@ -20,6 +21,8 @@ function RpcRuntimeSettingsForMachine({ active, connected, machine_key, machine_
   const id = useId();
   const [editor, setEditor] = useState<{ profile?: RpcRuntimeProfile; revision: number } | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const workers = state.inventory?.session_workers ?? [];
+  const worker_error = state.worker_restart_error;
   const ignore = () => {};
   return <div className="rpc-runtime-settings">
     <div className="settings-page__section-heading"><span className="settings-page__scope">{machine_label}</span><h2 id={heading_id}>Agent runtimes</h2><p>Configure agent processes and RPC connections on the selected machine.</p></div>
@@ -50,7 +53,7 @@ function RpcRuntimeSettingsForMachine({ active, connected, machine_key, machine_
           </article>;
         })}
       </div>}
-      {state.inventory && <div className="rpc-runtime-settings__inventory"><h3>Connected runtimes</h3>
+      {state.inventory && (state.inventory.runtimes.length > 0 || workers.length === 0) && <div className="rpc-runtime-settings__inventory"><h3>Connected runtimes</h3>
         {state.inventory.runtimes.length === 0 && <p className="settings-page__hint">No agent runtimes connected.</p>}
         {state.inventory.runtimes.map((runtime) => <article className="rpc-runtime-instance" key={runtime.instance_id} aria-labelledby={`${id}-runtime-${runtime.instance_id}`}>
           <div className="rpc-runtime-profile__heading"><div><h4 id={`${id}-runtime-${runtime.instance_id}`}>{runtime.name}</h4><p>{RPC_PROVIDER_LABELS[runtime.provider]} · {runtime.ownership === "managed" ? "Host-managed" : "External server"} · {runtime.session_count} {runtime.session_count === 1 ? "session" : "sessions"}</p></div><span className="rpc-runtime-instance__status" data-status={runtime.status}>{runtime.status.replace(/_/g, " ")}</span>
@@ -60,6 +63,15 @@ function RpcRuntimeSettingsForMachine({ active, connected, machine_key, machine_
           <details><summary>Runtime details</summary><dl><div><dt>Runtime</dt><dd>{runtime.runtime_id}</dd></div><div><dt>Instance</dt><dd>{runtime.instance_id}</dd></div><div><dt>Profile revision</dt><dd>{runtime.profile_revision}</dd></div></dl><p>{runtime.ownership === "managed" ? "Stopping interrupts this runtime’s active work." : "Detaching leaves the external server running."}</p><p>Supported operations: {Object.entries(runtime.capabilities.operations).filter(([, capability]) => capability.supported).map(([operation]) => operation.replace(/_/g, " ")).join(", ") || "none"}.</p></details>
         </article>)}
       </div>}
+      {(workers.length > 0 || worker_error) && <section className="rpc-runtime-settings__inventory" aria-labelledby={`${id}-session-workers`}>
+        <h3 id={`${id}-session-workers`}>Pi session workers</h3>
+        {workers.map((worker) => <RuntimeRow key={worker.runtime_id} runtime={worker} heading="h4"
+          restarting={state.busy === `restart-worker:${worker.runtime_id}`} restart_disabled={!!state.busy}
+          restart_error={worker_error?.runtime_id === worker.runtime_id ? worker_error.message : null}
+          on_restart={() => { void state.restartWorker(worker); }} />)}
+        {worker_error && !workers.some((worker) => worker.runtime_id === worker_error.runtime_id) &&
+          <p className="settings-page__error" role="alert">Could not restart {worker_error.name}. {worker_error.message}</p>}
+      </section>}
     </>}
   </div>;
 }

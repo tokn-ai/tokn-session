@@ -66,6 +66,9 @@ export function startRpcRuntime(request: StartRpcRuntimeRequest, send: CommandIn
 export function closeRpcRuntime(request: CloseRpcRuntimeRequest, send: CommandInvoker = invoke): Promise<CloseRpcRuntimeResponse> {
   return send("close_rpc_runtime", { request });
 }
+export function restartRpcSessionWorker(request: RuntimeRestartRequest, send: CommandInvoker = invoke): Promise<RuntimeRestartResponse> {
+  return send("restart_rpc_session_worker", { request });
+}
 export function getRpcRuntimeAccess(): Promise<RpcRuntimeAccess> {
   return viewerRuntimeCommand("get_rpc_runtime_access");
 }
