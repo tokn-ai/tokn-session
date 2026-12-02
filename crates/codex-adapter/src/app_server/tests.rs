@@ -650,6 +650,66 @@ async fn cancelled_caller_does_not_cancel_admitted_delivery() {
 }
 
 #[tokio::test]
+async fn attached_steering_uses_passive_discovery_and_the_exact_turn_fence() {
+  let (adapter, mut peer) = attach().await;
+  let inspect = tokio::spawn({
+    let adapter = adapter.clone();
+    async move { adapter.inspect_active_thread("thread-one").await.unwrap() }
+  });
+  let read = peer.next().await;
+  assert_eq!(read["method"], "thread/read");
+  assert_eq!(read["params"], json!({"threadId":"thread-one","includeTurns":false}));
+  let mut active = thread("thread-one", "active");
+  active["cwd"] = json!("/fixture/project");
+  active["path"] = json!("/fixture/history.jsonl");
+  peer.answer(&read, json!({"thread":active})).await;
+  let page = peer.next().await;
+  assert_eq!(page["method"], "thread/turns/list");
+  assert_eq!(page["params"]["limit"], 1);
+  peer
+    .answer(
+      &page,
+      json!({"data":[{"id":"turn-one","status":"inProgress","items":[]}]}),
+    )
+    .await;
+  let active = inspect.await.unwrap();
+  assert_eq!(active.working_directory(), Some(Path::new("/fixture/project")));
+  assert_eq!(active.history_path(), Some(Path::new("/fixture/history.jsonl")));
+  let send = tokio::spawn({
+    let adapter = adapter.clone();
+    async move {
+      adapter
+        .steer_active_thread(active, "receipt".into(), "Adjust it".into())
+        .await
+    }
+  });
+  let native = peer.next().await;
+  assert_eq!(native["method"], "turn/steer");
+  assert_eq!(native["params"]["threadId"], "thread-one");
+  assert_eq!(native["params"]["expectedTurnId"], "turn-one");
+  assert_eq!(native["params"]["input"][0]["text"], "Adjust it");
+  peer.answer(&native, json!({"turnId":"turn-one"})).await;
+  let receipt = send.await.unwrap().unwrap();
+  assert_eq!(receipt.disposition, InputDisposition::Steered);
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn attached_steering_does_not_resume_an_idle_thread() {
+  let (adapter, mut peer) = attach().await;
+  let inspect = tokio::spawn({
+    let adapter = adapter.clone();
+    async move { adapter.inspect_active_thread("thread-one").await }
+  });
+  let read = peer.next().await;
+  assert_eq!(read["method"], "thread/read");
+  peer.answer(&read, json!({"thread":thread("thread-one", "idle")})).await;
+  assert!(matches!(inspect.await.unwrap(), Err(error) if error.kind == ErrorKind::Conflict));
+  adapter.close().await.unwrap();
+  assert!(peer.reader.read_frame().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn strict_steering_uses_native_turn_identity_and_revision_fence() {
   let (adapter, mut peer) = attach_bound().await;
   let steer = execute(

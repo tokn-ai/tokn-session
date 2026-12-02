@@ -1,0 +1,199 @@
+mod codex;
+mod zcode;
+
+use tokn_interaction_core::admission::MAX_INPUT_LENGTH;
+use tokn_session_client::Source;
+use tokn_session_core::{AgentEvent, LoadedSession, Role, SessionRef};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ControlOptions {
+  endpoint: Option<String>,
+  executor: Option<String>,
+}
+
+impl ControlOptions {
+  pub(crate) fn new(source: Source, endpoint: Option<String>, executor: Option<String>) -> Result<Self, String> {
+    if endpoint.is_some() && source != Source::Codex {
+      return Err("--endpoint requires --source codex".into());
+    }
+    if executor.is_some() && source != Source::ZCode {
+      return Err("--executor for resume or edit requires --source zcode".into());
+    }
+    if endpoint.as_deref().is_some_and(|value| value.trim().is_empty()) {
+      return Err("--endpoint requires a nonempty endpoint".into());
+    }
+    if executor.as_deref().is_some_and(|value| value.trim().is_empty()) {
+      return Err("--executor requires a nonempty executable".into());
+    }
+    Ok(Self { endpoint, executor })
+  }
+
+  fn codex_endpoint(&self) -> Result<String, String> {
+    self
+      .endpoint
+      .clone()
+      .or_else(|| {
+        std::env::var("TOKN_SESSION_CODEX_ENDPOINT")
+          .ok()
+          .filter(|endpoint| !endpoint.trim().is_empty())
+      })
+      .ok_or_else(|| {
+        "Steering requires a running Codex App Server. Set --endpoint or TOKN_SESSION_CODEX_ENDPOINT.".into()
+      })
+  }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ControlKind {
+  Steer,
+  Edit,
+}
+
+impl ControlKind {
+  pub(crate) fn label(self) -> &'static str {
+    match self {
+      Self::Steer => "Steer",
+      Self::Edit => "Edit last message",
+    }
+  }
+
+  pub(crate) fn ensure_supported(self, source: Source) -> Result<(), String> {
+    match (self, source) {
+      (Self::Steer, Source::Codex) | (Self::Edit, Source::ZCode) => Ok(()),
+      (Self::Steer, _) => Err(format!(
+        "Native steering is unavailable for {}. Use a live Codex session.",
+        source.as_str()
+      )),
+      (Self::Edit, _) => Err(format!(
+        "Native message editing is unavailable for {}. Use a ZCode session.",
+        source.as_str()
+      )),
+    }
+  }
+
+  pub(crate) fn prepare(self, session: &LoadedSession) -> Result<(ControlTarget, String), String> {
+    match self {
+      Self::Steer => Ok((ControlTarget::ActiveTurn, String::new())),
+      Self::Edit => {
+        let message = session
+          .events
+          .iter()
+          .rev()
+          .find_map(|event| {
+            if let AgentEvent::Message(message) = event
+              && message.role == Role::User
+              && !event.is_hidden()
+            {
+              return Some(message);
+            }
+            None
+          })
+          .ok_or("The session has no visible user message to edit")?;
+        let expected_message_id = message
+          .message_id
+          .clone()
+          .filter(|id| !id.trim().is_empty())
+          .ok_or("The last user message has no native ID for editing")?;
+        Ok((ControlTarget::LastMessage(expected_message_id), message.text.clone()))
+      }
+    }
+  }
+}
+
+#[derive(Clone)]
+pub(crate) enum ControlTarget {
+  ActiveTurn,
+  LastMessage(String),
+}
+
+pub(crate) fn submit(
+  source: Source,
+  session: &SessionRef,
+  options: &ControlOptions,
+  target: ControlTarget,
+  text: String,
+) -> Result<String, String> {
+  validate_text(&text)?;
+  let kind = match &target {
+    ControlTarget::ActiveTurn => ControlKind::Steer,
+    ControlTarget::LastMessage(_) => ControlKind::Edit,
+  };
+  kind.ensure_supported(source)?;
+  let runtime = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .map_err(|error| error.to_string())?;
+  let request_id = Uuid::new_v4();
+  runtime.block_on(async {
+    match target {
+      ControlTarget::ActiveTurn => {
+        let endpoint = options.codex_endpoint()?;
+        codex::steer(session, request_id, &endpoint, text).await
+      }
+      ControlTarget::LastMessage(expected_message_id) => {
+        zcode::edit(
+          session,
+          request_id,
+          options.executor.as_deref(),
+          expected_message_id,
+          text,
+        )
+        .await
+      }
+    }
+  })
+}
+
+pub(crate) fn validate_text(text: &str) -> Result<(), String> {
+  if text.trim().is_empty() {
+    return Err("Enter a message before submitting".into());
+  }
+  if text.chars().take(MAX_INPUT_LENGTH + 1).count() > MAX_INPUT_LENGTH {
+    return Err(format!("Enter at most {MAX_INPUT_LENGTH} characters"));
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn edit_targets_the_last_visible_user_message_and_preserves_its_text() {
+    let session: LoadedSession = serde_json::from_value(json!({
+      "reference": { "id": "fixture", "path": "fixture.db", "message_count": 4 },
+      "history_status": "Complete",
+      "events": [
+        message(Some("older"), "user", "Earlier", true),
+        message(Some("latest"), "user", "Last\nask", true),
+        message(Some("answer"), "assistant", "A reply", true),
+        message(Some("hidden"), "user", "Internal context", false),
+      ],
+    }))
+    .unwrap();
+    let (target, text) = ControlKind::Edit.prepare(&session).unwrap();
+    assert_eq!(text, "Last\nask");
+    assert!(matches!(target, ControlTarget::LastMessage(id) if id == "latest"));
+
+    let mut unaddressable = session;
+    unaddressable
+      .events
+      .push(serde_json::from_value(message(None, "user", "Missing ID", true)).unwrap());
+    assert!(ControlKind::Edit.prepare(&unaddressable).is_err());
+  }
+
+  fn message(id: Option<&str>, role: &str, text: &str, display: bool) -> serde_json::Value {
+    json!({
+      "type": "message",
+      "provider": "zcode",
+      "message_id": id,
+      "role": role,
+      "delivery": "unspecified",
+      "phase": "finished",
+      "text": text,
+      "provenance": { "source": "fixture", "display": display },
+    })
+  }
+}

@@ -32,6 +32,7 @@ pub enum Operation {
   State,
   Models,
   Message,
+  EditLastMessage,
   Steer,
   Guide,
   Queue,
@@ -266,6 +267,12 @@ pub enum Command {
     input: MessageInput,
     delivery: DeliveryMode,
   },
+  /// Replace and rerun the latest authored user message, preserving workspace files.
+  /// The adapter must verify the native message identity before editing.
+  EditLastMessage {
+    text: String,
+    expected_message_id: String,
+  },
   PendingInteractions,
   Respond {
     interaction_id: String,
@@ -292,13 +299,17 @@ impl Command {
         ..
       } => Operation::Queue,
       Self::Message { .. } => Operation::Message,
+      Self::EditLastMessage { .. } => Operation::EditLastMessage,
       Self::PendingInteractions => Operation::PendingInteractions,
       Self::Respond { .. } => Operation::Respond,
       Self::CancelTurn => Operation::CancelTurn,
     }
   }
   pub fn is_mutation(&self) -> bool {
-    matches!(self, Self::Message { .. } | Self::Respond { .. } | Self::CancelTurn)
+    matches!(
+      self,
+      Self::Message { .. } | Self::EditLastMessage { .. } | Self::Respond { .. } | Self::CancelTurn
+    )
   }
 }
 

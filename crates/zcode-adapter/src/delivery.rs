@@ -1,7 +1,12 @@
 //! Native V4 guidance and follow-up admission, with no host-side delivery guess.
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokn_zcode_protocol::rpc::{CommandAck, InputAccepted};
+use tokn_zcode_protocol::rpc::{
+  CommandAck, ConversationRevision, ConversationRow, ConversationRowsRange, EditUserQueryResult, InputAccepted,
+};
+
+const EDIT_ROW_PAGE_SIZE: usize = 64;
+const EDIT_ROW_PAGE_LIMIT: usize = 8;
 
 impl Inner {
   pub(super) async fn deliver_followup(
@@ -46,16 +51,121 @@ impl Inner {
     if !images.is_empty() {
       payload["attachments"] = json!(self.stage_images(session_id, images).await?);
     }
-    let ack = self.native_command(session_id, request_id, "sendText", payload).await?;
+    let ack = self
+      .native_command(session_id, request_id, "sendText", payload, None)
+      .await?;
     let mut receipt = input_receipt(ack, request_id, delivery)?;
     receipt.model = selected.map(|(_, model)| model);
     Ok(Reply::Admission(receipt))
   }
 
   pub(super) async fn stop_turn(&self, session_id: &str, request_id: &str) -> Result<Reply, InteractionError> {
-    self.native_command(session_id, request_id, "stop", json!({})).await?;
+    self
+      .native_command(session_id, request_id, "stop", json!({}), None)
+      .await?;
     self.retire_interactions(session_id, true);
     Ok(Reply::Acknowledged)
+  }
+
+  pub(super) async fn edit_last_message(
+    &self,
+    session_id: &str,
+    request_id: &str,
+    expected_message_id: &str,
+    text: &str,
+  ) -> Result<Reply, InteractionError> {
+    if !self.edit_supported.load(Ordering::Acquire) {
+      return Err(InteractionError::unsupported(
+        "This ZCode app-server does not expose verified same-session editing",
+      ));
+    }
+    validate_edit_last_message(text, expected_message_id)?;
+    validate_command_id(request_id)?;
+    let (row, revision) = self.last_user_row(session_id).await?;
+    // The native projection uses the persisted transcript message ID as the
+    // entity ID for real, editable user rows. Legacy placeholder IDs cannot edit.
+    if row.entity_id.as_deref() != Some(expected_message_id) {
+      return Err(InteractionError::new(
+        ErrorKind::StaleTarget,
+        "ZCode's latest user message changed. Refresh the conversation before editing",
+      ));
+    }
+    if !row
+      .actions
+      .is_some_and(|actions| actions.can_edit && actions.edit_disposition.as_deref() == Some("rewind"))
+    {
+      return Err(InteractionError::new(
+        ErrorKind::Rejected,
+        "ZCode does not allow editing this user message in place",
+      ));
+    }
+    let ack = self
+      .native_command(
+        session_id,
+        request_id,
+        "editUserQuery",
+        // Omitted attachments and options use the original message settings.
+        json!({
+          "target":{"rowId":row.row_id,"entityId":expected_message_id},
+          "newText":text,
+          "workspaceMode":"preserve",
+        }),
+        Some(&revision),
+      )
+      .await?;
+    edit_reply(ack, session_id)
+  }
+
+  async fn last_user_row(&self, session_id: &str) -> Result<(ConversationRow, ConversationRevision), InteractionError> {
+    let mut before_row_id = None;
+    let mut revision = None;
+    for _ in 0..EDIT_ROW_PAGE_LIMIT {
+      let mut params = json!({
+        "workspace": self.workspace(),
+        "sessionId": session_id,
+        "limit": EDIT_ROW_PAGE_SIZE,
+        "residency": "resident-only",
+      });
+      if let Some(before) = before_row_id {
+        params["beforeRowId"] = json!(before);
+      }
+      let page: ConversationRowsRange = wire::decode(
+        self.transport.call("v4/conversation/rowsRange", params, false).await?,
+        false,
+      )?;
+      if page.revision.at_log_epoch.trim().is_empty()
+        || page.rows.len() > EDIT_ROW_PAGE_SIZE
+        || page.rows.windows(2).any(|pair| pair[0].row_id >= pair[1].row_id)
+        || before_row_id.is_some_and(|before| page.rows.last().is_some_and(|row| row.row_id >= before))
+      {
+        return Err(InteractionError::unavailable(
+          "ZCode returned an invalid conversation row range",
+        ));
+      }
+      if revision.as_ref().is_some_and(|earlier| earlier != &page.revision) {
+        return Err(InteractionError::new(
+          ErrorKind::Conflict,
+          "ZCode's conversation changed while locating the message. Refresh before editing",
+        ));
+      }
+      before_row_id = page.rows.first().map(|row| row.row_id);
+      if let Some(row) = page
+        .rows
+        .into_iter()
+        .rev()
+        .find(|row| row.kind == "userInput" && row.origin.as_deref() == Some("realUser"))
+      {
+        return Ok((row, page.revision));
+      }
+      if !page.has_more || before_row_id.is_none() {
+        break;
+      }
+      revision = Some(page.revision);
+    }
+    Err(InteractionError::new(
+      ErrorKind::StaleTarget,
+      "ZCode could not verify the latest user message in its live conversation",
+    ))
   }
 
   async fn native_command(
@@ -64,9 +174,10 @@ impl Inner {
     command_id: &str,
     kind: &str,
     payload: Value,
+    revision: Option<&ConversationRevision>,
   ) -> Result<CommandAck, InteractionError> {
     validate_command_id(command_id)?;
-    let params = command_envelope(
+    let mut params = command_envelope(
       self.workspace(),
       &self.descriptor.instance_id,
       session_id,
@@ -74,6 +185,10 @@ impl Inner {
       kind,
       payload,
     );
+    if let Some(revision) = revision {
+      params["baseRevision"] = json!(revision.at_revision);
+      params["baseLogEpoch"] = json!(revision.at_log_epoch);
+    }
     // Native V4 returns the CommandAck directly as the RPC result.
     let ack: CommandAck = wire::decode(self.transport.call("v4/command", params, true).await?, true)?;
     validate_ack(&ack, command_id)?;
@@ -185,6 +300,25 @@ fn input_receipt(ack: CommandAck, request_id: &str, delivery: DeliveryMode) -> R
     model_ignored: false,
     native_id: Some(accepted.input_id),
   })
+}
+
+fn edit_reply(ack: CommandAck, session_id: &str) -> Result<Reply, InteractionError> {
+  let result: EditUserQueryResult = wire::decode(
+    ack
+      .result
+      .ok_or_else(|| InteractionError::uncertain("ZCode omitted the native edit result"))?,
+    true,
+  )?;
+  if result.kind == "editUserQuery" && result.session_id == session_id {
+    match result.disposition.as_str() {
+      "rewind" => return Ok(Reply::Acknowledged),
+      "blocked" => return Err(InteractionError::new(ErrorKind::Rejected, "ZCode blocked the edit")),
+      _ => {}
+    }
+  }
+  Err(InteractionError::uncertain(
+    "ZCode did not confirm that it edited the requested session",
+  ))
 }
 
 #[cfg(test)]

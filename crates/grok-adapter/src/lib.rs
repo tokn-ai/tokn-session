@@ -371,6 +371,9 @@ impl InteractionAdapter for GrokAdapter {
             .message(required_session(id)?, input, delivery, request.request_id)
             .await
         }
+        Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
+          "Grok Build adapter does not support editing the last user message",
+        )),
         Command::CancelTurn => self.inner.cancel(required_session(id)?).await,
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),

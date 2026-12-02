@@ -321,6 +321,9 @@ impl PiAdapter {
         self.respond(&request.target, interaction_id, response).await?;
         Ok(Reply::Acknowledged)
       }
+      Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
+        "Pi adapter does not support editing the last user message",
+      )),
       Command::CancelTurn => {
         self.inner.cancel_interactions().await?;
         self.inner.rpc(wire::Command::Abort, true).await?;

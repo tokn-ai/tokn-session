@@ -13,7 +13,7 @@ fn assert_help(output: Output) {
   assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
   let stdout = String::from_utf8(output.stdout).unwrap();
   assert!(stdout.starts_with("usage:\n"));
-  for command in ["list", "show", "browse", "create", "append", "runtime"] {
+  for command in ["list", "show", "resume", "steer", "edit", "create", "append", "runtime"] {
     assert!(stdout.contains(&format!("tokn-session {command} ")));
   }
 }
@@ -35,7 +35,7 @@ fn top_level_help_succeeds_on_stdout() {
 
 #[test]
 fn every_subcommand_supports_help_without_required_arguments() {
-  for command in ["list", "show", "browse", "create", "append"] {
+  for command in ["list", "show", "resume", "steer", "edit", "create", "append"] {
     for argument in ["--help", "-h"] {
       assert_help(run(&[command, argument]));
     }
@@ -54,7 +54,20 @@ fn empty_and_invalid_invocations_remain_errors() {
   for (args, expected) in [
     (vec![], "usage:"),
     (vec!["unknown", "--help"], "unknown command `unknown`"),
+    (vec!["browse"], "unknown command `browse`"),
     (vec!["show"], "show requires exactly one session id or path"),
+    (
+      vec!["steer", "session"],
+      "steer requires a session id or path and a message",
+    ),
+    (
+      vec!["steer", "--source", "zcode", "session", "hello"],
+      "Native steering is unavailable for zcode",
+    ),
+    (
+      vec!["edit", "--source", "codex", "session", "hello"],
+      "Native message editing is unavailable for codex",
+    ),
     (vec!["list", "--unknown", "--help"], "unknown option `--unknown`"),
     (vec!["list", "--source"], "--source requires a value"),
   ] {
