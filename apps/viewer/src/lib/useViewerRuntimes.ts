@@ -1,3 +1,4 @@
+import { canRestartRuntime } from "./types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createUuid } from "./id";
 import { errorMessage } from "./state";
@@ -111,9 +112,9 @@ export function useViewerRuntimes(active: boolean) {
 
   const restart = useCallback(async (runtime: RuntimeInfo) => {
     if (!desktop || !observing.current || !mounted.current || actions_ref.current.get(runtime.runtime_id)?.busy) return;
-    if (!runtime.can_restart || runtime.ownership !== "viewer") return;
+    if (!canRestartRuntime(runtime)) return;
     const current = inventory_ref.current?.runtimes.find((row) => row.runtime_id === runtime.runtime_id);
-    if (!current || current.instance_id !== runtime.instance_id || !current.can_restart || current.ownership !== "viewer") {
+    if (!current || current.instance_id !== runtime.instance_id || !canRestartRuntime(current)) {
       updateAction(runtime.runtime_id, { busy: false, error: "This runtime changed. Check its refreshed status before restarting." });
       await refresh();
       return;

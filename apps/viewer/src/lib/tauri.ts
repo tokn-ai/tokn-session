@@ -154,7 +154,7 @@ export async function initializeLocalViewer(): Promise<void> {
   await invokeHost<void>("initialize_local_viewer");
 }
 
-/** Runtime ownership belongs to this desktop viewer, not the selected machine. */
+/** Viewer services describe this device, including its daemon reader and Desktop hosting. */
 async function viewerRuntimeCommand<T>(command: string, payload?: Record<string, unknown>): Promise<T> {
   if (!viewerCapabilities().runtime_management) throw new Error("Runtime management is available in the desktop app.");
   return invokeHost<T>(command, payload);

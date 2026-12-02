@@ -9,6 +9,10 @@ impl ViewerService {
     vec![self.relay.runtime_info()]
   }
 
+  pub(crate) fn session_workers(&self) -> Vec<RuntimeInfo> {
+    self.sessions.managed.list_workers(self.runtime_owner)
+  }
+
   pub async fn restart_runtime(&self, request: RuntimeRestartRequest) -> Result<(), String> {
     if self.session_scope.is_some() {
       return Err("Runtime management is unavailable in a session share".into());
@@ -25,6 +29,16 @@ impl ViewerService {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn reader_inventory_identifies_its_owning_host() {
+    use crate::runtimes::RuntimeOwnership;
+    let directory = tempfile::tempdir().unwrap();
+    let standalone = ViewerService::native(directory.path().join("standalone.sqlite")).unwrap();
+    let daemon = ViewerService::native_daemon(directory.path().join("daemon.sqlite"), None).unwrap();
+    assert_eq!(standalone.list_runtimes().await[0].ownership, RuntimeOwnership::Viewer);
+    assert_eq!(daemon.list_runtimes().await[0].ownership, RuntimeOwnership::Daemon);
+  }
 
   #[tokio::test]
   async fn external_reader_cannot_restart_a_local_pi_worker() {

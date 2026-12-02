@@ -30,7 +30,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - The CLI binary is `tokn-session`.
 - Commands are top-level. Do not reintroduce a `sessions` namespace.
 - Historical sources today are `pi`, `codex`, `opencode`, `zcode`, `qoder`, `grok`, `workbuddy`, and `dsh`.
-- Current implemented commands are `list`, `show`, `resume`, `steer`, `edit`, `create`, `append`, `tools`, and `runtime`.
+- Current implemented commands are `list`, `show`, `resume`, `steer`, `edit`, `create`, `append`, `tools`, `runtime`, and `daemon`.
 - `attach` is a future CLI command.
 - Provider-native events are normalized for display first; exact round-trip preservation is not a current goal.
 - Unknown events should stay visible enough to discover new provider shapes.
@@ -62,8 +62,9 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/hub-remote`: native direct-to-Hub client, remembered identities, requests, and live events.
 - `crates/storage`: shared native paths, bounded private configuration files, and conservative offline bundle migration.
 - `crates/viewer-core`: shared viewer domain, index scheduler, snapshot/follow readers, and Relay supervision.
+- `crates/daemon`: per-user native runtime owner, private daemon client, Desktop review channel, and independently authenticated hosted listener.
 - `crates/viewer-api`: HTTP/SSE adapter and optional static web UI host for browser clients.
-- `apps/viewer`: shared React UI; local desktop uses viewer-core, remote app/browser clients reach the host through encrypted Hub tunnels.
+- `apps/viewer`: shared React UI; local desktop connects to the daemon, remote app/browser clients reach the host through encrypted Hub tunnels.
 - `apps/apell` and `crates/apell-client`: Apell package entry and portable Rust guest, sharing the viewer and Hub core with desktop; iOS/Android run this applet.
 - `vendor/`: source-of-truth checkouts for upstream projects. Do not edit vendored code unless explicitly asked.
 - `deploy/`: generic deployment scripts and configuration examples only. Keep actual host names, public domains/IPs, rendered configurations, secrets and rollout/backup records outside this repository; use placeholders in tracked examples.

@@ -365,8 +365,45 @@ impl RpcRuntimeManager {
       })
   }
 
+  pub(crate) fn instance_status(&self, instance_id: &str) -> Option<serde_json::Value> {
+    let (runtime, bindings, snapshot) = self.0.runtimes.instance_state(instance_id)?;
+    let sessions: Vec<_> = bindings
+      .into_iter()
+      .map(|binding| {
+        let id = &binding.target.session_id;
+        let state = snapshot
+          .as_ref()
+          .and_then(|s| s.states.iter().find(|state| &state.session_id == id));
+        let pending = snapshot.as_ref().map(|s| {
+          s.pending_interactions
+            .iter()
+            .filter(|request| &request.session_id == id)
+            .map(|request| {
+              serde_json::json!({
+                "interaction_id": request.interaction_id, "kind": request.kind, "title": request.title,
+              })
+            })
+            .collect::<Vec<_>>()
+        });
+        serde_json::json!({"session_id": id, "state": state, "pending_interactions": pending})
+      })
+      .collect();
+    Some(serde_json::json!({"runtime": runtime, "sessions": sessions}))
+  }
+
   pub(crate) fn binding(&self, key: &str) -> Option<RpcSessionBinding> {
     self.0.runtimes.binding(key).map(Into::into)
+  }
+  pub(crate) fn native_bindings(&self, provider: Provider, id: &str) -> Result<Vec<RpcSessionBinding>, String> {
+    Ok(
+      self
+        .0
+        .runtimes
+        .native_bindings(provider, id)?
+        .into_iter()
+        .map(Into::into)
+        .collect(),
+    )
   }
 
   /// Called only with a historical identity verified by the host.

@@ -104,6 +104,7 @@ struct State {
 }
 
 pub struct ViewerRelay {
+  owner: crate::runtimes::RuntimeOwnership,
   index: Option<Arc<tokn_session_index::SessionIndex>>,
   pub(crate) index_wakes: broadcast::Sender<(ViewerProvider, PathBuf)>,
   pub configure_lock: tokio::sync::Mutex<()>,
@@ -121,7 +122,15 @@ impl ViewerRelay {
   }
 
   pub(crate) fn with_index(index: Option<Arc<tokn_session_index::SessionIndex>>) -> Arc<Self> {
+    Self::with_host(index, crate::runtimes::RuntimeOwnership::Viewer)
+  }
+
+  pub(crate) fn with_host(
+    index: Option<Arc<tokn_session_index::SessionIndex>>,
+    owner: crate::runtimes::RuntimeOwnership,
+  ) -> Arc<Self> {
     Arc::new(Self {
+      owner,
       index,
       index_wakes: broadcast::channel(256).0,
       configure_lock: tokio::sync::Mutex::new(()),

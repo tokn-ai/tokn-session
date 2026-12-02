@@ -764,6 +764,19 @@ async fn strict_steering_uses_native_turn_identity_and_revision_fence() {
     ),
   );
   assert_eq!(fenced.await.unwrap().unwrap_err().kind, ErrorKind::Conflict);
+  let mismatched = execute(
+    &adapter,
+    request(
+      &adapter,
+      "mismatched",
+      Some("thread-one"),
+      message("adjust", DeliveryMode::Steer),
+    ),
+  );
+  let native = peer.next().await;
+  assert_eq!(native["params"]["expectedTurnId"], "turn-one");
+  peer.answer(&native, json!({"turnId":"another-turn"})).await;
+  assert_eq!(mismatched.await.unwrap().unwrap_err().kind, ErrorKind::Uncertain);
   adapter.close().await.unwrap();
 }
 

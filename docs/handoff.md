@@ -218,8 +218,11 @@ with explicit provider identity; the Pi lease namespace is preserved.
 Settings → Agent runtimes manages selected-machine Codex/Pi/OpenCode/ZCode/Qoder/Grok Build/DSH
 RPC profiles and real managed/attached adapters through the shared Rust registry.
 It also inventories live Pi workers, with exact-instance restart. Local
-`tokn-session runtime` connects to the same desktop service over a private
-loopback listener that remains available with hosting off.
+`tokn-session runtime` and Desktop connect to the same per-user Rust daemon.
+Either client can start it on demand. It owns the agent connections, local reader,
+live state and pending requests across client exit. `runtime status <instance-id>`
+inspects an exact runtime after reconnect. `tokn-session daemon stop` drains the
+host, reaps managed agents and detaches external connections.
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads
 redact environment/credential values. Explicit lifecycle actions use instance
 fences, cross-process profile leases, cancellation-safe receipts, and awaited
@@ -266,9 +269,9 @@ streams coexist with retained legacy contracts. Viewer live requests and native
 running state cover OpenCode and DSH. Timed DSH questions claim native waits and
 retain their deadlines. Pi admission preserves started/queued/handled results;
 legacy success proves acceptance only. Codex durable image references remain
-visible in history. The local desktop's owned Codex app-server can request a
-native one-time `humanCommand` decision. The dialog and its live response stay
-in the desktop host, separate from generic interaction APIs. Source cursors restage
+visible in history. A daemon-owned Codex app-server can request a
+one-time `humanCommand` decision from the focused native Desktop dialog over a
+dedicated peer-verified channel. The daemon declines if the reviewer is unavailable. Source cursors restage
 changed projections once. See [compatibility details](upstream-compatibility.md)
 for affected crates, native evidence, and remaining optional features.
 Private JSON reads reopen a concurrently replaced inode through the same strict
@@ -444,7 +447,7 @@ survive live status refreshes; delayed requests stay bound to their original
 machine. Hosting/pairing secrets load only through the existing explicit setup.
 See [settings ownership](viewer-settings.md) for persistence and capabilities.
 
-The local desktop can register existing project folders and start viewer-owned
+The local desktop can register existing project folders and start daemon-owned
 Pi RPC sessions with a first prompt. Migration 10 stores canonical launch
 folders separately from inferred project groups, including empty projects and
 distinct worktrees sharing one group. Migration 11 adds managed-session admission;
@@ -462,7 +465,7 @@ inherited `SSL_CERT_FILE` when `NODE_EXTRA_CA_CERTS` is unset.
 Fully settled Pi workers exit after five idle minutes, with a fresh native-state
 check and coordinated prompt admission. Send verifies the saved session before
 delivery and coalesces concurrent starts; old prompts are never replayed.
-Viewer shutdown stops its owned workers and prevents further starts.
+Daemon shutdown closes admission and stops its owned workers. Viewer exit disconnects its client.
 See [viewer projects](viewer-projects.md) for scope, settings, storage, and limits.
 
 Project discovery reads Git metadata only in the recorded working folder.
@@ -755,8 +758,9 @@ clients refresh status every 15 seconds and on focus. It reuses `~/.tokn/session
 remote-input settings, Start/Stop, status events, and an on-demand pairing
 reference/QR/URI/current-code display. Secrets stay in the local command response
 and are cleared from display when hidden. A token-protected ephemeral loopback
-API shares the existing LocalViewer service/events; it does not persist its port
-or install a daemon. App exit stops hosting before stopping local readers.
+API uses the daemon’s hosted router and shares its service and events. The Desktop
+connector keeps its scoped endpoint in memory. App exit stops hosting and leaves
+the local daemon running.
 Shared `host_setup` prepares CLI/app profiles; connector ownership locks prevent
 updated processes from competing. The app also probes the saved Hub's secure
 route for older online connectors before modifying configuration, and refuses
@@ -825,7 +829,7 @@ resource details, inspection and lease renewal. Encrypted tunnel tests cover for
 
 ## Viewer core and remote API
 
-Desktop Local calls shared Rust `crates/viewer-core` directly through Tauri.
+Desktop Local sends Tauri commands to the per-user daemon, which owns `viewer-core` and streams events back.
 The desktop app starts in Machines on a new installation, with This machine and
 remembered remote machines. It reopens the last successful Local or Hub selection;
 opening a different Hub only browses its saved machines. Navigation preferences
@@ -1926,8 +1930,10 @@ Unknown events preserve raw provider-native payloads when available and pretty r
 
 `resume` opens a terminal session picker or opens a transcript directly when
 given a session ID or path. Each normalized event has an expandable row.
-The standalone `steer` and `edit` commands share the terminal's direct Rust
-adapter controls. Steer connects to the configured Codex App Server endpoint,
+The standalone `steer` and `edit` commands share the terminal's Rust controls.
+An existing daemon binding keeps the native agent and any replacement turn in
+the daemon. With an explicit native route or an unbound standalone session,
+Steer connects to the configured Codex App Server endpoint,
 verifies the saved thread and fences the write to its active turn. Edit owns a
 ZCode app-server for the verified session and uses the native latest-message
 command with workspace preservation and native history fences. The CLI holds

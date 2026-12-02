@@ -5,21 +5,24 @@ Each host retains this API on loopback and connects outward to the Hub.
 Clients use [encrypted machine access](hub-e2ee.md), with decryption on the
 viewing device.
 
-The same frontend runs in Tauri or a browser. Desktop calls `viewer-core`
-directly through Tauri commands. In browser mode, the Rust `viewer-api` hosts
-the compiled frontend and exposes the HTTP/SSE adapter over the same origin.
+The same frontend runs in Desktop and in a browser. Desktop forwards local Tauri
+commands to the per-user daemon and subscribes to its private event stream.
+The daemon also serves Desktop's optional Hub connector through a separately
+authenticated hosted router. The standalone `tokn-viewer-api` binary can host
+a browser frontend and its HTTP/SSE API independently.
 
 ```text
-Desktop UI → Tauri commands/events ─┐
-                                  ├→ viewer-core → shared source readers
-Browser → viewer-api (HTTP/SSE) ───┘
+Desktop → Tauri           → private daemon API ─┐
+CLI runtime commands      → private daemon API ─┼→ daemon-owned viewer-core
+Desktop's Hub connector   → hosted HTTP/SSE ────┘
+Browser → standalone viewer-api → viewer-core
 ```
 
 `viewer-core` owns index queries, semantic session updates, history, paging,
 trajectories, native Inspector detail, live input, and the indexer. Indexed
 Automatic and Local modes share authoritative readers and native file watches;
 conversations load on demand. One indexer holds the database lease, while other
-API/desktop processes follow its durable index. Polling recovers missed source
+API or daemon processes follow its durable index. Polling recovers missed source
 notifications. Relay retains standalone normalization/feed transports and the
 managed child for unindexed embeddings. See [session update delivery](viewer-session-updates.md)
 for levels, frontend caches, revisions, and remaining serialization costs.

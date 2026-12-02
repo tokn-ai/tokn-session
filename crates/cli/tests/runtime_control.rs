@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::{
   io::{BufRead, BufReader, Read, Write},
   net::{Ipv4Addr, TcpListener, TcpStream},
@@ -9,26 +12,31 @@ use std::{
   thread,
   time::{Duration, Instant},
 };
-use tokn_session_storage::{SessionPaths, runtime_control::RuntimeControlRegistration};
+use tokn_session_storage::{
+  SessionPaths,
+  runtime_control::{RuntimeControlOwner, read_from},
+};
 
 #[test]
-fn runtime_commands_use_the_desktop_inventory_and_fence_actions() {
+fn runtime_commands_use_the_daemon_inventory_and_fence_actions() {
   let home = tempfile::tempdir().unwrap();
   let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
   listener.set_nonblocking(true).unwrap();
   let token = "d".repeat(43);
-  let _registration = RuntimeControlRegistration::publish(
-    &SessionPaths::from_home(home.path()),
-    listener.local_addr().unwrap().port(),
-    token.clone(),
-  )
-  .unwrap();
+  let _registration = RuntimeControlOwner::acquire(&SessionPaths::from_home(home.path()))
+    .unwrap()
+    .publish(listener.local_addr().unwrap().port(), token.clone())
+    .unwrap();
 
   let host = thread::spawn(move || {
     let mut mutations = Vec::new();
-    for _ in 0..17 {
+    let mut handled = 0;
+    while handled < 17 {
       let mut stream = accept(&listener);
-      let (command, payload) = read_request(&stream, &token);
+      let Some((command, payload)) = read_request(&mut stream, &token) else {
+        continue;
+      };
+      handled += 1;
       let response = match command.as_str() {
         "get_rpc_runtime_profiles" => profiles(),
         "list_rpc_runtimes" => inventory(),
@@ -111,13 +119,58 @@ fn runtime_commands_use_the_desktop_inventory_and_fence_actions() {
 }
 
 #[test]
-fn help_works_without_desktop_and_commands_do_not_create_runtime_storage() {
+fn concurrent_clients_bootstrap_one_daemon_and_explicit_shutdown_retires_it() {
   let home = tempfile::tempdir().unwrap();
+  let paths = SessionPaths::from_home(home.path());
   assert!(stdout(run(home.path(), &["--help"])).contains("runtime stop|detach|restart <instance-id>"));
-  let failure = run(home.path(), &["list"]);
-  assert!(!failure.status.success());
-  assert!(String::from_utf8(failure.stderr).unwrap().contains("Open Tokn Desktop"));
-  assert!(!SessionPaths::from_home(home.path()).viewer_dir().exists());
+  assert!(!paths.viewer_dir().exists());
+
+  // Simulate a crash leaving a valid registration with an unreachable port.
+  let stale = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let stale_token = "s".repeat(43);
+  let stale_path = paths.viewer_dir().join("daemon-control.json");
+  tokn_session_storage::update_private_json(&stale_path, 1024, |_: Option<Value>| {
+    Ok(json!({
+      "version": 2, "port": stale.local_addr().unwrap().port(), "token": stale_token, "pid": std::process::id(),
+    }))
+  })
+  .unwrap();
+  drop(stale);
+  struct Cleanup<'a>(&'a Path);
+  impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+      let _ = daemon_stop(self.0);
+    }
+  }
+  let _cleanup = Cleanup(home.path());
+  thread::scope(|scope| {
+    let first = scope.spawn(|| stdout(run(home.path(), &["list", "--json"])));
+    let second = scope.spawn(|| stdout(run(home.path(), &["list", "--json"])));
+    assert_eq!(first.join().unwrap(), second.join().unwrap());
+  });
+  let endpoint = read_from(&paths).unwrap().unwrap();
+  assert_ne!(endpoint.token, stale_token);
+  assert!(RuntimeControlOwner::acquire(&paths).is_err());
+  assert!(
+    !Command::new(env!("CARGO_BIN_EXE_tokn-session"))
+      .arg("daemon")
+      .env("HOME", home.path())
+      .output()
+      .unwrap()
+      .status
+      .success()
+  );
+  assert!(daemon_stop(home.path()).status.success());
+  assert!(read_from(&paths).unwrap().is_none());
+  assert!(RuntimeControlOwner::acquire(&paths).is_ok());
+}
+
+fn daemon_stop(home: &Path) -> Output {
+  Command::new(env!("CARGO_BIN_EXE_tokn-session"))
+    .args(["daemon", "stop"])
+    .env("HOME", home)
+    .output()
+    .unwrap()
 }
 
 fn run(home: &Path, args: &[&str]) -> Output {
@@ -158,10 +211,37 @@ fn accept(listener: &TcpListener) -> TcpStream {
   }
 }
 
-fn read_request(stream: &TcpStream, token: &str) -> (String, Value) {
-  let mut request = BufReader::new(stream);
+fn read_request(stream: &mut TcpStream, token: &str) -> Option<(String, Value)> {
+  let mut request = BufReader::new(&*stream);
   let mut line = String::new();
-  request.read_line(&mut line).unwrap();
+  if request.read_line(&mut line).unwrap() == 0 {
+    return None;
+  }
+  if let Some(challenge) = line
+    .trim()
+    .strip_prefix("GET /daemon/ready/")
+    .and_then(|path| path.strip_suffix(" HTTP/1.1"))
+  {
+    let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).unwrap();
+    mac.update(b"tokn-session-daemon/ready/v1:");
+    mac.update(challenge.as_bytes());
+    let proof = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    loop {
+      line.clear();
+      assert_ne!(request.read_line(&mut line).unwrap(), 0);
+      if line.trim().is_empty() {
+        break;
+      }
+      assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+    }
+    write!(
+      stream,
+      "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{proof}",
+      proof.len()
+    )
+    .unwrap();
+    return read_request(stream, token);
+  }
   let command = line
     .trim()
     .strip_prefix("POST /api/v1/")
@@ -188,7 +268,7 @@ fn read_request(stream: &TcpStream, token: &str) -> (String, Value) {
   assert!(authorized);
   let mut bytes = vec![0; length.unwrap()];
   request.read_exact(&mut bytes).unwrap();
-  (command, serde_json::from_slice(&bytes).unwrap())
+  Some((command, serde_json::from_slice(&bytes).unwrap()))
 }
 
 fn profiles() -> Value {

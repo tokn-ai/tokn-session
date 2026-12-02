@@ -96,6 +96,14 @@ impl CodexPeer {
                     "model":request["params"]["model"], "modelProvider":"test"
                   }}),
                   "turn/start" => {active.store(true,Ordering::Relaxed);json!({"turn":{"id":"test-turn","status":"inProgress","items":[]}})},
+                  "thread/turns/list" => json!({"data": if active.load(Ordering::Relaxed) {
+                    vec![json!({"id":"test-turn","status":"inProgress","items":[]})]
+                  } else { vec![] }, "nextCursor":null}),
+                  "turn/steer" => {
+                    assert!(active.load(Ordering::Relaxed));
+                    assert_eq!(request["params"]["expectedTurnId"], "test-turn");
+                    json!({"turnId":"test-turn"})
+                  }
                   other => panic!("unexpected native method: {other}"),
                 };
                 if socket.send(tokio_tungstenite::tungstenite::Message::Text(

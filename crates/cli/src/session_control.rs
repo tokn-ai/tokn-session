@@ -29,18 +29,12 @@ impl ControlOptions {
     Ok(Self { endpoint, executor })
   }
 
-  fn codex_endpoint(&self) -> Result<String, String> {
-    self
-      .endpoint
-      .clone()
-      .or_else(|| {
-        std::env::var("TOKN_SESSION_CODEX_ENDPOINT")
-          .ok()
-          .filter(|endpoint| !endpoint.trim().is_empty())
-      })
-      .ok_or_else(|| {
-        "Steering requires a running Codex App Server. Set --endpoint or TOKN_SESSION_CODEX_ENDPOINT.".into()
-      })
+  fn codex_endpoint(&self) -> Option<String> {
+    self.endpoint.clone().or_else(|| {
+      std::env::var("TOKN_SESSION_CODEX_ENDPOINT")
+        .ok()
+        .filter(|endpoint| !endpoint.trim().is_empty())
+    })
   }
 }
 
@@ -126,9 +120,37 @@ pub(crate) fn submit(
     .map_err(|error| error.to_string())?;
   let request_id = Uuid::new_v4();
   runtime.block_on(async {
+    // An explicit native route always wins. Otherwise an existing daemon can
+    // deliver to its exact binding without launching or resuming anything.
+    let endpoint = if source == Source::Codex { options.codex_endpoint() } else { None };
+    if endpoint.is_none() && options.executor.is_none()
+      && let Some(client) = tokn_session_daemon::discover().await?
+    {
+      let action = match &target {
+        ControlTarget::ActiveTurn => serde_json::json!({"type":"steer"}),
+        ControlTarget::LastMessage(id) => serde_json::json!({"type":"edit", "expected_message_id":id}),
+      };
+      let path = std::path::absolute(&session.path).map_err(|error| error.to_string())?;
+      let result: Option<String> = client
+        .call(
+          "submit_bound_input",
+          serde_json::json!({"request": {
+            "provider": source.as_str(),
+            "session_id": session.id,
+            "source_path": path,
+            "request_id": request_id.to_string(),
+            "text": text,
+            "action": action,
+          }}),
+        )
+        .await?;
+      if let Some(receipt) = result {
+        return Ok(receipt);
+      }
+    }
     match target {
       ControlTarget::ActiveTurn => {
-        let endpoint = options.codex_endpoint()?;
+        let endpoint = endpoint.ok_or("This Codex session has no daemon binding. Set --endpoint or TOKN_SESSION_CODEX_ENDPOINT for a running App Server.")?;
         codex::steer(session, request_id, &endpoint, text).await
       }
       ControlTarget::LastMessage(expected_message_id) => {

@@ -11,6 +11,9 @@ pub struct Cli {
 
 #[derive(Debug)]
 pub enum Command {
+  Daemon {
+    stop: bool,
+  },
   Runtime(crate::runtime::RuntimeCommand),
   Tools(crate::tools::ToolCommand),
   Help,
@@ -79,6 +82,17 @@ pub fn parse(args: Vec<String>) -> Result<Cli, String> {
   };
   let options = match command.as_str() {
     "--help" | "-h" | "help" => return Ok(Cli { command: Command::Help }),
+    "daemon" => {
+      let stop = match args {
+        [] => false,
+        [action] if action == "stop" => true,
+        [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => return Ok(Cli { command: Command::Help }),
+        _ => return Err("usage: tokn-session daemon [stop]".into()),
+      };
+      return Ok(Cli {
+        command: Command::Daemon { stop },
+      });
+    }
     "runtime" => {
       return Ok(Cli {
         command: Command::Runtime(crate::runtime::RuntimeCommand::parse(args)?),
@@ -380,7 +394,9 @@ pub fn help() -> String {
   tokn-session show [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--format pretty|jsonl] [--scope self|tree] [--session-dir <dir>] <session-id-or-path>
   tokn-session tools list [--json]
   tokn-session tools install|update|remove <tool>
+  tokn-session daemon [stop]
   tokn-session runtime list [--json]
+  tokn-session runtime status <instance-id>
   tokn-session runtime start|connect <profile-id-or-name>
   tokn-session runtime stop|detach|restart <instance-id>
   tokn-session resume [--source pi|codex|opencode|zcode|qoder|grok|workbuddy|dsh] [--session-dir <dir>] [--endpoint <codex-endpoint>|--executor <zcode-executable>] [session-id-or-path]

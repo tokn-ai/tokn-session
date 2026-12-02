@@ -31,7 +31,6 @@ axum = "0.8"
 base64 = "0.22"
 dirs.workspace = true
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-tokn-viewer-api = { path = "../../../crates/viewer-api" }
 rand = "0.8"
 tauri-plugin-opener = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -41,6 +40,10 @@ tokn-session-hub = { path = "../../../crates/hub" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+reqwest = { version = "0.12", default-features = false }
+tokn-session-daemon = { path = "../../../crates/daemon" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

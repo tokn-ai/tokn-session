@@ -1,24 +1,19 @@
-use reqwest::{
-  Client, StatusCode,
-  header::{AUTHORIZATION, HeaderMap, HeaderValue},
-  redirect::Policy,
-};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
-use tokn_session_storage::runtime_control::{self, RuntimeControlEndpoint};
+use tokn_session_daemon::DaemonClient;
 use uuid::Uuid;
 
 const USAGE: &str = "usage:
   tokn-session runtime list [--json]
+  tokn-session runtime status <instance-id>
   tokn-session runtime start|connect <profile-id-or-name>
   tokn-session runtime stop|detach|restart <instance-id>";
-const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum RuntimeCommand {
   Help,
   List { json: bool },
+  Status { instance: String },
   Open { mode: RuntimeMode, profile: String },
   Close { mode: RuntimeMode, instance: String },
   Restart { instance: String },
@@ -64,7 +59,7 @@ impl RuntimeCommand {
       [action, flag]
         if matches!(
           action.as_str(),
-          "list" | "start" | "connect" | "stop" | "detach" | "restart"
+          "list" | "status" | "start" | "connect" | "stop" | "detach" | "restart"
         ) && matches!(flag.as_str(), "--help" | "-h") =>
       {
         Ok(Self::Help)
@@ -78,6 +73,7 @@ impl RuntimeCommand {
   fn parse_action(action: &str, target: &str) -> Result<Self, String> {
     let target = target.to_owned();
     match action {
+      "status" => Ok(Self::Status { instance: target }),
       "start" => Ok(Self::Open {
         mode: RuntimeMode::Managed,
         profile: target,
@@ -104,15 +100,14 @@ impl RuntimeCommand {
       println!("{USAGE}");
       return Ok(());
     }
-    let endpoint = runtime_control::read()?.ok_or("Open Tokn Desktop to manage runtimes from the CLI")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()
       .map_err(|e| e.to_string())?;
-    runtime.block_on(async move { self.run_with(&RuntimeClient::new(endpoint)?).await })
+    runtime.block_on(async move { self.run_with(&tokn_session_daemon::ensure().await?).await })
   }
 
-  async fn run_with(self, client: &RuntimeClient) -> Result<(), String> {
+  async fn run_with(self, client: &DaemonClient) -> Result<(), String> {
     match self {
       Self::Help => unreachable!(),
       Self::List { json: as_json } => {
@@ -127,11 +122,18 @@ impl RuntimeCommand {
               .map_err(|_| "Could not render runtime inventory")?
           );
         } else {
-          let profiles = serde_json::from_value(profiles).map_err(|_| "Invalid runtime profiles from Tokn Desktop")?;
+          let profiles =
+            serde_json::from_value(profiles).map_err(|_| "Invalid runtime profiles from the Tokn daemon")?;
           let inventory =
-            serde_json::from_value(inventory).map_err(|_| "Invalid runtime inventory from Tokn Desktop")?;
+            serde_json::from_value(inventory).map_err(|_| "Invalid runtime inventory from the Tokn daemon")?;
           print_inventory(profiles, inventory);
         }
+      }
+      Self::Status { instance } => {
+        let status = client
+          .invoke("get_runtime_instance_status", json!({"instance_id": instance}))
+          .await?;
+        println!("{}", serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?);
       }
       Self::Open { mode, profile } => {
         let profiles: Profiles = client.call("get_rpc_runtime_profiles", json!({})).await?;
@@ -187,7 +189,7 @@ impl RuntimeCommand {
           )
           .await?;
         if !response.closed {
-          return Err("Tokn Desktop did not close the runtime".into());
+          return Err("the Tokn daemon did not close the runtime".into());
         }
         let result = if mode == RuntimeMode::Managed {
           "Stopped"
@@ -225,74 +227,6 @@ impl RuntimeCommand {
       }
     }
     Ok(())
-  }
-}
-
-struct RuntimeClient {
-  client: Client,
-  port: u16,
-}
-
-impl RuntimeClient {
-  fn new(endpoint: RuntimeControlEndpoint) -> Result<Self, String> {
-    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", endpoint.token))
-      .map_err(|_| "Invalid token in Tokn Desktop's local runtime record")?;
-    authorization.set_sensitive(true);
-    let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, authorization);
-    let client = Client::builder()
-      .no_proxy()
-      .redirect(Policy::none())
-      .connect_timeout(Duration::from_secs(2))
-      .timeout(Duration::from_secs(60))
-      .default_headers(headers)
-      .build()
-      .map_err(|_| "Could not initialize the Tokn Desktop runtime client")?;
-    Ok(Self {
-      client,
-      port: endpoint.port,
-    })
-  }
-
-  async fn call<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, String> {
-    let mut response = self
-      .client
-      .post(format!("http://127.0.0.1:{}/api/v1/{command}", self.port))
-      .json(&payload)
-      .send()
-      .await
-      .map_err(transport_error)?;
-    let status = response.status();
-    if status == StatusCode::UNAUTHORIZED {
-      return Err("Tokn Desktop's runtime connection changed. Run the command again".into());
-    }
-    if status.is_redirection() {
-      return Err("Unexpected redirect from Tokn Desktop's runtime connection".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-      if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-        return Err("Tokn Desktop returned an oversized runtime response".into());
-      }
-      bytes.extend_from_slice(&chunk);
-    }
-    if status.is_success() {
-      serde_json::from_slice(&bytes).map_err(|_| "Invalid runtime response from Tokn Desktop".into())
-    } else {
-      Err(
-        serde_json::from_slice::<ErrorResponse>(&bytes)
-          .map(|response| response.error)
-          .unwrap_or_else(|_| format!("Tokn Desktop rejected the runtime request ({status})")),
-      )
-    }
-  }
-}
-
-fn transport_error(error: reqwest::Error) -> String {
-  if error.is_connect() {
-    "Could not reach Tokn Desktop's runtime connection. Open Tokn Desktop and try again".into()
-  } else {
-    "Could not read the runtime response. Check `tokn-session runtime list` before retrying a change".into()
   }
 }
 
@@ -348,11 +282,6 @@ struct CloseResponse {
 #[derive(Deserialize)]
 struct RestartResponse {
   message: String,
-}
-
-#[derive(Deserialize)]
-struct ErrorResponse {
-  error: String,
 }
 
 fn select_profile<'a>(profiles: &'a [Profile], selector: &str) -> Result<&'a Profile, String> {

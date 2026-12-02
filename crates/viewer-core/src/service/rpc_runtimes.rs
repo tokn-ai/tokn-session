@@ -47,9 +47,34 @@ impl ViewerService {
   pub async fn list_rpc_runtimes(&self) -> Result<RpcRuntimeInventory, String> {
     self.check_managed_workspace()?;
     let mut inventory = self.sessions.runtimes.inventory();
-    inventory.session_workers = self.sessions.managed.list_workers();
+    inventory.session_workers = self.session_workers();
     Ok(inventory)
   }
+  /// Local inspection targets the exact live instance, including session-scoped Pi workers.
+  pub fn runtime_instance_status(&self, instance_id: &str) -> Result<serde_json::Value, String> {
+    self.check_managed_workspace()?;
+    if let Some(status) = self.sessions.runtimes.instance_status(instance_id) {
+      return Ok(status);
+    }
+    let (worker, session) = self
+      .sessions
+      .managed
+      .worker_instance(instance_id, self.runtime_owner)
+      .ok_or("No runtime has that instance ID. Refresh the runtime inventory.")?;
+    let pending: Vec<_> = session
+      .pending_dialog
+      .into_iter()
+      .map(|dialog| {
+        serde_json::json!({
+          "interaction_id": dialog.dialog_id, "kind": dialog.kind, "title": dialog.title
+        })
+      })
+      .collect();
+    Ok(serde_json::json!({"runtime": worker, "sessions": [{
+      "session_id": session.session_id, "state": {"status": session.status}, "pending_interactions": pending
+    }]}))
+  }
+
   pub async fn start_rpc_runtime(&self, request: RpcStartRuntimeRequest) -> Result<RpcRuntimeInfo, String> {
     self.check_managed_workspace()?;
     self.sessions.runtimes.start(request).await

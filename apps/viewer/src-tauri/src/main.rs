@@ -3,6 +3,15 @@
 
 fn main() {
   #[cfg(desktop)]
-  tokn_session_viewer::relay_child::run_if_requested();
+  {
+    tokn_session_viewer::relay_child::run_if_requested();
+    if std::env::args_os().skip(1).eq(["daemon"]) {
+      if let Err(error) = tauri::async_runtime::block_on(tokn_session_daemon::serve_from_desktop()) {
+        eprintln!("Tokn daemon could not run: {error}");
+        std::process::exit(1);
+      }
+      return;
+    }
+  }
   tokn_session_viewer::run()
 }

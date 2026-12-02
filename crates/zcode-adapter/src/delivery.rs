@@ -99,6 +99,7 @@ impl Inner {
         "ZCode does not allow editing this user message in place",
       ));
     }
+    self.check_edit_ready(session_id).await?;
     let ack = self
       .native_command(
         session_id,

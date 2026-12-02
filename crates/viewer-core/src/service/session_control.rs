@@ -52,6 +52,9 @@ impl ViewerService {
     {
       return Err("Control DSH subagents through their parent session".into());
     }
+    if input.provider == ViewerProvider::ZCode && !input::zcode_is_directly_controllable(&header) {
+      return Err("Control ZCode subagents through their parent session".into());
+    }
     if input.provider == ViewerProvider::Codex
       && (header.parent_session_id.as_deref().is_some_and(|id| !id.is_empty())
         || header

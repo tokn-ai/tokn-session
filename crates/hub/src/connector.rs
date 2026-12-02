@@ -23,6 +23,14 @@ use tokn_hub_client_core::presence::{CONNECTOR_VERSION_HEADER, HUB_VERSION_HEADE
 use url::{Host, Url};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Desktop supplies a transport bound to the authenticated daemon instance.
+pub type ViewerDispatch = Arc<
+  dyn Fn(reqwest::Method, String, Vec<u8>) -> futures_util::future::BoxFuture<'static, Result<reqwest::Response, String>>
+    + Send
+    + Sync,
+>;
 
 #[path = "connector_secure.rs"]
 mod secure_transport;
@@ -41,6 +49,7 @@ pub struct ConnectorConfig {
   pub key_file: PathBuf,
   pub name: String,
   pub local_token: Option<String>,
+  pub viewer_dispatch: Option<ViewerDispatch>,
   pub allow_control: bool,
   pub insecure_loopback: bool,
   /// Explicit STUN discovery servers; relay fallback needs no third-party service.
@@ -237,10 +246,10 @@ pub async fn run(config: ConnectorConfig, shutdown: CancellationToken) -> Result
 pub async fn run_owned(
   config: ConnectorConfig,
   shutdown: CancellationToken,
-  lease: HostLease,
+  lease: impl std::borrow::Borrow<HostLease>,
   status: Option<StatusSink>,
 ) -> Result<(), String> {
-  if lease.key_file != config.key_file {
+  if lease.borrow().key_file != config.key_file {
     return Err("Host ownership does not match the connector identity".into());
   }
   let _lease = lease;
@@ -252,7 +261,7 @@ pub async fn run_owned(
     .redirect(reqwest::redirect::Policy::none())
     .retry(reqwest::retry::never())
     .connect_timeout(Duration::from_secs(5))
-    .read_timeout(Duration::from_secs(90))
+    .read_timeout(LOCAL_READ_TIMEOUT)
     .build()
     .map_err(|e| e.to_string())?;
   let direct = secure_transport::DirectManager::new(
@@ -500,6 +509,7 @@ mod tests {
       key_file: PathBuf::from("unused"),
       name: "Test host".into(),
       local_token: None,
+      viewer_dispatch: None,
       allow_control: false,
       insecure_loopback: false,
       ice_servers: Vec::new(),

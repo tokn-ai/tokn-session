@@ -17,6 +17,8 @@ fn steer_without_a_native_endpoint_leaves_the_rollout_unchanged() {
     .args(["steer", "--source", "codex", "--"])
     .arg(&rollout)
     .arg("-Literal\nUnicode 🌱")
+    .env("HOME", directory.path())
+    .env("USERPROFILE", directory.path())
     .env_remove("TOKN_SESSION_CODEX_ENDPOINT")
     .output()
     .unwrap();

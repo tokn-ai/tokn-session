@@ -15,6 +15,7 @@ pub mod models;
 pub mod projects;
 mod questions;
 pub mod relay;
+pub mod relay_settings;
 mod repository;
 pub mod rpc_profiles;
 pub mod rpc_runtime;

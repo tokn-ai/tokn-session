@@ -11,7 +11,7 @@ vi.mock("../components/ActionNotifications", () => ({ useActionNotification: () 
 let changed: () => void;
 const stop = vi.fn();
 const row: RuntimeInfo = { runtime_id: "pi:owned", instance_id: "owned:1", name: "Pi · Hello", kind: "pi",
-  execution_kind: "subprocess", ownership: "viewer", status: "idle", pid: 4321, started_at_ms: 1,
+  execution_kind: "subprocess", ownership: "daemon", status: "idle", pid: 4321, started_at_ms: 1,
   session_key: "saved", session_id: "session", project_id: "project", working_directory: "/project/aa", endpoint: null,
   detail: null, last_error: null, can_restart: true, restart_disabled_reason: null };
 function inventory(runtime = row): RuntimeInventory { return { version: 1, runtimes: [runtime] }; }

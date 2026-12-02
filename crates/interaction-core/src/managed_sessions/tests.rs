@@ -408,6 +408,10 @@ async fn restart_fences_instance_and_resumes_without_replaying_creation() {
   manager.create(request.clone(), project).await.unwrap();
   wait_status(&manager, &request.request_id, ManagedSessionStatus::Idle).await;
   let runtime = manager.list_live_runtimes().pop().unwrap();
+  let (live, session) = manager.live_instance(&runtime.instance_id).unwrap();
+  assert_eq!(live.runtime_id, runtime.runtime_id);
+  assert_eq!(session.request_id, request.request_id);
+  assert_eq!(session.status, ManagedSessionStatus::Idle);
   let restart = RuntimeRestartRequest {
     request_id: uuid::Uuid::new_v4().to_string(),
     runtime_id: runtime.runtime_id,
@@ -426,6 +430,7 @@ async fn restart_fences_instance_and_resumes_without_replaying_creation() {
   );
   std::fs::write(&history, saved_identity).unwrap();
   manager.restart_live_runtime(&restart).await.unwrap();
+  assert!(manager.live_instance(&restart.expected_instance_id).is_none());
   assert_eq!(driver.starts.load(Ordering::SeqCst), 2);
   assert_eq!(driver.prompts.lock().unwrap().len(), 1);
   assert!(
@@ -439,6 +444,7 @@ async fn restart_fences_instance_and_resumes_without_replaying_creation() {
   let reopened = test_manager(Some(path), &driver);
   assert!(reopened.list_live_runtimes().is_empty());
   let saved = reopened.list_runtimes().await.pop().unwrap();
+  assert!(reopened.live_instance(&saved.instance_id).is_none());
   assert_eq!(saved.runtime_id, restart.runtime_id);
   let request = RuntimeRestartRequest {
     request_id: uuid::Uuid::new_v4().to_string(),

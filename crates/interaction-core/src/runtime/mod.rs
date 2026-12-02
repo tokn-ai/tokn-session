@@ -821,6 +821,61 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .get(key)
       .cloned()
   }
+  /// The owner lease can outlive published history bindings during activation
+  /// or recovery. Only the complete absence of an owner permits independent control.
+  pub fn native_bindings(&self, provider: Provider, native_id: &str) -> Result<Vec<SessionBinding>, String> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(owner) = state.binding_owners.get(&format!("{provider:?}:{native_id}")) else {
+      return Ok(Vec::new());
+    };
+    let bindings: Vec<_> = state
+      .bindings
+      .values()
+      .filter(|binding| {
+        binding.target.runtime_id == owner.runtime_id
+          && binding.target.instance_id == owner.instance_id
+          && binding.target.session_id.as_deref() == Some(native_id)
+      })
+      .cloned()
+      .collect();
+    if bindings.is_empty() {
+      Err(
+        "This runtime still owns the session. Wait for activation or resolve runtime recovery before sending input."
+          .into(),
+      )
+    } else {
+      Ok(bindings)
+    }
+  }
+  /// Read one exact instance and its published bindings without activating native sessions.
+  pub fn instance_state(
+    &self,
+    instance_id: &str,
+  ) -> Option<(RuntimeInfo, Vec<SessionBinding>, Option<RuntimeSnapshot>)> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut info = state
+      .runtimes
+      .values()
+      .map(|record| &record.info)
+      .chain(state.quarantined.values().map(|record| &record.info))
+      .find(|info| info.instance_id == instance_id)?
+      .clone();
+    let bindings: Vec<_> = state
+      .bindings
+      .values()
+      .filter(|binding| binding.target.instance_id == instance_id && binding.target.runtime_id == info.runtime_id)
+      .cloned()
+      .collect();
+    info.session_count = bindings.len();
+    let snapshot = self.0.interactions.snapshot(&info.runtime_id).filter(|snapshot| {
+      snapshot.descriptor.instance_id == instance_id
+        && snapshot.connected
+        && !snapshot.recovery_required
+        && !snapshot.reattach_required
+        && info.status == "connected"
+    });
+    Some((info, bindings, snapshot))
+  }
   /// Host-verified callers only. A binding never comes from a client-supplied path.
   pub async fn bind(
     &self,

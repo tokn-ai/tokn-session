@@ -296,7 +296,7 @@ pub struct ManagedRuntimeInfo {
   pub restart_disabled_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeRestartRequest {
   pub request_id: String,

@@ -1,7 +1,9 @@
 # Shared session supervisor
 
-`interaction-core` owns live session orchestration. The viewer composes it for
-the desktop, direct HTTP client, and encrypted Hub clients through host traits. Historical readers and
+`interaction-core` owns live session orchestration. The per-user daemon composes it with `viewer-core`
+and the native adapters. Desktop and CLI clients can disconnect while runtimes,
+session bindings, callbacks and turn state stay with the daemon. A foreground
+`tokn-viewer-api` can also compose an independent host. Historical readers and
 timeline delivery remain separate. Opening a session, checking control
 availability, or reading an unbound session's model context never starts an
 agent, resumes a native session, or sends input.

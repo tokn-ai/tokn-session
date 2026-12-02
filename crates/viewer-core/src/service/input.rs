@@ -321,6 +321,69 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn bound_terminal_steering_requires_the_same_history_and_never_resumes_or_starts_a_turn() {
+    use crate::rpc_runtime::tests::CodexPeer;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rollout.jsonl");
+    let header: SessionHeader =
+      serde_json::from_value(json!({"id":"thread-one","cwd":root.path(),"path":path})).unwrap();
+    let row = json!({"type":"session_meta","payload":{"id":"thread-one","cwd":root.path()}});
+    std::fs::write(&path, format!("{row}\n")).unwrap();
+    let key = encode_session_key(&locator_for_header(ViewerProvider::Codex, &header)).unwrap();
+    let repository = Arc::new(HeaderRepository(Mutex::new(header)));
+    let service = ViewerService::new(repository.clone());
+    service.refresh_provider_catalog(ViewerProvider::Codex).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let control = |file: &Path| {
+      serde_json::from_value(json!({"provider":"codex","source_path":file,"session_id":"thread-one",
+      "action":{"type":"steer"},"text":"Redirect","request_id":id}))
+      .unwrap()
+    };
+    assert_eq!(service.submit_bound_input(control(&path)).await.unwrap(), None);
+    let peer = CodexPeer::start(false).await;
+    service.save_rpc_runtime_profile(serde_json::from_value(json!({
+      "expected_revision":0,"profile":{"name":"Local fixture","provider":"codex","mode":"attached","endpoint":peer.endpoint,"is_default":true}
+    })).unwrap()).await.unwrap();
+    let prompt =
+      serde_json::from_value(json!({"session_key":key,"request_id":uuid::Uuid::new_v4().to_string(),"text":"Begin"}))
+        .unwrap();
+    let started = service.submit_session_input(prompt).await.unwrap();
+    assert_eq!(started.status, InputDeliveryStatus::Accepted, "{}", started.message);
+    let copied = root.path().join("copy.jsonl");
+    std::fs::copy(&path, &copied).unwrap();
+    assert!(
+      service
+        .submit_bound_input(control(&copied))
+        .await
+        .unwrap_err()
+        .contains("different history")
+    );
+    repository.0.lock().unwrap().agent_path = Some("/root/child".into());
+    assert!(
+      service
+        .submit_bound_input(control(&path))
+        .await
+        .unwrap_err()
+        .contains("parent")
+    );
+    repository.0.lock().unwrap().agent_path = None;
+    let receipt = service.submit_bound_input(control(&path)).await.unwrap().unwrap();
+    assert!(receipt.contains("steering"));
+    assert_eq!(service.submit_bound_input(control(&path)).await.unwrap(), Some(receipt));
+    #[cfg(unix)]
+    {
+      let alias = root.path().join("alias.jsonl");
+      std::os::unix::fs::symlink(&path, &alias).unwrap();
+      assert!(service.submit_bound_input(control(&alias)).await.unwrap().is_some());
+    }
+    let methods = peer.methods();
+    for method in ["thread/resume", "turn/start", "turn/steer"] {
+      assert_eq!(methods.iter().filter(|call| *call == method).count(), 1, "{methods:?}");
+    }
+    service.shutdown_managed_sessions().await;
+  }
+
+  #[tokio::test]
   async fn dsh_subagent_origin_without_parent_cannot_gain_root_controls() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("session.jsonl");

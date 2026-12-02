@@ -375,7 +375,10 @@ async fn respond(
       .await?;
     let mut stream = response.bytes_stream();
     let mut total = 0usize;
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(crate::connector::LOCAL_READ_TIMEOUT, stream.next())
+      .await
+      .map_err(|_| "Local API response stream timed out")?
+    {
       let chunk = chunk.map_err(|_| "Local API response stream failed")?;
       total = total.saturating_add(chunk.len());
       if !live && total > 128 * 1024 * 1024 {

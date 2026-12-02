@@ -28,7 +28,8 @@ Copies without matching metadata show an unknown version.
 The default for new automatic launches follows the provider executable override,
 managed copy, bundled copy, then PATH order. Codex can also use the CLI
 inside ChatGPT on macOS. A saved runtime profile or explicit CLI executor can
-select a different launcher. The desktop inventory includes saved profile paths.
+select a different launcher. Desktop reads the daemon's inventory, including its saved profile paths, executable
+overrides, and PATH. The CLI lists tools in its own shell environment.
 Discovery reads local files without starting agents.
 
 **Install with Tokn** adds a separate copy even when an external or bundled

@@ -29,7 +29,7 @@ export function ViewerServicesSettings({ active, heading_id }: { active: boolean
         return <RuntimeRow key={runtime.runtime_id} runtime={runtime} restarting={action?.busy} restart_error={action?.error}
           on_restart={() => { void state.restart(runtime); }} />;
       })}
-      <p className="runtime-settings__footer">Viewer-owned services stop when you quit.</p>
+      <p className="runtime-settings__footer">Desktop hosting stops when you quit. The daemon keeps its session reader and agents running.</p>
     </>}
   </div>;
 }

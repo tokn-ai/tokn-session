@@ -150,7 +150,7 @@ pub struct RegisterProjectRequest {
   pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCreationError {
   pub message: String,
   pub may_have_started: bool,

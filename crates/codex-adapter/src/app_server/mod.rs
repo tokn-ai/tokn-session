@@ -738,7 +738,7 @@ impl CodexAdapter {
           ));
         }
         let input_items = mapping::input(input)?;
-        let (method, params) = if *delivery == DeliveryMode::Steer {
+        let (method, params, expected_turn) = if *delivery == DeliveryMode::Steer {
           let turn = self.active_turn(id).await?;
           if input
             .expected_revision
@@ -750,9 +750,10 @@ impl CodexAdapter {
           (
             "turn/steer",
             json!({"threadId":id,"expectedTurnId":turn,"input":input_items}),
+            Some(turn),
           )
         } else {
-          ("turn/start", json!({"threadId":id,"input":input_items}))
+          ("turn/start", json!({"threadId":id,"input":input_items}), None)
         };
         let value = self.inner.transport.rpc(method, params, true).await?;
         let turn_id = if *delivery == DeliveryMode::Steer {
@@ -764,6 +765,11 @@ impl CodexAdapter {
         .filter(|id| mapping::valid_id(id))
         .map(str::to_owned)
         .ok_or_else(|| InteractionError::uncertain("Codex may have accepted input, but returned no valid turn ID"))?;
+        if expected_turn.as_deref().is_some_and(|expected| expected != turn_id) {
+          return Err(InteractionError::uncertain(
+            "Codex acknowledged steering for a different turn",
+          ));
+        }
         Ok(Reply::Admission(InputReceipt {
           disposition: if *delivery == DeliveryMode::Steer {
             InputDisposition::Steered

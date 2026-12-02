@@ -154,8 +154,13 @@ pub fn bundled_tool_dir() -> Option<PathBuf> {
   }
   #[cfg(windows)]
   {
-    let tools = directory.join("tools");
-    (directory.join("tokn-session-viewer.exe").is_file() && tools.is_dir()).then_some(tools)
+    // Tauri's default current-user NSIS installer uses LOCALAPPDATA/productName.
+    let installed = dirs::data_local_dir().map(|base| base.join("Tokn Sessions"));
+    std::iter::once(directory.to_owned())
+      .chain(installed)
+      .filter(|root| root.join("tokn-session-viewer.exe").is_file())
+      .map(|root| root.join("tools"))
+      .find(|tools| tools.is_dir())
   }
   #[cfg(all(not(target_os = "macos"), not(windows)))]
   {

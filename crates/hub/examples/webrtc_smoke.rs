@@ -138,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     key_file,
     name: HOST_NAME.into(),
     local_token: None,
+    viewer_dispatch: None,
     allow_control: false,
     insecure_loopback: true,
     ice_servers: Vec::new(),

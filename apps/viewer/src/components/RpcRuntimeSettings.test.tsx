@@ -11,7 +11,7 @@ const runtime: RpcRuntimeInfo = { runtime_id: "runtime-a", instance_id: "instanc
   capabilities: { operations: { models: { supported: true, reason: null } }, atomic_model_on_send: false } };
 const worker: RuntimeInfo = {
   runtime_id: "pi:conversation", instance_id: "worker-a", name: "Pi session worker", kind: "pi", execution_kind: "subprocess",
-  ownership: "viewer", status: "running", pid: 4321, started_at_ms: null, session_key: "conversation-key", session_id: "conversation",
+  ownership: "daemon", status: "running", pid: 4321, started_at_ms: null, session_key: "conversation-key", session_id: "conversation",
   project_id: "project", working_directory: "/workspace/project", endpoint: null, detail: null, last_error: null,
   can_restart: true, restart_disabled_reason: null,
 };

@@ -48,11 +48,13 @@ mod project_discovery_tests;
 mod session_creation;
 mod session_creation_models;
 pub(crate) use session_creation::validate_creation_profile;
+mod bound_input;
 mod model_projection;
 mod notifications;
 mod question_display;
 mod question_input;
 mod rpc_questions;
+pub use bound_input::BoundInputRequest;
 mod rpc_runtimes;
 mod runtimes;
 mod session_control;
@@ -90,6 +92,7 @@ const TOOL_OUTPUT_TRUNCATION_MARKER: &str = "\n\u{2026} output truncated \u{2026
 
 #[derive(Clone)]
 pub struct ViewerService {
+  runtime_owner: crate::runtimes::RuntimeOwnership,
   pub relay: Arc<crate::relay::ViewerRelay>,
   pub(crate) indexer_lock: Option<crate::indexer::IndexerLock>,
   repository: Arc<dyn ViewerRepository>,
@@ -712,7 +715,15 @@ impl ViewerService {
   }
 
   pub fn native(index_path: impl AsRef<Path>) -> Result<Self, String> {
-    Self::native_with_optional_codex_human_command_reviewer(index_path.as_ref(), None)
+    Self::native_host(index_path.as_ref(), crate::runtimes::RuntimeOwnership::Viewer, None)
+  }
+
+  /// Create the service hosted by the independent per-user daemon.
+  pub fn native_daemon(
+    index_path: impl AsRef<Path>,
+    reviewer: Option<crate::CodexHumanCommandReviewer>,
+  ) -> Result<Self, String> {
+    Self::native_host(index_path.as_ref(), crate::runtimes::RuntimeOwnership::Daemon, reviewer)
   }
 
   /// Opt in to local host review of Codex commands requiring a human decision.
@@ -722,16 +733,21 @@ impl ViewerService {
     index_path: impl AsRef<Path>,
     reviewer: crate::CodexHumanCommandReviewer,
   ) -> Result<Self, String> {
-    Self::native_with_optional_codex_human_command_reviewer(index_path.as_ref(), Some(reviewer))
+    Self::native_host(
+      index_path.as_ref(),
+      crate::runtimes::RuntimeOwnership::Viewer,
+      Some(reviewer),
+    )
   }
 
-  fn native_with_optional_codex_human_command_reviewer(
+  fn native_host(
     index_path: &Path,
+    owner: crate::runtimes::RuntimeOwnership,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
   ) -> Result<Self, String> {
     let session_index =
       SessionIndex::open(index_path).map_err(|error| format!("failed to open the viewer session index: {error}"))?;
-    let mut service = Self::with_repository(Arc::new(NativeRepository::default()), Arc::new(session_index));
+    let mut service = Self::with_repository(Arc::new(NativeRepository::default()), Arc::new(session_index), owner);
     service.indexer_lock = Some(crate::indexer::IndexerLock::new(index_path)?);
     let image_root = index_path
       .parent()
@@ -761,15 +777,23 @@ impl ViewerService {
   #[cfg(test)]
   fn new(repository: Arc<dyn ViewerRepository>) -> Self {
     let session_index = SessionIndex::open_in_memory().expect("test session index should open");
-    Self::with_repository(repository, Arc::new(session_index))
+    Self::with_repository(
+      repository,
+      Arc::new(session_index),
+      crate::runtimes::RuntimeOwnership::Viewer,
+    )
   }
 
   #[cfg(test)]
   fn new_with_index(repository: Arc<dyn ViewerRepository>, session_index: Arc<SessionIndex>) -> Self {
-    Self::with_repository(repository, session_index)
+    Self::with_repository(repository, session_index, crate::runtimes::RuntimeOwnership::Viewer)
   }
 
-  fn with_repository(repository: Arc<dyn ViewerRepository>, session_index: Arc<SessionIndex>) -> Self {
+  fn with_repository(
+    repository: Arc<dyn ViewerRepository>,
+    session_index: Arc<SessionIndex>,
+    owner: crate::runtimes::RuntimeOwnership,
+  ) -> Self {
     // Capture the shared-index revision before the first IPC list request.
     // If another viewer commits after that list but before our first catalog
     // pass, the pass will detect the revision change and ask this UI to read
@@ -777,7 +801,8 @@ impl ViewerService {
     let observed_index_data_version = session_index.data_version().ok();
     let interactions = tokn_interaction_core::InteractionService::default();
     let service = Self {
-      relay: crate::relay::ViewerRelay::with_index(Some(session_index.clone())),
+      runtime_owner: owner,
+      relay: crate::relay::ViewerRelay::with_host(Some(session_index.clone()), owner),
       indexer_lock: None,
       repository,
       session_index,

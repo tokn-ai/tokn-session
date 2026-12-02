@@ -2,9 +2,10 @@
 use std::{future::Future, sync::Arc};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokn_viewer_core::{
-  CodexHumanCommandApproval as Approval, CodexHumanCommandDecision as Decision, CodexHumanCommandReviewer as Reviewer,
-};
+use tokio_util::sync::CancellationToken;
+use tokn_session_daemon::review::{DesktopListener, ReviewPrompt};
+use tokn_session_storage::SessionPaths;
+use tokn_viewer_core::CodexHumanCommandDecision as Decision;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -49,39 +50,67 @@ impl ReviewQueue {
   }
 }
 
-pub(super) fn reviewer(app: &AppHandle) -> Reviewer {
+/// The native dialog listener is independent of the webview command surface.
+pub(super) struct DesktopReview(CancellationToken);
+
+impl DesktopReview {
+  pub(super) fn close(&self) {
+    self.0.cancel();
+  }
+}
+
+impl Drop for DesktopReview {
+  fn drop(&mut self) {
+    self.close();
+  }
+}
+
+pub(super) fn listen(app: &AppHandle, paths: &SessionPaths) -> Result<DesktopReview, String> {
+  let runtime = tauri::async_runtime::handle();
+  let _entered = runtime.inner().enter();
+  let listener = DesktopListener::bind(paths)?;
+  let shutdown = CancellationToken::new();
+  let guard = DesktopReview(shutdown.clone());
   let app = app.clone();
   let queue = ReviewQueue::new();
-  Arc::new(move |approval| {
-    let app = app.clone();
-    let queue = queue.clone();
-    Box::pin(async move {
-      if approval.cancellation.is_cancelled() {
-        return Decision::Decline;
-      }
-      let Some(body) = review_text(&approval) else {
-        return Decision::Decline;
-      };
-      if available_main(&app).is_none() {
-        return Decision::Decline;
-      }
-      let mut cancellation = approval.cancellation.clone();
-      let Some(slot) = queue.acquire(cancellation.cancelled()).await else {
-        return Decision::Decline;
-      };
-      let Some(parent) = available_main(&app).filter(|window| window.is_focused().ok() == Some(true)) else {
-        return Decision::Decline;
-      };
-      let mut cancellation = approval.cancellation.clone();
-      let (reply, result) = oneshot::channel();
-      show(&app, parent, body, approval, slot, reply);
-      tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => Decision::Decline,
-        result = result => result.unwrap_or(Decision::Decline),
-      }
-    })
-  })
+  tauri::async_runtime::spawn(async move {
+    let result = listener
+      .serve(shutdown, move |prompt, cancelled| {
+        review(app.clone(), queue.clone(), prompt, cancelled)
+      })
+      .await;
+    if let Err(error) = result {
+      eprintln!("Native command review listener stopped: {error}");
+    }
+  });
+  Ok(guard)
+}
+
+async fn review(
+  app: AppHandle,
+  queue: ReviewQueue,
+  approval: ReviewPrompt,
+  cancellation: CancellationToken,
+) -> Decision {
+  let Some(body) = review_text(&approval) else {
+    return Decision::Decline;
+  };
+  if available_main(&app).is_none() {
+    return Decision::Decline;
+  }
+  let Some(slot) = queue.acquire(cancellation.cancelled()).await else {
+    return Decision::Decline;
+  };
+  let Some(parent) = available_main(&app).filter(|window| window.is_focused().ok() == Some(true)) else {
+    return Decision::Decline;
+  };
+  let (reply, result) = oneshot::channel();
+  show(&app, parent, body, cancellation.clone(), slot, reply);
+  tokio::select! {
+    biased;
+    _ = cancellation.cancelled() => Decision::Decline,
+    result = result => result.unwrap_or(Decision::Decline),
+  }
 }
 
 fn available_main(app: &AppHandle) -> Option<WebviewWindow> {
@@ -90,10 +119,8 @@ fn available_main(app: &AppHandle) -> Option<WebviewWindow> {
     .filter(|window| window.is_visible().ok() == Some(true) && window.is_minimized().ok() == Some(false))
 }
 
-fn still_available(parent: &WebviewWindow, approval: &Approval) -> bool {
-  !approval.cancellation.is_cancelled()
-    && parent.is_visible().ok() == Some(true)
-    && parent.is_minimized().ok() == Some(false)
+fn still_available(parent: &WebviewWindow, cancellation: &CancellationToken) -> bool {
+  !cancellation.is_cancelled() && parent.is_visible().ok() == Some(true) && parent.is_minimized().ok() == Some(false)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -101,14 +128,14 @@ fn show(
   app: &AppHandle,
   parent: WebviewWindow,
   body: String,
-  approval: Approval,
+  cancellation: CancellationToken,
   slot: ReviewSlots,
   reply: oneshot::Sender<Decision>,
 ) {
   use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
   let dialog_app = app.clone();
   let _ = app.run_on_main_thread(move || {
-    if !still_available(&parent, &approval) || parent.is_focused().ok() != Some(true) {
+    if !still_available(&parent, &cancellation) || parent.is_focused().ok() != Some(true) {
       let _ = reply.send(Decision::Decline);
       return;
     }
@@ -129,7 +156,7 @@ fn show(
         // Keep the slot until the OS dialog actually closes, even when native
         // cancellation already retired its receiver. Late clicks do nothing.
         let _slot = slot;
-        let decision = if still_available(&parent, &approval) {
+        let decision = if still_available(&parent, &cancellation) {
           dialog_result(result)
         } else {
           Decision::Decline
@@ -176,7 +203,7 @@ fn visible(value: &str) -> String {
   output
 }
 
-fn review_text(approval: &Approval) -> Option<String> {
+fn review_text(approval: &ReviewPrompt) -> Option<String> {
   format_review(ReviewDetails {
     command: &approval.command,
     cwd: &approval.cwd,
