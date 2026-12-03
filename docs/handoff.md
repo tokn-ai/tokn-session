@@ -32,6 +32,10 @@ revision from shared progress. The shared review stores its PR link, CI summary
 and explicit feedback. Base or head changes leave older feedback in its own
 review epoch. Feedback, GitHub reviews and squash requests require the
 selected base and head. Teammates use their own GitHub CLI authorization.
+An opted-in teammate can publish updates from a detached, checks-only CI
+watcher on their client. It follows the exact linked PR independently of the
+worker and preserves the last verified evidence on a failed sample. Project and
+attention watches resume their last displayed revision after transient errors.
 The worker client claims and delivers review feedback to its original native
 session. Typed peer requests and results have participant-only views and
 separate revisions. Each member can import a selected peer message into their

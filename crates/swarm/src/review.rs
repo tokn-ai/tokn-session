@@ -79,6 +79,14 @@ pub(crate) async fn snapshot(link: &ReviewLink, expected_head: Option<&str>, inc
   snapshot_pinned(link, None, expected_head, include_diff).await
 }
 
+pub(crate) async fn sample_ci(link: &ReviewLink) -> Result<(Pull, Checks)> {
+  let pull = link.current().await?;
+  let checks = GitHub::checks(&link.repository, &pull.head.sha).await?;
+  let current = link.recheck(&pull).await?;
+  validate_ci_lifecycle(&current)?;
+  Ok((current, checks))
+}
+
 pub(crate) async fn snapshot_pinned(
   link: &ReviewLink,
   expected_base: Option<&str>,
@@ -111,11 +119,7 @@ pub(crate) async fn snapshot_pinned(
     Ok(reviews) => (reviews, None),
     Err(error) => (Vec::new(), Some(format!("{error:#}"))),
   };
-  let current = link.current().await?;
-  ensure!(
-    current.head.sha == pull.head.sha && current.base.sha == pull.base.sha,
-    "the PR revision changed while loading review evidence; refresh the review"
-  );
+  let current = link.recheck(&pull).await?;
   Ok(Snapshot {
     pull: current,
     checks: checks?,
@@ -130,6 +134,12 @@ impl ReviewLink {
     let pull = GitHub::pull(&self.repository, self.number).await?;
     self.verify(&pull)?;
     Ok(pull)
+  }
+
+  async fn recheck(&self, previous: &Pull) -> Result<Pull> {
+    let current = self.current().await?;
+    ensure_same_revision(previous, &current)?;
+    Ok(current)
   }
 
   fn verify(&self, pull: &Pull) -> Result<()> {
@@ -164,6 +174,26 @@ impl ReviewLink {
   }
 }
 
+fn ensure_same_revision(previous: &Pull, current: &Pull) -> Result<()> {
+  ensure!(
+    current.head.sha == previous.head.sha && current.base.sha == previous.base.sha,
+    "the PR revision changed while loading review evidence; refresh the review"
+  );
+  Ok(())
+}
+
+fn validate_ci_lifecycle(pull: &Pull) -> Result<()> {
+  ensure!(
+    matches!(pull.state.as_str(), "open" | "closed"),
+    "GitHub did not return a recognized PR state"
+  );
+  ensure!(
+    !pull.merged || (pull.state == "closed" && !pull.draft && pull.merge_commit_sha.is_some()),
+    "GitHub did not confirm the merged PR and its commit"
+  );
+  Ok(())
+}
+
 fn base_branch<'a>(reference: &'a str, remote: &str) -> Result<&'a str> {
   reference
     .strip_prefix("refs/heads/")
@@ -180,6 +210,29 @@ fn base_branch<'a>(reference: &'a str, remote: &str) -> Result<&'a str> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::forge::PullRef;
+
+  fn pull() -> Pull {
+    Pull {
+      number: 42,
+      title: "Review the work".into(),
+      html_url: "https://github.com/example/repo/pull/42".into(),
+      state: "open".into(),
+      draft: false,
+      merged: false,
+      merge_commit_sha: None,
+      base: PullRef {
+        reference: "dev".into(),
+        sha: "a".repeat(40),
+        repo: None,
+      },
+      head: PullRef {
+        reference: "work".into(),
+        sha: "b".repeat(40),
+        repo: None,
+      },
+    }
+  }
 
   #[test]
   fn resolves_the_saved_base_for_the_same_remote() -> Result<()> {
@@ -187,6 +240,37 @@ mod tests {
     assert_eq!(base_branch("refs/remotes/origin/team/dev", "origin")?, "team/dev");
     assert!(base_branch("refs/remotes/origin-other/dev", "origin").is_err());
     assert!(base_branch("refs/tags/dev", "origin").is_err());
+    Ok(())
+  }
+
+  #[test]
+  fn a_ci_sample_requires_both_commits_to_stay_fixed() -> Result<()> {
+    let captured = pull();
+    let mut current = pull();
+    current.state = "closed".into();
+    ensure_same_revision(&captured, &current)?;
+    current.base.sha = "c".repeat(40);
+    assert!(ensure_same_revision(&captured, &current).is_err());
+    current.base.sha.clone_from(&captured.base.sha);
+    current.head.sha = "d".repeat(40);
+    assert!(ensure_same_revision(&captured, &current).is_err());
+    Ok(())
+  }
+
+  #[test]
+  fn a_ci_sample_rejects_unrecognized_and_unconfirmed_terminal_states() -> Result<()> {
+    let mut current = pull();
+    validate_ci_lifecycle(&current)?;
+    current.state = "unknown".into();
+    assert!(validate_ci_lifecycle(&current).is_err());
+    current.state = "closed".into();
+    validate_ci_lifecycle(&current)?;
+    current.merged = true;
+    assert!(validate_ci_lifecycle(&current).is_err());
+    current.merge_commit_sha = Some("c".repeat(40));
+    validate_ci_lifecycle(&current)?;
+    current.draft = true;
+    assert!(validate_ci_lifecycle(&current).is_err());
     Ok(())
   }
 }

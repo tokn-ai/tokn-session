@@ -1,4 +1,5 @@
 use std::{
+  error::Error,
   io::{self, Write},
   net::{Ipv4Addr, SocketAddr},
   sync::Arc,
@@ -722,6 +723,35 @@ mod tests {
     }
   }
 
+  #[tokio::test]
+  async fn a_watch_retries_a_disconnected_host_but_not_a_replaced_certificate() {
+    let (_directory, store, owner) = project();
+    let pinned = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let replacement = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let client = Client::new(port, pinned.cert.der()).unwrap();
+    let drop_connection = tokio::spawn(async move { drop(socket.accept().await.unwrap()) });
+    let disconnected = client.watch(&owner, 0).await.err().unwrap();
+    drop_connection.await.unwrap();
+    assert!(retryable_project_read(&disconnected));
+
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let client = Client::new(port, pinned.cert.der()).unwrap();
+    let listener = TlsListener::new(
+      socket,
+      replacement.cert.der().to_vec(),
+      replacement.key_pair.serialize_der(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router(store, port)).await });
+    let rejected = client.watch(&owner, 0).await.err().unwrap();
+    server.abort();
+    assert!(!retryable_project_read(&rejected));
+  }
+
   #[test]
   fn malformed_or_duplicate_authorization_never_falls_back_to_anonymous() {
     let mut headers = HeaderMap::new();
@@ -753,6 +783,52 @@ impl std::fmt::Display for ProjectHttpError {
 }
 
 impl std::error::Error for ProjectHttpError {}
+
+#[derive(Debug)]
+struct ProjectConnectionError(&'static str);
+
+impl std::fmt::Display for ProjectConnectionError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.0)
+  }
+}
+
+impl Error for ProjectConnectionError {}
+
+pub(super) fn retryable_project_read(error: &anyhow::Error) -> bool {
+  error.is::<ProjectConnectionError>()
+    || error.downcast_ref::<ProjectHttpError>().is_some_and(|error| {
+      error.status.is_server_error()
+        || matches!(
+          error.status,
+          StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+    })
+}
+
+fn connection_error(error: reqwest::Error, message: &'static str) -> anyhow::Error {
+  let mut cause = error.source();
+  while let Some(error) = cause {
+    if error.is::<rustls::Error>() {
+      return anyhow::anyhow!(message);
+    }
+    if let Some(io_error) = error.downcast_ref::<io::Error>() {
+      if io_error.kind() == io::ErrorKind::InvalidData {
+        return anyhow::anyhow!(message);
+      }
+      if let Some(inner) = io_error.get_ref() {
+        cause = Some(inner);
+        continue;
+      }
+    }
+    cause = error.source();
+  }
+  if error.is_timeout() || error.is_connect() || error.is_request() || error.is_body() {
+    ProjectConnectionError(message).into()
+  } else {
+    anyhow::anyhow!(message)
+  }
+}
 
 pub(crate) struct Client {
   base: String,
@@ -819,7 +895,7 @@ impl Client {
     let mut response = request
       .send()
       .await
-      .map_err(|_| anyhow::anyhow!("Could not confirm the local project request"))?;
+      .map_err(|error| connection_error(error, "Could not confirm the local project request"))?;
     let status = response.status();
     ensure!(
       response
@@ -831,7 +907,7 @@ impl Client {
     while let Some(bytes) = response
       .chunk()
       .await
-      .map_err(|_| anyhow::anyhow!("Lost the local project response"))?
+      .map_err(|error| connection_error(error, "Lost the local project response"))?
     {
       ensure!(
         body.len().saturating_add(bytes.len()) <= MAX_RESPONSE_BYTES,

@@ -1,6 +1,7 @@
 mod artifact_cli;
 mod artifacts;
 mod attention;
+mod ci_watch;
 mod cli;
 mod coordinator;
 mod jobs;

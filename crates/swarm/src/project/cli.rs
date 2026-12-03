@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
@@ -13,17 +14,20 @@ use crate::runs::absolute_destination;
 use crate::{print_json, print_json_line, print_line};
 
 use super::artifact_cli::{self, ArtifactCommand};
+use super::ci_watch::{self, CiCommand};
 use super::coordinator::{self, CoordinatorCommand};
 use super::local_job::{DispatchArgs, LocalJobs};
 use super::peer_cli::{self, PeerCommand};
 use super::publisher;
 use super::review_job::{Detail, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReviewSummary};
-use super::transport::{Client, serve};
+use super::transport::{Client, retryable_project_read, serve};
 use super::{Change, Command, Credential, JobStatus, ProjectSnapshot, Reply, SharedJob, Store, WorktreeStatus};
 
 const DEFAULT_PORT: u16 = 7668;
 const MAX_PROFILE_BYTES: u64 = 12 * 1024;
+const WATCH_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const WATCH_RETRY_MAX: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +99,9 @@ enum ProjectCommand {
     #[arg(long, requires = "watch")]
     after: Option<u64>,
   },
+  /// Watch a linked pull request's CI from this client.
+  #[command(subcommand)]
+  Ci(CiCommand),
   /// Send project requests and results between teammates.
   #[command(subcommand)]
   Peer(PeerCommand),
@@ -364,6 +371,25 @@ impl ProjectArgs {
           }) => result,
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
+      }
+      ProjectCommand::Ci(command) => {
+        let profile_dir = profile
+          .parent()
+          .and_then(Path::parent)
+          .context("Missing project profile directory")?;
+        let state_root = private_path(&local_state_dir(state_dir)?)?;
+        return ci_watch::run(
+          command,
+          ci_watch::Context {
+            client: &client,
+            credential: &credential,
+            profile_dir,
+            state_root: &state_root,
+            port: self.port,
+            json,
+          },
+        )
+        .await;
       }
       ProjectCommand::Peer(command) => return peer_cli::run(command, &client, &credential, json).await,
       ProjectCommand::Artifact(command) => return artifact_cli::run(command, &client, &credential, json).await,
@@ -717,18 +743,30 @@ async fn watch(
   after: Option<u64>,
   mut emit: impl FnMut(&ProjectSnapshot) -> Result<()>,
 ) -> Result<()> {
-  let mut revision = match after {
-    Some(revision) => revision,
-    None => {
-      let snapshot = snapshot(client, credential).await?;
-      emit(&snapshot)?;
-      snapshot.revision
-    }
-  };
+  let mut revision = after;
+  let mut retry = WATCH_RETRY_INITIAL;
   loop {
-    if let Some(snapshot) = client.watch(credential, revision).await? {
-      emit(&snapshot)?;
-      revision = snapshot.revision;
+    let update = match revision {
+      Some(cursor) => client.watch(credential, cursor).await,
+      None => snapshot(client, credential).await.map(Some),
+    };
+    match update {
+      Ok(update) => {
+        retry = WATCH_RETRY_INITIAL;
+        if let Some(snapshot) = update {
+          ensure!(
+            snapshot.project_id == credential.project_id && revision.is_none_or(|cursor| snapshot.revision > cursor),
+            "The project host returned an unexpected watch revision"
+          );
+          emit(&snapshot)?;
+          revision = Some(snapshot.revision);
+        }
+      }
+      Err(error) if retryable_project_read(&error) => {
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(WATCH_RETRY_MAX);
+      }
+      Err(error) => return Err(error),
     }
   }
 }
