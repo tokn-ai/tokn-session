@@ -49,6 +49,25 @@ worker PR creation and retry, routed reviewer feedback, exact Git publication,
 simulated squash merge, and worktree cleanup eligibility.
 Evidence is written to the reported directory under `target/swarm-docker`.
 
+To exercise direct workers with Pi or OpenCode, use the same runner with
+`--provider`. Both scenarios run the real provider locally against a scripted
+loopback model. Two separate teammate profiles verify the read-only preview,
+stale target rejection, exact launch replay after handoff, owner-only native
+input, follow-up, Stop, and shared progress privacy.
+
+```sh
+SWARM_PI_RUNTIME=/path/to/linux/pi-runtime \
+  scripts/test-swarm-docker.sh --provider pi --artifacts /path/to/linux/tokn-artifacts
+SWARM_OPENCODE_BIN=/path/to/linux/opencode \
+  scripts/test-swarm-docker.sh --provider opencode --artifacts /path/to/linux/tokn-artifacts
+```
+
+The Pi directory must provide `node` and the installed Pi package at
+`runtime/node_modules/@earendil-works/pi-coding-agent`, with its dependencies
+and a Linux Node version supported by that package. The OpenCode executable
+can also be named `opencode` inside the artifacts directory. Both scenarios
+accept `--build` with `SWARM_BUN_BIN` to build the Tokn executables first.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.

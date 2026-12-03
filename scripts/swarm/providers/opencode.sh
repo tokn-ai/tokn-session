@@ -1,0 +1,133 @@
+# OpenCode adapter for the isolated Swarm provider scenario.
+
+opencode_model_audit() {
+  docker exec "$owner" /fixture/out/bun -e '
+    const reply = await fetch("http://127.0.0.1:7670/audit");
+    if (!reply.ok) process.exit(1);
+    console.log(await reply.text());
+  '
+}
+
+provider_setup() {
+  local fixture=/tmp/opencode-fixture flag
+  provider_env+=(
+    --env "XDG_CONFIG_HOME=$fixture/config"
+    --env "XDG_DATA_HOME=$fixture/data"
+    --env "XDG_CACHE_HOME=$fixture/cache"
+    --env "XDG_STATE_HOME=$fixture/state"
+    --env "TOKN_SESSION_OPENCODE_EXECUTABLE=/fixture/out/opencode"
+    --env "OPENCODE_TEST_HOME=$fixture/home"
+    --env "OPENCODE_CONFIG=$fixture/opencode.json"
+    --env "OPENCODE_MODELS_PATH=$fixture/models.json"
+    --env "NO_PROXY=127.0.0.1,localhost"
+  )
+  for flag in OPENCODE_DISABLE_CHANNEL_DB OPENCODE_DISABLE_MODELS_FETCH OPENCODE_DISABLE_DEFAULT_PLUGINS \
+    OPENCODE_DISABLE_AUTOUPDATE OPENCODE_DISABLE_EMBEDDED_WEB_UI OPENCODE_DISABLE_EXTERNAL_SKILLS \
+    OPENCODE_DISABLE_LSP_DOWNLOAD OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER OPENCODE_DISABLE_FFF \
+    OPENCODE_DISABLE_FILEWATCHER OPENCODE_DISABLE_CLAUDE_CODE; do
+    provider_env+=(--env "$flag=1")
+  done
+  docker exec -i "$owner" sh -eu -c '
+    umask 077
+    root=$1
+    mkdir -p "$root/home" "$root/config" "$root/data" "$root/cache" "$root/state"
+    printf "{}\n" > "$root/models.json"
+    cat > "$root/opencode.json"
+  ' sh "$fixture" <<'CONFIG'
+{
+  "model": "local/swarm-fixture",
+  "autoupdate": false,
+  "share": "disabled",
+  "snapshot": false,
+  "enabled_providers": ["local"],
+  "provider": {
+    "local": {
+      "name": "Loopback",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:7670/v1", "apiKey": "only-loopback" },
+      "models": {
+        "swarm-fixture": {
+          "name": "Swarm fixture",
+          "tool_call": true,
+          "modalities": { "input": ["text"], "output": ["text"] },
+          "limit": { "context": 32768, "output": 2048 }
+        }
+      }
+    }
+  },
+  "permission": { "*": "deny", "question": "ask" }
+}
+CONFIG
+  docker exec "${provider_env[@]}" "$owner" /fixture/out/opencode --version >>"$evidence_dir/provenance.txt"
+  docker exec -d "$owner" sh -c 'exec /fixture/out/bun /fixture/out/opencode-model.ts >/tmp/model.log 2>&1'
+  wait_for 'The isolated OpenCode model' 40 0.25 opencode_model_audit >/dev/null 2>&1 ||
+    fail 'The OpenCode model fixture did not start.'
+}
+
+provider_turn_count() {
+  opencode_model_audit | tee "$evidence_dir/opencode-model-audit.json" | jq -er '.user_turns | numbers'
+}
+
+provider_release() {
+  docker exec "$owner" /fixture/out/bun -e '
+    const reply = await fetch("http://127.0.0.1:7670/release/" + encodeURIComponent(process.argv[1]), { method: "POST" });
+    if (!reply.ok) {
+      console.error(await reply.text());
+      process.exit(1);
+    }
+  ' "$1"
+}
+
+provider_transcript() {
+  docker exec "${provider_env[@]}" "$owner" /fixture/out/tokn-session show --source opencode --format jsonl "$1"
+}
+
+opencode_input_pending() {
+  local job=$1 kind=$2 evidence=$3
+  project "$owner" job "$job" --local >"$evidence" 2>/dev/null &&
+    jq -e --arg kind "$kind" 'any(.attention.interactions[]?; .kind == $kind and (.response_pending | not))' "$evidence" >/dev/null
+}
+
+opencode_peer_needs_input() {
+  project "$reviewer" job "$1" | jq -e '.observation.needs_input == true' >/dev/null
+}
+
+provider_exercise_input() {
+  local job=$1 phase=$2
+  if [[ "$phase" == additional ]]; then return 0; fi
+  [[ "$phase" == initial ]] || fail 'Unexpected OpenCode input phase.'
+  local permission="$evidence_dir/opencode-permission.json" question="$evidence_dir/opencode-question.json"
+  local permission_id question_interaction question_id runtime_id instance_id response
+  local prompt_canary=OPENCODE_PRIVATE_QUESTION_MARKER choice_canary=OPENCODE_PRIVATE_SELECTED_OPTION
+
+  wait_for 'Native OpenCode permission' 180 0.25 opencode_input_pending "$job" permission "$permission"
+  permission_id=$(jq -er 'first(.attention.interactions[] | select(.kind == "permission" and (.response_pending | not)))
+    | select((.title | test("question"; "i")) and (.permission_decisions | index("allow_once"))) | .interaction_id' "$permission")
+  wait_for 'The teammate’s OpenCode input indicator' 80 0.25 opencode_peer_needs_input "$job"
+
+  runtime_id=$(jq -er '.attention.runtime_id' "$permission")
+  instance_id=$(jq -er '.attention.instance_id' "$permission")
+  response=$(jq -cn --arg id "$(new_id)" --arg runtime "$runtime_id" --arg instance "$instance_id" --arg interaction "$permission_id" '
+    {type:"rpc",request_id:$id,runtime_id:$runtime,instance_id:$instance,interaction_id:$interaction,
+      response:{type:"permission",decision:"allow_once"}}')
+  if project "$reviewer" answer "$job" <<<"$response" >"$evidence_dir/opencode-peer-answer.log" 2>&1; then
+    fail 'The teammate profile accepted the owner’s native OpenCode permission.'
+  fi
+  project "$owner" answer "$job" <<<"$response" |
+    tee "$evidence_dir/opencode-permission-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+
+  wait_for 'Native OpenCode question' 180 0.25 opencode_input_pending "$job" question "$question"
+  question_interaction=$(jq -er 'first(.attention.interactions[] | select(.kind == "question" and (.response_pending | not))) | .interaction_id' "$question")
+  question_id=$(jq -er --arg interaction "$question_interaction" --arg prompt "$prompt_canary" --arg choice "$choice_canary" '
+    .attention.interactions[] | select(.interaction_id == $interaction) | .questions
+    | select(length == 1) | .[0] | select(.prompt == $prompt and any(.options[]; .label == $choice)) | .question_id' "$question")
+  response=$(jq -cn --arg id "$(new_id)" --arg runtime "$(jq -er '.attention.runtime_id' "$question")" \
+    --arg instance "$(jq -er '.attention.instance_id' "$question")" --arg interaction "$question_interaction" \
+    --arg question "$question_id" --arg choice "$choice_canary" '
+    {type:"rpc",request_id:$id,runtime_id:$runtime,instance_id:$instance,interaction_id:$interaction,
+      response:{type:"answers",answers:[{question_id:$question,answers:[$choice]}]}}')
+  project "$owner" answer "$job" <<<"$response" |
+    tee "$evidence_dir/opencode-question-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+  provider_private_values+=("$runtime_id" "$instance_id" "$permission_id" "$question_interaction" "$question_id" "$prompt_canary" "$choice_canary")
+  printf '%s\n' 'The owner answered the native OpenCode permission and question.'
+}

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /fixture/pi/node /fixture/pi/runtime/node_modules/@earendil-works/pi-coding-agent/dist/cli.js "$@"
