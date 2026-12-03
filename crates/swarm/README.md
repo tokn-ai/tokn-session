@@ -17,6 +17,37 @@ Use `tokn-session tools` to check executable discovery or pass
 model requests through its existing configuration. The worker uses Tokn's
 noninteractive Grok client, which denies requests that need per-use approval.
 
+## Run the isolated Docker acceptance test
+
+From the repository root, provide Linux Bun and Grok Build executables for the
+architecture of the Docker image. The host needs Docker, Bash and `jq`. Pull the
+builder image once before running the test. The fixture was verified with
+Grok Build 1.0.96 and Bun 1.3.13.
+
+```sh
+docker pull rust:1.99.0-trixie
+SWARM_BUN_BIN=/path/to/linux/bun SWARM_GROK_BIN=/path/to/linux/grok \
+  scripts/test-swarm-docker.sh --build
+```
+
+The builder reads a snapshot of the tracked checkout and downloads locked Rust
+dependencies. To reuse a build, pass `--artifacts "$directory"` with `bun`,
+`grok`, `tokn-session`, and `tokn-swarm` for the same Linux architecture. Use
+Tokn executables built from the revision under test.
+
+For an offline source build, prepare a directory with `cargo vendor --locked`
+and save the generated Cargo configuration as `config.toml` inside that
+directory. Set `SWARM_CARGO_VENDOR` to the directory when running `--build`.
+Docker mounts the cache read-only and builds with networking disabled.
+
+Three disposable containers run the owner, reviewer and observer over isolated
+loopback, with distinct profiles and daemons. A scripted model drives real
+Grok processes. A synthetic GitHub API gets its diffs and CI results from a
+real bare Git remote in the fixture. The run exercises parallel workers, private
+peer replies, host and daemon recovery, routed reviewer feedback, exact Git
+publication and replay, simulated squash merge, and worktree cleanup eligibility.
+Evidence is written to the reported directory under `target/swarm-docker`.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.

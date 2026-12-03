@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /fixture/out/bun /fixture/out/forge.ts "$@"

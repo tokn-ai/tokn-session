@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+
+remote=/fixture/workspaces/swarm-remote.git
+branch=refs/heads/export-a
+audit=/tmp/swarm-publish-transport.log
+race=/tmp/swarm-publish-race
+
+reject() {
+  printf 'rejected transport\n' >> "$audit"
+  printf '%s\n' 'Synthetic SSH only accepts the fixture GitHub repository and Git pack protocols.' >&2
+  exit 1
+}
+
+config=0
+batch=0
+host_check=0
+timeout=0
+while [ "$#" -gt 2 ]; do
+  case "$1 $2" in
+    '-F none') config=1 ;;
+    '-o BatchMode=yes') batch=1 ;;
+    '-o StrictHostKeyChecking=yes') host_check=1 ;;
+    '-o ConnectTimeout=10') timeout=1 ;;
+    '-o SendEnv=GIT_PROTOCOL') ;;
+    *) reject ;;
+  esac
+  shift 2
+done
+[ "$config$batch$host_check$timeout" = 0000 ] || [ "$config$batch$host_check$timeout" = 1111 ] || reject
+[ "$#" -eq 2 ] && [ "$1" = git@github.com ] || reject
+case "$2" in
+  "git-upload-pack '/fixture-owner/swarm-reviews.git'") service=upload-pack ;;
+  "git-receive-pack '/fixture-owner/swarm-reviews.git'") service=receive-pack ;;
+  *) reject ;;
+esac
+
+# The Git pack program represents a separate machine and must not inherit local
+# checkout or command config. The value Git negotiated for GIT_PROTOCOL is kept.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_PREFIX
+unset GIT_CONFIG GIT_CONFIG_SYSTEM GIT_CONFIG_GLOBAL
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_COMMITTER_NAME='Fixture Transfer' GIT_COMMITTER_EMAIL=fixture@example.invalid
+cd /fixture/workspaces
+
+printf '%s\n' "$service" >> "$audit"
+if [ "$service" = receive-pack ] && [ -f "$race" ]; then
+  mv "$race" "$race.consumed"
+  read -r expected moved < "$race.consumed"
+  printf '%s\n' "$expected" "$moved" | awk 'length!=40 || /[^a-f0-9]/ { exit 1 }'
+  git --git-dir="$remote" update-ref -m 'fixture competitor advanced feature' "$branch" "$moved" "$expected"
+  printf 'competing %s %s\n' "$expected" "$moved" >> "$audit"
+fi
+lost=/tmp/swarm-publish-lose-ack
+if [ "$service" = receive-pack ] && [ -f "$lost" ]; then
+  mv "$lost" "$lost.consumed"
+  read -r expected commit < "$lost.consumed"
+  exec /fixture/out/bun /fixture/out/receive-with-lost-ack.ts "$remote" "$branch" "$expected" "$commit"
+fi
+exec /usr/bin/git "$service" "$remote"
