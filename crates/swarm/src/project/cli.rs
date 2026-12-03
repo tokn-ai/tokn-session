@@ -7,12 +7,15 @@ use tokn_session_storage::{acquire_private_lock, read_private_json, update_priva
 use uuid::Uuid;
 
 use crate::board::{Board, validate_slug};
+use crate::managed::{ActionStatus, Delivery};
 use crate::runs::absolute_destination;
 use crate::{print_json, print_json_line, print_line};
 
 use super::coordinator::{self, CoordinatorCommand};
+use super::local_job::{DispatchArgs, LocalJobs};
+use super::publisher;
 use super::transport::{Client, serve};
-use super::{Change, Command, Credential, ProjectSnapshot, Reply, Store};
+use super::{Change, Command, Credential, JobStatus, ProjectSnapshot, Reply, SharedJob, Store, WorktreeStatus};
 
 const DEFAULT_PORT: u16 = 7668;
 const MAX_PROFILE_BYTES: u64 = 12 * 1024;
@@ -72,6 +75,28 @@ enum ProjectCommand {
     #[arg(long)]
     after: Option<u64>,
   },
+  /// Dispatch an assigned project task to a worker on this client.
+  Dispatch(DispatchArgs),
+  /// Inspect a shared job, or open native controls and details on its worker client.
+  Job {
+    job: Uuid,
+    #[arg(long)]
+    local: bool,
+  },
+  /// Reconnect this client's project observer and publish job status.
+  Observe { job: Uuid },
+  /// Send a follow-up from the worker's own client.
+  Send {
+    job: Uuid,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long, value_enum)]
+    delivery: Option<Delivery>,
+  },
+  /// Stop a job on its worker client.
+  Stop { job: Uuid },
+  /// Answer the exact pending interaction using a JSON object on stdin.
+  Answer { job: Uuid },
   /// Start or continue this teammate's private local conversation.
   #[command(subcommand)]
   Coordinator(CoordinatorCommand),
@@ -193,6 +218,10 @@ impl ProjectArgs {
       certificate_der,
     } = load(&profile)?;
     let client = Client::new(self.port, &certificate_der)?;
+    let local_jobs = || {
+      let root = private_path(&local_state_dir(state_dir)?.join("project-workers"))?;
+      LocalJobs::new(&client, &credential, tokn_session, &root)
+    };
     let change = match command {
       ProjectCommand::Invite { name, out } => {
         validate_slug(&name).context("Invalid invited teammate name")?;
@@ -224,6 +253,76 @@ impl ProjectArgs {
           result = watch(&client, &credential, after, json) => result,
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
+      }
+      ProjectCommand::Dispatch(args) => {
+        let profile = profile
+          .parent()
+          .and_then(Path::parent)
+          .context("Missing project profile directory")?;
+        let state_root = local_state_dir(state_dir)?;
+        let job = local_jobs()?
+          .dispatch(args, json, |id| {
+            publisher::spawn(profile, self.port, &state_root, tokn_session, id)
+          })
+          .await?;
+        return if json {
+          print_json(&job)
+        } else {
+          display_job(&job, None)
+        };
+      }
+      ProjectCommand::Job { job, local: true } => {
+        let (_, run) = local_jobs()?.load(job).await?;
+        return crate::print_job(&crate::dispatch::observe_existing(run).await?, json);
+      }
+      ProjectCommand::Job { job, local: false } => {
+        let snapshot = snapshot(&client, &credential).await?;
+        let job = snapshot
+          .jobs
+          .iter()
+          .find(|candidate| candidate.id == job)
+          .context("The project has no job with that ID")?;
+        return if json {
+          print_json(job)
+        } else {
+          display_job(job, Some(&snapshot))
+        };
+      }
+      ProjectCommand::Observe { job } => {
+        let local = local_jobs()?;
+        let (admission, _) = local.load(job).await?;
+        return tokio::select! {
+          result = publisher::publish(&client, &credential, &local.runs, admission) => result,
+          result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
+        };
+      }
+      ProjectCommand::Send { job, prompt, delivery } => {
+        ensure!(
+          !prompt.trim().is_empty() && !prompt.contains('\0'),
+          "Prompt must contain text without NUL bytes"
+        );
+        let (daemon, receipt) = local_jobs()?.active(job).await?;
+        let result = daemon.send(&receipt, Uuid::new_v4(), &prompt, delivery).await?;
+        return crate::print_control(&result, json);
+      }
+      ProjectCommand::Stop { job } => {
+        let (daemon, receipt) = local_jobs()?.active(job).await?;
+        return crate::print_control(&daemon.stop(&receipt, Uuid::new_v4()).await?, json);
+      }
+      ProjectCommand::Answer { job } => {
+        let answer = crate::read_answer()?;
+        let (daemon, receipt) = local_jobs()?.active(job).await?;
+        let result = daemon.answer(&receipt, answer).await?;
+        if json {
+          print_json(&result)?;
+        } else {
+          print_line(format_args!("Human response  {:?}", result.status))?;
+        }
+        ensure!(
+          matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
+          "Inspect the current pending request before resubmitting any answer"
+        );
+        return Ok(());
       }
       ProjectCommand::Coordinator(command) => {
         let brief = if matches!(command, CoordinatorCommand::Start { .. }) {
@@ -258,7 +357,7 @@ impl ProjectArgs {
     let (change, expected_revision) = change;
     let expected_revision = match expected_revision {
       Some(revision) => revision,
-      None => snapshot(&client, &credential).await?.revision,
+      None => snapshot(&client, &credential).await?.board_revision,
     };
     send(
       &client,
@@ -350,7 +449,7 @@ async fn send(client: &Client, credential: Option<&Credential>, command: Command
   }
 }
 
-async fn snapshot(client: &Client, credential: &Credential) -> Result<ProjectSnapshot> {
+pub(super) async fn snapshot(client: &Client, credential: &Credential) -> Result<ProjectSnapshot> {
   match client.command(Some(credential), Command::Snapshot).await? {
     Reply::Snapshot(snapshot) => Ok(snapshot),
     _ => bail!("Unexpected response from the Swarm project host"),
@@ -383,8 +482,8 @@ async fn watch(client: &Client, credential: &Credential, after: Option<u64>, jso
 
 fn display(snapshot: &ProjectSnapshot) -> Result<()> {
   print_line(format_args!(
-    "Project {}  revision {}",
-    snapshot.project_id, snapshot.revision
+    "Project {}  board revision {}  activity revision {}",
+    snapshot.project_id, snapshot.board_revision, snapshot.revision
   ))?;
   print_line(format_args!("{}", crate::terminal_text(&snapshot.brief)))?;
   for member in &snapshot.members {
@@ -394,5 +493,69 @@ fn display(snapshot: &ProjectSnapshot) -> Result<()> {
   for task in &snapshot.tasks {
     crate::print_task(task, false)?;
   }
+  for job in &snapshot.jobs {
+    display_job(job, Some(snapshot))?;
+  }
   Ok(())
+}
+
+fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -> Result<()> {
+  let owner = snapshot.and_then(|snapshot| snapshot.members.iter().find(|member| member.id == job.owner));
+  let owner = owner.map_or_else(|| job.owner.to_string(), |member| member.name.clone());
+  let location = format!(
+    "{}  {}  {} against {} at {}",
+    job.target.repository.as_deref().unwrap_or("local repository"),
+    job.target.branch.as_deref().unwrap_or("detached"),
+    job.target.head,
+    job.target.base_ref,
+    job.target.base_head,
+  );
+  let detail = match &job.observation {
+    None => "admitted".into(),
+    Some(observation) => {
+      let status = match observation.status {
+        JobStatus::Starting => "starting",
+        JobStatus::Running => "running",
+        JobStatus::Idle => "idle",
+        JobStatus::Stopping => "stopping",
+        JobStatus::Stopped => "stopped",
+        JobStatus::Failed => "failed",
+        JobStatus::Unavailable => "unavailable",
+      };
+      let worktree = match observation.worktree {
+        WorktreeStatus::Clean => "clean",
+        WorktreeStatus::Dirty => "dirty",
+        WorktreeStatus::Missing => "missing",
+        WorktreeStatus::Unavailable => "unavailable",
+        WorktreeStatus::Changed => "branch changed",
+      };
+      let age = job
+        .observed_at
+        .zip(super::unix_time().ok())
+        .map(|(seen, now)| {
+          let elapsed = now.saturating_sub(seen);
+          if elapsed >= 45 && !matches!(observation.status, JobStatus::Stopped | JobStatus::Failed) {
+            format!("  last seen {elapsed}s ago")
+          } else {
+            format!("  seen {elapsed}s ago")
+          }
+        })
+        .unwrap_or_default();
+      let attention = if observation.needs_input { "  needs input" } else { "" };
+      let head = observation
+        .head
+        .as_deref()
+        .filter(|head| *head != job.target.head)
+        .map(|head| format!("  current HEAD {head}"))
+        .unwrap_or_default();
+      format!("{status}  worktree {worktree}{attention}{head}{age}")
+    }
+  };
+  print_line(format_args!(
+    "Job {}  {}  {owner}  {}  {detail}\n  {}",
+    job.id,
+    job.task,
+    job.provider,
+    crate::terminal_text(&location)
+  ))
 }

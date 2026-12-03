@@ -104,7 +104,7 @@ async fn load_snapshot(
   })
 }
 
-fn relevant(event: &DaemonEvent, request_id: uuid::Uuid, session_key: Option<&str>) -> bool {
+pub(crate) fn relevant(event: &DaemonEvent, request_id: uuid::Uuid, session_key: Option<&str>) -> bool {
   match event.event.as_str() {
     "managed-session-changed" => {
       event.payload["request_id"]

@@ -55,8 +55,22 @@ pub(crate) struct Run {
 
 pub(crate) struct Runs(PathBuf);
 
+#[derive(Deserialize, Serialize)]
+struct RunnerIdentity {
+  id: Uuid,
+  daemon_root: PathBuf,
+}
+
 impl Runs {
   pub(crate) fn open(root: &Path, project: Uuid, board: &Path, actor: &str) -> Result<Self> {
+    Self::open_impl(root, project, Some(board), actor)
+  }
+
+  pub(crate) fn open_project(root: &Path, project: Uuid, member: Uuid) -> Result<Self> {
+    Self::open_impl(root, project, None, &member.to_string())
+  }
+
+  fn open_impl(root: &Path, project: Uuid, board: Option<&Path>, actor: &str) -> Result<Self> {
     validate_slug(actor)?;
     let root = if root.is_absolute() {
       root.to_path_buf()
@@ -66,7 +80,8 @@ impl Runs {
     let actor_root = root.join(project.to_string()).join(actor);
     let candidate = absolute_destination(&actor_root)?;
     ensure!(
-      !candidate.starts_with(board) && !candidate.ancestors().any(|path| path.join(".git").exists()),
+      !board.is_some_and(|board| candidate.starts_with(board))
+        && !candidate.ancestors().any(|path| path.join(".git").exists()),
       "local session state must be outside the shared board and Git checkouts"
     );
     create_private_dir(&candidate)?;
@@ -93,6 +108,33 @@ impl Runs {
       return Ok(None);
     }
     find_managed(&directory, request_id)
+  }
+
+  pub(crate) fn observer_lock(&self, job: Uuid) -> Result<Option<File>> {
+    tokn_session_storage::try_acquire_private_lock(&self.0.join(format!("observer-{job}.lock")))
+      .map_err(anyhow::Error::msg)
+  }
+
+  pub(crate) fn runner_id(&self) -> Result<Uuid> {
+    use tokn_session_storage::{SessionPaths, read_private_json, update_private_json};
+
+    let path = self.0.join("runner.json");
+    let daemon_root = absolute_destination(&SessionPaths::discover().map_err(anyhow::Error::msg)?.root())?;
+    let identity: RunnerIdentity = match read_private_json(&path, 8192).map_err(anyhow::Error::msg)? {
+      Some(identity) => identity,
+      None => update_private_json(&path, 8192, |existing| {
+        Ok(existing.unwrap_or_else(|| RunnerIdentity {
+          id: Uuid::new_v4(),
+          daemon_root: daemon_root.clone(),
+        }))
+      })
+      .map_err(anyhow::Error::msg)?,
+    };
+    ensure!(
+      identity.daemon_root == daemon_root && !identity.id.is_nil(),
+      "This local Swarm state belongs to a different Tokn daemon home"
+    );
+    Ok(identity.id)
   }
 
   fn task_directory(&self, task: &str) -> Result<PathBuf> {

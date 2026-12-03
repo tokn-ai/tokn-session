@@ -56,7 +56,7 @@ pub(crate) async fn submit(executable: &Path, history: &TaskRuns, submission: Su
   Ok(record)
 }
 
-fn prepare(history: &TaskRuns, submission: &Submission<'_>) -> Result<Run> {
+pub(crate) fn prepare(history: &TaskRuns, submission: &Submission<'_>) -> Result<Run> {
   let prompt_digest = blake3::hash(submission.prompt.as_bytes()).to_hex().to_string();
   if let Some(existing) = history.managed(Some(submission.request_id))? {
     let binding = existing
@@ -119,12 +119,25 @@ pub(crate) async fn current_receipt(daemon: &Managed, binding: &ManagedRun) -> R
 }
 
 pub(crate) async fn observe(executable: &Path, record: Run) -> Result<Observation> {
+  observe_with(record, Managed::connect(executable)).await
+}
+
+pub(crate) async fn observe_existing(record: Run) -> Result<Observation> {
+  observe_with(record, async {
+    Managed::existing()
+      .await?
+      .context("The local Tokn daemon is unavailable")
+  })
+  .await
+}
+
+async fn observe_with(record: Run, daemon: impl Future<Output = Result<Managed>>) -> Result<Observation> {
   let binding = record
     .managed
     .as_ref()
     .context("job requires a managed dispatch record")?;
   let remote = async {
-    let daemon = Managed::connect(executable).await?;
+    let daemon = daemon.await?;
     let receipt = current_receipt(&daemon, binding).await?;
     let (live, attention) = if let Some(receipt) = &receipt {
       tokio::join!(daemon.live(receipt), async {

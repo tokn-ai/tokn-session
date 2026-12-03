@@ -19,8 +19,13 @@ Project watches reconnect by revision and recheck membership on every update.
 Each teammate can start and continue a private coordinator through their
 client's Tokn daemon. The shared project provides the first brief and the
 native session stays with the client. Full managed snapshots, including
-pending dialog input, are delivered on the native event stream. Shared job
-controls, coordinator handoffs and review workflow actions are subsequent milestones.
+pending dialog input, are delivered on the native event stream. Project
+assignees can admit an exact Git target and launch it on their local daemon.
+The detached observer shares worker, attention and checkout states across
+client and project-host reconnects. The native receipt, transcript and full
+worktree path live with the launching runner. Board edits have a separate
+revision from shared progress. Coordinator delegation and shared review workflow
+actions are subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.
