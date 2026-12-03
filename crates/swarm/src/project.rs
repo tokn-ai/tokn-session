@@ -12,6 +12,7 @@ mod peer_exchange;
 mod publisher;
 mod review_job;
 mod reviews;
+mod revision;
 mod transport;
 mod watch_process;
 mod worker_grants;

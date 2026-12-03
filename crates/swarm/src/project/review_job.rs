@@ -151,7 +151,57 @@ impl<'a> ReviewJobs<'a> {
     self.publish(job, &current, evidence).await
   }
 
+  pub(super) async fn observe_publication(
+    &self,
+    job: Uuid,
+    expected_link: &SharedReviewLink,
+    expected_base: &str,
+    previous_head: &str,
+    commit: &str,
+  ) -> Result<ProjectReview> {
+    let current = self.current(job).await?;
+    let already_shared = publication_evidence(&current, expected_link, expected_base, previous_head, commit)?;
+    let link = forge_link(expected_link);
+    let pull = link.current().await?;
+    verify_published_pull(&pull, expected_base, commit)?;
+    if already_shared {
+      // A CI watcher or a previous invocation already advanced this review.
+      // Preserve its latest check state, even if CI changes during readback.
+      let latest = self.current(job).await?;
+      ensure!(
+        publication_evidence(&latest, expected_link, expected_base, previous_head, commit)?,
+        "The shared review no longer reports the published commit"
+      );
+      return Ok(latest);
+    }
+
+    let checks = GitHub::checks(&link.repository, commit).await?;
+    let pull = link.current().await?;
+    verify_published_pull(&pull, expected_base, commit)?;
+    let evidence = pull_evidence(&pull, ci_state(&checks));
+    let view = self
+      .publish_with_readback(job, &current, evidence, same_commit_pair)
+      .await?;
+    ensure!(
+      publication_evidence(&view, expected_link, expected_base, previous_head, commit)?,
+      "The shared review did not confirm the published commit"
+    );
+    Ok(view)
+  }
+
   async fn publish(&self, job: Uuid, current: &ProjectReview, evidence: ReviewEvidence) -> Result<ProjectReview> {
+    self
+      .publish_with_readback(job, current, evidence, std::cmp::PartialEq::eq)
+      .await
+  }
+
+  async fn publish_with_readback(
+    &self,
+    job: Uuid,
+    current: &ProjectReview,
+    evidence: ReviewEvidence,
+    matches: impl FnOnce(&ReviewEvidence, &ReviewEvidence) -> bool,
+  ) -> Result<ProjectReview> {
     let publication = self
       .command_review(Command::PublishReview {
         job,
@@ -168,7 +218,7 @@ impl<'a> ReviewJobs<'a> {
       {
         let view = self.current(job).await?;
         ensure!(
-          view.link == current.link && view.evidence.as_ref() == Some(&evidence),
+          view.link == current.link && view.evidence.as_ref().is_some_and(|actual| matches(actual, &evidence)),
           "The shared review changed while reading this PR. Refresh the review"
         );
         Ok(view)
@@ -831,7 +881,7 @@ fn find_feedback(view: &ProjectReview, id: Uuid) -> Result<&FeedbackView> {
     .context("The review has no feedback with that ID")
 }
 
-fn forge_link(shared: &SharedReviewLink) -> ReviewLink {
+pub(super) fn forge_link(shared: &SharedReviewLink) -> ReviewLink {
   ReviewLink {
     repository: Repository {
       id: shared.repository_id,
@@ -841,6 +891,44 @@ fn forge_link(shared: &SharedReviewLink) -> ReviewLink {
     base_branch: shared.base_branch.clone(),
     head_branch: shared.head_branch.clone(),
   }
+}
+
+fn publication_evidence(
+  review: &ProjectReview,
+  link: &SharedReviewLink,
+  base: &str,
+  previous_head: &str,
+  commit: &str,
+) -> Result<bool> {
+  ensure!(
+    &review.link == link,
+    "The project review is linked to a different pull request"
+  );
+  let evidence = review
+    .evidence
+    .as_ref()
+    .context("Inspect the linked review before publishing a revision")?;
+  ensure!(
+    evidence.base_sha == base && (evidence.head_sha == previous_head || evidence.head_sha == commit),
+    "The shared review has moved to another commit pair"
+  );
+  Ok(evidence.head_sha == commit)
+}
+
+fn same_commit_pair(left: &ReviewEvidence, right: &ReviewEvidence) -> bool {
+  left.base_sha == right.base_sha && left.head_sha == right.head_sha
+}
+
+fn verify_published_pull(pull: &Pull, base: &str, commit: &str) -> Result<()> {
+  ensure!(
+    pull.base.sha == base && pull.head.sha == commit,
+    "GitHub has not confirmed the expected base and published commit"
+  );
+  ensure!(
+    pull.state == "open" && !pull.merged,
+    "The linked pull request is closed"
+  );
+  Ok(())
 }
 
 fn selected<'a>(view: &'a ProjectReview, expected_base: &str, expected_head: &str) -> Result<&'a ReviewEvidence> {
@@ -975,6 +1063,58 @@ mod tests {
       merged: false,
       merge_commit: None,
     }
+  }
+
+  #[test]
+  fn publication_accepts_only_the_linked_previous_or_published_pair() -> Result<()> {
+    let previous = evidence();
+    let commit = "c".repeat(40);
+    let link = SharedReviewLink {
+      repository_id: 1,
+      repository: "example/repo".into(),
+      number: 42,
+      base_branch: "dev".into(),
+      head_branch: "work".into(),
+    };
+    let mut shared = ProjectReview {
+      link: link.clone(),
+      revision: 2,
+      epoch: 1,
+      evidence: Some(previous.clone()),
+      feedback: Vec::new(),
+    };
+    assert!(!publication_evidence(
+      &shared,
+      &link,
+      &previous.base_sha,
+      &previous.head_sha,
+      &commit
+    )?);
+
+    let mut sampled = previous.clone();
+    sampled.head_sha = commit.clone();
+    sampled.ci = CiState::Pending;
+    let mut newer = sampled.clone();
+    newer.ci = CiState::Passing;
+    shared.evidence = Some(newer.clone());
+    assert!(publication_evidence(
+      &shared,
+      &link,
+      &previous.base_sha,
+      &previous.head_sha,
+      &commit
+    )?);
+    assert_ne!(sampled, newer);
+    assert!(same_commit_pair(&newer, &sampled));
+
+    newer.head_sha = "d".repeat(40);
+    assert!(!same_commit_pair(&newer, &sampled));
+    shared.evidence = Some(newer);
+    assert!(publication_evidence(&shared, &link, &previous.base_sha, &previous.head_sha, &commit).is_err());
+    shared.evidence = Some(sampled);
+    shared.link.number += 1;
+    assert!(publication_evidence(&shared, &link, &previous.base_sha, &previous.head_sha, &commit).is_err());
+    Ok(())
   }
 
   #[test]

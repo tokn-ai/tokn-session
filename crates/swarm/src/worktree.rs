@@ -5,6 +5,7 @@ use std::{
   process::{Command, Output},
 };
 
+pub(crate) mod publication;
 mod registration;
 pub(crate) use registration::{Registration, cleanup_obstruction, registration};
 
@@ -81,6 +82,12 @@ pub(crate) fn inspect(directory: &Path, base: &str) -> Result<WorktreeTarget> {
 }
 
 pub(crate) fn github_remote(target: &WorktreeTarget, remote: &str) -> Result<String> {
+  validate_remote_name(remote)?;
+  let url = git_line(git_success(&target.worktree, &["remote", "get-url", "--", remote])?)?;
+  github_slug(&url)
+}
+
+fn validate_remote_name(remote: &str) -> Result<()> {
   ensure!(
     !remote.is_empty()
       && remote.len() <= 128
@@ -90,8 +97,7 @@ pub(crate) fn github_remote(target: &WorktreeTarget, remote: &str) -> Result<Str
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
     "Specify a named Git remote"
   );
-  let url = git_line(git_success(&target.worktree, &["remote", "get-url", "--", remote])?)?;
-  github_slug(&url)
+  Ok(())
 }
 
 pub(crate) fn is_ancestor(target: &WorktreeTarget, ancestor: &str, descendant: &str) -> Result<bool> {
@@ -279,6 +285,13 @@ fn git_line(mut bytes: Vec<u8>) -> Result<String> {
 }
 
 fn git(directory: &Path, args: &[&str]) -> Result<Output> {
+  git_command(directory)
+    .args(args)
+    .output()
+    .context("Could not run local Git")
+}
+
+fn git_command(directory: &Path) -> Command {
   let mut command = Command::new("git");
   command
     .current_dir(directory)
@@ -289,7 +302,6 @@ fn git(directory: &Path, args: &[&str]) -> Result<Output> {
       "-c",
       "core.fsmonitor=false",
     ])
-    .args(args)
     .env("LC_ALL", "C")
     .env("GIT_NO_LAZY_FETCH", "1");
   // Inspect the selected worktree rather than a caller's overlay or index.
@@ -311,7 +323,7 @@ fn git(directory: &Path, args: &[&str]) -> Result<Output> {
   ] {
     command.env_remove(key);
   }
-  command.output().context("Could not run local Git")
+  command
 }
 
 #[cfg(test)]
