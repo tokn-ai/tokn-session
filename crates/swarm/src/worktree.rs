@@ -5,6 +5,7 @@ use std::{
   process::{Command, Output},
 };
 
+pub(crate) mod provision;
 pub(crate) mod publication;
 mod registration;
 pub(crate) use registration::{Registration, cleanup_obstruction, registration};
@@ -40,6 +41,17 @@ impl WorktreeTarget {
 }
 
 pub(crate) fn inspect(directory: &Path, base: &str) -> Result<WorktreeTarget> {
+  let (worktree, git_common_dir) = checkout_location(directory)?;
+  let baseline = resolve_base(&worktree, base)?;
+  let target = observe_checkout(worktree, git_common_dir, &baseline.0, &baseline.1)?;
+  ensure!(
+    resolve_base(&target.worktree, base)? == baseline,
+    "Git base changed during inspection; inspect it again"
+  );
+  Ok(target)
+}
+
+fn checkout_location(directory: &Path) -> Result<(PathBuf, PathBuf)> {
   let worktree = directory
     .canonicalize()
     .with_context(|| format!("Cannot resolve worktree {}", directory.display()))?;
@@ -52,7 +64,15 @@ pub(crate) fn inspect(directory: &Path, base: &str) -> Result<WorktreeTarget> {
   );
   let git_common_dir =
     git_directory(&worktree, "--git-common-dir").context("Cannot resolve the Git common directory")?;
-  let baseline = resolve_base(&worktree, base)?;
+  Ok((worktree, git_common_dir))
+}
+
+fn observe_checkout(
+  worktree: PathBuf,
+  git_common_dir: PathBuf,
+  base_ref: &str,
+  base_head: &str,
+) -> Result<WorktreeTarget> {
   let checkout = checkout_head(&worktree)?;
   let status = git_success(
     &worktree,
@@ -65,18 +85,17 @@ pub(crate) fn inspect(directory: &Path, base: &str) -> Result<WorktreeTarget> {
     ],
   )?;
   ensure!(
-    checkout_head(&worktree)? == checkout && resolve_base(&worktree, base)? == baseline,
-    "Git worktree or base changed during inspection; inspect it again"
+    checkout_head(&worktree)? == checkout,
+    "Git worktree changed during inspection; inspect it again"
   );
-  let (base_ref, base_head) = baseline;
   let (branch, head) = checkout;
   Ok(WorktreeTarget {
     worktree,
     git_common_dir,
     branch,
     head,
-    base_ref,
-    base_head,
+    base_ref: base_ref.to_owned(),
+    base_head: base_head.to_owned(),
     dirty: !status.is_empty(),
   })
 }

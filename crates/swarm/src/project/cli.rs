@@ -19,6 +19,7 @@ use super::coordinator::{self, CoordinatorCommand};
 use super::feedback_route::{self, FeedbackRouteCommand};
 use super::local_job::{DispatchArgs, LocalJobs};
 use super::peer_cli::{self, PeerCommand};
+use super::prepare_cli::{self, PrepareArgs};
 use super::publisher;
 use super::review_job::{Detail, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReviewSummary};
@@ -118,6 +119,8 @@ enum ProjectCommand {
   /// Share task artifacts and record teammate decisions.
   #[command(subcommand)]
   Artifact(ArtifactCommand),
+  /// Preview or prepare a linked Git worktree for an assigned task.
+  PrepareWorktree(PrepareArgs),
   /// Dispatch an assigned project task to a worker on this client.
   Dispatch(DispatchArgs),
   /// Inspect a shared job, or open native controls and details on its worker client.
@@ -428,6 +431,9 @@ impl ProjectArgs {
       }
       ProjectCommand::Peer(command) => return peer_cli::run(command, &client, &credential, json).await,
       ProjectCommand::Artifact(command) => return artifact_cli::run(command, &client, &credential, json).await,
+      ProjectCommand::PrepareWorktree(args) => {
+        return prepare_cli::run(args, &client, &credential, state_dir, json).await;
+      }
       ProjectCommand::Dispatch(args) => {
         if args.preview {
           return args.show_preview(&client, &credential, json).await;
@@ -716,7 +722,7 @@ impl ProjectArgs {
   }
 }
 
-fn local_state_dir(path: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn local_state_dir(path: Option<&Path>) -> Result<PathBuf> {
   path
     .map(Path::to_path_buf)
     .or_else(|| dirs::home_dir().map(|home| home.join(".tokn/swarm")))

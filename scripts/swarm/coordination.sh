@@ -126,10 +126,146 @@ drive() (
   [ "$count" -eq "$expected_count" ] || fail "Unexpected replay count for $marker"
 )
 
-prepare_worktrees() {
+lose_worktree_add_result() {
+  local checkout=$1 shim=/tmp/swarm-prepare-git
+  shift
+  docker exec -i "$owner" sh -eu -c '
+    umask 077
+    mkdir "$1"
+    cat > "$1/git"
+    chmod 700 "$1/git"
+  ' sh "$shim" <<'GIT_SHIM'
+#!/bin/sh
+set -eu
+previous=
+adds_worktree=0
+matches_destination=0
+for argument do
+  if [ "$previous" = worktree ] && [ "$argument" = add ]; then
+    adds_worktree=1
+  fi
+  if [ "$argument" = "$SWARM_FIXTURE_LOST_WORKTREE" ]; then
+    matches_destination=1
+  fi
+  previous=$argument
+done
+if [ "$adds_worktree" -eq 0 ]; then
+  exec /usr/bin/git "$@"
+fi
+test "$matches_destination" -eq 1
+test ! -e "$SWARM_FIXTURE_GIT_SHIM/succeeded"
+/usr/bin/git "$@"
+printf '%s\n' "$SWARM_FIXTURE_LOST_WORKTREE" > "$SWARM_FIXTURE_GIT_SHIM/succeeded"
+exit 73
+GIT_SHIM
+
+  # project() fixes PATH. Change it only for this confirmation, on the same runner.
+  if docker exec -i --env "PATH=$shim:/fixture/out:/usr/bin:/bin" \
+    --env HOME=/tmp/native-home --env USERPROFILE=/tmp/native-home \
+    --env "SWARM_FIXTURE_GIT_SHIM=$shim" --env "SWARM_FIXTURE_LOST_WORKTREE=$checkout" \
+    "$owner" /fixture/out/tokn-swarm --json --workspace /tmp/swarm-board --state-dir /tmp/swarm-service \
+    --tokn-session /fixture/out/tokn-session project --profile /tmp/swarm-profile "$@" \
+    >"$evidence_dir/worktree-export-b-interrupted.log" 2>&1; then
+    fail "Worktree preparation unexpectedly succeeded after losing Git's result"
+  fi
+  test "$(docker exec "$owner" cat "$shim/succeeded")" = "$checkout"
+}
+
+check_worktree_lock() {
+  local primary=$1 checkout=$2 locked=$3 output=$4
+  docker exec "$owner" git -C "$primary" worktree list --porcelain >"$output"
+  awk -v target="$checkout" -v expected_locks="$locked" '
+    $1 == "worktree" { selected = ($0 == "worktree " target); if (selected) registrations++ }
+    selected && $1 == "locked" { locks++ }
+    END { exit !(registrations == 1 && locks + 0 == expected_locks) }
+  ' "$output"
+}
+
+prepare_task_checkout() {
+  local task=$1 primary=$2 checkout=$3 base=$4
+  local preview="$evidence_dir/worktree-$task-preview.json"
+  local prepared="$evidence_dir/worktree-$task-prepared.json"
+  local replay="$evidence_dir/worktree-$task-replay.json"
+  local registrations refs checkpoint request fingerprint git_dir=
+  local -a plan=(prepare-worktree "$task" --from "$primary" --destination "$checkout" --base dev --branch "$task" --remote origin)
+
+  registrations=$(docker exec "$owner" git -C "$primary" worktree list --porcelain)
+  refs=$(docker exec "$owner" git -C "$primary" for-each-ref --format='%(refname) %(objectname)' refs/heads)
+  project "$owner" "${plan[@]}" --preview >"$preview"
+  jq -e --arg task "$task" --arg checkout "$checkout" --arg base "$base" '
+    .task == $task and .target.destination == $checkout and .target.base_ref == "refs/heads/dev" and
+      .target.base_head == $base and .target.branch == $task and .target.remote == "origin" and
+      .target.repository == "fixture-owner/swarm-reviews"
+  ' "$preview" >/dev/null
+  docker exec "$owner" test ! -e "$checkout" || fail "Preparing a preview created $task's destination"
+  test "$(docker exec "$owner" git -C "$primary" worktree list --porcelain)" = "$registrations"
+  test "$(docker exec "$owner" git -C "$primary" for-each-ref --format='%(refname) %(objectname)' refs/heads)" = "$refs"
+
+  checkpoint=$(jq -er '.board_revision | numbers' "$preview")
+  request=$(jq -er '.request_id | strings' "$preview")
+  fingerprint=$(jq -er '.target_fingerprint | strings' "$preview")
+  local -a confirmed=("${plan[@]}" --at "$checkpoint" --request-id "$request" --expect-target "$fingerprint")
+  if [[ "$task" == export-b ]]; then
+    lose_worktree_add_result "$checkout" "${confirmed[@]}"
+    check_worktree_lock "$primary" "$checkout" 1 "$evidence_dir/worktree-export-b-locked.txt"
+    git_dir=$(docker exec "$owner" git -C "$checkout" rev-parse --absolute-git-dir)
+  fi
+  project "$owner" "${confirmed[@]}" >"$prepared"
+  jq -e --arg task "$task" --arg request "$request" --arg checkout "$checkout" \
+    --arg common "$primary/.git" --arg base "$base" '
+    .task == $task and .request_id == $request and .remote == "origin" and
+      (.target | .worktree == $checkout and .git_common_dir == $common and .branch == $task and .head == $base and
+        .base_ref == "refs/heads/dev" and .base_head == $base and .dirty == false)
+  ' "$prepared" >/dev/null
+  registrations=$(docker exec "$owner" git -C "$primary" worktree list --porcelain)
+  refs=$(docker exec "$owner" git -C "$primary" for-each-ref --format='%(refname) %(objectname)' refs/heads)
+  project "$owner" "${confirmed[@]}" >"$replay"
+  jq -es '
+    length == 2 and ([.[] | {task,request_id,target,remote}] | .[0] == .[1])
+  ' "$prepared" "$replay" >/dev/null
+  test "$(docker exec "$owner" git -C "$primary" worktree list --porcelain)" = "$registrations"
+  test "$(docker exec "$owner" git -C "$primary" for-each-ref --format='%(refname) %(objectname)' refs/heads)" = "$refs"
+  test "$(docker exec "$owner" git -C "$checkout" rev-parse --verify HEAD)" = "$base"
+  test -z "$(docker exec "$owner" git -C "$checkout" status --porcelain)"
+  if [[ "$task" == export-b ]]; then
+    check_worktree_lock "$primary" "$checkout" 0 "$evidence_dir/worktree-export-b-recovered.txt"
+    test "$(docker exec "$owner" git -C "$checkout" rev-parse --absolute-git-dir)" = "$git_dir"
+    printf '%s\n' 'Exact retry recovered the same export B checkout and cleared its Git lock after losing the creation result.'
+  fi
+}
+
+reject_occupied_checkout() {
+  local primary=$1 destination=$2
+  local preview="$evidence_dir/worktree-occupied-preview.json"
+  local checkpoint request fingerprint registrations refs
+  local -a plan=(prepare-worktree export-a --from "$primary" --destination "$destination" --base dev
+    --branch export-a-occupied --remote origin)
+
+  project "$owner" "${plan[@]}" --preview >"$preview"
+  checkpoint=$(jq -er '.board_revision | numbers' "$preview")
+  request=$(jq -er '.request_id | strings' "$preview")
+  fingerprint=$(jq -er '.target_fingerprint | strings' "$preview")
+  registrations=$(docker exec "$owner" git -C "$primary" worktree list --porcelain)
+  refs=$(docker exec "$owner" git -C "$primary" for-each-ref --format='%(refname) %(objectname)' refs/heads)
   docker exec "$owner" sh -eu -c '
-    fixture=/fixture/workspaces
-    primary=$fixture/swarm-git
+    mkdir "$1"
+    printf "untouched fixture occupant\n" > "$1/occupant.txt"
+  ' sh "$destination"
+  if project "$owner" "${plan[@]}" --at "$checkpoint" --request-id "$request" --expect-target "$fingerprint" \
+    >"$evidence_dir/worktree-occupied-rejected.log" 2>&1; then
+    fail "Worktree preparation accepted a destination occupied after preview"
+  fi
+  grep -Eiq 'destination|already exists|occupied' "$evidence_dir/worktree-occupied-rejected.log"
+  test "$(docker exec "$owner" cat "$destination/occupant.txt")" = 'untouched fixture occupant'
+  test "$(docker exec "$owner" git -C "$primary" worktree list --porcelain)" = "$registrations"
+  test "$(docker exec "$owner" git -C "$primary" for-each-ref --format='%(refname) %(objectname)' refs/heads)" = "$refs"
+}
+
+prepare_worktrees() {
+  local fixture=/fixture/workspaces
+  local primary="$fixture/swarm-git" base task checkout head approval
+  docker exec "$owner" sh -eu -c '
+    primary=$1
     mkdir -p "$primary"
     git -C "$primary" init -q -b dev
     git -C "$primary" config core.hooksPath /dev/null
@@ -140,11 +276,22 @@ prepare_worktrees() {
     printf "BASE\n" > "$primary/fixture.txt"
     git -C "$primary" add -- fixture.txt
     git -C "$primary" commit -q -m "seed the common fixture"
-    for branch in export-a export-b; do
-      git -C "$primary" worktree add -q -b "$branch" "$fixture/$branch" dev
-    done
+  ' sh "$primary"
+  base=$(docker exec "$owner" git -C "$primary" rev-parse refs/heads/dev)
+  reject_occupied_checkout "$primary" "$fixture/occupied-worktree"
+  for task in export-a export-b; do
+    prepare_task_checkout "$task" "$primary" "$fixture/$task" "$base"
+  done
+  project "$observer" status | jq -e '.jobs == []' >/dev/null
+  printf '%s\n' 'Both task worktrees were prepared through the CLI. Preview and replay preserved Git registrations, and the occupied destination was rejected.'
+
+  docker exec "$owner" sh -eu -c '
+    fixture=$1
+    primary=$fixture/swarm-git
     printf "FAIL\n" > "$fixture/export-a/fixture.txt"
     git -C "$fixture/export-a" commit -q --only -m "seed the failing feature fixture" -- fixture.txt
+    test "$(git -C "$fixture/export-a" rev-parse HEAD^)" = "$(git -C "$primary" rev-parse refs/heads/dev)"
+    test "$(git -C "$fixture/export-b" rev-parse HEAD)" = "$(git -C "$primary" rev-parse refs/heads/dev)"
     remote=$fixture/swarm-remote.git
     git init -q --bare --initial-branch=dev "$remote"
     git --git-dir="$remote" config core.logAllRefUpdates always
@@ -154,9 +301,9 @@ prepare_worktrees() {
       test "$(git -C "$fixture/$branch" rev-parse --path-format=absolute --git-common-dir)" = "$primary/.git"
       test -z "$(git -C "$fixture/$branch" status --porcelain)"
     done
-  '
+  ' sh "$fixture"
   for task in export-a export-b; do
-    checkout="/fixture/workspaces/$task"
+    checkout="$fixture/$task"
     head=$(docker exec "$owner" git -C "$checkout" rev-parse HEAD)
     base=$(docker exec "$owner" git -C "$checkout" rev-parse refs/heads/dev)
     approval="$evidence_dir/worker-$task-approval.json"
