@@ -7115,6 +7115,7 @@ dependencies = [
  "tokn-session-relay",
  "tokn-session-storage",
  "tokn-session-tools",
+ "tokn-swarm",
  "tokn-viewer-connection",
  "tokn-viewer-core",
  "url",

@@ -22,6 +22,7 @@ mod timeline_recording;
 mod transport;
 mod watch_process;
 mod worker_grants;
+pub mod workspace;
 mod worktree_job;
 
 use artifacts::{Artifact, ArtifactCatalog, ArtifactInput, ArtifactSummary, DecisionInput};

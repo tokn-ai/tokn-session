@@ -45,6 +45,7 @@ pub fn run() {
       app.manage(hub_passkey::PasskeyCallbacks::default());
       app.manage(runtime_management::RuntimeRestartBroker::default());
       app.manage(ssh_viewer::SshConnections::default());
+      app.manage(commands::swarm::SwarmConnections::default());
       #[cfg(any(target_os = "linux", target_os = "macos", windows))]
       match human_command::listen(app.handle(), &paths) {
         Ok(guard) => {
@@ -96,6 +97,9 @@ pub fn run() {
       commands::local::renew_session_lists,
       commands::local::release_session_list,
       commands::local::list_registered_projects,
+      commands::swarm::swarm_open,
+      commands::swarm::swarm_watch,
+      commands::swarm::swarm_close,
       commands::local::get_session_creation_options,
       commands::local::list_session_creation_models,
       commands::local::register_project,
@@ -161,11 +165,19 @@ pub fn run() {
       commands::translation::cancel_translation,
       commands::translation::open_translation_settings,
     ])
+    .on_window_event(|window, event| {
+      if matches!(event, tauri::WindowEvent::Destroyed)
+        && let Some(swarm) = window.try_state::<commands::swarm::SwarmConnections>()
+      {
+        swarm.close_window(window.label());
+      }
+    })
     .build(tauri::generate_context!())
     .expect("error while building tokn session viewer")
     .run(|app, event| {
       if matches!(event, tauri::RunEvent::Exit) {
         app.state::<ssh_viewer::SshConnections>().shutdown();
+        app.state::<commands::swarm::SwarmConnections>().close_all();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(reviewer) = app.try_state::<human_command::DesktopReview>() {
           reviewer.close();

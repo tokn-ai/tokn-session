@@ -188,7 +188,7 @@ impl axum::serve::Listener for TlsListener {
   }
 }
 
-fn router(store: Store, port: u16) -> Router {
+pub(super) fn router(store: Store, port: u16) -> Router {
   let host = HeaderValue::from_str(&format!("127.0.0.1:{port}")).expect("a numeric host is a valid header");
   Router::new()
     .route(COMMAND_PATH, post(project_command))

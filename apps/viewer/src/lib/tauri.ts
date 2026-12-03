@@ -43,7 +43,20 @@ import type {
   SessionModelStatusRequest, SessionModelStatus, ListSessionModelsResponse,
   SessionControlRequest, SetSessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
   SessionInteractionsResponse, RespondSessionInteractionRequest,
+  OpenSwarmWorkspaceRequest, OpenedSwarmWorkspace, WatchSwarmWorkspaceRequest, SwarmWorkspaceSnapshot,
 } from "./types";
+
+export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<OpenedSwarmWorkspace> {
+  return invokeHost("swarm_open", { request });
+}
+
+export function watchSwarmWorkspace(request: WatchSwarmWorkspaceRequest): Promise<SwarmWorkspaceSnapshot | null> {
+  return invokeHost("swarm_watch", { request });
+}
+
+export function closeSwarmWorkspace(connection_id: string): Promise<void> {
+  return invokeHost("swarm_close", { request: { connection_id } });
+}
 
 export function getRpcRuntimeProfiles(send: CommandInvoker = invoke): Promise<RpcRuntimeProfilesSnapshot> {
   return send("get_rpc_runtime_profiles");

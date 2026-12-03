@@ -1,0 +1,396 @@
+use std::{fmt, path::Path};
+
+use serde::Serialize;
+use uuid::Uuid;
+
+use super::artifacts::DecisionOutcome;
+use super::cli::{load, profile_path, snapshot};
+use super::reviews::CiState;
+use super::transport::{Client, ProjectHttpError, retryable_project_read};
+use super::{Credential, JobStatus, ProjectSnapshot, WorktreeStatus};
+
+#[cfg(test)]
+mod tests;
+
+/// Read-only access to a live project through a saved local teammate profile.
+pub struct WorkspaceConnection {
+  client: Client,
+  credential: Credential,
+}
+
+impl WorkspaceConnection {
+  /// Open the fixed profile file and authenticate before returning shared data.
+  pub async fn open(profile_dir: &Path, port: u16) -> Result<(Self, WorkspaceSnapshot), WorkspaceError> {
+    if !profile_dir.is_absolute() || port == 0 {
+      return Err(WorkspaceError::InvalidProfile);
+    }
+    let directory = profile_dir.to_path_buf();
+    let profile = tokio::task::spawn_blocking(move || load(&profile_path(Some(&directory))?))
+      .await
+      .map_err(|_| WorkspaceError::InvalidProfile)?
+      .map_err(|_| WorkspaceError::InvalidProfile)?;
+    let connection = Self {
+      client: Client::new(port, &profile.certificate_der).map_err(|_| WorkspaceError::InvalidProfile)?,
+      credential: profile.credential,
+    };
+    let snapshot = connection.snapshot().await?;
+    Ok((connection, snapshot))
+  }
+
+  /// Read the current view using the connection's original profile and pin.
+  pub async fn snapshot(&self) -> Result<WorkspaceSnapshot, WorkspaceError> {
+    let current = snapshot(&self.client, &self.credential)
+      .await
+      .map_err(WorkspaceError::from_read)?;
+    self.shared_view(current)
+  }
+
+  /// Wait for a newer revision within the project server's watch window.
+  pub async fn watch(&self, after: u64) -> Result<Option<WorkspaceSnapshot>, WorkspaceError> {
+    let update = self
+      .client
+      .watch(&self.credential, after)
+      .await
+      .map_err(WorkspaceError::from_read)?;
+    update
+      .map(|current| {
+        if current.revision <= after {
+          return Err(WorkspaceError::ProtocolError);
+        }
+        self.shared_view(current)
+      })
+      .transpose()
+  }
+
+  fn shared_view(&self, current: ProjectSnapshot) -> Result<WorkspaceSnapshot, WorkspaceError> {
+    if current.project_id != self.credential.project_id
+      || !current
+        .members
+        .iter()
+        .any(|member| member.id == self.credential.member_id)
+    {
+      return Err(WorkspaceError::ProtocolError);
+    }
+    Ok(WorkspaceSnapshot::from_project(current, self.credential.member_id))
+  }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceError {
+  InvalidProfile,
+  AccessRevoked,
+  Unavailable,
+  CursorReset,
+  ProtocolError,
+}
+
+impl WorkspaceError {
+  fn from_read(error: anyhow::Error) -> Self {
+    use reqwest::StatusCode;
+
+    match error.downcast_ref::<ProjectHttpError>().map(|response| response.status) {
+      Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => Self::AccessRevoked,
+      Some(StatusCode::CONFLICT) => Self::CursorReset,
+      _ if retryable_project_read(&error) => Self::Unavailable,
+      _ => Self::ProtocolError,
+    }
+  }
+}
+
+impl fmt::Display for WorkspaceError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(match self {
+      Self::InvalidProfile => "Choose a valid local Swarm profile and port.",
+      Self::AccessRevoked => "This profile no longer has access to the Swarm project.",
+      Self::Unavailable => "The Swarm project is temporarily unavailable.",
+      Self::CursorReset => "The Swarm project revision changed. Read the current snapshot.",
+      Self::ProtocolError => "Could not verify the Swarm project response.",
+    })
+  }
+}
+
+impl std::error::Error for WorkspaceError {}
+
+/// Explicit IPC view of data shared with all active project members.
+#[derive(Serialize)]
+pub struct WorkspaceSnapshot {
+  pub project_id: Uuid,
+  pub member_id: Uuid,
+  pub revision: u64,
+  pub board_revision: u64,
+  pub brief: String,
+  pub members: Vec<WorkspaceMember>,
+  pub tasks: Vec<WorkspaceTask>,
+  pub jobs: Vec<WorkspaceJob>,
+  pub reviews: Vec<WorkspaceReview>,
+  pub artifacts: Vec<WorkspaceArtifact>,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceMember {
+  pub id: Uuid,
+  pub name: String,
+  pub owner: bool,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceTask {
+  pub id: String,
+  pub assignee: String,
+  pub prompt: String,
+  pub completed: bool,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceJob {
+  pub id: Uuid,
+  pub task: String,
+  pub owner: Uuid,
+  pub provider: String,
+  pub target: WorkspaceTarget,
+  pub observation: Option<WorkspaceObservation>,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceTarget {
+  pub repository: Option<String>,
+  pub branch: Option<String>,
+  pub head: String,
+  pub base_ref: String,
+  pub base_head: String,
+  pub dirty: bool,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceObservation {
+  pub status: WorkspaceJobStatus,
+  pub worktree: WorkspaceWorktreeStatus,
+  pub needs_input: bool,
+  pub has_session: bool,
+  pub head: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceJobStatus {
+  Starting,
+  Running,
+  Idle,
+  Stopping,
+  Stopped,
+  Failed,
+  Unavailable,
+}
+
+impl From<JobStatus> for WorkspaceJobStatus {
+  fn from(status: JobStatus) -> Self {
+    match status {
+      JobStatus::Starting => Self::Starting,
+      JobStatus::Running => Self::Running,
+      JobStatus::Idle => Self::Idle,
+      JobStatus::Stopping => Self::Stopping,
+      JobStatus::Stopped => Self::Stopped,
+      JobStatus::Failed => Self::Failed,
+      JobStatus::Unavailable => Self::Unavailable,
+    }
+  }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceWorktreeStatus {
+  Clean,
+  Dirty,
+  Changed,
+  Missing,
+  Unavailable,
+}
+
+impl From<WorktreeStatus> for WorkspaceWorktreeStatus {
+  fn from(status: WorktreeStatus) -> Self {
+    match status {
+      WorktreeStatus::Clean => Self::Clean,
+      WorktreeStatus::Dirty => Self::Dirty,
+      WorktreeStatus::Changed => Self::Changed,
+      WorktreeStatus::Missing => Self::Missing,
+      WorktreeStatus::Unavailable => Self::Unavailable,
+    }
+  }
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceReview {
+  pub job: Uuid,
+  pub link: WorkspaceReviewLink,
+  pub epoch: u64,
+  pub evidence: Option<WorkspaceReviewEvidence>,
+  pub pending_feedback: usize,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceReviewLink {
+  pub repository: String,
+  pub number: u64,
+  pub base_branch: String,
+  pub head_branch: String,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceReviewEvidence {
+  pub base_sha: String,
+  pub head_sha: String,
+  pub ci: WorkspaceCiState,
+  pub open: bool,
+  pub draft: bool,
+  pub merged: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub merge_commit: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceCiState {
+  Pending,
+  Failing,
+  Passing,
+  None,
+  Unknown,
+}
+
+impl From<CiState> for WorkspaceCiState {
+  fn from(status: CiState) -> Self {
+    match status {
+      CiState::Pending => Self::Pending,
+      CiState::Failing => Self::Failing,
+      CiState::Passing => Self::Passing,
+      CiState::None => Self::None,
+      CiState::Unknown => Self::Unknown,
+    }
+  }
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceArtifact {
+  pub id: Uuid,
+  pub task: String,
+  pub title: String,
+  pub author: Uuid,
+  pub revision: u64,
+  pub latest_decision: Option<WorkspaceArtifactDecision>,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceArtifactDecision {
+  pub outcome: WorkspaceDecisionOutcome,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceDecisionOutcome {
+  Accepted,
+  Superseded,
+}
+
+impl From<DecisionOutcome> for WorkspaceDecisionOutcome {
+  fn from(outcome: DecisionOutcome) -> Self {
+    match outcome {
+      DecisionOutcome::Accepted => Self::Accepted,
+      DecisionOutcome::Superseded => Self::Superseded,
+    }
+  }
+}
+
+impl WorkspaceSnapshot {
+  fn from_project(snapshot: ProjectSnapshot, member_id: Uuid) -> Self {
+    Self {
+      project_id: snapshot.project_id,
+      member_id,
+      revision: snapshot.revision,
+      board_revision: snapshot.board_revision,
+      brief: snapshot.brief,
+      members: snapshot
+        .members
+        .into_iter()
+        .map(|member| WorkspaceMember {
+          id: member.id,
+          name: member.name,
+          owner: member.owner,
+        })
+        .collect(),
+      tasks: snapshot
+        .tasks
+        .into_iter()
+        .map(|task| WorkspaceTask {
+          id: task.id,
+          assignee: task.assignee,
+          prompt: task.prompt,
+          completed: task.completion.is_some(),
+        })
+        .collect(),
+      jobs: snapshot
+        .jobs
+        .into_iter()
+        .map(|job| WorkspaceJob {
+          id: job.id,
+          task: job.task,
+          owner: job.owner,
+          provider: job.provider,
+          target: WorkspaceTarget {
+            repository: job.target.repository,
+            branch: job.target.branch,
+            head: job.target.head,
+            base_ref: job.target.base_ref,
+            base_head: job.target.base_head,
+            dirty: job.target.dirty,
+          },
+          observation: job.observation.map(|observation| WorkspaceObservation {
+            status: observation.status.into(),
+            worktree: observation.worktree.into(),
+            needs_input: observation.needs_input,
+            has_session: observation.has_session,
+            head: observation.head,
+          }),
+        })
+        .collect(),
+      reviews: snapshot
+        .reviews
+        .into_iter()
+        .map(|review| WorkspaceReview {
+          job: review.job,
+          link: WorkspaceReviewLink {
+            repository: review.link.repository,
+            number: review.link.number,
+            base_branch: review.link.base_branch,
+            head_branch: review.link.head_branch,
+          },
+          epoch: review.epoch,
+          evidence: review.evidence.map(|evidence| WorkspaceReviewEvidence {
+            base_sha: evidence.base_sha,
+            head_sha: evidence.head_sha,
+            ci: evidence.ci.into(),
+            open: evidence.open,
+            draft: evidence.draft,
+            merged: evidence.merged,
+            merge_commit: evidence.merge_commit,
+          }),
+          pending_feedback: review.pending_feedback,
+        })
+        .collect(),
+      artifacts: snapshot
+        .artifacts
+        .into_iter()
+        .map(|artifact| WorkspaceArtifact {
+          id: artifact.id,
+          task: artifact.task,
+          title: artifact.title,
+          author: artifact.author,
+          revision: artifact.revision,
+          latest_decision: artifact.latest_decision.map(|decision| WorkspaceArtifactDecision {
+            outcome: decision.outcome.into(),
+          }),
+        })
+        .collect(),
+    }
+  }
+}

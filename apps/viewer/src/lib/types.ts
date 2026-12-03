@@ -6,6 +6,102 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
+export type SwarmWorkspaceError =
+  | "invalid_profile" | "access_revoked" | "unavailable" | "cursor_reset" | "protocol_error" | "closed" | "busy";
+
+export interface OpenSwarmWorkspaceRequest {
+  profile_dir: string;
+  port: number;
+}
+
+export interface WatchSwarmWorkspaceRequest {
+  connection_id: string;
+  after: number;
+}
+
+export interface OpenedSwarmWorkspace {
+  connection_id: string;
+  snapshot: SwarmWorkspaceSnapshot;
+}
+
+export interface SwarmWorkspaceSnapshot {
+  project_id: string;
+  member_id: string;
+  revision: number;
+  board_revision: number;
+  brief: string;
+  members: SwarmWorkspaceMember[];
+  tasks: SwarmWorkspaceTask[];
+  jobs: SwarmWorkspaceJob[];
+  reviews: SwarmWorkspaceReview[];
+  artifacts: SwarmWorkspaceArtifact[];
+}
+
+export interface SwarmWorkspaceMember {
+  id: string;
+  name: string;
+  owner: boolean;
+}
+
+export interface SwarmWorkspaceTask {
+  id: string;
+  assignee: string;
+  prompt: string;
+  completed: boolean;
+}
+
+export interface SwarmWorkspaceJob {
+  id: string;
+  task: string;
+  owner: string;
+  provider: string;
+  target: {
+    repository: string | null;
+    branch: string | null;
+    head: string;
+    base_ref: string;
+    base_head: string;
+    dirty: boolean;
+  };
+  observation: {
+    status: "starting" | "running" | "idle" | "stopping" | "stopped" | "failed" | "unavailable";
+    worktree: "clean" | "dirty" | "changed" | "missing" | "unavailable";
+    needs_input: boolean;
+    has_session: boolean;
+    head: string | null;
+  } | null;
+}
+
+export interface SwarmWorkspaceReview {
+  job: string;
+  link: {
+    repository: string;
+    number: number;
+    base_branch: string;
+    head_branch: string;
+  };
+  epoch: number;
+  evidence: {
+    base_sha: string;
+    head_sha: string;
+    ci: "pending" | "failing" | "passing" | "none" | "unknown";
+    open: boolean;
+    draft: boolean;
+    merged: boolean;
+    merge_commit?: string;
+  } | null;
+  pending_feedback: number;
+}
+
+export interface SwarmWorkspaceArtifact {
+  id: string;
+  task: string;
+  title: string;
+  author: string;
+  revision: number;
+  latest_decision: { outcome: "accepted" | "superseded" } | null;
+}
+
 /** A remembered encryption identity; readable names never replace its pin. */
 export interface HubMachineSelection {
   kind: "hub";

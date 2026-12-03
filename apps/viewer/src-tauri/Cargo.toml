@@ -40,11 +40,13 @@ tokn-session-relay.workspace = true
 tokn-session-hub = { path = "../../../crates/hub" }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 tempfile = "3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 reqwest = { version = "0.12", default-features = false }
 tokn-session-daemon = { path = "../../../crates/daemon" }
+tokn-swarm = { path = "../../../crates/swarm" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
