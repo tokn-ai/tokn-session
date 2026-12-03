@@ -39,6 +39,9 @@ An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Project and
 attention watches resume their last displayed revision after transient errors.
+The per-task timeline retains typed job, checkout, review, CI and board changes
+in the project store. Teammates can replay them from a cursor after restart.
+It reports a history gap after eviction or when a cursor predates the upgrade.
 The worker client claims and delivers review feedback to its original native
 session. Its owner can authorize a background route for one note expressly
 routed by a named teammate to an exact PR epoch and live Grok worker. The

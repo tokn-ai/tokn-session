@@ -25,10 +25,12 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
+use super::timeline::TimelineBatch;
 use super::{Command, Credential, ProjectError, ProjectSnapshot, Reply, Store};
 
 const COMMAND_PATH: &str = "/v1/command";
 const WATCH_PATH: &str = "/v1/watch";
+const TIMELINE_WATCH_PATH: &str = "/v1/watch/timeline";
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const WATCH_WINDOW: Duration = Duration::from_secs(8);
@@ -46,6 +48,13 @@ struct Service {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WatchRequest {
+  after: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineWatchRequest<T> {
+  task: T,
   after: u64,
 }
 
@@ -184,6 +193,7 @@ fn router(store: Store, port: u16) -> Router {
   Router::new()
     .route(COMMAND_PATH, post(project_command))
     .route(WATCH_PATH, post(project_watch))
+    .route(TIMELINE_WATCH_PATH, post(timeline_watch))
     .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
     .layer(middleware::from_fn_with_state(host, native_only))
     .with_state(Service {
@@ -276,6 +286,51 @@ async fn project_watch(
 ) -> Result<Json<Option<ProjectSnapshot>>, ApiError> {
   let credential = credential(&headers)?.ok_or(ProjectError::Unauthorized)?;
   let WatchRequest { after } = body(request)?;
+  watch_revision(
+    state,
+    credential,
+    after,
+    || Command::Snapshot,
+    |reply| match reply {
+      Reply::Snapshot(snapshot) => Ok((snapshot.revision, snapshot)),
+      _ => Err(ApiError::internal()),
+    },
+  )
+  .await
+  .map(Json)
+}
+
+async fn timeline_watch(
+  State(state): State<Service>,
+  headers: HeaderMap,
+  request: Result<Json<TimelineWatchRequest<String>>, JsonRejection>,
+) -> Result<Json<Option<TimelineBatch>>, ApiError> {
+  let credential = credential(&headers)?.ok_or(ProjectError::Unauthorized)?;
+  let TimelineWatchRequest { task, after } = body(request)?;
+  watch_revision(
+    state,
+    credential,
+    after,
+    || Command::Timeline {
+      task: task.clone(),
+      after: Some(after),
+    },
+    |reply| match reply {
+      Reply::Timeline(batch) => Ok((batch.through_revision, batch)),
+      _ => Err(ApiError::internal()),
+    },
+  )
+  .await
+  .map(Json)
+}
+
+async fn watch_revision<T>(
+  state: Service,
+  credential: Credential,
+  after: u64,
+  command: impl Fn() -> Command,
+  take_update: impl Fn(Reply) -> Result<(u64, T), ApiError>,
+) -> Result<Option<T>, ApiError> {
   let permit = Arc::new(state.watchers.try_acquire_owned().map_err(|_| ApiError::busy())?);
   let credential = Arc::new(credential);
   let mut changes = state.store.subscribe();
@@ -284,26 +339,25 @@ async fn project_watch(
     let store = state.store.clone();
     let credential = credential.clone();
     let read_permit = permit.clone();
+    let command = command();
     let response = tokio::task::spawn_blocking(move || {
       let _permit = read_permit;
-      store.command(Some(&credential), Command::Snapshot)
+      store.command(Some(&credential), command)
     })
     .await
     .map_err(|_| ApiError::internal())??;
-    let Reply::Snapshot(snapshot) = response else {
-      return Err(ApiError::internal());
-    };
-    if snapshot.revision > after {
-      return Ok(Json(Some(snapshot)));
+    let (revision, update) = take_update(response)?;
+    if revision > after {
+      return Ok(Some(update));
     }
-    if snapshot.revision < after {
+    if revision < after {
       return Err(ApiError(
         StatusCode::CONFLICT,
         "Project revision moved backwards; read the project snapshot again".into(),
       ));
     }
     if Instant::now() >= deadline {
-      return Ok(Json(None));
+      return Ok(None);
     }
     // Recheck authorization after each committed change. A final read at the
     // deadline also catches writes by a separate server process.
@@ -384,7 +438,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn an_open_watch_rechecks_revoked_members_before_returning_a_new_revision() {
+  async fn open_watches_recheck_revoked_members_before_returning_a_new_revision() {
+    use super::super::Change;
+
     let (_directory, store, owner) = project();
     let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
     let member = Credential::generate(invitation.project_id, invitation.member_id);
@@ -412,11 +468,34 @@ mod tests {
         )
         .is_ok()
     );
+    let revision = store.read().unwrap().board_revision();
+    store
+      .command(
+        Some(&owner),
+        Command::Update {
+          expected_revision: revision,
+          change: Change::Add {
+            task: "verification".into(),
+            assignee: "lead".into(),
+            prompt: "Verify the fixture.".into(),
+          },
+        },
+      )
+      .unwrap();
     let Some(Reply::Snapshot(before)) = store.command(Some(&member), Command::Snapshot).ok() else {
       panic!("member could not read the project snapshot");
     };
     let request = post(WATCH_PATH, &WatchRequest { after: before.revision }, Some(&member));
-    let mut watch = Box::pin(router(store.clone(), PORT).oneshot(request));
+    let timeline = post(
+      TIMELINE_WATCH_PATH,
+      &TimelineWatchRequest {
+        task: "verification",
+        after: before.revision,
+      },
+      Some(&member),
+    );
+    let app = router(store.clone(), PORT);
+    let mut watch = Box::pin(async { tokio::join!(app.clone().oneshot(request), app.oneshot(timeline)) });
     assert!(
       tokio::time::timeout(Duration::from_millis(100), &mut watch)
         .await
@@ -432,11 +511,62 @@ mod tests {
         )
         .is_ok()
     );
-    let response = tokio::time::timeout(Duration::from_secs(3), watch)
-      .await
-      .unwrap()
-      .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (snapshot, timeline) = tokio::time::timeout(Duration::from_secs(3), watch).await.unwrap();
+    assert_eq!(snapshot.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(timeline.unwrap().status(), StatusCode::UNAUTHORIZED);
+  }
+
+  #[tokio::test]
+  async fn timeline_watch_resumes_after_restart_and_advances_past_unrelated_updates() {
+    use super::super::Change;
+    use axum::body::to_bytes;
+
+    let (_directory, store, owner) = project();
+    for task in ["verification", "other"] {
+      store
+        .command(
+          Some(&owner),
+          Command::Update {
+            expected_revision: store.read().unwrap().board_revision(),
+            change: Change::Add {
+              task: task.into(),
+              assignee: "lead".into(),
+              prompt: "Verify the fixture.".into(),
+            },
+          },
+        )
+        .unwrap();
+    }
+    let after = store.read().unwrap().revision;
+    let restarted = Store::new(store.path.clone());
+    let app = router(restarted, PORT);
+    let update = |after| {
+      app.clone().oneshot(post(
+        TIMELINE_WATCH_PATH,
+        &TimelineWatchRequest {
+          task: "verification",
+          after,
+        },
+        Some(&owner),
+      ))
+    };
+    let response = update(after - 2).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let batch: TimelineBatch =
+      serde_json::from_slice(&to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await.unwrap()).unwrap();
+    assert_eq!(batch.project_id, owner.project_id);
+    assert_eq!(batch.task, "verification");
+    assert_eq!(batch.through_revision, after);
+    assert_eq!(batch.events.len(), 1);
+
+    let response = update(after - 1).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let batch: TimelineBatch =
+      serde_json::from_slice(&to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await.unwrap()).unwrap();
+    assert_eq!(batch.through_revision, after);
+    assert!(batch.events.is_empty());
+    assert_eq!(update(after + 1).await.unwrap().status(), StatusCode::CONFLICT);
   }
 
   #[tokio::test]
@@ -871,6 +1001,21 @@ impl Client {
 
   pub(crate) async fn watch(&self, credential: &Credential, after: u64) -> Result<Option<ProjectSnapshot>> {
     self.post(WATCH_PATH, Some(credential), &WatchRequest { after }).await
+  }
+
+  pub(super) async fn watch_timeline(
+    &self,
+    credential: &Credential,
+    task: &str,
+    after: u64,
+  ) -> Result<Option<TimelineBatch>> {
+    self
+      .post(
+        TIMELINE_WATCH_PATH,
+        Some(credential),
+        &TimelineWatchRequest { task, after },
+      )
+      .await
   }
 
   async fn post<T: Serialize, R: DeserializeOwned>(

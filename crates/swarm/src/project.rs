@@ -13,6 +13,9 @@ mod publisher;
 mod review_job;
 mod reviews;
 mod revision;
+mod timeline;
+mod timeline_cli;
+mod timeline_recording;
 mod transport;
 mod watch_process;
 mod worker_grants;
@@ -27,6 +30,8 @@ use reviews::{
   DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence, ReviewSummary, SharedReviewLink,
   StoredReview,
 };
+use timeline::{Journal, TimelineBatch};
+use timeline_recording::ActivitySource;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -36,13 +41,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokn_session_storage::{read_private_json, update_private_json};
+use tokn_session_storage::{read_private_json, update_private_json, update_private_json_with_compaction};
 use uuid::Uuid;
 
 use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
-const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
-const STATE_VERSION: u32 = 5;
+// Leave room for the bounded task timeline alongside existing project data.
+const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
+const STATE_VERSION: u32 = 6;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -101,6 +107,10 @@ impl Credential {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
   Snapshot,
+  Timeline {
+    task: String,
+    after: Option<u64>,
+  },
   Invite {
     name: String,
     invitation: Credential,
@@ -218,6 +228,7 @@ enum Change {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 enum Reply {
   Snapshot(ProjectSnapshot),
+  Timeline(TimelineBatch),
   Job(Option<JobAdmission>),
   Review(Option<ProjectReview>),
   Feedback(FeedbackView),
@@ -297,6 +308,8 @@ struct State {
   peer_exchange: PeerExchange,
   #[serde(default, skip_serializing_if = "ArtifactCatalog::is_empty")]
   artifacts: ArtifactCatalog,
+  #[serde(default)]
+  timeline: Journal,
 }
 
 #[derive(Clone)]
@@ -355,6 +368,7 @@ impl Store {
         reviews: BTreeMap::new(),
         peer_exchange: PeerExchange::default(),
         artifacts: ArtifactCatalog::default(),
+        timeline: Journal::new(1),
       })
     })
     .map_err(anyhow::Error::msg)?;
@@ -377,6 +391,17 @@ impl Store {
         state.authenticate(Some(actor))?;
         let pending = state.peer_pending(actor.member_id)?;
         return Ok(Reply::Snapshot(state.snapshot(pending)));
+      }
+      Command::Timeline { task, after } => {
+        let state = self.read().map_err(ProjectError::Internal)?;
+        state.authenticate(credential)?;
+        if !state.tasks.contains_key(&task) {
+          return Err(unknown_task());
+        }
+        return state
+          .timeline
+          .read(state.project_id, task, state.revision, after)
+          .map(Reply::Timeline);
       }
       Command::Job { id } => {
         let state = self.read().map_err(ProjectError::Internal)?;
@@ -413,24 +438,37 @@ impl Store {
     let mut rejection = None;
     let mut reply = Reply::Updated;
     let mut watch_changed = false;
-    update_private_json(&self.path, MAX_PROJECT_BYTES, |existing: Option<State>| {
-      let mut state = existing
-        .filter(State::supported)
-        .ok_or("Unknown or uninitialized live project")?;
-      let revision = state.revision;
-      match state.mutate(credential, command) {
-        Ok(result) => {
-          reply = result;
-          watch_changed = state.revision != revision;
-          state.version = STATE_VERSION;
-          Ok(state)
+    update_private_json_with_compaction(
+      &self.path,
+      MAX_PROJECT_BYTES,
+      |existing: Option<State>| {
+        let mut state = existing
+          .filter(State::supported)
+          .ok_or("Unknown or uninitialized live project")?;
+        let revision = state.revision;
+        let activity = ActivitySource::before(&state, &command);
+        match state.mutate(credential, command) {
+          Ok(result) => {
+            watch_changed = state.revision != revision;
+            state.timeline.start(revision);
+            if watch_changed
+              && let Some(credential) = credential
+              && let Some((task, event)) = activity.and_then(|source| source.after(&state, &result))
+            {
+              state.timeline.record(state.revision, task, credential.member_id, event);
+            }
+            reply = result;
+            state.version = STATE_VERSION;
+            Ok(state)
+          }
+          Err(error) => {
+            rejection = Some(error);
+            Err("Project operation rejected".into())
+          }
         }
-        Err(error) => {
-          rejection = Some(error);
-          Err("Project operation rejected".into())
-        }
-      }
-    })
+      },
+      |state, excess| state.timeline.compact(excess),
+    )
     .map_err(|error| rejection.unwrap_or_else(|| ProjectError::Internal(anyhow!(error))))?;
     if watch_changed {
       self.changes.send_modify(|_| {});

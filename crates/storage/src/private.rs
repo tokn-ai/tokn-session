@@ -209,17 +209,34 @@ pub fn update_private_json<T: Serialize + DeserializeOwned>(
   max_bytes: u64,
   update: impl FnOnce(Option<T>) -> Result<T, String>,
 ) -> Result<T, String> {
+  update_private_json_with_compaction(path, max_bytes, update, |_, _| Ok(false))
+}
+
+/// Update private JSON and allow the caller to discard optional data when the resulting value exceeds the byte limit.
+/// The compactor receives the excess byte count and returns whether it changed the value. Returning false leaves the old file intact.
+pub fn update_private_json_with_compaction<T: Serialize + DeserializeOwned>(
+  path: &Path,
+  max_bytes: u64,
+  update: impl FnOnce(Option<T>) -> Result<T, String>,
+  mut compact: impl FnMut(&mut T, u64) -> Result<bool, String>,
+) -> Result<T, String> {
   let parent = path
     .parent()
     .filter(|parent| !parent.as_os_str().is_empty())
     .ok_or("Private JSON needs a parent")?;
   private_directory(parent)?;
   let _lock = TransactionLock(acquire_lock(&lock_path(path))?);
-  let value = update(read_private_json(path, max_bytes)?)?;
-  let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
-  if bytes.len() as u64 > max_bytes {
-    return Err("Updated private JSON exceeds its size limit".into());
-  }
+  let mut value = update(read_private_json(path, max_bytes)?)?;
+  let bytes = loop {
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
+    let excess = (bytes.len() as u64).saturating_sub(max_bytes);
+    if excess == 0 {
+      break bytes;
+    }
+    if !compact(&mut value, excess)? {
+      return Err("Updated private JSON exceeds its size limit".into());
+    }
+  };
   let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
   temporary
     .write_all(&bytes)
