@@ -42,9 +42,9 @@ struct HostIdentity {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
-  credential: Credential,
-  certificate_der: Vec<u8>,
+pub(super) struct Profile {
+  pub(super) credential: Credential,
+  pub(super) certificate_der: Vec<u8>,
 }
 
 #[derive(Serialize)]
@@ -747,7 +747,7 @@ pub(super) fn private_path(path: &Path) -> Result<PathBuf> {
   Ok(path)
 }
 
-fn profile_path(profile: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn profile_path(profile: Option<&Path>) -> Result<PathBuf> {
   let directory = profile.context("Choose a private directory with --profile")?;
   Ok(private_path(&directory.join(".tokn-swarm-profile"))?.join("credential.json"))
 }
@@ -756,7 +756,7 @@ fn invitation_path(directory: &Path) -> Result<PathBuf> {
   Ok(private_path(&directory.join(".tokn-swarm-invite"))?.join("invitation.json"))
 }
 
-fn load(path: &Path) -> Result<Profile> {
+pub(super) fn load(path: &Path) -> Result<Profile> {
   let profile: Profile = read_private_json(path, MAX_PROFILE_BYTES)
     .map_err(anyhow::Error::msg)?
     .context("No credential is saved in the supplied directory")?;

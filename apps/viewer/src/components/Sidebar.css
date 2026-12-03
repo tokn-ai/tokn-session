@@ -10,6 +10,11 @@
   border-bottom: 1px solid var(--border);
 }
 
+.sidebar__destinations {
+  display: grid;
+  gap: 4px;
+}
+
 .sidebar__creation {
   display: flex;
   gap: 6px;

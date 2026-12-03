@@ -9,6 +9,8 @@ pub(crate) mod preferences;
 #[cfg(desktop)]
 pub(crate) mod runtimes;
 #[cfg(desktop)]
+pub(crate) mod swarm;
+#[cfg(desktop)]
 pub(crate) mod tools;
 #[cfg(desktop)]
 pub(crate) mod translation;

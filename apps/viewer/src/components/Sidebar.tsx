@@ -11,7 +11,7 @@ import {
 } from "../lib/types";
 import { knownSessionAncestors, providerLabel } from "../lib/state";
 import { SESSION_ACTIVITY_LABELS } from "../lib/sessionActivity";
-import { ActivityIcon, CloseIcon, FilterIcon, PanelIcon, SearchIcon, WarningIcon } from "./Icons";
+import { ActivityIcon, BranchIcon, CloseIcon, FilterIcon, PanelIcon, SearchIcon, WarningIcon } from "./Icons";
 import { useSidebarGroups } from "../lib/useSidebarGroups";
 import { LoadingRows } from "./StateView";
 import { SessionDraftRows } from "./SessionDraftRows";
@@ -24,6 +24,8 @@ import "./Sidebar.css";
 interface SidebarProps {
   on_workspace_open?: () => void;
   workspace_selected?: boolean;
+  on_swarm_open?: () => void;
+  swarm_selected?: boolean;
   activity_filter?: SessionActivityFilter;
   on_clear_activity_filter?: () => void;
   drafts?: readonly SessionDraft[];
@@ -93,6 +95,8 @@ function navigateSessionRows(event: KeyboardEvent<HTMLElement>) {
 export function Sidebar({
   on_workspace_open,
   workspace_selected = false,
+  on_swarm_open,
+  swarm_selected = false,
   activity_filter = "all",
   on_clear_activity_filter,
   drafts = [],
@@ -202,10 +206,16 @@ export function Sidebar({
       </header>
 
       <div className="sidebar__controls">
-        {on_workspace_open && <button type="button" className="workspace-nav"
-          aria-current={workspace_selected ? "page" : undefined} onClick={on_workspace_open}>
-          <ActivityIcon />Workspace
-        </button>}
+        {(on_workspace_open || on_swarm_open) && <nav aria-label="Viewer destinations" className="sidebar__destinations">
+          {on_workspace_open && <button type="button" className="workspace-nav"
+            aria-current={workspace_selected ? "page" : undefined} onClick={on_workspace_open}>
+            <ActivityIcon />Workspace
+          </button>}
+          {on_swarm_open && <button type="button" className="workspace-nav"
+            aria-current={swarm_selected ? "page" : undefined} onClick={on_swarm_open}>
+            <BranchIcon />Swarm
+          </button>}
+        </nav>}
         {(on_new_session || on_add_project) && <div className="sidebar__creation">
           {on_new_session && <button className="sidebar__new" type="button"
             disabled={!workspace_available} onClick={() => on_new_session()}>

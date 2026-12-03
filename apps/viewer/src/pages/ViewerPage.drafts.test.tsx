@@ -8,24 +8,39 @@ import type { SessionDraft } from "../lib/useSessionDrafts";
 import type { CreateProjectSessionRequest, ManagedSessionDialogResponse, ManagedSessionSnapshot, RegisteredProject, SessionSummary } from "../lib/types";
 import { ViewerPage } from "./ViewerPage";
 
-const calls = vi.hoisted(() => ({ clear: vi.fn(), select: vi.fn(), open_created: vi.fn(), respond: vi.fn() }));
+const calls = vi.hoisted(() => ({ clear: vi.fn(), select: vi.fn(), open_created: vi.fn(), respond: vi.fn(),
+  mobile_sidebar: vi.fn(), viewer_visible: vi.fn(), desktop: true, inspector_open: false,
+}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
-vi.mock("../lib/transport", async (original) => ({ ...await original<typeof import("../lib/transport")>(), isDesktop: () => true,
+vi.mock("../lib/transport", async (original) => ({ ...await original<typeof import("../lib/transport")>(), isDesktop: () => calls.desktop,
   captureTransport: () => ({ invoke, listen, release: invoke, on_close: () => () => {} }),
 }));
 vi.mock("../components/TranslationProvider", () => ({ TranslationProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("../components/QuestionAnswersProvider", () => ({ QuestionAnswersProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("../components/SessionDrawer", () => ({ SessionDrawer: ({ children }: { children: ReactNode }) => children }));
-vi.mock("../components/Inspector", () => ({ Inspector: () => null }));
-vi.mock("../components/StatusBar", () => ({ StatusBar: () => null }));
+vi.mock("../components/Inspector", () => ({ Inspector: ({ is_open }: { is_open: boolean }) =>
+  is_open ? <aside aria-label="Inspector" /> : null }));
+vi.mock("../components/StatusBar", () => ({ StatusBar: ({ conversation_available }: { conversation_available: boolean }) =>
+  <output aria-label="Conversation status">{conversation_available ? "Available" : "Unavailable"}</output> }));
 vi.mock("../components/SettingsDialog", () => ({ SettingsDialog: () => null }));
 vi.mock("../components/RelayConnection", () => ({ RelayConnection: () => null }));
 vi.mock("../components/Conversation", () => ({ Conversation: ({ session }: { session: SessionSummary | null }) =>
   <main aria-label="Saved conversation">{session?.title ?? "Choose a session"}</main> }));
-vi.mock("../components/Sidebar", () => ({ Sidebar: ({ drafts = [], on_new_session, on_draft_select, on_session_select }: {
+vi.mock("../components/SwarmWorkspace", () => ({ SwarmWorkspace: ({ on_sidebar_open }: { on_sidebar_open: () => void }) =>
+  <main className="swarm-workspace"><h1 tabIndex={-1}>Swarm</h1><button className="mobile-sidebar-button" onClick={on_sidebar_open}>Open sessions</button></main> }));
+vi.mock("../components/SessionInbox", () => ({ SessionInbox: () =>
+  <main className="inbox-heading"><h1 tabIndex={-1}>Session inbox</h1></main> }));
+vi.mock("../components/Sidebar", () => ({ Sidebar: ({ drafts = [], on_new_session, on_draft_select, on_session_select,
+  on_workspace_open, on_swarm_open, on_collapse, swarm_selected, workspace_selected }: {
   drafts?: SessionDraft[]; on_new_session: () => void; on_draft_select: (draft_id: string) => void; on_session_select: (key: string) => void;
-}) => <nav aria-label="Sessions">
+  on_workspace_open: () => void; on_swarm_open?: () => void; on_collapse: () => void;
+  swarm_selected: boolean; workspace_selected: boolean;
+}) => <nav aria-label="Sessions" className="sidebar">
+  <button onClick={on_collapse}>Collapse sessions</button>
+  <input type="search" aria-label="Search sessions" />
+  <button onClick={on_workspace_open} aria-current={workspace_selected ? "page" : undefined}>Workspace</button>
+  {on_swarm_open && <button onClick={on_swarm_open} aria-current={swarm_selected ? "page" : undefined}>Swarm</button>}
   <button onClick={on_new_session}>New session</button><button onClick={() => on_session_select("pi:existing")}>Existing session</button>
   {drafts.map((draft) => <button key={draft.draft_id} data-testid="draft-row" onClick={() => on_draft_select(draft.draft_id)}>{draft.prompt || "Empty draft"}</button>)}
 </nav> }));
@@ -54,13 +69,17 @@ const workspace = {
   ] }),
 };
 vi.mock("../lib/useProjectWorkspace", () => ({ useProjectWorkspace: () => workspace }));
-vi.mock("../lib/useViewerState", () => ({ useViewerState: () => {
+vi.mock("../lib/useViewerState", () => ({ useViewerState: (visible: boolean) => {
+  calls.viewer_visible(visible);
   const [session, setSession] = useState<SessionSummary | null>(existing);
   const clearSessionSelection = useCallback(() => { calls.clear(); setSession(null); }, []);
   const selectSession = useCallback((session_key: string) => { calls.select(session_key); setSession(existing); }, []);
   const openCreatedSession = useCallback((next: SessionSummary) => { calls.open_created(next); setSession(next); }, []);
   return { selectedSessionKey: session?.session_key ?? null, selectedSession: session,
-    clearSessionSelection, selectSession, selectQuestionSession: selectSession, openCreatedSession };
+    clearSessionSelection, selectSession, selectQuestionSession: selectSession, openCreatedSession,
+    setMobileSidebarOpen: calls.mobile_sidebar, inspectorOpen: calls.inspector_open,
+    sessions: [], enabledProviders: new Set(["pi"]), pendingProviders: [], sourceErrors: [],
+  };
 } }));
 
 let emit: (event: { payload: ManagedSessionSnapshot }) => void;
@@ -86,6 +105,8 @@ async function startDraft(prompt: string, provider?: "qoder") {
   return firstRequest().request_id;
 }
 beforeEach(() => {
+  calls.desktop = true;
+  calls.inspector_open = false;
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   vi.mocked(listen).mockImplementation(async (name, handler) => {
     if (name === "managed-session-changed") emit = handler as typeof emit;
@@ -222,4 +243,54 @@ describe("draft selection in the viewer", () => {
     expect(calls.respond).toHaveBeenCalledExactlyOnceWith({ request_id, dialog_id: "setup-question", confirmed: true, cancelled: false });
     expect(calls.open_created).not.toHaveBeenCalled();
   });
+});
+
+describe("Swarm navigation in the viewer", () => {
+  it("opens a local project surface and returns to existing sessions, drafts, and the inbox", async () => {
+    calls.inspector_open = true;
+    render(<SessionDraftsProvider enabled><ViewerPage /></SessionDraftsProvider>);
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Conversation status")).toHaveTextContent("Available");
+
+    fireEvent.click(screen.getByRole("button", { name: "Swarm" }));
+    const heading = screen.getByRole("heading", { name: "Swarm" });
+    await waitFor(() => expect(heading).toHaveFocus());
+    expect(screen.getByRole("button", { name: "Swarm" })).toHaveAttribute("aria-current", "page");
+    expect(calls.mobile_sidebar).toHaveBeenCalledWith(false);
+    expect(calls.viewer_visible).toHaveBeenLastCalledWith(false);
+    expect(calls.clear).not.toHaveBeenCalled();
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Conversation status")).toHaveTextContent("Unavailable");
+    const reopen = screen.getByRole("button", { name: "Open sessions" });
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sessions" }));
+    await waitFor(() => expect(reopen).toHaveFocus());
+    fireEvent.click(reopen);
+    await waitFor(() => expect(screen.getByRole("searchbox", { name: "Search sessions" })).toHaveFocus());
+
+    fireEvent.click(screen.getByRole("button", { name: "Existing session" }));
+    expect(screen.getByRole("main", { name: "Saved conversation" })).toHaveTextContent("Existing task");
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+    expect(calls.viewer_visible).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "First message" }), { target: { value: "Keep this draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Swarm" }));
+    expect(screen.queryByRole("textbox", { name: "First message" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep this draft" }));
+    expect(screen.getByRole("textbox", { name: "First message" })).toHaveValue("Keep this draft");
+
+    fireEvent.click(screen.getByRole("button", { name: "Swarm" }));
+    fireEvent.click(screen.getByRole("button", { name: "Workspace" }));
+    expect(screen.getByRole("heading", { name: "Session inbox" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Workspace" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "Keep this draft" })).toBeInTheDocument();
+  });
+
+  it.each([{ remote: true, desktop: true }, { remote: false, desktop: false }])(
+    "withholds Swarm when remote=$remote and desktop=$desktop", ({ remote, desktop }) => {
+      calls.desktop = desktop;
+      render(<SessionDraftsProvider enabled><ViewerPage remote={remote} /></SessionDraftsProvider>);
+      expect(screen.queryByRole("button", { name: "Swarm" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Workspace" })).toBeInTheDocument();
+    },
+  );
 });
