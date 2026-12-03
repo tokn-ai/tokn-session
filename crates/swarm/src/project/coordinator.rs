@@ -1,10 +1,12 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use tokn_session_storage::{acquire_private_lock, read_private_json, update_private_json};
 use uuid::Uuid;
 
@@ -15,6 +17,7 @@ const VERSION: u32 = 1;
 // Match the daemon's message limit and allow the longest UTF-8 encoding.
 const MAX_MESSAGE_CHARS: usize = 16 * 1024;
 const MAX_STATE_BYTES: u64 = 256 * 1024;
+const FIRST_INPUT_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Subcommand)]
 pub(super) enum CoordinatorCommand {
@@ -128,12 +131,8 @@ pub(super) async fn run(
       let _operation = Operation::acquire(&path)?;
       let binding = load(&path)?;
       let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
-      let receipt = existing_receipt(&managed, &binding).await?;
+      let receipt = ready_for_follow_up(&managed, &binding).await?;
       remember_receipt(&path, &receipt)?;
-      ensure!(
-        receipt.creation_input_state == Some(FirstInputState::Accepted),
-        "The daemon has not confirmed the first coordinator message. Inspect coordinator status before sending more."
-      );
       let result = managed.send(&receipt, Uuid::new_v4(), &message, None).await?;
       if json {
         print_json(&serde_json::json!({"request_id": result.request_id, "status": result.status}))?;
@@ -210,10 +209,33 @@ fn load(path: &Path) -> Result<Binding> {
 }
 
 async fn existing_receipt(managed: &Managed, binding: &Binding) -> Result<Receipt> {
-  managed
+  let receipt = managed
     .status(binding.request_id)
     .await?
-    .context("The local daemon has no receipt for this coordinator conversation")
+    .context("The local daemon has no receipt for this coordinator conversation")?;
+  binding.verify_receipt(&receipt).map_err(anyhow::Error::msg)?;
+  Ok(receipt)
+}
+
+async fn ready_for_follow_up(managed: &Managed, binding: &Binding) -> Result<Receipt> {
+  let deadline = Instant::now() + FIRST_INPUT_WAIT;
+  loop {
+    let receipt = existing_receipt(managed, binding).await?;
+    if receipt.creation_input_state == Some(FirstInputState::Accepted) && receipt.session_key.is_some() {
+      return Ok(receipt);
+    }
+    let now = Instant::now();
+    ensure!(
+      now < deadline
+        && receipt.creation_input_state != Some(FirstInputState::Rejected)
+        && !matches!(
+          receipt.status,
+          SessionStatus::Failed | SessionStatus::Stopped | SessionStatus::Stopping
+        ),
+      "The daemon has not confirmed the first coordinator message and its native session. Inspect coordinator status before sending more."
+    );
+    tokio::time::sleep_until((now + Duration::from_millis(200)).min(deadline)).await;
+  }
 }
 
 fn remember_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
