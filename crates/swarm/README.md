@@ -56,6 +56,34 @@ explicit new one. Use `job --request-id <uuid>` to inspect that attempt.
 Daemon-backed jobs keep their dispatch metadata, private session data, and
 working-directory paths in the local run directory.
 
+### Watch and control a job
+
+```sh
+tokn-swarm watch examples --as alex
+tokn-swarm send examples --as alex --prompt 'Check the sample against the brief.'
+tokn-swarm stop examples --as alex
+```
+
+`watch` follows the selected job's live state, worker output, and human requests.
+It refreshes from the daemon when a new client connects or an event stream
+reconnects. Add `--json` to receive one JSON update per line. `job --json` gives
+one current snapshot, including the exact identities and choices advertised by
+pending requests. `send --delivery steer` requests strict active-turn steering
+and `send --delivery queue` requests a queued follow-up where supported. The
+daemon reports whether it accepted the action. When delivery is uncertain,
+inspect the job before sending again.
+
+`answer` accepts a JSON object on standard input. Use a fresh UUID for the
+response and copy the live IDs and choices from `job --json` or `watch --json`.
+The command's `--request-id` selects the dispatch attempt if the task has more
+than one. The answer's JSON `request_id` identifies the human response.
+For an RPC permission request, use `type: "rpc"`, `request_id`, `runtime_id`,
+`instance_id`, `interaction_id`, and a `response` object with
+`{"type":"permission","decision":"allow_once"}` or the advertised deny choice.
+For a Pi dialog, use `type: "pi"`, `request_id`, `dialog_id`, and a `response`
+object with the dialog's `value`, `confirmed`, or `cancelled` field. Keep secret
+answers in the input stream and out of shell arguments and shared board files.
+
 ### Run the original Grok batch workflow
 
 Give each worker a working directory. Supply existing checkouts or worktrees

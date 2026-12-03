@@ -8,6 +8,11 @@ use uuid::Uuid;
 
 use crate::worktree::{self, WorktreeTarget};
 
+mod attention;
+mod control;
+pub(crate) use attention::{ActionStatus, Answer, Attention};
+pub(crate) use control::{ControlResult, Delivery};
+
 pub(crate) struct Managed(DaemonClient);
 
 /// The local daemon's creation receipt, excluding the embedded history summary.
@@ -69,6 +74,20 @@ pub(crate) struct Live {
   pub(crate) is_running: Option<bool>,
   pub(crate) available: bool,
   pub(crate) message: String,
+  pub(crate) live_output: Option<LiveOutput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct LiveOutput {
+  pub(crate) parts: Vec<LivePart>,
+  pub(crate) truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct LivePart {
+  pub(crate) kind: String,
+  pub(crate) text: String,
+  pub(crate) status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +118,17 @@ struct CreationError {
 }
 
 impl Managed {
+  pub(crate) async fn existing() -> Result<Option<Self>> {
+    tokn_session_daemon::discover()
+      .await
+      .map(|client| client.map(Self))
+      .map_err(anyhow::Error::msg)
+  }
+
+  pub(crate) async fn events(&self) -> Result<tokn_session_daemon::DaemonEvents> {
+    self.0.event_stream().await.map_err(anyhow::Error::msg)
+  }
+
   pub(crate) async fn connect(tokn_session: &Path) -> Result<Self> {
     tokn_session_daemon::ensure_with_executable(tokn_session)
       .await
@@ -212,13 +242,18 @@ impl Managed {
     let Some(session_key) = receipt.session_key.as_deref() else {
       return Ok(None);
     };
-    let live: Live = self
+    let mut live: Live = self
       .request("get_session_control", json!({"session_key": session_key}))
       .await?;
     ensure!(
       live.session_key == session_key && live.provider == receipt.provider,
       "The daemon returned control state for a different session"
     );
+    if let Some(output) = &mut live.live_output {
+      output
+        .parts
+        .retain(|part| matches!(part.kind.as_str(), "text" | "tool"));
+    }
     Ok(Some(live))
   }
 

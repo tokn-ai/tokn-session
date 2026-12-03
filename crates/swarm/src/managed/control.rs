@@ -1,0 +1,105 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{ActionStatus, Managed, Receipt, SessionStatus};
+
+#[derive(Clone, Copy, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Delivery {
+  Prompt,
+  Steer,
+  Queue,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ControlResult {
+  pub(crate) request_id: Uuid,
+  pub(crate) status: ActionStatus,
+  pub(crate) message: String,
+}
+
+impl Managed {
+  pub(crate) async fn send(
+    &self,
+    receipt: &Receipt,
+    request_id: Uuid,
+    text: &str,
+    delivery: Option<Delivery>,
+  ) -> Result<ControlResult> {
+    let session_key = receipt
+      .session_key
+      .as_deref()
+      .context("the daemon has no verified native session yet")?;
+    self
+      .control(
+        "submit_session_input",
+        request_id,
+        json!({"request_id": request_id, "session_key": session_key, "text": text, "delivery": delivery}),
+      )
+      .await
+  }
+
+  pub(crate) async fn stop(&self, receipt: &Receipt, request_id: Uuid) -> Result<ControlResult> {
+    if let Some(session_key) = receipt.session_key.as_deref() {
+      let live = self
+        .live(receipt)
+        .await?
+        .context("the worker has no live control observation")?;
+      ensure!(live.can_cancel, "the worker does not currently expose Stop");
+      return self
+        .control(
+          "cancel_session_turn",
+          request_id,
+          json!({"request_id": request_id, "session_key": session_key}),
+        )
+        .await;
+    }
+
+    let result = self
+      .request::<Receipt>("stop_managed_session", json!({"request_id": receipt.request_id}))
+      .await;
+    let Ok(stopped) = result else {
+      return Ok(unconfirmed(request_id));
+    };
+    ensure!(
+      stopped.request_id == receipt.request_id
+        && stopped.provider == receipt.provider
+        && stopped.project_id == receipt.project_id,
+      "daemon replied for a different creation request"
+    );
+    let status = match stopped.status {
+      SessionStatus::Stopped => ActionStatus::Accepted,
+      SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping => ActionStatus::Pending,
+      SessionStatus::Idle | SessionStatus::Failed => ActionStatus::Unknown,
+    };
+    Ok(ControlResult {
+      request_id,
+      status,
+      message: stopped
+        .message
+        .unwrap_or_else(|| format!("Managed creation is {:?}", stopped.status)),
+    })
+  }
+
+  async fn control(&self, command: &str, request_id: Uuid, payload: Value) -> Result<ControlResult> {
+    let result = self
+      .request::<ControlResult>(command, payload)
+      .await
+      .unwrap_or_else(|_| unconfirmed(request_id));
+    ensure!(
+      result.request_id == request_id,
+      "daemon replied for a different human action"
+    );
+    Ok(result)
+  }
+}
+
+fn unconfirmed(request_id: Uuid) -> ControlResult {
+  ControlResult {
+    request_id,
+    status: ActionStatus::Unknown,
+    message: "The daemon did not confirm this action. Inspect the job before sending another action.".into(),
+  }
+}
