@@ -123,6 +123,7 @@ impl Store {
         || current.runtime_plan != receipt.runtime_plan
         || current.runtime_plan_id != receipt.runtime_plan_id
         || current.model != receipt.model
+        || current.coordinator_tools != receipt.coordinator_tools
         || current.planned_native_id != receipt.planned_native_id
       {
         return Err("Immutable creation intent changed".into());
@@ -185,8 +186,26 @@ fn validate_receipt(receipt: &CreationSnapshot) -> Result<(), String> {
   if let Some(selection) = &receipt.runtime {
     validate_profile_id(&selection.profile_id)?;
   }
+  if let Some(endpoint) = &receipt.coordinator_tools {
+    endpoint.validate()?;
+    if receipt.provider != Provider::Grok
+      || receipt.runtime.is_some()
+      || receipt.model.is_some()
+      || !receipt
+        .runtime_plan
+        .as_ref()
+        .is_some_and(|plan| plan.ownership == crate::Ownership::Managed)
+    {
+      return Err("Invalid coordinator tool receipt".into());
+    }
+  }
   if let Some(plan) = &receipt.runtime_plan {
     let selection = plan.shared_runtime_selection()?;
+    let expected_profile = if receipt.coordinator_tools.is_some() {
+      crate::CoordinatorToolEndpoint::runtime_profile_id(&receipt.request_id)
+    } else {
+      selection.profile_id.clone()
+    };
     if plan.provider != receipt.provider
       || plan.working_directory != receipt.working_directory
       || receipt.runtime.as_ref().is_some_and(|runtime| runtime != &selection)
@@ -197,7 +216,7 @@ fn validate_receipt(receipt: &CreationSnapshot) -> Result<(), String> {
       || receipt
         .created
         .as_ref()
-        .is_some_and(|created| created.profile_id != selection.profile_id)
+        .is_some_and(|created| created.profile_id != expected_profile)
     {
       return Err("Creation receipt runtime plan is inconsistent".into());
     }

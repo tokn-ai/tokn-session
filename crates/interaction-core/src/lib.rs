@@ -2,11 +2,13 @@
 #[cfg(feature = "acp-stdio")]
 pub mod acp_stdio;
 mod contract;
+mod coordinator_tools;
 pub mod managed_sessions;
 mod receipts;
 mod service;
 
 pub use contract::*;
+pub use coordinator_tools::CoordinatorToolEndpoint;
 pub use receipts::*;
 pub use service::*;
 

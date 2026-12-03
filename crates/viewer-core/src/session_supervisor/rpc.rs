@@ -6,6 +6,43 @@ use tokn_interaction_core::{
 };
 
 impl SessionSupervisor {
+  async fn coordinator_plan(
+    &self,
+    target: &VerifiedSession,
+  ) -> Result<Option<tokn_interaction_core::runtime_plan::RuntimePlan>, String> {
+    if target.input.provider != ViewerProvider::Grok {
+      return Ok(None);
+    }
+    let Some(manager) = self.creations.get() else {
+      return if self.creation_path.is_some() {
+        Err("The Grok Build creation catalog is unavailable".into())
+      } else {
+        Ok(None)
+      };
+    };
+    let manager = manager.as_ref().map_err(Clone::clone)?;
+    let Some(receipt) = manager.coordinator_for_native(&target.input.session_id)? else {
+      return Ok(None);
+    };
+    if receipt.session_key.as_deref() != Some(&target.session_key) || receipt.working_directory != target.cwd {
+      return Err("The selected Grok Build history does not match the coordinator's creation receipt".into());
+    }
+    let base = receipt
+      .runtime_plan
+      .ok_or("The coordinator's original runtime plan is unavailable")?;
+    let endpoint = receipt
+      .coordinator_tools
+      .ok_or("The coordinator tool binding is unavailable")?;
+    let runtimes = self.runtimes.clone();
+    let native_id = target.input.session_id.clone();
+    tokio::task::spawn_blocking(move || {
+      runtimes.coordinator_plan(&base, &receipt.request_id, &endpoint, Some(&native_id))
+    })
+    .await
+    .map_err(|_| "Could not resolve the coordinator runtime")?
+    .map(Some)
+  }
+
   pub(super) async fn rpc_input_status(
     &self,
     target: &VerifiedSession,
@@ -59,6 +96,17 @@ impl SessionSupervisor {
         images_available,
       });
     }
+    if self
+      .coordinator_plan(target)
+      .await
+      .map_err(DeliveryError::not_sent)?
+      .is_some()
+    {
+      return Ok(input::InputCapability {
+        message: "Send will resume the verified Grok Build coordinator with its original tool binding.".into(),
+        images_available: true,
+      });
+    }
     self
       .runtimes
       .activation_ready(provider, &target.cwd)
@@ -102,7 +150,13 @@ impl SessionSupervisor {
       }
     }
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
-    let binding = if self.runtimes.binding(&target.session_key).is_some() {
+    let binding = if let Some(plan) = self.coordinator_plan(target).await.map_err(DeliveryError::not_sent)? {
+      let descriptor = target.runtime_descriptor().map_err(DeliveryError::not_sent)?;
+      self
+        .runtimes
+        .ensure_verified_session(&request.request_id, &target.session_key, plan, descriptor)
+        .await
+    } else if self.runtimes.binding(&target.session_key).is_some() {
       self
         .runtimes
         .ensure_session(

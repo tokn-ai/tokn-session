@@ -8,7 +8,7 @@ use clap::Args;
 use uuid::Uuid;
 
 use crate::dispatch::{self, Submission};
-use crate::managed::{Managed, Receipt};
+use crate::managed::{FirstInputState, Managed, Receipt, SessionStatus};
 use crate::runs::{Run, Runs, absolute_destination};
 use crate::worktree::{self, WorktreeTarget};
 
@@ -46,6 +46,17 @@ pub(super) struct LocalJobs<'a> {
   pub(super) runs: Runs,
 }
 
+pub(super) struct DispatchGrant<'a> {
+  pub(super) task: &'a str,
+  pub(super) source: &'a str,
+  pub(super) id: Uuid,
+  pub(super) revision: u64,
+  pub(super) target: &'a WorktreeTarget,
+  pub(super) remote: Option<&'a str>,
+  pub(super) repository: Option<&'a str>,
+  pub(super) record_attempt: &'a (dyn Fn() -> Result<()> + Sync),
+}
+
 impl<'a> LocalJobs<'a> {
   pub(super) fn new(client: &'a Client, credential: &'a Credential, executable: &'a Path, root: &Path) -> Result<Self> {
     Ok(Self {
@@ -62,15 +73,59 @@ impl<'a> LocalJobs<'a> {
     json: bool,
     start_observer: impl FnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
+    self.dispatch_with_grant(args, None, json, start_observer).await
+  }
+
+  pub(super) fn profile_ids(&self) -> (Uuid, Uuid) {
+    (self.credential.project_id, self.credential.member_id)
+  }
+
+  pub(super) async fn dispatch_granted(
+    &self,
+    grant: DispatchGrant<'_>,
+    start_observer: impl FnOnce(Uuid) -> Result<()>,
+  ) -> Result<SharedJob> {
+    let args = DispatchArgs {
+      task: grant.task.to_owned(),
+      source: grant.source.to_owned(),
+      cwd: grant.target.worktree.clone(),
+      base: grant.target.base_ref.clone(),
+      expect_head: Some(grant.target.head.clone()),
+      at: Some(grant.revision),
+      remote: grant.remote.map(str::to_owned),
+      request_id: Some(grant.id),
+    };
+    self.dispatch_with_grant(args, Some(grant), true, start_observer).await
+  }
+
+  async fn dispatch_with_grant(
+    &self,
+    args: DispatchArgs,
+    grant: Option<DispatchGrant<'_>>,
+    json: bool,
+    start_observer: impl FnOnce(Uuid) -> Result<()>,
+  ) -> Result<SharedJob> {
     let runner = self.runs.runner_id()?;
     let id = args.request_id.unwrap_or_else(|| first_job_id(runner, &args.task));
     let history = self.runs.lock(&args.task)?;
     let saved = history.managed(Some(id))?;
     let known = self.admission(id).await?;
-    let target = match &saved {
-      Some(run) => recover_target(run, &args)?,
-      None if known.is_some() => bail!("The project's admitted job is missing its private local dispatch record"),
-      None => worktree::inspect(&args.cwd, &args.base)?,
+    let target = match (&saved, &grant) {
+      (Some(run), Some(grant)) => {
+        let binding = run
+          .managed
+          .as_ref()
+          .context("Local worker has no daemon request binding")?;
+        ensure!(
+          run.task_id == grant.task && binding.provider == grant.source && &binding.target == grant.target,
+          "The saved worker does not match its authorized checkout"
+        );
+        binding.target.clone()
+      }
+      (Some(run), None) => recover_target(run, &args)?,
+      (None, _) if known.is_some() => bail!("The project's admitted job is missing its private local dispatch record"),
+      (None, Some(grant)) => grant.target.clone(),
+      (None, None) => worktree::inspect(&args.cwd, &args.base)?,
     };
     ensure!(
       args
@@ -79,9 +134,43 @@ impl<'a> LocalJobs<'a> {
         .is_none_or(|expected| *expected == target.head),
       "This dispatch target does not match the expected checkout commit"
     );
-    let shared = match &known {
-      Some(admission) => shared_target(&target, admission.job.target.repository.clone()),
-      None => shared_target(&target, repository(&target, args.remote.as_deref())?),
+    let shared = match (&known, &grant) {
+      (_, Some(grant)) => {
+        ensure!(
+          &target == grant.target,
+          "The saved worker does not match its authorized checkout"
+        );
+        shared_target(&target, grant.repository.map(str::to_owned))
+      }
+      (Some(admission), None) => shared_target(&target, admission.job.target.repository.clone()),
+      (None, None) => shared_target(&target, repository(&target, args.remote.as_deref())?),
+    };
+    let recovered = if let (Some(grant), Some(admission), Some(run)) = (&grant, &known, &saved) {
+      ensure!(
+        admission.job.target == shared,
+        "The admitted worker does not match its authorized checkout"
+      );
+      self.verify_runner(admission, runner)?;
+      let binding = run
+        .managed
+        .as_ref()
+        .context("Local worker has no daemon request binding")?;
+      let accepted = if binding.receipt.is_some() {
+        true
+      } else if let Some(daemon) = Managed::existing().await? {
+        dispatch::current_receipt(&daemon, binding).await?.is_some()
+      } else {
+        false
+      };
+      if !accepted {
+        grant.verify_current()?;
+      }
+      accepted
+    } else {
+      if let Some(grant) = &grant {
+        grant.verify_current()?;
+      }
+      false
     };
     if !json {
       writeln!(
@@ -147,6 +236,16 @@ impl<'a> LocalJobs<'a> {
       prompt: &prompt,
     };
     dispatch::prepare(&history, &submission)?;
+    if !recovered && let Some(grant) = &grant {
+      let snapshot = super::cli::snapshot(self.client, self.credential).await?;
+      assigned_task(&snapshot, self.credential, grant.task)?;
+      ensure!(
+        snapshot.board_revision == grant.revision,
+        "The project board changed after the worker was authorized"
+      );
+      grant.verify_current()?;
+      (grant.record_attempt)()?;
+    }
     // Start observation before invoking the daemon so a lost launch response remains observable.
     if let Err(error) = start_observer(id) {
       writeln!(
@@ -154,6 +253,9 @@ impl<'a> LocalJobs<'a> {
         "Could not start the project observer. Run `project observe {id}` to share this job's progress. {}",
         crate::terminal_text(&error.to_string()),
       )?;
+    }
+    if recovered {
+      return Ok(admission.job);
     }
     dispatch::submit(self.executable, &history, submission).await?;
     Ok(admission.job)
@@ -195,6 +297,36 @@ impl<'a> LocalJobs<'a> {
     Ok((daemon, receipt))
   }
 
+  pub(super) async fn can_release_checkout(&self, id: Uuid, task: &str, target: &WorktreeTarget) -> Result<bool> {
+    let _history = self.runs.lock(task)?;
+    let (admission, run) = self.load(id).await?;
+    let binding = run.managed.context("Local worker has no daemon request binding")?;
+    ensure!(
+      admission.job.task == task && &binding.target == target,
+      "The saved worker belongs to a different authorization"
+    );
+    let Some(daemon) = Managed::existing().await? else {
+      return Ok(false);
+    };
+    let Some(receipt) = dispatch::current_receipt(&daemon, &binding).await? else {
+      return Ok(false);
+    };
+    ensure!(
+      binding
+        .receipt
+        .as_ref()
+        .and_then(|saved| saved.session_key.as_ref())
+        .is_none_or(|saved| receipt.session_key.as_ref() == Some(saved)),
+      "The worker's verified session changed"
+    );
+    let live = daemon.live(&receipt).await?;
+    Ok(reclaimable(
+      &receipt,
+      admission.task_closed,
+      live.as_ref().and_then(|live| live.is_running),
+    ))
+  }
+
   async fn admission(&self, id: Uuid) -> Result<Option<JobAdmission>> {
     self.command(Command::Job { id }).await
   }
@@ -215,7 +347,41 @@ impl<'a> LocalJobs<'a> {
   }
 }
 
-fn assigned_task<'a>(
+fn reclaimable(receipt: &Receipt, task_closed: bool, running: Option<bool>) -> bool {
+  match receipt.status {
+    SessionStatus::Stopped => running != Some(true),
+    SessionStatus::Failed => {
+      running == Some(false)
+        || (receipt.session_key.is_none()
+          && matches!(
+            receipt.creation_input_state,
+            Some(FirstInputState::NotAttempted | FirstInputState::Rejected)
+          ))
+    }
+    SessionStatus::Idle => task_closed && running == Some(false),
+    SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping => false,
+  }
+}
+
+impl DispatchGrant<'_> {
+  fn verify_current(&self) -> Result<()> {
+    let current = worktree::inspect(&self.target.worktree, &self.target.base_ref)
+      .map_err(|_| anyhow::anyhow!("The authorized worker checkout is unavailable"))?;
+    ensure!(
+      &current == self.target,
+      "The authorized worker checkout changed. Ask the operator to authorize the current target"
+    );
+    let repo =
+      repository(&current, self.remote).map_err(|_| anyhow::anyhow!("The authorized worker remote is unavailable"))?;
+    ensure!(
+      repo.as_deref() == self.repository,
+      "The authorized worker repository changed"
+    );
+    Ok(())
+  }
+}
+
+pub(super) fn assigned_task<'a>(
   snapshot: &'a ProjectSnapshot,
   credential: &Credential,
   id: &str,
@@ -259,7 +425,7 @@ fn recover_target(run: &Run, args: &DispatchArgs) -> Result<WorktreeTarget> {
   Ok(binding.target.clone())
 }
 
-fn repository(target: &WorktreeTarget, remote: Option<&str>) -> Result<Option<String>> {
+pub(super) fn repository(target: &WorktreeTarget, remote: Option<&str>) -> Result<Option<String>> {
   match remote {
     Some(name) => worktree::github_remote(target, name).map(Some),
     None => Ok(worktree::github_remote(target, "origin").ok()),
@@ -284,4 +450,39 @@ fn first_job_id(runner: Uuid, task: &str) -> Uuid {
   let mut id = [0; 16];
   id.copy_from_slice(&key.finalize().as_bytes()[..16]);
   uuid::Builder::from_custom_bytes(id).into_uuid()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn checkout_reuse_requires_authoritative_terminal_or_closed_idle_evidence() {
+    let mut receipt = Receipt {
+      revision: 3,
+      request_id: Uuid::new_v4(),
+      project_id: "fixture-project".into(),
+      provider: "grok".into(),
+      status: SessionStatus::Idle,
+      session_id: Some("fixture-worker".into()),
+      session_key: Some("fixture-native-key".into()),
+      creation_phase: None,
+      creation_input_state: Some(FirstInputState::Accepted),
+      message: None,
+      last_turn_error: None,
+    };
+    assert!(reclaimable(&receipt, true, Some(false)));
+    assert!(!reclaimable(&receipt, true, None));
+    assert!(!reclaimable(&receipt, false, Some(false)));
+    receipt.status = SessionStatus::Stopped;
+    assert!(reclaimable(&receipt, false, None));
+    assert!(!reclaimable(&receipt, true, Some(true)));
+    receipt.status = SessionStatus::Failed;
+    assert!(!reclaimable(&receipt, true, None));
+    receipt.session_key = None;
+    receipt.creation_input_state = Some(FirstInputState::Uncertain);
+    assert!(!reclaimable(&receipt, true, None));
+    receipt.creation_input_state = Some(FirstInputState::Rejected);
+    assert!(reclaimable(&receipt, false, None));
+  }
 }

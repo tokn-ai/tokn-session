@@ -15,13 +15,18 @@ impl std::ops::Deref for Transport {
   }
 }
 impl Transport {
-  pub fn launch(options: &LaunchOptions) -> Result<(Self, ChildStdout), InteractionError> {
+  pub fn launch(options: &LaunchOptions, coordinator: bool) -> Result<(Self, ChildStdout), InteractionError> {
     let mut command = Command::new(&options.executable);
     command
       .args(&options.arguments)
-      .args(["--no-auto-update", "agent", "--no-leader", "stdio"])
       .envs(&options.environment)
       .current_dir(&options.directory);
+    if coordinator {
+      // Grok subagents can inherit their parent's MCP server identity. The SDK
+      // reverse wire has no session ID to distinguish an inherited request.
+      command.arg("--no-subagents").env("GROK_SUBAGENTS", "0");
+    }
+    command.args(["--no-auto-update", "agent", "--no-leader", "stdio"]);
     let (transport, stdout) = AcpStdio::launch(command, native_error)?;
     Ok((Self(transport), stdout))
   }

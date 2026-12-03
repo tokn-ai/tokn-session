@@ -124,6 +124,7 @@ pub struct RpcResolvedProfile {
   pub profile: RpcRuntimeProfile,
   pub environment: BTreeMap<String, String>,
   pub credentials: RpcCredentials,
+  pub(crate) coordinator: Option<crate::rpc_runtime::CoordinatorScope>,
 }
 
 impl RpcResolvedProfile {
@@ -351,6 +352,7 @@ impl RpcProfileStore {
       profile: stored.public(),
       environment: stored.environment,
       credentials: stored.credentials,
+      coordinator: None,
     })
   }
 

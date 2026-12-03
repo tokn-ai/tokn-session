@@ -35,8 +35,11 @@ original coordinator with a local delivery record. The project attention view
 groups worker input, job interruptions, failed checks, reviews and incoming
 peer requests. The launching runner can inspect the exact worktree for a job
 and assess cleanup eligibility from live worker state, Git registration and
-base ancestry. Scoped coordinator tool access for delegation and the full
-two-person acceptance run remain subsequent milestones.
+base ancestry. Grok coordinators can opt into session-scoped Swarm tools over
+reverse ACP. They can plan shared tasks, exchange peer requests and replies,
+and launch workers using a teammate's exact local checkout approvals. Native
+tool permissions use the existing local controls. The two-person acceptance
+run with real GitHub CI and a shared artifact workflow remain subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.

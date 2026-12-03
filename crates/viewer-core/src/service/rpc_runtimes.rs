@@ -105,6 +105,12 @@ impl ViewerService {
     let (provider, native_id) = tokio::task::spawn_blocking(move || service.verify_rpc_history(&key))
       .await
       .map_err(|_| "Could not verify session history")??;
+    if tokn_interaction_core::CoordinatorToolEndpoint::is_runtime_profile_id(&request.profile_id)
+      || (provider == tokn_interaction_core::Provider::Grok
+        && self.creation_manager()?.coordinator_for_native(&native_id)?.is_some())
+    {
+      return Err("Coordinator runtimes bind only through their verified creation receipt".into());
+    }
     self
       .sessions
       .runtimes

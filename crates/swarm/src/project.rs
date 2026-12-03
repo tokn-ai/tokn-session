@@ -9,6 +9,7 @@ mod publisher;
 mod review_job;
 mod reviews;
 mod transport;
+mod worker_grants;
 mod worktree_job;
 
 pub(crate) use cli::ProjectArgs;

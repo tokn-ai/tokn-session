@@ -100,15 +100,10 @@ impl IntoResponse for ApiError {
 
 pub(crate) async fn serve(store: Store, port: u16, certificate_der: Vec<u8>, private_key_der: Vec<u8>) -> Result<()> {
   ensure!(port != 0, "Choose a nonzero local project port");
-  let acceptor = tls_acceptor(certificate_der, private_key_der)?;
   let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
     .await
     .context("Could not bind the local project port")?;
-  let listener = TlsListener {
-    listener,
-    acceptor,
-    pending: JoinSet::new(),
-  };
+  let listener = TlsListener::new(listener, certificate_der, private_key_der)?;
   writeln!(
     io::stdout().lock(),
     "Swarm project listening on https://127.0.0.1:{port}"
@@ -134,10 +129,20 @@ fn tls_acceptor(certificate_der: Vec<u8>, private_key_der: Vec<u8>) -> Result<Tl
   Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-struct TlsListener {
+pub(super) struct TlsListener {
   listener: TcpListener,
   acceptor: TlsAcceptor,
   pending: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
+}
+
+impl TlsListener {
+  pub(super) fn new(listener: TcpListener, certificate_der: Vec<u8>, private_key_der: Vec<u8>) -> Result<Self> {
+    Ok(Self {
+      listener,
+      acceptor: tls_acceptor(certificate_der, private_key_der)?,
+      pending: JoinSet::new(),
+    })
+  }
 }
 
 impl axum::serve::Listener for TlsListener {

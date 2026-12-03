@@ -503,6 +503,65 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn coordinator_creation_requires_the_authenticated_native_daemon_route() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
+    let (events, _) = broadcast::channel(16);
+    let hosted = router(
+      service.clone(),
+      events.clone(),
+      Some("hosted-test-token".into()),
+      vec![],
+      CancellationToken::new(),
+    );
+    let local = daemon::router(
+      service,
+      events,
+      "native-test-token".into(),
+      CancellationToken::new(),
+      daemon::HostedEndpoint {
+        port: 1,
+        token: "hosted-test-token".into(),
+      },
+    );
+    let credential = "ab".repeat(32);
+    let payload = json!({"request":{
+      "request_id":uuid::Uuid::new_v4().to_string(), "project_id":"unused", "provider":"grok", "prompt":"unused",
+      "coordinator_tools":{"port":49152, "token":credential, "certificate_der":[]}
+    }});
+    let request = |auth: &str, origin: bool| {
+      let request = Request::post("/api/v1/create_project_session")
+        .header(header::AUTHORIZATION, auth)
+        .header(header::CONTENT_TYPE, "application/json");
+      let request = if origin {
+        request.header(header::ORIGIN, "https://viewer.example.test")
+      } else {
+        request
+      };
+      request.body(Body::from(payload.to_string())).unwrap()
+    };
+    for (app, auth, origin, expected) in [
+      (hosted, "Bearer hosted-test-token", false, StatusCode::NOT_FOUND),
+      (
+        local.clone(),
+        "Bearer hosted-test-token",
+        false,
+        StatusCode::UNAUTHORIZED,
+      ),
+      (local.clone(), "Bearer native-test-token", true, StatusCode::FORBIDDEN),
+    ] {
+      let result = app.oneshot(request(auth, origin)).await.unwrap();
+      assert_eq!(result.status(), expected);
+    }
+    let result = local.oneshot(request("Bearer native-test-token", false)).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    let body = to_bytes(result.into_body(), 4096).await.unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("Invalid coordinator tool endpoint"));
+    assert!(!text.contains(&credential));
+  }
+
+  #[tokio::test]
   async fn image_routes_keep_project_uploads_native_and_validate_read_catalog_scope() {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();

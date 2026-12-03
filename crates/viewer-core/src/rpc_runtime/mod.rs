@@ -99,7 +99,63 @@ struct Host {
   uncertain_tool_leases: Arc<Mutex<Vec<Arc<tokn_session_tools::ToolLease>>>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct CoordinatorScope {
+  endpoint: CoordinatorToolEndpoint,
+  native: Arc<Mutex<CoordinatorNative>>,
+}
+
+enum CoordinatorNative {
+  New,
+  Creating,
+  Known(String),
+}
+
+impl CoordinatorScope {
+  fn new(endpoint: CoordinatorToolEndpoint, native_id: Option<&str>) -> Self {
+    Self {
+      endpoint,
+      native: Arc::new(Mutex::new(match native_id {
+        Some(id) => CoordinatorNative::Known(id.into()),
+        None => CoordinatorNative::New,
+      })),
+    }
+  }
+
+  fn begin_creation(&self) -> Result<(), InteractionError> {
+    let mut native = self.native.lock().unwrap_or_else(|error| error.into_inner());
+    if !matches!(*native, CoordinatorNative::New) {
+      return Err(InteractionError::invalid(
+        "Coordinator tools already belong to a session",
+      ));
+    }
+    *native = CoordinatorNative::Creating;
+    Ok(())
+  }
+
+  fn created(&self, id: &str) {
+    *self.native.lock().unwrap_or_else(|error| error.into_inner()) = CoordinatorNative::Known(id.into());
+  }
+
+  fn owns(&self, id: &str) -> bool {
+    matches!(
+      &*self.native.lock().unwrap_or_else(|error| error.into_inner()),
+      CoordinatorNative::Known(known) if known == id
+    )
+  }
+}
+
 impl RpcRuntimeManager {
+  pub(crate) fn coordinator_plan(
+    &self,
+    base: &runtime_plan::RuntimePlan,
+    request_id: &str,
+    endpoint: &CoordinatorToolEndpoint,
+    native_id: Option<&str>,
+  ) -> Result<runtime_plan::RuntimePlan, String> {
+    self.0.resolver.coordinator_plan(base, request_id, endpoint, native_id)
+  }
+
   pub(crate) fn resolve_plan(
     &self,
     provider: Provider,
@@ -229,6 +285,7 @@ impl RpcRuntimeManager {
     let resolver = resolver::RuntimeResolver {
       profiles,
       transient_profiles: Arc::new(Mutex::new(BTreeMap::new())),
+      coordinator_profiles: Arc::new(Mutex::new(BTreeMap::new())),
       discovery_environment: Arc::new(Mutex::new(None)),
       tool_store,
     };
@@ -336,6 +393,9 @@ impl RpcRuntimeManager {
   }
 
   pub(crate) async fn start(&self, request: RpcStartRuntimeRequest) -> Result<RpcRuntimeInfo, String> {
+    if CoordinatorToolEndpoint::is_runtime_profile_id(&request.profile_id) {
+      return Err("Coordinator runtimes start only through their verified session".into());
+    }
     self
       .0
       .runtimes

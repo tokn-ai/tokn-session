@@ -83,6 +83,7 @@ pub(super) fn builtin_profile(
     format!("{name} is unavailable. Install it, set {key}, or configure an Agent runtimes profile on this machine.")
   })?;
   let mut profile = RpcResolvedProfile {
+    coordinator: None,
     revision: 0,
     profile: RpcRuntimeProfile {
       profile_id: uuid::Uuid::nil().to_string(),

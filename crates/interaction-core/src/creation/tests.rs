@@ -58,7 +58,11 @@ impl CreationHost for Host {
       }
       Ok(CreatedNativeSession {
         provider: request.provider,
-        profile_id: "64f80e49-1898-462c-8a21-598ad0cd405f".into(),
+        profile_id: if request.coordinator_tools.is_some() {
+          crate::CoordinatorToolEndpoint::runtime_profile_id(&request.request_id)
+        } else {
+          "64f80e49-1898-462c-8a21-598ad0cd405f".into()
+        },
         target: SessionTarget {
           runtime_id: "shared-runtime".into(),
           instance_id: "instance".into(),
@@ -138,6 +142,7 @@ fn request() -> CreationRequest {
     runtime_plan: None,
     runtime_plan_id: None,
     model: None,
+    coordinator_tools: None,
   }
 }
 
@@ -291,6 +296,67 @@ async fn settled(manager: &CreationManager, id: &str) -> CreationSnapshot {
   })
   .await
   .unwrap()
+}
+
+#[tokio::test]
+async fn coordinator_endpoint_is_immutable_and_recovers_with_its_native_identity() {
+  use crate::runtime_plan::{RuntimeConfigurationIdentity, RuntimePlan, RuntimeReuseScope, RuntimeStrategy};
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("creations.json");
+  let host = Arc::new(Host::default());
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let mut request = request();
+  request.provider = Provider::Grok;
+  request.runtime_plan = Some(RuntimePlan {
+    provider: Provider::Grok,
+    configuration: RuntimeConfigurationIdentity {
+      id: uuid::Uuid::new_v4().to_string(),
+      revision: 1,
+    },
+    ownership: crate::Ownership::Managed,
+    reuse_scope: RuntimeReuseScope::Project,
+    strategy: RuntimeStrategy::SharedRuntime,
+    working_directory: request.working_directory.clone(),
+  });
+  let endpoint = crate::CoordinatorToolEndpoint {
+    port: 49152,
+    token: "ab".repeat(32),
+    certificate_der: vec![0x30, 3, 2, 1, 1],
+  };
+  request.coordinator_tools = Some(endpoint.clone());
+  manager.create(request.clone()).await.unwrap();
+  let saved = settled(&manager, &request.request_id).await;
+  assert_eq!(saved.first_input, FirstInputState::Accepted);
+  let native_id = saved.created.unwrap().native.native_id;
+  drop(manager);
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+  }
+
+  let reopened = CreationManager::new(Some(path), host.clone()).unwrap();
+  let receipt = reopened.coordinator_for_native(&native_id).unwrap().unwrap();
+  assert_eq!(receipt.coordinator_tools, Some(endpoint.clone()));
+  assert!(!format!("{receipt:?}").contains(&endpoint.token));
+  reopened.create(request.clone()).await.unwrap();
+  for changed in [
+    None,
+    Some(crate::CoordinatorToolEndpoint {
+      port: 49153,
+      ..endpoint.clone()
+    }),
+    Some(crate::CoordinatorToolEndpoint {
+      certificate_der: vec![0x30, 3, 2, 1, 2],
+      ..endpoint
+    }),
+  ] {
+    request.coordinator_tools = changed;
+    assert!(reopened.create(request.clone()).await.is_err());
+  }
+  assert_eq!(host.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(host.sends.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

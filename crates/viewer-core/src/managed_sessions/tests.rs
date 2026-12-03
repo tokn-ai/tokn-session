@@ -80,6 +80,7 @@ for line in sys.stdin:
   manager
     .create(
       CreateProjectSessionRequest {
+        coordinator_tools: None,
         provider: tokn_interaction_core::Provider::Pi,
         runtime_profile_id: None,
         runtime_revision: None,

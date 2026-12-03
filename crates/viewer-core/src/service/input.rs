@@ -32,6 +32,9 @@ impl ViewerService {
         ));
       }
     };
+    if target.input.provider == ViewerProvider::Grok {
+      let _ = self.creation_manager();
+    }
     let resume_required = self
       .sessions
       .managed
@@ -93,6 +96,9 @@ impl ViewerService {
         });
       }
     };
+    if target.input.provider == ViewerProvider::Grok {
+      let _ = self.creation_manager();
+    }
     if let Some(receipt) = self.input_broker.receipt(&target.input, &request) {
       return Ok(receipt);
     }

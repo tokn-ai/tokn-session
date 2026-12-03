@@ -1,11 +1,28 @@
 //! Grok Build fields and identifiers on top of standard ACP.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
 pub const UPDATE_METHOD: &str = "_x.ai/session/update";
 pub const ENABLE_ALWAYS_APPROVE_OPTION: &str = "enable-always-approve";
+pub const SDK_MCP_CAPABILITY: &str = "x.ai/mcp/sdk";
+pub const SDK_MCP_SERVERS: &str = "x.ai/mcp/servers";
+pub const SDK_MCP_CALL_METHOD: &str = "_x.ai/mcp/sdk_call";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkMcpServer<'a> {
+  pub name: &'a str,
+  pub server_id: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SdkMcpCall {
+  pub server_id: String,
+  pub message: Value,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -19,6 +19,31 @@ impl ViewerService {
     &self,
     request: CreateProjectSessionRequest,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    if request.coordinator_tools.is_some() {
+      return Err(SessionCreationError::not_started(
+        "Coordinator tools require the authenticated local daemon API",
+      ));
+    }
+    self.create_local_project_session(request).await
+  }
+
+  /// For the authenticated native daemon route only.
+  pub async fn create_local_project_session(
+    &self,
+    request: CreateProjectSessionRequest,
+  ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    if let Some(endpoint) = &request.coordinator_tools {
+      endpoint.validate().map_err(SessionCreationError::not_started)?;
+      if request.provider != tokn_interaction_core::Provider::Grok
+        || request.runtime_profile_id.is_some()
+        || request.runtime_revision.is_some()
+        || request.model.is_some()
+      {
+        return Err(SessionCreationError::not_started(
+          "Coordinator tools require automatic managed Grok Build creation",
+        ));
+      }
+    }
     self
       .check_managed_workspace()
       .map_err(SessionCreationError::not_started)?;
@@ -542,6 +567,7 @@ for line in sys.stdin:
       crate::managed_sessions::ManagedSessions::with_test_executable(Some(receipts.clone()), executable.clone())
         .unwrap();
     let creation = CreateProjectSessionRequest {
+      coordinator_tools: None,
       provider: tokn_interaction_core::Provider::Pi,
       runtime_profile_id: None,
       runtime_revision: None,
@@ -794,6 +820,7 @@ for line in sys.stdin:
     assert!(
       shared
         .create_project_session(CreateProjectSessionRequest {
+          coordinator_tools: None,
           provider: tokn_interaction_core::Provider::Pi,
           runtime_profile_id: None,
           runtime_revision: None,
@@ -841,6 +868,7 @@ for line in sys.stdin:
       "x".repeat(crate::input::MAX_INPUT_LENGTH + 1),
     ] {
       let request = CreateProjectSessionRequest {
+        coordinator_tools: None,
         provider: tokn_interaction_core::Provider::Pi,
         runtime_profile_id: None,
         runtime_revision: None,
