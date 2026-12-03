@@ -166,6 +166,13 @@ Pass a fresh UUID when deliberately starting a new job. Profiles authorize
 access to the shared board. A job's local binding belongs to its launching
 runner, and the public job contains typed observations only.
 
+Run `project worktree JOB_ID` on the launching client to inspect the saved
+target, the current Git checkout, and whether the checkout is active, changed,
+dirty, missing, ready, or safe to clean up. Cleanup eligibility requires a
+closed task, an inactive worker, a clean, unlocked linked checkout, and a base
+that contains the exact job HEAD or the verified merge commit of its PR. The
+command reports the current evidence without changing the worktree.
+
 ### Dispatch from a Git board checkout
 
 Preview the Git checkout before dispatching a task. Use an existing checkout

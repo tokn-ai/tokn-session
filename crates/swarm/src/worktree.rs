@@ -5,6 +5,9 @@ use std::{
   process::{Command, Output},
 };
 
+mod registration;
+pub(crate) use registration::{Registration, cleanup_obstruction, registration};
+
 const LOCAL_REFS: &str = "refs/heads/";
 const REMOTE_REFS: &str = "refs/remotes/";
 
@@ -89,6 +92,16 @@ pub(crate) fn github_remote(target: &WorktreeTarget, remote: &str) -> Result<Str
   );
   let url = git_line(git_success(&target.worktree, &["remote", "get-url", "--", remote])?)?;
   github_slug(&url)
+}
+
+pub(crate) fn is_ancestor(target: &WorktreeTarget, ancestor: &str, descendant: &str) -> Result<bool> {
+  validate_commit(ancestor)?;
+  validate_commit(descendant)?;
+  if commit_at(&target.worktree, ancestor)?.as_deref() != Some(ancestor) {
+    return Ok(false);
+  }
+  let output = git(&target.worktree, &["merge-base", "--is-ancestor", ancestor, descendant])?;
+  Ok(optional_output(output, "check whether the Git history contains the commit")?.is_some())
 }
 
 fn github_slug(url: &str) -> Result<String> {
@@ -370,5 +383,38 @@ mod tests {
       )
       .is_err()
     );
+  }
+
+  #[test]
+  fn integration_checks_reachability_between_exact_commits() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    git_success(&root, &["init", "--initial-branch=dev"])?;
+    let commit = |title| {
+      git_success(
+        &root,
+        &[
+          "-c",
+          "user.name=Swarm Fixture",
+          "-c",
+          "user.email=swarm@example.invalid",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "--allow-empty",
+          "-m",
+          title,
+        ],
+      )
+    };
+    commit("seed fixture")?;
+    git_success(&root, &["switch", "-c", "fixture"])?;
+    commit("advance fixture")?;
+    let target = inspect(&root, "dev")?;
+    assert!(is_ancestor(&target, &target.base_head, &target.head)?);
+    assert!(!is_ancestor(&target, &target.head, &target.base_head)?);
+    assert!(!is_ancestor(&target, &"0".repeat(40), &target.base_head)?);
+    assert!(is_ancestor(&target, "HEAD", &target.base_head).is_err());
+    Ok(())
   }
 }

@@ -28,6 +28,12 @@ pub(super) enum Reconciled {
   NotSent,
 }
 
+pub(super) enum PrIntegration {
+  Unlinked,
+  Unverified,
+  Merged(String),
+}
+
 pub(super) struct ReviewJobs<'a> {
   client: &'a Client,
   credential: &'a Credential,
@@ -250,6 +256,38 @@ impl<'a> ReviewJobs<'a> {
       );
     }
     Ok(commit)
+  }
+
+  pub(super) async fn integration(&self, job: Uuid, worktree: &worktree::WorktreeTarget) -> Result<PrIntegration> {
+    let current = match self
+      .client
+      .command(Some(self.credential), Command::Review { job })
+      .await?
+    {
+      Reply::Review(Some(current)) => current,
+      Reply::Review(None) => return Ok(PrIntegration::Unlinked),
+      _ => bail!("Unexpected review response from the Swarm project host"),
+    };
+    if worktree.branch.as_deref() != Some(current.link.head_branch.as_str()) {
+      return Ok(PrIntegration::Unverified);
+    }
+    if let Some(reference) = worktree.base_ref.strip_prefix("refs/remotes/") {
+      let suffix = format!("/{}", current.link.base_branch);
+      let Some(remote) = reference.strip_suffix(&suffix) else {
+        return Ok(PrIntegration::Unverified);
+      };
+      let repository = worktree::github_remote(worktree, remote)?;
+      if GitHub::repository(&repository).await?.id != current.link.repository_id {
+        return Ok(PrIntegration::Unverified);
+      }
+    }
+    let pull = forge_link(&current.link).current().await?;
+    Ok(
+      pull
+        .merge_commit_sha
+        .filter(|_| pull.merged && pull.state == "closed" && pull.head.sha == worktree.head)
+        .map_or(PrIntegration::Unverified, PrIntegration::Merged),
+    )
   }
 
   async fn current(&self, job: Uuid) -> Result<ProjectReview> {
