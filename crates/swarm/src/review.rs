@@ -39,7 +39,8 @@ pub(crate) async fn link(history: &TaskRuns, mut record: Run, remote: &str, numb
     .context("check out the PR branch in this worktree before linking it")?
     .clone();
   let base_branch = base_branch(&saved.base_ref, remote)?.to_owned();
-  let repository = GitHub::repository(&worktree::github_remote(saved, remote)?).await?;
+  let remote_slug = worktree::github_remote(&current, remote)?;
+  let repository = GitHub::repository(&remote_slug).await?;
   let pull = GitHub::pull(&repository, number).await?;
   let link = ReviewLink {
     repository,
@@ -55,6 +56,10 @@ pub(crate) async fn link(history: &TaskRuns, mut record: Run, remote: &str, numb
   ensure!(
     current.same_anchors(&worktree::inspect(&saved.worktree, &saved.base_ref)?),
     "the worktree or base changed while linking the PR"
+  );
+  ensure!(
+    worktree::github_remote(&current, remote)? == remote_slug,
+    "the GitHub remote changed while linking the PR"
   );
   binding.review = Some(link);
   history.save(&record)?;
@@ -85,8 +90,14 @@ pub(crate) async fn snapshot(link: &ReviewLink, expected_head: Option<&str>, inc
     Ok(reviews) => (reviews, None),
     Err(error) => (Vec::new(), Some(format!("{error:#}"))),
   };
+  let current = GitHub::pull(&link.repository, link.number).await?;
+  link.verify(&current)?;
+  ensure!(
+    current.head.sha == pull.head.sha && current.base.sha == pull.base.sha,
+    "the PR revision changed while loading review evidence; refresh the review"
+  );
   Ok(Snapshot {
-    pull,
+    pull: current,
     checks: checks?,
     reviews,
     reviews_error,

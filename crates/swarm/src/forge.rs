@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -46,6 +47,7 @@ pub(crate) struct Checks {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct CheckRun {
+  pub(crate) id: u64,
   pub(crate) name: String,
   pub(crate) head_sha: String,
   pub(crate) status: String,
@@ -68,6 +70,7 @@ struct StatusPage {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct CommitStatus {
+  pub(crate) id: u64,
   pub(crate) context: String,
   pub(crate) state: String,
   pub(crate) target_url: Option<String>,
@@ -75,6 +78,7 @@ pub(crate) struct CommitStatus {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Review {
+  pub(crate) id: u64,
   pub(crate) commit_id: Option<String>,
   pub(crate) state: String,
   pub(crate) body: Option<String>,
@@ -119,7 +123,12 @@ impl GitHub {
       true,
     )
     .await?;
-    Ok(pages.into_iter().flatten().collect())
+    let reviews: Vec<_> = pages.into_iter().flatten().collect();
+    ensure!(
+      reviews.iter().map(|review| review.id).collect::<HashSet<_>>().len() == reviews.len(),
+      "GitHub review pages changed during the read"
+    );
+    Ok(reviews)
   }
 
   pub(crate) async fn diff(repository: &Repository, base: &str, head: &str) -> Result<String> {
@@ -139,6 +148,11 @@ fn checks_at(head: &str, run_pages: Vec<CheckPage>, status_pages: Vec<StatusPage
   let expected_runs = run_pages.first().map_or(0, |page| page.total_count);
   let expected_statuses = status_pages.first().map_or(0, |page| page.total_count);
   ensure!(
+    run_pages.iter().all(|page| page.total_count == expected_runs)
+      && status_pages.iter().all(|page| page.total_count == expected_statuses),
+    "GitHub CI pages changed during the read"
+  );
+  ensure!(
     status_pages.iter().all(|page| page.sha == head),
     "GitHub returned statuses for a different commit"
   );
@@ -149,7 +163,10 @@ fn checks_at(head: &str, run_pages: Vec<CheckPage>, status_pages: Vec<StatusPage
     "GitHub returned check runs for a different commit"
   );
   ensure!(
-    runs.len() >= expected_runs && statuses.len() >= expected_statuses,
+    runs.len() == expected_runs
+      && statuses.len() == expected_statuses
+      && runs.iter().map(|run| run.id).collect::<HashSet<_>>().len() == runs.len()
+      && statuses.iter().map(|status| status.id).collect::<HashSet<_>>().len() == statuses.len(),
     "GitHub returned incomplete CI evidence"
   );
   Ok(Checks {
@@ -211,7 +228,11 @@ async fn read(endpoint: &str, accept: &str, paginate: bool, limit: u64) -> Resul
   let mut child = command
     .arg(endpoint)
     .env("GH_PROMPT_DISABLED", "1")
+    .env("GH_PAGER", "cat")
+    .env("NO_COLOR", "1")
     .env_remove("GH_DEBUG")
+    .env_remove("GH_FORCE_TTY")
+    .env_remove("CLICOLOR_FORCE")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
@@ -246,6 +267,7 @@ mod tests {
     assert!(validate_commit("dev").is_err());
     assert!(validate_repository("example/repo?query").is_err());
     let foreign = CheckRun {
+      id: 1,
       name: "Rust".into(),
       head_sha: other,
       status: "completed".into(),
@@ -279,18 +301,36 @@ mod tests {
       )
       .is_err()
     );
-    let verified = CheckRun {
+    let verified = || CheckRun {
+      id: 2,
       name: "Rust".into(),
       head_sha: head.clone(),
       status: "completed".into(),
       conclusion: Some("failure".into()),
       details_url: None,
     };
+    assert!(
+      checks_at(
+        &head,
+        vec![
+          CheckPage {
+            total_count: 2,
+            check_runs: vec![verified()]
+          },
+          CheckPage {
+            total_count: 2,
+            check_runs: vec![verified()]
+          }
+        ],
+        vec![empty_statuses()],
+      )
+      .is_err()
+    );
     let checks = checks_at(
       &head,
       vec![CheckPage {
         total_count: 1,
-        check_runs: vec![verified],
+        check_runs: vec![verified()],
       }],
       vec![empty_statuses()],
     )?;
