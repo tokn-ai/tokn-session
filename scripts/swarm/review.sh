@@ -16,6 +16,7 @@ run_swarm_review() (
   as_pilot() { SWARM_FIXTURE_FORGE_ACTOR=pilot project "$owner" "$@"; }
   as_reviewer() { SWARM_FIXTURE_FORGE_ACTOR=reviewer project "$reviewer" "$@"; }
   as_observer() { SWARM_FIXTURE_FORGE_ACTOR=observer project "$observer" "$@"; }
+  as_pilot_with_read_only_forge() { SWARM_FIXTURE_FORGE_ACTOR=observer project "$owner" "$@"; }
   worker_git() { docker exec "$owner" git -C "$checkout" "$@"; }
   bare_git() { docker exec "$owner" git --git-dir="$bare_path" "$@"; }
   feature_updates() { bare_git reflog show --format=%H "$feature_ref"; }
@@ -136,6 +137,94 @@ run_swarm_review() (
     as_pilot publish-revision "$job" --expect-base "$base" --remote origin "$@"
   }
 
+  no_review_link() {
+    as_observer status | jq -e --arg job "$job" 'all(.reviews[]; .job != $job)' >/dev/null
+  }
+
+  open_worker_pull() {
+    local request fingerprint forge_before moved_base base_tree
+    local -a opening=(open-pr "$job" --remote origin --base dev --commit "$old"
+      --title 'Verify the native export revision' --body 'Synthetic worker review body supplied by the pilot.')
+    test -z "$(bare_git for-each-ref --format='%(refname)' "$feature_ref")"
+    test "$(receive_count)" -eq 0
+    no_review_link
+
+    forge_before=$(forge_json audit | jq -er .request_count)
+    reject open-pr-non-owner.log 'another local runner|not available to this member' \
+      as_reviewer "${opening[@]}" --expect-base "$base" --preview
+    test "$(forge_json audit | jq -er .request_count)" = "$forge_before"
+    test "$(receive_count)" -eq 0
+
+    as_pilot "${opening[@]}" --expect-base "$base" --preview >"$evidence_dir/open-pr-preview.json"
+    jq -e --arg base "$base" --arg old "$old" '
+      (.request_id | test("^[a-f0-9-]{36}$")) and (.target_fingerprint | test("^[a-f0-9]{64}$")) and
+      (.target | .repository == "fixture-owner/swarm-reviews" and .base_branch == "dev" and .head_branch == "export-a" and
+        .base_sha == $base and .head_sha == $old and .remote_head == null)
+    ' "$evidence_dir/open-pr-preview.json" >/dev/null
+    request=$(jq -er .request_id "$evidence_dir/open-pr-preview.json")
+    fingerprint=$(jq -er .target_fingerprint "$evidence_dir/open-pr-preview.json")
+    local -a confirmed=("${opening[@]}" --request-id "$request" --expect-target "$fingerprint")
+    test -z "$(bare_git for-each-ref --format='%(refname)' "$feature_ref")"
+    test "$(receive_count)" -eq 0
+    forge_json audit | jq -e '.opened == null and .writes == []' >/dev/null
+
+    base_tree=$(worker_git rev-parse "$base^{tree}")
+    moved_base=$(worker_git commit-tree "$base_tree" -p "$base" -m 'Advance the disposable base before confirmation')
+    worker_git push --quiet "$bare_path" "$moved_base:refs/heads/dev"
+    reject open-pr-stale-base.log 'remote base changed' as_pilot "${confirmed[@]}" --expect-base "$base"
+    bare_git update-ref -m 'Restore the original fixture base' refs/heads/dev "$base" "$moved_base"
+    test -z "$(bare_git for-each-ref --format='%(refname)' "$feature_ref")"
+    test "$(receive_count)" -eq 0
+    forge_json audit | jq -e '.opened == null and .writes == []' >/dev/null
+
+    # The owner still has Git transfer access with a forge profile that cannot create PRs.
+    reject open-pr-read-only-forge.log '403|forbidden|read-only|not accessible|rejected' \
+      as_pilot_with_read_only_forge "${confirmed[@]}" --expect-base "$base"
+    forge_json audit | jq -e '
+      .opened == null and .pull_attempts == [{actor:"observer",status:403}] and .lost_create_responses == 0
+    ' >/dev/null
+    no_review_link
+
+    reject open-pr-lost-receipt.log 'uncertain|receipt|retry|confirm|response|could not|unknown' \
+      as_pilot "${confirmed[@]}" --expect-base "$base"
+    forge_json audit | jq -e --arg request "$request" --arg base "$base" --arg old "$old" '
+      .lost_create_responses == 1 and .stale_pull_readbacks == 0 and
+      (.opened | .actor == "pilot" and .number == 7 and .request_id == $request and
+        .base == $base and .head == $old and (.body | contains("<!-- tokn-swarm-open-pr:" + $request + " -->"))) and
+      .pull_attempts == [{actor:"observer",status:403},{actor:"pilot",status:201}]
+    ' >/dev/null
+    no_review_link
+
+    reject open-pr-stale-readback.log 'changed from the confirmed commit pair' \
+      as_pilot "${confirmed[@]}" --expect-base "$base"
+    no_review_link
+    forge_json audit | jq -e '
+      .stale_pull_readbacks == 1 and .pull_attempts == [{actor:"observer",status:403},{actor:"pilot",status:201}]
+    ' >/dev/null
+
+    as_pilot "${confirmed[@]}" --expect-base "$base" >"$evidence_dir/open-pr-recovered.json"
+    as_pilot "${confirmed[@]}" --expect-base "$base" >"$evidence_dir/open-pr-replay.json"
+    jq -es --arg request "$request" --arg job "$job" --arg base "$base" --arg old "$old" '
+      length == 2 and .[0] == .[1] and (.[0] |
+        .request_id == $request and .job == $job and
+        .target.base_sha == $base and .target.head_sha == $old and
+        .link.repository == "fixture-owner/swarm-reviews" and .link.number == 7 and
+        .link.base_branch == "dev" and .link.head_branch == "export-a")
+    ' "$evidence_dir/open-pr-recovered.json" "$evidence_dir/open-pr-replay.json" >/dev/null
+    as_observer status | jq -e --arg job "$job" '
+      [.reviews[] | select(.job == $job)] |
+      length == 1 and (.[0].link | .repository == "fixture-owner/swarm-reviews" and .number == 7)
+    ' >/dev/null
+    forge_json audit | jq -e '
+      .lost_create_responses == 1 and .stale_pull_readbacks == 1 and
+      .pull_attempts == [{actor:"observer",status:403},{actor:"pilot",status:201}]
+    ' >/dev/null
+    test "$(receive_count)" -eq 1
+    test "$(feature_updates)" = "$old"
+    test "$(bare_git rev-parse refs/heads/dev)" = "$base"
+    printf '%s\n' 'Swarm pushed the feature branch once, rejected a stale PR readback, and recovered the exact link after losing the forge response.'
+  }
+
   docker exec -d "$owner" sh -c '
     exec /fixture/out/bun /fixture/out/forge.ts --serve "$1" >/tmp/swarm-forge.log 2>&1
   ' sh "$checkout"
@@ -167,7 +256,8 @@ run_swarm_review() (
     .through_revision | numbers
   ' "$evidence_dir/timeline-before-review.json")
 
-  as_pilot link-pr "$job" --pr 7 --remote origin >"$evidence_dir/linked-review.json"
+  open_worker_pull
+  initial_pushes=$(receive_count)
   as_reviewer review "$job" --expect-base "$base" --expect-head "$old" --diff >"$evidence_dir/failed-review.json"
   jq -e --arg base "$base" --arg old "$old" '
     .shared.link.repository == "fixture-owner/swarm-reviews" and .shared.link.number == 7 and
@@ -287,7 +377,7 @@ run_swarm_review() (
     .base_sha == $base and .previous_head == $old and .commit == $revised
   ' "$evidence_dir/publish-preview.json" >/dev/null
   test "$(feature_updates)" = "$old"
-  test "$(receive_count)" -eq 0
+  test "$(receive_count)" -eq "$initial_pushes"
   worker_git remote set-url --push origin ssh://git@example.invalid/fixture-owner/swarm-reviews.git
   before_invalid_url=$(transport)
   reject invalid-push-url.log 'remote|push URL|GitHub' \
@@ -299,7 +389,7 @@ run_swarm_review() (
   docker exec "$owner" sh -c 'printf "%s %s\n" "$1" "$2" >/tmp/swarm-publish-lose-ack' sh "$old" "$revised"
   publish_revision --expect-head "$old" --commit "$revised" >"$evidence_dir/published.json"
   jq -e '.status == "published" and .review == "observed"' "$evidence_dir/published.json" >/dev/null
-  test "$(receive_count)" -eq 1
+  test "$(receive_count)" -eq "$((initial_pushes + 1))"
   test "$(bare_git rev-parse "$feature_ref")" = "$revised"
   test "$(bare_git show "$revised:fixture.txt")" = PASS
   test "$(bare_git rev-parse refs/heads/dev)" = "$base"
@@ -311,7 +401,7 @@ run_swarm_review() (
   publish_revision --expect-head "$old" --commit "$revised" >"$evidence_dir/publish-replay.json"
   jq -e '.status == "already_published" and .review == "observed"' "$evidence_dir/publish-replay.json" >/dev/null
   test "$(feature_updates)" = "$(printf '%s\n%s' "$revised" "$old")"
-  test "$(receive_count)" -eq 1
+  test "$(receive_count)" -eq "$((initial_pushes + 1))"
 
   stop_project
   serve
@@ -383,13 +473,13 @@ run_swarm_review() (
   docker exec "$owner" sh -c 'printf "%s %s\n" "$1" "$2" >/tmp/swarm-publish-race' sh "$revised" "$competing"
   reject stale-lease.log 'head moved|branch update|publication' \
     publish_revision --expect-head "$revised" --commit "$candidate"
-  test "$(receive_count)" -eq 2
+  test "$(receive_count)" -eq "$((initial_pushes + 2))"
   test "$(feature_updates)" = "$(printf '%s\n%s\n%s' "$competing" "$revised" "$old")"
   transport >"$evidence_dir/transport.log"
   grep -Fxq "competing $revised $competing" "$evidence_dir/transport.log"
   reject visible-competitor.log 'head changed|heads do not match' \
     publish_revision --expect-head "$revised" --commit "$candidate"
-  test "$(receive_count)" -eq 2
+  test "$(receive_count)" -eq "$((initial_pushes + 2))"
   test "$(bare_git rev-parse "$feature_ref")" = "$competing"
   feature_updates >"$evidence_dir/feature-reflog.txt"
   bare_git update-ref -m 'fixture restored reviewed tip' "$feature_ref" "$revised" "$competing"
@@ -445,7 +535,11 @@ run_swarm_review() (
     any(.checks[]; .head_sha == $revised and .conclusion == "success") and
     .approval.actor == "reviewer" and .approval.commit_id == $revised and
     .merge == {sha:$merged,base:$base,head:$revised,actor:"reviewer"} and
-    ([.writes[] | [.actor,.method]] == [["reviewer","POST"],["reviewer","PUT"]])
+    ([.writes[] | [.actor,.method,.endpoint]] == [
+      ["observer","POST","repos/fixture-owner/swarm-reviews/pulls"],
+      ["pilot","POST","repos/fixture-owner/swarm-reviews/pulls"],
+      ["reviewer","POST","repos/fixture-owner/swarm-reviews/pulls/7/reviews"],
+      ["reviewer","PUT","repos/fixture-owner/swarm-reviews/pulls/7/merge-async"]])
   ' "$evidence_dir/forge-audit.json" >/dev/null
   printf 'The reviewer merged %s as %s. Both clients retained the job and review links.\n' "$revised" "$merged"
 )

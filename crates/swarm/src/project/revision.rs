@@ -180,7 +180,7 @@ fn publish_git(
   anyhow::bail!("Git did not confirm the requested revision; inspect the linked PR")
 }
 
-fn verify_checkout(saved: &WorktreeTarget, branch: &str, commit: &str) -> Result<WorktreeTarget> {
+pub(super) fn verify_checkout(saved: &WorktreeTarget, branch: &str, commit: &str) -> Result<WorktreeTarget> {
   let checkout = worktree::inspect(&saved.worktree, &saved.base_ref)?;
   ensure!(
     checkout.worktree == saved.worktree && checkout.git_common_dir == saved.git_common_dir,
@@ -188,12 +188,12 @@ fn verify_checkout(saved: &WorktreeTarget, branch: &str, commit: &str) -> Result
   );
   ensure!(
     checkout.branch.as_deref() == Some(branch) && checkout.head == commit && !checkout.dirty,
-    "The original job worktree must be clean and on the linked PR branch at the requested commit"
+    "The original job worktree must be clean and on the selected branch at the requested commit"
   );
   Ok(checkout)
 }
 
-fn github_commit(commit: &str) -> Result<String, &'static str> {
+pub(super) fn github_commit(commit: &str) -> Result<String, &'static str> {
   if commit.len() == 40 && commit.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
     Ok(commit.to_owned())
   } else {

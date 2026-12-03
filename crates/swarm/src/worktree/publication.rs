@@ -1,4 +1,4 @@
-//! One explicitly leased update of the linked GitHub branch.
+//! Explicitly leased creation and updates of a worker branch on GitHub.
 use std::{
   io::Read,
   path::Path,
@@ -41,6 +41,16 @@ pub(crate) fn discover(worktree: &Path, remote: &str, repository: &str) -> Resul
 
 impl PublicationRemote {
   pub(crate) fn read_heads(&self, worktree: &Path, base_branch: &str, head_branch: &str) -> Result<(String, String)> {
+    let (base, head) = self.read_opening_heads(worktree, base_branch, head_branch)?;
+    Ok((base, head.context("The exact remote head branch was not found")?))
+  }
+
+  pub(crate) fn read_opening_heads(
+    &self,
+    worktree: &Path,
+    base_branch: &str,
+    head_branch: &str,
+  ) -> Result<(String, Option<String>)> {
     let base = branch_ref(worktree, base_branch)?;
     let head = branch_ref(worktree, head_branch)?;
     ensure!(base != head, "The pull request must use a distinct head branch");
@@ -48,15 +58,27 @@ impl PublicationRemote {
     command.args(["ls-remote", "--exit-code", "--refs", "--", &endpoint, &base, &head]);
     let (status, result) =
       capture(&mut command, REMOTE_TIMEOUT).context("Could not confirm the linked GitHub branches")?;
-    ensure!(status.success(), "Could not read both linked GitHub branch heads");
-    exact_heads(&result, &base, &head)
+    ensure!(status.success(), "Could not read the exact GitHub branch heads");
+    opening_heads(&result, &base, &head)
   }
 
   pub(crate) fn push(&self, worktree: &Path, head_branch: &str, previous: &str, commit: &str) -> Result<()> {
     let head = branch_ref(worktree, head_branch)?;
     verify_ancestry(worktree, previous, commit)?;
+    self.push_leased(worktree, &head, previous, commit)
+  }
+
+  pub(crate) fn push_new(&self, worktree: &Path, head_branch: &str, base_commit: &str, commit: &str) -> Result<()> {
+    let head = branch_ref(worktree, head_branch)?;
+    verify_ancestry(worktree, base_commit, commit)?;
+    // An explicitly empty expectation allows Git to create this ref only
+    // when it does not exist. The selected base anchors ancestry, not the lease.
+    self.push_leased(worktree, &head, "", commit)
+  }
+
+  fn push_leased(&self, worktree: &Path, head: &str, expected: &str, commit: &str) -> Result<()> {
     let (mut command, endpoint) = self.network_command(worktree);
-    command.args(push_arguments(&endpoint, &head, previous, commit));
+    command.args(push_arguments(&endpoint, head, expected, commit));
     let (status, _) =
       capture(&mut command, REMOTE_TIMEOUT).context("Git did not confirm publication of the exact revision")?;
     ensure!(
@@ -137,7 +159,9 @@ fn branch_ref(worktree: &Path, branch: &str) -> Result<String> {
 }
 
 fn github_sha(value: &str) -> bool {
-  value.len() == 40 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+  value.len() == 40
+    && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    && value.bytes().any(|byte| byte != b'0')
 }
 
 fn single_url(output: &[u8]) -> Result<&str> {
@@ -153,7 +177,7 @@ fn single_url(output: &[u8]) -> Result<&str> {
   Ok(url)
 }
 
-fn exact_heads(output: &[u8], base_ref: &str, head_ref: &str) -> Result<(String, String)> {
+fn opening_heads(output: &[u8], base_ref: &str, head_ref: &str) -> Result<(String, Option<String>)> {
   let mut base = None;
   let mut head = None;
   for line in std::str::from_utf8(output)?.lines() {
@@ -168,13 +192,10 @@ fn exact_heads(output: &[u8], base_ref: &str, head_ref: &str) -> Result<(String,
       "Invalid or duplicate Git branch head"
     );
   }
-  Ok((
-    base.context("The exact remote base branch was not found")?,
-    head.context("The exact remote head branch was not found")?,
-  ))
+  Ok((base.context("The exact remote base branch was not found")?, head))
 }
 
-fn push_arguments(endpoint: &str, head: &str, previous: &str, commit: &str) -> Vec<String> {
+fn push_arguments(endpoint: &str, head: &str, expected: &str, commit: &str) -> Vec<String> {
   let mut args = [
     "-c",
     "push.pushOption=",
@@ -187,7 +208,7 @@ fn push_arguments(endpoint: &str, head: &str, previous: &str, commit: &str) -> V
   ]
   .map(str::to_owned)
   .to_vec();
-  args.push(format!("--force-with-lease={head}:{previous}"));
+  args.push(format!("--force-with-lease={head}:{expected}"));
   args.extend(["--".into(), endpoint.into(), format!("{commit}:{head}")]);
   args
 }
@@ -339,14 +360,23 @@ mod tests {
     let head_ref = "refs/heads/work";
     let complete = format!("{head}\t{head_ref}\n{base}\t{base_ref}\n");
     assert_eq!(
-      exact_heads(complete.as_bytes(), base_ref, head_ref)?,
-      (base.clone(), head.clone())
+      opening_heads(complete.as_bytes(), base_ref, head_ref)?,
+      (base.clone(), Some(head.clone()))
     );
-    let duplicate = format!("{complete}{head}\t{head_ref}\n");
-    assert!(exact_heads(duplicate.as_bytes(), base_ref, head_ref).is_err());
-    let unrelated = format!("{complete}{head}\trefs/tags/work\n");
-    assert!(exact_heads(unrelated.as_bytes(), base_ref, head_ref).is_err());
-    assert!(exact_heads(format!("{base}\t{base_ref}\n").as_bytes(), base_ref, head_ref).is_err());
+    assert_eq!(
+      opening_heads(format!("{base}\t{base_ref}\n").as_bytes(), base_ref, head_ref)?,
+      (base.clone(), None)
+    );
+    for invalid in [
+      format!("{complete}{head}\t{head_ref}\n"),
+      format!("{complete}{base}\t{base_ref}\n"),
+      format!("{complete}{head}\trefs/tags/work\n"),
+      format!("{head}\t{head_ref}\n"),
+      format!("{base}\t{base_ref}\ninvalid\t{head_ref}\n"),
+      format!("{}\t{base_ref}\n{head}\t{head_ref}\n", "0".repeat(40)),
+    ] {
+      assert!(opening_heads(invalid.as_bytes(), base_ref, head_ref).is_err());
+    }
     Ok(())
   }
 
@@ -371,10 +401,12 @@ mod tests {
 
   #[cfg(unix)]
   #[test]
-  fn leased_push_honors_the_hook_updates_one_ref_and_rejects_a_stale_head() -> Result<()> {
+  fn leased_push_honors_the_hook_and_only_creates_or_updates_the_exact_ref() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let directory = tempfile::tempdir()?;
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    std::fs::create_dir_all(&scratch)?;
+    let directory = tempfile::tempdir_in(scratch)?;
     let source = directory.path().join("source");
     let remote = directory.path().join("remote.git");
     std::fs::create_dir(&source)?;
@@ -406,18 +438,35 @@ mod tests {
     let destination = PublicationRemote {
       push_url: "git@github.com:example/repo.git".into(),
     };
-    let publish = |head: &str| {
+    let network = || {
       let (mut command, endpoint) = destination.network_command(&source);
       command
         .env("GIT_SSH_COMMAND", &ssh)
         .env("GIT_SSH_VARIANT", "simple")
         .env("SWARM_TEST_REMOTE", &remote)
-        .env("SWARM_TEST_HOOK", &hook_result)
-        .args(push_arguments(&endpoint, "refs/heads/work", &old, head));
-      capture(&mut command, REMOTE_TIMEOUT)
+        .env("SWARM_TEST_HOOK", &hook_result);
+      (command, endpoint)
+    };
+    let publish = |branch: &str, expected: &str, head: &str| {
+      let (mut command, endpoint) = network();
+      capture(
+        command.args(push_arguments(&endpoint, branch, expected, head)),
+        REMOTE_TIMEOUT,
+      )
+    };
+    let read = |branch: &str| {
+      let base = "refs/heads/dev";
+      let (mut command, endpoint) = network();
+      let (status, output) = capture(
+        command.args(["ls-remote", "--exit-code", "--refs", "--", &endpoint, base, branch]),
+        REMOTE_TIMEOUT,
+      )?;
+      ensure!(status.success(), "The test could not read remote branches");
+      opening_heads(&output, base, branch)
     };
     verify_ancestry(&source, &old, &candidate)?;
-    assert!(publish(&candidate)?.0.success());
+    assert!(verify_ancestry(&source, &old, &old).is_err());
+    assert!(publish("refs/heads/work", &old, &candidate)?.0.success());
     assert_eq!(fixture_git(&remote, &["rev-parse", "refs/heads/work"])?, candidate);
     assert_eq!(fixture_git(&remote, &["rev-parse", "refs/heads/dev"])?, old);
     assert_eq!(fixture_git(&remote, &["tag", "--list"])?, "");
@@ -427,27 +476,20 @@ mod tests {
     );
     fixture_git(&source, &["commit", "--allow-empty", "-m", "later candidate"])?;
     let later = fixture_git(&source, &["rev-parse", "HEAD"])?;
-    assert!(!publish(&later)?.0.success());
-    assert_eq!(fixture_git(&remote, &["rev-parse", "refs/heads/work"])?, candidate);
-    let (mut command, endpoint) = destination.network_command(&source);
-    command
-      .env("GIT_SSH_COMMAND", &ssh)
-      .env("GIT_SSH_VARIANT", "simple")
-      .env("SWARM_TEST_REMOTE", &remote)
-      .args([
-        "ls-remote",
-        "--exit-code",
-        "--refs",
-        "--",
-        &endpoint,
-        "refs/heads/dev",
-        "refs/heads/work",
-      ]);
-    let (status, output) = capture(&mut command, REMOTE_TIMEOUT)?;
-    assert!(status.success());
+    assert!(!publish("refs/heads/work", &old, &later)?.0.success());
+    assert_eq!(read("refs/heads/work")?, (old.clone(), Some(candidate.clone())));
+
+    let opening = "refs/heads/opening";
+    assert_eq!(read(opening)?, (old.clone(), None));
+    assert!(publish(opening, "", &candidate)?.0.success());
+    // A later commit is a fast-forward, so the rejection proves the empty
+    // expectation blocked it instead of an ancestry check blocking it.
+    verify_ancestry(&source, &candidate, &later)?;
+    assert!(!publish(opening, "", &later)?.0.success());
+    assert_eq!(read(opening)?, (old.clone(), Some(candidate.clone())));
     assert_eq!(
-      exact_heads(&output, "refs/heads/dev", "refs/heads/work")?,
-      (old, candidate)
+      fixture_git(&remote, &["for-each-ref", "--format=%(refname) %(objectname)"])?,
+      format!("refs/heads/dev {old}\n{opening} {candidate}\nrefs/heads/work {candidate}")
     );
     Ok(())
   }

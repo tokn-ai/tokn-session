@@ -194,7 +194,7 @@ fn validate_ci_lifecycle(pull: &Pull) -> Result<()> {
   Ok(())
 }
 
-fn base_branch<'a>(reference: &'a str, remote: &str) -> Result<&'a str> {
+pub(crate) fn base_branch<'a>(reference: &'a str, remote: &str) -> Result<&'a str> {
   reference
     .strip_prefix("refs/heads/")
     .or_else(|| {

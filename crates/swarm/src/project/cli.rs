@@ -18,6 +18,7 @@ use super::ci_watch::{self, CiCommand};
 use super::coordinator::{self, CoordinatorCommand};
 use super::feedback_route::{self, FeedbackRouteCommand};
 use super::local_job::{DispatchArgs, LocalJobs};
+use super::open_pr::{self, OpenPrArgs};
 use super::peer_cli::{self, PeerCommand};
 use super::prepare_cli::{self, PrepareArgs};
 use super::publisher;
@@ -145,6 +146,8 @@ enum ProjectCommand {
   Stop { job: Uuid },
   /// Answer the exact pending interaction using a JSON object on stdin.
   Answer { job: Uuid },
+  /// Preview or open and link a PR for a confirmed worker revision.
+  OpenPr(OpenPrArgs),
   /// Pin a pull request to this client's worktree job.
   LinkPr {
     job: Uuid,
@@ -516,6 +519,10 @@ impl ProjectArgs {
       }
       ProjectCommand::LinkPr { job, number, remote } => {
         return display_review(&reviews.link(&local_jobs()?, job, &remote, number).await?, json);
+      }
+      ProjectCommand::OpenPr(args) => {
+        let root = private_path(&local_state_dir(state_dir)?)?;
+        return open_pr::run(args, &local_jobs()?, &reviews, &root, json).await;
       }
       ProjectCommand::Review {
         job,
