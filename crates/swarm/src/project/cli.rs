@@ -22,6 +22,7 @@ use super::peer_cli::{self, PeerCommand};
 use super::publisher;
 use super::review_job::{Detail, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReviewSummary};
+use super::revision::{self, PublishRevisionArgs};
 use super::transport::{Client, retryable_project_read, serve};
 use super::{Change, Command, Credential, JobStatus, ProjectSnapshot, Reply, SharedJob, Store, WorktreeStatus};
 
@@ -185,6 +186,8 @@ enum ProjectCommand {
     #[arg(long, value_enum)]
     outcome: Reconciled,
   },
+  /// Publish one exact commit from the worker's original checkout to its linked PR.
+  PublishRevision(PublishRevisionArgs),
   /// Submit a GitHub review on the inspected commit using the local GitHub account.
   ReviewAction {
     job: Uuid,
@@ -565,6 +568,9 @@ impl ProjectArgs {
         } else {
           print_line(format_args!("Feedback {}  {:?}", feedback.id, feedback.delivery))
         };
+      }
+      ProjectCommand::PublishRevision(args) => {
+        return revision::run(&local_jobs()?, &reviews, args, json).await;
       }
       ProjectCommand::ReviewAction {
         job,

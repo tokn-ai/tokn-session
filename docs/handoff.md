@@ -41,6 +41,10 @@ session. Its owner can authorize a background route for one note expressly
 routed by a named teammate to an exact PR epoch and live Grok worker. The
 runner verifies membership, assignment, and checkout before sending and uses
 read-only daemon receipts to settle an uncertain report after reconnect.
+The launching runner can publish a chosen clean checkout commit as an exact
+fast-forward of the linked PR head. The Git push requires the reviewed head to
+still be current. Swarm reads back the remote head and updates shared CI when
+GitHub confirms the expected base and new head.
 Typed peer requests and results have participant-only views and
 separate revisions. Each member can import a selected peer message into their
 original coordinator with a local delivery record. The project attention view

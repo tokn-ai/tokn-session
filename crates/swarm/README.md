@@ -322,6 +322,27 @@ manual delivery. If a routed note's outcome is uncertain, Swarm looks up
 the original input receipt. Use `project reconcile-feedback` after verifying
 the native session if the daemon no longer has a conclusive receipt.
 
+### Publish the worker's next revision
+
+The launching teammate inspects the worker's commit and runs
+`publish-revision` from their client. Use the full base and head from the
+previous review and the full commit from the original, clean worker checkout.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex publish-revision "$job_id" \
+  --expect-base "$reviewed_base" --expect-head "$reviewed_head" --commit "$worker_commit" --preview
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex publish-revision "$job_id" \
+  --expect-base "$reviewed_base" --expect-head "$reviewed_head" --commit "$worker_commit"
+```
+
+The named remote defaults to `origin`. Its fetch and push destinations must
+both identify the linked GitHub repository. Publication advances only the
+linked head branch, and only if it still points at the reviewed commit. Swarm
+reads the remote head back and shares CI once GitHub confirms the new PR
+revision. If the shared review is pending, inspect the PR and resume with the
+same arguments when GitHub shows the expected base and commit. A rerun with
+the commit already on the remote confirms it without pushing again.
+
 After reviewing the next revision, an authorized teammate can submit the
 GitHub review and request a squash merge using the base and head shown in
 that review. Copy both commit IDs from `project review`.
