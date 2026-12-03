@@ -7147,11 +7147,14 @@ name = "tokn-swarm"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "dirs 6.0.0",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokn-session-daemon",
  "uuid",
 ]
 
