@@ -4,6 +4,11 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Current Status
 
+`tokn-swarm` is a local workspace experiment built on `tokn-session`. Teammates
+share a project brief, tasks, and handoff notes through Git. Each teammate can
+launch independent Grok sessions in parallel, inspect their local results, and
+continue the exact native sessions. See the [Swarm experiment](../crates/swarm/README.md).
+
 The local desktop’s **Settings → Tools** and `tokn-session tools` group the host
 inventory into Tokn, Agents and Common tools. Desktop rows show the default
 copy and expand to show paths and available actions. Automatic launches resolve

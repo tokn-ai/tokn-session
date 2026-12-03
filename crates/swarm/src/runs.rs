@@ -1,0 +1,271 @@
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+
+use crate::board::validate_slug;
+
+// JSON may use six encoded bytes for a single byte of captured assistant text.
+const MAX_RECORD_BYTES: u64 = 7 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+  Running,
+  Completed,
+  Failed,
+  Interrupted,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Run {
+  pub(crate) task_id: String,
+  pub(crate) attempt: u64,
+  pub(crate) cwd: PathBuf,
+  pub(crate) started_at_ms: u64,
+  pub(crate) outcome: Outcome,
+  pub(crate) session_id: Option<String>,
+  pub(crate) response: Option<String>,
+  pub(crate) error: Option<String>,
+}
+
+pub(crate) struct Runs(PathBuf);
+
+impl Runs {
+  pub(crate) fn open(root: &Path, project: Uuid, board: &Path, actor: &str) -> Result<Self> {
+    validate_slug(actor)?;
+    let root = if root.is_absolute() {
+      root.to_path_buf()
+    } else {
+      std::env::current_dir()?.join(root)
+    };
+    let actor_root = root.join(project.to_string()).join(actor);
+    let candidate = absolute_destination(&actor_root)?;
+    ensure!(
+      !candidate.starts_with(board) && !candidate.ancestors().any(|path| path.join(".git").exists()),
+      "local session state must be outside the shared board and Git checkouts"
+    );
+    create_private_dir(&candidate)?;
+    Ok(Self(candidate))
+  }
+
+  pub(crate) fn lock(&self, task: &str) -> Result<TaskRuns> {
+    validate_slug(task)?;
+    let directory = self.0.join(task);
+    ensure!(
+      absolute_destination(&directory)? == directory,
+      "task state directory must not be a symlink"
+    );
+    create_private_dir(&directory)?;
+    let lock = task_lock(&directory)?;
+    match lock.try_lock() {
+      Ok(()) => Ok(TaskRuns { directory, _lock: lock }),
+      Err(TryLockError::WouldBlock) => bail!("task {task} already has a local turn running"),
+      Err(TryLockError::Error(error)) => Err(error).context("could not lock local task runs"),
+    }
+  }
+
+  pub(crate) fn list(&self) -> Result<Vec<Run>> {
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(&self.0)? {
+      let entry = entry?;
+      if !entry.file_type()?.is_dir() {
+        continue;
+      }
+      let directory = entry.path();
+      let lock = task_lock(&directory)?;
+      let active = match lock.try_lock() {
+        Ok(()) => false,
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(error)) => return Err(error).context("could not inspect local task runs"),
+      };
+      for (_, path) in attempts(&directory)? {
+        let mut run = read_record(&path)?;
+        if run.outcome == Outcome::Running && !active {
+          run.outcome = Outcome::Interrupted;
+        }
+        runs.push(run);
+      }
+    }
+    runs.sort_by(|left, right| (&left.task_id, left.attempt).cmp(&(&right.task_id, right.attempt)));
+    Ok(runs)
+  }
+}
+
+pub(crate) struct TaskRuns {
+  directory: PathBuf,
+  _lock: File,
+}
+
+impl TaskRuns {
+  pub(crate) fn latest(&self) -> Result<Option<Run>> {
+    attempts(&self.directory)?
+      .last()
+      .map(|(_, path)| read_record(path))
+      .transpose()
+  }
+
+  pub(crate) fn begin(&self, task: &str, cwd: PathBuf, previous: Option<&Run>, session: Option<&str>) -> Result<Run> {
+    if let Some(previous) = previous.filter(|record| record.outcome == Outcome::Running) {
+      let mut interrupted = read_record(&self.record_path(previous.attempt))?;
+      interrupted.outcome = Outcome::Interrupted;
+      self.save(&interrupted)?;
+    }
+    let attempt = previous
+      .map_or(0, |record| record.attempt)
+      .checked_add(1)
+      .context("too many task attempts")?;
+    let run = Run {
+      task_id: task.to_owned(),
+      attempt,
+      cwd,
+      started_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?,
+      outcome: Outcome::Running,
+      session_id: session.map(str::to_owned),
+      response: None,
+      error: None,
+    };
+    self.save(&run)?;
+    Ok(run)
+  }
+
+  pub(crate) fn save(&self, run: &Run) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(&self.directory)?;
+    serde_json::to_writer(&mut temp, run)?;
+    ensure!(
+      temp.as_file().metadata()?.len() <= MAX_RECORD_BYTES,
+      "local run record exceeds its size limit"
+    );
+    temp.as_file().sync_all()?;
+    temp
+      .persist(self.record_path(run.attempt))
+      .context("could not save local run")?;
+    Ok(())
+  }
+
+  fn record_path(&self, attempt: u64) -> PathBuf {
+    self.directory.join(format!("{attempt}.json"))
+  }
+}
+
+fn absolute_destination(path: &Path) -> Result<PathBuf> {
+  for ancestor in path.ancestors() {
+    match ancestor.canonicalize() {
+      Ok(existing) => {
+        let suffix = path.strip_prefix(ancestor)?;
+        ensure!(
+          suffix
+            .components()
+            .all(|component| matches!(component, Component::Normal(_))),
+          "an uncreated state path cannot contain parent directory components"
+        );
+        return Ok(existing.join(suffix));
+      }
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        ensure!(!ancestor.is_symlink(), "state path contains a dangling symlink");
+      }
+      Err(error) => return Err(error).context("could not resolve local state path"),
+    }
+  }
+  bail!("state directory has no existing parent")
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+  let mut builder = DirBuilder::new();
+  builder.recursive(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::DirBuilderExt;
+    builder.mode(0o700);
+  }
+  builder
+    .create(path)
+    .with_context(|| format!("could not create local state at {}", path.display()))
+}
+
+fn task_lock(directory: &Path) -> Result<File> {
+  let path = directory.join(".lock");
+  ensure!(!path.is_symlink(), "task state lock must not be a symlink");
+  OpenOptions::new()
+    .read(true)
+    .write(true)
+    .create(true)
+    .truncate(false)
+    .open(path)
+    .context("could not open local task lock")
+}
+
+fn attempts(directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
+  let mut attempts = Vec::new();
+  for entry in fs::read_dir(directory)? {
+    let entry = entry?;
+    let path = entry.path();
+    if path.extension().is_some_and(|extension| extension == "json") {
+      ensure!(entry.file_type()?.is_file(), "local run record must be a regular file");
+      let number = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .context("invalid local run filename")?;
+      attempts.push((number.parse().context("invalid local run attempt number")?, path));
+    }
+  }
+  attempts.sort_by_key(|(number, _)| *number);
+  Ok(attempts)
+}
+
+fn read_record(path: &Path) -> Result<Run> {
+  let file = File::open(path)?;
+  ensure!(
+    file.metadata()?.len() <= MAX_RECORD_BYTES,
+    "local run record exceeds its size limit"
+  );
+  serde_json::from_reader(BufReader::new(file.take(MAX_RECORD_BYTES + 1))).context("could not read local run")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn an_interrupted_attempt_keeps_its_session_and_a_retry_has_a_new_record() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let board = root.path().join("board");
+    let cwd = root.path().canonicalize()?;
+    let runs = Runs::open(&cwd.join("private"), Uuid::new_v4(), &board, "alex")?;
+    let history = runs.lock("first-task")?;
+    history.begin("first-task", cwd.clone(), None, Some("existing-session"))?;
+    assert_eq!(runs.list()?[0].outcome, Outcome::Running);
+    assert!(runs.lock("first-task").is_err());
+    drop(history);
+
+    assert_eq!(runs.list()?[0].outcome, Outcome::Interrupted);
+    let history = runs.lock("first-task")?;
+    let previous = history.latest()?.context("missing first attempt")?;
+    let second = history.begin("first-task", cwd, Some(&previous), None)?;
+    assert_eq!(second.attempt, 2);
+    assert!(second.session_id.is_none());
+    let records = runs.list()?;
+    assert_eq!(records[0].outcome, Outcome::Interrupted);
+    assert_eq!(records[0].session_id.as_deref(), Some("existing-session"));
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn task_state_cannot_be_redirected_into_the_board() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    let board = root.join("board");
+    fs::create_dir(&board)?;
+    let runs = Runs::open(&root.join("private"), Uuid::new_v4(), &board, "alex")?;
+    std::os::unix::fs::symlink(&board, runs.0.join("first-task"))?;
+    assert!(runs.lock("first-task").is_err());
+    assert!(fs::read_dir(board)?.next().is_none());
+    Ok(())
+  }
+}
