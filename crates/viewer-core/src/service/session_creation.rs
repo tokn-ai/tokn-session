@@ -291,6 +291,7 @@ impl ViewerService {
       runtime,
       runtime_plan: existing.runtime_plan.clone(),
       runtime_plan_id: request.runtime_plan_id.clone(),
+      coordinator_tools: request.coordinator_tools.clone(),
       model: request
         .model
         .as_ref()
@@ -363,6 +364,7 @@ impl ViewerService {
       runtime,
       runtime_plan: Some(runtime_plan),
       runtime_plan_id: request.runtime_plan_id,
+      coordinator_tools: request.coordinator_tools,
       model: request
         .model
         .as_ref()
@@ -486,6 +488,34 @@ impl CreationHost for Host {
     planned_id: Option<&'a str>,
   ) -> AdapterFuture<'a, Result<CreatedNativeSession, InteractionError>> {
     Box::pin(async move {
+      if let Some(endpoint) = &request.coordinator_tools {
+        let base = request
+          .runtime_plan
+          .as_ref()
+          .ok_or_else(|| InteractionError::invalid("Coordinator creation is missing a runtime plan"))?;
+        let runtimes = self.runtimes.clone();
+        let request_id = request.request_id.clone();
+        let endpoint = endpoint.clone();
+        let base = base.clone();
+        let selection = tokio::task::spawn_blocking(move || {
+          runtimes
+            .coordinator_plan(&base, &request_id, &endpoint, None)?
+            .shared_runtime_selection()
+        })
+        .await
+        .map_err(|_| InteractionError::unavailable("Could not resolve the coordinator runtime"))?
+        .map_err(InteractionError::unavailable)?;
+        return self
+          .runtimes
+          .create_native_session(
+            request.provider,
+            request.working_directory.clone(),
+            Some(selection),
+            None,
+            None,
+          )
+          .await;
+      }
       let runtimes = self.runtimes.clone();
       let selection = request
         .runtime_plan

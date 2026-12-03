@@ -11,10 +11,14 @@ use tokn_session_storage::{acquire_private_lock, read_private_json, update_priva
 use uuid::Uuid;
 
 use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, SessionStatus};
+use crate::project::worker_grants::{self, GrantArgs};
 use crate::{print_json, print_line, terminal_text};
 
 mod peer_import;
+mod tool_broker;
+mod tool_calls;
 pub(super) use peer_import::{ImportResolution, import};
+pub(super) use tool_broker::{BrokerContext, serve as serve_tools};
 
 const VERSION: u32 = 1;
 // Match the daemon's message limit and allow the longest UTF-8 encoding.
@@ -30,11 +34,26 @@ pub(super) enum CoordinatorCommand {
     source: String,
     #[arg(long)]
     cwd: PathBuf,
+    /// Give this Grok coordinator Swarm project tools and access to approved workers.
+    #[arg(long)]
+    tools: bool,
   },
   /// Show the private conversation's local session ID and creation status.
   Status,
   /// Read a message from stdin and send it to this conversation.
   Send,
+  /// Show exact pending questions and native tool permissions.
+  Requests,
+  /// Answer an exact pending interaction using a JSON object on stdin.
+  Answer,
+  /// Stop the coordinator's active turn or managed creation.
+  Stop,
+  /// Approve one assigned task for launch at the currently inspected checkout.
+  AllowWorker(GrantArgs),
+  /// Remove a task's worker approval. An existing worker remains available.
+  RevokeWorker { task: String },
+  /// Revoke this coordinator's project tool access.
+  RevokeTools,
   /// Pass the selected peer request or reply into this private conversation.
   Import {
     id: Uuid,
@@ -51,6 +70,8 @@ pub(super) enum CoordinatorCommand {
     #[arg(long, value_enum)]
     outcome: ImportResolution,
   },
+  #[command(hide = true)]
+  ServeTools { request_id: Uuid },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -62,6 +83,8 @@ struct Binding {
   cwd: PathBuf,
   first_message_digest: String,
   shared_brief: String,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  tools: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   observed: Option<ReceiptIdentity>,
 }
@@ -99,18 +122,24 @@ struct CoordinatorStatus<'a> {
   first_input: Option<FirstInputState>,
   native_session_id: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  tool_access: Option<&'static str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   shared_brief_truncated: Option<bool>,
 }
 
 pub(super) async fn run(
   command: CoordinatorCommand,
   path: PathBuf,
-  tokn_session: &Path,
+  context: &BrokerContext<'_>,
   shared_brief: &str,
   json: bool,
 ) -> Result<()> {
   match command {
-    CoordinatorCommand::Start { source, cwd } => {
+    CoordinatorCommand::Start { source, cwd, tools } => {
+      ensure!(
+        !tools || source == "grok",
+        "Coordinator project tools currently require Grok"
+      );
       let message = read_message(io::stdin().lock())?;
       let cwd = cwd
         .canonicalize()
@@ -120,19 +149,32 @@ pub(super) async fn run(
         "The coordinator needs a UTF-8 directory"
       );
       let _operation = Operation::acquire(&path)?;
-      let binding = reserve(&path, &source, &cwd, &message, shared_brief)?;
-      let (prompt, truncated) = first_prompt(&binding.shared_brief, &message);
-      let managed = Managed::connect(tokn_session).await?;
+      let binding = reserve(&path, &source, &cwd, &message, shared_brief, tools)?;
+      let brief = if tools {
+        format!(
+          "Coordinator tools are available under Swarm. Use project_overview to see the shared plan, worker_targets for the exact approved worker assignments, and peer_inbox for teammate requests. Share only project information the teammate intended to share.\n\n{}",
+          binding.shared_brief
+        )
+      } else {
+        binding.shared_brief.clone()
+      };
+      let (prompt, truncated) = first_prompt(&brief, &message);
+      let managed = Managed::connect(context.tokn_session).await?;
+      let endpoint = tool_broker::ensure(&path, &binding, context).await?;
       let receipt = match binding.observed {
         Some(_) => existing_receipt(&managed, &binding).await?,
         None => {
+          ensure!(
+            !tools || endpoint.is_some(),
+            "This coordinator's tool access has been revoked"
+          );
           managed
-            .dispatch_private(binding.request_id, &binding.source, &binding.cwd, &prompt)
+            .dispatch_private(binding.request_id, &binding.source, &binding.cwd, &prompt, endpoint)
             .await?
         }
       };
       remember_receipt(&path, &receipt)?;
-      display(&binding, Some(&receipt), Some(truncated), json)
+      display(&path, &binding, Some(&receipt), Some(truncated), json)
     }
     CoordinatorCommand::Status => {
       let binding = load(&path)?;
@@ -143,12 +185,13 @@ pub(super) async fn run(
       if let Some(receipt) = &receipt {
         binding.verify_receipt(receipt).map_err(anyhow::Error::msg)?;
       }
-      display(&binding, receipt.as_ref(), None, json)
+      display(&path, &binding, receipt.as_ref(), None, json)
     }
     CoordinatorCommand::Send => {
       let message = read_message(io::stdin().lock())?;
       let _operation = Operation::acquire(&path)?;
       let binding = load(&path)?;
+      tool_broker::ensure(&path, &binding, context).await?;
       let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
       let receipt = ready_for_follow_up(&managed, &binding).await?;
       remember_receipt(&path, &receipt)?;
@@ -167,21 +210,97 @@ pub(super) async fn run(
       );
       Ok(())
     }
+    CoordinatorCommand::Requests => {
+      let binding = load(&path)?;
+      let daemon = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+      let receipt = existing_receipt(&daemon, &binding).await?;
+      let attention = daemon.attention(&receipt).await?;
+      if json {
+        print_json(&attention)
+      } else {
+        crate::print_attention(&attention)
+      }
+    }
+    CoordinatorCommand::Answer => {
+      let answer = crate::read_answer()?;
+      let binding = load(&path)?;
+      let daemon = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+      let receipt = existing_receipt(&daemon, &binding).await?;
+      let result = daemon.answer(&receipt, answer).await?;
+      if json {
+        print_json(&result)?;
+      } else {
+        print_line(format_args!("Coordinator response  {:?}", result.status))?;
+      }
+      ensure!(
+        matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
+        "Inspect coordinator requests before trying again"
+      );
+      Ok(())
+    }
+    CoordinatorCommand::Stop => {
+      let binding = load(&path)?;
+      let daemon = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+      let receipt = existing_receipt(&daemon, &binding).await?;
+      crate::print_control(&daemon.stop(&receipt, Uuid::new_v4()).await?, json)
+    }
+    CoordinatorCommand::AllowWorker(args) => {
+      let binding = load(&path)?;
+      ensure!(
+        binding.tools && !tool_broker::revoked(&path, &binding)?,
+        "This conversation has no active tool access"
+      );
+      let root = super::cli::private_path(&context.state_root.join("project-workers"))?;
+      let local = super::local_job::LocalJobs::new(context.client, context.credential, context.tokn_session, &root)?;
+      worker_grants::authorize(
+        &path.with_file_name("worker-grants.json"),
+        context.client,
+        context.credential,
+        &local,
+        args,
+        json,
+      )
+      .await
+    }
+    CoordinatorCommand::RevokeWorker { task } => {
+      load(&path)?;
+      worker_grants::revoke(&path.with_file_name("worker-grants.json"), &task)?;
+      if json {
+        print_json(&serde_json::json!({"task": task, "approved": false}))
+      } else {
+        print_line(format_args!("Worker approval removed for {}", terminal_text(&task)))
+      }
+    }
+    CoordinatorCommand::RevokeTools => {
+      let binding = load(&path)?;
+      tool_broker::revoke(&path, &binding)?;
+      if json {
+        print_json(&serde_json::json!({"tool_access": "revoked"}))
+      } else {
+        print_line(format_args!("Coordinator tool access revoked"))
+      }
+    }
     CoordinatorCommand::Import { .. } => unreachable!("resolve a peer import against the project first"),
     CoordinatorCommand::ImportStatus { id } => peer_import::status(&path, id, json),
     CoordinatorCommand::ReconcileImport { id, action_id, outcome } => {
       peer_import::reconcile(&path, id, action_id, outcome, json)
     }
+    CoordinatorCommand::ServeTools { .. } => unreachable!("the tool service owns its authenticated project client"),
   }
 }
 
-fn reserve(path: &Path, source: &str, cwd: &Path, message: &str, shared_brief: &str) -> Result<Binding> {
+pub(super) async fn restore_tools(path: &Path, context: &BrokerContext<'_>) -> Result<()> {
+  tool_broker::ensure(path, &load(path)?, context).await?;
+  Ok(())
+}
+
+fn reserve(path: &Path, source: &str, cwd: &Path, message: &str, shared_brief: &str, tools: bool) -> Result<Binding> {
   let first_message_digest = digest(message);
   update_private_json(path, MAX_STATE_BYTES, |previous: Option<Binding>| {
     if let Some(previous) = previous {
       previous.validate()?;
-      if previous.source != source || previous.cwd != cwd || previous.first_message_digest != first_message_digest {
-        return Err("This coordinator already has a start request; retry with the same source, directory, and first message, or use status/send".into());
+      if previous.source != source || previous.cwd != cwd || previous.first_message_digest != first_message_digest || previous.tools != tools {
+        return Err("This coordinator already has a start request. Retry with the same source, directory, tool access, and first message, or use status/send".into());
       }
       return Ok(previous);
     }
@@ -192,6 +311,7 @@ fn reserve(path: &Path, source: &str, cwd: &Path, message: &str, shared_brief: &
       cwd: cwd.to_owned(),
       first_message_digest,
       shared_brief: shared_brief.into(),
+      tools,
       observed: None,
     })
   })
@@ -324,8 +444,23 @@ fn first_prompt(brief: &str, message: &str) -> (String, bool) {
   }
 }
 
-fn display(binding: &Binding, receipt: Option<&Receipt>, brief_truncated: Option<bool>, json: bool) -> Result<()> {
+fn display(
+  path: &Path,
+  binding: &Binding,
+  receipt: Option<&Receipt>,
+  brief_truncated: Option<bool>,
+  json: bool,
+) -> Result<()> {
   let native_session_id = receipt.and_then(|receipt| receipt.session_key.as_ref().and(receipt.session_id.as_deref()));
+  let tool_access = if binding.tools {
+    Some(if tool_broker::revoked(path, binding)? {
+      "revoked"
+    } else {
+      "enabled"
+    })
+  } else {
+    None
+  };
   if json {
     return print_json(&CoordinatorStatus {
       request_id: binding.request_id,
@@ -334,6 +469,7 @@ fn display(binding: &Binding, receipt: Option<&Receipt>, brief_truncated: Option
       creation_phase: receipt.and_then(|receipt| receipt.creation_phase),
       first_input: receipt.and_then(|receipt| receipt.creation_input_state),
       native_session_id,
+      tool_access,
       shared_brief_truncated: brief_truncated,
     });
   }
@@ -361,6 +497,9 @@ fn display(binding: &Binding, receipt: Option<&Receipt>, brief_truncated: Option
       binding.source
     ))?;
   }
+  if let Some(state) = tool_access {
+    print_line(format_args!("Project tools {state}"))?;
+  }
   if brief_truncated == Some(true) {
     print_line(format_args!("The shared brief was shortened to fit the first message."))?;
   }
@@ -377,16 +516,17 @@ mod tests {
     let cwd = directory.path().canonicalize().unwrap();
     let path = cwd.join("conversation.json");
     let private = "private coordinator input";
-    let first = reserve(&path, "pi", &cwd, private, "first brief").unwrap();
-    let retry = reserve(&path, "pi", &cwd, private, "new brief").unwrap();
+    let first = reserve(&path, "pi", &cwd, private, "first brief", false).unwrap();
+    let retry = reserve(&path, "pi", &cwd, private, "new brief", false).unwrap();
     assert_eq!(first.request_id, retry.request_id);
     assert_eq!(
       first_prompt(&first.shared_brief, private),
       first_prompt(&retry.shared_brief, private)
     );
-    assert!(reserve(&path, "pi", &cwd, "different input", "first brief").is_err());
-    assert!(reserve(&path, "opencode", &cwd, private, "first brief").is_err());
-    assert!(reserve(&path, "pi", &cwd.join("other"), private, "first brief").is_err());
+    assert!(reserve(&path, "pi", &cwd, "different input", "first brief", false).is_err());
+    assert!(reserve(&path, "opencode", &cwd, private, "first brief", false).is_err());
+    assert!(reserve(&path, "pi", &cwd.join("other"), private, "first brief", false).is_err());
+    assert!(reserve(&path, "pi", &cwd, private, "first brief", true).is_err());
     assert!(!std::fs::read_to_string(path).unwrap().contains(private));
   }
 
@@ -411,7 +551,7 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let cwd = directory.path().canonicalize().unwrap();
     let path = cwd.join("conversation.json");
-    let binding = reserve(&path, "pi", &cwd, "private message", "shared brief").unwrap();
+    let binding = reserve(&path, "pi", &cwd, "private message", "shared brief", false).unwrap();
     let mut receipt = Receipt {
       revision: 1,
       request_id: binding.request_id,

@@ -299,6 +299,7 @@ impl Drop for CodexPeer {
 
 fn request(project: &crate::workspace::RegisteredProject) -> CreateProjectSessionRequest {
   CreateProjectSessionRequest {
+    coordinator_tools: None,
     request_id: uuid::Uuid::new_v4().to_string(),
     project_id: project.project_id.clone(),
     prompt: "first prompt exactly once".into(),
@@ -601,6 +602,7 @@ async fn creation_options_reject_remote_endpoints_and_other_opencode_folders_wit
 
 fn receipt(project: &crate::workspace::RegisteredProject, provider: LiveProvider, id: &str) -> CreationSnapshot {
   CreationSnapshot {
+    coordinator_tools: None,
     request_id: uuid::Uuid::new_v4().to_string(),
     provider,
     project_id: project.project_id.clone(),
@@ -633,6 +635,26 @@ fn receipt(project: &crate::workspace::RegisteredProject, provider: LiveProvider
     message: None,
     cancel_requested: false,
   }
+}
+
+#[test]
+fn managed_coordinator_snapshot_omits_its_private_endpoint() {
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::Grok, directory.path().join("history"));
+  let project = project(&service, &directory.path().join("project"));
+  let mut receipt = receipt(&project, LiveProvider::Grok, "native-coordinator");
+  let endpoint = tokn_interaction_core::CoordinatorToolEndpoint {
+    port: 49152,
+    token: "ab".repeat(32),
+    certificate_der: vec![0x30, 3, 2, 1, 1],
+  };
+  receipt.coordinator_tools = Some(endpoint.clone());
+  let snapshot = service.creation_snapshot(receipt).unwrap();
+  assert_eq!(snapshot.session_id.as_deref(), Some("native-coordinator"));
+  let public = serde_json::to_string(&snapshot).unwrap();
+  assert!(!public.contains(&endpoint.token));
+  assert!(!public.contains("certificate_der"));
+  assert!(!public.contains("coordinator_tools"));
 }
 
 #[cfg(unix)]

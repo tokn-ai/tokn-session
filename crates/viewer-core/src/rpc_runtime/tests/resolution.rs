@@ -128,6 +128,64 @@ fn install_environment(manager: &RpcRuntimeManager, bin: &Path) {
 }
 
 #[test]
+fn coordinator_runtime_selection_is_scoped_to_its_verified_native_session() {
+  let directory = tempfile::tempdir().unwrap();
+  let project = directory.path().canonicalize().unwrap();
+  let launcher = executable(&project, "grok");
+  let setup = || {
+    let manager = RpcRuntimeManager::new_with_tool_store(None, InteractionService::default(), None, None);
+    manager.set_discovery_environment(discovery::DiscoveryEnvironment {
+      executables: [(
+        discovery::tool_id(Provider::Grok).override_key().unwrap().into(),
+        launcher.clone().into(),
+      )]
+      .into(),
+      ..Default::default()
+    });
+    manager
+  };
+  let manager = setup();
+  let base = manager.resolve_plan(Provider::Grok, &project, None).unwrap();
+  assert!(!CoordinatorToolEndpoint::is_runtime_profile_id(&base.configuration.id));
+  let request_id = uuid::Uuid::new_v4().to_string();
+  let endpoint = CoordinatorToolEndpoint {
+    port: 49152,
+    token: "ab".repeat(32),
+    certificate_der: vec![0x30, 3, 2, 1, 1],
+  };
+  let scoped = manager.coordinator_plan(&base, &request_id, &endpoint, None).unwrap();
+  assert_eq!(scoped.reuse_scope, RuntimeReuseScope::Session);
+  let selection = scoped.shared_runtime_selection().unwrap();
+  assert!(CoordinatorToolEndpoint::is_runtime_profile_id(&selection.profile_id));
+  assert!(
+    manager
+      .resolve_plan(Provider::Grok, &project, Some(&selection))
+      .is_err()
+  );
+  assert!(
+    manager
+      .coordinator_plan(&base, &request_id, &endpoint, Some("unverified"))
+      .is_err()
+  );
+  let reopened = setup();
+  assert_eq!(
+    reopened
+      .coordinator_plan(&base, &request_id, &endpoint, Some("confirmed"))
+      .unwrap(),
+    scoped
+  );
+  assert!(
+    reopened
+      .coordinator_plan(&base, &request_id, &endpoint, Some("other"))
+      .is_err()
+  );
+  let unrelated = reopened
+    .coordinator_plan(&base, &uuid::Uuid::new_v4().to_string(), &endpoint, None)
+    .unwrap();
+  assert_ne!(unrelated.configuration.id, scoped.configuration.id);
+}
+
+#[test]
 fn codex_resolves_a_bundled_launcher_without_a_shell_path() {
   let manager = manager();
   let directory = tempfile::tempdir().unwrap();

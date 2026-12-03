@@ -364,6 +364,7 @@ async fn start_rejects_invalid_and_stale_configuration_without_registering() {
 #[test]
 fn runtime_errors_redact_explicit_credentials_and_environment_values() {
   let profile = RpcResolvedProfile {
+    coordinator: None,
     revision: 1,
     profile: RpcRuntimeProfile {
       profile_id: uuid::Uuid::new_v4().to_string(),

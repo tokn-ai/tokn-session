@@ -51,6 +51,11 @@ impl Inner {
     if !envelope.is_string() && !envelope.is_number() {
       return Err(InteractionError::unavailable("Grok sent an invalid request identity"));
     }
+    if method == grok_acp::SDK_MCP_CALL_METHOD
+      && let Some(coordinator) = &self.coordinator_mcp
+    {
+      return self.receive_coordinator_mcp(coordinator, envelope, params).await;
+    }
     if method != "session/request_permission" {
       return self
         .transport

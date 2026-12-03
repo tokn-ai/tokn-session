@@ -1,4 +1,5 @@
 //! Managed Grok CLI interaction through ACP v1.
+mod coordinator_mcp;
 mod grok;
 mod models;
 mod permissions;
@@ -68,6 +69,7 @@ struct Inner {
   binding: AsyncMutex<()>,
   dispatch: Arc<AsyncMutex<()>>,
   permissions: Mutex<permissions::Permissions>,
+  coordinator_mcp: Option<coordinator_mcp::CoordinatorMcp>,
   events: broadcast::Sender<RuntimeEvent>,
   sequence: AtomicU64,
   disconnected: AtomicBool,
@@ -75,6 +77,22 @@ struct Inner {
 
 impl GrokAdapter {
   pub async fn launch(options: LaunchOptions) -> Result<Self, InteractionError> {
+    Self::launch_inner(options, None).await
+  }
+
+  /// Reserve a dedicated Grok process for one conversation using host-provided tools.
+  pub async fn launch_coordinator(
+    options: LaunchOptions,
+    endpoint: CoordinatorToolEndpoint,
+  ) -> Result<Self, InteractionError> {
+    let coordinator_mcp = coordinator_mcp::CoordinatorMcp::new(endpoint)?;
+    Self::launch_inner(options, Some(coordinator_mcp)).await
+  }
+
+  async fn launch_inner(
+    options: LaunchOptions,
+    coordinator_mcp: Option<coordinator_mcp::CoordinatorMcp>,
+  ) -> Result<Self, InteractionError> {
     if options.runtime_id.is_empty() || !options.directory.is_absolute() || !options.directory.is_dir() {
       return Err(InteractionError::invalid(
         "Grok requires a runtime ID and absolute project directory",
@@ -83,7 +101,7 @@ impl GrokAdapter {
     validate_arguments(&options.arguments)?;
     let directory = std::fs::canonicalize(&options.directory)
       .map_err(|_| InteractionError::invalid("Grok project directory is unavailable"))?;
-    let (transport, stdout) = transport::Transport::launch(&options)?;
+    let (transport, stdout) = transport::Transport::launch(&options, coordinator_mcp.is_some())?;
     let (events, _) = broadcast::channel(256);
     let inner = Arc::new(Inner {
       descriptor: Mutex::new(RuntimeDescriptor {
@@ -101,24 +119,27 @@ impl GrokAdapter {
       binding: AsyncMutex::new(()),
       dispatch: Arc::new(AsyncMutex::new(())),
       permissions: Mutex::new(Default::default()),
+      coordinator_mcp,
       events,
       sequence: AtomicU64::new(1),
       disconnected: AtomicBool::new(false),
     });
     inner.transport.start_reader(stdout, Arc::downgrade(&inner));
-    let initialized = inner
-      .transport
-      .call(
-        "initialize",
-        json!({
-          "protocolVersion":acp::PROTOCOL_VERSION,
-          "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
-          "clientInfo":{"name":"tokn-session","version":env!("CARGO_PKG_VERSION")}
-        }),
-        false,
-      )
-      .await;
+    let mut initialize = json!({
+      "protocolVersion":acp::PROTOCOL_VERSION,
+      "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
+      "clientInfo":{"name":"tokn-session","version":env!("CARGO_PKG_VERSION")}
+    });
+    if inner.coordinator_mcp.is_some() {
+      initialize["_meta"][grok_acp::SDK_MCP_CAPABILITY] = Value::Bool(true);
+    }
+    let initialized = inner.transport.call("initialize", initialize, false).await;
     let initialization = initialized.and_then(|value| {
+      if inner.coordinator_mcp.is_some() && value["_meta"][grok_acp::SDK_MCP_CAPABILITY].as_bool() != Some(true) {
+        return Err(InteractionError::unsupported(
+          "Grok did not negotiate coordinator tools over reverse ACP",
+        ));
+      }
       let metadata = grok_acp::ResponseMetadata::from_response(&value);
       grok::verify_directory(metadata, &inner.directory)?;
       let mut result = decode::<acp::InitializeResult>(value.clone(), false)?;

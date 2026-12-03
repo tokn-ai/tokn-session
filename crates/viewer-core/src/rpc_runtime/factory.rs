@@ -28,6 +28,7 @@ pub(super) enum Handle {
     adapter: Arc<tokn_grok_adapter::GrokAdapter>,
     history_root: PathBuf,
     directory: PathBuf,
+    coordinator: Option<CoordinatorScope>,
   },
   Dsh(Arc<tokn_dsh_adapter::DshAdapter>),
 }
@@ -332,18 +333,22 @@ pub(super) async fn open(
         "GROK_HOME".into(),
         home.to_str().ok_or("Grok Build home is not UTF-8")?.into(),
       );
-      tokn_grok_adapter::GrokAdapter::launch(tokn_grok_adapter::LaunchOptions {
+      let options = tokn_grok_adapter::LaunchOptions {
         runtime_id: id.into(),
         executable: path(profile)?,
         arguments: profile.profile.arguments.clone(),
         directory: directory.clone(),
         environment,
-      })
-      .await
-      .map(|adapter| Handle::Grok {
+      };
+      let launched = match &profile.coordinator {
+        Some(scope) => tokn_grok_adapter::GrokAdapter::launch_coordinator(options, scope.endpoint.clone()).await,
+        None => tokn_grok_adapter::GrokAdapter::launch(options).await,
+      };
+      launched.map(|adapter| Handle::Grok {
         adapter: Arc::new(adapter),
         history_root,
         directory,
+        coordinator: profile.coordinator.clone(),
       })
     }
     Provider::Dsh => {
@@ -508,13 +513,22 @@ impl core_runtime::RuntimeHandle for Handle {
           (native_id, created.working_directory, Some(history_path))
         }
         Self::Grok {
-          adapter, history_root, ..
+          adapter,
+          history_root,
+          coordinator,
+          ..
         } => {
+          if let Some(scope) = coordinator {
+            scope.begin_creation()?;
+          }
           let created = adapter.create_session(request.model.clone()).await?;
           let native_id = created
             .target
             .session_id
             .ok_or_else(|| InteractionError::uncertain("Grok Build omitted the created session ID"))?;
+          if let Some(scope) = coordinator {
+            scope.created(&native_id);
+          }
           let history_path = tokn_session_grok::session_path(history_root, &created.working_directory, &native_id)
             .map_err(|_| {
               InteractionError::uncertain("Grok Build returned a session outside the expected history layout")
@@ -593,8 +607,14 @@ impl core_runtime::RuntimeHandle for Handle {
         adapter,
         history_root,
         directory,
+        coordinator,
       } = self
       {
+        if coordinator.as_ref().is_some_and(|scope| !scope.owns(id)) {
+          return Err(HistoryActivationError::NotActivated(
+            "Coordinator tools belong to another native session".into(),
+          ));
+        }
         let locator = crate::model::decode_session_key(key).map_err(HistoryActivationError::NotActivated)?;
         if locator.provider != crate::model::ViewerProvider::Grok || locator.session_id != id {
           return Err(HistoryActivationError::NotActivated(
@@ -827,6 +847,7 @@ mod tests {
 
   fn profile(directory: &Path) -> RpcResolvedProfile {
     RpcResolvedProfile {
+      coordinator: None,
       revision: 1,
       profile: RpcRuntimeProfile {
         profile_id: uuid::Uuid::new_v4().to_string(),

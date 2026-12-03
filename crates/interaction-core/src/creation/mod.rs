@@ -32,6 +32,7 @@ pub struct CreationRequest {
   pub runtime_plan_id: Option<String>,
   /// Creation-time intent, separate from generic model-on-message support.
   pub model: Option<ModelIdentity>,
+  pub coordinator_tools: Option<crate::CoordinatorToolEndpoint>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -56,8 +57,8 @@ pub enum FirstInputState {
   Rejected,
 }
 
-/// A receipt contains identities and progress, never first-input content,
-/// credentials, upload bytes, or native environment/configuration values.
+/// Private daemon receipt for creation identity and progress. The coordinator
+/// endpoint is launch input and must not be copied into public snapshots.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CreationSnapshot {
   pub request_id: String,
@@ -71,6 +72,9 @@ pub struct CreationSnapshot {
   pub runtime_plan_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub model: Option<ModelIdentity>,
+  /// Kept in the daemon's private creation store and omitted from viewer snapshots.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub coordinator_tools: Option<crate::CoordinatorToolEndpoint>,
   pub fingerprint: String,
   pub revision: u64,
   pub phase: CreationPhase,
@@ -216,6 +220,22 @@ impl CreationManager {
       .collect()
   }
 
+  pub fn coordinator_for_native(&self, native_id: &str) -> Result<Option<CreationSnapshot>, String> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut receipts = state.receipts.values().filter(|receipt| {
+      receipt.coordinator_tools.is_some()
+        && receipt
+          .created
+          .as_ref()
+          .is_some_and(|created| created.native.native_id == native_id)
+    });
+    let receipt = receipts.next().cloned();
+    if receipts.next().is_some() {
+      return Err("Multiple coordinator receipts identify the same native session".into());
+    }
+    Ok(receipt)
+  }
+
   /// Checks immutable intent before reading mutable project/configuration state.
   pub fn receipt(&self, request: &CreationRequest) -> Result<Option<CreationSnapshot>, InteractionError> {
     // Accepted staging IDs remain observable after upload bytes are consumed.
@@ -309,6 +329,7 @@ impl CreationManager {
       runtime_plan: request.runtime_plan.clone(),
       runtime_plan_id: request.runtime_plan_id.clone(),
       model: request.model.as_ref().map(crate::runtime::creation_model_identity),
+      coordinator_tools: request.coordinator_tools.clone(),
       fingerprint: fingerprint_value,
       revision: 1,
       phase: CreationPhase::Admitted,
@@ -368,6 +389,8 @@ impl CreationManager {
             .runtime
             .as_ref()
             .is_some_and(|selection| selection.profile_id != created.profile_id)
+          || (receipt.coordinator_tools.is_some()
+            && crate::CoordinatorToolEndpoint::runtime_profile_id(&receipt.request_id) != created.profile_id)
           || receipt
             .planned_native_id
             .as_ref()
@@ -746,6 +769,21 @@ fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
   if let Some(model) = &request.model {
     crate::runtime::validate_creation_model(model)?;
   }
+  if let Some(endpoint) = &request.coordinator_tools {
+    endpoint.validate().map_err(InteractionError::invalid)?;
+    if request.provider != Provider::Grok
+      || request.runtime.is_some()
+      || request.model.is_some()
+      || !request
+        .runtime_plan
+        .as_ref()
+        .is_some_and(|plan| plan.ownership == crate::Ownership::Managed)
+    {
+      return Err(InteractionError::invalid(
+        "Coordinator tools require an automatically selected managed Grok runtime",
+      ));
+    }
+  }
   if let Some(plan) = &request.runtime_plan {
     let selection = plan.shared_runtime_selection().map_err(InteractionError::invalid)?;
     if plan.provider != request.provider
@@ -776,6 +814,7 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
     &request.runtime,
   );
   // Preserve pre-model receipts byte-for-byte when native defaults are chosen.
+  let mut digest = Sha256::new();
   let payload = match (&request.runtime_plan, &request.runtime_plan_id, &request.model) {
     (None, None, None) => serde_json::to_vec(&legacy),
     (None, None, Some(model)) => serde_json::to_vec(&(legacy, crate::runtime::creation_model_identity(model))),
@@ -787,7 +826,13 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
     )),
   }
   .map_err(|_| InteractionError::invalid("Invalid creation intent"))?;
-  Ok(format!("{:x}", Sha256::digest(payload)))
+  digest.update(payload);
+  if let Some(endpoint) = &request.coordinator_tools {
+    let scope = serde_json::to_vec(&("coordinator-tools-v1", endpoint))
+      .map_err(|_| InteractionError::invalid("Invalid coordinator tool binding"))?;
+    digest.update(scope);
+  }
+  Ok(format!("{:x}", digest.finalize()))
 }
 fn check_fingerprint(receipt: &CreationSnapshot, fingerprint: &str) -> Result<(), InteractionError> {
   if receipt.fingerprint == fingerprint {

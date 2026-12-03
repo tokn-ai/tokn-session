@@ -144,7 +144,7 @@ impl Managed {
     prompt: &str,
   ) -> Result<Receipt> {
     self
-      .create_in(request_id, source, &target.worktree, prompt, || {
+      .create_in(request_id, source, &target.worktree, prompt, None, || {
         let current = worktree::inspect(&target.worktree, &target.base_ref)?;
         ensure!(
           target.same_anchors(&current),
@@ -161,9 +161,12 @@ impl Managed {
     source: &str,
     cwd: &Path,
     prompt: &str,
+    coordinator_tools: Option<Value>,
   ) -> Result<Receipt> {
     self
-      .create_in(request_id, source, cwd, prompt, || checked_folder(cwd).map(|_| ()))
+      .create_in(request_id, source, cwd, prompt, coordinator_tools, || {
+        checked_folder(cwd).map(|_| ())
+      })
       .await
   }
 
@@ -173,6 +176,7 @@ impl Managed {
     source: &str,
     folder: &Path,
     prompt: &str,
+    coordinator_tools: Option<Value>,
     verify_target: impl FnOnce() -> Result<()>,
   ) -> Result<Receipt> {
     let provider = match source {
@@ -221,17 +225,15 @@ impl Managed {
     }
 
     verify_target()?;
+    let mut request = json!({
+      "request_id": request_id, "project_id": project.project_id, "provider": provider,
+      "runtime_plan_id": option.runtime_plan_id, "prompt": prompt,
+    });
+    if let Some(tools) = coordinator_tools {
+      request["coordinator_tools"] = tools;
+    }
     let receipt: std::result::Result<Receipt, CreationError> = self
-      .request(
-        "create_project_session",
-        json!({
-          "request_id": request_id,
-          "project_id": project.project_id,
-          "provider": provider,
-          "runtime_plan_id": option.runtime_plan_id,
-          "prompt": prompt,
-        }),
-      )
+      .request("create_project_session", request)
       .await
       .with_context(|| format!("Could not confirm dispatch {request_id}. Check its status before retrying"))?;
     let receipt = receipt.map_err(|error| {

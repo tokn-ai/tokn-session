@@ -540,6 +540,34 @@ impl ProjectArgs {
         };
       }
       ProjectCommand::Coordinator(command) => {
+        let state_root = private_path(&local_state_dir(state_dir)?)?;
+        let profile_dir = profile
+          .parent()
+          .and_then(Path::parent)
+          .context("Missing project profile directory")?;
+        let tokn_session = if tokn_session.components().count() == 1 && !tokn_session.is_absolute() {
+          tokn_session.to_path_buf()
+        } else {
+          std::path::absolute(tokn_session)?
+        };
+        let directory = state_root
+          .join("coordinators")
+          .join(credential.project_id.to_string())
+          .join(credential.member_id.to_string());
+        let path = private_path(&directory)?.join("conversation.json");
+        if let CoordinatorCommand::ServeTools { request_id } = command {
+          return coordinator::serve_tools(
+            path,
+            request_id,
+            client,
+            credential,
+            profile_dir.to_path_buf(),
+            state_root,
+            tokn_session,
+            self.port,
+          )
+          .await;
+        }
         let brief = if matches!(command, CoordinatorCommand::Start { .. }) {
           let project = snapshot(&client, &credential).await?;
           ensure!(
@@ -551,15 +579,19 @@ impl ProjectArgs {
         } else {
           String::new()
         };
-        let directory = local_state_dir(state_dir)?
-          .join("coordinators")
-          .join(credential.project_id.to_string())
-          .join(credential.member_id.to_string());
-        let path = private_path(&directory)?.join("conversation.json");
+        let context = coordinator::BrokerContext {
+          client: &client,
+          credential: &credential,
+          profile: profile_dir,
+          state_root: &state_root,
+          tokn_session: &tokn_session,
+          project_port: self.port,
+        };
         if let CoordinatorCommand::Import { id, at } = command {
+          coordinator::restore_tools(&path, &context).await?;
           return coordinator::import(&path, &client, &credential, id, at, json).await;
         }
-        return coordinator::run(command, path, tokn_session, &brief, json).await;
+        return coordinator::run(command, path, &context, &brief, json).await;
       }
       ProjectCommand::Add {
         task,
@@ -597,7 +629,7 @@ fn local_state_dir(path: Option<&Path>) -> Result<PathBuf> {
     .context("Set --state-dir when your home directory is unavailable")
 }
 
-fn private_path(path: &Path) -> Result<PathBuf> {
+pub(super) fn private_path(path: &Path) -> Result<PathBuf> {
   let path = absolute_destination(&std::env::current_dir()?.join(path))?;
   ensure!(
     !path

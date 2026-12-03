@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["process"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
 
 [dev-dependencies]
 tempfile = "3"
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }

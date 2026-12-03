@@ -18,6 +18,8 @@ pub struct CreateProjectSessionRequest {
   pub runtime_revision: Option<u64>,
   pub runtime_plan_id: Option<String>,
   pub model: Option<SessionCreationModelSelection>,
+  #[serde(default)]
+  pub coordinator_tools: Option<tokn_interaction_core::CoordinatorToolEndpoint>,
 }
 
 /// A draft choice is scoped to a verified catalog, not a live session revision.

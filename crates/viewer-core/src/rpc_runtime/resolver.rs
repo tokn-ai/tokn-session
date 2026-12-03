@@ -10,6 +10,7 @@ use tokn_interaction_core::runtime_plan::{
 pub(super) struct RuntimeResolver {
   pub profiles: Arc<RpcProfileStore>,
   pub transient_profiles: Arc<Mutex<BTreeMap<String, RpcResolvedProfile>>>,
+  pub coordinator_profiles: Arc<Mutex<BTreeMap<String, RpcResolvedProfile>>>,
   pub discovery_environment: Arc<Mutex<Option<discovery::DiscoveryEnvironment>>>,
   pub tool_store: Option<tokn_session_tools::ToolStore>,
 }
@@ -49,6 +50,9 @@ impl RuntimeResolver {
     if profile.profile.provider != provider {
       return Err("The chosen runtime belongs to another agent".into());
     }
+    if profile.coordinator.is_some() {
+      return Err("Coordinator runtimes can only be selected by their verified creation receipt".into());
+    }
     profile.validate_launch_ready()?;
     let project_scoped = self.is_discovered(&profile.profile.profile_id) || requires_project_scope(provider);
     if project_scoped {
@@ -86,6 +90,18 @@ impl RuntimeResolver {
 
   pub fn resolve_profile(&self, id: &str, revision: u64) -> Result<RpcResolvedProfile, String> {
     if let Some(profile) = self
+      .coordinator_profiles
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .get(id)
+      .cloned()
+    {
+      if profile.revision != revision {
+        return Err("Coordinator runtime configuration changed".into());
+      }
+      return Ok(profile);
+    }
+    if let Some(profile) = self
       .transient_profiles
       .lock()
       .unwrap_or_else(|error| error.into_inner())
@@ -99,6 +115,47 @@ impl RuntimeResolver {
       return Ok(profile);
     }
     self.profiles.resolve_at_revision(id, revision)
+  }
+
+  pub fn coordinator_plan(
+    &self,
+    base: &RuntimePlan,
+    request_id: &str,
+    endpoint: &CoordinatorToolEndpoint,
+    native_id: Option<&str>,
+  ) -> Result<RuntimePlan, String> {
+    endpoint.validate()?;
+    if base.provider != Provider::Grok || base.ownership != Ownership::Managed {
+      return Err("Coordinator tools require managed Grok Build".into());
+    }
+    let current = self.resolve_plan(Provider::Grok, &base.working_directory, None)?;
+    if current != *base {
+      return Err("The coordinator's original Grok Build configuration changed".into());
+    }
+    let mut profile = self.resolve_profile(&base.configuration.id, base.configuration.revision)?;
+    let id = CoordinatorToolEndpoint::runtime_profile_id(request_id);
+    let mut profiles = self
+      .coordinator_profiles
+      .lock()
+      .unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = profiles.get(&id) {
+      let scope = existing
+        .coordinator
+        .as_ref()
+        .ok_or("Coordinator profile is unavailable")?;
+      if scope.endpoint != *endpoint || native_id.is_some_and(|id| !scope.owns(id)) {
+        return Err("Coordinator runtime does not match its creation receipt".into());
+      }
+    } else {
+      profile.profile.profile_id = id.clone();
+      profile.profile.name = "Swarm coordinator Grok Build".into();
+      profile.coordinator = Some(CoordinatorScope::new(endpoint.clone(), native_id));
+      profiles.insert(id.clone(), profile);
+    }
+    let mut plan = base.clone();
+    plan.configuration.id = id;
+    plan.reuse_scope = RuntimeReuseScope::Session;
+    Ok(plan)
   }
 
   pub fn is_discovered(&self, id: &str) -> bool {

@@ -63,7 +63,12 @@ impl Inner {
         auto_mode: false,
       },
     };
-    let value = self.transport.call(method, json!(params), true).await?;
+    let mut params = json!(params);
+    if let Some(coordinator) = &self.coordinator_mcp {
+      let registration = coordinator.begin_binding()?;
+      params["_meta"][grok_acp::SDK_MCP_SERVERS] = json!([registration]);
+    }
+    let value = self.transport.call(method, params, true).await?;
     let result: acp::SessionResult = decode(value.clone(), true)?;
     let id = match native_id {
       Some(id) if result.session_id.as_ref().is_none_or(|actual| actual == id) => id.to_owned(),

@@ -272,6 +272,7 @@ mod tests {
   #[test]
   fn image_and_runtime_validation_happens_before_admission() {
     let mut request = CreateProjectSessionRequest {
+      coordinator_tools: None,
       request_id: uuid::Uuid::new_v4().to_string(),
       project_id: "project".into(),
       prompt: "hello".into(),

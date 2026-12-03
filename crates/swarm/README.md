@@ -97,6 +97,32 @@ project host is offline. Use the native ID from `coordinator status` to open
 its transcript with the local `tokn-session show` or Viewer. Share any selected
 findings through the project task and handoff commands.
 
+### Let a Grok coordinator use Swarm tools
+
+Start a new Grok conversation with `--tools` to let it read shared project
+status, add planned tasks, and send or answer peer requests. The coordinator
+can launch a worker after its teammate has approved that task's exact checkout
+and base. Each approval names a provider and pins a job ID. A retry recovers
+that job. Give parallel workers separate existing checkouts.
+
+```sh
+printf '%s\n' 'Plan the release checks. Use Swarm to share the plan.' |
+  tokn-swarm project --profile ~/.tokn/swarm/profiles/alex coordinator start --source grok --cwd . --tools
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex coordinator allow-worker \
+  --task examples --source grok --cwd ../export-examples --base origin/dev
+printf '%s\n' 'Start the approved examples task and ask River to verify the result.' |
+  tokn-swarm project --profile ~/.tokn/swarm/profiles/alex coordinator send
+```
+
+Use `coordinator requests` to inspect pending Grok tool permissions and
+`coordinator answer` for the selected request. The answer uses the same JSON
+format as `project answer`. The tool service keeps its credential on the
+launching client and the native Grok process receives a session-scoped tool
+registration. The peer inbox follows the same participant permissions as the
+human commands below. Use `coordinator revoke-worker TASK` to withdraw a
+worker approval or `coordinator revoke-tools` to close the coordinator's
+project tool access. Calls already admitted can finish.
+
 ### Exchange a request between coordinators
 
 Use a peer request to share a specific review, verification, or clarification

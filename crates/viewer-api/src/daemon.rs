@@ -134,7 +134,7 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "stop_managed_session" => call!(stop_managed_session),
     "resume_managed_session" => call!(resume_managed_session),
     "respond_managed_session_dialog" => call!(respond_managed_session_dialog),
-    "create_project_session" => encode(state.service.create_project_session(request!("request")).await),
+    "create_project_session" => encode(state.service.create_local_project_session(request!("request")).await),
     "get_runtime_instance_status" => {
       let instance: String = request!("instance_id");
       state.service.runtime_instance_status(&instance).map_err(invalid)
