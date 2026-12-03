@@ -82,6 +82,26 @@ impl<'a> ReviewJobs<'a> {
     Ok(Detail { shared, snapshot })
   }
 
+  pub(super) async fn observe_ci(
+    &self,
+    job: Uuid,
+    link: &SharedReviewLink,
+    before_publish: impl FnOnce() -> Result<()>,
+  ) -> Result<ProjectReview> {
+    let current = self.current(job).await?;
+    ensure!(
+      &current.link == link,
+      "The project review no longer matches the watched pull request"
+    );
+    let (pull, checks) = review::sample_ci(&forge_link(link)).await?;
+    let evidence = pull_evidence(&pull, ci_state(&checks));
+    if current.evidence.as_ref() == Some(&evidence) {
+      return Ok(current);
+    }
+    before_publish()?;
+    self.publish(job, &current, evidence).await
+  }
+
   async fn publish(&self, job: Uuid, current: &ProjectReview, evidence: ReviewEvidence) -> Result<ProjectReview> {
     let publication = self
       .command_review(Command::PublishReview {
@@ -290,7 +310,7 @@ impl<'a> ReviewJobs<'a> {
     )
   }
 
-  async fn current(&self, job: Uuid) -> Result<ProjectReview> {
+  pub(super) async fn current(&self, job: Uuid) -> Result<ProjectReview> {
     self.command_review(Command::Review { job }).await
   }
 

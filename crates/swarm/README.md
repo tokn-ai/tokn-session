@@ -314,6 +314,28 @@ review or merge. The project stores the shared PR link, the observed CI
 summary, and feedback teammates explicitly submit. Full diffs, GitHub reviews
 and credentials are handled by each reviewer client.
 
+### Follow CI in project attention
+
+Start a background CI watch from a teammate's client that can read the linked
+PR through its local `gh` account. Any joined teammate can follow the resulting
+updates in project attention.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river ci start "$job_id"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex attention --watch
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river ci status "$job_id"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river ci stop "$job_id"
+```
+
+The watcher continues after the command exits and after the worker stops. It
+publishes the CI summary for the verified base and head pair and moves to a new
+review epoch when that pair changes. While GitHub or the project host is
+temporarily unavailable, the previous verified evidence stays visible. Use
+`ci status` on the watcher client to see when it last refreshed. Run `ci start`
+again after restarting that client machine. Project `watch` and
+`attention --watch` resume from the last displayed revision after a temporary
+host outage.
+
 ### Inspect a local job's GitHub pull request
 
 Link the PR once the job's worktree is on the corresponding branch and
