@@ -34,6 +34,7 @@ members = [
   "crates/client",
   "crates/render",
   "crates/cli",
+  "crates/swarm",
   "crates/daemon",
   "crates/relay",
   "crates/hub",

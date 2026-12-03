@@ -1,0 +1,88 @@
+# Tokn Swarm
+
+`tokn-swarm` is an experimental CLI for a team that shares a project brief and
+task board and runs its own local Grok Build sessions through `tokn-session`.
+
+Build both commands and put them on `PATH`, or pass `--tokn-session` with the
+path to the required session binary.
+
+```sh
+cargo build -p tokn-swarm -p tokn-session-cli
+export PATH="$PWD/target/debug:$PATH"
+```
+
+Grok Build needs to be available to Tokn on the machine running the task.
+Use `tokn-session tools` to check executable discovery or pass
+`--grok-executor` with the launcher on your machine. Grok handles sign-in and
+model requests through its existing configuration. The worker uses Tokn's
+noninteractive Grok client, which denies requests that need per-use approval.
+
+## Run a team project
+
+Create a board in a Git checkout with a brief and a task for each worker.
+
+```sh
+tokn-swarm init --brief 'Design a calendar export with a stable file format.'
+tokn-swarm add examples --assignee alex --prompt 'Draft two example exports.'
+tokn-swarm add review --assignee alex --prompt 'Identify edge cases in the proposed format.'
+git add .swarm
+git commit -m 'docs: share the calendar export brief'
+```
+
+Give each worker a working directory. Supply existing checkouts or worktrees
+when the agents need source code. The paths below are examples. Make sure they
+exist before starting the workers.
+
+```sh
+tokn-swarm run --as alex --job examples=../export-examples --job review=../export-review
+tokn-swarm runs --as alex
+tokn-swarm continue --as alex review --prompt 'Recommend a test for each edge case.'
+```
+
+Workers in a batch need separate working directories. Each result retains the
+native session ID so you can inspect it with `tokn-session show --source grok`.
+If one worker fails, the batch lets the others finish and gives each attempt
+its own outcome. Use `runs` from another terminal to inspect an active batch.
+If a turn was interrupted or failed, inspect its session before choosing what
+to do next. `run` starts a fresh session. `continue` requires the task's most
+recent attempt to have completed and reuses its exact session and working directory.
+
+To pass the review to River, share the relevant findings in a handoff note.
+Commit and share the updated task file using your normal Git workflow.
+
+```sh
+tokn-swarm handoff review --as alex --to river --note 'Please review how all-day events and time zones interact.'
+git add .swarm/tasks/review.json
+git commit -m 'docs: hand off calendar export review'
+```
+
+After bringing that commit into their checkout, River can see the assignment
+and launch their own worker with the saved brief, task, and handoff notes.
+An already-running turn keeps running after a handoff.
+
+```sh
+tokn-swarm status
+tokn-swarm run --as river --job review=../river-export-review
+tokn-swarm complete review --as river --note 'Added coverage for all-day events across daylight saving time.'
+```
+
+Commit the updated task to share its completion note with teammates.
+Edit `brief.md` inside the board to update the context future workers receive.
+Use `--workspace <directory>` for a board outside the default `.swarm` directory.
+Use `--json` for structured command output.
+
+## Shared and local data
+
+The project ID, brief, task prompts, assignments, and handoff and completion notes belong to
+the shared board. Review them before committing. Git provides synchronization
+and access control. If teammates update the same task in separate checkouts,
+resolve the resulting Git conflict before running the task. Teammate names are
+labels supplied by the caller. The experiment trusts the people and files in the
+shared board.
+
+Native session IDs, working directories and captured results are stored locally
+under `~/.tokn/swarm` by default, keyed by project and teammate. `--state-dir`
+can select a different local path outside Git and the shared board. Workers use
+ordinary local Grok execution permissions. Their working directories keep task
+edits separate when the supplied checkouts are separate. Agent filesystem
+access follows the provider's own configuration.
