@@ -103,7 +103,7 @@ install_binary() {
 build_tokn() {
   local vendor
   local docker_args=(--pull never --cap-drop all --security-opt=no-new-privileges)
-  local cargo_args=(build --locked -p tokn-session-cli -p tokn-swarm)
+  local cargo_args=(build --locked --jobs 4 -p tokn-session-cli -p tokn-swarm)
   docker image inspect "$builder_image" >/dev/null 2>&1 ||
     fail "Builder image is not cached. Pull $builder_image or supply --artifacts."
   mkdir "$stage/source" "$stage/build"
@@ -122,7 +122,7 @@ build_tokn() {
     --volume "$stage/source:/fixture/source:ro" --volume "$stage/build:/fixture/build:rw" \
     --workdir /fixture/source \
     --env HOME=/tmp/swarm-builder-home --env CARGO_HOME=/tmp/swarm-cargo-home \
-    --env CARGO_TARGET_DIR=/fixture/build --env GIT_CONFIG_NOSYSTEM=1 \
+    --env CARGO_TARGET_DIR=/fixture/build --env CARGO_PROFILE_DEV_DEBUG=0 --env GIT_CONFIG_NOSYSTEM=1 \
     --env GIT_CONFIG_GLOBAL=/dev/null --env GIT_TERMINAL_PROMPT=0 \
     --env HTTP_PROXY= --env HTTPS_PROXY= --env ALL_PROXY= \
     --env http_proxy= --env https_proxy= --env all_proxy= \
