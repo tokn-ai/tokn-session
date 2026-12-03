@@ -1,6 +1,8 @@
 mod board;
 mod dispatch;
+mod forge;
 mod managed;
+mod review;
 mod runs;
 mod watch;
 mod worker;
@@ -122,6 +124,24 @@ enum Command {
   },
   /// Stop an active turn or cancel a creation that has no verified session yet.
   Stop(JobSelection),
+  /// Link an existing GitHub PR to its checked-out managed job.
+  LinkPr {
+    #[command(flatten)]
+    job: JobSelection,
+    #[arg(long = "pr")]
+    number: u64,
+    #[arg(long, default_value = "origin")]
+    remote: String,
+  },
+  /// Inspect a linked pull request and CI checks for its current head commit.
+  Review {
+    #[command(flatten)]
+    job: JobSelection,
+    #[arg(long)]
+    expect_head: Option<String>,
+    #[arg(long)]
+    diff: bool,
+  },
   /// Start a new Grok session for each selected task, in parallel.
   Run {
     #[arg(long = "as")]
@@ -342,6 +362,35 @@ async fn main() -> Result<()> {
       let (daemon, receipt) = selection.active_daemon(&local_runs(&selection.actor)?).await?;
       let result = daemon.stop(&receipt, Uuid::new_v4()).await?;
       print_control(&result, json)
+    }
+    Command::LinkPr { job, number, remote } => {
+      let task = board.task(&job.task)?;
+      ensure!(
+        task.assignee == job.actor,
+        "task {} is assigned to {}",
+        task.id,
+        task.assignee
+      );
+      let runs = local_runs(&job.actor)?;
+      let history = runs.lock(&job.task)?;
+      let record = history
+        .managed(job.request_id)?
+        .context("no local managed dispatch for this task")?;
+      let pull = review::link(&history, record, &remote, number).await?;
+      if json { print_json(&pull) } else { print_pull(&pull) }
+    }
+    Command::Review { job, expect_head, diff } => {
+      let record = job.load(&local_runs(&job.actor)?)?;
+      let link = record
+        .managed
+        .and_then(|managed| managed.review)
+        .context("use link-pr to attach a pull request to this job")?;
+      let snapshot = review::snapshot(&link, expect_head.as_deref(), diff).await?;
+      if json {
+        print_json(&snapshot)
+      } else {
+        print_review(&snapshot)
+      }
     }
     Command::Run { actor, jobs } => {
       let runs = local_runs(&actor)?;
@@ -627,6 +676,80 @@ fn print_control(result: &ControlResult, json: bool) -> Result<()> {
     matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
     "inspect the job before sending another action"
   );
+  Ok(())
+}
+
+fn print_pull(pull: &forge::Pull) -> Result<()> {
+  print_line(format_args!(
+    "PR #{}  {}  {}",
+    pull.number,
+    terminal_text(&pull.title),
+    terminal_text(&pull.html_url)
+  ))?;
+  print_line(format_args!(
+    "State  {}{}\nBase   {}  {}\nHead   {}  {}",
+    if pull.merged {
+      "merged".into()
+    } else {
+      terminal_text(&pull.state)
+    },
+    if pull.draft { " draft" } else { "" },
+    terminal_text(&pull.base.reference),
+    pull.base.sha,
+    terminal_text(&pull.head.reference),
+    pull.head.sha,
+  ))
+}
+
+fn print_review(snapshot: &review::Snapshot) -> Result<()> {
+  print_pull(&snapshot.pull)?;
+  // Render any errors and conclusions at the pinned head selected by the PR snapshot.
+  print_line(format_args!("Checks for {}", snapshot.checks.head_sha))?;
+  if snapshot.checks.runs.is_empty() && snapshot.checks.statuses.is_empty() {
+    print_line(format_args!("No checks reported"))?;
+  }
+  for check in &snapshot.checks.runs {
+    print_line(format_args!(
+      "  {}  {}",
+      terminal_text(&check.name),
+      terminal_text(check.conclusion.as_deref().unwrap_or(&check.status))
+    ))?;
+  }
+  for status in &snapshot.checks.statuses {
+    print_line(format_args!(
+      "  {}  {}",
+      terminal_text(&status.context),
+      terminal_text(&status.state)
+    ))?;
+  }
+  for review in &snapshot.reviews {
+    let commit = review
+      .commit_id
+      .as_deref()
+      .map(terminal_text)
+      .unwrap_or_else(|| "unknown commit".into());
+    let revision = if review.commit_id.as_deref() == Some(&snapshot.pull.head.sha) {
+      "current"
+    } else {
+      "other"
+    };
+    print_line(format_args!(
+      "Review  {}  {revision}  {commit}",
+      terminal_text(&review.state)
+    ))?;
+    if let Some(body) = &review.body {
+      let preview: String = terminal_text(body).chars().take(240).collect();
+      if !preview.is_empty() {
+        print_line(format_args!("  {preview}"))?;
+      }
+    }
+  }
+  if let Some(error) = &snapshot.reviews_error {
+    print_line(format_args!("Reviews unavailable  {}", terminal_text(error)))?;
+  }
+  if let Some(diff) = &snapshot.diff {
+    print_line(format_args!("{}", terminal_text(diff)))?;
+  }
   Ok(())
 }
 

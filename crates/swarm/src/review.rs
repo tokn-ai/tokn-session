@@ -1,0 +1,166 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::forge::{Checks, GitHub, Pull, Repository, Review};
+use crate::runs::{Run, TaskRuns};
+use crate::worktree;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReviewLink {
+  pub(crate) repository: Repository,
+  pub(crate) number: u64,
+  pub(crate) base_branch: String,
+  pub(crate) head_branch: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Snapshot {
+  pub(crate) pull: Pull,
+  pub(crate) checks: Checks,
+  pub(crate) reviews: Vec<Review>,
+  pub(crate) reviews_error: Option<String>,
+  pub(crate) diff: Option<String>,
+}
+
+pub(crate) async fn link(history: &TaskRuns, mut record: Run, remote: &str, number: u64) -> Result<Pull> {
+  let binding = record
+    .managed
+    .as_mut()
+    .context("a PR must be linked to a managed job")?;
+  let saved = &binding.target;
+  let current = worktree::inspect(&saved.worktree, &saved.base_ref)?;
+  ensure!(
+    current.worktree == saved.worktree && current.git_common_dir == saved.git_common_dir,
+    "the saved job worktree now resolves to a different checkout"
+  );
+  let head_branch = current
+    .branch
+    .as_ref()
+    .context("check out the PR branch in this worktree before linking it")?
+    .clone();
+  let base_branch = base_branch(&saved.base_ref, remote)?.to_owned();
+  let remote_slug = worktree::github_remote(&current, remote)?;
+  let repository = GitHub::repository(&remote_slug).await?;
+  let pull = GitHub::pull(&repository, number).await?;
+  let link = ReviewLink {
+    repository,
+    number,
+    base_branch,
+    head_branch,
+  };
+  link.verify(&pull)?;
+  ensure!(
+    current.head == pull.head.sha,
+    "the job checkout has a different HEAD from this PR; inspect the branch before linking it"
+  );
+  ensure!(
+    current.same_anchors(&worktree::inspect(&saved.worktree, &saved.base_ref)?),
+    "the worktree or base changed while linking the PR"
+  );
+  ensure!(
+    worktree::github_remote(&current, remote)? == remote_slug,
+    "the GitHub remote changed while linking the PR"
+  );
+  binding.review = Some(link);
+  history.save(&record)?;
+  Ok(pull)
+}
+
+pub(crate) async fn snapshot(link: &ReviewLink, expected_head: Option<&str>, include_diff: bool) -> Result<Snapshot> {
+  let pull = GitHub::pull(&link.repository, link.number).await?;
+  link.verify(&pull)?;
+  ensure!(
+    expected_head.is_none_or(|head| head == pull.head.sha),
+    "the PR head changed; read the new revision before reviewing it"
+  );
+  let diff = async {
+    if include_diff {
+      return GitHub::diff(&link.repository, &pull.base.sha, &pull.head.sha)
+        .await
+        .map(Some);
+    }
+    Ok(None)
+  };
+  let (checks, reviews, diff) = tokio::join!(
+    GitHub::checks(&link.repository, &pull.head.sha),
+    GitHub::reviews(&link.repository, link.number),
+    diff
+  );
+  let (reviews, reviews_error) = match reviews {
+    Ok(reviews) => (reviews, None),
+    Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+  };
+  let current = GitHub::pull(&link.repository, link.number).await?;
+  link.verify(&current)?;
+  ensure!(
+    current.head.sha == pull.head.sha && current.base.sha == pull.base.sha,
+    "the PR revision changed while loading review evidence; refresh the review"
+  );
+  Ok(Snapshot {
+    pull: current,
+    checks: checks?,
+    reviews,
+    reviews_error,
+    diff: diff?,
+  })
+}
+
+impl ReviewLink {
+  fn verify(&self, pull: &Pull) -> Result<()> {
+    ensure!(
+      pull.number == self.number
+        && pull
+          .base
+          .repo
+          .as_ref()
+          .is_some_and(|repo| repo.id == self.repository.id),
+      "the PR targets a different repository or number"
+    );
+    ensure!(
+      pull
+        .head
+        .repo
+        .as_ref()
+        .is_some_and(|repo| repo.id == self.repository.id),
+      "the PR head belongs to a different repository"
+    );
+    ensure!(
+      pull.head.reference == self.head_branch,
+      "the PR does not use the job's branch {}",
+      self.head_branch
+    );
+    ensure!(
+      pull.base.reference == self.base_branch,
+      "the PR does not target the job's base branch {}",
+      self.base_branch
+    );
+    Ok(())
+  }
+}
+
+fn base_branch<'a>(reference: &'a str, remote: &str) -> Result<&'a str> {
+  reference
+    .strip_prefix("refs/heads/")
+    .or_else(|| {
+      reference
+        .strip_prefix("refs/remotes/")?
+        .strip_prefix(remote)?
+        .strip_prefix('/')
+    })
+    .filter(|branch| !branch.is_empty())
+    .context("the job's base must be a local branch or a branch on the selected remote")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn resolves_the_saved_base_for_the_same_remote() -> Result<()> {
+    assert_eq!(base_branch("refs/heads/dev", "origin")?, "dev");
+    assert_eq!(base_branch("refs/remotes/origin/team/dev", "origin")?, "team/dev");
+    assert!(base_branch("refs/remotes/origin-other/dev", "origin").is_err());
+    assert!(base_branch("refs/tags/dev", "origin").is_err());
+    Ok(())
+  }
+}

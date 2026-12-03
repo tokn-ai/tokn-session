@@ -58,7 +58,7 @@ pub(crate) async fn submit(executable: &Path, history: &TaskRuns, submission: Su
 
 fn prepare(history: &TaskRuns, submission: &Submission<'_>) -> Result<Run> {
   let prompt_digest = blake3::hash(submission.prompt.as_bytes()).to_hex().to_string();
-  if let Some(existing) = history.managed(submission.request_id)? {
+  if let Some(existing) = history.managed(Some(submission.request_id))? {
     let binding = existing
       .managed
       .as_ref()
@@ -84,6 +84,7 @@ fn prepare(history: &TaskRuns, submission: &Submission<'_>) -> Result<Run> {
       target: submission.target.clone(),
       prompt_digest,
       receipt: None,
+      review: None,
     },
   )
 }

@@ -13,10 +13,12 @@ Swarm also previews Git worktrees and bases, dispatches through the local Tokn
 daemon, and recovers exact receipts and session control status across CLI
 invocations. The local dispatch record links the task to the Git target and
 daemon request before launch. Teammate authorization, a shared live project,
-and task-linked PR and CI review are subsequent milestones.
+and review workflow actions are subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.
+Local managed jobs can also link a GitHub PR to the verified checkout and read
+its diff and CI evidence by exact commit.
 
 The local desktop’s **Settings → Tools** and `tokn-session tools` group the host
 inventory into Tokn, Agents and Common tools. Desktop rows show the default
