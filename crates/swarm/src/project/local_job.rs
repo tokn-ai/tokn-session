@@ -451,7 +451,7 @@ impl<'a> LocalJobs<'a> {
     ))
   }
 
-  async fn admission(&self, id: Uuid) -> Result<Option<JobAdmission>> {
+  pub(super) async fn admission(&self, id: Uuid) -> Result<Option<JobAdmission>> {
     self.command(Command::Job { id }).await
   }
 

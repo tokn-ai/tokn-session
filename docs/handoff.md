@@ -45,6 +45,9 @@ An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Project and
 attention watches resume their last displayed revision after transient errors.
+`project recover-watchers` restores the original runner's job observers and
+the profile's enabled checks-only CI watches after a client restart. It checks
+the retained bindings and reports the local disposition of each watcher.
 The per-task timeline retains typed job, checkout, review, CI and board changes
 in the project store. Teammates can replay them from a cursor after restart.
 It reports a history gap after eviction or when a cursor predates the upgrade.
