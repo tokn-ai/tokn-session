@@ -3,11 +3,17 @@ mod coordinator;
 mod jobs;
 mod local_job;
 mod publisher;
+mod review_job;
+mod reviews;
 mod transport;
 
 pub(crate) use cli::ProjectArgs;
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
+use reviews::{
+  DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence, ReviewSummary, SharedReviewLink,
+  StoredReview,
+};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -23,7 +29,7 @@ use uuid::Uuid;
 use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -113,6 +119,35 @@ enum Command {
   Job {
     id: Uuid,
   },
+  LinkReview {
+    job: Uuid,
+    link: SharedReviewLink,
+  },
+  Review {
+    job: Uuid,
+  },
+  PublishReview {
+    job: Uuid,
+    expected_revision: u64,
+    evidence: ReviewEvidence,
+  },
+  QueueFeedback {
+    job: Uuid,
+    input: FeedbackInput,
+  },
+  ClaimFeedback {
+    job: Uuid,
+    id: Uuid,
+    expected_revision: u64,
+    action_id: Uuid,
+  },
+  FinishFeedback {
+    job: Uuid,
+    id: Uuid,
+    expected_revision: u64,
+    action_id: Uuid,
+    outcome: DeliveryOutcome,
+  },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -142,6 +177,8 @@ enum Change {
 enum Reply {
   Snapshot(ProjectSnapshot),
   Job(Option<JobAdmission>),
+  Review(Option<ProjectReview>),
+  Feedback(FeedbackView),
   Observed { revision: u64, task_closed: bool },
   Updated,
 }
@@ -155,6 +192,8 @@ struct ProjectSnapshot {
   members: Vec<MemberView>,
   tasks: Vec<Task>,
   jobs: Vec<SharedJob>,
+  #[serde(default)]
+  reviews: Vec<ReviewSummary>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -203,6 +242,8 @@ struct State {
   tasks: BTreeMap<String, Task>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   jobs: BTreeMap<Uuid, StoredJob>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  reviews: BTreeMap<Uuid, StoredReview>,
 }
 
 #[derive(Clone)]
@@ -258,6 +299,7 @@ impl Store {
         )]),
         tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
         jobs: BTreeMap::new(),
+        reviews: BTreeMap::new(),
       })
     })
     .map_err(anyhow::Error::msg)?;
@@ -284,6 +326,11 @@ impl Store {
         let credential = credential.ok_or(ProjectError::Unauthorized)?;
         state.authenticate(Some(credential))?;
         return state.job(id, credential.member_id).map(Reply::Job);
+      }
+      Command::Review { job } => {
+        let state = self.read().map_err(ProjectError::Internal)?;
+        state.authenticate(credential)?;
+        return state.review(job).map(Reply::Review);
       }
       _ => {}
     }
@@ -326,7 +373,7 @@ impl Store {
 
 impl State {
   fn supported(&self) -> bool {
-    matches!(self.version, 1 | STATE_VERSION)
+    (1..=STATE_VERSION).contains(&self.version)
   }
 
   fn authenticate(&self, credential: Option<&Credential>) -> ProjectResult<&Member> {
@@ -361,6 +408,11 @@ impl State {
         .collect(),
       tasks: self.tasks.into_values().collect(),
       jobs: self.jobs.into_values().map(|job| job.admission.job).collect(),
+      reviews: self
+        .reviews
+        .into_iter()
+        .map(|(job, review)| review.summary(job))
+        .collect(),
     }
   }
 
@@ -414,6 +466,42 @@ impl State {
       } => {
         let (revision, task_closed) = self.observe_job(member, id, expected_revision, observation)?;
         return Ok(Reply::Observed { revision, task_closed });
+      }
+      Command::LinkReview { job, link } => {
+        return self
+          .link_review(job, member, link)
+          .map(|view| Reply::Review(Some(view)));
+      }
+      Command::PublishReview {
+        job,
+        expected_revision,
+        evidence,
+      } => {
+        return self
+          .publish_review(job, expected_revision, evidence)
+          .map(|view| Reply::Review(Some(view)));
+      }
+      Command::QueueFeedback { job, input } => return self.queue_feedback(job, member, input).map(Reply::Feedback),
+      Command::ClaimFeedback {
+        job,
+        id,
+        expected_revision,
+        action_id,
+      } => {
+        return self
+          .claim_feedback(job, member, id, expected_revision, action_id)
+          .map(Reply::Feedback);
+      }
+      Command::FinishFeedback {
+        job,
+        id,
+        expected_revision,
+        action_id,
+        outcome,
+      } => {
+        return self
+          .finish_feedback(job, member, id, expected_revision, action_id, outcome)
+          .map(Reply::Feedback);
       }
       _ => Err(ProjectError::Forbidden),
     }?;

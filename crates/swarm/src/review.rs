@@ -23,9 +23,20 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) async fn link(history: &TaskRuns, mut record: Run, remote: &str, number: u64) -> Result<Pull> {
-  let binding = record
+  let (link, pull) = resolve(&record, remote, number).await?;
+  record
     .managed
     .as_mut()
+    .context("a PR must be linked to a managed job")?
+    .review = Some(link);
+  history.save(&record)?;
+  Ok(pull)
+}
+
+pub(crate) async fn resolve(record: &Run, remote: &str, number: u64) -> Result<(ReviewLink, Pull)> {
+  let binding = record
+    .managed
+    .as_ref()
     .context("a PR must be linked to a managed job")?;
   let saved = &binding.target;
   let current = worktree::inspect(&saved.worktree, &saved.base_ref)?;
@@ -61,14 +72,24 @@ pub(crate) async fn link(history: &TaskRuns, mut record: Run, remote: &str, numb
     worktree::github_remote(&current, remote)? == remote_slug,
     "the GitHub remote changed while linking the PR"
   );
-  binding.review = Some(link);
-  history.save(&record)?;
-  Ok(pull)
+  Ok((link, pull))
 }
 
 pub(crate) async fn snapshot(link: &ReviewLink, expected_head: Option<&str>, include_diff: bool) -> Result<Snapshot> {
-  let pull = GitHub::pull(&link.repository, link.number).await?;
-  link.verify(&pull)?;
+  snapshot_pinned(link, None, expected_head, include_diff).await
+}
+
+pub(crate) async fn snapshot_pinned(
+  link: &ReviewLink,
+  expected_base: Option<&str>,
+  expected_head: Option<&str>,
+  include_diff: bool,
+) -> Result<Snapshot> {
+  let pull = link.current().await?;
+  ensure!(
+    expected_base.is_none_or(|base| base == pull.base.sha),
+    "the PR base changed; read the new revision before reviewing it"
+  );
   ensure!(
     expected_head.is_none_or(|head| head == pull.head.sha),
     "the PR head changed; read the new revision before reviewing it"
@@ -90,8 +111,7 @@ pub(crate) async fn snapshot(link: &ReviewLink, expected_head: Option<&str>, inc
     Ok(reviews) => (reviews, None),
     Err(error) => (Vec::new(), Some(format!("{error:#}"))),
   };
-  let current = GitHub::pull(&link.repository, link.number).await?;
-  link.verify(&current)?;
+  let current = link.current().await?;
   ensure!(
     current.head.sha == pull.head.sha && current.base.sha == pull.base.sha,
     "the PR revision changed while loading review evidence; refresh the review"
@@ -106,6 +126,12 @@ pub(crate) async fn snapshot(link: &ReviewLink, expected_head: Option<&str>, inc
 }
 
 impl ReviewLink {
+  pub(crate) async fn current(&self) -> Result<Pull> {
+    let pull = GitHub::pull(&self.repository, self.number).await?;
+    self.verify(&pull)?;
+    Ok(pull)
+  }
+
   fn verify(&self, pull: &Pull) -> Result<()> {
     ensure!(
       pull.number == self.number

@@ -24,8 +24,13 @@ assignees can admit an exact Git target and launch it on their local daemon.
 The detached observer shares worker, attention and checkout states across
 client and project-host reconnects. The native receipt, transcript and full
 worktree path live with the launching runner. Board edits have a separate
-revision from shared progress. Coordinator delegation and shared review workflow
-actions are subsequent milestones.
+revision from shared progress. The shared review stores its PR link, CI summary
+and explicit feedback. Base or head changes leave older feedback in its own
+review epoch. Feedback, GitHub reviews and squash requests require the
+selected base and head. Teammates use their own GitHub CLI authorization.
+The worker client claims
+and delivers review feedback to its original native session. Coordinator
+delegation and the full two-person acceptance run remain subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.

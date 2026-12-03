@@ -177,7 +177,45 @@ For a Pi dialog, use `type: "pi"`, `request_id`, `dialog_id`, and a `response`
 object with the dialog's `value`, `confirmed`, or `cancelled` field. Keep secret
 answers in the input stream and out of shell arguments and shared board files.
 
-### Inspect a job's GitHub pull request
+### Review a live project job
+
+The worker client links a GitHub PR from the admitted job branch. Teammates
+open the linked PR with their own GitHub CLI account. Reviewing publishes a
+CI summary to the project for the exact head and base that were inspected.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex link-pr "$job_id" --pr 42
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review "$job_id" --diff
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river feedback "$job_id" \
+  --expect-base "$reviewed_base" --expect-head "$reviewed_head" \
+  --note 'Cover the empty calendar in the export test.'
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex deliver-feedback "$job_id" "$feedback_id"
+```
+
+Feedback belongs to the inspected commit pair. A base or head change starts
+a new review epoch and keeps earlier notes in the review history. The worker
+client checks the PR and its local checkout before delivering a note to the
+original native session. If the delivery is unconfirmed, inspect the session
+and record the outcome using `project reconcile-feedback` with the action ID.
+
+After reviewing the next revision, an authorized teammate can submit the
+GitHub review and request a squash merge using the base and head shown in
+that review. Copy both commit IDs from `project review`.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review "$job_id" --diff
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-action "$job_id" \
+  --expect-base "$new_reviewed_base" --expect-head "$new_reviewed_head" --event approve
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river merge "$job_id" \
+  --expect-base "$new_reviewed_base" --expect-head "$new_reviewed_head"
+```
+
+GitHub applies the repository's rules to the local account that requests
+review or merge. The project stores the shared PR link, the observed CI
+summary, and feedback teammates explicitly submit. Full diffs, GitHub reviews
+and credentials are handled by each reviewer client.
+
+### Inspect a local job's GitHub pull request
 
 Link the PR once the job's worktree is on the corresponding branch and
 commit. This uses the local `gh` CLI and the account already configured there.
