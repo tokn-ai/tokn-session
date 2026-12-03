@@ -18,8 +18,9 @@ one-use invitations into distinct profiles pinned to the project host.
 Project watches reconnect by revision and recheck membership on every update.
 Each teammate can start and continue a private coordinator through their
 client's Tokn daemon. The shared project provides the first brief and the
-native session stays with the client. Shared job controls, coordinator handoffs
-and review workflow actions are subsequent milestones.
+native session stays with the client. Full managed snapshots, including
+pending dialog input, are delivered on the native event stream. Shared job
+controls, coordinator handoffs and review workflow actions are subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.

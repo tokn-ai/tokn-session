@@ -430,7 +430,11 @@ impl StreamSubscription {
 }
 
 fn stream_event(mut event: ViewerEvent, prefix: Option<&str>) -> Option<ViewerEvent> {
-  if event.event == "registered-projects-changed" {
+  // Managed snapshots can include native paths and pending dialog input.
+  if matches!(
+    event.event.as_str(),
+    "registered-projects-changed" | "managed-session-changed"
+  ) {
     return None;
   }
   if matches!(
@@ -490,7 +494,13 @@ fn event_stream(state: ApiState, subscription_prefix: Option<String>) -> Result<
 mod tests {
   use super::*;
   use axum::body::{Body, to_bytes};
+  use http_body_util::BodyExt;
   use tower::ServiceExt;
+
+  async fn next_frame(body: &mut Body) -> String {
+    let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+  }
 
   #[tokio::test]
   async fn image_routes_keep_project_uploads_native_and_validate_read_catalog_scope() {
@@ -752,11 +762,6 @@ mod tests {
 
   #[tokio::test]
   async fn event_streams_filter_viewer_interests_and_signal_resets_without_sending_history() {
-    use http_body_util::BodyExt;
-    async fn next_frame(body: &mut Body) -> String {
-      let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
-      String::from_utf8(bytes.to_vec()).unwrap()
-    }
     let data = tempfile::tempdir().unwrap();
     let service = ViewerService::native(data.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
@@ -824,6 +829,73 @@ mod tests {
         "event: rpc-session-workers-changed\ndata: {}\n\n"
       );
     }
+  }
+
+  #[tokio::test]
+  async fn managed_session_snapshots_reach_only_the_native_event_stream() {
+    let data = tempfile::tempdir().unwrap();
+    let service = ViewerService::native(data.path().join("index.sqlite")).unwrap();
+    let (events, _) = broadcast::channel(16);
+    let shutdown = CancellationToken::new();
+    let hosted = router(
+      service.clone(),
+      events.clone(),
+      Some("hosted-token".into()),
+      vec![],
+      shutdown.clone(),
+    );
+    let native = daemon::router(
+      service,
+      events.clone(),
+      "native-token".into(),
+      shutdown,
+      daemon::HostedEndpoint {
+        port: 1234,
+        token: "hosted-token".into(),
+      },
+    );
+    let get = |bearer| {
+      Request::get("/api/v1/events")
+        .header(header::AUTHORIZATION, bearer)
+        .body(Body::empty())
+        .unwrap()
+    };
+    let scoped = Request::post("/api/v1/events")
+      .header(header::AUTHORIZATION, "Bearer hosted-token")
+      .header(header::CONTENT_TYPE, "application/json")
+      .body(Body::from(r#"{"subscription_prefix":"viewer"}"#))
+      .unwrap();
+    let general = hosted.clone().oneshot(get("Bearer hosted-token")).await.unwrap();
+    let scoped = hosted.oneshot(scoped).await.unwrap();
+    let native = native.oneshot(get("Bearer native-token")).await.unwrap();
+    assert_eq!(native.status(), StatusCode::OK);
+    let mut local_stream = native.into_body();
+    assert_eq!(
+      next_frame(&mut local_stream).await,
+      "{\"event\":\"ready\",\"payload\":{}}\n"
+    );
+    let payload = json!({"request_id": "job", "pending_dialog": {"initial_value": "private dialog text"}});
+    events
+      .send(ViewerEvent::new("managed-session-changed", payload.clone()))
+      .unwrap();
+    events
+      .send(ViewerEvent::new(
+        "session-notification",
+        json!({"is_running": true, "session_key": "one"}),
+      ))
+      .unwrap();
+
+    for response in [general, scoped] {
+      assert_eq!(response.status(), StatusCode::OK);
+      let mut stream = response.into_body();
+      assert_eq!(next_frame(&mut stream).await, "event: ready\ndata: {}\n\n");
+      assert_eq!(
+        next_frame(&mut stream).await,
+        "event: session-notification\ndata: {\"is_running\":true,\"session_key\":\"one\"}\n\n"
+      );
+    }
+    let local: Value = serde_json::from_str(&next_frame(&mut local_stream).await).unwrap();
+    assert_eq!(local, json!({"event": "managed-session-changed", "payload": payload}));
   }
 
   #[tokio::test]
