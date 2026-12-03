@@ -7,6 +7,7 @@ mod coordinator;
 mod feedback_route;
 mod jobs;
 mod local_job;
+mod open_pr;
 mod peer_cli;
 mod peer_exchange;
 mod prepare;

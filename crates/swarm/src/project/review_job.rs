@@ -101,16 +101,16 @@ impl<'a> ReviewJobs<'a> {
       "Open the admitted job's branch before linking its pull request"
     );
     self
-      .command_review(Command::LinkReview {
+      .bind(
         job,
-        link: SharedReviewLink {
+        SharedReviewLink {
           repository_id: resolved.repository.id,
           repository: resolved.repository.full_name,
           number,
           base_branch: resolved.base_branch,
           head_branch: resolved.head_branch,
         },
-      })
+      )
       .await?;
     self
       .inspect(job, Some(&pull.base.sha), Some(&pull.head.sha), false)
@@ -698,10 +698,24 @@ impl<'a> ReviewJobs<'a> {
     self.command_review(Command::Review { job }).await
   }
 
+  pub(super) async fn bind(&self, job: Uuid, link: SharedReviewLink) -> Result<ProjectReview> {
+    self.command_review(Command::LinkReview { job, link }).await
+  }
+
+  pub(super) async fn linked(&self, job: Uuid) -> Result<Option<ProjectReview>> {
+    self.review_reply(Command::Review { job }).await
+  }
+
   async fn command_review(&self, command: Command) -> Result<ProjectReview> {
+    self
+      .review_reply(command)
+      .await?
+      .context("Link a pull request to this job before opening a review")
+  }
+
+  async fn review_reply(&self, command: Command) -> Result<Option<ProjectReview>> {
     match self.client.command(Some(self.credential), command).await? {
-      Reply::Review(Some(view)) => Ok(view),
-      Reply::Review(None) => bail!("Link a pull request to this job before opening a review"),
+      Reply::Review(view) => Ok(view),
       _ => bail!("Unexpected review response from the Swarm project host"),
     }
   }

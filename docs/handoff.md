@@ -49,6 +49,11 @@ session. Its owner can authorize a background route for one note expressly
 routed by a named teammate to an exact PR epoch and live Grok worker. The
 runner verifies membership, assignment, and checkout before sending and uses
 read-only daemon receipts to settle an uncertain report after reconnect.
+The original runner can preview the exact worker revision and confirm opening
+its first PR. Swarm publishes an absent remote branch with an empty-ref lease,
+records the GitHub creation intent privately, and uses the request's marker to
+recover a lost response. It verifies both commits and branches before linking
+the PR. A separate review samples that revision's CI.
 The launching runner can publish a chosen clean checkout commit as an exact
 fast-forward of the linked PR head. The Git push requires the reviewed head to
 still be current. Swarm reads back the remote head and updates shared CI when

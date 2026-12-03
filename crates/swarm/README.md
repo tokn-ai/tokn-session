@@ -44,9 +44,9 @@ Three disposable containers run the owner, reviewer and observer over isolated
 loopback, with distinct profiles and daemons. A scripted model drives real
 Grok processes. A synthetic GitHub API gets its diffs and CI results from a
 real bare Git remote in the fixture. The run exercises exact worktree preparation
-and retry, parallel workers, private
-peer replies, host and daemon recovery, routed reviewer feedback, exact Git
-publication and replay, simulated squash merge, and worktree cleanup eligibility.
+and retry, parallel workers, private peer replies, host and daemon recovery,
+worker PR creation and retry, routed reviewer feedback, exact Git publication,
+simulated squash merge, and worktree cleanup eligibility.
 Evidence is written to the reported directory under `target/swarm-docker`.
 
 ## Run a team project
@@ -366,11 +366,33 @@ For a Pi dialog, use `type: "pi"`, `request_id`, `dialog_id`, and a `response`
 object with the dialog's `value`, `confirmed`, or `cancelled` field. Keep secret
 answers in the input stream and out of shell arguments and shared board files.
 
+### Open a pull request from the worker
+
+On the original worker client, choose the clean checkout commit and the exact
+commit on the remote base branch. Preview the GitHub repository and commit
+pair, then repeat the command with its request ID and target fingerprint.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex open-pr "$job_id" \
+  --base dev --expect-base "$selected_base" --commit "$worker_commit" \
+  --title 'Add calendar export' --preview
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex open-pr "$job_id" \
+  --base dev --expect-base "$selected_base" --commit "$worker_commit" \
+  --title 'Add calendar export' --request-id "$pr_request_id" --expect-target "$target_fingerprint"
+```
+
+The confirmation uses your Git and GitHub CLI credentials. It publishes the
+worker branch only if it is absent and accepts a branch already at the selected
+commit. A private receipt ties the request to one PR. If the creation response
+is lost, retry the same request to look up that PR by its marker. Swarm keeps an
+uncertain request pending when it cannot find the PR. A created PR whose commits
+have changed needs inspection before linking.
+
 ### Review a live project job
 
-The worker client links a GitHub PR from the admitted job branch. Teammates
-open the linked PR with their own GitHub CLI account. Reviewing publishes a
-CI summary to the project for the exact head and base that were inspected.
+Use `link-pr` for a PR you opened separately. Teammates review the linked PR using
+their own GitHub CLI accounts. Reviewing publishes a CI summary to the project
+for the exact head and base that were inspected.
 
 ```sh
 tokn-swarm project --profile ~/.tokn/swarm/profiles/alex link-pr "$job_id" --pr 42

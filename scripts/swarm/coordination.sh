@@ -295,7 +295,7 @@ prepare_worktrees() {
     remote=$fixture/swarm-remote.git
     git init -q --bare --initial-branch=dev "$remote"
     git --git-dir="$remote" config core.logAllRefUpdates always
-    git -C "$primary" push -q "$remote" refs/heads/dev:refs/heads/dev refs/heads/export-a:refs/heads/export-a
+    git -C "$primary" push -q "$remote" refs/heads/dev:refs/heads/dev
     for branch in export-a export-b; do
       test "$(git -C "$fixture/$branch" branch --show-current)" = "$branch"
       test "$(git -C "$fixture/$branch" rev-parse --path-format=absolute --git-common-dir)" = "$primary/.git"

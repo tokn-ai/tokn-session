@@ -4,9 +4,13 @@ import { realpathSync } from "node:fs";
 const slug = "fixture-owner/swarm-reviews";
 const repository = { id: 8675309, full_name: slug };
 const repoRoute = `repos/${slug}`;
-const pullRoute = `${repoRoute}/pulls/7`;
+const pullsRoute = `${repoRoute}/pulls`;
+const pullRoute = `${pullsRoute}/7`;
+const pullSearch = `${pullsRoute}?state=all&head=${encodeURIComponent("fixture-owner:export-a")}&per_page=100`;
 const reviewUrl = `https://github.com/${slug}/pull/7`;
 const mergeRoute = `${pullRoute}/merge-async`;
+const pullTitle = "Verify the native export revision";
+const pullBody = "Synthetic worker review body supplied by the pilot.";
 const origin = "http://127.0.0.1:7671";
 const worker = "/fixture/workspaces/export-a";
 const primary = "/fixture/workspaces/swarm-git";
@@ -22,7 +26,8 @@ type ApiRequest = {
   include: boolean;
 };
 
-type ApiResponse = { status: number; body: unknown; raw?: boolean };
+type ApiResponse = { status: number; body: unknown; raw?: boolean; lost?: boolean };
+type OpenedPull = { actor: string; number: number; base: string; head: string; request_id: string; body: string };
 
 function git(path: string, ...args: string[]): string {
   const output = Bun.spawnSync([
@@ -51,15 +56,31 @@ function serve(checkout: string) {
   assert.equal(commonDirectory(worker), commonDirectory(primary), "Fixture worktrees are in different repositories");
   assert.equal(git(primary, "symbolic-ref", "HEAD").trim(), "refs/heads/dev");
   assert.equal(git(remote, "rev-parse", "--is-bare-repository").trim(), "true");
-  const original = { base: ref(remote, "refs/heads/dev"), head: ref(remote, "refs/heads/export-a") };
+  const original = { base: ref(remote, "refs/heads/dev"), head: ref(worker, "refs/heads/export-a") };
   assert.notEqual(original.base, original.head, "Expected a separate failing feature commit");
-  assert.equal(git(remote, "show", `${original.head}:fixture.txt`), "FAIL\n");
+  assert.equal(git(worker, "show", `${original.head}:fixture.txt`), "FAIL\n");
+  assert.equal(git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/export-a"), "",
+    "The feature branch must be published by Swarm, not seeded by the fixture");
 
   const requests: ApiRequest[] = [];
   const checks: { head_sha: string; conclusion: string }[] = [];
+  const pullAttempts: { actor: string; status: number }[] = [];
+  let opened: OpenedPull | undefined;
+  let lostCreateResponses = 0;
+  let stalePullReadbacks = 0;
   let approval: { actor: string; commit_id: string; state: string; id: number; body: string | null; html_url: string } | undefined;
   let pending: { uuid: string; base: string; head: string; actor: string } | undefined;
   let merge: { sha: string; base: string; head: string; actor: string } | undefined;
+
+  function describePull() {
+    assert(opened);
+    return {
+      number: opened.number, title: pullTitle, body: opened.body, html_url: reviewUrl, state: merge ? "closed" : "open",
+      draft: false, merged: Boolean(merge), merge_commit_sha: merge?.sha ?? null,
+      base: { ref: "dev", sha: ref(remote, "refs/heads/dev"), repo: repository },
+      head: { ref: "export-a", sha: ref(remote, "refs/heads/export-a"), repo: repository },
+    };
+  }
 
   function verifyRequest(request: ApiRequest): ApiResponse {
     const { actor, method, endpoint, input, paginate, include } = request;
@@ -73,14 +94,43 @@ function serve(checkout: string) {
       assert(paginate && !include, "Paginated fixture read did not use --paginate --slurp");
       return response([page]);
     };
+    if (method === "GET" && endpoint === repoRoute) return response(repository);
+    if (method === "GET" && endpoint === pullSearch) return pages(opened ? [describePull()] : []);
+    if (method === "POST" && endpoint === pullsRoute) {
+      assert(include && input, "PR creation must use a JSON stdin envelope with HTTP status");
+      assert.deepEqual(Object.keys(input).sort(), ["base", "body", "head", "title"]);
+      assert.equal(input.title, pullTitle);
+      assert.equal(input.base, "dev");
+      assert(input.head === "export-a" || input.head === "fixture-owner:export-a");
+      assert.equal(typeof input.body, "string");
+      const marker = /<!-- tokn-swarm-open-pr:([a-f0-9-]{36}) -->\s*$/.exec(input.body as string);
+      assert(marker && (input.body as string).slice(0, marker.index).trimEnd() === pullBody);
+      if (actor === "observer") {
+        pullAttempts.push({ actor, status: 403 });
+        return response({ message: "Resource not accessible with the fixture read-only account" }, 403);
+      }
+      assert.equal(actor, "pilot", "Only the owning fixture account may create the PR");
+      assert(!opened, "Retried PR creation instead of recovering its existing marker");
+      const base = ref(remote, "refs/heads/dev");
+      const head = ref(remote, "refs/heads/export-a");
+      assert.deepEqual({ base, head }, original);
+      opened = { actor, number: 7, base, head, request_id: marker[1], body: input.body as string };
+      pullAttempts.push({ actor, status: 201 });
+      lostCreateResponses++;
+      return { status: 201, body: describePull(), lost: true };
+    }
+    if (!opened) return response({ message: "Pull request does not exist" }, 404);
     const head = ref(remote, "refs/heads/export-a");
     const base = ref(remote, "refs/heads/dev");
-    if (method === "GET" && endpoint === repoRoute) return response(repository);
-    if (method === "GET" && endpoint === pullRoute) return response({
-      number: 7, title: "Verify the native export revision", html_url: reviewUrl, state: merge ? "closed" : "open",
-      draft: false, merged: Boolean(merge), merge_commit_sha: merge?.sha ?? null,
-      base: { ref: "dev", sha: base, repo: repository }, head: { ref: "export-a", sha: head, repo: repository },
-    });
+    if (method === "GET" && endpoint === pullRoute) {
+      const pull = describePull();
+      if (lostCreateResponses === 1 && stalePullReadbacks === 0) {
+        // Keep the filtered list and bare refs exact. Only this full readback is stale.
+        pull.head.sha = original.base;
+        stalePullReadbacks++;
+      }
+      return response(pull);
+    }
     if (method === "GET" && endpoint === `${pullRoute}/reviews?per_page=100`) {
       return pages(approval ? [approval] : []);
     }
@@ -151,7 +201,10 @@ function serve(checkout: string) {
       const path = new URL(request.url).pathname;
       if (request.method === "GET" && path === "/ready") return Response.json({ ready: true, original });
       if (request.method === "GET" && path === "/audit") {
-        return Response.json({ original, approval, merge, checks, writes: requests.filter(({ method }) => method !== "GET") });
+        return Response.json({ original, opened: opened ?? null, pull_attempts: pullAttempts,
+          lost_create_responses: lostCreateResponses, stale_pull_readbacks: stalePullReadbacks,
+          request_count: requests.length,
+          approval, merge, checks, writes: requests.filter(({ method }) => method !== "GET") });
       }
       if (request.method !== "POST" || path !== "/gh") return new Response(null, { status: 404 });
       try {
@@ -181,8 +234,14 @@ async function cli(argv: string[]) {
   });
   const output = await res.json() as ApiResponse & { error?: string };
   assert(res.ok, output.error ?? `Fixture forge rejected the request (${res.status})`);
+  if (output.lost) {
+    assert(include && output.status === 201);
+    process.exitCode = 42;
+    return;
+  }
   if (include) process.stdout.write(`HTTP/2.0 ${output.status} Fixture\r\nContent-Type: application/json\r\n\r\n`);
   process.stdout.write(output.raw ? String(output.body) : JSON.stringify(output.body));
+  if (output.status >= 400) process.exitCode = 1;
 }
 
 const args = process.argv.slice(2);

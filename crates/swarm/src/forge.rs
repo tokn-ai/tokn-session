@@ -17,6 +17,9 @@ const MAX_DIFF_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WRITE_RESPONSE_BYTES: u64 = 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REVIEW_BODY_BYTES: usize = 64 * 1024;
+const MAX_PULL_TITLE_BYTES: usize = 256;
+const MAX_PULL_BODY_BYTES: usize = 64 * 1024;
+const MAX_PULL_BRANCH_BYTES: usize = 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const MERGE_WAIT: Duration = Duration::from_secs(45);
 const MERGE_POLL: Duration = Duration::from_secs(2);
@@ -52,6 +55,21 @@ pub(crate) struct PullRef {
   pub(crate) reference: String,
   pub(crate) sha: String,
   pub(crate) repo: Option<Repository>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CreatePull {
+  Created(u64),
+  Rejected(u16),
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PullCandidate {
+  pub(crate) number: u64,
+  pub(crate) state: String,
+  pub(crate) body: Option<String>,
+  pub(crate) base: PullRef,
+  pub(crate) head: PullRef,
 }
 
 #[derive(Serialize)]
@@ -128,6 +146,24 @@ struct ReviewRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct PullRequest<'a> {
+  base: &'a str,
+  head: &'a str,
+  title: &'a str,
+  body: &'a str,
+}
+
+#[derive(Deserialize)]
+struct PullReceipt {
+  number: u64,
+}
+
+#[derive(Deserialize)]
+struct ForgeErrorResponse {
+  message: String,
+}
+
+#[derive(Serialize)]
 struct MergeRequest<'a> {
   sha: &'a str,
   merge_method: &'static str,
@@ -185,6 +221,20 @@ impl GitHub {
     Ok(pull)
   }
 
+  pub(crate) async fn create_pull(
+    repository: &Repository,
+    base_branch: &str,
+    head_branch: &str,
+    title: &str,
+    body: &str,
+  ) -> Result<CreatePull> {
+    create_pull(OsStr::new("gh"), repository, base_branch, head_branch, title, body).await
+  }
+
+  pub(crate) async fn pull_candidates(repository: &Repository, head_branch: &str) -> Result<Vec<PullCandidate>> {
+    pull_candidates(OsStr::new("gh"), repository, head_branch).await
+  }
+
   pub(crate) async fn checks(repository: &Repository, head: &str) -> Result<Checks> {
     validate_commit(head)?;
     let runs = repo_endpoint(
@@ -232,9 +282,120 @@ impl GitHub {
     validate_commit(base)?;
     validate_commit(head)?;
     let endpoint = repo_endpoint(repository, &format!("compare/{base}...{head}"))?;
-    let diff = read(&endpoint, "application/vnd.github.diff", false, MAX_DIFF_BYTES).await?;
+    let diff = read(
+      OsStr::new("gh"),
+      &endpoint,
+      "application/vnd.github.diff",
+      false,
+      MAX_DIFF_BYTES,
+    )
+    .await?;
     String::from_utf8(diff).context("the commit diff response is not UTF-8")
   }
+}
+
+pub(crate) fn validate_pull_text(title: &str, body: &str) -> Result<()> {
+  ensure!(
+    !title.trim().is_empty()
+      && title.len() <= MAX_PULL_TITLE_BYTES
+      && !title
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')),
+    "Pull request title must be one nonempty line of at most {MAX_PULL_TITLE_BYTES} bytes"
+  );
+  ensure!(
+    body.len() <= MAX_PULL_BODY_BYTES
+      && !body
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t')),
+    "Pull request body must fit in {MAX_PULL_BODY_BYTES} bytes and use supported whitespace"
+  );
+  Ok(())
+}
+
+fn validate_pull_branch(branch: &str) -> Result<()> {
+  ensure!(
+    !branch.is_empty()
+      && branch.len() <= MAX_PULL_BRANCH_BYTES
+      && branch.bytes().all(|byte| byte.is_ascii_graphic() && byte != b':'),
+    "Use a branch name in the verified GitHub repository"
+  );
+  Ok(())
+}
+
+async fn create_pull(
+  gh: &OsStr,
+  repository: &Repository,
+  base_branch: &str,
+  head_branch: &str,
+  title: &str,
+  body: &str,
+) -> Result<CreatePull> {
+  validate_pull_text(title, body)?;
+  validate_pull_branch(base_branch)?;
+  validate_pull_branch(head_branch)?;
+  ensure!(
+    base_branch != head_branch,
+    "The pull request must use distinct branches"
+  );
+  let endpoint = pulls_endpoint(repository)?;
+  let payload = serde_json::to_vec(&PullRequest {
+    base: base_branch,
+    head: head_branch,
+    title,
+    body,
+  })?;
+  let (status, data) = versioned_request(gh, "POST", &endpoint, Some(&payload)).await?;
+  let (http_status, body) = split_http_response(&data)?;
+  if matches!(http_status, 401 | 403 | 404) {
+    let rejection: ForgeErrorResponse =
+      serde_json::from_slice(body).map_err(|_| anyhow!("GitHub returned an invalid pull request response"))?;
+    ensure!(
+      !rejection.message.trim().is_empty(),
+      "GitHub returned an invalid pull request response"
+    );
+    return Ok(CreatePull::Rejected(http_status));
+  }
+  ensure!(
+    http_status == 201 && status.success(),
+    "GitHub did not confirm pull request creation (HTTP {http_status})"
+  );
+  let receipt: PullReceipt =
+    serde_json::from_slice(body).map_err(|_| anyhow!("GitHub returned an invalid pull request response"))?;
+  ensure!(receipt.number > 0, "GitHub returned an invalid pull request number");
+  Ok(CreatePull::Created(receipt.number))
+}
+
+async fn pull_candidates(gh: &OsStr, repository: &Repository, head_branch: &str) -> Result<Vec<PullCandidate>> {
+  validate_pull_branch(head_branch)?;
+  let endpoint = pulls_endpoint(repository)?;
+  let owner = repository
+    .full_name
+    .split_once('/')
+    .context("Expected a verified repository owner")?
+    .0;
+  let mut url = reqwest::Url::parse(&format!("https://api.github.com/{endpoint}"))?;
+  url
+    .query_pairs_mut()
+    .append_pair("state", "all")
+    .append_pair("head", &format!("{owner}:{head_branch}"))
+    .append_pair("per_page", "100");
+  let endpoint = format!("{endpoint}?{}", url.query().context("Missing pull request query")?);
+  let bytes = read(gh, &endpoint, JSON_MEDIA, true, MAX_JSON_BYTES).await?;
+  let pages: Vec<Vec<PullCandidate>> =
+    serde_json::from_slice(&bytes).map_err(|_| anyhow!("GitHub returned invalid pull request candidates"))?;
+  ensure!(!pages.is_empty(), "GitHub returned an incomplete pull request list");
+  let candidates: Vec<_> = pages.into_iter().flatten().collect();
+  let mut seen = HashSet::new();
+  for candidate in &candidates {
+    ensure!(
+      matches!(candidate.state.as_str(), "open" | "closed") && candidate.number > 0 && seen.insert(candidate.number),
+      "GitHub returned inconsistent pull request candidates"
+    );
+    validate_commit(&candidate.base.sha)?;
+    validate_commit(&candidate.head.sha)?;
+  }
+  Ok(candidates)
 }
 
 async fn submit_review(
@@ -357,6 +518,11 @@ fn repo_endpoint(repository: &Repository, route: &str) -> Result<String> {
   Ok(format!("repos/{}/{route}", repository.full_name))
 }
 
+fn pulls_endpoint(repository: &Repository) -> Result<String> {
+  ensure!(repository.id > 0, "expected a verified GitHub repository identity");
+  repo_endpoint(repository, "pulls")
+}
+
 fn pull_write_endpoint(repository: &Repository, number: u64, route: &str) -> Result<String> {
   ensure!(repository.id > 0, "expected a verified GitHub repository identity");
   ensure!(number > 0, "PR number must be positive");
@@ -389,12 +555,12 @@ fn validate_commit(sha: &str) -> Result<()> {
 }
 
 async fn read_json<T: DeserializeOwned>(endpoint: &str, paginate: bool) -> Result<T> {
-  let data = read(endpoint, JSON_MEDIA, paginate, MAX_JSON_BYTES).await?;
+  let data = read(OsStr::new("gh"), endpoint, JSON_MEDIA, paginate, MAX_JSON_BYTES).await?;
   serde_json::from_slice(&data).with_context(|| format!("invalid GitHub response for {endpoint}"))
 }
 
-async fn read(endpoint: &str, accept: &str, paginate: bool, limit: u64) -> Result<Vec<u8>> {
-  let mut command = gh_command(OsStr::new("gh"), "GET", accept);
+async fn read(gh: &OsStr, endpoint: &str, accept: &str, paginate: bool, limit: u64) -> Result<Vec<u8>> {
+  let mut command = gh_command(gh, "GET", accept);
   if paginate {
     command.args(["--paginate", "--slurp"]);
   }
@@ -414,19 +580,28 @@ async fn versioned_json<T: DeserializeOwned>(
   input: Option<&[u8]>,
   expected_status: u16,
 ) -> Result<T> {
-  let mut command = gh_command(gh, method, JSON_MEDIA);
-  command.args(["--include", "-H", API_VERSION]);
-  if input.is_some() {
-    command.args(["-H", "Content-Type: application/json", "--input", "-"]);
-  }
-  command.arg(endpoint);
-  let (status, data) = capture(command, input, MAX_WRITE_RESPONSE_BYTES).await?;
+  let (status, data) = versioned_request(gh, method, endpoint, input).await?;
   let (http_status, body) = split_http_response(&data)?;
   ensure!(
     http_status == expected_status && status.success(),
     "GitHub did not confirm the request (HTTP {http_status})"
   );
   serde_json::from_slice(body).map_err(|_| anyhow!("GitHub returned an invalid response"))
+}
+
+async fn versioned_request(
+  gh: &OsStr,
+  method: &str,
+  endpoint: &str,
+  input: Option<&[u8]>,
+) -> Result<(ExitStatus, Vec<u8>)> {
+  let mut command = gh_command(gh, method, JSON_MEDIA);
+  command.args(["--include", "-H", API_VERSION]);
+  if input.is_some() {
+    command.args(["-H", "Content-Type: application/json", "--input", "-"]);
+  }
+  command.arg(endpoint);
+  capture(command, input, MAX_WRITE_RESPONSE_BYTES).await
 }
 
 fn split_http_response(data: &[u8]) -> Result<(u16, &[u8])> {
@@ -536,17 +711,145 @@ call=1
 while [ -e "$fixture_dir/$call.args" ]; do call=$((call + 1)); done
 printf '%s\n' "$@" > "$fixture_dir/$call.args"
 /bin/cat > "$fixture_dir/$call.input"
-exec /bin/cat "$fixture_dir/$call.response"
+response="$fixture_dir/$call.body"
+for argument do
+  if [ "$argument" = --include ]; then response="$fixture_dir/$call.response"; fi
+done
+/bin/cat "$response"
+exit "$(/bin/cat "$fixture_dir/$call.exit")"
 "#,
     )?;
     fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
     for (index, (status, body)) in responses.iter().enumerate() {
+      fs::write(fixture.path().join(format!("{}.body", index + 1)), body.to_string())?;
       fs::write(
         fixture.path().join(format!("{}.response", index + 1)),
         format!("HTTP/2.0 {status} Fixture\nContent-Type: application/json\r\n\r\n{body}"),
       )?;
+      fs::write(
+        fixture.path().join(format!("{}.exit", index + 1)),
+        if (200..300).contains(status) { "0" } else { "1" },
+      )?;
     }
     Ok((fixture, executable))
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn creates_a_pull_from_literal_stdin_and_classifies_only_valid_permission_rejections() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+
+    let repository = Repository {
+      id: 1,
+      full_name: "example/repo".into(),
+    };
+    let title = "Fix the fixture à";
+    let body = "Literal @file `{owner}` $(keep as text)\r\n\t<!-- fixture -->";
+    let private = "FORGE_PRIVATE_RESPONSE";
+    let permission = json!({ "message": private });
+    let (fixture, gh) = fake_gh(&[
+      (201, json!({ "number": 7 })),
+      (401, permission.clone()),
+      (403, permission.clone()),
+      (404, permission.clone()),
+      (422, permission),
+      (201, json!({ "number": 0 })),
+      (403, json!(private)),
+      (201, json!({ "number": 9 })),
+    ])?;
+    fs::write(fixture.path().join("8.response"), private)?;
+    let create = || create_pull(gh.as_os_str(), &repository, "dev", "worker/feature", title, body);
+    assert_eq!(create().await?, CreatePull::Created(7));
+    assert_eq!(create().await?, CreatePull::Rejected(401));
+    assert_eq!(create().await?, CreatePull::Rejected(403));
+    assert_eq!(create().await?, CreatePull::Rejected(404));
+    for _ in 0..4 {
+      let error = create().await.unwrap_err();
+      assert!(!format!("{error:#}").contains(private));
+    }
+    assert!(
+      create_pull(gh.as_os_str(), &repository, "dev", "other:feature", title, body)
+        .await
+        .is_err()
+    );
+    assert!(
+      create_pull(gh.as_os_str(), &repository, "dev", "worker/feature", "two\nlines", body)
+        .await
+        .is_err()
+    );
+    assert!(!fixture.path().join("9.args").exists());
+
+    let args = fs::read_to_string(fixture.path().join("1.args"))?;
+    assert!(args.contains("--method\nPOST\n"));
+    assert!(args.contains("--input\n-\nrepos/example/repo/pulls\n"));
+    assert!(!args.contains(title));
+    let input: serde_json::Value = serde_json::from_slice(&fs::read(fixture.path().join("1.input"))?)?;
+    assert_eq!(
+      input,
+      json!({"title": title, "body": body, "base": "dev", "head": "worker/feature"})
+    );
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn lists_paginated_candidates_for_the_literal_branch_across_all_states() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+
+    let repository = Repository {
+      id: 1,
+      full_name: "example/repo".into(),
+    };
+    let branch = "worker/fix&literal=value%";
+    let base = "1".repeat(40);
+    let head = "2".repeat(40);
+    let marker = "<!-- fixture request -->";
+    let candidate = |number, state, body: Option<&str>| {
+      json!({ "number": number, "state": state, "body": body,
+        "base": { "ref": "dev", "sha": base, "repo": repository },
+        "head": { "ref": branch, "sha": head, "repo": repository },
+      })
+    };
+    let earlier = candidate(5, "closed", None);
+    let current = candidate(7, "open", Some(marker));
+    let (fixture, gh) = fake_gh(&[
+      (200, json!([[earlier], [current]])),
+      (200, json!([[current], [current]])),
+      (200, json!({"unexpected": marker})),
+      (200, json!([[]])),
+    ])?;
+    let list = || pull_candidates(gh.as_os_str(), &repository, branch);
+    let candidates = list().await?;
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].number, 5);
+    assert_eq!(candidates[0].state, "closed");
+    assert_eq!(candidates[1].body.as_deref(), Some(marker));
+    assert_eq!(candidates[1].head.reference, branch);
+    assert_eq!(candidates[1].head.repo.as_ref().map(|repo| repo.id), Some(1));
+    assert_eq!(candidates[1].base.sha, base);
+    assert!(list().await.is_err());
+    let error = list().await.err().context("Malformed candidates were accepted")?;
+    assert!(!format!("{error:#}").contains(marker));
+    assert!(list().await?.is_empty());
+    let args = fs::read_to_string(fixture.path().join("1.args"))?;
+    assert!(args.contains("--method\nGET\n"));
+    assert!(args.ends_with(concat!(
+      "--paginate\n--slurp\nrepos/example/repo/pulls?state=all",
+      "&head=example%3Aworker%2Ffix%26literal%3Dvalue%25&per_page=100\n"
+    )));
+    Ok(())
+  }
+
+  #[test]
+  fn validates_pull_text_before_any_request() {
+    assert!(validate_pull_text("Valid title", "").is_ok());
+    assert!(validate_pull_text(" ", "body").is_err());
+    assert!(validate_pull_text("Unsafe\u{2028}title", "body").is_err());
+    assert!(validate_pull_text("Title", "Body\0").is_err());
+    assert!(validate_pull_text(&"x".repeat(MAX_PULL_TITLE_BYTES + 1), "").is_err());
+    assert!(validate_pull_text("Title", &"x".repeat(MAX_PULL_BODY_BYTES + 1)).is_err());
   }
 
   #[cfg(unix)]
