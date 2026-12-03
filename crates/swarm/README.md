@@ -1,7 +1,7 @@
 # Tokn Swarm
 
-`tokn-swarm` is an experimental CLI for a team that shares a project brief and
-task board and runs its own local Grok Build sessions through `tokn-session`.
+`tokn-swarm` is an experimental CLI for sharing a live project and running
+local agent jobs through `tokn-session`.
 
 Build both commands and put them on `PATH`, or pass `--tokn-session` with the
 path to the required session binary.
@@ -11,7 +11,7 @@ cargo build -p tokn-swarm -p tokn-session-cli
 export PATH="$PWD/target/debug:$PATH"
 ```
 
-Grok Build needs to be available to Tokn on the machine running the task.
+The original batch workflow requires Grok Build on the machine running the task.
 Use `tokn-session tools` to check executable discovery or pass
 `--grok-executor` with the launcher on your machine. Grok handles sign-in and
 model requests through its existing configuration. The worker uses Tokn's
@@ -28,6 +28,47 @@ tokn-swarm add review --assignee alex --prompt 'Identify edge cases in the propo
 git add .swarm
 git commit -m 'docs: share the calendar export brief'
 ```
+
+### Share a live project
+
+Initialize the live project from the board on the host, then leave the service
+running in its own terminal. The import seeds the live brief and tasks once.
+Subsequent live updates are stored on the host and take effect without Git.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex init --owner alex
+tokn-swarm project serve
+```
+
+From another terminal, create an invitation and give the invitation directory
+to the intended teammate through a trusted channel. The directory contains a
+single-use credential that expires after one day and the host's certificate.
+Keep the directory and both client profiles outside Git.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex invite river --out ~/.tokn/swarm/invites/river
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river join --invite ~/.tokn/swarm/invites/river
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river watch
+```
+
+Each client identifies itself with its profile. Watch shows the current shared
+brief, members, tasks and handoffs, then any newer project snapshot. Save its
+revision and use `watch --after <revision>` to reconnect. A task edit can take
+`--at <revision>` to require the revision the teammate inspected. Add `--json`
+to stream one project snapshot per line.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex add review-ci --assignee river --prompt 'Review the CI evidence.'
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river handoff review-ci --to alex --note 'The checks cover the proposed commit.'
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex revoke river
+```
+
+The host binds only to IPv4 loopback. All clients on a nondefault port must
+use the same `project --port <port>`. Profiles pin this host's certificate
+and stay usable when the service restarts with the same project state. Revocation
+also ends the member's live watches. Project credentials grant the shared board
+actions above. The job controls and PR inspection below still run on the
+operator's machine using local Tokn and GitHub authorization.
 
 ### Dispatch through the Tokn daemon
 
@@ -145,14 +186,13 @@ Edit `brief.md` inside the board to update the context future workers receive.
 Use `--workspace <directory>` for a board outside the default `.swarm` directory.
 Use `--json` for structured command output.
 
-## Shared and local data
+## Data in the Git board and local runs
 
-The project ID, brief, task prompts, assignments, and handoff and completion notes belong to
-the shared board. Review them before committing. Git provides synchronization
-and access control. If teammates update the same task in separate checkouts,
-resolve the resulting Git conflict before running the task. Teammate names are
-labels supplied by the caller. The experiment trusts the people and files in the
-shared board.
+The Git board contains the project ID, brief, task prompts, assignments, and
+handoff and completion notes. Review them before committing. Git provides
+synchronization and access control for this workflow. If teammates update the
+same task in separate checkouts, resolve the resulting Git conflict before
+running the task. In Git board commands, the caller supplies the teammate label.
 
 Native session IDs, working directories and captured results are stored locally
 under `~/.tokn/swarm` by default, keyed by project and teammate. `--state-dir`

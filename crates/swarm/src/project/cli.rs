@@ -1,0 +1,362 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
+use tokn_session_storage::{acquire_private_lock, read_private_json, update_private_json};
+use uuid::Uuid;
+
+use crate::board::{Board, validate_slug};
+use crate::runs::absolute_destination;
+use crate::{print_json, print_json_line, print_line};
+
+use super::transport::{Client, serve};
+use super::{Change, Command, Credential, ProjectSnapshot, Reply, Store};
+
+const DEFAULT_PORT: u16 = 7668;
+const MAX_PROFILE_BYTES: u64 = 12 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HostIdentity {
+  certificate_der: Vec<u8>,
+  private_key_der: Vec<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+  credential: Credential,
+  certificate_der: Vec<u8>,
+}
+
+#[derive(Args)]
+pub(crate) struct ProjectArgs {
+  /// Loopback port of the Swarm project host.
+  #[arg(long, global = true, default_value_t = DEFAULT_PORT)]
+  port: u16,
+  /// Dedicated private directory holding this client's project credential.
+  #[arg(long, global = true)]
+  profile: Option<PathBuf>,
+  #[command(subcommand)]
+  command: ProjectCommand,
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+  /// Import the Git board into a live project and create the owner profile.
+  Init {
+    #[arg(long)]
+    owner: String,
+  },
+  /// Serve the live project from this host until stopped.
+  Serve,
+  /// Issue a single-use invitation in a dedicated private directory.
+  Invite {
+    name: String,
+    #[arg(long)]
+    out: PathBuf,
+  },
+  /// Redeem an invitation into this client's own project profile.
+  Join {
+    #[arg(long)]
+    invite: PathBuf,
+  },
+  /// Cancel a pending invitation or revoke a teammate's access.
+  Revoke { name: String },
+  /// Show the project brief, members, and tasks at the current revision.
+  Status,
+  /// Follow shared project updates. Use --after to continue after a disconnect.
+  Watch {
+    #[arg(long)]
+    after: Option<u64>,
+  },
+  /// Create a shared task and assign it to a project member.
+  Add {
+    task: String,
+    #[arg(long)]
+    assignee: String,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long)]
+    at: Option<u64>,
+  },
+  /// Hand a task and a shared note to another member.
+  Handoff {
+    task: String,
+    #[arg(long)]
+    to: String,
+    #[arg(long)]
+    note: String,
+    #[arg(long)]
+    at: Option<u64>,
+  },
+  /// Record a completed task with a shared note.
+  Complete {
+    task: String,
+    #[arg(long)]
+    note: String,
+    #[arg(long)]
+    at: Option<u64>,
+  },
+  /// Update the shared brief as the owner.
+  Brief {
+    #[arg(long)]
+    text: String,
+    #[arg(long)]
+    at: Option<u64>,
+  },
+}
+
+impl ProjectArgs {
+  pub(crate) async fn run(self, workspace: &Path, state_dir: Option<&Path>, json: bool) -> Result<()> {
+    let command = self.command;
+    if matches!(command, ProjectCommand::Init { .. } | ProjectCommand::Serve) {
+      let workspace = workspace
+        .canonicalize()
+        .context("Open the Git board with --workspace")?;
+      let board = Board::open(&workspace)?;
+      let state_dir = state_dir
+        .map(Path::to_path_buf)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".tokn/swarm")))
+        .context("Set --state-dir when your home directory is unavailable")?;
+      let directory = private_path(&state_dir.join("projects").join(board.project_id().to_string()))?;
+      ensure!(
+        !directory.starts_with(&workspace),
+        "Project state must be outside the shared board"
+      );
+      let store = Store::new(directory.join("state.json"));
+      let host_identity = directory.join("host-identity.json");
+      match command {
+        ProjectCommand::Init { owner } => {
+          validate_slug(&owner).context("Invalid project owner name")?;
+          let profile = profile_path(self.profile.as_deref())?;
+          ensure!(
+            !profile.starts_with(&workspace),
+            "Project profile must be outside the shared board"
+          );
+          let identity = provision_host(&host_identity)?;
+          let profile = provision(&profile, board.project_id(), None, &identity.certificate_der)?;
+          store.init(&profile.credential, &owner, board.brief()?, board.tasks()?)?;
+          return if json {
+            print_json(&board.project_id())
+          } else {
+            print_line(format_args!("Initialized live project {}", board.project_id()))
+          };
+        }
+        ProjectCommand::Serve => {
+          let _lease = acquire_private_lock(&directory.join("serve.lock")).map_err(anyhow::Error::msg)?;
+          store.read()?;
+          let identity: HostIdentity = read_private_json(&host_identity, MAX_PROFILE_BYTES)
+            .map_err(anyhow::Error::msg)?
+            .context("The live project is missing its host identity")?;
+          return serve(store, self.port, identity.certificate_der, identity.private_key_der).await;
+        }
+        _ => unreachable!(),
+      }
+    }
+
+    let profile = profile_path(self.profile.as_deref())?;
+    if let ProjectCommand::Join { invite } = command {
+      let invitation = load(&invitation_path(&invite)?)?;
+      let client = Client::new(self.port, &invitation.certificate_der)?;
+      let profile = provision(
+        &profile,
+        invitation.credential.project_id,
+        Some(invitation.credential.member_id),
+        &invitation.certificate_der,
+      )?;
+      return send(
+        &client,
+        None,
+        Command::Join {
+          invitation: invitation.credential,
+          credential: profile.credential,
+        },
+        json,
+      )
+      .await;
+    }
+
+    let Profile {
+      credential,
+      certificate_der,
+    } = load(&profile)?;
+    let client = Client::new(self.port, &certificate_der)?;
+    let change = match command {
+      ProjectCommand::Invite { name, out } => {
+        validate_slug(&name).context("Invalid invited teammate name")?;
+        let invitation = provision(&invitation_path(&out)?, credential.project_id, None, &certificate_der)?;
+        return send(
+          &client,
+          Some(&credential),
+          Command::Invite {
+            name,
+            invitation: invitation.credential,
+          },
+          json,
+        )
+        .await;
+      }
+      ProjectCommand::Revoke { name } => {
+        return send(&client, Some(&credential), Command::Revoke { name }, json).await;
+      }
+      ProjectCommand::Status => {
+        let snapshot = snapshot(&client, &credential).await?;
+        return if json {
+          print_json(&snapshot)
+        } else {
+          display(&snapshot)
+        };
+      }
+      ProjectCommand::Watch { after } => {
+        return tokio::select! {
+          result = watch(&client, &credential, after, json) => result,
+          result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
+        };
+      }
+      ProjectCommand::Add {
+        task,
+        assignee,
+        prompt,
+        at,
+      } => (Change::Add { task, assignee, prompt }, at),
+      ProjectCommand::Handoff { task, to, note, at } => (Change::Handoff { task, to, note }, at),
+      ProjectCommand::Complete { task, note, at } => (Change::Complete { task, note }, at),
+      ProjectCommand::Brief { text, at } => (Change::SetBrief { brief: text }, at),
+      ProjectCommand::Init { .. } | ProjectCommand::Serve | ProjectCommand::Join { .. } => unreachable!(),
+    };
+    let (change, expected_revision) = change;
+    let expected_revision = match expected_revision {
+      Some(revision) => revision,
+      None => snapshot(&client, &credential).await?.revision,
+    };
+    send(
+      &client,
+      Some(&credential),
+      Command::Update {
+        expected_revision,
+        change,
+      },
+      json,
+    )
+    .await
+  }
+}
+
+fn private_path(path: &Path) -> Result<PathBuf> {
+  let path = absolute_destination(&std::env::current_dir()?.join(path))?;
+  ensure!(
+    !path
+      .ancestors()
+      .any(|ancestor| ancestor.join(".git").exists() || Board::open(ancestor).is_ok()),
+    "Swarm project state and profiles must be outside Git checkouts and shared boards"
+  );
+  Ok(path)
+}
+
+fn profile_path(profile: Option<&Path>) -> Result<PathBuf> {
+  let directory = profile.context("Choose a private directory with --profile")?;
+  Ok(private_path(&directory.join(".tokn-swarm-profile"))?.join("credential.json"))
+}
+
+fn invitation_path(directory: &Path) -> Result<PathBuf> {
+  Ok(private_path(&directory.join(".tokn-swarm-invite"))?.join("invitation.json"))
+}
+
+fn load(path: &Path) -> Result<Profile> {
+  let profile: Profile = read_private_json(path, MAX_PROFILE_BYTES)
+    .map_err(anyhow::Error::msg)?
+    .context("No credential is saved in the supplied directory")?;
+  ensure!(profile.credential.valid(), "Invalid project credential");
+  Ok(profile)
+}
+
+fn provision_host(path: &Path) -> Result<HostIdentity> {
+  update_private_json(path, MAX_PROFILE_BYTES, |existing| {
+    if let Some(identity) = existing {
+      return Ok(identity);
+    }
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).map_err(|error| error.to_string())?;
+    Ok(HostIdentity {
+      certificate_der: identity.cert.der().to_vec(),
+      private_key_der: identity.key_pair.serialize_der(),
+    })
+  })
+  .map_err(anyhow::Error::msg)
+}
+
+fn provision(path: &Path, project_id: Uuid, member_id: Option<Uuid>, certificate_der: &[u8]) -> Result<Profile> {
+  update_private_json(path, MAX_PROFILE_BYTES, |existing: Option<Profile>| {
+    if let Some(profile) = existing {
+      if profile.credential.valid()
+        && profile.credential.project_id == project_id
+        && member_id.is_none_or(|id| id == profile.credential.member_id)
+        && profile.certificate_der == certificate_der
+      {
+        return Ok(profile);
+      }
+      return Err("The destination already belongs to a different project or teammate".into());
+    }
+    Ok(Profile {
+      credential: Credential::generate(project_id, member_id.unwrap_or_else(Uuid::new_v4)),
+      certificate_der: certificate_der.to_vec(),
+    })
+  })
+  .map_err(anyhow::Error::msg)
+}
+
+async fn send(client: &Client, credential: Option<&Credential>, command: Command, json: bool) -> Result<()> {
+  match client.command(credential, command).await? {
+    Reply::Updated if json => print_json(&Reply::Updated),
+    Reply::Updated => print_line(format_args!("Project updated")),
+    _ => bail!("Unexpected response from the Swarm project host"),
+  }
+}
+
+async fn snapshot(client: &Client, credential: &Credential) -> Result<ProjectSnapshot> {
+  match client.command(Some(credential), Command::Snapshot).await? {
+    Reply::Snapshot(snapshot) => Ok(snapshot),
+    _ => bail!("Unexpected response from the Swarm project host"),
+  }
+}
+
+async fn watch(client: &Client, credential: &Credential, after: Option<u64>, json: bool) -> Result<()> {
+  let emit = |snapshot: &ProjectSnapshot| {
+    if json {
+      print_json_line(snapshot)
+    } else {
+      display(snapshot)
+    }
+  };
+  let mut revision = match after {
+    Some(revision) => revision,
+    None => {
+      let snapshot = snapshot(client, credential).await?;
+      emit(&snapshot)?;
+      snapshot.revision
+    }
+  };
+  loop {
+    if let Some(snapshot) = client.watch(credential, revision).await? {
+      emit(&snapshot)?;
+      revision = snapshot.revision;
+    }
+  }
+}
+
+fn display(snapshot: &ProjectSnapshot) -> Result<()> {
+  print_line(format_args!(
+    "Project {}  revision {}",
+    snapshot.project_id, snapshot.revision
+  ))?;
+  print_line(format_args!("{}", crate::terminal_text(&snapshot.brief)))?;
+  for member in &snapshot.members {
+    let role = if member.owner { "owner" } else { "teammate" };
+    print_line(format_args!("{}  {role}", member.name))?;
+  }
+  for task in &snapshot.tasks {
+    crate::print_task(task, false)?;
+  }
+  Ok(())
+}

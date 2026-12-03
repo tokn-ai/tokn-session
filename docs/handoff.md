@@ -12,8 +12,12 @@ continue the exact native sessions. See the [Swarm experiment](../crates/swarm/R
 Swarm also previews Git worktrees and bases, dispatches through the local Tokn
 daemon, and recovers exact receipts and session control status across CLI
 invocations. The local dispatch record links the task to the Git target and
-daemon request before launch. Teammate authorization, a shared live project,
-and review workflow actions are subsequent milestones.
+daemon request before launch. A loopback project service imports the Git board
+and keeps a live brief, member roster, tasks and handoffs. Teammates redeem
+one-use invitations into distinct profiles pinned to the project host.
+Project watches reconnect by revision and recheck membership on every update.
+Private coordinator sessions, shared job controls and review workflow actions
+are subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.
