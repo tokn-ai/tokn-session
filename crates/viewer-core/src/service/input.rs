@@ -18,6 +18,34 @@ pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
 }
 
 impl ViewerService {
+  /// The authenticated native daemon can inspect an existing input receipt
+  /// without running discovery, activation or message delivery.
+  pub fn get_session_input_receipt(
+    &self,
+    mut request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.check_managed_workspace()?;
+    if input::validate_request(&mut request).is_ok()
+      && let Ok(locator) = decode_session_key(&request.session_key)
+      && let Some(receipt) = self.input_broker.retained_message_receipt(
+        &InputTarget {
+          provider: locator.provider,
+          session_id: locator.session_id,
+          session_file: locator.source_path,
+        },
+        &request,
+      )
+    {
+      return Ok(receipt);
+    }
+    Ok(SubmitSessionInputResponse {
+      model_result: None,
+      request_id: request.request_id,
+      status: InputDeliveryStatus::Unknown,
+      message: "The daemon has no retained receipt for this exact input".into(),
+    })
+  }
+
   pub async fn get_session_input_status(
     &self,
     request: SessionInputStatusRequest,
@@ -582,6 +610,64 @@ mod tests {
       })
       .await;
     assert_eq!(result.status, InputDeliveryStatus::Unknown);
+  }
+
+  #[tokio::test]
+  async fn session_input_receipt_requires_the_exact_retained_message_without_a_history_file() {
+    use crate::model::SessionLocator;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("index.sqlite");
+    let service = ViewerService::native_daemon(&path, None).unwrap();
+    let locator = SessionLocator {
+      version: 1,
+      provider: ViewerProvider::Grok,
+      session_id: "worker".into(),
+      source_path: root.path().join("missing-history.jsonl"),
+    };
+    let request = SubmitSessionInputRequest {
+      session_key: crate::model::encode_session_key(&locator).unwrap(),
+      request_id: uuid::Uuid::new_v4().to_string(),
+      text: "Review this change.".into(),
+      delivery: Some(tokn_interaction_core::DeliveryMode::Prompt),
+      image_ids: Vec::new(),
+      model_selection: None,
+    };
+    assert_eq!(
+      service.get_session_input_receipt(request.clone()).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
+    let target = InputTarget {
+      provider: locator.provider,
+      session_id: locator.session_id,
+      session_file: locator.source_path,
+    };
+    let accepted = service
+      .input_broker
+      .submit_custom(&target, request.clone(), async { Ok(input::Admission::Accepted) })
+      .await;
+    assert_eq!(accepted.status, InputDeliveryStatus::Accepted);
+    assert_eq!(
+      service.get_session_input_receipt(request.clone()).unwrap().status,
+      InputDeliveryStatus::Accepted
+    );
+    let mut different = request.clone();
+    different.text.push_str(" Different message.");
+    assert_eq!(
+      service.get_session_input_receipt(different).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
+    let mut different = request.clone();
+    different.delivery = None;
+    assert_eq!(
+      service.get_session_input_receipt(different).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
+    let restarted = ViewerService::native_daemon(&path, None).unwrap();
+    assert_eq!(
+      restarted.get_session_input_receipt(request).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
   }
 
   #[tokio::test]

@@ -115,6 +115,13 @@ impl Runs {
       .map_err(anyhow::Error::msg)
   }
 
+  pub(crate) fn feedback_lock(&self, job: Uuid) -> Result<TaskLock> {
+    tokn_session_storage::try_acquire_private_lock(&self.0.join(format!("feedback-{job}.lock")))
+      .map_err(anyhow::Error::msg)?
+      .map(TaskLock)
+      .context("Another local action is delivering or reconciling this job's feedback")
+  }
+
   pub(crate) fn runner_id(&self) -> Result<Uuid> {
     use tokn_session_storage::{SessionPaths, read_private_json, update_private_json};
 
@@ -179,7 +186,7 @@ pub(crate) struct TaskRuns {
   _lock: TaskLock,
 }
 
-struct TaskLock(File);
+pub(crate) struct TaskLock(File);
 
 impl Drop for TaskLock {
   fn drop(&mut self) {

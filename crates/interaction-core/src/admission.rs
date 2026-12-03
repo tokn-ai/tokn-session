@@ -156,6 +156,27 @@ impl InputBroker {
     self.lookup_receipt(target, request, false)
   }
 
+  /// Read an exact retained message receipt without admitting a request or
+  /// treating an ID/fingerprint conflict as a delivery result.
+  pub fn retained_message_receipt(
+    &self,
+    target: &str,
+    request: &SubmitSessionInputRequest,
+  ) -> Option<SubmitSessionInputResponse> {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .receipts
+      .lookup(
+        &request.request_id,
+        &target.to_owned(),
+        &request_fingerprint(request, false),
+      )
+      .ok()
+      .flatten()
+  }
+
   pub fn control_receipt(
     &self,
     target: &str,

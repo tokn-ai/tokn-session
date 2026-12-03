@@ -1,15 +1,14 @@
-use std::fs::File;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, Stdio};
+use std::process::Command as Process;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use clap::Subcommand;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
-use tokn_session_storage::{read_private_json, try_acquire_private_lock, update_private_json};
+use tokio::time::sleep;
+use tokn_session_storage::{read_private_json, update_private_json};
 use uuid::Uuid;
 
 use crate::{print_json, print_line};
@@ -17,12 +16,12 @@ use crate::{print_json, print_line};
 use super::review_job::ReviewJobs;
 use super::reviews::SharedReviewLink;
 use super::transport::{Client, ProjectHttpError};
+use super::watch_process::{spawn_detached, try_lease, wait_for_lease};
 use super::{Credential, cli, unix_time};
 
 const MAX_STATE_BYTES: u64 = 8192;
 const START_WINDOW: Duration = Duration::from_secs(5);
 const EDIT_WINDOW: Duration = Duration::from_secs(2);
-const START_CHECK: Duration = Duration::from_millis(50);
 const STOP_CHECK: Duration = Duration::from_secs(1);
 const OPEN_INTERVAL: Duration = Duration::from_secs(30);
 const CLOSED_INTERVAL: Duration = Duration::from_secs(120);
@@ -131,15 +130,6 @@ struct StatusView {
 struct Files {
   directory: PathBuf,
   scope: Scope,
-}
-
-struct Lease(File);
-
-impl Drop for Lease {
-  fn drop(&mut self) {
-    // Release explicitly if a child briefly inherited the descriptor before exec.
-    let _ = self.0.unlock();
-  }
 }
 
 pub(super) async fn run(command: CiCommand, context: Context<'_>) -> Result<()> {
@@ -293,23 +283,6 @@ impl Files {
   }
 }
 
-fn try_lease(path: &Path) -> Result<Option<Lease>> {
-  try_acquire_private_lock(path)
-    .map(|lease| lease.map(Lease))
-    .map_err(anyhow::Error::msg)
-}
-
-async fn wait_for_lease(path: &Path, duration: Duration) -> Result<Lease> {
-  let deadline = Instant::now() + duration;
-  loop {
-    if let Some(lease) = try_lease(path)? {
-      return Ok(lease);
-    }
-    ensure!(Instant::now() < deadline, "The CI watch is busy; retry the command");
-    sleep(START_CHECK).await;
-  }
-}
-
 async fn start(files: &Files, reviews: &ReviewJobs<'_>, context: &Context<'_>) -> Result<StatusView> {
   let status = files.status()?;
   if status.status == Status::Watching {
@@ -343,35 +316,17 @@ async fn launch(files: &Files, context: &Context<'_>, generation: Uuid) -> Resul
     .args(["project", "--port", &context.port.to_string(), "--profile"])
     .arg(std::path::absolute(context.profile_dir)?)
     .args(["ci", "observe", &files.scope.job.to_string(), &generation.to_string()])
-    .current_dir(&files.directory)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-  tokn_session_daemon::configure_background_process(&mut command).map_err(anyhow::Error::msg)?;
-  let mut child = command.spawn().context("Could not start the local CI watch")?;
-  let result = wait_until_started(files, generation, &mut child).await;
-  std::thread::spawn(move || {
-    let _ = child.wait();
-  });
-  result
-}
-
-async fn wait_until_started(files: &Files, generation: Uuid, child: &mut Child) -> Result<()> {
-  let deadline = Instant::now() + START_WINDOW;
-  loop {
+    .current_dir(&files.directory);
+  spawn_detached(command, START_WINDOW, || {
     // A concurrent Stop or a terminal first sample can replace Starting.
-    if files
-      .read()?
-      .is_none_or(|binding| binding.generation != generation || binding.phase != Phase::Starting)
-    {
-      return Ok(());
-    }
-    if child.try_wait()?.is_some() {
-      bail!("The local CI watch exited before reporting readiness");
-    }
-    ensure!(Instant::now() < deadline, "The local CI watch did not report readiness");
-    sleep(START_CHECK).await;
-  }
+    Ok(
+      files
+        .read()?
+        .is_none_or(|binding| binding.generation != generation || binding.phase != Phase::Starting),
+    )
+  })
+  .await
+  .context("Could not start the local CI watch")
 }
 
 async fn observe(files: &Files, reviews: &ReviewJobs<'_>, generation: Uuid) -> Result<()> {

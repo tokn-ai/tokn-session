@@ -503,6 +503,65 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn input_receipt_lookup_is_available_only_on_the_authenticated_native_route() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = ViewerService::native_daemon(directory.path().join("index.sqlite"), None).unwrap();
+    let (events, _) = broadcast::channel(16);
+    let hosted = router(
+      service.clone(),
+      events.clone(),
+      Some("hosted-test-token".into()),
+      vec![],
+      CancellationToken::new(),
+    );
+    let local = daemon::router(
+      service,
+      events,
+      "native-test-token".into(),
+      CancellationToken::new(),
+      daemon::HostedEndpoint {
+        port: 1,
+        token: "hosted-test-token".into(),
+      },
+    );
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let make_request = |token: &str| {
+      Request::post("/api/v1/get_session_input_receipt")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+          json!({"request":{
+            "request_id":request_id, "session_key":"missing", "text":"Test exact lookup only"
+          }})
+          .to_string(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+      hosted
+        .oneshot(make_request("hosted-test-token"))
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+      local
+        .clone()
+        .oneshot(make_request("hosted-test-token"))
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::UNAUTHORIZED
+    );
+    let response = local.oneshot(make_request("native-test-token")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(receipt["request_id"], request_id);
+    assert_eq!(receipt["status"], "unknown");
+  }
+
+  #[tokio::test]
   async fn coordinator_creation_requires_the_authenticated_native_daemon_route() {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();

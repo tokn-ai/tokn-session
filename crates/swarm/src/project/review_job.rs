@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::forge::{Checks, GitHub, Pull, Repository, Review, ReviewEvent};
-use crate::managed::ActionStatus;
+use crate::managed::{ActionStatus, Delivery, FirstInputState, Managed, Receipt, SessionStatus};
 use crate::review::{self, ReviewLink, Snapshot};
 use crate::runs::Run;
 use crate::worktree;
@@ -14,7 +14,7 @@ use super::reviews::{
   SharedReviewLink,
 };
 use super::transport::{Client, ProjectHttpError};
-use super::{Command, Credential, Reply};
+use super::{Command, Credential, JobAdmission, Reply, cli};
 
 #[derive(Serialize)]
 pub(super) struct Detail {
@@ -33,6 +33,55 @@ pub(super) enum PrIntegration {
   Unverified,
   Merged(String),
 }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FeedbackRoute {
+  pub(super) job: Uuid,
+  pub(super) reviewer: Uuid,
+  pub(super) epoch: u64,
+  pub(super) base_sha: String,
+  pub(super) head_sha: String,
+  pub(super) link: SharedReviewLink,
+  project: Uuid,
+  owner: Uuid,
+  runner: Uuid,
+  task: String,
+  handoffs: usize,
+  daemon_request: Uuid,
+  session_digest: String,
+  target: worktree::WorktreeTarget,
+  remote: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum AutoGate {
+  Claim,
+  Submit,
+  Outcome(DeliveryOutcome),
+}
+
+#[derive(Debug)]
+pub(super) struct RouteChanged(&'static str);
+
+impl std::fmt::Display for RouteChanged {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.0)
+  }
+}
+
+impl std::error::Error for RouteChanged {}
+
+#[derive(Debug)]
+pub(super) struct RouteWaiting(&'static str);
+
+impl std::fmt::Display for RouteWaiting {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.0)
+  }
+}
+
+impl std::error::Error for RouteWaiting {}
 
 pub(super) struct ReviewJobs<'a> {
   client: &'a Client,
@@ -135,6 +184,7 @@ impl<'a> ReviewJobs<'a> {
     expected_head: &str,
     note: String,
     id: Uuid,
+    route_to_worker: bool,
   ) -> Result<FeedbackView> {
     let view = self.current(job).await?;
     let evidence = selected(&view, expected_base, expected_head)?;
@@ -148,12 +198,14 @@ impl<'a> ReviewJobs<'a> {
           base_sha: evidence.base_sha.clone(),
           head_sha: evidence.head_sha.clone(),
           note,
+          route_to_worker,
         },
       })
       .await
   }
 
   pub(super) async fn deliver(&self, local: &LocalJobs<'_>, job: Uuid, id: Uuid, remote: &str) -> Result<FeedbackView> {
+    let _lease = local.runs.feedback_lock(job)?;
     let view = self.current(job).await?;
     let feedback = find_feedback(&view, id)?;
     ensure!(
@@ -177,6 +229,7 @@ impl<'a> ReviewJobs<'a> {
         id,
         expected_revision: feedback.revision,
         action_id,
+        automatic_reviewer: None,
       })
       .await?;
     ensure!(
@@ -202,10 +255,7 @@ impl<'a> ReviewJobs<'a> {
       self.finish(job, &claimed, action_id, DeliveryOutcome::NotSent).await?;
       return Err(error);
     }
-    let prompt = format!(
-      "Teammate feedback on PR #{} at commit {}\n\n{}",
-      view.link.number, claimed.head_sha, claimed.note
-    );
+    let prompt = feedback_prompt(&view.link, &claimed);
     let outcome = match daemon.send(&receipt, action_id, &prompt, None).await {
       Ok(result) if result.status == ActionStatus::Accepted => DeliveryOutcome::Delivered,
       Ok(result) if result.status == ActionStatus::NotSent => DeliveryOutcome::NotSent,
@@ -215,6 +265,289 @@ impl<'a> ReviewJobs<'a> {
       .finish(job, &claimed, action_id, outcome)
       .await
       .context("Inspect the feedback claim and native session before attempting delivery again")
+  }
+
+  pub(super) async fn pin_feedback_route(
+    &self,
+    local: &LocalJobs<'_>,
+    job: Uuid,
+    reviewer: Uuid,
+    epoch: u64,
+    base: &str,
+    head: &str,
+    remote: &str,
+  ) -> Result<FeedbackRoute> {
+    let (admission, run) = local.load(job).await?;
+    let (project, owner) = local.profile_ids();
+    let handoffs = self.verify_route_members(&admission, reviewer, None).await?;
+    let review = self.current(job).await?;
+    let evidence = selected(&review, base, head)?;
+    require_route(review.epoch == epoch, "The review epoch changed")?;
+    verify_selected(&forge_link(&review.link), evidence).await?;
+    let binding = run
+      .managed
+      .as_ref()
+      .context("The worker has no managed dispatch binding")?;
+    let target = feedback_checkout(&binding.target, &review.link, base, head, remote)?;
+    let (_, receipt) = feedback_daemon(&run).await?;
+    require_route(
+      receipt.provider == "grok" && receipt.creation_input_state == Some(FirstInputState::Accepted),
+      "An established Grok worker is required",
+    )?;
+    let session_digest = feedback_session_digest(&receipt)?;
+    Ok(FeedbackRoute {
+      job,
+      reviewer,
+      epoch,
+      base_sha: base.into(),
+      head_sha: head.into(),
+      link: review.link,
+      project,
+      owner,
+      runner: admission.runner_id,
+      task: admission.job.task,
+      handoffs,
+      daemon_request: binding.daemon_request_id,
+      session_digest,
+      target,
+      remote: remote.into(),
+    })
+  }
+
+  pub(super) async fn observe_feedback_route(
+    &self,
+    local: &LocalJobs<'_>,
+    route: &FeedbackRoute,
+  ) -> Result<ProjectReview> {
+    let (review, _, _) = self.ready_feedback_route(local, route, false).await?;
+    Ok(review)
+  }
+
+  pub(super) async fn deliver_auto(
+    &self,
+    local: &LocalJobs<'_>,
+    route: &FeedbackRoute,
+    id: Uuid,
+    action_id: Uuid,
+    mut gate: impl FnMut(AutoGate) -> Result<()>,
+  ) -> Result<FeedbackView> {
+    let _lease = local.runs.feedback_lock(route.job)?;
+    let (view, _, _) = self.ready_feedback_route(local, route, true).await?;
+    let feedback = route.feedback(&view, id)?;
+    ensure!(
+      feedback.delivery == FeedbackDelivery::Pending,
+      "Feedback is already being handled"
+    );
+    gate(AutoGate::Claim)?;
+    let claimed = self
+      .command_feedback(Command::ClaimFeedback {
+        job: route.job,
+        id,
+        expected_revision: feedback.revision,
+        action_id,
+        automatic_reviewer: Some(route.reviewer),
+      })
+      .await?;
+    let expected = FeedbackView {
+      revision: feedback.revision + 1,
+      delivery: FeedbackDelivery::Claimed { action_id },
+      ..feedback.clone()
+    };
+    ensure!(
+      claimed == expected,
+      "The project host returned a different feedback claim"
+    );
+
+    let ready = async {
+      let (view, daemon, receipt) = self.ready_feedback_route(local, route, true).await?;
+      ensure!(
+        route.feedback(&view, id)? == &claimed,
+        "The feedback claim changed before routing"
+      );
+      gate(AutoGate::Submit)?;
+      Ok((daemon, receipt))
+    }
+    .await;
+    let (daemon, receipt) = match ready {
+      Ok(ready) => ready,
+      Err(error) => {
+        self
+          .finish_auto(route, &claimed, action_id, DeliveryOutcome::NotSent, &mut gate)
+          .await?;
+        return Err(error);
+      }
+    };
+    let prompt = feedback_prompt(&route.link, &claimed);
+    let outcome = match daemon.send(&receipt, action_id, &prompt, Some(Delivery::Prompt)).await {
+      Ok(result) => action_outcome(result.status).unwrap_or(DeliveryOutcome::Uncertain),
+      Err(_) => DeliveryOutcome::Uncertain,
+    };
+    self.finish_auto(route, &claimed, action_id, outcome, &mut gate).await
+  }
+
+  pub(super) async fn recover_auto(
+    &self,
+    local: &LocalJobs<'_>,
+    route: &FeedbackRoute,
+    id: Uuid,
+    action_id: Uuid,
+    known_outcome: Option<DeliveryOutcome>,
+  ) -> Result<FeedbackView> {
+    let _lease = local.runs.feedback_lock(route.job)?;
+    let (_, run) = self.feedback_route_run(local, route).await?;
+    // Settlement can refer to the pinned historical epoch after a checkout,
+    // assignment or review change. None of those states permits another send.
+    let view = self.current(route.job).await?;
+    let feedback = route.feedback(&view, id)?;
+    match feedback.delivery {
+      FeedbackDelivery::Claimed { action_id: current } | FeedbackDelivery::Uncertain { action_id: current }
+        if current == action_id => {}
+      _ => return Ok(feedback.clone()),
+    }
+    if let Some(outcome @ (DeliveryOutcome::Delivered | DeliveryOutcome::NotSent)) = known_outcome {
+      return self.finish(route.job, feedback, action_id, outcome).await;
+    }
+    let retained = async {
+      let (daemon, receipt) = feedback_daemon(&run).await?;
+      route.verify_receipt(&receipt)?;
+      let prompt = feedback_prompt(&route.link, feedback);
+      let response = daemon
+        .input_receipt(&receipt, action_id, &prompt, Some(Delivery::Prompt))
+        .await?;
+      Ok::<_, anyhow::Error>(action_outcome(response.status))
+    }
+    .await;
+    let outcome = match retained {
+      Ok(retained) => retained.or(known_outcome),
+      Err(_) if known_outcome == Some(DeliveryOutcome::Uncertain) => known_outcome,
+      Err(error) => return Err(error),
+    };
+    if let Some(outcome) = outcome {
+      if feedback.delivery != (FeedbackDelivery::Uncertain { action_id }) || outcome != DeliveryOutcome::Uncertain {
+        return self.finish(route.job, feedback, action_id, outcome).await;
+      }
+    }
+    Ok(feedback.clone())
+  }
+
+  async fn finish_auto(
+    &self,
+    route: &FeedbackRoute,
+    feedback: &FeedbackView,
+    action_id: Uuid,
+    outcome: DeliveryOutcome,
+    gate: &mut impl FnMut(AutoGate) -> Result<()>,
+  ) -> Result<FeedbackView> {
+    let recorded = gate(AutoGate::Outcome(outcome));
+    let report = self.finish(route.job, feedback, action_id, outcome).await;
+    if report.is_err() {
+      recorded.context("Could not retain or report this feedback delivery outcome")?;
+    }
+    report
+  }
+
+  async fn feedback_route_run(&self, local: &LocalJobs<'_>, route: &FeedbackRoute) -> Result<(JobAdmission, Run)> {
+    require_route(
+      local.profile_ids() == (route.project, route.owner) && local.runs.runner_id()? == route.runner,
+      "The feedback route belongs to another project profile or runner",
+    )?;
+    let (admission, run) = local.load(route.job).await?;
+    let binding = run
+      .managed
+      .as_ref()
+      .context("The original managed worker is unavailable")?;
+    require_route(
+      admission.runner_id == route.runner
+        && admission.job.task == route.task
+        && admission.job.provider == "grok"
+        && binding.daemon_request_id == route.daemon_request
+        && binding.target.worktree == route.target.worktree
+        && binding.target.git_common_dir == route.target.git_common_dir
+        && binding.target.base_ref == route.target.base_ref,
+      "The original feedback worker or checkout binding changed",
+    )?;
+    Ok((admission, run))
+  }
+
+  async fn verify_route_members(
+    &self,
+    admission: &JobAdmission,
+    reviewer: Uuid,
+    expected_handoffs: Option<usize>,
+  ) -> Result<usize> {
+    let snapshot = cli::snapshot(self.client, self.credential).await?;
+    require_route(
+      snapshot.project_id == self.credential.project_id,
+      "The project identity changed",
+    )?;
+    let owner = snapshot.members.iter().find(|member| member.id == admission.job.owner);
+    require_route(
+      reviewer != admission.job.owner && snapshot.members.iter().any(|member| member.id == reviewer),
+      "The pinned reviewer is no longer an active teammate",
+    )?;
+    let task = snapshot
+      .tasks
+      .iter()
+      .find(|task| task.id == admission.job.task)
+      .filter(|task| {
+        !admission.task_closed && task.completion.is_none() && owner.is_some_and(|owner| task.assignee == owner.name)
+      })
+      .ok_or(RouteChanged(
+        "The task closed or is no longer assigned to its launching teammate",
+      ))?;
+    let handoffs = task.handoffs.len();
+    require_route(
+      expected_handoffs.is_none_or(|expected| expected == handoffs),
+      "The task was handed off after this route was armed",
+    )?;
+    Ok(handoffs)
+  }
+
+  async fn ready_feedback_route(
+    &self,
+    local: &LocalJobs<'_>,
+    route: &FeedbackRoute,
+    verify_forge: bool,
+  ) -> Result<(ProjectReview, Managed, Receipt)> {
+    let (admission, run) = self.feedback_route_run(local, route).await?;
+    self
+      .verify_route_members(&admission, route.reviewer, Some(route.handoffs))
+      .await?;
+    let mut view = self.current(route.job).await?;
+    route.verify_review(&view)?;
+    if verify_forge {
+      let pull = forge_link(&route.link).current().await?;
+      require_route(
+        pull.state == "open" && !pull.merged && pull.base.sha == route.base_sha && pull.head.sha == route.head_sha,
+        "The linked pull request moved or closed",
+      )?;
+    }
+    let (daemon, receipt) = feedback_daemon(&run).await?;
+    route.verify_receipt(&receipt)?;
+    let (live, attention) = tokio::try_join!(daemon.live(&receipt), daemon.attention(&receipt))?;
+    if receipt.status != SessionStatus::Idle
+      || !live.is_some_and(|state| state.available && state.is_running == Some(false))
+      || attention.unavailable_reason.is_some()
+      || !attention.interactions.is_empty()
+      || attention.pi_dialog.is_some()
+    {
+      return Err(RouteWaiting("Wait for the live Grok worker to be idle and free of pending input").into());
+    }
+    if verify_forge {
+      self
+        .verify_route_members(&admission, route.reviewer, Some(route.handoffs))
+        .await?;
+      view = self.current(route.job).await?;
+      route.verify_review(&view)?;
+    }
+    feedback_checkout(
+      &route.target,
+      &route.link,
+      &route.base_sha,
+      &route.head_sha,
+      &route.remote,
+    )?;
+    Ok((view, daemon, receipt))
   }
 
   pub(super) async fn submit(
@@ -240,6 +573,7 @@ impl<'a> ReviewJobs<'a> {
     action_id: Uuid,
     outcome: Reconciled,
   ) -> Result<FeedbackView> {
+    let _lease = local.runs.feedback_lock(job)?;
     local.load(job).await?;
     let view = self.current(job).await?;
     let feedback = find_feedback(&view, id)?;
@@ -373,6 +707,119 @@ impl<'a> ReviewJobs<'a> {
         }
       }
     }
+  }
+}
+
+impl FeedbackRoute {
+  fn verify_review(&self, review: &ProjectReview) -> Result<()> {
+    require_route(
+      self.link == review.link
+        && self.epoch == review.epoch
+        && review.evidence.as_ref().is_some_and(|evidence| {
+          evidence.open && !evidence.merged && evidence.base_sha == self.base_sha && evidence.head_sha == self.head_sha
+        }),
+      "The pinned review epoch or commit pair is no longer current",
+    )
+  }
+
+  fn verify_receipt(&self, receipt: &Receipt) -> Result<()> {
+    require_route(
+      receipt.request_id == self.daemon_request
+        && receipt.provider == "grok"
+        && receipt.creation_input_state == Some(FirstInputState::Accepted)
+        && feedback_session_digest(receipt)? == self.session_digest,
+      "The original native Grok worker receipt changed",
+    )
+  }
+
+  fn feedback<'a>(&self, view: &'a ProjectReview, id: Uuid) -> Result<&'a FeedbackView> {
+    let item = find_feedback(view, id)?;
+    require_route(
+      self.link == view.link
+        && item.route_to_worker
+        && item.author == self.reviewer
+        && item.epoch == self.epoch
+        && item.base_sha == self.base_sha
+        && item.head_sha == self.head_sha,
+      "The feedback does not match the approved reviewer and review epoch",
+    )?;
+    Ok(item)
+  }
+}
+
+fn require_route(matches: bool, message: &'static str) -> Result<()> {
+  if matches {
+    Ok(())
+  } else {
+    Err(RouteChanged(message).into())
+  }
+}
+
+fn feedback_checkout(
+  saved: &worktree::WorktreeTarget,
+  link: &SharedReviewLink,
+  base: &str,
+  head: &str,
+  remote: &str,
+) -> Result<worktree::WorktreeTarget> {
+  let current = worktree::inspect(&saved.worktree, &saved.base_ref)?;
+  require_route(
+    current.worktree == saved.worktree
+      && current.git_common_dir == saved.git_common_dir
+      && current.base_ref == saved.base_ref
+      && current.base_head == base
+      && current.branch.as_deref() == Some(&link.head_branch)
+      && current.head == head,
+    "The worker checkout or Git anchors changed from the approved review",
+  )?;
+  require_route(
+    worktree::github_remote(&current, remote)?.eq_ignore_ascii_case(&link.repository),
+    "The worker remote changed from the approved repository",
+  )?;
+  if current.dirty {
+    return Err(RouteWaiting("Wait for the original worker checkout to be clean").into());
+  }
+  Ok(current)
+}
+
+async fn feedback_daemon(run: &Run) -> Result<(Managed, Receipt)> {
+  let binding = run
+    .managed
+    .as_ref()
+    .context("The original managed worker is unavailable")?;
+  let daemon = Managed::existing()
+    .await?
+    .ok_or(RouteWaiting("The local Tokn daemon is unavailable"))?;
+  let receipt = crate::dispatch::current_receipt(&daemon, binding)
+    .await?
+    .ok_or(RouteWaiting("The daemon has no receipt for the original worker"))?;
+  if let Some(saved) = &binding.receipt {
+    crate::managed::verify_receipt(saved, &receipt)
+      .map_err(|_| RouteChanged("The original managed worker receipt changed"))?;
+  }
+  Ok((daemon, receipt))
+}
+
+fn feedback_session_digest(receipt: &Receipt) -> Result<String> {
+  let key = receipt
+    .session_key
+    .as_deref()
+    .ok_or(RouteWaiting("Wait for the daemon to verify the original Grok session"))?;
+  Ok(blake3::hash(key.as_bytes()).to_hex().to_string())
+}
+
+fn feedback_prompt(link: &SharedReviewLink, feedback: &FeedbackView) -> String {
+  format!(
+    "Teammate feedback on PR #{} at commit {}\n\n{}",
+    link.number, feedback.head_sha, feedback.note
+  )
+}
+
+fn action_outcome(status: ActionStatus) -> Option<DeliveryOutcome> {
+  match status {
+    ActionStatus::Accepted => Some(DeliveryOutcome::Delivered),
+    ActionStatus::NotSent => Some(DeliveryOutcome::NotSent),
+    ActionStatus::Pending | ActionStatus::Unknown => None,
   }
 }
 
@@ -528,6 +975,76 @@ mod tests {
       merged: false,
       merge_commit: None,
     }
+  }
+
+  #[test]
+  fn automatic_feedback_keeps_historical_claims_distinct_from_current_send_authority() -> Result<()> {
+    let base = evidence();
+    let link = SharedReviewLink {
+      repository_id: 1,
+      repository: "example/repo".into(),
+      number: 42,
+      base_branch: "dev".into(),
+      head_branch: "work".into(),
+    };
+    let route = FeedbackRoute {
+      job: Uuid::new_v4(),
+      reviewer: Uuid::new_v4(),
+      epoch: 2,
+      base_sha: base.base_sha.clone(),
+      head_sha: base.head_sha.clone(),
+      link: link.clone(),
+      project: Uuid::new_v4(),
+      owner: Uuid::new_v4(),
+      runner: Uuid::new_v4(),
+      task: "work".into(),
+      handoffs: 0,
+      daemon_request: Uuid::new_v4(),
+      session_digest: "unused in review fence test".into(),
+      target: worktree::WorktreeTarget {
+        worktree: "/fixture/checkout".into(),
+        git_common_dir: "/fixture/checkout/.git".into(),
+        branch: Some("work".into()),
+        head: base.head_sha.clone(),
+        base_ref: "refs/heads/dev".into(),
+        base_head: base.base_sha.clone(),
+        dirty: false,
+      },
+      remote: "origin".into(),
+    };
+    let id = Uuid::new_v4();
+    let mut view = ProjectReview {
+      link,
+      epoch: route.epoch,
+      revision: 2,
+      evidence: Some(base),
+      feedback: vec![FeedbackView {
+        id,
+        author: route.reviewer,
+        epoch: route.epoch,
+        base_sha: route.base_sha.clone(),
+        head_sha: route.head_sha.clone(),
+        revision: 2,
+        note: "Check the edge case.".into(),
+        route_to_worker: true,
+        delivery: FeedbackDelivery::Claimed {
+          action_id: Uuid::new_v4(),
+        },
+      }],
+    };
+    route.verify_review(&view)?;
+    route.feedback(&view, id)?;
+    view.epoch += 2; // The same commits can return after a different review epoch.
+    assert!(route.verify_review(&view).unwrap_err().is::<RouteChanged>());
+    route.feedback(&view, id)?; // Historical settlement still addresses that exact note.
+    view.feedback[0].route_to_worker = false;
+    assert!(route.feedback(&view, id).unwrap_err().is::<RouteChanged>());
+    view.feedback[0].route_to_worker = true;
+    view.feedback[0].author = Uuid::new_v4();
+    assert!(route.feedback(&view, id).unwrap_err().is::<RouteChanged>());
+    assert_eq!(action_outcome(ActionStatus::Pending), None);
+    assert_eq!(action_outcome(ActionStatus::Unknown), None);
+    Ok(())
   }
 
   #[test]
