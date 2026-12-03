@@ -1,11 +1,13 @@
 //! Per-user local host. The owning process holds the endpoint and runtime leases
 //! across client disconnects and releases them after native shutdown completes.
 mod client;
+mod events;
 pub mod review;
 #[cfg(windows)]
 mod windows;
 
 pub use client::{DaemonClient, HostedClient, discover, discover_in, ensure, ensure_with_executable, stop};
+pub use events::{DaemonEvent, DaemonEvents};
 pub use tokn_session_relay::stdio::run_if_requested as run_relay_child_if_requested;
 
 use axum::{Router, extract::Path, http::StatusCode, routing::get};

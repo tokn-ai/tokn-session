@@ -1,4 +1,4 @@
-use super::{random_secret, readiness_proof};
+use super::{DaemonEvents, random_secret, readiness_proof};
 use axum::{
   body::Body,
   http::{Method, Request, StatusCode, header},
@@ -175,6 +175,11 @@ impl DaemonClient {
       return Err(format!("Could not open daemon events ({})", response.status()));
     }
     Ok(response)
+  }
+
+  /// Open a stream of decoded, bounded private daemon events.
+  pub async fn event_stream(&self) -> Result<DaemonEvents, String> {
+    self.events().await.map(DaemonEvents::new)
   }
 }
 
