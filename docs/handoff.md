@@ -33,7 +33,9 @@ session. Typed peer requests and results have participant-only views and
 separate revisions. Each member can import a selected peer message into their
 original coordinator with a local delivery record. The project attention view
 groups worker input, job interruptions, failed checks, reviews and incoming
-peer requests. Scoped coordinator tool access for delegation and the full
+peer requests. The launching runner can inspect the exact worktree for a job
+and assess cleanup eligibility from live worker state, Git registration and
+base ancestry. Scoped coordinator tool access for delegation and the full
 two-person acceptance run remain subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's

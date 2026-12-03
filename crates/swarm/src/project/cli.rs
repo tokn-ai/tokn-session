@@ -105,6 +105,8 @@ enum ProjectCommand {
     #[arg(long)]
     local: bool,
   },
+  /// Check the exact local job worktree and whether its work is integrated.
+  Worktree { job: Uuid },
   /// Reconnect this client's project observer and publish job status.
   Observe { job: Uuid },
   /// Send a follow-up from the worker's own client.
@@ -397,6 +399,9 @@ impl ProjectArgs {
           display_review_summary(review)?;
         }
         return Ok(());
+      }
+      ProjectCommand::Worktree { job } => {
+        return super::worktree_job::inspect(&local_jobs()?, &reviews, job, json).await;
       }
       ProjectCommand::Observe { job } => {
         let local = local_jobs()?;

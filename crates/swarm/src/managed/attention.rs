@@ -279,7 +279,7 @@ impl Managed {
   }
 }
 
-fn verify_receipt(expected: &Receipt, current: &Receipt) -> Result<()> {
+pub(crate) fn verify_receipt(expected: &Receipt, current: &Receipt) -> Result<()> {
   ensure!(
     current.request_id == expected.request_id
       && current.project_id == expected.project_id
