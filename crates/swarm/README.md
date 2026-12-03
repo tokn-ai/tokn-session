@@ -43,7 +43,8 @@ Docker mounts the cache read-only and builds with networking disabled.
 Three disposable containers run the owner, reviewer and observer over isolated
 loopback, with distinct profiles and daemons. A scripted model drives real
 Grok processes. A synthetic GitHub API gets its diffs and CI results from a
-real bare Git remote in the fixture. The run exercises parallel workers, private
+real bare Git remote in the fixture. The run exercises exact worktree preparation
+and retry, parallel workers, private
 peer replies, host and daemon recovery, routed reviewer feedback, exact Git
 publication and replay, simulated squash merge, and worktree cleanup eligibility.
 Evidence is written to the reported directory under `target/swarm-docker`.
@@ -232,6 +233,35 @@ the task's retained activity, the response reports a `history_gap` and an
 `available_after` revision. Existing projects start recording after upgrade.
 Native session IDs, local checkout paths and message content stay in their
 existing private or explicitly shared views.
+
+### Prepare a worktree for an assigned task
+
+Preview a new linked Git worktree from an existing checkout on the assigned
+teammate's machine. Choose the destination, new branch, and a base ref available
+in the source repository. Preview shows `origin` when configured. Use `--remote`
+to select another configured remote. A repository without remotes can use a local
+base branch.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex prepare-worktree examples \
+  --from ../project --destination ../export-examples --base origin/dev \
+  --branch export-examples --preview
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex prepare-worktree examples \
+  --from ../project --destination ../export-examples --base origin/dev \
+  --branch export-examples --at "$board_revision" --request-id "$prepare_request_id" \
+  --expect-target "$target_fingerprint"
+```
+
+Copy the board revision, request ID, and fingerprint from the preview. In JSON
+they appear as `board_revision`, `request_id`, and `target_fingerprint`. The
+confirmation checks the current assignment, board revision, and Git selection
+against the preview. A confirmed request returns a local receipt with the
+prepared checkout and branch. Retry the same confirmation to recover that
+receipt.
+
+Preparation reads the existing local refs and keeps the new branch, checkout,
+and receipt on the teammate's machine. To start a worker, use a dispatch
+preview with the prepared destination as `--cwd`.
 
 ### Dispatch from the live project
 

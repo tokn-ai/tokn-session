@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
 
@@ -19,13 +19,29 @@ pub(crate) enum CleanupObstruction {
   Submodule,
 }
 
-pub(crate) fn registration(target: &WorktreeTarget) -> Result<Registration> {
-  let primary = git_directory(&target.worktree, "--absolute-git-dir")? == target.git_common_dir;
-  let output = git_success(&target.worktree, &["worktree", "list", "--porcelain", "-z"])?;
-  parse(&output, target, primary)
+#[derive(Default)]
+pub(super) struct Entry {
+  head: Option<String>,
+  branch: Option<String>,
+  detached: bool,
+  bare: bool,
+  pub(super) lock_reason: Option<Vec<u8>>,
+  pub(super) prunable: bool,
 }
 
-fn parse(output: &[u8], target: &WorktreeTarget, primary: bool) -> Result<Registration> {
+pub(crate) fn registration(target: &WorktreeTarget) -> Result<Registration> {
+  let primary = git_directory(&target.worktree, "--absolute-git-dir")? == target.git_common_dir;
+  find(&target.worktree, &target.worktree)?
+    .context("Git did not register the selected worktree")?
+    .classify(target, primary)
+}
+
+pub(super) fn find(directory: &Path, selected: &Path) -> Result<Option<Entry>> {
+  let output = git_success(directory, &["worktree", "list", "--porcelain", "-z"])?;
+  parse(&output, selected)
+}
+
+fn parse(output: &[u8], selected: &Path) -> Result<Option<Entry>> {
   ensure!(
     output.len() <= 4 * 1024 * 1024 && output.ends_with(b"\0\0"),
     "Invalid Git worktree status output"
@@ -39,51 +55,89 @@ fn parse(output: &[u8], target: &WorktreeTarget, primary: bool) -> Result<Regist
     let attributes: Vec<_> = fields.by_ref().take_while(|field| !field.is_empty()).collect();
     let Ok(path) = std::str::from_utf8(path) else { continue };
     let path = Path::new(path);
-    if path != target.worktree && path.canonicalize().ok().as_ref() != Some(&target.worktree) {
+    if !matches_destination(path, selected) {
       continue;
     }
     ensure!(registration.is_none(), "Git listed the selected worktree twice");
-    let (mut head, mut branch, mut detached) = (None, None, false);
-    let (mut locked, mut prunable) = (false, false);
+    let mut entry = Entry::default();
     for attribute in attributes {
       if let Some(value) = attribute.strip_prefix(b"HEAD ") {
+        let head = std::str::from_utf8(value)?;
+        validate_commit(head)?;
         ensure!(
-          head.replace(std::str::from_utf8(value)?).is_none(),
+          entry.head.replace(head.to_owned()).is_none(),
           "Duplicate Git worktree HEAD"
         );
       } else if let Some(value) = attribute.strip_prefix(b"branch ") {
         let name = std::str::from_utf8(value)?
           .strip_prefix(LOCAL_REFS)
           .context("Invalid Git worktree branch")?;
-        ensure!(branch.replace(name).is_none(), "Duplicate Git worktree branch");
+        ensure!(
+          entry.branch.replace(name.to_owned()).is_none(),
+          "Duplicate Git worktree branch"
+        );
       } else if attribute == b"detached" {
-        ensure!(!detached, "Duplicate Git worktree detach marker");
-        detached = true;
+        ensure!(!entry.detached, "Duplicate Git worktree detach marker");
+        entry.detached = true;
       } else if attribute == b"bare" {
-        anyhow::bail!("The selected worktree is bare");
-      } else if attribute == b"locked" || attribute.starts_with(b"locked ") {
-        locked = true;
+        entry.bare = true;
+      } else if let Some(reason) = lock_reason(attribute) {
+        ensure!(
+          entry.lock_reason.replace(reason.to_vec()).is_none(),
+          "Duplicate Git worktree lock marker"
+        );
       } else if attribute == b"prunable" || attribute.starts_with(b"prunable ") {
-        prunable = true;
+        entry.prunable = true;
       }
     }
-    let head = head.context("Git worktree HEAD is unavailable")?;
-    validate_commit(head)?;
+    registration = Some(entry);
+  }
+  Ok(registration)
+}
+
+fn matches_destination(path: &Path, selected: &Path) -> bool {
+  if path == selected {
+    return true;
+  }
+  match path.canonicalize() {
+    Ok(path) => path == selected,
+    // A still-registered but removed worktree may have been added through a
+    // different path to the same parent directory.
+    Err(error) if error.kind() == ErrorKind::NotFound => path
+      .parent()
+      .zip(path.file_name())
+      .and_then(|(parent, name)| parent.canonicalize().ok().map(|parent| parent.join(name)))
+      .is_some_and(|path| path == selected),
+    Err(_) => false,
+  }
+}
+
+fn lock_reason(attribute: &[u8]) -> Option<&[u8]> {
+  if attribute == b"locked" {
+    return Some(b"");
+  }
+  attribute.strip_prefix(b"locked ")
+}
+
+impl Entry {
+  pub(super) fn classify(&self, target: &WorktreeTarget, primary: bool) -> Result<Registration> {
+    ensure!(!self.bare, "The selected worktree is bare");
+    let head = self.head.as_deref().context("Git worktree HEAD is unavailable")?;
+    let branch = self.branch.as_deref();
     ensure!(
-      head == target.head && branch == target.branch.as_deref() && detached == branch.is_none(),
+      head == target.head && branch == target.branch.as_deref() && self.detached == branch.is_none(),
       "The selected worktree changed during registration inspection"
     );
-    registration = Some(if primary {
+    Ok(if primary {
       Registration::Primary
-    } else if locked {
+    } else if self.lock_reason.is_some() {
       Registration::Locked
-    } else if prunable {
+    } else if self.prunable {
       Registration::Prunable
     } else {
       Registration::Linked
-    });
+    })
   }
-  registration.context("Git did not register the selected worktree")
 }
 
 pub(crate) fn cleanup_obstruction(target: &WorktreeTarget) -> Result<Option<CleanupObstruction>> {
@@ -151,33 +205,28 @@ mod tests {
         target.head
       )
     };
-    assert_eq!(parse(record("").as_bytes(), &target, false)?, Registration::Linked);
-    assert_eq!(parse(record("").as_bytes(), &target, true)?, Registration::Primary);
+    let classify = |output: &str, primary| {
+      parse(output.as_bytes(), &target.worktree)?
+        .context("Missing registration")?
+        .classify(&target, primary)
+    };
+    assert_eq!(classify(&record(""), false)?, Registration::Linked);
+    assert_eq!(classify(&record(""), true)?, Registration::Primary);
     assert_eq!(
-      parse(record("locked quiescent\nvolume\0").as_bytes(), &target, false)?,
+      classify(&record("locked quiescent\nvolume\0"), false)?,
       Registration::Locked
     );
     assert_eq!(
-      parse(record("prunable stale\0").as_bytes(), &target, false)?,
-      Registration::Prunable
+      parse(record("locked exact marker\0").as_bytes(), &target.worktree)?
+        .context("Missing registration")?
+        .lock_reason
+        .as_deref(),
+      Some(b"exact marker".as_slice())
     );
-    assert!(
-      parse(
-        record("").replace("refs/heads/topic", "refs/heads/other").as_bytes(),
-        &target,
-        false
-      )
-      .is_err()
-    );
-    assert!(
-      parse(
-        record("").replace(&target.head, &target.base_head).as_bytes(),
-        &target,
-        false
-      )
-      .is_err()
-    );
-    assert!(parse(record("").repeat(2).as_bytes(), &target, false).is_err());
+    assert_eq!(classify(&record("prunable stale\0"), false)?, Registration::Prunable);
+    assert!(classify(&record("").replace("refs/heads/topic", "refs/heads/other"), false).is_err());
+    assert!(classify(&record("").replace(&target.head, &target.base_head), false).is_err());
+    assert!(parse(record("").repeat(2).as_bytes(), &target.worktree).is_err());
     Ok(())
   }
 

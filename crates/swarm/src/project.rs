@@ -9,6 +9,8 @@ mod jobs;
 mod local_job;
 mod peer_cli;
 mod peer_exchange;
+mod prepare;
+mod prepare_cli;
 mod publisher;
 mod review_job;
 mod reviews;
