@@ -77,6 +77,27 @@ their local loopback address and use their own profile and Tokn daemon.
 ssh -N -L 127.0.0.1:7668:127.0.0.1:7668 "$project_ssh_host"
 ```
 
+### Share a task artifact and record a decision
+
+Publish a short Markdown artifact by passing the exact text you want to share
+on standard input. Every project teammate can inspect the artifact and record
+an attributed decision. Project status and watch display artifact metadata and
+the latest decision. Use `show` to read the body and full decision history.
+
+```sh
+printf '%s\n' 'The sample export uses UTC timestamps.' |
+  tokn-swarm project --profile ~/.tokn/swarm/profiles/alex artifact publish examples --title 'Export format'
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river artifact list examples
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river artifact show "$artifact_id"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river artifact decide "$artifact_id" \
+  --at 1 --outcome accepted --reason 'Matches the calendar schema.'
+```
+
+Use the artifact ID and current revision printed by `artifact show`. An artifact
+body stays fixed after publication. Publish a new artifact for revised material
+and use a `superseded` decision on the old artifact to explain the change. Supply
+the same `--id` when retrying an exact publication or decision.
+
 ### Open a private coordinator conversation
 
 Each teammate starts a coordinator with their own local Tokn daemon. Swarm
@@ -100,7 +121,8 @@ findings through the project task and handoff commands.
 ### Let a Grok coordinator use Swarm tools
 
 Start a new Grok conversation with `--tools` to let it read shared project
-status, add planned tasks, and send or answer peer requests. The coordinator
+status, add planned tasks, and send or answer peer requests. It can see recent
+artifact summaries on a task and read a shared artifact by its exact ID. The coordinator
 can launch a worker after its teammate has approved that task's exact checkout
 and base. Each approval names a provider and pins a job ID. A retry recovers
 that job. Give parallel workers separate existing checkouts.

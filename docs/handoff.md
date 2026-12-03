@@ -16,6 +16,10 @@ daemon request before launch. A loopback project service imports the Git board
 and keeps a live brief, member roster, tasks and handoffs. Teammates redeem
 one-use invitations into distinct profiles pinned to the project host.
 Project watches reconnect by revision and recheck membership on every update.
+Teammates can publish task artifacts from explicitly selected Markdown, inspect
+their contents, and record attributed decisions against their exact revisions.
+Project watches include artifact titles and the latest decision. Exact reads
+include the fixed body and full decision history.
 Each teammate can start and continue a private coordinator through their
 client's Tokn daemon. The shared project provides the first brief and the
 native session stays with the client. Full managed snapshots, including
@@ -37,9 +41,10 @@ peer requests. The launching runner can inspect the exact worktree for a job
 and assess cleanup eligibility from live worker state, Git registration and
 base ancestry. Grok coordinators can opt into session-scoped Swarm tools over
 reverse ACP. They can plan shared tasks, exchange peer requests and replies,
-and launch workers using a teammate's exact local checkout approvals. Native
-tool permissions use the existing local controls. The two-person acceptance
-run with real GitHub CI and a shared artifact workflow remain subsequent milestones.
+and launch workers using a teammate's exact local checkout approvals. They can
+read the contents of a selected shared artifact by ID. Native tool permissions
+use the existing local controls. The two-person acceptance run with real GitHub
+CI remains a subsequent milestone.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.

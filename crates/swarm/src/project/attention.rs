@@ -376,6 +376,7 @@ mod tests {
       jobs,
       reviews,
       peer_pending: PeerPending::default(),
+      artifacts: Vec::new(),
     }
   }
 

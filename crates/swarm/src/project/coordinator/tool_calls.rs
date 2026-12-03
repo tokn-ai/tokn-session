@@ -7,6 +7,8 @@ use super::tool_broker::Broker;
 use crate::project::peer_exchange::{PeerOutcome, PeerRequestInput, PeerRequestKind, PeerResponseInput, PeerState};
 use crate::project::{Change, Command, Reply, cli, peer_cli, publisher, worker_grants};
 
+const MAX_TASK_ARTIFACT_SUMMARIES: usize = 8;
+
 pub(super) fn catalog() -> Value {
   let task = json!({"type": "string", "description": "Shared task ID"});
   let task_selection = json!({"task": task});
@@ -23,9 +25,16 @@ pub(super) fn catalog() -> Value {
     ),
     tool(
       "read_task",
-      "Read one shared task with its worker progress and PR summaries.",
+      "Read one shared task with its worker progress, PR summaries and recent artifact titles.",
       task_selection.clone(),
       &["task"],
+      true
+    ),
+    tool(
+      "read_artifact",
+      "Read one shared artifact and its decision history by exact artifact ID.",
+      json!({"id": uuid}),
+      &["id"],
       true
     ),
     tool(
@@ -102,6 +111,12 @@ struct TaskSelection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ArtifactSelection {
+  id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TaskDraft {
   task: String,
   assignee: String,
@@ -166,7 +181,25 @@ pub(super) async fn run(broker: &Broker, name: &str, args: Value) -> Result<Valu
         .iter()
         .filter(|review| jobs.iter().any(|job| job.id == review.job))
         .collect();
-      Ok(json!({"task": task, "jobs": jobs, "reviews": reviews}))
+      let mut artifacts: Vec<_> = project
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.task == task.id)
+        .collect();
+      let artifact_count = artifacts.len();
+      artifacts.truncate(MAX_TASK_ARTIFACT_SUMMARIES);
+      Ok(json!({
+        "task": task, "jobs": jobs, "reviews": reviews,
+        "artifacts": artifacts, "artifact_count": artifact_count
+      }))
+    }
+    "read_artifact" => {
+      let ArtifactSelection { id } = arguments(args)?;
+      match client.command(Some(credential), Command::Artifact { id }).await? {
+        Reply::Artifact(Some(artifact)) => Ok(json!(artifact)),
+        Reply::Artifact(None) => bail!("No shared artifact with that ID"),
+        _ => bail!("Project host returned an unexpected artifact response"),
+      }
     }
     "add_task" => {
       let draft: TaskDraft = arguments(args)?;
