@@ -7,6 +7,7 @@ use tokn_session_storage::{acquire_private_lock, read_private_json, update_priva
 use uuid::Uuid;
 
 use crate::board::{Board, validate_slug};
+use crate::forge::ReviewEvent;
 use crate::managed::{ActionStatus, Delivery};
 use crate::runs::absolute_destination;
 use crate::{print_json, print_json_line, print_line};
@@ -14,6 +15,8 @@ use crate::{print_json, print_json_line, print_line};
 use super::coordinator::{self, CoordinatorCommand};
 use super::local_job::{DispatchArgs, LocalJobs};
 use super::publisher;
+use super::review_job::{Detail, Reconciled, ReviewJobs};
+use super::reviews::{FeedbackDelivery, ReviewSummary};
 use super::transport::{Client, serve};
 use super::{Change, Command, Credential, JobStatus, ProjectSnapshot, Reply, SharedJob, Store, WorktreeStatus};
 
@@ -32,6 +35,14 @@ struct HostIdentity {
 struct Profile {
   credential: Credential,
   certificate_der: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct SharedJobDetail<'a> {
+  #[serde(flatten)]
+  job: &'a SharedJob,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  review: Option<&'a ReviewSummary>,
 }
 
 #[derive(Args)]
@@ -97,6 +108,72 @@ enum ProjectCommand {
   Stop { job: Uuid },
   /// Answer the exact pending interaction using a JSON object on stdin.
   Answer { job: Uuid },
+  /// Pin a pull request to this client's worktree job.
+  LinkPr {
+    job: Uuid,
+    #[arg(long = "pr")]
+    number: u64,
+    #[arg(long, default_value = "origin")]
+    remote: String,
+  },
+  /// Review the linked PR and publish commit-specific CI to the project.
+  Review {
+    job: Uuid,
+    #[arg(long)]
+    expect_head: Option<String>,
+    #[arg(long)]
+    expect_base: Option<String>,
+    #[arg(long)]
+    diff: bool,
+  },
+  /// Leave shared feedback on the inspected PR base and head.
+  Feedback {
+    job: Uuid,
+    #[arg(long)]
+    expect_head: String,
+    #[arg(long)]
+    expect_base: String,
+    #[arg(long)]
+    note: String,
+    #[arg(long)]
+    request_id: Option<Uuid>,
+  },
+  /// Deliver one teammate's feedback to this client's original worker.
+  DeliverFeedback {
+    job: Uuid,
+    feedback: Uuid,
+    #[arg(long, default_value = "origin")]
+    remote: String,
+  },
+  /// Record the outcome of a delivery after inspecting the original native session.
+  ReconcileFeedback {
+    job: Uuid,
+    feedback: Uuid,
+    #[arg(long)]
+    action_id: Uuid,
+    #[arg(long, value_enum)]
+    outcome: Reconciled,
+  },
+  /// Submit a GitHub review on the inspected commit using the local GitHub account.
+  ReviewAction {
+    job: Uuid,
+    #[arg(long)]
+    expect_head: String,
+    #[arg(long)]
+    expect_base: String,
+    #[arg(long, value_enum)]
+    event: ReviewEvent,
+    #[arg(long)]
+    note: Option<String>,
+  },
+  /// Ask GitHub to squash-merge the inspected commit under the repository's rules.
+  Merge {
+    job: Uuid,
+    #[arg(long)]
+    expect_head: String,
+    #[arg(long)]
+    expect_base: String,
+  },
   /// Start or continue this teammate's private local conversation.
   #[command(subcommand)]
   Coordinator(CoordinatorCommand),
@@ -218,6 +295,7 @@ impl ProjectArgs {
       certificate_der,
     } = load(&profile)?;
     let client = Client::new(self.port, &certificate_der)?;
+    let reviews = ReviewJobs::new(&client, &credential);
     let local_jobs = || {
       let root = private_path(&local_state_dir(state_dir)?.join("project-workers"))?;
       LocalJobs::new(&client, &credential, tokn_session, &root)
@@ -282,11 +360,15 @@ impl ProjectArgs {
           .iter()
           .find(|candidate| candidate.id == job)
           .context("The project has no job with that ID")?;
-        return if json {
-          print_json(job)
-        } else {
-          display_job(job, Some(&snapshot))
-        };
+        let review = snapshot.reviews.iter().find(|review| review.job == job.id);
+        if json {
+          return print_json(&SharedJobDetail { job, review });
+        }
+        display_job(job, Some(&snapshot))?;
+        if let Some(review) = review {
+          display_review_summary(review)?;
+        }
+        return Ok(());
       }
       ProjectCommand::Observe { job } => {
         let local = local_jobs()?;
@@ -323,6 +405,106 @@ impl ProjectArgs {
           "Inspect the current pending request before resubmitting any answer"
         );
         return Ok(());
+      }
+      ProjectCommand::LinkPr { job, number, remote } => {
+        return display_review(&reviews.link(&local_jobs()?, job, &remote, number).await?, json);
+      }
+      ProjectCommand::Review {
+        job,
+        expect_head,
+        expect_base,
+        diff,
+      } => {
+        let review = reviews
+          .inspect(job, expect_base.as_deref(), expect_head.as_deref(), diff)
+          .await?;
+        return display_review(&review, json);
+      }
+      ProjectCommand::Feedback {
+        job,
+        expect_head,
+        expect_base,
+        note,
+        request_id,
+      } => {
+        let feedback = reviews
+          .feedback(
+            job,
+            &expect_base,
+            &expect_head,
+            note,
+            request_id.unwrap_or_else(Uuid::new_v4),
+          )
+          .await?;
+        return if json {
+          print_json(&feedback)
+        } else {
+          print_line(format_args!(
+            "Queued feedback {} for {}",
+            feedback.id, feedback.head_sha
+          ))
+        };
+      }
+      ProjectCommand::DeliverFeedback { job, feedback, remote } => {
+        let feedback = reviews.deliver(&local_jobs()?, job, feedback, &remote).await?;
+        if json {
+          print_json(&feedback)?;
+        } else {
+          print_line(format_args!("Feedback {}  {:?}", feedback.id, feedback.delivery))?;
+        }
+        ensure!(
+          matches!(feedback.delivery, FeedbackDelivery::Delivered { .. }),
+          "Inspect the native session and feedback delivery status before retrying"
+        );
+        return Ok(());
+      }
+      ProjectCommand::ReconcileFeedback {
+        job,
+        feedback,
+        action_id,
+        outcome,
+      } => {
+        let feedback = reviews
+          .reconcile(&local_jobs()?, job, feedback, action_id, outcome)
+          .await?;
+        return if json {
+          print_json(&feedback)
+        } else {
+          print_line(format_args!("Feedback {}  {:?}", feedback.id, feedback.delivery))
+        };
+      }
+      ProjectCommand::ReviewAction {
+        job,
+        expect_head,
+        expect_base,
+        event,
+        note,
+      } => {
+        let review = reviews
+          .submit(job, &expect_base, &expect_head, event, note.as_deref())
+          .await?;
+        return if json {
+          print_json(&review)
+        } else {
+          print_line(format_args!(
+            "GitHub review {}  {}  {}",
+            review.id,
+            crate::terminal_text(&review.state),
+            expect_head
+          ))
+        };
+      }
+      ProjectCommand::Merge {
+        job,
+        expect_head,
+        expect_base,
+      } => {
+        let merge_commit = reviews.merge(job, &expect_base, &expect_head).await?;
+        return if json {
+          print_json(&serde_json::json!({ "reviewed_head": expect_head, "merge_commit": merge_commit }))
+        } else {
+          print_line(format_args!("Merged reviewed head {expect_head} as {merge_commit}"))
+        };
       }
       ProjectCommand::Coordinator(command) => {
         let brief = if matches!(command, CoordinatorCommand::Start { .. }) {
@@ -495,6 +677,49 @@ fn display(snapshot: &ProjectSnapshot) -> Result<()> {
   }
   for job in &snapshot.jobs {
     display_job(job, Some(snapshot))?;
+  }
+  for review in &snapshot.reviews {
+    display_review_summary(review)?;
+  }
+  Ok(())
+}
+
+fn display_review_summary(review: &ReviewSummary) -> Result<()> {
+  let status = match &review.evidence {
+    Some(evidence) if evidence.merged => match &evidence.merge_commit {
+      Some(commit) => format!("reviewed {}  merged as {commit}", evidence.head_sha),
+      None => format!("reviewed {}  merged", evidence.head_sha),
+    },
+    Some(evidence) => format!("HEAD {}  CI {:?}", evidence.head_sha, evidence.ci),
+    None => "awaiting review evidence".into(),
+  };
+  print_line(format_args!(
+    "PR {} #{}  job {}  {status}  {} pending feedback",
+    crate::terminal_text(&review.link.repository),
+    review.link.number,
+    review.job,
+    review.pending_feedback
+  ))
+}
+
+fn display_review(review: &Detail, json: bool) -> Result<()> {
+  if json {
+    return print_json(review);
+  }
+  crate::print_review(&review.snapshot)?;
+  for item in &review.shared.feedback {
+    let historical = if item.epoch == review.shared.epoch {
+      ""
+    } else {
+      "  previous review"
+    };
+    print_line(format_args!(
+      "Feedback {}  {}  {:?}{historical}\n  {}",
+      item.id,
+      item.head_sha,
+      item.delivery,
+      crate::terminal_text(&item.note)
+    ))?;
   }
   Ok(())
 }

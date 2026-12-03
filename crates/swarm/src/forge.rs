@@ -1,14 +1,29 @@
 use std::collections::HashSet;
-use std::process::Stdio;
+use std::ffi::OsStr;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+  io::{AsyncReadExt, AsyncWriteExt},
+  process::Command,
+  time::{sleep, timeout},
+};
+use uuid::Uuid;
 
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DIFF_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WRITE_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_REVIEW_BODY_BYTES: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const MERGE_WAIT: Duration = Duration::from_secs(45);
+const MERGE_POLL: Duration = Duration::from_secs(2);
+const API_VERSION: &str = "X-GitHub-Api-Version: 2026-03-10";
+const JSON_MEDIA: &str = "application/vnd.github+json";
+const SQUASH: &str = "squash";
+const DIRECT_MERGE: &str = "direct_merge";
 
 pub(crate) struct GitHub;
 
@@ -26,6 +41,7 @@ pub(crate) struct Pull {
   pub(crate) state: String,
   pub(crate) draft: bool,
   pub(crate) merged: bool,
+  pub(crate) merge_commit_sha: Option<String>,
   pub(crate) base: PullRef,
   pub(crate) head: PullRef,
 }
@@ -85,6 +101,73 @@ pub(crate) struct Review {
   pub(crate) html_url: String,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum ReviewEvent {
+  Comment,
+  Approve,
+  RequestChanges,
+}
+
+impl ReviewEvent {
+  fn submitted_state(self) -> &'static str {
+    match self {
+      Self::Comment => "COMMENTED",
+      Self::Approve => "APPROVED",
+      Self::RequestChanges => "CHANGES_REQUESTED",
+    }
+  }
+}
+
+#[derive(Serialize)]
+struct ReviewRequest<'a> {
+  commit_id: &'a str,
+  event: ReviewEvent,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  body: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct MergeRequest<'a> {
+  sha: &'a str,
+  merge_method: &'static str,
+  merge_action: &'static str,
+  bypass_rules: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", content = "details", rename_all = "snake_case")]
+enum AsyncMerge {
+  Pending(PendingMerge),
+  Merged { sha: String },
+  Failed {},
+  Enqueued {},
+}
+
+#[derive(Deserialize)]
+struct PendingMerge {
+  uuid: Uuid,
+  merge_method: String,
+  merge_action: String,
+  expected_head_sha: String,
+  bypass_rules: bool,
+}
+
+impl PendingMerge {
+  fn verify(&self, head: &str, expected_uuid: Option<Uuid>) -> Result<()> {
+    ensure!(
+      !self.uuid.is_nil()
+        && expected_uuid.is_none_or(|uuid| uuid == self.uuid)
+        && self.merge_method == SQUASH
+        && self.merge_action == DIRECT_MERGE
+        && self.expected_head_sha.eq_ignore_ascii_case(head)
+        && !self.bypass_rules,
+      "GitHub reported different merge options; inspect the PR before retrying"
+    );
+    Ok(())
+  }
+}
+
 impl GitHub {
   pub(crate) async fn repository(remote_slug: &str) -> Result<Repository> {
     validate_repository(remote_slug)?;
@@ -131,6 +214,20 @@ impl GitHub {
     Ok(reviews)
   }
 
+  pub(crate) async fn submit_review(
+    repository: &Repository,
+    number: u64,
+    head: &str,
+    event: ReviewEvent,
+    body: Option<&str>,
+  ) -> Result<Review> {
+    submit_review(OsStr::new("gh"), repository, number, head, event, body).await
+  }
+
+  pub(crate) async fn merge_squash(repository: &Repository, number: u64, head: &str) -> Result<String> {
+    merge_squash(OsStr::new("gh"), repository, number, head).await
+  }
+
   pub(crate) async fn diff(repository: &Repository, base: &str, head: &str) -> Result<String> {
     validate_commit(base)?;
     validate_commit(head)?;
@@ -138,6 +235,85 @@ impl GitHub {
     let diff = read(&endpoint, "application/vnd.github.diff", false, MAX_DIFF_BYTES).await?;
     String::from_utf8(diff).context("the commit diff response is not UTF-8")
   }
+}
+
+async fn submit_review(
+  gh: &OsStr,
+  repository: &Repository,
+  number: u64,
+  head: &str,
+  event: ReviewEvent,
+  body: Option<&str>,
+) -> Result<Review> {
+  validate_commit(head)?;
+  ensure!(
+    matches!(event, ReviewEvent::Approve) || body.is_some_and(|body| !body.trim().is_empty()),
+    "A comment or request for changes requires a review body"
+  );
+  ensure!(
+    body.is_none_or(|body| body.len() <= MAX_REVIEW_BODY_BYTES && !body.contains('\0')),
+    "Review body must fit in {MAX_REVIEW_BODY_BYTES} bytes and contain no NUL"
+  );
+  let endpoint = pull_write_endpoint(repository, number, "reviews")?;
+  let payload = serde_json::to_vec(&ReviewRequest {
+    commit_id: head,
+    event,
+    body,
+  })?;
+  let review: Review = versioned_json(gh, "POST", &endpoint, Some(&payload), 200)
+    .await
+    .context("GitHub review submission was not confirmed; inspect the PR reviews before retrying")?;
+  ensure!(
+    review.id > 0
+      && review
+        .commit_id
+        .as_deref()
+        .is_some_and(|commit| commit.eq_ignore_ascii_case(head))
+      && review.state == event.submitted_state(),
+    "GitHub returned an unexpected review receipt; inspect the PR reviews before retrying"
+  );
+  Ok(review)
+}
+
+async fn merge_squash(gh: &OsStr, repository: &Repository, number: u64, head: &str) -> Result<String> {
+  validate_commit(head)?;
+  let endpoint = pull_write_endpoint(repository, number, "merge-async")?;
+  let payload = serde_json::to_vec(&MergeRequest {
+    sha: head,
+    merge_method: SQUASH,
+    merge_action: DIRECT_MERGE,
+    bypass_rules: false,
+  })?;
+  let reply: AsyncMerge = versioned_json(gh, "PUT", &endpoint, Some(&payload), 202)
+    .await
+    .context("GitHub squash merge was not confirmed; inspect the PR before retrying")?;
+  let AsyncMerge::Pending(admission) = reply else {
+    bail!("GitHub did not return a new merge admission; inspect the PR before retrying");
+  };
+  admission.verify(head, None)?;
+
+  let uuid = admission.uuid;
+  let status_endpoint = format!("{endpoint}/{uuid}");
+  let poll = async {
+    loop {
+      let response: AsyncMerge = versioned_json(gh, "GET", &status_endpoint, None, 200).await?;
+      match response {
+        AsyncMerge::Pending(current) => current.verify(head, Some(uuid))?,
+        AsyncMerge::Merged { sha } => {
+          validate_commit(&sha)?;
+          return Ok(sha);
+        }
+        AsyncMerge::Failed {} => bail!("GitHub could not merge the PR under its current requirements"),
+        AsyncMerge::Enqueued {} => bail!("GitHub reported a queued PR instead of a completed squash merge"),
+      }
+      sleep(MERGE_POLL).await;
+    }
+  };
+  timeout(MERGE_WAIT, poll)
+    .await
+    .context("Timed out waiting for the GitHub merge result")
+    .and_then(|result| result)
+    .with_context(|| format!("Inspect GitHub merge request {uuid} before retrying"))
 }
 
 fn checks_at(head: &str, run_pages: Vec<CheckPage>, status_pages: Vec<StatusPage>) -> Result<Checks> {
@@ -181,6 +357,12 @@ fn repo_endpoint(repository: &Repository, route: &str) -> Result<String> {
   Ok(format!("repos/{}/{route}", repository.full_name))
 }
 
+fn pull_write_endpoint(repository: &Repository, number: u64, route: &str) -> Result<String> {
+  ensure!(repository.id > 0, "expected a verified GitHub repository identity");
+  ensure!(number > 0, "PR number must be positive");
+  repo_endpoint(repository, &format!("pulls/{number}/{route}"))
+}
+
 pub(crate) fn validate_repository(slug: &str) -> Result<()> {
   let (owner, name) = slug.split_once('/').context("expected a GitHub owner and repository")?;
   ensure!(
@@ -207,58 +389,264 @@ fn validate_commit(sha: &str) -> Result<()> {
 }
 
 async fn read_json<T: DeserializeOwned>(endpoint: &str, paginate: bool) -> Result<T> {
-  let data = read(endpoint, "application/vnd.github+json", paginate, MAX_JSON_BYTES).await?;
+  let data = read(endpoint, JSON_MEDIA, paginate, MAX_JSON_BYTES).await?;
   serde_json::from_slice(&data).with_context(|| format!("invalid GitHub response for {endpoint}"))
 }
 
 async fn read(endpoint: &str, accept: &str, paginate: bool, limit: u64) -> Result<Vec<u8>> {
-  let mut command = Command::new("gh");
-  command.args([
-    "api",
-    "--hostname",
-    "github.com",
-    "--method",
-    "GET",
-    "-H",
-    &format!("Accept: {accept}"),
-  ]);
+  let mut command = gh_command(OsStr::new("gh"), "GET", accept);
   if paginate {
     command.args(["--paginate", "--slurp"]);
   }
-  let mut child = command
-    .arg(endpoint)
+  command.arg(endpoint);
+  let (status, bytes) = capture(command, None, limit).await?;
+  ensure!(
+    status.success(),
+    "GitHub API request failed for {endpoint} ({status}); check gh auth status and repository access"
+  );
+  Ok(bytes)
+}
+
+async fn versioned_json<T: DeserializeOwned>(
+  gh: &OsStr,
+  method: &str,
+  endpoint: &str,
+  input: Option<&[u8]>,
+  expected_status: u16,
+) -> Result<T> {
+  let mut command = gh_command(gh, method, JSON_MEDIA);
+  command.args(["--include", "-H", API_VERSION]);
+  if input.is_some() {
+    command.args(["-H", "Content-Type: application/json", "--input", "-"]);
+  }
+  command.arg(endpoint);
+  let (status, data) = capture(command, input, MAX_WRITE_RESPONSE_BYTES).await?;
+  let (http_status, body) = split_http_response(&data)?;
+  ensure!(
+    http_status == expected_status && status.success(),
+    "GitHub did not confirm the request (HTTP {http_status})"
+  );
+  serde_json::from_slice(body).map_err(|_| anyhow!("GitHub returned an invalid response"))
+}
+
+fn split_http_response(data: &[u8]) -> Result<(u16, &[u8])> {
+  let mut lines = data.split_inclusive(|byte| *byte == b'\n');
+  let first_line = lines.next().context("GitHub CLI did not return an HTTP status")?;
+  ensure!(
+    first_line.len() <= MAX_HTTP_HEADER_BYTES,
+    "GitHub response headers exceed the size limit"
+  );
+  let mut status_fields = std::str::from_utf8(first_line)?.split_ascii_whitespace();
+  ensure!(
+    status_fields
+      .next()
+      .is_some_and(|protocol| protocol.starts_with("HTTP/")),
+    "GitHub CLI did not return an HTTP status"
+  );
+  let status: u16 = status_fields
+    .next()
+    .and_then(|status| status.parse().ok())
+    .filter(|status| (100..=599).contains(status))
+    .context("GitHub CLI did not return a valid HTTP status code")?;
+  let mut body_offset = first_line.len();
+  for line in lines {
+    body_offset += line.len();
+    ensure!(
+      body_offset <= MAX_HTTP_HEADER_BYTES,
+      "GitHub response headers exceed the size limit"
+    );
+    if matches!(line, b"\n" | b"\r\n") {
+      return Ok((status, &data[body_offset..]));
+    }
+  }
+  bail!("GitHub CLI did not return a complete HTTP response")
+}
+
+fn gh_command(executable: &OsStr, method: &str, accept: &str) -> Command {
+  let mut command = Command::new(executable);
+  command
+    .args([
+      "api",
+      "--hostname",
+      "github.com",
+      "--method",
+      method,
+      "-H",
+      &format!("Accept: {accept}"),
+    ])
     .env("GH_PROMPT_DISABLED", "1")
     .env("GH_PAGER", "cat")
     .env("NO_COLOR", "1")
     .env_remove("GH_DEBUG")
     .env_remove("GH_FORCE_TTY")
     .env_remove("CLICOLOR_FORCE")
-    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+  command
+}
+
+async fn capture(mut command: Command, input: Option<&[u8]>, limit: u64) -> Result<(ExitStatus, Vec<u8>)> {
+  let mut child = command
+    .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
     .stdout(Stdio::piped())
-    .stderr(Stdio::null())
     .kill_on_drop(true)
     .spawn()
     .context("could not launch GitHub CLI")?;
   let stdout = child.stdout.take().context("GitHub CLI did not open stdout")?;
-  let request = async {
+  let stdin = child.stdin.take();
+  let send = async move {
+    if let Some(input) = input {
+      let mut stdin = stdin.context("GitHub CLI did not open stdin")?;
+      stdin.write_all(input).await?;
+      stdin.shutdown().await?;
+    }
+    Ok::<(), anyhow::Error>(())
+  };
+  let read = async move {
     let mut bytes = Vec::new();
     stdout.take(limit + 1).read_to_end(&mut bytes).await?;
     ensure!(bytes.len() as u64 <= limit, "GitHub response exceeds the size limit");
-    let status = child.wait().await?;
-    ensure!(
-      status.success(),
-      "GitHub API request failed for {endpoint} ({status}); check gh auth status and repository access"
-    );
-    Ok(bytes)
+    Ok::<Vec<u8>, anyhow::Error>(bytes)
   };
-  tokio::time::timeout(REQUEST_TIMEOUT, request)
+  let request = async {
+    let ((), bytes) = tokio::try_join!(send, read)?;
+    let status = child.wait().await?;
+    Ok((status, bytes))
+  };
+  timeout(REQUEST_TIMEOUT, request)
     .await
-    .context("timed out reading GitHub")?
+    .context("timed out waiting for GitHub CLI")?
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[cfg(unix)]
+  fn fake_gh(responses: &[(u16, serde_json::Value)]) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir()?;
+    let executable = fixture.path().join("gh");
+    fs::write(
+      &executable,
+      r#"#!/bin/sh
+fixture_dir=${0%/*}
+call=1
+while [ -e "$fixture_dir/$call.args" ]; do call=$((call + 1)); done
+printf '%s\n' "$@" > "$fixture_dir/$call.args"
+/bin/cat > "$fixture_dir/$call.input"
+exec /bin/cat "$fixture_dir/$call.response"
+"#,
+    )?;
+    fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+    for (index, (status, body)) in responses.iter().enumerate() {
+      fs::write(
+        fixture.path().join(format!("{}.response", index + 1)),
+        format!("HTTP/2.0 {status} Fixture\nContent-Type: application/json\r\n\r\n{body}"),
+      )?;
+    }
+    Ok((fixture, executable))
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn submits_literal_review_body_on_stdin_and_rejects_an_unmatched_receipt() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+
+    let repository = Repository {
+      id: 1,
+      full_name: "example/repo".into(),
+    };
+    let head = "1".repeat(40);
+    let body = "Review à\n@- `{owner}` $(literal)";
+    let receipt = json!({
+      "id": 8, "commit_id": head, "state": "CHANGES_REQUESTED", "body": body,
+      "html_url": "https://github.com/example/repo/pull/42#pullrequestreview-8"
+    });
+    let mut different = receipt.clone();
+    different["commit_id"] = json!("2".repeat(40));
+    let (fixture, gh) = fake_gh(&[(200, receipt), (200, different)])?;
+    let review = submit_review(
+      gh.as_os_str(),
+      &repository,
+      42,
+      &head,
+      ReviewEvent::RequestChanges,
+      Some(body),
+    )
+    .await?;
+    assert_eq!(review.id, 8);
+    let args = fs::read_to_string(fixture.path().join("1.args"))?;
+    assert!(args.contains("--method\nPOST\n"));
+    assert!(args.contains("--input\n-\nrepos/example/repo/pulls/42/reviews\n"));
+    assert!(!args.contains("$(literal)"));
+    let input: serde_json::Value = serde_json::from_slice(&fs::read(fixture.path().join("1.input"))?)?;
+    assert_eq!(
+      input,
+      json!({"commit_id": head, "event": "REQUEST_CHANGES", "body": body})
+    );
+    assert!(
+      submit_review(
+        gh.as_os_str(),
+        &repository,
+        42,
+        &head,
+        ReviewEvent::RequestChanges,
+        Some(body)
+      )
+      .await
+      .is_err()
+    );
+    assert!(!fixture.path().join("3.args").exists());
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn submits_one_rule_respecting_squash_request_and_polls_only_the_exact_admission() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+
+    let repository = Repository {
+      id: 1,
+      full_name: "example/repo".into(),
+    };
+    let head = "1".repeat(40);
+    let merged_sha = "2".repeat(40);
+    let uuid = Uuid::new_v4();
+    let pending = json!({"status": "pending", "details": {
+      "uuid": uuid, "merge_method": "squash", "merge_action": "direct_merge",
+      "expected_head_sha": head, "bypass_rules": false
+    }});
+    let merged = json!({"status": "merged", "details": {"sha": merged_sha}});
+    let (fixture, gh) = fake_gh(&[(202, pending.clone()), (200, merged.clone())])?;
+    assert_eq!(merge_squash(gh.as_os_str(), &repository, 42, &head).await?, merged_sha);
+    let args = fs::read_to_string(fixture.path().join("1.args"))?;
+    assert!(args.contains("--method\nPUT\n"));
+    assert!(args.contains("--input\n-\nrepos/example/repo/pulls/42/merge-async\n"));
+    let input: serde_json::Value = serde_json::from_slice(&fs::read(fixture.path().join("1.input"))?)?;
+    assert_eq!(
+      input,
+      json!({"sha": head, "merge_method": "squash", "merge_action": "direct_merge", "bypass_rules": false})
+    );
+    let poll = fs::read_to_string(fixture.path().join("2.args"))?;
+    assert!(poll.contains("--method\nGET\n"));
+    assert!(poll.ends_with(&format!("repos/example/repo/pulls/42/merge-async/{uuid}\n")));
+    assert!(!fixture.path().join("3.args").exists());
+
+    let mut bypass = pending;
+    bypass["details"]["bypass_rules"] = json!(true);
+    let (fixture, gh) = fake_gh(&[(202, bypass), (200, merged.clone())])?;
+    assert!(merge_squash(gh.as_os_str(), &repository, 42, &head).await.is_err());
+    assert!(!fixture.path().join("2.args").exists());
+
+    let (fixture, gh) = fake_gh(&[(200, merged)])?;
+    assert!(merge_squash(gh.as_os_str(), &repository, 42, &head).await.is_err());
+    assert!(!fixture.path().join("2.args").exists());
+    Ok(())
+  }
 
   #[test]
   fn rejects_ref_expressions_and_foreign_or_incomplete_ci_evidence() -> Result<()> {
