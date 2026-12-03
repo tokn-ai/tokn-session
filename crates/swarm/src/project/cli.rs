@@ -94,6 +94,14 @@ enum ProjectCommand {
     #[arg(long)]
     after: Option<u64>,
   },
+  /// Show a task's retained activity. Follow it or resume from a previous revision.
+  Timeline {
+    task: String,
+    #[arg(long)]
+    watch: bool,
+    #[arg(long)]
+    after: Option<u64>,
+  },
   /// Show what needs human attention across the project.
   Attention {
     #[arg(long)]
@@ -365,6 +373,23 @@ impl ProjectArgs {
           result = watch(&client, &credential, after, |snapshot| {
             if json { print_json_line(snapshot) } else { display(snapshot) }
           }) => result,
+          result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
+        };
+      }
+      ProjectCommand::Timeline {
+        task,
+        watch: false,
+        after,
+      } => {
+        return super::timeline_cli::read(&client, &credential, &task, after, json).await;
+      }
+      ProjectCommand::Timeline {
+        task,
+        watch: true,
+        after,
+      } => {
+        return tokio::select! {
+          result = super::timeline_cli::watch(&client, &credential, &task, after, json) => result,
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
       }

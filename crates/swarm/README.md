@@ -213,6 +213,25 @@ Use `project attention --watch` to follow the queue or `--watch --after` with
 the last activity revision to resume it. Read an agent's private request on
 the worker client with `project job JOB_ID --local`.
 
+### Follow a task through review
+
+```sh
+tokn-swarm project timeline examples --watch
+tokn-swarm --json project timeline examples --after "$last_revision"
+```
+
+The timeline records the shared changes accepted by the project host,
+including assignments, jobs and checkout observations, linked PRs, CI,
+feedback counts and artifact decisions. It keeps their order across host
+restarts and lets a teammate catch up after a disconnect. Use the batch's
+`through_revision` as the next cursor. JSON watch writes one batch per line.
+
+The host keeps the latest 256 events across the project. If a cursor predates
+the task's retained activity, the response reports a `history_gap` and an
+`available_after` revision. Existing projects start recording after upgrade.
+Native session IDs, local checkout paths and message content stay in their
+existing private or explicitly shared views.
+
 ### Dispatch from the live project
 
 The assigned teammate previews an existing checkout and starts a worker on

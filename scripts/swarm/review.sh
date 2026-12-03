@@ -120,8 +120,14 @@ run_swarm_review() (
     ' >/dev/null
   }
 
+  worktree_changed() {
+    as_observer job "$job" | jq -e '.observation.worktree == "changed"' >/dev/null
+  }
+
   review_attention() {
-    as_reviewer attention | jq -e --arg job "$job" --arg kind "$1" --arg head "$2" --arg ci "$3" '
+    local actor="$1"
+    shift
+    "$actor" attention | jq -e --arg job "$job" --arg kind "$1" --arg head "$2" --arg ci "$3" '
       any(.items[]; .kind == $kind and .job.job_id == $job and .pull_request.head_sha == $head and .pull_request.ci == $ci)
     ' >/dev/null
   }
@@ -154,6 +160,13 @@ run_swarm_review() (
   test "$worker" != "$reviewer_native"
   wait_transcript "$owner" "$worker" DOCKER_WORKER_A_DONE
 
+  as_reviewer timeline export-a >"$evidence_dir/timeline-before-review.json"
+  timeline_start=$(jq -er --arg job "$job" '
+    select(.task == "export-a" and .history_gap == false and
+      any(.events[]; .kind == "job_admitted" and .job == $job and .provider == "grok")) |
+    .through_revision | numbers
+  ' "$evidence_dir/timeline-before-review.json")
+
   as_pilot link-pr "$job" --pr 7 --remote origin >"$evidence_dir/linked-review.json"
   as_reviewer review "$job" --expect-base "$base" --expect-head "$old" --diff >"$evidence_dir/failed-review.json"
   jq -e --arg base "$base" --arg old "$old" '
@@ -163,7 +176,7 @@ run_swarm_review() (
     .snapshot.checks.head_sha == $old and (.snapshot.diff | contains("+FAIL"))
   ' "$evidence_dir/failed-review.json" >/dev/null
   epoch=$(jq -er .shared.epoch "$evidence_dir/failed-review.json")
-  review_attention ci_failing "$old" failing
+  review_attention as_reviewer ci_failing "$old" failing
 
   as_reviewer attention >"$evidence_dir/attention-before-restart.json"
   stop_project
@@ -172,7 +185,7 @@ run_swarm_review() (
   jq -es '.[0] as $before | .[1] | .project_id == $before.project_id and
     .member_id == $before.member_id and .revision >= $before.revision' "$evidence_dir/attention-before-restart.json" \
     "$evidence_dir/attention-after-restart.json" >/dev/null
-  review_attention ci_failing "$old" failing
+  review_attention as_reviewer ci_failing "$old" failing
   test "$(as_pilot job "$job" --local | jq -er .receipt.session_id)" = "$worker"
   printf '%s\n' 'The reviewer recovered the failed check after the project host restarted.'
 
@@ -184,6 +197,7 @@ run_swarm_review() (
     as_reviewer feedback-route start "$job" --from observer --expect-base "$base" --expect-head "$old"
   start_route observer >"$evidence_dir/route-stale-grant.json"
   worker_git switch --detach "$old"
+  wait_for 'teammate sees the detached worktree' 120 0.25 worktree_changed
   queue_feedback as_observer "$stale" "$stale_note" --route-to-worker |
     jq -e '.route_to_worker == true and .delivery.status == "pending"' >/dev/null
   wait_for 'detached checkout route invalidation' 100 0.25 route_status authorization_ended
@@ -243,6 +257,16 @@ run_swarm_review() (
   test "$(as_pilot job "$job" --local | jq -er .receipt.session_id)" = "$worker"
   printf '%s\n' 'The routed note reached one native worker once. Recovery kept the same delivery identity.'
 
+  # The reviewer's next project request is after publication and the host restart.
+  as_reviewer timeline export-a --after "$timeline_start" >"$evidence_dir/timeline-before-disconnect.json"
+  timeline_checkpoint=$(jq -er --arg job "$job" --arg base "$base" --arg old "$old" --argjson epoch "$epoch" '
+    [.events[] | select(.kind == "review_updated" and .evidence.ci == "failing")] as $failed |
+    select(.history_gap == false and ($failed | length) == 1 and
+      ($failed[0] | .job == $job and .epoch == $epoch and
+        .evidence.base_sha == $base and .evidence.head_sha == $old)) |
+    .through_revision | numbers
+  ' "$evidence_dir/timeline-before-disconnect.json")
+
   revised=$(worker_git rev-parse HEAD)
   test "$(worker_git rev-list --parents -n 1 "$revised")" = "$revised $old"
   test "$(worker_git show -s --format=%s "$revised")" = "$commit_title"
@@ -282,12 +306,64 @@ run_swarm_review() (
   test "$(feature_updates)" = "$(printf '%s\n%s' "$revised" "$old")"
   transport >"$evidence_dir/transport.log"
   grep -Fxq "receipt-lost $old $revised" "$evidence_dir/transport.log"
-  review_attention open_review "$revised" passing
+  review_attention as_observer open_review "$revised" passing
 
   publish_revision --expect-head "$old" --commit "$revised" >"$evidence_dir/publish-replay.json"
   jq -e '.status == "already_published" and .review == "observed"' "$evidence_dir/publish-replay.json" >/dev/null
   test "$(feature_updates)" = "$(printf '%s\n%s' "$revised" "$old")"
   test "$(receive_count)" -eq 1
+
+  stop_project
+  serve
+  as_reviewer timeline export-a --after "$timeline_checkpoint" >"$evidence_dir/timeline-resumed.json"
+  jq -e --arg job "$job" --arg base "$base" --arg head "$revised" --argjson epoch "$epoch" \
+    --argjson checkpoint "$timeline_checkpoint" '
+    .through_revision as $latest |
+    .task == "export-a" and .history_gap == false and .available_after <= $checkpoint and $latest > $checkpoint and
+    all(.events[]; .task == "export-a" and .revision > $checkpoint and .revision <= $latest) and
+    ([.events[] | select(.kind == "review_updated" and .evidence != null)] |
+      length == 1 and (.[0] | .job == $job and .repository == "fixture-owner/swarm-reviews" and .number == 7 and
+        .epoch == ($epoch + 1) and .evidence.base_sha == $base and .evidence.head_sha == $head and .evidence.ci == "passing"))
+  ' "$evidence_dir/timeline-resumed.json" >/dev/null
+
+  as_reviewer timeline export-a --after "$timeline_start" >"$evidence_dir/timeline-recovered.json"
+  jq -es --arg job "$job" --arg base "$base" --arg old "$old" --arg head "$revised" \
+    --argjson epoch "$epoch" --argjson start "$timeline_start" '
+    .[0] as $before | .[1] |
+    .through_revision as $latest |
+    .project_id == $before.project_id and .task == "export-a" and .history_gap == false and .available_after <= $start and
+    all(.events[]; .task == "export-a" and .revision > $start and .revision <= $latest) and
+    ([.events[].revision] | . == unique) and
+    any(.events[]; .kind == "job_observed" and .job == $job and .observation.worktree == "changed") and
+    any(.events[]; .kind == "job_observed" and .job == $job and .observation.needs_input) and
+    ([.events[] | select(.kind == "review_updated" and .evidence != null)] |
+      length == 2 and
+      all(.[]; .job == $job and .repository == "fixture-owner/swarm-reviews" and .number == 7 and .evidence.base_sha == $base) and
+      (.[0] | .epoch == $epoch and .evidence.head_sha == $old and .evidence.ci == "failing") and
+      (.[1] | .epoch == ($epoch + 1) and .evidence.head_sha == $head and .evidence.ci == "passing"))
+  ' "$evidence_dir/timeline-before-review.json" "$evidence_dir/timeline-recovered.json" >/dev/null
+
+  timeline_latest=$(jq -er '.through_revision | numbers' "$evidence_dir/timeline-recovered.json")
+  as_reviewer timeline export-a --after "$timeline_latest" >"$evidence_dir/timeline-current.json"
+  jq -e '.task == "export-a" and .history_gap == false and .events == []' "$evidence_dir/timeline-current.json" >/dev/null
+  as_reviewer timeline export-b >"$evidence_dir/timeline-sibling.json"
+  jq -e --arg job "$job" --arg other "$other_job" '
+    .task == "export-b" and all(.events[]; .task == "export-b" and .job != $job) and
+      any(.events[]; .kind == "job_admitted" and .job == $other)
+  ' "$evidence_dir/timeline-sibling.json" >/dev/null
+  for excluded in /fixture/workspaces/ "$worker" "$other_worker" "$pilot_native" "$reviewer_native" \
+    "$previous_permission" "$reply" "$note" "$plain_note" "$wrong_note" "$stale_note" \
+    DOCKER_WORKER_A_DONE DOCKER_WORKER_B_DONE SWARM_REVIEW_ARTIFACT_EXPECTED_BODY SWARM_REVIEW_ARTIFACT_DECISION_REASON \
+    "$(jq -r '.receipt.session_key // empty' "$evidence_dir/native-attention.json")" \
+    "$(jq -r '.receipt.request_id // empty' "$evidence_dir/native-attention.json")" \
+    "$(jq -r '.attention.instance_id // empty' "$evidence_dir/native-attention.json")"; do
+    if [[ -n "$excluded" ]] && grep -Fq -- "$excluded" "$evidence_dir"/timeline-*.json; then
+      printf '%s\n' 'Shared task timeline exposed private native information.' >&2
+      exit 1
+    fi
+  done
+  printf '%s\n' 'The disconnected reviewer recovered both exact CI transitions after the host restart.'
+
   reject stale-approval.log 'head|commit|revision' as_reviewer review-action "$job" \
     --expect-base "$base" --expect-head "$old" --event approve
   printf '%s\n' 'One remote update was confirmed despite a lost receipt. Replay left the remote unchanged.'
