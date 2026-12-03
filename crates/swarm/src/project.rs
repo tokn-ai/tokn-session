@@ -1,4 +1,5 @@
 mod cli;
+mod coordinator;
 mod transport;
 
 pub(crate) use cli::ProjectArgs;

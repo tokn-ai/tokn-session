@@ -10,6 +10,7 @@ use crate::board::{Board, validate_slug};
 use crate::runs::absolute_destination;
 use crate::{print_json, print_json_line, print_line};
 
+use super::coordinator::{self, CoordinatorCommand};
 use super::transport::{Client, serve};
 use super::{Change, Command, Credential, ProjectSnapshot, Reply, Store};
 
@@ -71,6 +72,9 @@ enum ProjectCommand {
     #[arg(long)]
     after: Option<u64>,
   },
+  /// Start or continue this teammate's private local conversation.
+  #[command(subcommand)]
+  Coordinator(CoordinatorCommand),
   /// Create a shared task and assign it to a project member.
   Add {
     task: String,
@@ -109,18 +113,24 @@ enum ProjectCommand {
 }
 
 impl ProjectArgs {
-  pub(crate) async fn run(self, workspace: &Path, state_dir: Option<&Path>, json: bool) -> Result<()> {
+  pub(crate) async fn run(
+    self,
+    workspace: &Path,
+    state_dir: Option<&Path>,
+    tokn_session: &Path,
+    json: bool,
+  ) -> Result<()> {
     let command = self.command;
     if matches!(command, ProjectCommand::Init { .. } | ProjectCommand::Serve) {
       let workspace = workspace
         .canonicalize()
         .context("Open the Git board with --workspace")?;
       let board = Board::open(&workspace)?;
-      let state_dir = state_dir
-        .map(Path::to_path_buf)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".tokn/swarm")))
-        .context("Set --state-dir when your home directory is unavailable")?;
-      let directory = private_path(&state_dir.join("projects").join(board.project_id().to_string()))?;
+      let directory = private_path(
+        &local_state_dir(state_dir)?
+          .join("projects")
+          .join(board.project_id().to_string()),
+      )?;
       ensure!(
         !directory.starts_with(&workspace),
         "Project state must be outside the shared board"
@@ -215,6 +225,25 @@ impl ProjectArgs {
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
       }
+      ProjectCommand::Coordinator(command) => {
+        let brief = if matches!(command, CoordinatorCommand::Start { .. }) {
+          let project = snapshot(&client, &credential).await?;
+          ensure!(
+            project.project_id == credential.project_id
+              && project.members.iter().any(|member| member.id == credential.member_id),
+            "The project host did not confirm this profile's membership"
+          );
+          project.brief
+        } else {
+          String::new()
+        };
+        let directory = local_state_dir(state_dir)?
+          .join("coordinators")
+          .join(credential.project_id.to_string())
+          .join(credential.member_id.to_string());
+        let path = private_path(&directory)?.join("conversation.json");
+        return coordinator::run(command, path, tokn_session, &brief, json).await;
+      }
       ProjectCommand::Add {
         task,
         assignee,
@@ -242,6 +271,13 @@ impl ProjectArgs {
     )
     .await
   }
+}
+
+fn local_state_dir(path: Option<&Path>) -> Result<PathBuf> {
+  path
+    .map(Path::to_path_buf)
+    .or_else(|| dirs::home_dir().map(|home| home.join(".tokn/swarm")))
+    .context("Set --state-dir when your home directory is unavailable")
 }
 
 fn private_path(path: &Path) -> Result<PathBuf> {

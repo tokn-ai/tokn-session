@@ -1,0 +1,416 @@
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use tokn_session_storage::{acquire_private_lock, read_private_json, update_private_json};
+use uuid::Uuid;
+
+use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, SessionStatus};
+use crate::{print_json, print_line, terminal_text};
+
+const VERSION: u32 = 1;
+// Match the daemon's message limit and allow the longest UTF-8 encoding.
+const MAX_MESSAGE_CHARS: usize = 16 * 1024;
+const MAX_STATE_BYTES: u64 = 256 * 1024;
+const FIRST_INPUT_WAIT: Duration = Duration::from_secs(4);
+
+#[derive(Subcommand)]
+pub(super) enum CoordinatorCommand {
+  /// Start a private conversation, reading the first message from stdin.
+  Start {
+    #[arg(long, value_parser = ["pi", "opencode", "codex", "zcode", "qoder", "grok", "dsh"])]
+    source: String,
+    #[arg(long)]
+    cwd: PathBuf,
+  },
+  /// Show the private conversation's local session ID and creation status.
+  Status,
+  /// Read a message from stdin and send it to this conversation.
+  Send,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+  version: u32,
+  request_id: Uuid,
+  source: String,
+  cwd: PathBuf,
+  first_message_digest: String,
+  shared_brief: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  observed: Option<ReceiptIdentity>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptIdentity {
+  project_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  session_key_digest: Option<String>,
+}
+
+struct Operation(File);
+
+impl Operation {
+  fn acquire(path: &Path) -> Result<Self> {
+    acquire_private_lock(&path.with_extension("operation.lock"))
+      .map(Self)
+      .map_err(anyhow::Error::msg)
+  }
+}
+
+impl Drop for Operation {
+  fn drop(&mut self) {
+    let _ = self.0.unlock();
+  }
+}
+
+#[derive(Serialize)]
+struct CoordinatorStatus<'a> {
+  request_id: Uuid,
+  source: &'a str,
+  status: Option<SessionStatus>,
+  creation_phase: Option<CreationPhase>,
+  first_input: Option<FirstInputState>,
+  native_session_id: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  shared_brief_truncated: Option<bool>,
+}
+
+pub(super) async fn run(
+  command: CoordinatorCommand,
+  path: PathBuf,
+  tokn_session: &Path,
+  shared_brief: &str,
+  json: bool,
+) -> Result<()> {
+  match command {
+    CoordinatorCommand::Start { source, cwd } => {
+      let message = read_message(io::stdin().lock())?;
+      let cwd = cwd
+        .canonicalize()
+        .context("Could not resolve the coordinator working directory")?;
+      ensure!(
+        cwd.is_dir() && cwd.to_str().is_some(),
+        "The coordinator needs a UTF-8 directory"
+      );
+      let _operation = Operation::acquire(&path)?;
+      let binding = reserve(&path, &source, &cwd, &message, shared_brief)?;
+      let (prompt, truncated) = first_prompt(&binding.shared_brief, &message);
+      let managed = Managed::connect(tokn_session).await?;
+      let receipt = match binding.observed {
+        Some(_) => existing_receipt(&managed, &binding).await?,
+        None => {
+          managed
+            .dispatch_private(binding.request_id, &binding.source, &binding.cwd, &prompt)
+            .await?
+        }
+      };
+      remember_receipt(&path, &receipt)?;
+      display(&binding, Some(&receipt), Some(truncated), json)
+    }
+    CoordinatorCommand::Status => {
+      let binding = load(&path)?;
+      let receipt = match Managed::existing().await? {
+        Some(managed) => managed.status(binding.request_id).await?,
+        None => None,
+      };
+      if let Some(receipt) = &receipt {
+        binding.verify_receipt(receipt).map_err(anyhow::Error::msg)?;
+      }
+      display(&binding, receipt.as_ref(), None, json)
+    }
+    CoordinatorCommand::Send => {
+      let message = read_message(io::stdin().lock())?;
+      let _operation = Operation::acquire(&path)?;
+      let binding = load(&path)?;
+      let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+      let receipt = ready_for_follow_up(&managed, &binding).await?;
+      remember_receipt(&path, &receipt)?;
+      let result = managed.send(&receipt, Uuid::new_v4(), &message, None).await?;
+      if json {
+        print_json(&serde_json::json!({"request_id": result.request_id, "status": result.status}))?;
+      } else {
+        print_line(format_args!(
+          "Coordinator message {}: {:?}",
+          result.request_id, result.status
+        ))?;
+      }
+      ensure!(
+        matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
+        "Inspect the conversation before trying to send this message again."
+      );
+      Ok(())
+    }
+  }
+}
+
+fn reserve(path: &Path, source: &str, cwd: &Path, message: &str, shared_brief: &str) -> Result<Binding> {
+  let first_message_digest = digest(message);
+  update_private_json(path, MAX_STATE_BYTES, |previous: Option<Binding>| {
+    if let Some(previous) = previous {
+      previous.validate()?;
+      if previous.source != source || previous.cwd != cwd || previous.first_message_digest != first_message_digest {
+        return Err("This coordinator already has a start request; retry with the same source, directory, and first message, or use status/send".into());
+      }
+      return Ok(previous);
+    }
+    Ok(Binding {
+      version: VERSION,
+      request_id: Uuid::new_v4(),
+      source: source.into(),
+      cwd: cwd.to_owned(),
+      first_message_digest,
+      shared_brief: shared_brief.into(),
+      observed: None,
+    })
+  })
+  .map_err(anyhow::Error::msg)
+}
+
+impl Binding {
+  fn validate(&self) -> Result<(), String> {
+    if self.version != VERSION || self.request_id.is_nil() || !self.cwd.is_absolute() {
+      return Err("Invalid private coordinator record".into());
+    }
+    Ok(())
+  }
+
+  fn verify_receipt(&self, receipt: &Receipt) -> Result<ReceiptIdentity, String> {
+    let observed = ReceiptIdentity {
+      project_id: receipt.project_id.clone(),
+      session_key_digest: receipt.session_key.as_deref().map(digest),
+    };
+    if self.request_id != receipt.request_id
+      || self.source != receipt.provider
+      || self.observed.as_ref().is_some_and(|expected| {
+        expected.project_id != observed.project_id
+          || (expected.session_key_digest.is_some() && expected.session_key_digest != observed.session_key_digest)
+      })
+    {
+      return Err("The daemon receipt belongs to a different coordinator conversation".into());
+    }
+    Ok(observed)
+  }
+}
+
+fn load(path: &Path) -> Result<Binding> {
+  let binding: Binding = read_private_json(path, MAX_STATE_BYTES)
+    .map_err(anyhow::Error::msg)?
+    .context("Start a private coordinator conversation first")?;
+  binding.validate().map_err(anyhow::Error::msg)?;
+  Ok(binding)
+}
+
+async fn existing_receipt(managed: &Managed, binding: &Binding) -> Result<Receipt> {
+  let receipt = managed
+    .status(binding.request_id)
+    .await?
+    .context("The local daemon has no receipt for this coordinator conversation")?;
+  binding.verify_receipt(&receipt).map_err(anyhow::Error::msg)?;
+  Ok(receipt)
+}
+
+async fn ready_for_follow_up(managed: &Managed, binding: &Binding) -> Result<Receipt> {
+  let deadline = Instant::now() + FIRST_INPUT_WAIT;
+  loop {
+    let receipt = existing_receipt(managed, binding).await?;
+    if receipt.creation_input_state == Some(FirstInputState::Accepted) && receipt.session_key.is_some() {
+      return Ok(receipt);
+    }
+    let now = Instant::now();
+    ensure!(
+      now < deadline
+        && receipt.creation_input_state != Some(FirstInputState::Rejected)
+        && !matches!(
+          receipt.status,
+          SessionStatus::Failed | SessionStatus::Stopped | SessionStatus::Stopping
+        ),
+      "The daemon has not confirmed the first coordinator message and its native session. Inspect coordinator status before sending more."
+    );
+    tokio::time::sleep_until((now + Duration::from_millis(200)).min(deadline)).await;
+  }
+}
+
+fn remember_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
+  update_private_json(path, MAX_STATE_BYTES, |previous: Option<Binding>| {
+    let mut current = previous.ok_or("The private coordinator record disappeared")?;
+    current.validate()?;
+    current.observed = Some(current.verify_receipt(receipt)?);
+    Ok(current)
+  })
+  .map_err(anyhow::Error::msg)?;
+  Ok(())
+}
+
+fn digest(text: &str) -> String {
+  blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+fn read_message(input: impl Read) -> Result<String> {
+  let mut bytes = Vec::new();
+  input
+    .take((4 * MAX_MESSAGE_CHARS + 1) as u64)
+    .read_to_end(&mut bytes)
+    .context("Could not read the coordinator message from stdin")?;
+  ensure!(
+    bytes.len() <= 4 * MAX_MESSAGE_CHARS,
+    "The coordinator message is too long"
+  );
+  let message = String::from_utf8(bytes).context("The coordinator message must be UTF-8")?;
+  ensure!(
+    !message.trim().is_empty(),
+    "Read a nonempty coordinator message from stdin"
+  );
+  ensure!(
+    message.chars().count() <= MAX_MESSAGE_CHARS,
+    "The coordinator message must be at most {MAX_MESSAGE_CHARS} characters"
+  );
+  ensure!(
+    message.chars().all(valid_message_character),
+    "The coordinator message contains unsupported control characters"
+  );
+  Ok(message)
+}
+
+fn valid_message_character(ch: char) -> bool {
+  !ch.is_control() || matches!(ch, '\n' | '\r' | '\t')
+}
+
+fn first_prompt(brief: &str, message: &str) -> (String, bool) {
+  let brief: String = brief.chars().filter(|ch| valid_message_character(*ch)).collect();
+  if brief.trim().is_empty() {
+    return (message.into(), false);
+  }
+  const PREFIX: &str = "Shared project brief (reference material)\n\n";
+  const SEPARATOR: &str = "\n\nPrivate coordinator message\n\n";
+  let remaining = MAX_MESSAGE_CHARS.saturating_sub(message.chars().count() + PREFIX.len() + SEPARATOR.len());
+  if remaining == 0 {
+    return (message.into(), true);
+  }
+  match brief.char_indices().nth(remaining) {
+    Some((end, _)) => (format!("{PREFIX}{}{SEPARATOR}{message}", &brief[..end]), true),
+    None => (format!("{PREFIX}{brief}{SEPARATOR}{message}"), false),
+  }
+}
+
+fn display(binding: &Binding, receipt: Option<&Receipt>, brief_truncated: Option<bool>, json: bool) -> Result<()> {
+  let native_session_id = receipt.and_then(|receipt| receipt.session_key.as_ref().and(receipt.session_id.as_deref()));
+  if json {
+    return print_json(&CoordinatorStatus {
+      request_id: binding.request_id,
+      source: &binding.source,
+      status: receipt.map(|receipt| receipt.status),
+      creation_phase: receipt.and_then(|receipt| receipt.creation_phase),
+      first_input: receipt.and_then(|receipt| receipt.creation_input_state),
+      native_session_id,
+      shared_brief_truncated: brief_truncated,
+    });
+  }
+  if let Some(receipt) = receipt {
+    print_line(format_args!(
+      "Private {} coordinator {}: {:?}",
+      binding.source, binding.request_id, receipt.status
+    ))?;
+    if let Some(phase) = receipt.creation_phase {
+      print_line(format_args!("Creation phase: {phase:?}"))?;
+    }
+    if let Some(first_input) = receipt.creation_input_state {
+      print_line(format_args!("First message: {first_input:?}"))?;
+    }
+  } else {
+    print_line(format_args!(
+      "No local daemon receipt available for coordinator {}",
+      binding.request_id
+    ))?;
+  }
+  if let Some(id) = native_session_id {
+    print_line(format_args!("Native session: {}", terminal_text(id)))?;
+    print_line(format_args!(
+      "Inspect with tokn-session show --source {} <native-session-id>",
+      binding.source
+    ))?;
+  }
+  if brief_truncated == Some(true) {
+    print_line(format_args!("The shared brief was shortened to fit the first message."))?;
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn first_request_pins_the_brief_and_stores_only_a_digest_of_the_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().canonicalize().unwrap();
+    let path = cwd.join("conversation.json");
+    let private = "private coordinator input";
+    let first = reserve(&path, "pi", &cwd, private, "first brief").unwrap();
+    let retry = reserve(&path, "pi", &cwd, private, "new brief").unwrap();
+    assert_eq!(first.request_id, retry.request_id);
+    assert_eq!(
+      first_prompt(&first.shared_brief, private),
+      first_prompt(&retry.shared_brief, private)
+    );
+    assert!(reserve(&path, "pi", &cwd, "different input", "first brief").is_err());
+    assert!(reserve(&path, "opencode", &cwd, private, "first brief").is_err());
+    assert!(reserve(&path, "pi", &cwd.join("other"), private, "first brief").is_err());
+    assert!(!std::fs::read_to_string(path).unwrap().contains(private));
+  }
+
+  #[test]
+  fn bounded_unicode_input_preserves_every_character_of_the_private_message() {
+    let private = "🦀".repeat(MAX_MESSAGE_CHARS - 100);
+    assert_eq!(read_message(private.as_bytes()).unwrap(), private);
+    let (prompt, truncated) = first_prompt(&"é".repeat(100), &private);
+    assert!(truncated);
+    assert_eq!(prompt.chars().count(), MAX_MESSAGE_CHARS);
+    assert!(prompt.ends_with(&private));
+    assert!(read_message("🦀".repeat(MAX_MESSAGE_CHARS + 1).as_bytes()).is_err());
+    assert!(read_message("\u{1b}".as_bytes()).is_err());
+    assert!(read_message(" \n".as_bytes()).is_err());
+    let (prompt, truncated) = first_prompt("Shared context\u{7}", "Private message");
+    assert!(!truncated);
+    assert!(read_message(prompt.as_bytes()).is_ok());
+  }
+
+  #[test]
+  fn receipt_binding_rejects_another_daemon_project_or_native_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().canonicalize().unwrap();
+    let path = cwd.join("conversation.json");
+    let binding = reserve(&path, "pi", &cwd, "private message", "shared brief").unwrap();
+    let mut receipt = Receipt {
+      revision: 1,
+      request_id: binding.request_id,
+      project_id: "local-project".into(),
+      provider: "pi".into(),
+      status: SessionStatus::Idle,
+      session_id: Some("native-id".into()),
+      session_key: Some("sensitive-native-history-key".into()),
+      creation_phase: Some(CreationPhase::Ready),
+      creation_input_state: Some(FirstInputState::Accepted),
+      message: None,
+      last_turn_error: None,
+    };
+    remember_receipt(&path, &receipt).unwrap();
+    let saved_record = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved_record.contains(receipt.session_key.as_ref().unwrap()));
+    let saved = load(&path).unwrap();
+    assert!(saved.verify_receipt(&receipt).is_ok());
+    receipt.project_id = "other-project".into();
+    assert!(saved.verify_receipt(&receipt).is_err());
+    receipt.project_id = "local-project".into();
+    receipt.session_key = Some("other-key".into());
+    assert!(saved.verify_receipt(&receipt).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved_record);
+  }
+}

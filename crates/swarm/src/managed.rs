@@ -143,21 +143,45 @@ impl Managed {
     target: &WorktreeTarget,
     prompt: &str,
   ) -> Result<Receipt> {
+    self
+      .create_in(request_id, source, &target.worktree, prompt, || {
+        let current = worktree::inspect(&target.worktree, &target.base_ref)?;
+        ensure!(
+          target.same_anchors(&current),
+          "The checkout or base changed before dispatch; preview the target again"
+        );
+        Ok(())
+      })
+      .await
+  }
+
+  pub(crate) async fn dispatch_private(
+    &self,
+    request_id: Uuid,
+    source: &str,
+    cwd: &Path,
+    prompt: &str,
+  ) -> Result<Receipt> {
+    self
+      .create_in(request_id, source, cwd, prompt, || checked_folder(cwd).map(|_| ()))
+      .await
+  }
+
+  async fn create_in(
+    &self,
+    request_id: Uuid,
+    source: &str,
+    folder: &Path,
+    prompt: &str,
+    verify_target: impl FnOnce() -> Result<()>,
+  ) -> Result<Receipt> {
     let provider = match source {
       "opencode" => "open_code",
       "codex" | "pi" | "zcode" | "qoder" | "grok" | "dsh" => source,
       _ => bail!("Unsupported managed agent provider {source}"),
     };
     // Use the daemon's canonical registration for this exact folder.
-    let worktree = target
-      .worktree
-      .canonicalize()
-      .context("Could not resolve the agent working directory")?;
-    ensure!(
-      worktree == target.worktree && worktree.is_dir(),
-      "The saved dispatch checkout has moved"
-    );
-    let folder_path = worktree.to_str().context("The agent working directory must be UTF-8")?;
+    let folder_path = checked_folder(folder)?;
     let project: RegisteredProject = self
       .request("register_project", json!({"folder_path": folder_path}))
       .await?;
@@ -196,11 +220,7 @@ impl Managed {
       );
     }
 
-    let current = worktree::inspect(&worktree, &target.base_ref)?;
-    ensure!(
-      target.same_anchors(&current),
-      "The checkout or base changed before dispatch; preview the target again"
-    );
+    verify_target()?;
     let receipt: std::result::Result<Receipt, CreationError> = self
       .request(
         "create_project_session",
@@ -264,6 +284,17 @@ impl Managed {
       .await
       .map_err(anyhow::Error::msg)
   }
+}
+
+fn checked_folder(folder: &Path) -> Result<&str> {
+  let resolved = folder
+    .canonicalize()
+    .context("Could not resolve the agent working directory")?;
+  ensure!(
+    resolved == folder && resolved.is_dir(),
+    "The saved agent working directory has moved"
+  );
+  folder.to_str().context("The agent working directory must be UTF-8")
 }
 
 fn matching_receipt(receipt: Receipt, request_id: Uuid, project_id: &str, provider: &str) -> Result<Receipt> {
