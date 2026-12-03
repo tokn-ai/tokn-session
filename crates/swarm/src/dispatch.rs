@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::managed::{Live, Managed, Receipt};
+use crate::managed::{Attention, Live, Managed, Receipt};
 use crate::runs::{ManagedRun, Outcome, Run, TaskRuns};
 use crate::worktree::{self, WorktreeTarget};
 
@@ -95,8 +95,26 @@ pub(crate) struct Observation {
   pub(crate) daemon_error: Option<String>,
   pub(crate) live: Option<Live>,
   pub(crate) live_error: Option<String>,
+  pub(crate) attention: Option<Attention>,
+  pub(crate) attention_error: Option<String>,
   pub(crate) worktree: Option<WorktreeTarget>,
   pub(crate) worktree_error: Option<String>,
+}
+
+pub(crate) async fn current_receipt(daemon: &Managed, binding: &ManagedRun) -> Result<Option<Receipt>> {
+  let receipt = daemon.status(binding.daemon_request_id).await?;
+  if let Some(receipt) = &receipt {
+    ensure!(
+      receipt.request_id == binding.daemon_request_id
+        && receipt.provider == binding.provider
+        && binding
+          .receipt
+          .as_ref()
+          .is_none_or(|saved| saved.project_id == receipt.project_id),
+      "daemon reported a different job"
+    );
+  }
+  Ok(receipt)
 }
 
 pub(crate) async fn observe(executable: &Path, record: Run) -> Result<Observation> {
@@ -106,24 +124,23 @@ pub(crate) async fn observe(executable: &Path, record: Run) -> Result<Observatio
     .context("job requires a managed dispatch record")?;
   let remote = async {
     let daemon = Managed::connect(executable).await?;
-    let receipt = daemon.status(binding.daemon_request_id).await?;
-    let live = if let Some(receipt) = &receipt {
-      ensure!(
-        receipt.request_id == binding.daemon_request_id && receipt.provider == binding.provider,
-        "daemon reported a different job"
-      );
-      daemon.live(receipt).await
+    let receipt = current_receipt(&daemon, binding).await?;
+    let (live, attention) = if let Some(receipt) = &receipt {
+      tokio::join!(daemon.live(receipt), async {
+        daemon.attention(receipt).await.map(Some)
+      })
     } else {
-      Ok(None)
+      (Ok(None), Ok(None))
     };
-    Ok::<_, anyhow::Error>((receipt, live))
+    Ok::<_, anyhow::Error>((receipt, live, attention))
   }
   .await;
-  let (receipt, daemon_error, live, live_error) = match remote {
-    Ok((receipt, Ok(live))) => (receipt, None, live, None),
-    Ok((receipt, Err(error))) => (receipt, None, None, Some(format!("{error:#}"))),
-    Err(error) => (None, Some(format!("{error:#}")), None, None),
+  let (receipt, daemon_error, live, attention) = match remote {
+    Ok((receipt, live, attention)) => (receipt, None, live, attention),
+    Err(error) => (None, Some(format!("{error:#}")), Ok(None), Ok(None)),
   };
+  let (live, live_error) = observed(live);
+  let (attention, attention_error) = observed(attention);
   let (worktree, worktree_error) = match worktree::inspect(&binding.target.worktree, &binding.target.base_ref) {
     Ok(current)
       if current.worktree == binding.target.worktree && current.git_common_dir == binding.target.git_common_dir =>
@@ -142,9 +159,18 @@ pub(crate) async fn observe(executable: &Path, record: Run) -> Result<Observatio
     daemon_error,
     live,
     live_error,
+    attention,
+    attention_error,
     worktree,
     worktree_error,
   })
+}
+
+fn observed<T>(result: Result<Option<T>>) -> (Option<T>, Option<String>) {
+  match result {
+    Ok(value) => (value, None),
+    Err(error) => (None, Some(format!("{error:#}"))),
+  }
 }
 
 #[cfg(test)]

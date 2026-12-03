@@ -1,12 +1,10 @@
 //! Desktop owns a subscription to the daemon. Dropping it only disconnects this Viewer.
-use reqwest::Response;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
-use tokn_session_daemon::DaemonClient;
+use tokn_session_daemon::{DaemonClient, DaemonEvents};
 
 #[derive(Default)]
 pub struct LocalViewer {
@@ -51,7 +49,7 @@ impl LocalViewer {
       .connection
       .get_or_try_init(|| async {
         let client = tokn_session_daemon::ensure().await?;
-        let response = client.events().await?;
+        let stream = client.event_stream().await?;
         let (sender, client) = watch::channel(Some(client));
         let app = app.clone();
         let closed = self.closed.clone();
@@ -59,7 +57,7 @@ impl LocalViewer {
           tokio::select! {
             biased;
             _ = closed.cancelled() => {}
-            _ = forward_events(app, sender, response) => {}
+            _ = forward_events(app, sender, stream) => {}
           }
         });
         Ok::<_, String>(Connection { client, events })
@@ -89,24 +87,16 @@ impl LocalViewer {
   }
 }
 
-async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClient>>, mut response: Response) {
+async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClient>>, mut stream: DaemonEvents) {
   loop {
-    let mut records = EventRecords::default();
-    while let Ok(Some(chunk)) = response.chunk().await {
-      if records
-        .receive(&chunk, |record| {
-          if record.event == "ready" {
-            return;
-          }
-          if record.event == "relay-status" {
-            crate::runtime_management::changed(&app);
-          }
-          let _ = app.emit(&record.event, record.payload);
-        })
-        .is_err()
-      {
-        break;
+    while let Ok(Some(record)) = stream.next().await {
+      if record.event == "ready" {
+        continue;
       }
+      if record.event == "relay-status" {
+        crate::runtime_management::changed(&app);
+      }
+      let _ = app.emit(&record.event, record.payload);
     }
 
     client.send_replace(None);
@@ -114,9 +104,9 @@ async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClien
     loop {
       tokio::time::sleep(delay).await;
       if let Ok(Some(next)) = tokn_session_daemon::discover().await
-        && let Ok(events) = next.events().await
+        && let Ok(events) = next.event_stream().await
       {
-        response = events;
+        stream = events;
         client.send_replace(Some(next));
         // A stream gap may cover the last delta to a now-idle session or list.
         crate::runtime_management::changed(&app);
@@ -134,56 +124,9 @@ async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClien
   }
 }
 
-#[derive(Deserialize)]
-struct EventRecord {
-  event: String,
-  payload: Value,
-}
-
-#[derive(Default)]
-struct EventRecords {
-  partial: Vec<u8>,
-}
-
-impl EventRecords {
-  fn receive(&mut self, chunk: &[u8], mut emit: impl FnMut(EventRecord)) -> Result<(), ()> {
-    for bytes in chunk.split_inclusive(|byte| *byte == b'\n') {
-      if self.partial.len().saturating_add(bytes.len()) > tokn_viewer_core::service_protocol::MAX_RETAINED_WINDOW_BYTES
-      {
-        return Err(());
-      }
-      self.partial.extend_from_slice(bytes);
-      if bytes.last() == Some(&b'\n') {
-        let record = serde_json::from_slice(&self.partial).map_err(|_| ())?;
-        self.partial.clear();
-        emit(record);
-      }
-    }
-    Ok(())
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn event_frames_span_chunks_and_utf8_boundaries() {
-    let mut stream = EventRecords::default();
-    let mut events = Vec::new();
-    let mut bytes = br#"{"event":"ready","payload":{}}"#.to_vec();
-    bytes.extend_from_slice("\n{\"event\":\"change\",\"payload\":\"雪\"}\n".as_bytes());
-    for chunk in bytes.chunks(2) {
-      stream
-        .receive(chunk, |record| events.push((record.event, record.payload)))
-        .unwrap();
-    }
-    assert_eq!(
-      events,
-      vec![("ready".into(), json!({})), ("change".into(), json!("雪"))]
-    );
-    assert!(stream.receive(b"invalid\n", |_| {}).is_err());
-  }
 
   #[tokio::test]
   async fn closing_an_unused_viewer_does_not_start_a_daemon() {

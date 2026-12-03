@@ -2,21 +2,23 @@ mod board;
 mod dispatch;
 mod managed;
 mod runs;
+mod watch;
 mod worker;
 mod worktree;
 
 use std::collections::HashSet;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::board::{Board, Task, validate_slug};
 use crate::dispatch::{Observation, Submission};
+use crate::managed::{ActionStatus, Answer, Attention, ControlResult, Delivery, Managed, Receipt};
 use crate::runs::{Outcome, Run, Runs, TaskRuns};
 use crate::worker::Worker;
 
@@ -104,13 +106,22 @@ enum Command {
     request_id: Option<Uuid>,
   },
   /// Reconnect to a dispatched job and inspect its receipt, session, and current worktree.
-  Job {
-    task: String,
-    #[arg(long = "as")]
-    actor: String,
+  Job(JobSelection),
+  /// Watch live progress and pending human requests for one local task.
+  Watch(JobSelection),
+  /// Answer the exact pending question or permission request using a JSON object on stdin.
+  Answer(JobSelection),
+  /// Send a follow-up, steer an active turn, or queue a message where the provider supports it.
+  Send {
+    #[command(flatten)]
+    job: JobSelection,
     #[arg(long)]
-    request_id: Option<Uuid>,
+    prompt: String,
+    #[arg(long, value_enum)]
+    delivery: Option<Delivery>,
   },
+  /// Stop an active turn or cancel a creation that has no verified session yet.
+  Stop(JobSelection),
   /// Start a new Grok session for each selected task, in parallel.
   Run {
     #[arg(long = "as")]
@@ -132,6 +143,35 @@ enum Command {
     #[arg(long = "as")]
     actor: String,
   },
+}
+
+#[derive(Args)]
+struct JobSelection {
+  task: String,
+  #[arg(long = "as")]
+  actor: String,
+  #[arg(long)]
+  request_id: Option<Uuid>,
+}
+
+impl JobSelection {
+  fn load(&self, runs: &Runs) -> Result<Run> {
+    runs
+      .managed(&self.task, self.request_id)?
+      .context("no local managed dispatch for this task")
+  }
+
+  async fn active_daemon(&self, runs: &Runs) -> Result<(Managed, Receipt)> {
+    let run = self.load(runs)?;
+    let binding = run.managed.context("missing managed job binding")?;
+    let daemon = Managed::existing()
+      .await?
+      .context("the local Tokn daemon is disconnected")?;
+    let receipt = dispatch::current_receipt(&daemon, &binding)
+      .await?
+      .context("daemon has no receipt for this request")?;
+    Ok((daemon, receipt))
+  }
 }
 
 #[derive(Clone)]
@@ -259,16 +299,49 @@ async fn main() -> Result<()> {
       let run = dispatch::submit(&worker.tokn_session, &history, submission).await?;
       print_runs(std::slice::from_ref(&run), json)
     }
-    Command::Job {
-      task,
-      actor,
-      request_id,
-    } => {
-      let record = local_runs(&actor)?
-        .managed(&task, request_id)?
-        .context("no locally recorded managed dispatch for this task")?;
+    Command::Job(selection) => {
+      let record = selection.load(&local_runs(&selection.actor)?)?;
       let job = dispatch::observe(&worker.tokn_session, record).await?;
       print_job(&job, json)
+    }
+    Command::Watch(selection) => {
+      let run = selection.load(&local_runs(&selection.actor)?)?;
+      let binding = run.managed.context("missing managed job binding")?;
+      tokio::select! {
+        result = watch::watch(&binding, |update| print_watch(update, json)) => result,
+        result = tokio::signal::ctrl_c() => result.context("cannot listen for interrupt"),
+      }
+    }
+    Command::Answer(selection) => {
+      let answer = read_answer()?;
+      assigned_task(&board, &selection.task, &selection.actor)?;
+      let (daemon, receipt) = selection.active_daemon(&local_runs(&selection.actor)?).await?;
+      let result = daemon.answer(&receipt, answer).await?;
+      if json {
+        print_json(&result)?;
+      } else {
+        print_line(format_args!("Human response  {:?}", result.status))?;
+      }
+      ensure!(
+        matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
+        "inspect the current pending request before resubmitting any answer"
+      );
+      Ok(())
+    }
+    Command::Send { job, prompt, delivery } => {
+      ensure!(
+        !prompt.trim().is_empty() && !prompt.contains('\0'),
+        "prompt must contain text without NUL bytes"
+      );
+      assigned_task(&board, &job.task, &job.actor)?;
+      let (daemon, receipt) = job.active_daemon(&local_runs(&job.actor)?).await?;
+      let result = daemon.send(&receipt, Uuid::new_v4(), &prompt, delivery).await?;
+      print_control(&result, json)
+    }
+    Command::Stop(selection) => {
+      let (daemon, receipt) = selection.active_daemon(&local_runs(&selection.actor)?).await?;
+      let result = daemon.stop(&receipt, Uuid::new_v4()).await?;
+      print_control(&result, json)
     }
     Command::Run { actor, jobs } => {
       let runs = local_runs(&actor)?;
@@ -512,6 +585,11 @@ fn print_job(job: &Observation, json: bool) -> Result<()> {
   } else if let Some(error) = &job.live_error {
     print_line(format_args!("Session control unavailable  {}", terminal_text(error)))?;
   }
+  if let Some(attention) = &job.attention {
+    print_attention(attention)?;
+  } else if let Some(error) = &job.attention_error {
+    print_line(format_args!("Human requests unavailable  {}", terminal_text(error)))?;
+  }
   if let Some(target) = &job.worktree {
     print_line(format_args!("{}", target_text(target)))?;
   } else if let Some(error) = &job.worktree_error {
@@ -521,6 +599,132 @@ fn print_job(job: &Observation, json: bool) -> Result<()> {
     ))?;
     if let Some(binding) = &job.run.managed {
       print_line(format_args!("Saved dispatch target\n{}", target_text(&binding.target)))?;
+    }
+  }
+  Ok(())
+}
+
+fn read_answer() -> Result<Answer> {
+  const MAX_BYTES: u64 = 64 * 1024;
+  let mut bytes = Vec::new();
+  io::stdin().lock().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+  ensure!(bytes.len() as u64 <= MAX_BYTES, "answer exceeds its size limit");
+  serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("stdin must contain an answer JSON object"))
+}
+
+fn print_control(result: &ControlResult, json: bool) -> Result<()> {
+  if json {
+    print_json(result)?;
+  } else {
+    print_line(format_args!(
+      "{:?}  {}  {}",
+      result.status,
+      result.request_id,
+      terminal_text(&result.message)
+    ))?;
+  }
+  ensure!(
+    matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
+    "inspect the job before sending another action"
+  );
+  Ok(())
+}
+
+fn print_watch(update: watch::WatchUpdate, json: bool) -> Result<()> {
+  if json {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, &update)?;
+    writeln!(output)?;
+    return Ok(());
+  }
+  let watch::WatchUpdate::Snapshot(snapshot) = update else {
+    return print_line(format_args!("Daemon event stream disconnected. Waiting to reconnect."));
+  };
+  if let Some(receipt) = snapshot.receipt {
+    print_line(format_args!(
+      "Daemon receipt  {:?}  {}",
+      receipt.status, receipt.provider
+    ))?;
+    if let Some(detail) = receipt.last_turn_error.or(receipt.message) {
+      print_line(format_args!("{}", terminal_text(&detail)))?;
+    }
+  } else {
+    print_line(format_args!("Waiting for a daemon receipt"))?;
+  }
+  let running = snapshot
+    .live
+    .as_ref()
+    .and_then(|live| live.is_running)
+    .or_else(|| snapshot.activity.as_ref().and_then(|activity| activity.is_running));
+  if let Some(running) = running {
+    print_line(format_args!("Worker  {}", if running { "running" } else { "idle" }))?;
+  }
+  if let Some(live) = snapshot.live.and_then(|live| live.live_output) {
+    for part in live.parts {
+      print_line(format_args!("{}", terminal_text(&part.text)))?;
+    }
+  } else if let Some(preview) = snapshot.activity.and_then(|activity| activity.latest_assistant_message) {
+    print_line(format_args!("{}", terminal_text(&preview.preview)))?;
+  }
+  if let Some(attention) = &snapshot.attention {
+    print_attention(attention)?;
+  }
+  if let Some(error) = snapshot.agent_error {
+    print_line(format_args!("{}", terminal_text(&error)))?;
+  }
+  Ok(())
+}
+
+fn print_attention(attention: &Attention) -> Result<()> {
+  if !attention.interactions.is_empty() {
+    if let (Some(runtime), Some(instance)) = (&attention.runtime_id, &attention.instance_id) {
+      print_line(format_args!(
+        "Runtime {}  instance {}",
+        terminal_text(runtime),
+        terminal_text(instance)
+      ))?;
+    }
+    for request in &attention.interactions {
+      let state = if request.response_pending {
+        "Response pending"
+      } else {
+        "Needs input"
+      };
+      print_line(format_args!(
+        "{state}  {}  {}",
+        terminal_text(&request.interaction_id),
+        terminal_text(&request.title)
+      ))?;
+      if let Some(details) = &request.details {
+        print_line(format_args!("  {}", terminal_text(details)))?;
+      }
+      if !request.permission_decisions.is_empty() {
+        let decisions = serde_json::to_string(&request.permission_decisions)?;
+        print_line(format_args!("  Choices  {decisions}"))?;
+      }
+      for question in &request.questions {
+        print_line(format_args!(
+          "  {}  {}",
+          terminal_text(&question.question_id),
+          terminal_text(&question.prompt)
+        ))?;
+        for option in &question.options {
+          print_line(format_args!("    {}", terminal_text(&option.label)))?;
+        }
+      }
+    }
+  }
+  if let Some(dialog) = &attention.pi_dialog {
+    print_line(format_args!(
+      "Needs input  {}  {}",
+      terminal_text(&dialog.dialog_id),
+      terminal_text(&dialog.title)
+    ))?;
+    if let Some(message) = &dialog.message {
+      print_line(format_args!("  {}", terminal_text(message)))?;
+    }
+    for option in &dialog.options {
+      print_line(format_args!("    {}", terminal_text(option)))?;
     }
   }
   Ok(())
