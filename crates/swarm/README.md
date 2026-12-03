@@ -216,14 +216,23 @@ the worker client with `project job JOB_ID --local`.
 ### Dispatch from the live project
 
 The assigned teammate previews an existing checkout and starts a worker on
-their own machine. The shared job holds the Git branch, base, and commit of
-that launch. The local receipt binds it to one native session and worktree.
+their own machine. The preview shows the task assignee, provider, repository,
+branch, worktree, head, base commit, and whether the checkout is dirty. It
+proposes a job ID and leaves the project board and worker state alone.
 
 ```sh
-tokn-swarm target --cwd ../export-examples --base origin/dev
 tokn-swarm project --profile ~/.tokn/swarm/profiles/alex dispatch examples \
-  --source pi --cwd ../export-examples --base origin/dev
+  --source pi --cwd ../export-examples --base origin/dev --preview
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex dispatch examples \
+  --source pi --cwd ../export-examples --base origin/dev \
+  --request-id "$request_id" --at "$board_revision" --expect-target "$target_fingerprint"
 ```
+
+Use the proposed ID, board revision, and target fingerprint shown in the
+preview. With `--json`, those values appear as `request_id`, `board_revision`,
+and `target_fingerprint`. If the board or target changes before the worker
+launches, inspect the current target again. A dirty preview records the dirty
+status of the checkout. Review any uncommitted changes separately.
 
 Copy the job ID from dispatch or project status. A teammate can inspect it
 with `project job JOB_ID` or follow updates with `project watch`. The worker
@@ -238,8 +247,8 @@ private details and native interaction IDs. That same client can use
 `project send JOB_ID --prompt ...`, `project stop JOB_ID`, or
 `project answer JOB_ID`. Answer uses the same JSON format described below.
 
-Retry dispatch with the same job ID to recover its original task and target,
-including after a handoff or a commit created by the worker. Without
+Retry the same pinned dispatch to recover its original job, including after
+a handoff or a commit created by a launched worker. Without
 `--request-id`, the first job for that task has a stable ID on this runner.
 Pass a fresh UUID when deliberately starting a new job. Profiles authorize
 access to the shared board. A job's local binding belongs to its launching

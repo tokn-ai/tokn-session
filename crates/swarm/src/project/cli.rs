@@ -404,6 +404,9 @@ impl ProjectArgs {
       ProjectCommand::Peer(command) => return peer_cli::run(command, &client, &credential, json).await,
       ProjectCommand::Artifact(command) => return artifact_cli::run(command, &client, &credential, json).await,
       ProjectCommand::Dispatch(args) => {
+        if args.preview {
+          return args.show_preview(&client, &credential, json).await;
+        }
         let profile = profile
           .parent()
           .and_then(Path::parent)
