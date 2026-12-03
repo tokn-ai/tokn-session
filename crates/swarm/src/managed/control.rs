@@ -28,17 +28,33 @@ impl Managed {
     text: &str,
     delivery: Option<Delivery>,
   ) -> Result<ControlResult> {
-    let session_key = receipt
-      .session_key
-      .as_deref()
-      .context("the daemon has no verified native session yet")?;
     self
       .control(
         "submit_session_input",
         request_id,
-        json!({"request_id": request_id, "session_key": session_key, "text": text, "delivery": delivery}),
+        input_request(receipt, request_id, text, delivery)?,
       )
       .await
+  }
+
+  pub(crate) async fn input_receipt(
+    &self,
+    receipt: &Receipt,
+    request_id: Uuid,
+    text: &str,
+    delivery: Option<Delivery>,
+  ) -> Result<ControlResult> {
+    let result: ControlResult = self
+      .request(
+        "get_session_input_receipt",
+        input_request(receipt, request_id, text, delivery)?,
+      )
+      .await?;
+    ensure!(
+      result.request_id == request_id,
+      "daemon replied for a different input receipt"
+    );
+    Ok(result)
   }
 
   pub(crate) async fn stop(&self, receipt: &Receipt, request_id: Uuid) -> Result<ControlResult> {
@@ -94,6 +110,14 @@ impl Managed {
     );
     Ok(result)
   }
+}
+
+fn input_request(receipt: &Receipt, request_id: Uuid, text: &str, delivery: Option<Delivery>) -> Result<Value> {
+  let session_key = receipt
+    .session_key
+    .as_deref()
+    .context("the daemon has no verified native session yet")?;
+  Ok(json!({"request_id": request_id, "session_key": session_key, "text": text, "delivery": delivery}))
 }
 
 fn unconfirmed(request_id: Uuid) -> ControlResult {

@@ -129,6 +129,11 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
   Some(match command {
     "get_session_creation_options" => call!(get_session_creation_options),
     "submit_bound_input" => call!(submit_bound_input),
+    "get_session_input_receipt" => state
+      .service
+      .get_session_input_receipt(request!("request"))
+      .map_err(invalid)
+      .and_then(encode),
     "list_session_creation_models" => call!(list_session_creation_models),
     "get_managed_session" => call!(get_managed_session),
     "stop_managed_session" => call!(stop_managed_session),

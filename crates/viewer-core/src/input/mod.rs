@@ -111,6 +111,13 @@ impl InputBroker {
   ) -> Option<SubmitSessionInputResponse> {
     self.0.control_receipt(&target.identity(), request)
   }
+  pub(crate) fn retained_message_receipt(
+    &self,
+    target: &InputTarget,
+    request: &SubmitSessionInputRequest,
+  ) -> Option<SubmitSessionInputResponse> {
+    self.0.retained_message_receipt(&target.identity(), request)
+  }
   pub(crate) async fn submit_custom<F>(
     &self,
     target: &InputTarget,

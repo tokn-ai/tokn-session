@@ -37,7 +37,11 @@ watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Project and
 attention watches resume their last displayed revision after transient errors.
 The worker client claims and delivers review feedback to its original native
-session. Typed peer requests and results have participant-only views and
+session. Its owner can authorize a background route for one note expressly
+routed by a named teammate to an exact PR epoch and live Grok worker. The
+runner verifies membership, assignment, and checkout before sending and uses
+read-only daemon receipts to settle an uncertain report after reconnect.
+Typed peer requests and results have participant-only views and
 separate revisions. Each member can import a selected peer message into their
 original coordinator with a local delivery record. The project attention view
 groups worker input, job interruptions, failed checks, reviews and incoming

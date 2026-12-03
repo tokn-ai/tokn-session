@@ -297,6 +297,31 @@ client checks the PR and its local checkout before delivering a note to the
 original native session. If the delivery is unconfirmed, inspect the session
 and record the outcome using `project reconcile-feedback` with the action ID.
 
+### Route one review note to its worker
+
+The person running the original Grok worker can authorize one note from a
+named teammate for the exact inspected PR commits. The reviewer opts in on
+that note. The route runs in the background on the worker's client. It waits
+until the verified worker is idle and delivers through the original native
+session using the worker's existing tool permissions.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex feedback-route start "$job_id" \
+  --from river --expect-base "$reviewed_base" --expect-head "$reviewed_head"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river feedback "$job_id" \
+  --expect-base "$reviewed_base" --expect-head "$reviewed_head" \
+  --note 'Cover the empty calendar in the export test.' --route-to-worker
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex feedback-route status "$job_id"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex feedback-route stop "$job_id"
+```
+
+The route is tied to an open task, the active reviewer, the verified worker,
+and a clean checkout matching the reviewed base and head. Inspect and
+authorize the next revision separately. Ordinary feedback stays queued for
+manual delivery. If a routed note's outcome is uncertain, Swarm looks up
+the original input receipt. Use `project reconcile-feedback` after verifying
+the native session if the daemon no longer has a conclusive receipt.
+
 After reviewing the next revision, an authorized teammate can submit the
 GitHub review and request a squash merge using the base and head shown in
 that review. Copy both commit IDs from `project review`.

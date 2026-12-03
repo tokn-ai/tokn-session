@@ -16,6 +16,7 @@ use crate::{print_json, print_json_line, print_line};
 use super::artifact_cli::{self, ArtifactCommand};
 use super::ci_watch::{self, CiCommand};
 use super::coordinator::{self, CoordinatorCommand};
+use super::feedback_route::{self, FeedbackRouteCommand};
 use super::local_job::{DispatchArgs, LocalJobs};
 use super::peer_cli::{self, PeerCommand};
 use super::publisher;
@@ -161,7 +162,13 @@ enum ProjectCommand {
     note: String,
     #[arg(long)]
     request_id: Option<Uuid>,
+    /// Let a matching owner-approved route send the note to the original worker.
+    #[arg(long)]
+    route_to_worker: bool,
   },
+  /// Authorize one review note to reach the original local worker.
+  #[command(subcommand)]
+  FeedbackRoute(FeedbackRouteCommand),
   /// Deliver one teammate's feedback to this client's original worker.
   DeliverFeedback {
     job: Uuid,
@@ -490,6 +497,7 @@ impl ProjectArgs {
         expect_base,
         note,
         request_id,
+        route_to_worker,
       } => {
         let feedback = reviews
           .feedback(
@@ -498,6 +506,7 @@ impl ProjectArgs {
             &expect_head,
             note,
             request_id.unwrap_or_else(Uuid::new_v4),
+            route_to_worker,
           )
           .await?;
         return if json {
@@ -508,6 +517,26 @@ impl ProjectArgs {
             feedback.id, feedback.head_sha
           ))
         };
+      }
+      ProjectCommand::FeedbackRoute(command) => {
+        let profile_dir = profile
+          .parent()
+          .and_then(Path::parent)
+          .context("Missing project profile directory")?;
+        let state_root = private_path(&local_state_dir(state_dir)?)?;
+        return feedback_route::run(
+          command,
+          feedback_route::Context {
+            client: &client,
+            credential: &credential,
+            profile_dir,
+            state_root: &state_root,
+            tokn_session,
+            port: self.port,
+            json,
+          },
+        )
+        .await;
       }
       ProjectCommand::DeliverFeedback { job, feedback, remote } => {
         let feedback = reviews.deliver(&local_jobs()?, job, feedback, &remote).await?;

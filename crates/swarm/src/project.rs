@@ -4,6 +4,7 @@ mod attention;
 mod ci_watch;
 mod cli;
 mod coordinator;
+mod feedback_route;
 mod jobs;
 mod local_job;
 mod peer_cli;
@@ -12,6 +13,7 @@ mod publisher;
 mod review_job;
 mod reviews;
 mod transport;
+mod watch_process;
 mod worker_grants;
 mod worktree_job;
 
@@ -150,6 +152,8 @@ enum Command {
     id: Uuid,
     expected_revision: u64,
     action_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_reviewer: Option<Uuid>,
   },
   FinishFeedback {
     job: Uuid,
@@ -571,9 +575,10 @@ impl State {
         id,
         expected_revision,
         action_id,
+        automatic_reviewer,
       } => {
         return self
-          .claim_feedback(job, member, id, expected_revision, action_id)
+          .claim_feedback(job, member, id, expected_revision, action_id, automatic_reviewer)
           .map(Reply::Feedback);
       }
       Command::FinishFeedback {

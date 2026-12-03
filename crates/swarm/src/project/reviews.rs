@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::board::validate_text;
 use crate::forge::validate_repository;
 
-use super::{ProjectError, ProjectResult, State, invalid};
+use super::{Access, ProjectError, ProjectResult, State, invalid};
 
 const MAX_FEEDBACK_BYTES: usize = 1024;
 const MAX_REVIEW_FEEDBACK: usize = 32;
@@ -63,6 +63,8 @@ pub(crate) struct ReviewSummary {
   pub(crate) epoch: u64,
   pub(crate) evidence: Option<ReviewEvidence>,
   pub(crate) pending_feedback: usize,
+  #[serde(default, skip_serializing_if = "is_zero")]
+  pub(crate) feedback_needs_confirmation: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -73,6 +75,8 @@ pub(crate) struct FeedbackInput {
   pub(crate) base_sha: String,
   pub(crate) head_sha: String,
   pub(crate) note: String,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub(crate) route_to_worker: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -85,6 +89,8 @@ pub(crate) struct FeedbackView {
   pub(crate) head_sha: String,
   pub(crate) revision: u64,
   pub(crate) note: String,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub(crate) route_to_worker: bool,
   pub(crate) delivery: FeedbackDelivery,
 }
 
@@ -237,6 +243,7 @@ impl State {
       head_sha: input.head_sha,
       revision: 1,
       note: input.note,
+      route_to_worker: input.route_to_worker,
       delivery: FeedbackDelivery::Pending,
     };
     review.feedback.push(StoredFeedback {
@@ -254,8 +261,26 @@ impl State {
     id: Uuid,
     expected_revision: u64,
     action_id: Uuid,
+    automatic_reviewer: Option<Uuid>,
   ) -> ProjectResult<FeedbackView> {
     self.require_review_owner(job, owner)?;
+    if let Some(reviewer) = automatic_reviewer {
+      let admission = &self.jobs[&job].admission;
+      let active_reviewer = self
+        .members
+        .get(&reviewer)
+        .is_some_and(|member| matches!(member.access, Access::Active { .. }));
+      let assigned = self.tasks.get(&admission.job.task).is_some_and(|task| {
+        task.completion.is_none()
+          && self
+            .members
+            .get(&owner)
+            .is_some_and(|member| member.name == task.assignee)
+      });
+      if reviewer == owner || !active_reviewer || !assigned {
+        return Err(ProjectError::Forbidden);
+      }
+    }
     if action_id.is_nil() {
       return Err(invalid_message("Invalid feedback delivery action ID"));
     }
@@ -264,6 +289,11 @@ impl State {
     let view = &review.feedback[index].view;
     view.check_revision(expected_revision)?;
     review.require_current(view.epoch, &view.base_sha, &view.head_sha)?;
+    if let Some(reviewer) = automatic_reviewer
+      && (view.author != reviewer || !view.route_to_worker || view.delivery != FeedbackDelivery::Pending)
+    {
+      return Err(conflict("This feedback is not eligible for automatic delivery"));
+    }
     if !matches!(
       view.delivery,
       FeedbackDelivery::Pending | FeedbackDelivery::NotSent { .. }
@@ -379,6 +409,11 @@ impl StoredReview {
       epoch: self.epoch,
       evidence: self.evidence.clone(),
       pending_feedback,
+      feedback_needs_confirmation: self
+        .feedback
+        .iter()
+        .filter(|item| item.view.route_to_worker && matches!(item.view.delivery, FeedbackDelivery::Uncertain { .. }))
+        .count(),
     }
   }
 
@@ -426,6 +461,7 @@ impl FeedbackView {
       && self.base_sha == input.base_sha
       && self.head_sha == input.head_sha
       && self.note == input.note
+      && self.route_to_worker == input.route_to_worker
   }
 
   fn check_revision(&self, expected_revision: u64) -> ProjectResult<()> {
@@ -438,6 +474,10 @@ impl FeedbackView {
 
 fn invalid_message(message: &str) -> ProjectError {
   ProjectError::Invalid(message.into())
+}
+
+fn is_zero(count: &usize) -> bool {
+  *count == 0
 }
 
 fn conflict(message: &str) -> ProjectError {
@@ -521,7 +561,74 @@ mod tests {
       base_sha: evidence.base_sha.clone(),
       head_sha: evidence.head_sha.clone(),
       note: "Verify the reused review receipt.".into(),
+      route_to_worker: false,
     }
+  }
+
+  #[test]
+  fn routing_claim_requires_the_exact_active_reviewer_and_an_explicit_note() -> Result<()> {
+    let (mut state, job, owner) = project()?;
+    state.link_review(job, owner, link()).unwrap();
+    let review = state.publish_review(job, 1, evidence()).unwrap();
+    let mut peers = Vec::new();
+    for name in ["reviewer", "observer"] {
+      let invitation = Credential::generate(state.project_id, Uuid::new_v4());
+      let member = Credential::generate(state.project_id, invitation.member_id);
+      state.invite(name.into(), &invitation).unwrap();
+      state.join(&invitation, &member).unwrap();
+      peers.push(member.member_id);
+    }
+    let [reviewer, observer] = [peers[0], peers[1]];
+    let input = feedback(&review);
+    let manual = state.queue_feedback(job, reviewer, input.clone()).unwrap();
+    assert!(!serde_json::to_string(&manual)?.contains("route_to_worker"));
+    assert!(matches!(
+      state.queue_feedback(
+        job,
+        reviewer,
+        FeedbackInput {
+          route_to_worker: true,
+          ..input
+        }
+      ),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert!(matches!(
+      state.claim_feedback(job, owner, manual.id, manual.revision, Uuid::new_v4(), Some(reviewer)),
+      Err(ProjectError::Conflict(_))
+    ));
+
+    let opted_in = || FeedbackInput {
+      route_to_worker: true,
+      ..feedback(&review)
+    };
+    let other = state.queue_feedback(job, observer, opted_in()).unwrap();
+    assert!(matches!(
+      state.claim_feedback(job, owner, other.id, other.revision, Uuid::new_v4(), Some(reviewer)),
+      Err(ProjectError::Conflict(_))
+    ));
+    let routed = state.queue_feedback(job, reviewer, opted_in()).unwrap();
+    let action = Uuid::new_v4();
+    let claimed = state
+      .claim_feedback(job, owner, routed.id, routed.revision, action, Some(reviewer))
+      .unwrap();
+    assert_eq!(claimed.delivery, FeedbackDelivery::Claimed { action_id: action });
+    assert!(matches!(
+      state.claim_feedback(job, owner, routed.id, routed.revision, Uuid::new_v4(), None),
+      Err(ProjectError::Conflict(_))
+    ));
+
+    let pending = state.queue_feedback(job, reviewer, opted_in()).unwrap();
+    state.revoke("reviewer").unwrap();
+    assert!(matches!(
+      state.claim_feedback(job, owner, pending.id, pending.revision, Uuid::new_v4(), Some(reviewer)),
+      Err(ProjectError::Forbidden)
+    ));
+    assert_eq!(
+      state.reviews[&job].view().feedback.last().unwrap().delivery,
+      FeedbackDelivery::Pending
+    );
+    Ok(())
   }
 
   #[test]
@@ -632,7 +739,7 @@ mod tests {
       .unwrap();
     assert_eq!(moved.epoch, first.epoch + 1);
     assert!(matches!(
-      state.claim_feedback(job, owner, item.id, 1, Uuid::new_v4()),
+      state.claim_feedback(job, owner, item.id, 1, Uuid::new_v4(), None),
       Err(ProjectError::Conflict(_))
     ));
     let returned = state.publish_review(job, 4, evidence()).unwrap();
@@ -666,19 +773,19 @@ mod tests {
     let second = state.queue_feedback(job, peer, feedback(&review)).unwrap();
     let action = Uuid::new_v4();
     assert!(matches!(
-      state.claim_feedback(job, peer, first.id, first.revision, action),
+      state.claim_feedback(job, peer, first.id, first.revision, action, None),
       Err(ProjectError::Forbidden)
     ));
     let claimed = state
-      .claim_feedback(job, owner, first.id, first.revision, action)
+      .claim_feedback(job, owner, first.id, first.revision, action, None)
       .unwrap();
     assert_eq!(claimed.delivery, FeedbackDelivery::Claimed { action_id: action });
     assert!(matches!(
-      state.claim_feedback(job, owner, first.id, first.revision, Uuid::new_v4()),
+      state.claim_feedback(job, owner, first.id, first.revision, Uuid::new_v4(), None),
       Err(ProjectError::Conflict(_))
     ));
     assert!(matches!(
-      state.claim_feedback(job, owner, second.id, second.revision, action),
+      state.claim_feedback(job, owner, second.id, second.revision, action, None),
       Err(ProjectError::Conflict(_))
     ));
     let uncertain = state
@@ -694,7 +801,7 @@ mod tests {
     assert_eq!(uncertain.delivery, FeedbackDelivery::Uncertain { action_id: action });
     let second_action = Uuid::new_v4();
     let second_claim = state
-      .claim_feedback(job, owner, second.id, second.revision, second_action)
+      .claim_feedback(job, owner, second.id, second.revision, second_action, None)
       .unwrap();
     let not_sent = state
       .finish_feedback(
@@ -709,11 +816,11 @@ mod tests {
     assert_eq!(state.reviews[&job].summary(job).pending_feedback, 1);
     let mut restarted: State = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
     assert!(matches!(
-      restarted.claim_feedback(job, owner, first.id, uncertain.revision, Uuid::new_v4()),
+      restarted.claim_feedback(job, owner, first.id, uncertain.revision, Uuid::new_v4(), None),
       Err(ProjectError::Conflict(_))
     ));
     assert!(matches!(
-      restarted.claim_feedback(job, owner, second.id, not_sent.revision, second_action),
+      restarted.claim_feedback(job, owner, second.id, not_sent.revision, second_action, None),
       Err(ProjectError::Conflict(_))
     ));
     assert!(matches!(
@@ -750,7 +857,7 @@ mod tests {
     assert_eq!(settled.delivery, FeedbackDelivery::Delivered { action_id: action });
     assert_eq!(settled.epoch, first.epoch);
     assert!(matches!(
-      restarted.claim_feedback(job, owner, second.id, not_sent.revision, Uuid::new_v4()),
+      restarted.claim_feedback(job, owner, second.id, not_sent.revision, Uuid::new_v4(), None),
       Err(ProjectError::Conflict(_))
     ));
     Ok(())

@@ -26,6 +26,7 @@ enum Kind {
   JobFailed,
   JobStopped,
   CiFailing,
+  FeedbackNeedsConfirmation,
   PendingFeedback,
   OpenReview,
 }
@@ -125,11 +126,21 @@ pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionV
   let mut seen_reviews = BTreeSet::new();
   for review in &snapshot.reviews {
     let Some(evidence) = &review.evidence else { continue };
+    let job = jobs.get(&review.job).map(|job| JobReference::new(job, reference(job)));
+    let is_owner = job.is_some_and(|job| job.owner_id == member_id);
+    if review.feedback_needs_confirmation > 0 && is_owner {
+      items.push(Item::review(
+        Kind::FeedbackNeedsConfirmation,
+        job,
+        review,
+        evidence,
+        Some(review.feedback_needs_confirmation),
+      ));
+    }
     if !evidence.open || evidence.merged {
       continue;
     }
-    let job = jobs.get(&review.job).map(|job| JobReference::new(job, reference(job)));
-    if review.pending_feedback > 0 && job.is_some_and(|job| job.owner_id == member_id) {
+    if review.pending_feedback > 0 && is_owner {
       items.push(Item::review(
         Kind::PendingFeedback,
         job,
@@ -237,7 +248,7 @@ impl<'a> Item<'a> {
       "--expect-head".into(),
       evidence.head_sha.clone(),
     ];
-    if kind != Kind::PendingFeedback {
+    if !matches!(kind, Kind::PendingFeedback | Kind::FeedbackNeedsConfirmation) {
       args.push("--diff".into());
     }
     Self {
@@ -267,6 +278,10 @@ impl<'a> Item<'a> {
       Kind::JobFailed => "Job failed".into(),
       Kind::JobStopped => "Job stopped".into(),
       Kind::CiFailing => "CI failing".into(),
+      Kind::FeedbackNeedsConfirmation => format!(
+        "Feedback delivery needs confirmation ({})",
+        self.count.unwrap_or_default()
+      ),
       Kind::PendingFeedback => format!("Feedback ready to deliver ({})", self.count.unwrap_or_default()),
       Kind::OpenReview => "Open pull request".into(),
     }
@@ -421,6 +436,7 @@ mod tests {
       revision: 1,
       epoch: 1,
       pending_feedback: 2,
+      feedback_needs_confirmation: 0,
       evidence: Some(ReviewEvidence {
         base_sha: "b".repeat(40),
         head_sha: "c".repeat(40),
@@ -457,6 +473,14 @@ mod tests {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["kind"], "open_review");
     assert_eq!(items[0]["pull_request"]["ci"], "passing");
+
+    snapshot.reviews[0].feedback_needs_confirmation = 1;
+    snapshot.reviews[0].evidence.as_mut().unwrap().open = false;
+    let owner = serde_json::to_value(project(&snapshot, stopped.owner))?;
+    assert_eq!(owner["items"][0]["kind"], "feedback_needs_confirmation");
+    assert_eq!(owner["items"][0]["count"], 1);
+    let other = serde_json::to_value(project(&snapshot, Uuid::from_u128(101)))?;
+    assert!(other["items"].as_array().unwrap().is_empty());
     Ok(())
   }
 }
