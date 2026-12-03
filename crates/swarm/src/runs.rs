@@ -75,7 +75,10 @@ impl Runs {
     create_private_dir(&directory)?;
     let lock = task_lock(&directory)?;
     match lock.try_lock() {
-      Ok(()) => Ok(TaskRuns { directory, _lock: lock }),
+      Ok(()) => Ok(TaskRuns {
+        directory,
+        _lock: TaskLock(lock),
+      }),
       Err(TryLockError::WouldBlock) => bail!("task {task} already has a local turn running"),
       Err(TryLockError::Error(error)) => Err(error).context("could not lock local task runs"),
     }
@@ -108,14 +111,14 @@ impl Runs {
       }
       let directory = entry.path();
       let lock = task_lock(&directory)?;
-      let active = match lock.try_lock() {
-        Ok(()) => false,
-        Err(TryLockError::WouldBlock) => true,
+      let observed_idle = match lock.try_lock() {
+        Ok(()) => Some(TaskLock(lock)),
+        Err(TryLockError::WouldBlock) => None,
         Err(TryLockError::Error(error)) => return Err(error).context("could not inspect local task runs"),
       };
       for (_, path) in attempts(&directory)? {
         let mut run = read_record(&path)?;
-        if run.outcome == Outcome::Running && !active {
+        if run.outcome == Outcome::Running && observed_idle.is_some() {
           run.outcome = Outcome::Interrupted;
         }
         runs.push(run);
@@ -128,7 +131,16 @@ impl Runs {
 
 pub(crate) struct TaskRuns {
   directory: PathBuf,
-  _lock: File,
+  _lock: TaskLock,
+}
+
+struct TaskLock(File);
+
+impl Drop for TaskLock {
+  fn drop(&mut self) {
+    // A concurrently forked child can briefly retain a copy of the file descriptor.
+    let _ = self.0.unlock();
+  }
 }
 
 impl TaskRuns {
@@ -302,6 +314,8 @@ mod tests {
     history.begin("first-task", cwd.clone(), None, Some("existing-session"))?;
     assert_eq!(runs.list()?[0].outcome, Outcome::Running);
     assert!(runs.lock("first-task").is_err());
+    #[cfg(unix)]
+    let _inherited_descriptor = history._lock.0.try_clone()?;
     drop(history);
 
     assert_eq!(runs.list()?[0].outcome, Outcome::Interrupted);
