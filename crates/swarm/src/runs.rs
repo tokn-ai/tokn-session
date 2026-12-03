@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::board::validate_slug;
 use crate::managed::Receipt;
+use crate::review::ReviewLink;
 use crate::worktree::WorktreeTarget;
 
 // JSON may use six encoded bytes for a single byte of captured assistant text.
@@ -34,6 +35,8 @@ pub(crate) struct ManagedRun {
   pub(crate) target: WorktreeTarget,
   pub(crate) prompt_digest: String,
   pub(crate) receipt: Option<Receipt>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) review: Option<ReviewLink>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -166,8 +169,8 @@ impl TaskRuns {
     Ok(run)
   }
 
-  pub(crate) fn managed(&self, request_id: Uuid) -> Result<Option<Run>> {
-    find_managed(&self.directory, Some(request_id))
+  pub(crate) fn managed(&self, request_id: Option<Uuid>) -> Result<Option<Run>> {
+    find_managed(&self.directory, request_id)
   }
 
   fn next_attempt(&self, task: &str, cwd: PathBuf, previous: Option<&Run>) -> Result<Run> {

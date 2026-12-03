@@ -73,6 +73,30 @@ pub(crate) fn inspect(directory: &Path, base: &str) -> Result<WorktreeTarget> {
   })
 }
 
+pub(crate) fn github_remote(target: &WorktreeTarget, remote: &str) -> Result<String> {
+  ensure!(
+    !remote.is_empty()
+      && remote.len() <= 128
+      && !remote.starts_with('-')
+      && remote
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
+    "Specify a named Git remote"
+  );
+  let url = git_line(git_success(&target.worktree, &["remote", "get-url", "--", remote])?)?;
+  github_slug(&url)
+}
+
+fn github_slug(url: &str) -> Result<String> {
+  let slug = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))
+    .context("the selected remote must point to a GitHub repository")?;
+  let slug = slug.strip_suffix(".git").unwrap_or(slug);
+  crate::forge::validate_repository(slug)?;
+  Ok(slug.to_owned())
+}
+
 fn git_directory(directory: &Path, flag: &str) -> Result<PathBuf> {
   let output = git_success(directory, &["rev-parse", "--path-format=absolute", flag])?;
   let path = PathBuf::from(git_line(output)?);
@@ -276,6 +300,23 @@ fn git(directory: &Path, args: &[&str]) -> Result<Output> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn recognizes_github_remotes_without_forwarding_paths_or_credentials() -> Result<()> {
+    assert_eq!(github_slug("https://github.com/team/work.git")?, "team/work");
+    assert_eq!(github_slug("git@github.com:team/work.git")?, "team/work");
+    assert_eq!(github_slug("ssh://git@github.com/team/work")?, "team/work");
+    for invalid in [
+      "https://user:token@github.com/team/work",
+      "https://github.com.example.invalid/team/work",
+      "https://github.com/team/work?code=private",
+      "https://github.com/team/../work",
+      "file:///team/work.git",
+    ] {
+      assert!(github_slug(invalid).is_err());
+    }
+    Ok(())
+  }
 
   #[test]
   fn short_names_never_expand_to_tags_or_revision_expressions() {

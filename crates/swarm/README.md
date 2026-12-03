@@ -84,6 +84,23 @@ For a Pi dialog, use `type: "pi"`, `request_id`, `dialog_id`, and a `response`
 object with the dialog's `value`, `confirmed`, or `cancelled` field. Keep secret
 answers in the input stream and out of shell arguments and shared board files.
 
+### Inspect a job's GitHub pull request
+
+Link the PR once the job's worktree is on the corresponding branch and
+commit. This uses the local `gh` CLI and the account already configured there.
+
+```sh
+tokn-swarm link-pr examples --as alex --pr 42 --remote origin
+tokn-swarm review examples --as alex --diff
+```
+
+The review shows the PR's current base and head commits, the diff for those
+commits when requested, and the CI observations published for that exact head.
+Review notes retain the commit they cover.
+Use `--expect-head <sha>` when reopening a specific revision for review. The
+link is stored with the local job, so the review remains readable when that
+worktree is unavailable.
+
 ### Run the original Grok batch workflow
 
 Give each worker a working directory. Supply existing checkouts or worktrees
