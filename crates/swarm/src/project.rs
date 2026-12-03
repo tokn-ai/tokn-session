@@ -1,3 +1,5 @@
+mod artifact_cli;
+mod artifacts;
 mod attention;
 mod cli;
 mod coordinator;
@@ -12,6 +14,7 @@ mod transport;
 mod worker_grants;
 mod worktree_job;
 
+use artifacts::{Artifact, ArtifactCatalog, ArtifactInput, ArtifactSummary, DecisionInput};
 pub(crate) use cli::ProjectArgs;
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
@@ -35,7 +38,7 @@ use uuid::Uuid;
 use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
-const STATE_VERSION: u32 = 4;
+const STATE_VERSION: u32 = 5;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -170,6 +173,17 @@ enum Command {
     id: Uuid,
     expected_revision: u64,
   },
+  Artifact {
+    id: Uuid,
+  },
+  PublishArtifact {
+    input: ArtifactInput,
+  },
+  DecideArtifact {
+    id: Uuid,
+    expected_revision: u64,
+    input: DecisionInput,
+  },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -203,6 +217,7 @@ enum Reply {
   Feedback(FeedbackView),
   PeerInbox(PeerInbox),
   PeerRequest(Option<PeerRequest>),
+  Artifact(Option<Artifact>),
   Observed { revision: u64, task_closed: bool },
   Updated,
 }
@@ -220,6 +235,8 @@ struct ProjectSnapshot {
   reviews: Vec<ReviewSummary>,
   #[serde(default)]
   peer_pending: PeerPending,
+  #[serde(default)]
+  artifacts: Vec<ArtifactSummary>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -272,6 +289,8 @@ struct State {
   reviews: BTreeMap<Uuid, StoredReview>,
   #[serde(default, skip_serializing_if = "PeerExchange::is_empty")]
   peer_exchange: PeerExchange,
+  #[serde(default, skip_serializing_if = "ArtifactCatalog::is_empty")]
+  artifacts: ArtifactCatalog,
 }
 
 #[derive(Clone)]
@@ -329,6 +348,7 @@ impl Store {
         jobs: BTreeMap::new(),
         reviews: BTreeMap::new(),
         peer_exchange: PeerExchange::default(),
+        artifacts: ArtifactCatalog::default(),
       })
     })
     .map_err(anyhow::Error::msg)?;
@@ -362,6 +382,11 @@ impl Store {
         let state = self.read().map_err(ProjectError::Internal)?;
         state.authenticate(credential)?;
         return state.review(job).map(Reply::Review);
+      }
+      Command::Artifact { id } => {
+        let state = self.read().map_err(ProjectError::Internal)?;
+        state.authenticate(credential)?;
+        return Ok(Reply::Artifact(state.artifacts.get(id)));
       }
       Command::PeerInbox | Command::PeerRequest { .. } => {
         let state = self.read().map_err(ProjectError::Internal)?;
@@ -455,6 +480,7 @@ impl State {
         .map(|(job, review)| review.summary(job))
         .collect(),
       peer_pending,
+      artifacts: self.artifacts.summaries(),
     }
   }
 
@@ -524,6 +550,21 @@ impl State {
           .map(|view| Reply::Review(Some(view)));
       }
       Command::QueueFeedback { job, input } => return self.queue_feedback(job, member, input).map(Reply::Feedback),
+      Command::PublishArtifact { input } => {
+        if !self.tasks.contains_key(&input.task) {
+          return Err(unknown_task());
+        }
+        let (artifact, changed) = self.artifacts.publish(member, input)?;
+        return Ok(self.artifact_reply(artifact, changed));
+      }
+      Command::DecideArtifact {
+        id,
+        expected_revision,
+        input,
+      } => {
+        let (artifact, changed) = self.artifacts.decide(member, id, expected_revision, input)?;
+        return Ok(self.artifact_reply(artifact, changed));
+      }
       Command::ClaimFeedback {
         job,
         id,
@@ -757,6 +798,13 @@ impl State {
   fn advance_activity(&mut self) {
     self.board_revision.get_or_insert(self.revision);
     self.revision += 1;
+  }
+
+  fn artifact_reply(&mut self, artifact: Artifact, changed: bool) -> Reply {
+    if changed {
+      self.advance_activity();
+    }
+    Reply::Artifact(Some(artifact))
   }
 }
 

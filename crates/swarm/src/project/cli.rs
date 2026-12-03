@@ -12,6 +12,7 @@ use crate::managed::{ActionStatus, Delivery};
 use crate::runs::absolute_destination;
 use crate::{print_json, print_json_line, print_line};
 
+use super::artifact_cli::{self, ArtifactCommand};
 use super::coordinator::{self, CoordinatorCommand};
 use super::local_job::{DispatchArgs, LocalJobs};
 use super::peer_cli::{self, PeerCommand};
@@ -80,7 +81,7 @@ enum ProjectCommand {
   },
   /// Cancel a pending invitation or revoke a teammate's access.
   Revoke { name: String },
-  /// Show the project brief, members, and tasks at the current revision.
+  /// Show the shared project and activity at the current revision.
   Status,
   /// Follow shared project updates. Use --after to continue after a disconnect.
   Watch {
@@ -97,6 +98,9 @@ enum ProjectCommand {
   /// Send project requests and results between teammates.
   #[command(subcommand)]
   Peer(PeerCommand),
+  /// Share task artifacts and record teammate decisions.
+  #[command(subcommand)]
+  Artifact(ArtifactCommand),
   /// Dispatch an assigned project task to a worker on this client.
   Dispatch(DispatchArgs),
   /// Inspect a shared job, or open native controls and details on its worker client.
@@ -362,6 +366,7 @@ impl ProjectArgs {
         };
       }
       ProjectCommand::Peer(command) => return peer_cli::run(command, &client, &credential, json).await,
+      ProjectCommand::Artifact(command) => return artifact_cli::run(command, &client, &credential, json).await,
       ProjectCommand::Dispatch(args) => {
         let profile = profile
           .parent()
@@ -746,6 +751,9 @@ fn display(snapshot: &ProjectSnapshot) -> Result<()> {
   }
   for review in &snapshot.reviews {
     display_review_summary(review)?;
+  }
+  for artifact in &snapshot.artifacts {
+    artifact_cli::display_summary(artifact)?;
   }
   Ok(())
 }

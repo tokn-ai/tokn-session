@@ -439,6 +439,258 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn artifact_watch_summarizes_a_reloaded_project_and_revocation_blocks_detail() {
+    use super::super::artifacts::{ArtifactInput, DecisionInput, DecisionOutcome};
+    use super::super::{Change, MAX_PROJECT_BYTES, STATE_VERSION};
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+    use tokn_session_storage::update_private_json;
+
+    async fn payload(response: Response) -> Value {
+      assert_eq!(response.status(), StatusCode::OK);
+      assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+      serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+    }
+
+    const BODY: &str = "ARTIFACT_BODY_VISIBLE_ON_EXPLICIT_READ";
+    const REASON: &str = "ARTIFACT_REASON_VISIBLE_ON_EXPLICIT_READ";
+    let (_directory, store, owner) = project();
+    let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
+    let member = Credential::generate(owner.project_id, invitation.member_id);
+    store
+      .command(
+        Some(&owner),
+        Command::Invite {
+          name: "reviewer".into(),
+          invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+        },
+      )
+      .unwrap();
+    store
+      .command(
+        None,
+        Command::Join {
+          invitation,
+          credential: Credential::from_bearer(&member.bearer()).unwrap(),
+        },
+      )
+      .unwrap();
+    store
+      .command(
+        Some(&owner),
+        Command::Update {
+          expected_revision: 2,
+          change: Change::Add {
+            task: "verification".into(),
+            assignee: "lead".into(),
+            prompt: "Verify release notes.".into(),
+          },
+        },
+      )
+      .unwrap();
+    store
+      .command(
+        Some(&owner),
+        Command::Update {
+          expected_revision: 3,
+          change: Change::Complete {
+            task: "verification".into(),
+            note: "Ready for review.".into(),
+          },
+        },
+      )
+      .unwrap();
+    update_private_json(&store.path, MAX_PROJECT_BYTES, |previous: Option<Value>| {
+      let mut state = previous.unwrap();
+      state["version"] = json!(STATE_VERSION - 1);
+      state.as_object_mut().unwrap().remove("artifacts");
+      Ok(state)
+    })
+    .unwrap();
+
+    let store = Store::new(store.path.clone());
+    let app = router(store.clone(), PORT);
+    let id = Uuid::new_v4();
+    let lookup = |credential| post(COMMAND_PATH, &Command::Artifact { id }, credential);
+    let publish = |task: &str| Command::PublishArtifact {
+      input: ArtifactInput {
+        id,
+        task: task.into(),
+        title: "Review evidence".into(),
+        body: BODY.into(),
+      },
+    };
+    let before = payload(
+      app
+        .clone()
+        .oneshot(post(COMMAND_PATH, &Command::Snapshot, Some(&member)))
+        .await
+        .unwrap(),
+    )
+    .await;
+    let before = &before["data"];
+    let activity = before["revision"].as_u64().unwrap();
+    let board = before["board_revision"].clone();
+    assert_eq!(before["artifacts"], json!([]));
+    let mut legacy = before.clone();
+    legacy.as_object_mut().unwrap().remove("artifacts");
+    assert!(
+      serde_json::from_value::<ProjectSnapshot>(legacy)
+        .unwrap()
+        .artifacts
+        .is_empty()
+    );
+    assert_eq!(
+      app.clone().oneshot(lookup(None)).await.unwrap().status(),
+      StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+      app
+        .clone()
+        .oneshot(post(COMMAND_PATH, &publish("missing"), Some(&member)))
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::BAD_REQUEST
+    );
+
+    let mut watch = Box::pin(
+      app
+        .clone()
+        .oneshot(post(WATCH_PATH, &WatchRequest { after: activity }, Some(&member))),
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(100), &mut watch)
+        .await
+        .is_err()
+    );
+    let published = payload(
+      app
+        .clone()
+        .oneshot(post(COMMAND_PATH, &publish("verification"), Some(&member)))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(published["type"], "artifact");
+    assert_eq!(published["data"]["body"], BODY);
+    assert_eq!(published["data"]["author"], json!(member.member_id));
+    let update = payload(
+      tokio::time::timeout(Duration::from_secs(3), watch)
+        .await
+        .unwrap()
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(update["revision"], activity + 1);
+    assert_eq!(update["board_revision"], board);
+    assert_eq!(update["artifacts"][0]["id"], json!(id));
+    assert!(update["artifacts"][0].get("body").is_none());
+    assert!(update["artifacts"][0]["body_digest"].is_string());
+    assert_eq!(
+      payload(
+        app
+          .clone()
+          .oneshot(post(COMMAND_PATH, &publish("verification"), Some(&member)))
+          .await
+          .unwrap()
+      )
+      .await,
+      published
+    );
+    assert_eq!(store.read().unwrap().revision, activity + 1);
+
+    let decision = Command::DecideArtifact {
+      id,
+      expected_revision: published["data"]["revision"].as_u64().unwrap(),
+      input: DecisionInput {
+        id: Uuid::new_v4(),
+        outcome: DecisionOutcome::Accepted,
+        reason: REASON.into(),
+      },
+    };
+    let decided = payload(
+      app
+        .clone()
+        .oneshot(post(COMMAND_PATH, &decision, Some(&owner)))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(decided["data"]["decisions"][0]["reason"], REASON);
+    assert_eq!(
+      payload(app.oneshot(post(COMMAND_PATH, &decision, Some(&owner))).await.unwrap()).await,
+      decided
+    );
+    assert_eq!(store.read().unwrap().revision, activity + 2);
+
+    let restarted = Store::new(store.path.clone());
+    assert_eq!(restarted.read().unwrap().version, STATE_VERSION);
+    let app = router(restarted.clone(), PORT);
+    assert_eq!(
+      payload(app.clone().oneshot(lookup(Some(&member))).await.unwrap()).await,
+      decided
+    );
+    let watch_update = payload(
+      app
+        .clone()
+        .oneshot(post(WATCH_PATH, &WatchRequest { after: activity + 1 }, Some(&member)))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(watch_update["revision"], activity + 2);
+    assert_eq!(watch_update["board_revision"], board);
+    assert_eq!(watch_update["brief"], "Shared project");
+    assert_eq!(watch_update["tasks"][0]["completion"]["note"], "Ready for review.");
+    let summary = &watch_update["artifacts"][0];
+    assert_eq!(summary["latest_decision"]["actor"], json!(owner.member_id));
+    assert_eq!(summary["latest_decision"]["outcome"], "accepted");
+    assert!(summary.get("body").is_none());
+    assert!(summary.get("decisions").is_none());
+    assert!(summary["latest_decision"].get("reason").is_none());
+    let summary_text = summary.to_string();
+    assert!(!summary_text.contains(BODY) && !summary_text.contains(REASON));
+
+    let mut watch = Box::pin(app.clone().oneshot(post(
+      WATCH_PATH,
+      &WatchRequest { after: activity + 2 },
+      Some(&member),
+    )));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(100), &mut watch)
+        .await
+        .is_err()
+    );
+    restarted
+      .command(
+        Some(&owner),
+        Command::Revoke {
+          name: "reviewer".into(),
+        },
+      )
+      .unwrap();
+    assert_eq!(
+      tokio::time::timeout(Duration::from_secs(3), watch)
+        .await
+        .unwrap()
+        .unwrap()
+        .status(),
+      StatusCode::UNAUTHORIZED
+    );
+    for request in [
+      lookup(Some(&member)),
+      post(COMMAND_PATH, &publish("verification"), Some(&member)),
+      post(COMMAND_PATH, &decision, Some(&member)),
+    ] {
+      assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+      );
+    }
+  }
+
+  #[tokio::test]
   async fn only_the_project_certificate_authenticates_loopback() {
     use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
     use tokio_rustls::TlsConnector;
