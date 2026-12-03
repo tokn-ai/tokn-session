@@ -15,6 +15,7 @@ use crate::project::worker_grants::{self, GrantArgs};
 use crate::{print_json, print_line, terminal_text};
 
 mod peer_import;
+mod peer_route;
 mod tool_broker;
 mod tool_calls;
 pub(super) use peer_import::{ImportResolution, import};
@@ -70,6 +71,9 @@ pub(super) enum CoordinatorCommand {
     #[arg(long, value_enum)]
     outcome: ImportResolution,
   },
+  /// Allow one explicitly routed request into this teammate's existing Grok coordinator.
+  #[command(subcommand)]
+  PeerRoute(peer_route::PeerRouteCommand),
   #[command(hide = true)]
   ServeTools { request_id: Uuid },
 }
@@ -285,6 +289,7 @@ pub(super) async fn run(
     CoordinatorCommand::ReconcileImport { id, action_id, outcome } => {
       peer_import::reconcile(&path, id, action_id, outcome, json)
     }
+    CoordinatorCommand::PeerRoute(command) => peer_route::run(command, &path, context, json).await,
     CoordinatorCommand::ServeTools { .. } => unreachable!("the tool service owns its authenticated project client"),
   }
 }

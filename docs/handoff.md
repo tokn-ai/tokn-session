@@ -67,7 +67,11 @@ still be current. Swarm reads back the remote head and updates shared CI when
 GitHub confirms the expected base and new head.
 Typed peer requests and results have participant-only views and
 separate revisions. Each member can import a selected peer message into their
-original coordinator with a local delivery record. The project attention view
+original coordinator with a local delivery record. An active sender can mark
+one pending request for routing. The recipient can opt in to one marked request
+from that teammate and task into the original idle Grok coordinator. The same
+private import ledger lets a restarted listener check the exact daemon receipt
+without sending again. The project attention view
 groups worker input, job interruptions, failed checks, reviews and incoming
 peer requests. The launching runner can inspect the exact worktree for a job
 and assess cleanup eligibility from live worker state, Git registration and

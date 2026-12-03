@@ -5,25 +5,41 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::managed::{ActionStatus, Managed};
+use crate::managed::{ActionStatus, Delivery, Managed, Receipt, SessionStatus};
 use crate::{print_json, print_line};
 
-use super::{Operation, digest, load, ready_for_follow_up, remember_receipt};
+use super::{
+  Binding, BrokerContext, Operation, digest, existing_receipt, load, ready_for_follow_up, remember_receipt, tool_broker,
+};
 use crate::project::Credential;
 use crate::project::peer_cli;
 use crate::project::peer_exchange::{PeerRequest, PeerState};
 use crate::project::transport::Client;
 
 const VERSION: u32 = 1;
-const MAX_IMPORT_BYTES: u64 = 4096;
+const MAX_IMPORT_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Status {
+pub(super) enum Status {
   Claimed,
   Delivered,
   NotSent,
   Uncertain,
+}
+
+impl Status {
+  fn unresolved(self) -> bool {
+    matches!(self, Self::Claimed | Self::Uncertain)
+  }
+
+  fn confirmed(status: ActionStatus) -> Option<Self> {
+    match status {
+      ActionStatus::Accepted => Some(Self::Delivered),
+      ActionStatus::NotSent => Some(Self::NotSent),
+      ActionStatus::Pending | ActionStatus::Unknown => None,
+    }
+  }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -42,6 +58,50 @@ struct ImportRecord {
   message_digest: String,
   action_id: Uuid,
   status: Status,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  input: Option<ImportInput>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ImportInput {
+  prompt: String,
+  routed: bool,
+}
+
+impl ImportInput {
+  fn delivery(&self) -> Option<Delivery> {
+    self.routed.then_some(Delivery::Prompt)
+  }
+}
+
+impl ImportRecord {
+  fn set_status(&mut self, status: Status) {
+    self.status = status;
+    if !status.unresolved() {
+      self.input = None;
+    }
+  }
+
+  fn match_request(&self, revision: u64, prompt: &str) -> Result<()> {
+    ensure!(
+      self.peer_revision == revision && self.message_digest == digest(prompt),
+      "This peer request already has a different delivery record"
+    );
+    Ok(())
+  }
+
+  fn routed_delivery(&self) -> RoutedDelivery {
+    RoutedDelivery {
+      action_id: self.action_id,
+      status: self.status,
+    }
+  }
+}
+
+pub(super) struct RoutedDelivery {
+  pub(super) action_id: Uuid,
+  pub(super) status: Status,
 }
 
 pub(crate) async fn import(
@@ -58,15 +118,11 @@ pub(crate) async fn import(
     "The peer request changed. Open it again before importing"
   );
   let prompt = message(credential.member_id, &request)?;
-  let message_digest = digest(&prompt);
   let _operation = Operation::acquire(path)?;
   let binding = load(path)?;
   let record_path = record_path(path, request.id);
   if let Some(record) = read(&record_path, binding.request_id, request.id)? {
-    ensure!(
-      record.peer_revision == expected_revision && record.message_digest == message_digest,
-      "This peer request already has a different delivery record"
-    );
+    record.match_request(expected_revision, &prompt)?;
     if record.status != Status::NotSent {
       return display_delivery(&record, json);
     }
@@ -78,23 +134,152 @@ pub(crate) async fn import(
     peer_cli::get(client, credential, id).await? == request,
     "The peer request changed before delivery. Open it again before importing"
   );
-  let mut record = ImportRecord {
+  let record = claim(&record_path, &binding, &request, ImportInput { prompt, routed: false })?;
+  let record = submit(&record_path, &managed, &receipt, record).await?;
+  display_delivery(&record, json)
+}
+
+pub(super) async fn deliver_routed<G>(
+  path: &Path,
+  context: &BrokerContext<'_>,
+  request: &PeerRequest,
+  coordinator: Uuid,
+  authorize: impl FnOnce() -> Result<G>,
+) -> Result<RoutedDelivery> {
+  let credential = context.credential;
+  ensure!(
+    request.recipient == credential.member_id
+      && request.sender != credential.member_id
+      && request.state == PeerState::Pending,
+    "Automatic delivery requires a pending incoming peer request"
+  );
+  let prompt = message(credential.member_id, request)?;
+  let _operation = Operation::acquire(path)?;
+  let binding = route_binding(path, coordinator)?;
+  let record_path = record_path(path, request.id);
+  if let Some(mut record) = read(&record_path, coordinator, request.id)? {
+    record.match_request(request.revision, &prompt)?;
+    if record.status.unresolved() && record.input.is_none() {
+      // Legacy records were submitted through manual import with default delivery.
+      record.input = Some(ImportInput { prompt, routed: false });
+      save(&record_path, &record)?;
+    }
+    return recover_record(&record_path, &binding, record).await;
+  }
+
+  let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+  tool_broker::ensure(path, &binding, context).await?;
+  let receipt = ready_for_follow_up(&managed, &binding).await?;
+  let (live, attention) = tokio::try_join!(managed.live(&receipt), managed.attention(&receipt))?;
+  ensure!(
+    receipt.status == SessionStatus::Idle
+      && live.is_some_and(|state| state.available && state.is_running == Some(false))
+      && attention.unavailable_reason.is_none()
+      && attention.interactions.is_empty()
+      && attention.pi_dialog.is_none(),
+    "Wait for the original coordinator to be idle and free of pending input"
+  );
+  let current = peer_cli::routed(context.client, credential, request.sender, &request.task).await?;
+  ensure!(
+    current.iter().any(|candidate| candidate == request),
+    "The authorized peer request changed before delivery"
+  );
+  let record = {
+    let _authorization = authorize()?;
+    claim(&record_path, &binding, request, ImportInput { prompt, routed: true })?
+  };
+  Ok(
+    submit(&record_path, &managed, &receipt, record)
+      .await?
+      .routed_delivery(),
+  )
+}
+
+pub(super) async fn recover_routed(
+  path: &Path,
+  coordinator: Uuid,
+  request: Uuid,
+  revision: u64,
+) -> Result<Option<RoutedDelivery>> {
+  let _operation = Operation::acquire(path)?;
+  let binding = route_binding(path, coordinator)?;
+  let record_path = record_path(path, request);
+  let Some(record) = read(&record_path, coordinator, request)? else {
+    return Ok(None);
+  };
+  ensure!(
+    record.peer_revision == revision,
+    "This peer request already has a different delivery record"
+  );
+  recover_record(&record_path, &binding, record).await.map(Some)
+}
+
+fn route_binding(path: &Path, coordinator: Uuid) -> Result<Binding> {
+  let binding = load(path)?;
+  ensure!(
+    binding.request_id == coordinator
+      && binding.source == "grok"
+      && binding
+        .observed
+        .as_ref()
+        .is_some_and(|identity| identity.session_key_digest.is_some()),
+    "The route requires the original verified Grok coordinator"
+  );
+  Ok(binding)
+}
+
+fn claim(path: &Path, binding: &Binding, request: &PeerRequest, input: ImportInput) -> Result<ImportRecord> {
+  let record = ImportRecord {
     version: VERSION,
     coordinator: binding.request_id,
     peer_request: request.id,
     peer_revision: request.revision,
-    message_digest,
+    message_digest: digest(&input.prompt),
     action_id: Uuid::new_v4(),
     status: Status::Claimed,
+    input: Some(input),
   };
-  save(&record_path, &record)?;
-  record.status = match managed.send(&receipt, record.action_id, &prompt, None).await {
-    Ok(result) if result.status == ActionStatus::Accepted => Status::Delivered,
-    Ok(result) if result.status == ActionStatus::NotSent => Status::NotSent,
-    _ => Status::Uncertain,
+  save(path, &record)?;
+  Ok(record)
+}
+
+async fn submit(path: &Path, managed: &Managed, receipt: &Receipt, mut record: ImportRecord) -> Result<ImportRecord> {
+  let input = record
+    .input
+    .as_ref()
+    .context("The peer import claim is missing its input")?;
+  let status = managed
+    .send(receipt, record.action_id, &input.prompt, input.delivery())
+    .await
+    .ok()
+    .and_then(|result| Status::confirmed(result.status))
+    .unwrap_or(Status::Uncertain);
+  record.set_status(status);
+  save(path, &record).context("Inspect the native conversation before attempting any delivery again")?;
+  Ok(record)
+}
+
+async fn recover_record(path: &Path, binding: &Binding, mut record: ImportRecord) -> Result<RoutedDelivery> {
+  if !record.status.unresolved() {
+    return Ok(record.routed_delivery());
+  }
+  let Some(input) = &record.input else {
+    return Ok(record.routed_delivery());
   };
-  save(&record_path, &record).context("Inspect the native conversation before attempting any delivery again")?;
-  display_delivery(&record, json)
+  let retained = async {
+    let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+    let receipt = existing_receipt(&managed, binding).await?;
+    managed
+      .input_receipt(&receipt, record.action_id, &input.prompt, input.delivery())
+      .await
+  };
+  if let Ok(result) = retained.await
+    && let Some(status) = Status::confirmed(result.status)
+  {
+    record.set_status(status);
+    save(path, &record)?;
+  }
+  Ok(record.routed_delivery())
 }
 
 pub(super) fn status(path: &Path, request: Uuid, json: bool) -> Result<()> {
@@ -120,10 +305,10 @@ pub(super) fn reconcile(path: &Path, request: Uuid, action: Uuid, outcome: Impor
   );
   if record.status != status {
     ensure!(
-      matches!(record.status, Status::Claimed | Status::Uncertain),
+      record.status.unresolved(),
       "This delivery already has a recorded outcome"
     );
-    record.status = status;
+    record.set_status(status);
     save(&record_path, &record)?;
   }
   display(&record, json)
@@ -161,6 +346,15 @@ fn read(path: &Path, coordinator: Uuid, request: Uuid) -> Result<Option<ImportRe
       record.version == VERSION && record.coordinator == coordinator && record.peer_request == request,
       "The delivery record belongs to a different conversation or peer request"
     );
+    ensure!(
+      record.peer_revision != 0
+        && !record.action_id.is_nil()
+        && record
+          .input
+          .as_ref()
+          .is_none_or(|input| record.status.unresolved() && digest(&input.prompt) == record.message_digest),
+      "Invalid private peer import record"
+    );
   }
   Ok(record)
 }
@@ -173,13 +367,21 @@ fn save(path: &Path, record: &ImportRecord) -> Result<()> {
 
 fn display(record: &ImportRecord, json: bool) -> Result<()> {
   if json {
-    return print_json(record);
+    return print_json(&json!({
+      "version": record.version,
+      "coordinator": record.coordinator,
+      "peer_request": record.peer_request,
+      "peer_revision": record.peer_revision,
+      "message_digest": record.message_digest,
+      "action_id": record.action_id,
+      "status": record.status,
+    }));
   }
   print_line(format_args!(
     "Peer request {}  action {}  {:?}",
     record.peer_request, record.action_id, record.status
   ))?;
-  if matches!(record.status, Status::Claimed | Status::Uncertain) {
+  if record.status.unresolved() {
     print_line(format_args!(
       "Inspect the native conversation and use coordinator reconcile-import to record the outcome."
     ))?;
@@ -232,5 +434,77 @@ mod tests {
     let reply = message(sender, &request).unwrap();
     assert!(reply.contains("Verified at the linked head"));
     assert!(!reply.contains(&request.note));
+  }
+
+  #[test]
+  fn both_delivery_modes_share_the_same_claim_and_remove_resolved_input() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("conversation.json");
+    let binding = super::super::reserve(&path, "grok", temp.path(), "first message", "brief", false)?;
+    let request = PeerRequest {
+      id: Uuid::new_v4(),
+      sender: Uuid::new_v4(),
+      recipient: Uuid::new_v4(),
+      task: "calendar".into(),
+      kind: PeerRequestKind::Verify,
+      note: "Inspect this exact PR".into(),
+      revision: 1,
+      state: PeerState::Pending,
+    };
+    let prompt = message(request.recipient, &request)?;
+    let path = record_path(&path, request.id);
+    let claimed = claim(
+      &path,
+      &binding,
+      &request,
+      ImportInput {
+        prompt: prompt.clone(),
+        routed: true,
+      },
+    )?;
+    let mut saved = read(&path, binding.request_id, request.id)?.unwrap();
+    saved.match_request(request.revision, &prompt)?;
+    assert!(saved.match_request(2, &prompt).is_err());
+    assert_eq!(saved.action_id, claimed.action_id);
+    assert_eq!(saved.status, Status::Claimed);
+    let exact = saved.input.as_ref().unwrap();
+    assert_eq!(exact.prompt, prompt);
+    assert!(matches!(exact.delivery(), Some(Delivery::Prompt)));
+
+    saved.set_status(Status::Delivered);
+    save(&path, &saved)?;
+    let delivered = read(&path, binding.request_id, request.id)?.unwrap();
+    delivered.match_request(request.revision, &prompt)?;
+    assert_eq!(delivered.routed_delivery().action_id, claimed.action_id);
+    assert_eq!(delivered.routed_delivery().status, Status::Delivered);
+    assert!(delivered.input.is_none());
+    assert!(!std::fs::read_to_string(path)?.contains(&request.note));
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn legacy_unknown_receipt_is_never_treated_as_not_sent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let conversation = temp.path().join("conversation.json");
+    let binding = super::super::reserve(&conversation, "grok", temp.path(), "first message", "brief", false)?;
+    let request = Uuid::new_v4();
+    let action = Uuid::new_v4();
+    let path = record_path(&conversation, request);
+    let value = json!({
+      "version": VERSION,
+      "coordinator": binding.request_id,
+      "peer_request": request,
+      "peer_revision": 1,
+      "message_digest": digest("original input"),
+      "action_id": action,
+      "status": "uncertain",
+    });
+    tokn_session_storage::update_private_json(&path, MAX_IMPORT_BYTES, |_: Option<serde_json::Value>| Ok(value))
+      .map_err(anyhow::Error::msg)?;
+    let record = read(&path, binding.request_id, request)?.unwrap();
+    let delivery = recover_record(&path, &binding, record).await?;
+    assert_eq!(delivery.action_id, action);
+    assert_eq!(delivery.status, Status::Uncertain);
+    Ok(())
   }
 }

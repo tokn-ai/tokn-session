@@ -55,6 +55,7 @@ coordinator_tool_expected() {
     DOCKER_TOOL_PLAN:swarm__project_overview|DOCKER_TOOL_PLAN:swarm__add_task) ;;
     DOCKER_TOOL_DISPATCH:swarm__worker_targets|DOCKER_TOOL_DISPATCH:swarm__start_worker|DOCKER_TOOL_DISPATCH:swarm__request_peer) ;;
     DOCKER_TOOL_ANSWER:swarm__peer_inbox|DOCKER_TOOL_ANSWER:swarm__answer_peer) ;;
+    DOCKER_TOOL_REQUEST_ROUTED_PEER:swarm__request_peer|DOCKER_TOOL_ROUTE_PEER:swarm__route_peer) ;;
     DOCKER_READ_REVIEW_ARTIFACT:swarm__read_task|DOCKER_READ_REVIEW_ARTIFACT:swarm__read_artifact) ;;
     DOCKER_READ_REVIEW_ARTIFACT_DECISION:swarm__read_task|DOCKER_READ_REVIEW_ARTIFACT_DECISION:swarm__read_artifact) ;;
     *) return 1 ;;
@@ -495,3 +496,6 @@ project "$observer" status | jq -e --arg id "$artifact_id" '
 drive "$reviewer" "$reviewer_native" \
   "DOCKER_READ_REVIEW_ARTIFACT_DECISION $artifact_id $decision_id $reviewer_id" DOCKER_REVIEW_ARTIFACT_DECISION_READ
 printf '%s\n' 'The reviewer read the selected task artifact and its exact attributed decision.'
+
+source "$scenario_dir/peer-routing.sh"
+run_peer_routing

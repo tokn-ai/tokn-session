@@ -78,6 +78,13 @@ pub(super) fn catalog() -> Value {
       false
     ),
     tool(
+      "route_peer",
+      "Allow the recipient to route your selected pending peer request to their coordinator. Use its current revision.",
+      json!({"id": uuid, "revision": revision}),
+      &["id", "revision"],
+      false
+    ),
+    tool(
       "answer_peer",
       "Record the selected task result for the teammate who requested it. Use the peer request's current revision.",
       json!({
@@ -144,6 +151,13 @@ struct PeerAnswer {
   summary: String,
   #[serde(default)]
   shared_job: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerRoute {
+  id: Uuid,
+  revision: u64,
 }
 
 pub(super) async fn run(broker: &Broker, name: &str, args: Value) -> Result<Value> {
@@ -321,6 +335,22 @@ pub(super) async fn run(broker: &Broker, name: &str, args: Value) -> Result<Valu
         .await?;
       let Reply::PeerRequest(Some(request)) = reply else {
         bail!("Project host returned an unexpected peer reply response")
+      };
+      Ok(json!(request))
+    }
+    "route_peer" => {
+      let route: PeerRoute = arguments(args)?;
+      let reply = client
+        .command(
+          Some(credential),
+          Command::RoutePeer {
+            id: route.id,
+            expected_revision: route.revision,
+          },
+        )
+        .await?;
+      let Reply::PeerRequest(Some(request)) = reply else {
+        bail!("Project host returned an unexpected peer route response")
       };
       Ok(json!(request))
     }
