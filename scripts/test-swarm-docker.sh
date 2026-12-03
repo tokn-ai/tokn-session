@@ -101,12 +101,12 @@ install_binary() {
 }
 
 build_tokn() {
-  local vendor
+  local vendor binary
   local docker_args=(--pull never --cap-drop all --security-opt=no-new-privileges)
   local cargo_args=(build --locked --jobs 4 -p tokn-session-cli -p tokn-swarm)
   docker image inspect "$builder_image" >/dev/null 2>&1 ||
     fail "Builder image is not cached. Pull $builder_image or supply --artifacts."
-  mkdir "$stage/source" "$stage/build"
+  mkdir "$stage/source"
   # Build a snapshot of tracked files. Stage no Git metadata or local state.
   git -C "$repository_root" ls-files --cached -z |
     tar --null --no-recursion -cf - -C "$repository_root" -T - |
@@ -119,17 +119,19 @@ build_tokn() {
       --config 'source.vendored-sources.directory="/fixture/vendor"')
   fi
   builder=$(docker run -d "${docker_args[@]}" \
-    --volume "$stage/source:/fixture/source:ro" --volume "$stage/build:/fixture/build:rw" \
+    --volume "$stage/source:/fixture/source:ro" \
     --workdir /fixture/source \
     --env HOME=/tmp/swarm-builder-home --env CARGO_HOME=/tmp/swarm-cargo-home \
-    --env CARGO_TARGET_DIR=/fixture/build --env CARGO_PROFILE_DEV_DEBUG=0 --env GIT_CONFIG_NOSYSTEM=1 \
+    --env CARGO_TARGET_DIR=/tmp/target --env CARGO_PROFILE_DEV_DEBUG=0 --env GIT_CONFIG_NOSYSTEM=1 \
     --env GIT_CONFIG_GLOBAL=/dev/null --env GIT_TERMINAL_PROMPT=0 \
     --env HTTP_PROXY= --env HTTPS_PROXY= --env ALL_PROXY= \
     --env http_proxy= --env https_proxy= --env all_proxy= \
     "$builder_image" sleep infinity)
   docker exec "$builder" cargo "${cargo_args[@]}" 2>&1 | tee "$stage/build.log"
-  install_binary "$stage/build/debug/tokn-session" tokn-session
-  install_binary "$stage/build/debug/tokn-swarm" tokn-swarm
+  for binary in tokn-session tokn-swarm; do
+    docker cp "$builder:/tmp/target/debug/$binary" "$stage/out/$binary"
+    chmod 755 "$stage/out/$binary"
+  done
   docker rm -f "$builder" >/dev/null
   builder=
 }
