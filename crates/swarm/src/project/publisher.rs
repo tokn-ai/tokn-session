@@ -17,6 +17,9 @@ use crate::watch::relevant;
 use super::transport::{Client, ProjectHttpError};
 use super::{Command, Credential, JobAdmission, JobObservation, JobStatus, Reply, SharedJob, WorktreeStatus};
 
+mod recovery;
+pub(super) use recovery::recover;
+
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const ACTIVE_POLL: Duration = Duration::from_secs(2);
 const IDLE_POLL: Duration = Duration::from_secs(15);
@@ -44,8 +47,8 @@ pub(super) async fn publish(
   let mut job = admission.job;
   let mut task_closed = admission.task_closed;
   ensure!(
-    job.owner == credential.member_id,
-    "Only the job owner can publish progress"
+    job.owner == credential.member_id && runs.existing_runner_id()? == Some(admission.runner_id),
+    "Only the job's original local runner can publish progress"
   );
   let id = job.id;
   local_run(runs, &job)?;
@@ -53,6 +56,7 @@ pub(super) async fn publish(
     return Ok(());
   };
   let _lease = ObserverLease(lease);
+  recovery::mark_ready(runs, id)?;
 
   let mut delay = FIRST_RETRY;
   let mut refresh = false;
@@ -217,7 +221,14 @@ fn local_run(runs: &Runs, job: &SharedJob) -> Result<Run> {
   ensure!(
     run.task_id == job.task
       && binding.request_id == job.id
+      && !binding.daemon_request_id.is_nil()
       && binding.provider == job.provider
+      && run.cwd == binding.target.worktree
+      && binding.target.worktree.is_absolute()
+      && binding.target.git_common_dir.is_absolute()
+      && binding.receipt.as_ref().is_none_or(|receipt| {
+        receipt.request_id == binding.daemon_request_id && receipt.provider == binding.provider
+      })
       && binding.target.branch == job.target.branch
       && binding.target.head == job.target.head
       && binding.target.base_ref == job.target.base_ref
@@ -300,6 +311,17 @@ async fn wait_to_retry(error: anyhow::Error, delay: &mut Duration) -> Result<()>
 }
 
 pub(super) fn spawn(profile: &Path, port: u16, state_dir: &Path, tokn_session: &Path, job_id: Uuid) -> Result<()> {
+  let mut command = process(profile, port, state_dir, tokn_session, job_id)?;
+  command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+  tokn_session_daemon::configure_background_process(&mut command).map_err(anyhow::Error::msg)?;
+  let mut child = command.spawn().context("Could not start the project job observer")?;
+  std::thread::spawn(move || {
+    let _ = child.wait();
+  });
+  Ok(())
+}
+
+fn process(profile: &Path, port: u16, state_dir: &Path, tokn_session: &Path, job_id: Uuid) -> Result<Process> {
   let profile = std::path::absolute(profile)?;
   let state_dir = std::path::absolute(state_dir)?;
   let tokn_session = if tokn_session.components().count() == 1 && !tokn_session.is_absolute() {
@@ -309,6 +331,7 @@ pub(super) fn spawn(profile: &Path, port: u16, state_dir: &Path, tokn_session: &
   };
   let mut command = Process::new(std::env::current_exe()?);
   command
+    .env_remove(recovery::START_NONCE_ENV)
     .arg("--state-dir")
     .arg(&state_dir)
     .arg("--tokn-session")
@@ -316,14 +339,6 @@ pub(super) fn spawn(profile: &Path, port: u16, state_dir: &Path, tokn_session: &
     .args(["project", "--port", &port.to_string(), "--profile"])
     .arg(profile)
     .args(["observe", &job_id.to_string()])
-    .current_dir(state_dir)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-  tokn_session_daemon::configure_background_process(&mut command).map_err(anyhow::Error::msg)?;
-  let mut child = command.spawn().context("Could not start the project job observer")?;
-  std::thread::spawn(move || {
-    let _ = child.wait();
-  });
-  Ok(())
+    .current_dir(state_dir);
+  Ok(command)
 }

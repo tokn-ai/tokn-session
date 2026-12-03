@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -115,6 +116,40 @@ impl Runs {
       .map_err(anyhow::Error::msg)
   }
 
+  pub(crate) fn observer_start_path(&self, job: Uuid) -> PathBuf {
+    self.0.join(format!("observer-{job}.start.lock"))
+  }
+
+  pub(crate) fn observer_ready_path(&self, job: Uuid) -> PathBuf {
+    self.0.join(format!("observer-{job}.ready.json"))
+  }
+
+  /// Read the stored dispatch IDs without creating task locks. A duplicate ID
+  /// has no unambiguous binding and is returned without a task.
+  pub(crate) fn managed_job_candidates(&self) -> Result<BTreeMap<Uuid, Option<String>>> {
+    let mut jobs = BTreeMap::new();
+    for entry in fs::read_dir(&self.0)? {
+      let entry = entry?;
+      if !entry.file_type()?.is_dir() {
+        continue;
+      }
+      let name = entry.file_name();
+      let Some(task) = name.to_str().filter(|task| validate_slug(task).is_ok()) else {
+        continue;
+      };
+      let directory = self.task_directory(task)?;
+      for (_, path) in attempts(&directory)? {
+        if let Some(binding) = read_record(&path)?.managed {
+          jobs
+            .entry(binding.request_id)
+            .and_modify(|previous| *previous = None)
+            .or_insert_with(|| Some(task.to_owned()));
+        }
+      }
+    }
+    Ok(jobs)
+  }
+
   pub(crate) fn feedback_lock(&self, job: Uuid) -> Result<TaskLock> {
     tokn_session_storage::try_acquire_private_lock(&self.0.join(format!("feedback-{job}.lock")))
       .map_err(anyhow::Error::msg)?
@@ -123,11 +158,11 @@ impl Runs {
   }
 
   pub(crate) fn runner_id(&self) -> Result<Uuid> {
-    use tokn_session_storage::{SessionPaths, read_private_json, update_private_json};
+    use tokn_session_storage::update_private_json;
 
     let path = self.0.join("runner.json");
-    let daemon_root = absolute_destination(&SessionPaths::discover().map_err(anyhow::Error::msg)?.root())?;
-    let identity: RunnerIdentity = match read_private_json(&path, 8192).map_err(anyhow::Error::msg)? {
+    let daemon_root = daemon_root()?;
+    let identity = match self.runner_identity()? {
       Some(identity) => identity,
       None => update_private_json(&path, 8192, |existing| {
         Ok(existing.unwrap_or_else(|| RunnerIdentity {
@@ -137,11 +172,18 @@ impl Runs {
       })
       .map_err(anyhow::Error::msg)?,
     };
-    ensure!(
-      identity.daemon_root == daemon_root && !identity.id.is_nil(),
-      "This local Swarm state belongs to a different Tokn daemon home"
-    );
-    Ok(identity.id)
+    identity.verified_id(&daemon_root)
+  }
+
+  pub(crate) fn existing_runner_id(&self) -> Result<Option<Uuid>> {
+    self
+      .runner_identity()?
+      .map(|identity| identity.verified_id(&daemon_root()?))
+      .transpose()
+  }
+
+  fn runner_identity(&self) -> Result<Option<RunnerIdentity>> {
+    tokn_session_storage::read_private_json(&self.0.join("runner.json"), 8192).map_err(anyhow::Error::msg)
   }
 
   fn task_directory(&self, task: &str) -> Result<PathBuf> {
@@ -179,6 +221,24 @@ impl Runs {
     runs.sort_by(|left, right| (&left.task_id, left.attempt).cmp(&(&right.task_id, right.attempt)));
     Ok(runs)
   }
+}
+
+impl RunnerIdentity {
+  fn verified_id(&self, daemon_root: &Path) -> Result<Uuid> {
+    ensure!(
+      self.daemon_root == daemon_root && !self.id.is_nil(),
+      "This local Swarm state belongs to a different Tokn daemon home"
+    );
+    Ok(self.id)
+  }
+}
+
+fn daemon_root() -> Result<PathBuf> {
+  absolute_destination(
+    &tokn_session_storage::SessionPaths::discover()
+      .map_err(anyhow::Error::msg)?
+      .root(),
+  )
 }
 
 pub(crate) struct TaskRuns {
@@ -379,6 +439,48 @@ mod tests {
     let records = runs.list()?;
     assert_eq!(records[0].outcome, Outcome::Interrupted);
     assert_eq!(records[0].session_id.as_deref(), Some("existing-session"));
+    Ok(())
+  }
+
+  #[test]
+  fn recovery_discovers_managed_records_without_claiming_tasks_or_minting_a_runner() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    let runs = Runs::open_project(root.path(), project, member)?;
+    let cwd = root.path().canonicalize()?;
+    let job = Uuid::new_v4();
+    let binding = || ManagedRun {
+      request_id: job,
+      daemon_request_id: Uuid::new_v4(),
+      provider: "pi".into(),
+      target: WorktreeTarget {
+        worktree: cwd.clone(),
+        git_common_dir: cwd.join(".git"),
+        branch: Some("work".into()),
+        head: "1".repeat(40),
+        base_ref: "refs/heads/dev".into(),
+        base_head: "2".repeat(40),
+        dirty: false,
+      },
+      prompt_digest: "digest".into(),
+      receipt: None,
+      review: None,
+    };
+    let history = runs.lock("worker-task")?;
+    history.begin_managed("worker-task", None, binding())?;
+    let legacy = runs.lock("legacy-task")?;
+    legacy.begin("legacy-task", cwd.clone(), None, None)?;
+    assert_eq!(
+      runs.managed_job_candidates()?,
+      BTreeMap::from([(job, Some("worker-task".into()))])
+    );
+
+    let duplicate = runs.lock("duplicate-task")?;
+    duplicate.begin_managed("duplicate-task", None, binding())?;
+    assert_eq!(runs.managed_job_candidates()?, BTreeMap::from([(job, None)]));
+    assert_eq!(runs.existing_runner_id()?, None);
+    assert!(!runs.0.join("runner.json").exists());
     Ok(())
   }
 

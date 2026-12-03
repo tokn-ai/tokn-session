@@ -521,10 +521,24 @@ The watcher continues after the command exits and after the worker stops. It
 publishes the CI summary for the verified base and head pair and moves to a new
 review epoch when that pair changes. While GitHub or the project host is
 temporarily unavailable, the previous verified evidence stays visible. Use
-`ci status` on the watcher client to see when it last refreshed. Run `ci start`
-again after restarting that client machine. Project `watch` and
+`ci status` on the watcher client to see when it last refreshed. Project `watch` and
 `attention --watch` resume from the last displayed revision after a temporary
 host outage.
+
+### Restore watchers after restarting a client
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river recover-watchers
+```
+
+Run this on each restarted client with its original profile, local state
+directory, and Tokn daemon home. It restores observers for jobs launched by
+that runner and checks-only CI watches that profile enabled. It verifies the
+current project access and the original job or PR binding. A subsequent call
+reports already-running watchers, and a stopped CI watch stays stopped.
+The report includes individual dispositions for terminal work, revoked access,
+changed bindings, and temporary failures. Recovery only reads existing native
+worker state and publishes progress and CI observations.
 
 ### Inspect a local job's GitHub pull request
 

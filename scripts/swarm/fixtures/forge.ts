@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 
 const slug = "fixture-owner/swarm-reviews";
 const repository = { id: 8675309, full_name: slug };
@@ -15,6 +15,7 @@ const origin = "http://127.0.0.1:7671";
 const worker = "/fixture/workspaces/export-a";
 const primary = "/fixture/workspaces/swarm-git";
 const remote = "/fixture/workspaces/swarm-remote.git";
+const failedCheckOverride = "/tmp/swarm-recovery-failing-sha";
 const shaPattern = /^[0-9a-f]{40}$/;
 
 type ApiRequest = {
@@ -46,6 +47,7 @@ function ref(path: string, name: string): string {
 
 function conclusion(head: string): "failure" | "success" {
   assert.match(head, shaPattern);
+  if (existsSync(failedCheckOverride) && readFileSync(failedCheckOverride, "utf8").trim() === head) return "failure";
   return git(remote, "show", `${head}:fixture.txt`) === "PASS\n" ? "success" : "failure";
 }
 
@@ -204,6 +206,7 @@ function serve(checkout: string) {
         return Response.json({ original, opened: opened ?? null, pull_attempts: pullAttempts,
           lost_create_responses: lostCreateResponses, stale_pull_readbacks: stalePullReadbacks,
           request_count: requests.length,
+          reads: requests.filter(({ method }) => method === "GET").map(({ actor, endpoint }) => ({ actor, endpoint })),
           approval, merge, checks, writes: requests.filter(({ method }) => method !== "GET") });
       }
       if (request.method !== "POST" || path !== "/gh") return new Response(null, { status: 404 });

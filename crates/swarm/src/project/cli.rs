@@ -114,6 +114,8 @@ enum ProjectCommand {
   /// Watch a linked pull request's CI from this client.
   #[command(subcommand)]
   Ci(CiCommand),
+  /// Restore this client's saved job observers and explicitly enabled CI watches.
+  RecoverWatchers,
   /// Send project requests and results between teammates.
   #[command(subcommand)]
   Peer(PeerCommand),
@@ -429,6 +431,26 @@ impl ProjectArgs {
             port: self.port,
             json,
           },
+        )
+        .await;
+      }
+      ProjectCommand::RecoverWatchers => {
+        let profile_dir = profile
+          .parent()
+          .and_then(Path::parent)
+          .context("Missing project profile directory")?;
+        let state_root = private_path(&local_state_dir(state_dir)?)?;
+        return super::watcher_recovery::run(
+          &local_jobs()?,
+          ci_watch::Context {
+            client: &client,
+            credential: &credential,
+            profile_dir,
+            state_root: &state_root,
+            port: self.port,
+            json,
+          },
+          tokn_session,
         )
         .await;
       }

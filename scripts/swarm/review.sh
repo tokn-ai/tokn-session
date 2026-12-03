@@ -500,6 +500,8 @@ run_swarm_review() (
   model_counts | jq -e --arg old "$old" '
     .review.heads == [$old] and .review.write_calls == 1 and .review.commit_calls == 1 and .review.replies >= 1
   ' >/dev/null
+  source "$scenario_dir/watcher-recovery.sh"
+  exercise_watcher_recovery
   as_reviewer review-action "$job" --expect-base "$base" --expect-head "$revised" --event approve |
     jq -e --arg revised "$revised" '.commit_id == $revised and .state == "APPROVED"' >/dev/null
   as_reviewer merge "$job" --expect-base "$base" --expect-head "$revised" >"$evidence_dir/merge.json"
@@ -529,6 +531,7 @@ run_swarm_review() (
     .observation.has_session and .review.link.number == 7 and
     .review.evidence.head_sha == $revised and .review.evidence.merge_commit == $merged
   ' "$evidence_dir/merged-job.json" >/dev/null
+  verify_watcher_recovery_lifecycle
   forge_json audit >"$evidence_dir/forge-audit.json"
   jq -e --arg old "$old" --arg revised "$revised" --arg base "$base" --arg merged "$merged" '
     any(.checks[]; .head_sha == $old and .conclusion == "failure") and
