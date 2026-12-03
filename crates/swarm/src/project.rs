@@ -1,0 +1,699 @@
+mod cli;
+mod transport;
+
+pub(crate) use cli::ProjectArgs;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokn_session_storage::{read_private_json, update_private_json};
+use uuid::Uuid;
+
+use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
+
+const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MEMBERS: usize = 64;
+const MAX_INVITATION_HISTORY: usize = 1024;
+const MAX_TASKS: usize = 128;
+const INVITE_LIFETIME_SECONDS: u64 = 24 * 60 * 60;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Credential {
+  project_id: Uuid,
+  member_id: Uuid,
+  secret: String,
+}
+
+impl Credential {
+  fn generate(project_id: Uuid, member_id: Uuid) -> Self {
+    Self {
+      project_id,
+      member_id,
+      secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+    }
+  }
+
+  fn bearer(&self) -> String {
+    format!(
+      "{}.{}.{}",
+      self.project_id.simple(),
+      self.member_id.simple(),
+      self.secret
+    )
+  }
+
+  fn from_bearer(bearer: &str) -> Option<Self> {
+    let (project_id, tail) = bearer.split_once('.')?;
+    let (member_id, secret) = tail.split_once('.')?;
+    let credential = Self {
+      project_id: Uuid::parse_str(project_id).ok()?,
+      member_id: Uuid::parse_str(member_id).ok()?,
+      secret: secret.to_owned(),
+    };
+    credential.valid().then_some(credential)
+  }
+
+  fn valid(&self) -> bool {
+    !self.project_id.is_nil()
+      && !self.member_id.is_nil()
+      && self.secret.len() == 64
+      && self.secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+  }
+
+  fn digest(&self) -> blake3::Hash {
+    blake3::derive_key("tokn swarm project credential v1", self.bearer().as_bytes()).into()
+  }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+  Snapshot,
+  Invite {
+    name: String,
+    invitation: Credential,
+  },
+  Join {
+    invitation: Credential,
+    credential: Credential,
+  },
+  Revoke {
+    name: String,
+  },
+  Update {
+    expected_revision: u64,
+    change: Change,
+  },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Change {
+  Add {
+    task: String,
+    assignee: String,
+    prompt: String,
+  },
+  Handoff {
+    task: String,
+    to: String,
+    note: String,
+  },
+  Complete {
+    task: String,
+    note: String,
+  },
+  SetBrief {
+    brief: String,
+  },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum Reply {
+  Snapshot(ProjectSnapshot),
+  Updated,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProjectSnapshot {
+  project_id: Uuid,
+  revision: u64,
+  brief: String,
+  members: Vec<MemberView>,
+  tasks: Vec<Task>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct MemberView {
+  id: Uuid,
+  name: String,
+  owner: bool,
+}
+
+#[derive(Debug)]
+enum ProjectError {
+  Unauthorized,
+  Forbidden,
+  Invalid(String),
+  Conflict(String),
+  Internal(anyhow::Error),
+}
+
+type ProjectResult<T> = Result<T, ProjectError>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Access {
+  Invited { digest: String, expires_at: u64 },
+  Active { digest: String, invitation: Option<String> },
+  ClosedInvite,
+  Revoked,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Member {
+  name: String,
+  access: Access,
+}
+
+#[derive(Deserialize, Serialize)]
+struct State {
+  version: u32,
+  project_id: Uuid,
+  owner: Uuid,
+  revision: u64,
+  brief: String,
+  members: BTreeMap<Uuid, Member>,
+  tasks: BTreeMap<String, Task>,
+}
+
+#[derive(Clone)]
+struct Store {
+  path: PathBuf,
+  mutations: Arc<Mutex<()>>,
+  changes: watch::Sender<()>,
+}
+
+impl Store {
+  fn new(path: PathBuf) -> Self {
+    Self {
+      path,
+      mutations: Arc::new(Mutex::new(())),
+      changes: watch::channel(()).0,
+    }
+  }
+
+  fn init(&self, credential: &Credential, owner: &str, brief: String, tasks: Vec<Task>) -> Result<()> {
+    validate_slug(owner).context("Invalid project owner name")?;
+    validate_text(&brief, "Project brief", MAX_BRIEF_BYTES)?;
+    anyhow::ensure!(tasks.len() <= MAX_TASKS, "Project has too many tasks to import");
+    update_private_json(&self.path, MAX_PROJECT_BYTES, |existing: Option<State>| {
+      if let Some(state) = existing {
+        if state.owner == credential.member_id
+          && state
+            .authenticate(Some(credential))
+            .is_ok_and(|member| member.name == owner)
+        {
+          return Ok(state);
+        }
+        return Err("This live project already has a different owner profile".into());
+      }
+      Ok(State {
+        version: 1,
+        project_id: credential.project_id,
+        owner: credential.member_id,
+        revision: 1,
+        brief,
+        members: BTreeMap::from([(
+          credential.member_id,
+          Member {
+            name: owner.to_owned(),
+            access: Access::Active {
+              digest: credential.digest().to_hex().to_string(),
+              invitation: None,
+            },
+          },
+        )]),
+        tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
+      })
+    })
+    .map_err(anyhow::Error::msg)?;
+    Ok(())
+  }
+
+  fn read(&self) -> Result<State> {
+    let state: State = read_private_json(&self.path, MAX_PROJECT_BYTES)
+      .map_err(anyhow::Error::msg)?
+      .context("Initialize the live project before serving it")?;
+    anyhow::ensure!(state.version == 1, "Unsupported live project state version");
+    Ok(state)
+  }
+
+  fn command(&self, credential: Option<&Credential>, command: Command) -> ProjectResult<Reply> {
+    if matches!(command, Command::Snapshot) {
+      let state = self.read().map_err(ProjectError::Internal)?;
+      state.authenticate(credential)?;
+      return Ok(Reply::Snapshot(state.snapshot()));
+    }
+    let _guard = self
+      .mutations
+      .lock()
+      .map_err(|_| ProjectError::Internal(anyhow!("Project mutation lock is poisoned")))?;
+    let mut rejection = None;
+    update_private_json(&self.path, MAX_PROJECT_BYTES, |existing: Option<State>| {
+      let mut state = existing
+        .filter(|state| state.version == 1)
+        .ok_or("Unknown or uninitialized live project")?;
+      if let Err(error) = state.mutate(credential, command) {
+        rejection = Some(error);
+        return Err("Project operation rejected".into());
+      }
+      Ok(state)
+    })
+    .map_err(|error| rejection.unwrap_or_else(|| ProjectError::Internal(anyhow!(error))))?;
+    self.changes.send_modify(|_| {});
+    Ok(Reply::Updated)
+  }
+
+  fn subscribe(&self) -> watch::Receiver<()> {
+    self.changes.subscribe()
+  }
+}
+
+impl State {
+  fn authenticate(&self, credential: Option<&Credential>) -> ProjectResult<&Member> {
+    let credential = credential
+      .filter(|credential| credential.project_id == self.project_id && credential.valid())
+      .ok_or(ProjectError::Unauthorized)?;
+    let member = self
+      .members
+      .get(&credential.member_id)
+      .ok_or(ProjectError::Unauthorized)?;
+    match &member.access {
+      Access::Active { digest, .. } if matches_digest(digest, credential) => Ok(member),
+      _ => Err(ProjectError::Unauthorized),
+    }
+  }
+
+  fn snapshot(self) -> ProjectSnapshot {
+    ProjectSnapshot {
+      project_id: self.project_id,
+      revision: self.revision,
+      brief: self.brief,
+      members: self
+        .members
+        .into_iter()
+        .filter(|(_, member)| matches!(member.access, Access::Active { .. }))
+        .map(|(id, member)| MemberView {
+          id,
+          name: member.name,
+          owner: id == self.owner,
+        })
+        .collect(),
+      tasks: self.tasks.into_values().collect(),
+    }
+  }
+
+  fn mutate(&mut self, credential: Option<&Credential>, command: Command) -> ProjectResult<()> {
+    if let Command::Join {
+      invitation,
+      credential: joining,
+    } = command
+    {
+      return self.join(&invitation, &joining);
+    }
+    let actor = self.authenticate(credential)?.name.clone();
+    let owner = credential.is_some_and(|credential| credential.member_id == self.owner);
+    match command {
+      Command::Invite { name, invitation } if owner => self.invite(name, &invitation),
+      Command::Revoke { name } if owner => self.revoke(&name),
+      Command::Update {
+        expected_revision,
+        change,
+      } => self.change(expected_revision, &actor, owner, change),
+      _ => Err(ProjectError::Forbidden),
+    }
+  }
+
+  fn invite(&mut self, name: String, invitation: &Credential) -> ProjectResult<()> {
+    validate_slug(&name).map_err(invalid)?;
+    if invitation.project_id != self.project_id || !invitation.valid() {
+      return Err(ProjectError::Invalid("Invalid project invitation".into()));
+    }
+    let now = unix_time()?;
+    match self.members.get_mut(&invitation.member_id) {
+      Some(member) if member.name == name => match &mut member.access {
+        Access::Invited { digest, expires_at } if matches_digest(digest, invitation) => {
+          if *expires_at <= now {
+            return Err(ProjectError::Conflict(
+              "Invitation expired. Create a new invitation file".into(),
+            ));
+          }
+          return Ok(());
+        }
+        Access::Active {
+          invitation: Some(digest),
+          ..
+        } if matches_digest(digest, invitation) => return Ok(()),
+        _ => return Err(ProjectError::Conflict("Invitation identity is already used".into())),
+      },
+      Some(_) => return Err(ProjectError::Conflict("Invitation identity is already used".into())),
+      None => {}
+    }
+    // Keep closed invitation IDs so a stale file can never reopen its grant.
+    // A fresh invitation can reuse the name of a grant that was never redeemed.
+    for member in self.members.values_mut() {
+      if matches!(member.access, Access::Invited { expires_at, .. } if expires_at <= now) {
+        member.access = Access::ClosedInvite;
+      }
+    }
+    let reserved = self
+      .members
+      .values()
+      .filter(|member| !matches!(member.access, Access::ClosedInvite));
+    if self.members.len() >= MAX_INVITATION_HISTORY
+      || reserved.clone().count() >= MAX_MEMBERS
+      || reserved.clone().any(|member| member.name == name)
+    {
+      return Err(ProjectError::Conflict(
+        "Member name is reserved or project reached its member limit".into(),
+      ));
+    }
+    self.members.insert(
+      invitation.member_id,
+      Member {
+        name,
+        access: Access::Invited {
+          digest: invitation.digest().to_hex().to_string(),
+          expires_at: now.saturating_add(INVITE_LIFETIME_SECONDS),
+        },
+      },
+    );
+    Ok(())
+  }
+
+  fn join(&mut self, invitation: &Credential, credential: &Credential) -> ProjectResult<()> {
+    if invitation.project_id != self.project_id
+      || credential.project_id != self.project_id
+      || invitation.member_id != credential.member_id
+      || !invitation.valid()
+      || !credential.valid()
+      || invitation.digest() == credential.digest()
+    {
+      return Err(ProjectError::Unauthorized);
+    }
+    let member = self
+      .members
+      .get_mut(&credential.member_id)
+      .ok_or(ProjectError::Unauthorized)?;
+    match &member.access {
+      Access::Invited { digest, expires_at } if matches_digest(digest, invitation) && *expires_at > unix_time()? => {
+        member.access = Access::Active {
+          digest: credential.digest().to_hex().to_string(),
+          invitation: Some(digest.clone()),
+        };
+        self.advance();
+        Ok(())
+      }
+      Access::Active {
+        digest,
+        invitation: Some(redeemed),
+      } if matches_digest(digest, credential) && matches_digest(redeemed, invitation) => Ok(()),
+      _ => Err(ProjectError::Unauthorized),
+    }
+  }
+
+  fn revoke(&mut self, name: &str) -> ProjectResult<()> {
+    let present = self
+      .members
+      .iter_mut()
+      .find(|(_, member)| member.name == name && !matches!(member.access, Access::ClosedInvite));
+    let Some((id, member)) = present else {
+      return if self.members.values().any(|member| member.name == name) {
+        Ok(())
+      } else {
+        Err(ProjectError::Invalid("Unknown project member".into()))
+      };
+    };
+    if *id == self.owner {
+      return Err(ProjectError::Forbidden);
+    }
+    match member.access {
+      Access::Revoked | Access::ClosedInvite => return Ok(()),
+      Access::Invited { .. } => {
+        member.access = Access::ClosedInvite;
+        return Ok(());
+      }
+      Access::Active { .. } => member.access = Access::Revoked,
+    }
+    self.advance();
+    Ok(())
+  }
+
+  fn change(&mut self, expected_revision: u64, actor: &str, owner: bool, change: Change) -> ProjectResult<()> {
+    if self.revision != expected_revision {
+      return Err(ProjectError::Conflict(
+        "Project changed. Read the current revision and retry".into(),
+      ));
+    }
+    match change {
+      Change::Add { task, assignee, prompt } => {
+        if self.tasks.contains_key(&task) || self.tasks.len() >= MAX_TASKS {
+          return Err(ProjectError::Conflict(
+            "Task ID is already used or project reached its task limit".into(),
+          ));
+        }
+        self.require_active(&assignee)?;
+        self
+          .tasks
+          .insert(task.clone(), Task::new(&task, &assignee, &prompt).map_err(invalid)?);
+      }
+      Change::Handoff { task, to, note } => {
+        self.require_active(&to)?;
+        let task = self.tasks.get_mut(&task).ok_or_else(unknown_task)?;
+        if actor != task.assignee && !owner {
+          return Err(ProjectError::Forbidden);
+        }
+        task.handoff(actor, &to, &note).map_err(invalid)?;
+      }
+      Change::Complete { task, note } => {
+        let task = self.tasks.get_mut(&task).ok_or_else(unknown_task)?;
+        if actor != task.assignee {
+          return Err(ProjectError::Forbidden);
+        }
+        task.complete(actor, &note).map_err(invalid)?;
+      }
+      Change::SetBrief { brief } => {
+        if !owner {
+          return Err(ProjectError::Forbidden);
+        }
+        validate_text(&brief, "Project brief", MAX_BRIEF_BYTES).map_err(invalid)?;
+        self.brief = brief;
+      }
+    }
+    self.advance();
+    Ok(())
+  }
+
+  fn require_active(&self, name: &str) -> ProjectResult<()> {
+    if self
+      .members
+      .values()
+      .any(|member| member.name == name && matches!(member.access, Access::Active { .. }))
+    {
+      return Ok(());
+    }
+    Err(ProjectError::Invalid("Choose an active project member".into()))
+  }
+
+  fn advance(&mut self) {
+    self.revision += 1;
+  }
+}
+
+fn matches_digest(digest: &str, credential: &Credential) -> bool {
+  blake3::Hash::from_hex(digest).is_ok_and(|hash| hash == credential.digest())
+}
+
+fn unix_time() -> ProjectResult<u64> {
+  Ok(
+    SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_err(|error| ProjectError::Internal(error.into()))?
+      .as_secs(),
+  )
+}
+
+fn invalid(error: anyhow::Error) -> ProjectError {
+  ProjectError::Invalid(error.to_string())
+}
+
+fn unknown_task() -> ProjectError {
+  ProjectError::Invalid("Unknown project task".into())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn only_the_invited_profile_can_replay_join_and_revocation_survives_restart() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("project").join("state.json");
+    let store = Store::new(path.clone());
+    let id = Uuid::new_v4();
+    let owner = Credential::generate(id, Uuid::new_v4());
+    store.init(&owner, "owner", "Review scheduling changes.".into(), Vec::new())?;
+    assert!(matches!(
+      store.command(None, Command::Snapshot),
+      Err(ProjectError::Unauthorized)
+    ));
+
+    let member = Uuid::new_v4();
+    let invitation = Credential::generate(id, member);
+    let reviewer = Credential::generate(id, member);
+    let invite = || Command::Invite {
+      name: "reviewer".into(),
+      invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+    };
+    let join = |credential: &Credential| Command::Join {
+      invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+      credential: Credential::from_bearer(&credential.bearer()).unwrap(),
+    };
+    assert!(store.command(Some(&owner), invite()).is_ok());
+    assert!(matches!(
+      store.command(Some(&invitation), Command::Snapshot),
+      Err(ProjectError::Unauthorized)
+    ));
+    assert!(store.command(None, join(&reviewer)).is_ok());
+    assert!(store.command(None, join(&reviewer)).is_ok());
+    assert!(matches!(
+      store.command(None, join(&Credential::generate(id, member))),
+      Err(ProjectError::Unauthorized)
+    ));
+    assert!(matches!(
+      store.command(Some(&reviewer), Command::Revoke { name: "owner".into() }),
+      Err(ProjectError::Forbidden)
+    ));
+    assert!(matches!(
+      store.command(Some(&Credential::generate(Uuid::new_v4(), member)), Command::Snapshot),
+      Err(ProjectError::Unauthorized)
+    ));
+    let state = std::fs::read_to_string(&path)?;
+    for secret in [&owner.secret, &invitation.secret, &reviewer.secret] {
+      assert!(!state.contains(secret));
+    }
+    let Reply::Snapshot(snapshot) = store.command(Some(&reviewer), Command::Snapshot).unwrap() else {
+      panic!("missing project snapshot");
+    };
+    assert_eq!(snapshot.revision, 2);
+    assert_eq!(snapshot.members.len(), 2);
+    let published = serde_json::to_string(&snapshot)?;
+    assert!(!published.contains("digest") && !published.contains("secret"));
+    assert!(
+      store
+        .command(
+          Some(&owner),
+          Command::Revoke {
+            name: "reviewer".into()
+          }
+        )
+        .is_ok()
+    );
+    let restarted = Store::new(path);
+    assert!(matches!(
+      restarted.command(Some(&reviewer), Command::Snapshot),
+      Err(ProjectError::Unauthorized)
+    ));
+    assert!(matches!(
+      restarted.command(None, join(&reviewer)),
+      Err(ProjectError::Unauthorized)
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn cancelled_and_expired_invitation_files_cannot_be_reissued() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("state.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(&owner, "owner", "Choose a release date.".into(), Vec::new())?;
+    let issue = |invitation: &Credential| {
+      store.command(
+        Some(&owner),
+        Command::Invite {
+          name: "reviewer".into(),
+          invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+        },
+      )
+    };
+    let cancelled = Credential::generate(owner.project_id, Uuid::new_v4());
+    assert!(issue(&cancelled).is_ok());
+    assert!(
+      store
+        .command(
+          Some(&owner),
+          Command::Revoke {
+            name: "reviewer".into()
+          }
+        )
+        .is_ok()
+    );
+    let expired = Credential::generate(owner.project_id, Uuid::new_v4());
+    assert!(issue(&expired).is_ok());
+    update_private_json(&store.path, MAX_PROJECT_BYTES, |state: Option<State>| {
+      let mut state = state.unwrap();
+      let entry = state.members.get_mut(&expired.member_id).unwrap();
+      let Access::Invited { expires_at, .. } = &mut entry.access else {
+        panic!("expected an invitation");
+      };
+      *expires_at = 0;
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+    let next = Credential::generate(owner.project_id, Uuid::new_v4());
+    assert!(issue(&next).is_ok());
+    assert!(matches!(issue(&expired), Err(ProjectError::Conflict(_))));
+    assert!(matches!(issue(&cancelled), Err(ProjectError::Conflict(_))));
+    assert!(issue(&next).is_ok());
+    Ok(())
+  }
+
+  #[test]
+  fn stale_mutation_preserves_task_and_owner_handoff_records_actor() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("state.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Review scheduling changes.".into(),
+      vec![Task::new("review", "original", "Inspect the proposed change.")?],
+    )?;
+    let update = |expected_revision, change| Command::Update {
+      expected_revision,
+      change,
+    };
+    let handoff = || Change::Handoff {
+      task: "review".into(),
+      to: "owner".into(),
+      note: "Continue the review.".into(),
+    };
+    assert!(store.command(Some(&owner), update(1, handoff())).is_ok());
+    assert!(matches!(
+      store.command(
+        Some(&owner),
+        update(
+          1,
+          Change::Complete {
+            task: "review".into(),
+            note: "Stale completion.".into()
+          }
+        )
+      ),
+      Err(ProjectError::Conflict(_))
+    ));
+    let Reply::Snapshot(snapshot) = store.command(Some(&owner), Command::Snapshot).unwrap() else {
+      panic!("missing project snapshot");
+    };
+    assert_eq!(snapshot.revision, 2);
+    let [task] = snapshot.tasks.as_slice() else {
+      panic!("expected one task")
+    };
+    let [handoff] = task.handoffs.as_slice() else {
+      panic!("expected one handoff")
+    };
+    assert_eq!(task.assignee, "owner");
+    assert_eq!(handoff.from, "original");
+    assert_eq!(handoff.by.as_deref(), Some("owner"));
+    assert!(task.completion.is_none());
+    Ok(())
+  }
+}

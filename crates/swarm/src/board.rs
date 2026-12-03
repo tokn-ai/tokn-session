@@ -13,7 +13,7 @@ const BRIEF_FILE: &str = "brief.md";
 const TASKS_DIR: &str = "tasks";
 const LOCAL_DIR: &str = ".swarm-local";
 const VERSION: u32 = 1;
-const MAX_BRIEF_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_BRIEF_BYTES: usize = 32 * 1024;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_NOTE_BYTES: usize = 1024;
 const MAX_TASK_BYTES: usize = 320 * 1024;
@@ -45,6 +45,8 @@ pub(crate) struct Handoff {
   pub(crate) from: String,
   pub(crate) to: String,
   pub(crate) note: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) by: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,6 +54,59 @@ pub(crate) struct Handoff {
 pub(crate) struct Completion {
   pub(crate) by: String,
   pub(crate) note: String,
+}
+
+impl Task {
+  pub(crate) fn new(id: &str, assignee: &str, prompt: &str) -> Result<Self> {
+    validate_slug(id).context("Invalid task ID")?;
+    validate_slug(assignee).context("Invalid task assignee")?;
+    validate_text(prompt, "Task prompt", MAX_PROMPT_BYTES)?;
+    Ok(Self {
+      id: id.into(),
+      assignee: assignee.into(),
+      prompt: prompt.into(),
+      handoffs: Vec::new(),
+      completion: None,
+    })
+  }
+
+  pub(crate) fn handoff(&mut self, actor: &str, to: &str, note: &str) -> Result<()> {
+    validate_slug(actor).context("Invalid handoff actor")?;
+    validate_slug(to).context("Invalid new assignee")?;
+    ensure!(self.assignee != to, "Choose a different assignee for the handoff");
+    validate_text(note, "Handoff note", MAX_NOTE_BYTES)?;
+    ensure!(self.completion.is_none(), "Task {} is already complete", self.id);
+    ensure!(
+      self.handoffs.len() < MAX_HANDOFFS,
+      "Task {} has reached its handoff limit",
+      self.id
+    );
+    let from = std::mem::replace(&mut self.assignee, to.into());
+    self.handoffs.push(Handoff {
+      by: (actor != from).then(|| actor.to_owned()),
+      from,
+      to: to.into(),
+      note: note.into(),
+    });
+    Ok(())
+  }
+
+  pub(crate) fn complete(&mut self, actor: &str, note: &str) -> Result<()> {
+    validate_slug(actor).context("Invalid completing assignee")?;
+    validate_text(note, "Completion note", MAX_NOTE_BYTES)?;
+    ensure!(
+      self.assignee == actor,
+      "Task {} is assigned to {}",
+      self.id,
+      self.assignee
+    );
+    ensure!(self.completion.is_none(), "Task {} is already complete", self.id);
+    self.completion = Some(Completion {
+      by: actor.into(),
+      note: note.into(),
+    });
+    Ok(())
+  }
 }
 
 pub(crate) struct Board {
@@ -108,9 +163,7 @@ impl Board {
   }
 
   pub(crate) fn add_task(&self, id: &str, assignee: &str, prompt: &str) -> Result<Task> {
-    validate_slug(id).context("Invalid task ID")?;
-    validate_slug(assignee).context("Invalid task assignee")?;
-    validate_text(prompt, "Task prompt", MAX_PROMPT_BYTES)?;
+    let task = Task::new(id, assignee, prompt)?;
     let _lock = lock_board(&self.root)?;
     ensure!(
       self.task_ids()?.len() < MAX_TASKS,
@@ -119,53 +172,25 @@ impl Board {
     ensure_directory(&self.root.join(TASKS_DIR))?;
     let path = self.task_path(id);
     ensure!(entry_type(&path)?.is_none(), "Task {id} already exists");
-    let task = Task {
-      id: id.into(),
-      assignee: assignee.into(),
-      prompt: prompt.into(),
-      handoffs: Vec::new(),
-      completion: None,
-    };
     save_json(&self.root, &path, &task, false)?;
     Ok(task)
   }
 
   pub(crate) fn handoff(&self, id: &str, from: &str, to: &str, note: &str) -> Result<Task> {
     validate_slug(id).context("Invalid task ID")?;
-    validate_slug(from).context("Invalid current assignee")?;
-    validate_slug(to).context("Invalid new assignee")?;
-    ensure!(from != to, "Choose a different assignee for the handoff");
-    validate_text(note, "Handoff note", MAX_NOTE_BYTES)?;
     let _lock = lock_board(&self.root)?;
     let mut task = self.task(id)?;
     ensure!(task.assignee == from, "Task {id} is assigned to {}", task.assignee);
-    ensure!(task.completion.is_none(), "Task {id} is already complete");
-    ensure!(
-      task.handoffs.len() < MAX_HANDOFFS,
-      "Task {id} has reached its handoff limit"
-    );
-    task.assignee = to.into();
-    task.handoffs.push(Handoff {
-      from: from.into(),
-      to: to.into(),
-      note: note.into(),
-    });
+    task.handoff(from, to, note)?;
     save_json(&self.root, &self.task_path(id), &task, true)?;
     Ok(task)
   }
 
   pub(crate) fn complete(&self, id: &str, actor: &str, note: &str) -> Result<Task> {
     validate_slug(id).context("Invalid task ID")?;
-    validate_slug(actor).context("Invalid completing assignee")?;
-    validate_text(note, "Completion note", MAX_NOTE_BYTES)?;
     let _lock = lock_board(&self.root)?;
     let mut task = self.task(id)?;
-    ensure!(task.assignee == actor, "Task {id} is assigned to {}", task.assignee);
-    ensure!(task.completion.is_none(), "Task {id} is already complete");
-    task.completion = Some(Completion {
-      by: actor.into(),
-      note: note.into(),
-    });
+    task.complete(actor, note)?;
     save_json(&self.root, &self.task_path(id), &task, true)?;
     Ok(task)
   }
@@ -240,7 +265,7 @@ pub(crate) fn validate_slug(value: &str) -> Result<()> {
   Ok(())
 }
 
-fn validate_text(text: &str, field: &str, max: usize) -> Result<()> {
+pub(crate) fn validate_text(text: &str, field: &str, max: usize) -> Result<()> {
   ensure!(text.len() <= max, "{field} exceeds its {max}-byte limit");
   ensure!(!text.trim().is_empty(), "{field} must be nonempty");
   ensure!(!text.contains('\0'), "{field} contains a NUL character");
@@ -261,6 +286,9 @@ fn validate_task(task: &Task) -> Result<()> {
   let mut assignee = task.assignee.as_str();
   for handoff in task.handoffs.iter().rev() {
     validate_slug(&handoff.from).context("Invalid handoff sender")?;
+    if let Some(actor) = &handoff.by {
+      validate_slug(actor).context("Invalid handoff actor")?;
+    }
     ensure!(
       handoff.to == assignee && handoff.from != assignee,
       "Invalid handoff sequence"

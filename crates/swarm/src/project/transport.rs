@@ -1,0 +1,579 @@
+use std::{
+  io::{self, Write},
+  net::{Ipv4Addr, SocketAddr},
+  sync::Arc,
+  time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+  Json, Router,
+  extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+  http::{HeaderMap, HeaderValue, StatusCode, header},
+  middleware::{self, Next},
+  response::{IntoResponse, Response},
+  routing::post,
+};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::{
+  net::{TcpListener, TcpStream},
+  sync::Semaphore,
+  task::JoinSet,
+  time::Instant,
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+
+use super::{Command, Credential, ProjectError, ProjectSnapshot, Reply, Store};
+
+const COMMAND_PATH: &str = "/v1/command";
+const WATCH_PATH: &str = "/v1/watch";
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const WATCH_WINDOW: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_HANDSHAKES: usize = 16;
+
+#[derive(Clone)]
+struct Service {
+  store: Store,
+  commands: Arc<Semaphore>,
+  watchers: Arc<Semaphore>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WatchRequest {
+  after: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Failure {
+  error: String,
+}
+
+struct ApiError(StatusCode, String);
+
+impl From<ProjectError> for ApiError {
+  fn from(error: ProjectError) -> Self {
+    match error {
+      ProjectError::Unauthorized => Self(
+        StatusCode::UNAUTHORIZED,
+        "Project credentials are missing or invalid".into(),
+      ),
+      ProjectError::Forbidden => Self(
+        StatusCode::FORBIDDEN,
+        "This project action is not available to this member".into(),
+      ),
+      ProjectError::Invalid(message) => Self(StatusCode::BAD_REQUEST, message),
+      ProjectError::Conflict(message) => Self(StatusCode::CONFLICT, message),
+      ProjectError::Internal(error) => {
+        let _ = writeln!(io::stderr().lock(), "Swarm project storage error: {error:#}");
+        Self::internal()
+      }
+    }
+  }
+}
+
+impl ApiError {
+  fn internal() -> Self {
+    Self(
+      StatusCode::INTERNAL_SERVER_ERROR,
+      "Project service could not complete the request".into(),
+    )
+  }
+
+  fn busy() -> Self {
+    Self(
+      StatusCode::TOO_MANY_REQUESTS,
+      "Project service is busy; try again shortly".into(),
+    )
+  }
+}
+
+impl IntoResponse for ApiError {
+  fn into_response(self) -> Response {
+    (self.0, Json(Failure { error: self.1 })).into_response()
+  }
+}
+
+pub(crate) async fn serve(store: Store, port: u16, certificate_der: Vec<u8>, private_key_der: Vec<u8>) -> Result<()> {
+  ensure!(port != 0, "Choose a nonzero local project port");
+  let acceptor = tls_acceptor(certificate_der, private_key_der)?;
+  let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+    .await
+    .context("Could not bind the local project port")?;
+  let listener = TlsListener {
+    listener,
+    acceptor,
+    pending: JoinSet::new(),
+  };
+  writeln!(
+    io::stdout().lock(),
+    "Swarm project listening on https://127.0.0.1:{port}"
+  )?;
+  axum::serve(listener, router(store, port))
+    .with_graceful_shutdown(async {
+      let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .context("Local project service stopped unexpectedly")
+}
+
+fn tls_acceptor(certificate_der: Vec<u8>, private_key_der: Vec<u8>) -> Result<TlsAcceptor> {
+  let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(
+      vec![CertificateDer::from(certificate_der)],
+      PrivatePkcs8KeyDer::from(private_key_der).into(),
+    )
+    .context("Invalid local project TLS identity")?;
+  config.alpn_protocols = vec![b"http/1.1".to_vec()];
+  Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+struct TlsListener {
+  listener: TcpListener,
+  acceptor: TlsAcceptor,
+  pending: JoinSet<Option<(TlsStream<TcpStream>, SocketAddr)>>,
+}
+
+impl axum::serve::Listener for TlsListener {
+  type Io = TlsStream<TcpStream>;
+  type Addr = SocketAddr;
+
+  async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+    loop {
+      tokio::select! {
+        accepted = self.listener.accept(), if self.pending.len() < MAX_HANDSHAKES => {
+          match accepted {
+            Ok((socket, address)) => {
+              let acceptor = self.acceptor.clone();
+              self.pending.spawn(async move {
+                let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await.ok()?.ok()?;
+                Some((stream, address))
+              });
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+          }
+        }
+        handshake = self.pending.join_next(), if !self.pending.is_empty() => {
+          if let Some(Ok(Some(connection))) = handshake {
+            return connection;
+          }
+        }
+      }
+    }
+  }
+
+  fn local_addr(&self) -> io::Result<Self::Addr> {
+    self.listener.local_addr()
+  }
+}
+
+fn router(store: Store, port: u16) -> Router {
+  let host = HeaderValue::from_str(&format!("127.0.0.1:{port}")).expect("a numeric host is a valid header");
+  Router::new()
+    .route(COMMAND_PATH, post(project_command))
+    .route(WATCH_PATH, post(project_watch))
+    .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+    .layer(middleware::from_fn_with_state(host, native_only))
+    .with_state(Service {
+      store,
+      commands: Arc::new(Semaphore::new(16)),
+      watchers: Arc::new(Semaphore::new(16)),
+    })
+}
+
+async fn native_only(State(expected_host): State<HeaderValue>, request: Request, next: Next) -> Response {
+  let request_hosts = request.headers().get_all(header::HOST);
+  let mut hosts = request_hosts.iter();
+  let mut response = if request.headers().contains_key(header::ORIGIN) {
+    ApiError(
+      StatusCode::FORBIDDEN,
+      "The local project accepts native client requests only".into(),
+    )
+    .into_response()
+  } else if hosts.next() != Some(&expected_host) || hosts.next().is_some() {
+    ApiError(
+      StatusCode::FORBIDDEN,
+      "The local project requires its exact loopback host".into(),
+    )
+    .into_response()
+  } else {
+    next.run(request).await
+  };
+  response
+    .headers_mut()
+    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+  response
+}
+
+fn credential(headers: &HeaderMap) -> Result<Option<Credential>, ApiError> {
+  let headers = headers.get_all(header::AUTHORIZATION);
+  let mut values = headers.iter();
+  let Some(value) = values.next() else {
+    return Ok(None);
+  };
+  if values.next().is_some() {
+    return Err(ProjectError::Unauthorized.into());
+  }
+  let value = value
+    .to_str()
+    .ok()
+    .and_then(|value| value.split_once(' '))
+    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+    .and_then(|(_, token)| Credential::from_bearer(token));
+  value.map(Some).ok_or_else(|| ProjectError::Unauthorized.into())
+}
+
+fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+  payload.map(|Json(value)| value).map_err(|error| {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+      ApiError(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Project request exceeds its size limit".into(),
+      )
+    } else {
+      ApiError(StatusCode::BAD_REQUEST, "Invalid project request body".into())
+    }
+  })
+}
+
+async fn project_command(
+  State(state): State<Service>,
+  headers: HeaderMap,
+  command: Result<Json<Command>, JsonRejection>,
+) -> Result<Json<Reply>, ApiError> {
+  let credential = credential(&headers)?;
+  let command = body(command)?;
+  let permit = state.commands.try_acquire_owned().map_err(|_| ApiError::busy())?;
+  // Keep both the permit and the operation alive if the HTTP client disconnects.
+  tokio::task::spawn_blocking(move || {
+    let _permit = permit;
+    state
+      .store
+      .command(credential.as_ref(), command)
+      .map(Json)
+      .map_err(ApiError::from)
+  })
+  .await
+  .map_err(|_| ApiError::internal())?
+}
+
+async fn project_watch(
+  State(state): State<Service>,
+  headers: HeaderMap,
+  request: Result<Json<WatchRequest>, JsonRejection>,
+) -> Result<Json<Option<ProjectSnapshot>>, ApiError> {
+  let credential = credential(&headers)?.ok_or(ProjectError::Unauthorized)?;
+  let WatchRequest { after } = body(request)?;
+  let permit = Arc::new(state.watchers.try_acquire_owned().map_err(|_| ApiError::busy())?);
+  let credential = Arc::new(credential);
+  let mut changes = state.store.subscribe();
+  let deadline = Instant::now() + WATCH_WINDOW;
+  loop {
+    let store = state.store.clone();
+    let credential = credential.clone();
+    let read_permit = permit.clone();
+    let response = tokio::task::spawn_blocking(move || {
+      let _permit = read_permit;
+      store.command(Some(&credential), Command::Snapshot)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    let Reply::Snapshot(snapshot) = response else {
+      return Err(ApiError::internal());
+    };
+    if snapshot.revision > after {
+      return Ok(Json(Some(snapshot)));
+    }
+    if snapshot.revision < after {
+      return Err(ApiError(
+        StatusCode::CONFLICT,
+        "Project revision moved backwards; read the project snapshot again".into(),
+      ));
+    }
+    if Instant::now() >= deadline {
+      return Ok(Json(None));
+    }
+    // Recheck authorization after each committed change. A final read at the
+    // deadline also catches writes by a separate server process.
+    if matches!(tokio::time::timeout_at(deadline, changes.changed()).await, Ok(Err(_))) {
+      tokio::time::sleep_until(deadline).await;
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use axum::body::Body;
+  use tower::ServiceExt;
+  use uuid::Uuid;
+
+  const PORT: u16 = 44103;
+
+  fn project() -> (tempfile::TempDir, Store, Credential) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::new(directory.path().join("project.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(&owner, "lead", "Shared project".into(), vec![]).unwrap();
+    (directory, store, owner)
+  }
+
+  fn post<T: Serialize>(path: &str, payload: &T, credential: Option<&Credential>) -> Request {
+    let mut request = Request::builder()
+      .method("POST")
+      .uri(path)
+      .header(header::HOST, format!("127.0.0.1:{PORT}"))
+      .header(header::CONTENT_TYPE, "application/json");
+    if let Some(credential) = credential {
+      request = request.header(header::AUTHORIZATION, format!("Bearer {}", credential.bearer()));
+    }
+    request.body(Body::from(serde_json::to_vec(payload).unwrap())).unwrap()
+  }
+
+  #[tokio::test]
+  async fn router_rejects_browser_origin_and_wrong_or_duplicate_host() {
+    let (_directory, store, owner) = project();
+    let app = router(store, PORT);
+    let snapshot = || post(COMMAND_PATH, &Command::Snapshot, Some(&owner));
+    let response = app.clone().oneshot(snapshot()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+
+    for (header, value) in [
+      (header::ORIGIN, "null"),
+      (header::ORIGIN, "http://127.0.0.1:44103"),
+      (header::HOST, "loopback.example.invalid:44103"),
+      (header::HOST, "127.0.0.1:44104"),
+    ] {
+      let mut request = snapshot();
+      request.headers_mut().insert(header, HeaderValue::from_static(value));
+      assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+      );
+    }
+
+    let mut duplicate = snapshot();
+    duplicate
+      .headers_mut()
+      .append(header::HOST, HeaderValue::from_static("127.0.0.1:44103"));
+    assert_eq!(
+      app.clone().oneshot(duplicate).await.unwrap().status(),
+      StatusCode::FORBIDDEN
+    );
+    let mut missing = snapshot();
+    missing.headers_mut().remove(header::HOST);
+    assert_eq!(
+      app.clone().oneshot(missing).await.unwrap().status(),
+      StatusCode::FORBIDDEN
+    );
+    let anonymous = post(COMMAND_PATH, &Command::Snapshot, None);
+    assert_eq!(app.oneshot(anonymous).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+  }
+
+  #[tokio::test]
+  async fn an_open_watch_rechecks_revoked_members_before_returning_a_new_revision() {
+    let (_directory, store, owner) = project();
+    let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
+    let member = Credential::generate(invitation.project_id, invitation.member_id);
+    let joining = Credential::from_bearer(&member.bearer()).unwrap();
+    let ticket = Credential::from_bearer(&invitation.bearer()).unwrap();
+    assert!(
+      store
+        .command(
+          Some(&owner),
+          Command::Invite {
+            name: "reviewer".into(),
+            invitation
+          }
+        )
+        .is_ok()
+    );
+    assert!(
+      store
+        .command(
+          None,
+          Command::Join {
+            invitation: ticket,
+            credential: joining
+          }
+        )
+        .is_ok()
+    );
+    let Some(Reply::Snapshot(before)) = store.command(Some(&member), Command::Snapshot).ok() else {
+      panic!("member could not read the project snapshot");
+    };
+    let request = post(WATCH_PATH, &WatchRequest { after: before.revision }, Some(&member));
+    let mut watch = Box::pin(router(store.clone(), PORT).oneshot(request));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(100), &mut watch)
+        .await
+        .is_err()
+    );
+    assert!(
+      store
+        .command(
+          Some(&owner),
+          Command::Revoke {
+            name: "reviewer".into()
+          }
+        )
+        .is_ok()
+    );
+    let response = tokio::time::timeout(Duration::from_secs(3), watch)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+  }
+
+  #[tokio::test]
+  async fn only_the_project_certificate_authenticates_loopback() {
+    use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+    use tokio_rustls::TlsConnector;
+
+    let project = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let replacement = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(project.cert.der().clone()).unwrap();
+    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_root_certificates(roots)
+      .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+
+    for (identity, trusted) in [(project, true), (replacement, false)] {
+      let acceptor = tls_acceptor(identity.cert.der().to_vec(), identity.key_pair.serialize_der()).unwrap();
+      let (client, server) = tokio::io::duplex(16 * 1024);
+      let name = ServerName::try_from("127.0.0.1").unwrap();
+      let (client_result, server_result) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        tokio::join!(connector.connect(name, client), acceptor.accept(server))
+      })
+      .await
+      .unwrap();
+      assert_eq!(client_result.is_ok(), trusted);
+      if trusted {
+        assert!(server_result.is_ok());
+      }
+    }
+  }
+
+  #[test]
+  fn malformed_or_duplicate_authorization_never_falls_back_to_anonymous() {
+    let mut headers = HeaderMap::new();
+    assert!(matches!(credential(&headers), Ok(None)));
+    headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic invalid"));
+    assert!(matches!(
+      credential(&headers),
+      Err(ApiError(StatusCode::UNAUTHORIZED, _))
+    ));
+
+    headers.append(header::AUTHORIZATION, HeaderValue::from_static("Bearer invalid"));
+    assert!(matches!(
+      credential(&headers),
+      Err(ApiError(StatusCode::UNAUTHORIZED, _))
+    ));
+  }
+}
+
+pub(crate) struct Client {
+  base: String,
+  http: reqwest::Client,
+}
+
+impl Client {
+  pub(crate) fn new(port: u16, certificate_der: &[u8]) -> Result<Self> {
+    ensure!(port != 0, "Choose a nonzero local project port");
+    let host = format!("127.0.0.1:{port}");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+      header::HOST,
+      HeaderValue::from_str(&host).expect("a numeric host is a valid header"),
+    );
+    let certificate = reqwest::Certificate::from_der(certificate_der).context("Invalid local project certificate")?;
+    let http = reqwest::Client::builder()
+      .use_rustls_tls()
+      .tls_built_in_root_certs(false)
+      .add_root_certificate(certificate)
+      .https_only(true)
+      .http1_only()
+      .default_headers(headers)
+      .no_proxy()
+      .redirect(reqwest::redirect::Policy::none())
+      .retry(reqwest::retry::never())
+      .connect_timeout(Duration::from_secs(2))
+      .timeout(REQUEST_TIMEOUT)
+      .build()
+      .context("Could not configure the local project client")?;
+    Ok(Self {
+      base: format!("https://{host}"),
+      http,
+    })
+  }
+
+  pub(crate) async fn command(&self, credential: Option<&Credential>, command: Command) -> Result<Reply> {
+    self.post(COMMAND_PATH, credential, &command).await
+  }
+
+  pub(crate) async fn watch(&self, credential: &Credential, after: u64) -> Result<Option<ProjectSnapshot>> {
+    self.post(WATCH_PATH, Some(credential), &WatchRequest { after }).await
+  }
+
+  async fn post<T: Serialize, R: DeserializeOwned>(
+    &self,
+    path: &str,
+    credential: Option<&Credential>,
+    payload: &T,
+  ) -> Result<R> {
+    let body = serde_json::to_vec(payload).map_err(|_| anyhow::anyhow!("Could not encode the project request"))?;
+    ensure!(
+      body.len() <= MAX_REQUEST_BYTES,
+      "Project request exceeds its size limit"
+    );
+    let mut request = self
+      .http
+      .post(format!("{}{path}", self.base))
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(body);
+    if let Some(credential) = credential {
+      request = request.bearer_auth(credential.bearer());
+    }
+    let mut response = request
+      .send()
+      .await
+      .map_err(|_| anyhow::anyhow!("Could not confirm the local project request"))?;
+    let status = response.status();
+    ensure!(
+      response
+        .content_length()
+        .is_none_or(|bytes| bytes <= MAX_RESPONSE_BYTES as u64),
+      "Project response exceeds its size limit"
+    );
+    let mut body = Vec::new();
+    while let Some(bytes) = response
+      .chunk()
+      .await
+      .map_err(|_| anyhow::anyhow!("Lost the local project response"))?
+    {
+      ensure!(
+        body.len().saturating_add(bytes.len()) <= MAX_RESPONSE_BYTES,
+        "Project response exceeds its size limit"
+      );
+      body.extend_from_slice(&bytes);
+    }
+    if !status.is_success() {
+      match serde_json::from_slice::<Failure>(&body) {
+        Ok(body) if status.is_client_error() => bail!("{}", body.error),
+        _ => bail!("Local project service rejected the request ({status})"),
+      }
+    }
+    serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("Invalid response from the local project service"))
+  }
+}

@@ -229,7 +229,7 @@ fn find_managed(directory: &Path, request_id: Option<Uuid>) -> Result<Option<Run
   Ok(None)
 }
 
-fn absolute_destination(path: &Path) -> Result<PathBuf> {
+pub(crate) fn absolute_destination(path: &Path) -> Result<PathBuf> {
   for ancestor in path.ancestors() {
     match ancestor.canonicalize() {
       Ok(existing) => {

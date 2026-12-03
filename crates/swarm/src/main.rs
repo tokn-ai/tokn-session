@@ -2,6 +2,7 @@ mod board;
 mod dispatch;
 mod forge;
 mod managed;
+mod project;
 mod review;
 mod runs;
 mod watch;
@@ -49,6 +50,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+  /// Start or connect to a live, authenticated Swarm project.
+  Project(project::ProjectArgs),
   /// Initialize a shareable workspace with a project brief.
   Init {
     #[arg(long)]
@@ -222,6 +225,9 @@ async fn main() -> Result<()> {
     json,
     command,
   } = Cli::parse();
+  if let Command::Project(project) = command {
+    return project.run(&workspace, state_dir.as_deref(), json).await;
+  }
   if let Command::Init { brief } = command {
     let board = Board::init(&workspace, &brief)?;
     return if json {
@@ -256,7 +262,7 @@ async fn main() -> Result<()> {
   };
 
   match command {
-    Command::Init { .. } | Command::Target { .. } => unreachable!(),
+    Command::Project(_) | Command::Init { .. } | Command::Target { .. } => unreachable!(),
     Command::Add { task, assignee, prompt } => print_task(&board.add_task(&task, &assignee, &prompt)?, json),
     Command::Handoff { task, actor, to, note } => print_task(&board.handoff(&task, &actor, &to, &note)?, json),
     Command::Complete { task, actor, note } => print_task(&board.complete(&task, &actor, &note)?, json),
@@ -540,10 +546,12 @@ fn compose_prompt(brief: &str, task: &Task, follow_up: Option<&str>) -> Result<S
     task.id, task.assignee, task.prompt
   );
   for handoff in &task.handoffs {
-    prompt.push_str(&format!(
-      "\n\nHandoff from {} to {}\n{}",
-      handoff.from, handoff.to, handoff.note
-    ));
+    prompt.push_str(&format!("\n\nHandoff from {} to {}", handoff.from, handoff.to));
+    if let Some(actor) = &handoff.by {
+      prompt.push_str(&format!(" by {actor}"));
+    }
+    prompt.push('\n');
+    prompt.push_str(&handoff.note);
   }
   if let Some(follow_up) = follow_up {
     ensure!(!follow_up.contains('\0'), "follow-up prompt contains a NUL character");
@@ -567,12 +575,11 @@ fn print_task(task: &Task, json: bool) -> Result<()> {
     terminal_text(&task.prompt)
   ))?;
   for handoff in &task.handoffs {
-    print_line(format_args!(
-      "  {} → {}  {}",
-      handoff.from,
-      handoff.to,
-      terminal_text(&handoff.note)
-    ))?;
+    let note = terminal_text(&handoff.note);
+    match &handoff.by {
+      Some(actor) => print_line(format_args!("  {} → {} by {actor}  {note}", handoff.from, handoff.to))?,
+      None => print_line(format_args!("  {} → {}  {note}", handoff.from, handoff.to))?,
+    }
   }
   if let Some(completion) = &task.completion {
     print_line(format_args!(
@@ -755,10 +762,7 @@ fn print_review(snapshot: &review::Snapshot) -> Result<()> {
 
 fn print_watch(update: watch::WatchUpdate, json: bool) -> Result<()> {
   if json {
-    let mut output = io::stdout().lock();
-    serde_json::to_writer(&mut output, &update)?;
-    writeln!(output)?;
-    return Ok(());
+    return print_json_line(&update);
   }
   let watch::WatchUpdate::Snapshot(snapshot) = update else {
     return print_line(format_args!("Daemon event stream disconnected. Waiting to reconnect."));
@@ -876,6 +880,13 @@ fn terminal_text(text: &str) -> String {
 fn print_json(value: &(impl Serialize + ?Sized)) -> Result<()> {
   let mut output = io::stdout().lock();
   serde_json::to_writer_pretty(&mut output, value)?;
+  writeln!(output)?;
+  Ok(())
+}
+
+fn print_json_line(value: &(impl Serialize + ?Sized)) -> Result<()> {
+  let mut output = io::stdout().lock();
+  serde_json::to_writer(&mut output, value)?;
   writeln!(output)?;
   Ok(())
 }
