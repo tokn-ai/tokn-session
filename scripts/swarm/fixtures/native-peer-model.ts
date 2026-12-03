@@ -139,6 +139,7 @@ Bun.serve({
     const content = (entry: any) => typeof entry?.content === "string" ? entry.content : JSON.stringify(entry?.content ?? "");
     const lastUser = messages.findLastIndex((entry: any) => entry.role === "user" && !content(entry).trimStart().startsWith("<system-reminder>"));
     const input = content(messages[lastUser]);
+    const query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input)?.[1] ?? input;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const results = messages.slice(lastUser + 1).filter((entry: any) => entry.role === "tool");
     const steps: Step[] = [];
@@ -147,8 +148,8 @@ Bun.serve({
     const plan = /\bDOCKER_TOOL_PLAN (\d+)\b/.exec(input.trim());
     const go = /\bDOCKER_TOOL_DISPATCH ([a-f0-9-]+)\b/.exec(input.trim());
     const answer = /\bDOCKER_TOOL_ANSWER ([a-f0-9-]+) (\d+)\b/.exec(input.trim());
-    const peerRequest = new RegExp(`^DOCKER_TOOL_REQUEST_ROUTED_PEER ${uuid} ${uuid}$`).exec(input.trim());
-    const routePeer = new RegExp(`^DOCKER_TOOL_ROUTE_PEER ${uuid} (\\d+)$`).exec(input.trim());
+    const peerRequest = new RegExp(`^DOCKER_TOOL_REQUEST_ROUTED_PEER ${uuid} ${uuid}$`).exec(query.trim());
+    const routePeer = new RegExp(`^DOCKER_TOOL_ROUTE_PEER ${uuid} (\\d+)$`).exec(query.trim());
     const decisionRead = new RegExp(`\\bDOCKER_READ_REVIEW_ARTIFACT_DECISION ${uuid} ${uuid} ${uuid}\\b`).exec(input);
     const artifactRead = decisionRead ?? new RegExp(`\\bDOCKER_READ_REVIEW_ARTIFACT ${uuid}\\b`).exec(input);
     const artifactId = artifactRead?.[1];
@@ -177,15 +178,15 @@ Bun.serve({
       assert(pilot && !reviewer, "Only the pilot marks its fixture request for routing");
       steps.push({ name: "route_peer", args: { id: routePeer[1], revision: Number(routePeer[2]) } });
       output = "DOCKER_PEER_EXPLICITLY_ROUTED";
-    } else if (payload.stream && input.startsWith(peerImportHeader)) {
-      const peer = JSON.parse(input.slice(peerImportHeader.length));
+    } else if (payload.stream && query.startsWith(peerImportHeader)) {
+      const peer = JSON.parse(query.slice(peerImportHeader.length));
       const note = peerImportNote.exec(peer.note ?? "");
       assert(reviewer && !pilot && note, "Peer import missed its intended private reviewer context");
       assert.equal(peer.direction, "incoming");
       assert.equal(peer.request, note[2]);
       assert.equal(peer.task, "export-a");
       assert.equal(peer.kind, "verify");
-      const seen = peerImports.get(peer.request) ?? { turns: 0, prompt: input };
+      const seen = peerImports.get(peer.request) ?? { turns: 0, prompt: query };
       peerImports.set(peer.request, seen);
       assert.equal(++seen.turns, 1, "A peer import reached the native model twice");
       if (note[1] === "HELD") {
