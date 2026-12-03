@@ -13,6 +13,9 @@ use uuid::Uuid;
 use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, SessionStatus};
 use crate::{print_json, print_line, terminal_text};
 
+mod peer_import;
+pub(super) use peer_import::{ImportResolution, import};
+
 const VERSION: u32 = 1;
 // Match the daemon's message limit and allow the longest UTF-8 encoding.
 const MAX_MESSAGE_CHARS: usize = 16 * 1024;
@@ -32,6 +35,22 @@ pub(super) enum CoordinatorCommand {
   Status,
   /// Read a message from stdin and send it to this conversation.
   Send,
+  /// Pass the selected peer request or reply into this private conversation.
+  Import {
+    id: Uuid,
+    #[arg(long)]
+    at: u64,
+  },
+  /// Show the local delivery status of a selected peer message.
+  ImportStatus { id: Uuid },
+  /// Update an unconfirmed delivery after checking the native conversation.
+  ReconcileImport {
+    id: Uuid,
+    #[arg(long)]
+    action_id: Uuid,
+    #[arg(long, value_enum)]
+    outcome: ImportResolution,
+  },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -147,6 +166,11 @@ pub(super) async fn run(
         "Inspect the conversation before trying to send this message again."
       );
       Ok(())
+    }
+    CoordinatorCommand::Import { .. } => unreachable!("resolve a peer import against the project first"),
+    CoordinatorCommand::ImportStatus { id } => peer_import::status(&path, id, json),
+    CoordinatorCommand::ReconcileImport { id, action_id, outcome } => {
+      peer_import::reconcile(&path, id, action_id, outcome, json)
     }
   }
 }

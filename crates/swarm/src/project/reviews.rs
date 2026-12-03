@@ -162,7 +162,7 @@ impl State {
     };
     let view = review.view();
     self.reviews.insert(job, review);
-    self.advance_job();
+    self.advance_activity();
     Ok(view)
   }
 
@@ -194,7 +194,7 @@ impl State {
     review.revision += 1;
     review.evidence = Some(evidence);
     let view = review.view();
-    self.advance_job();
+    self.advance_activity();
     Ok(view)
   }
 
@@ -243,7 +243,7 @@ impl State {
       view: view.clone(),
       attempts: Vec::new(),
     });
-    self.advance_job();
+    self.advance_activity();
     Ok(view)
   }
 
@@ -287,7 +287,7 @@ impl State {
     item.view.delivery = FeedbackDelivery::Claimed { action_id };
     item.view.revision += 1;
     let view = item.view.clone();
-    self.advance_job();
+    self.advance_activity();
     Ok(view)
   }
 
@@ -321,7 +321,7 @@ impl State {
     view.delivery = delivery;
     view.revision += 1;
     let view = view.clone();
-    self.advance_job();
+    self.advance_activity();
     Ok(view)
   }
 
@@ -652,7 +652,7 @@ mod tests {
     ));
     assert_eq!(state.board_revision(), 1);
     assert_eq!(state.jobs[&job].admission.job.revision, 2);
-    assert!(!serde_json::to_string(&state.snapshot())?.contains(&item.note));
+    assert!(!serde_json::to_string(&state.snapshot(Default::default()))?.contains(&item.note));
     Ok(())
   }
 

@@ -70,6 +70,13 @@ and stay usable when the service restarts with the same project state. Revocatio
 also ends the member's live watches. Native controls use the worker client's
 local Tokn authorization.
 
+A teammate with SSH access to the project host can forward the same port to
+their local loopback address and use their own profile and Tokn daemon.
+
+```sh
+ssh -N -L 127.0.0.1:7668:127.0.0.1:7668 "$project_ssh_host"
+```
+
 ### Open a private coordinator conversation
 
 Each teammate starts a coordinator with their own local Tokn daemon. Swarm
@@ -89,6 +96,43 @@ The private conversation keeps its native session and can continue while the
 project host is offline. Use the native ID from `coordinator status` to open
 its transcript with the local `tokn-session show` or Viewer. Share any selected
 findings through the project task and handoff commands.
+
+### Exchange a request between coordinators
+
+Use a peer request to share a specific review, verification, or clarification
+with one teammate. Its note and result are visible to the participants. The
+project watch shows each teammate their own pending counts.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex peer request examples \
+  --to river --kind verify --note 'Check the calendar sample at the linked PR.'
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river peer inbox
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river peer show "$peer_request"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator import "$peer_request" --at 1
+```
+
+Use the request ID and revision printed by `peer show`. Import sends only the
+selected shared message to that member's existing private native session.
+Inspect the reply locally, then share the selected result. A reply may refer
+to a shared job on the same task.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river peer reply "$peer_request" \
+  --at 1 --outcome answered --summary 'The sample matches the calendar schema.'
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex peer show "$peer_request"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex coordinator import "$peer_request" --at 2
+```
+
+The local delivery record prevents a repeated import into the same native
+conversation. Use `coordinator import-status` to inspect a delivery after
+client interruption. If the daemon did not confirm it, inspect the native
+conversation before recording the outcome with `coordinator reconcile-import`.
+
+Open `project attention` for agent input requests, worker interruptions,
+missing worktrees, open reviews, failed checks, and incoming peer requests.
+Use `project attention --watch` to follow the queue or `--watch --after` with
+the last activity revision to resume it. Read an agent's private request on
+the worker client with `project job JOB_ID --local`.
 
 ### Dispatch from the live project
 

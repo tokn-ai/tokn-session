@@ -14,6 +14,7 @@ use crate::{print_json, print_json_line, print_line};
 
 use super::coordinator::{self, CoordinatorCommand};
 use super::local_job::{DispatchArgs, LocalJobs};
+use super::peer_cli::{self, PeerCommand};
 use super::publisher;
 use super::review_job::{Detail, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReviewSummary};
@@ -86,6 +87,16 @@ enum ProjectCommand {
     #[arg(long)]
     after: Option<u64>,
   },
+  /// Show what needs human attention across the project.
+  Attention {
+    #[arg(long)]
+    watch: bool,
+    #[arg(long, requires = "watch")]
+    after: Option<u64>,
+  },
+  /// Send project requests and results between teammates.
+  #[command(subcommand)]
+  Peer(PeerCommand),
   /// Dispatch an assigned project task to a worker on this client.
   Dispatch(DispatchArgs),
   /// Inspect a shared job, or open native controls and details on its worker client.
@@ -328,10 +339,27 @@ impl ProjectArgs {
       }
       ProjectCommand::Watch { after } => {
         return tokio::select! {
-          result = watch(&client, &credential, after, json) => result,
+          result = watch(&client, &credential, after, |snapshot| {
+            if json { print_json_line(snapshot) } else { display(snapshot) }
+          }) => result,
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
       }
+      ProjectCommand::Attention { watch: false, .. } => {
+        let snapshot = snapshot(&client, &credential).await?;
+        let view = super::attention::project(&snapshot, credential.member_id);
+        return super::attention::display(&view, json);
+      }
+      ProjectCommand::Attention { watch: true, after } => {
+        return tokio::select! {
+          result = watch(&client, &credential, after, |snapshot| {
+            let view = super::attention::project(snapshot, credential.member_id);
+            if json { print_json_line(&view) } else { super::attention::display(&view, false) }
+          }) => result,
+          result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
+        };
+      }
+      ProjectCommand::Peer(command) => return peer_cli::run(command, &client, &credential, json).await,
       ProjectCommand::Dispatch(args) => {
         let profile = profile
           .parent()
@@ -523,6 +551,9 @@ impl ProjectArgs {
           .join(credential.project_id.to_string())
           .join(credential.member_id.to_string());
         let path = private_path(&directory)?.join("conversation.json");
+        if let CoordinatorCommand::Import { id, at } = command {
+          return coordinator::import(&path, &client, &credential, id, at, json).await;
+        }
         return coordinator::run(command, path, tokn_session, &brief, json).await;
       }
       ProjectCommand::Add {
@@ -638,14 +669,12 @@ pub(super) async fn snapshot(client: &Client, credential: &Credential) -> Result
   }
 }
 
-async fn watch(client: &Client, credential: &Credential, after: Option<u64>, json: bool) -> Result<()> {
-  let emit = |snapshot: &ProjectSnapshot| {
-    if json {
-      print_json_line(snapshot)
-    } else {
-      display(snapshot)
-    }
-  };
+async fn watch(
+  client: &Client,
+  credential: &Credential,
+  after: Option<u64>,
+  mut emit: impl FnMut(&ProjectSnapshot) -> Result<()>,
+) -> Result<()> {
   let mut revision = match after {
     Some(revision) => revision,
     None => {
