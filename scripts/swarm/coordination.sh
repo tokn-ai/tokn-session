@@ -1,0 +1,350 @@
+# Sourced by test-swarm-docker.sh after the isolated model and clients are ready.
+
+assistant_count() {
+  jq -es --arg marker "$1" '
+    [.[] | select(.type == "message" and .role == "assistant" and (.text | contains($marker)))] | length
+  '
+}
+
+wait_transcript() (
+  who=$1
+  native=$2
+  marker=$3
+  attempts=0
+  until log=$(transcript "$who" "$native" 2>/dev/null) &&
+    count=$(printf '%s\n' "$log" | assistant_count "$marker") &&
+    [ "$count" -gt 0 ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 240 ] || fail "Native transcript did not receive $marker"
+    sleep 0.25
+  done
+)
+
+check_once() (
+  who=$1
+  native=$2
+  marker=$3
+  log=$(transcript "$who" "$native") || fail "Could not read native session $native"
+  printf '%s\n' "$log" | jq -es --arg marker "$marker" '
+    [.[] | select(.type == "message" and .role == "user" and (.text | contains($marker)))] | length == 1
+  ' >/dev/null || fail "Expected exactly one native user message for $marker"
+)
+
+start_coordinator() (
+  who=$1
+  initial=$2
+  ready=$3
+  printf '%s' "$initial" | project "$who" coordinator start --source grok --tools --cwd /tmp/native-workspace >/dev/null
+  attempts=0
+  until current=$(project "$who" coordinator status) && native=$(printf '%s\n' "$current" |
+    jq -er 'select(.status == "idle" and .first_input == "accepted") | .native_session_id // empty'); do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 240 ]; then
+      printf '%s\n' "$current" >&2
+      fail "The Grok coordinator did not report an accepted native session"
+    fi
+    sleep 0.25
+  done
+  wait_transcript "$who" "$native" "$ready"
+  check_once "$who" "$native" "$initial"
+  printf '%s\n' "$native"
+)
+
+coordinator_tool_expected() {
+  case "$1:$2" in
+    DOCKER_TOOL_PLAN:swarm__project_overview|DOCKER_TOOL_PLAN:swarm__add_task) ;;
+    DOCKER_TOOL_DISPATCH:swarm__worker_targets|DOCKER_TOOL_DISPATCH:swarm__start_worker|DOCKER_TOOL_DISPATCH:swarm__request_peer) ;;
+    DOCKER_TOOL_ANSWER:swarm__peer_inbox|DOCKER_TOOL_ANSWER:swarm__answer_peer) ;;
+    DOCKER_READ_REVIEW_ARTIFACT:swarm__read_task|DOCKER_READ_REVIEW_ARTIFACT:swarm__read_artifact) ;;
+    DOCKER_READ_REVIEW_ARTIFACT_DECISION:swarm__read_task|DOCKER_READ_REVIEW_ARTIFACT_DECISION:swarm__read_artifact) ;;
+    *) return 1 ;;
+  esac
+}
+
+drive() (
+  who=$1
+  native=$2
+  message=$3
+  marker=$4
+  expected_count=${5:-1}
+  turn=${message%% *}
+  turn_state=$(mktemp -d "$evidence_dir/coordination-turn.XXXXXX")
+  (
+    if printf '%s' "$message" | project "$who" coordinator send >"$turn_state/send.json" 2>"$turn_state/send.log"; then
+      printf '%s\n' accepted >"$turn_state/result"
+    else
+      printf '%s\n' failed >"$turn_state/result"
+    fi
+  ) &
+  ticket=$!
+  attempts=0
+  previous=
+  while :; do
+    if [ -f "$turn_state/result" ] && [ "$(cat "$turn_state/result")" = failed ]; then
+      cat "$turn_state/send.log" >&2
+      fail "Coordinator could not submit $turn"
+    fi
+    log=$(transcript "$who" "$native" 2>/dev/null || true)
+    count=$(printf '%s\n' "$log" | assistant_count "$marker")
+    [ "$count" -lt "$expected_count" ] || break
+
+    attention=$(project "$who" coordinator requests 2>/dev/null || true)
+    pending=$(printf '%s\n' "$attention" | jq -cs --arg previous "$previous" '
+      [.[-1].interactions[]? | select(.kind == "permission" and (.response_pending | not) and .interaction_id != $previous)]
+    ')
+    pending_count=$(printf '%s\n' "$pending" | jq -er length)
+    [ "$pending_count" -le 1 ] || fail "More than one coordinator tool requested permission in $turn"
+    if [ "$pending_count" -eq 1 ]; then
+      tool=$(printf '%s\n' "$pending" | jq -er '.[0].title')
+      coordinator_tool_expected "$turn" "$tool" || fail "Unexpected coordinator tool $tool in $turn"
+      previous=$(printf '%s\n' "$pending" | jq -er '.[0] | select(.permission_decisions | index("allow_once")) | .interaction_id') ||
+        fail "The coordinator did not offer per-use approval for $tool"
+      response=$(printf '%s\n' "$attention" | jq -ce \
+        --arg action "$(new_id)" --arg interaction "$previous" '
+        {
+          type: "rpc", request_id: $action, runtime_id, instance_id, interaction_id: $interaction,
+          response: {type: "permission", decision: "allow_once"}
+        }
+      ')
+      printf '%s' "$response" | project "$who" coordinator answer |
+        jq -e '.status == "accepted" or .status == "pending"' >/dev/null ||
+        fail "Grok did not accept permission for $tool"
+    fi
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 240 ]; then
+      printf '%s\n%s\n' "$attention" "$log" | tail -20 >&2
+      fail "Coordinator did not finish $turn"
+    fi
+    sleep 0.25
+  done
+  wait "$ticket"
+  if [ "$(cat "$turn_state/result")" != accepted ]; then
+    cat "$turn_state/send.log" >&2
+    fail "Coordinator did not accept $turn"
+  fi
+  count=$(transcript "$who" "$native" | assistant_count "$marker")
+  [ "$count" -eq "$expected_count" ] || fail "Unexpected replay count for $marker"
+)
+
+prepare_worktrees() {
+  docker exec "$owner" sh -eu -c '
+    fixture=/fixture/workspaces
+    primary=$fixture/swarm-git
+    mkdir -p "$primary"
+    git -C "$primary" init -q -b dev
+    git -C "$primary" config core.hooksPath /dev/null
+    git -C "$primary" config user.name "Swarm Fixture"
+    git -C "$primary" config user.email swarm-fixture@example.invalid
+    git -C "$primary" config commit.gpgsign false
+    git -C "$primary" remote add origin ssh://git@github.com/fixture-owner/swarm-reviews.git
+    printf "BASE\n" > "$primary/fixture.txt"
+    git -C "$primary" add -- fixture.txt
+    git -C "$primary" commit -q -m "seed the common fixture"
+    for branch in export-a export-b; do
+      git -C "$primary" worktree add -q -b "$branch" "$fixture/$branch" dev
+    done
+    printf "FAIL\n" > "$fixture/export-a/fixture.txt"
+    git -C "$fixture/export-a" commit -q --only -m "seed the failing feature fixture" -- fixture.txt
+    remote=$fixture/swarm-remote.git
+    git init -q --bare --initial-branch=dev "$remote"
+    git --git-dir="$remote" config core.logAllRefUpdates always
+    git -C "$primary" push -q "$remote" refs/heads/dev:refs/heads/dev refs/heads/export-a:refs/heads/export-a
+    for branch in export-a export-b; do
+      test "$(git -C "$fixture/$branch" branch --show-current)" = "$branch"
+      test "$(git -C "$fixture/$branch" rev-parse --path-format=absolute --git-common-dir)" = "$primary/.git"
+      test -z "$(git -C "$fixture/$branch" status --porcelain)"
+    done
+  '
+  for task in export-a export-b; do
+    checkout="/fixture/workspaces/$task"
+    head=$(docker exec "$owner" git -C "$checkout" rev-parse HEAD)
+    base=$(docker exec "$owner" git -C "$checkout" rev-parse refs/heads/dev)
+    approval="$evidence_dir/worker-$task-approval.json"
+    project "$owner" coordinator allow-worker --task "$task" --source grok \
+      --cwd "$checkout" --base dev --remote origin >"$approval"
+    jq -e --arg task "$task" --arg checkout "$checkout" --arg head "$head" --arg base "$base" '
+      .grant.task == $task and .grant.provider == "grok" and .grant.repository == "fixture-owner/swarm-reviews" and
+      .grant.branch == $task and .grant.head == $head and .grant.base_ref == "refs/heads/dev" and .grant.base_head == $base and
+      .target.worktree == $checkout and .target.git_common_dir == "/fixture/workspaces/swarm-git/.git" and
+      .target.branch == $task and .target.head == $head and .target.base_ref == "refs/heads/dev" and
+      .target.base_head == $base and .target.dirty == false
+    ' "$approval" >/dev/null || fail "The worker approval for $task did not match its checkout"
+  done
+}
+
+settled_jobs() (
+  attempts=0
+  until shared=$(project "$observer" status) && jobs=$(printf '%s\n' "$shared" | jq -ce '
+    [.jobs[] | select(.provider == "grok" and .observation.has_session == true and .observation.status == "idle")
+      | {id, task, owner, target}] | sort_by(.task) | select(length == 2 and map(.task) == ["export-a", "export-b"])
+  ') && [ "$(printf '%s\n' "$shared" | jq -er '.jobs | length')" -eq 2 ]; do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 240 ]; then
+      printf '%s\n' "$shared" >&2
+      fail "Two Grok jobs did not settle on the shared project"
+    fi
+    sleep 0.25
+  done
+  printf '%s\n' "$jobs"
+)
+
+worker_session() {
+  project "$owner" job "$1" --local | jq -er '
+    .receipt | select(.provider == "grok" and .status == "idle" and .creation_input_state == "accepted") | .session_id
+  '
+}
+
+pending_request() {
+  project "$reviewer" peer inbox | jq -ce --arg sender "$pilot_id" --arg receiver "$reviewer_id" '
+    .requests | select(length == 1) | .[0] |
+    select(.sender == $sender and .recipient == $receiver and .state.status == "pending" and
+      .task == "export-a" and .kind == "verify" and .note == "DOCKER_NATIVE_REQUEST")
+  '
+}
+
+peer_reply_settled() {
+  project "$owner" peer show "$request_id" | jq -e --arg id "$request_id" --arg reviewer "$reviewer_id" '
+    .id == $id and .recipient == $reviewer and .revision == 2 and
+    .state.status == "answered" and .state.result.summary == "DOCKER_NATIVE_REPLY"
+  ' >/dev/null
+}
+
+assert_private_coordination() {
+  project "$observer" peer inbox | jq -e '.requests == []' >/dev/null ||
+    fail "The observer received a private peer request"
+  if transcript "$observer" "$pilot_native" >/dev/null 2>&1 || transcript "$observer" "$reviewer_native" >/dev/null 2>&1; then
+    fail "The observer could read another teammate’s native coordinator"
+  fi
+  owner_log=$(transcript "$owner" "$pilot_native")
+  reviewer_log=$(transcript "$reviewer" "$reviewer_native")
+  if printf '%s\n' "$owner_log" | grep -F DOCKER_REVIEWER_LOCAL_INITIAL >/dev/null ||
+    printf '%s\n' "$reviewer_log" | grep -F DOCKER_PILOT_LOCAL_INITIAL >/dev/null; then
+    fail "A private coordinator prompt crossed into the other coordinator"
+  fi
+  shared=$(project "$observer" status)
+  printf '%s\n' "$shared" | jq -e \
+    --arg pilot "$pilot_native" --arg reviewer "$reviewer_native" --arg worker_a "$coord_worker_a" --arg worker_b "$coord_worker_b" '
+    tostring | [contains($pilot), contains($reviewer), contains($worker_a), contains($worker_b),
+      test("DOCKER_(PILOT|REVIEWER)_LOCAL_INITIAL|DOCKER_NATIVE_(REQUEST|REPLY)|/fixture/workspaces/export-")] | any | not
+  ' >/dev/null || fail "Shared project status exposed native IDs, private messages, or checkout paths"
+}
+
+docker exec "$owner" /fixture/out/tokn-swarm --workspace /tmp/swarm-board init --brief 'Synthetic native coordination' >/dev/null
+project "$owner" init --owner pilot >/dev/null
+serve
+invite reviewer "$reviewer"
+invite observer "$observer"
+
+pilot_native=$(start_coordinator "$owner" DOCKER_PILOT_LOCAL_INITIAL DOCKER_PILOT_NATIVE_READY)
+reviewer_native=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_REVIEWER_NATIVE_READY)
+[ "$pilot_native" != "$reviewer_native" ] || fail "Teammates received the same native coordinator"
+
+coord_snapshot=$(project "$owner" status)
+coord_revision=$(printf '%s\n' "$coord_snapshot" | jq -er .board_revision)
+pilot_id=$(printf '%s\n' "$coord_snapshot" | jq -er '.members[] | select(.name == "pilot") | .id')
+reviewer_id=$(printf '%s\n' "$coord_snapshot" | jq -er '.members[] | select(.name == "reviewer") | .id')
+drive "$owner" "$pilot_native" "DOCKER_TOOL_PLAN $coord_revision" DOCKER_PLAN_COMPLETE
+project "$owner" status | jq -e '[.tasks[].id] | sort == ["export-a", "export-b"]' >/dev/null
+printf '%s\n' 'The pilot coordinator planned both shared tasks through its scoped tools.'
+
+prepare_worktrees
+drive "$owner" "$pilot_native" "DOCKER_TOOL_DISPATCH $reviewer_id" DOCKER_DISPATCH_COMPLETE
+coord_jobs=$(settled_jobs)
+coord_job_a=$(printf '%s\n' "$coord_jobs" | jq -er '.[0].id')
+coord_job_b=$(printf '%s\n' "$coord_jobs" | jq -er '.[1].id')
+[ "$coord_job_a" = "$(jq -er .grant.job_id "$evidence_dir/worker-export-a-approval.json")" ] &&
+  [ "$coord_job_b" = "$(jq -er .grant.job_id "$evidence_dir/worker-export-b-approval.json")" ] ||
+  fail "Grok dispatched a job outside the approved checkout grants"
+coord_worker_a=$(worker_session "$coord_job_a")
+coord_worker_b=$(worker_session "$coord_job_b")
+[ "$coord_worker_a" != "$coord_worker_b" ] || fail "The two jobs shared a native worker"
+for coord_native in "$coord_worker_a" "$coord_worker_b"; do
+  [ "$coord_native" != "$pilot_native" ] && [ "$coord_native" != "$reviewer_native" ] ||
+    fail "A worker reused a private coordinator session"
+done
+wait_transcript "$owner" "$coord_worker_a" DOCKER_WORKER_A_DONE
+wait_transcript "$owner" "$coord_worker_b" DOCKER_WORKER_B_DONE
+check_once "$owner" "$coord_worker_a" 'Create synthetic export A.'
+check_once "$owner" "$coord_worker_b" 'Create synthetic export B.'
+model_counts | jq -e '.workers == ["A", "B"]' >/dev/null
+
+coord_request=$(pending_request)
+request_id=$(printf '%s\n' "$coord_request" | jq -er .id)
+request_revision=$(printf '%s\n' "$coord_request" | jq -er .revision)
+drive "$owner" "$pilot_native" "DOCKER_TOOL_DISPATCH $reviewer_id" DOCKER_DISPATCH_COMPLETE 2
+[ "$(settled_jobs)" = "$coord_jobs" ] || fail "Dispatch replay changed the exact shared jobs"
+[ "$(worker_session "$coord_job_a")" = "$coord_worker_a" ] &&
+  [ "$(worker_session "$coord_job_b")" = "$coord_worker_b" ] ||
+  fail "Dispatch replay replaced a native worker"
+[ "$(pending_request)" = "$coord_request" ] || fail "Dispatch replay duplicated the peer request"
+check_once "$owner" "$coord_worker_a" 'Create synthetic export A.'
+check_once "$owner" "$coord_worker_b" 'Create synthetic export B.'
+printf '%s\n' 'Both approved workers overlapped. Dispatch replay preserved their jobs, native sessions, and peer request.'
+
+coord_before_handoff=$(project "$owner" status)
+coord_handoff_revision=$(printf '%s\n' "$coord_before_handoff" | jq -er .board_revision)
+coord_handoff_note='Reviewer takes the follow-up for export B.'
+project "$owner" handoff export-b --to reviewer --note "$coord_handoff_note" --at "$coord_handoff_revision" >/dev/null
+project "$reviewer" status >"$evidence_dir/coordination-handoff.json"
+jq -e --argjson before "$coord_before_handoff" --arg a "$coord_job_a" --arg b "$coord_job_b" \
+  --arg pilot "$pilot_id" --arg note "$coord_handoff_note" '
+  . as $after |
+  $after.board_revision == $before.board_revision + 1 and
+  any($after.tasks[]; .id == "export-b" and .assignee == "reviewer" and .handoffs == [{from:"pilot",to:"reviewer",note:$note}]) and
+  ([$after.tasks[] | select(.id == "export-a")] == [$before.tasks[] | select(.id == "export-a")]) and
+  ([$after.reviews[] | select(.job == $a)] == [$before.reviews[] | select(.job == $a)]) and
+  any($after.jobs[]; .id == $b and .owner == $pilot and .task == "export-b")
+' "$evidence_dir/coordination-handoff.json" >/dev/null ||
+  fail "The handoff did not change only export B’s task assignment"
+[ "$(settled_jobs)" = "$coord_jobs" ] || fail "The task handoff changed the admitted jobs"
+[ "$(worker_session "$coord_job_a")" = "$coord_worker_a" ] &&
+  [ "$(worker_session "$coord_job_b")" = "$coord_worker_b" ] ||
+  fail "The task handoff changed an original native worker"
+if project "$reviewer" job "$coord_job_b" --local >"$evidence_dir/handoff-private-worker.log" 2>&1; then
+  fail "The new task assignee could inspect the prior runner’s local worker"
+fi
+grep -Fq 'This project action is not available to this member' "$evidence_dir/handoff-private-worker.log" ||
+  fail "The new assignee’s local job access was not rejected as unauthorized"
+if transcript "$reviewer" "$coord_worker_b" >/dev/null 2>&1; then
+  fail "The task handoff exposed the prior runner’s native transcript"
+fi
+printf '%s\n' 'The pilot handed export B to the reviewer. Both original workers stayed with their runner, and export A was unchanged.'
+
+project "$reviewer" attention | jq -e 'any(.items[]; .kind == "peer_requests" and .count == 1)' >/dev/null
+project "$observer" attention | jq -e 'all(.items[]; .kind != "peer_requests")' >/dev/null
+if project "$observer" peer show "$request_id" >"$evidence_dir/private-peer.log" 2>&1; then
+  fail "The observer read the reviewer’s peer request"
+fi
+grep -Fq 'No peer request with that ID is visible to this profile' "$evidence_dir/private-peer.log" ||
+  fail "The private peer request was not rejected as unauthorized"
+
+drive "$reviewer" "$reviewer_native" "DOCKER_TOOL_ANSWER $request_id $request_revision" DOCKER_REVIEWER_RESPONSE_COMPLETE
+peer_reply_settled
+assert_private_coordination
+printf '%s\n' 'The reviewer coordinator answered the peer request. The observer saw neither its contents nor the private sessions.'
+
+docker exec --env HOME=/tmp/native-home --env USERPROFILE=/tmp/native-home \
+  "$reviewer" /fixture/out/tokn-session daemon stop >/dev/null
+coord_restored=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_REVIEWER_NATIVE_READY)
+[ "$coord_restored" = "$reviewer_native" ] || fail "Daemon restart replaced the reviewer’s native session"
+drive "$reviewer" "$reviewer_native" "DOCKER_TOOL_ANSWER $request_id $request_revision" DOCKER_REVIEWER_RESPONSE_COMPLETE 2
+peer_reply_settled
+assert_private_coordination
+printf '%s\n' 'After its daemon restarted, the reviewer resumed the same native coordinator. Reply replay preserved revision 2.'
+
+artifact_id=$(printf '%s\n' SWARM_REVIEW_ARTIFACT_EXPECTED_BODY |
+  project "$owner" artifact publish export-a --title 'Review fixture evidence' | jq -er '.id')
+drive "$reviewer" "$reviewer_native" "DOCKER_READ_REVIEW_ARTIFACT $artifact_id" DOCKER_REVIEW_ARTIFACT_READ
+decision_id=$(new_id)
+project "$reviewer" artifact decide "$artifact_id" --at 1 --id "$decision_id" --outcome accepted \
+  --reason SWARM_REVIEW_ARTIFACT_DECISION_REASON >"$evidence_dir/artifact-decision.json"
+jq -e --arg id "$artifact_id" --arg decision "$decision_id" --arg reviewer "$reviewer_id" '
+  .id == $id and .revision == 2 and .latest_decision.id == $decision and .latest_decision.actor == $reviewer
+' "$evidence_dir/artifact-decision.json" >/dev/null
+project "$observer" status | jq -e --arg id "$artifact_id" '
+  any(.artifacts[]; .id == $id and .revision == 2) and
+  (tostring | test("SWARM_REVIEW_ARTIFACT_EXPECTED_BODY|SWARM_REVIEW_ARTIFACT_DECISION_REASON") | not)
+' >/dev/null
+drive "$reviewer" "$reviewer_native" \
+  "DOCKER_READ_REVIEW_ARTIFACT_DECISION $artifact_id $decision_id $reviewer_id" DOCKER_REVIEW_ARTIFACT_DECISION_READ
+printf '%s\n' 'The reviewer read the selected task artifact and its exact attributed decision.'

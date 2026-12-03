@@ -1,0 +1,12 @@
+#!/bin/sh
+export GROK_CLAUDE_MCPS_ENABLED=false GROK_CURSOR_MCPS_ENABLED=false GROK_CODEX_MCPS_ENABLED=false
+export GROK_MANAGED_MCPS_ENABLED=false GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED=false GROK_TELEMETRY_ENABLED=false
+case "$*" in
+  '--no-subagents --no-auto-update agent --no-leader stdio')
+    exec /fixture/out/grok --no-subagents --no-auto-update agent --no-leader --model coordinator-fixture --debug-file "$GROK_HOME/native-fixture-debug.log" stdio
+    ;;
+  '--no-auto-update agent --no-leader stdio')
+    exec /fixture/out/grok --no-auto-update agent --no-leader --model coordinator-fixture --debug-file "$GROK_HOME/native-fixture-debug.log" stdio
+    ;;
+  *) exec /fixture/out/grok "$@" ;;
+esac

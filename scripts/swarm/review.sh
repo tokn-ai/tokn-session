@@ -1,0 +1,375 @@
+# Sourced by test-swarm-docker.sh after the coordination scenario.
+run_swarm_review() (
+  checkout=/fixture/workspaces/export-a
+  primary=/fixture/workspaces/swarm-git
+  bare_path=/fixture/workspaces/swarm-remote.git
+  feature_ref=refs/heads/export-a
+  transport_log=/tmp/swarm-publish-transport.log
+  note=SWARM_REVIEW_FEEDBACK_EXACTLY_ONCE
+  reply=SWARM_REVIEW_PRIVATE_FEEDBACK_REPLY
+  plain_note=SWARM_ROUTE_IGNORES_PLAIN_REVIEWER_NOTE
+  wrong_note=SWARM_ROUTE_IGNORES_OTHER_REVIEWER
+  stale_note=SWARM_ROUTE_IGNORES_STALE_CHECKOUT
+  commit_title='test: Grok corrects the fixture'
+  commit_command="git -C '$checkout' -c user.name='Swarm Fixture' -c user.email=swarm-fixture@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --only -m '$commit_title' -- fixture.txt"
+
+  as_pilot() { SWARM_FIXTURE_FORGE_ACTOR=pilot project "$owner" "$@"; }
+  as_reviewer() { SWARM_FIXTURE_FORGE_ACTOR=reviewer project "$reviewer" "$@"; }
+  as_observer() { SWARM_FIXTURE_FORGE_ACTOR=observer project "$observer" "$@"; }
+  worker_git() { docker exec "$owner" git -C "$checkout" "$@"; }
+  bare_git() { docker exec "$owner" git --git-dir="$bare_path" "$@"; }
+  feature_updates() { bare_git reflog show --format=%H "$feature_ref"; }
+  transport() { docker exec "$owner" sh -c 'test ! -e "$1" || cat "$1"' sh "$transport_log"; }
+  receive_count() { transport | awk '$0=="receive-pack" { n++ } END { print n+0 }'; }
+  forge_json() {
+    docker exec "$owner" /fixture/out/bun -e '
+      const response = await fetch("http://127.0.0.1:7671/" + process.argv[1]);
+      if (!response.ok) process.exit(1);
+      console.log(await response.text());
+    ' "$1"
+  }
+
+  reject() {
+    local output="$1" expected="$2"
+    shift 2
+    if "$@" >"$evidence_dir/$output" 2>&1; then
+      printf 'Unexpected success in the review scenario. See %s.\n' "$output" >&2
+      return 1
+    fi
+    grep -Eiq "$expected" "$evidence_dir/$output"
+  }
+
+  start_route() {
+    as_pilot feedback-route start "$job" --from "$1" \
+      --expect-base "$base" --expect-head "$old" --remote origin
+  }
+
+  queue_feedback() {
+    local actor="$1" id="$2" text="$3"
+    shift 3
+    "$actor" feedback "$job" --expect-base "$base" --expect-head "$old" --request-id "$id" --note "$text" "$@"
+  }
+
+  no_native_input() {
+    local marker="$1" client="$2" session="$3" history
+    history=$(transcript "$client" "$session")
+    if grep -Fq "$marker" <<<"$history"; then
+      printf 'Feedback marker %s escaped its authorized route.\n' "$marker" >&2
+      return 1
+    fi
+  }
+
+  route_status() {
+    as_pilot feedback-route status "$job" |
+      jq -e --arg status "$1" --arg feedback "${2:-}" --arg action "${3:-}" '
+        .status == $status and
+        (if $feedback == "" then .feedback_id == null else .feedback_id == $feedback end) and
+        (if $action == "" then true else .action_id == $action end)
+      ' >/dev/null
+  }
+
+  pending_permission() {
+    as_pilot job "$job" --local >"$evidence_dir/native-attention.json"
+    jq -e --arg previous "$previous_permission" '
+      [.attention.interactions[]? |
+        select(.kind == "permission" and (.response_pending | not) and .interaction_id != $previous)] |
+      select(length == 1) | .[0] | select(.permission_decisions | index("allow_once"))
+    ' "$evidence_dir/native-attention.json" >"$evidence_dir/permission.json"
+  }
+
+  allow_worker_step() {
+    local step="$1"
+    wait_for 'worker permission' 180 0.25 pending_permission
+    jq -e '.details | fromjson | .input | select(type == "object")' \
+      "$evidence_dir/permission.json" >"$evidence_dir/permission-input.json"
+    test "$(worker_git rev-parse HEAD)" = "$old"
+    case "$step" in
+      edit)
+        test "$(docker exec "$owner" cat "$checkout/fixture.txt")" = FAIL
+        jq -e --arg path "$checkout/fixture.txt" '
+          (if has("variant") then .variant == "Write" else true end) and (del(.variant) | length) == 2 and
+          any(to_entries[]; (.key | test("path|file"; "i")) and .value == $path) and
+          any(to_entries[]; (.key | test("content|text"; "i")) and .value == "PASS\n")
+        ' "$evidence_dir/permission-input.json" >/dev/null
+        as_pilot feedback-route status "$job" >"$evidence_dir/route-selected.json"
+        action=$(jq -er --arg job "$job" --arg feedback "$feedback" '
+          select(.job == $job and (.status == "delivering" or .status == "needs_reconcile") and .feedback_id == $feedback) |
+          .action_id | select(test("^[a-f0-9-]{36}$"))
+        ' "$evidence_dir/route-selected.json")
+        wait_for 'shared worker input request' 100 0.25 worker_needs_input
+        ;;
+      commit)
+        test "$(docker exec "$owner" cat "$checkout/fixture.txt")" = PASS
+        jq -e --arg command "$commit_command" '
+          .variant == "Bash" and .is_background == false and (del(.variant, .is_background) | length) == 2 and
+          (.command // .cmd) == $command and .description == "Commit the corrected disposable review fixture"
+        ' "$evidence_dir/permission-input.json" >/dev/null
+        ;;
+    esac
+    previous_permission=$(jq -er .interaction_id "$evidence_dir/permission.json")
+    jq -ce --arg request_id "$(new_id)" --arg interaction_id "$previous_permission" '
+      .attention | {type:"rpc", request_id:$request_id, runtime_id, instance_id, interaction_id:$interaction_id,
+        response:{type:"permission", decision:"allow_once"}}
+    ' "$evidence_dir/native-attention.json" |
+      as_pilot answer "$job" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+  }
+
+  worker_needs_input() {
+    as_reviewer attention | jq -e --arg job "$job" '
+      any(.items[]; .kind == "worker_needs_input" and .job.job_id == $job)
+    ' >/dev/null
+  }
+
+  review_attention() {
+    as_reviewer attention | jq -e --arg job "$job" --arg kind "$1" --arg head "$2" --arg ci "$3" '
+      any(.items[]; .kind == $kind and .job.job_id == $job and .pull_request.head_sha == $head and .pull_request.ci == $ci)
+    ' >/dev/null
+  }
+
+  publish_revision() {
+    as_pilot publish-revision "$job" --expect-base "$base" --remote origin "$@"
+  }
+
+  docker exec -d "$owner" sh -c '
+    exec /fixture/out/bun /fixture/out/forge.ts --serve "$1" >/tmp/swarm-forge.log 2>&1
+  ' sh "$checkout"
+  wait_for 'synthetic GitHub API' 40 0.25 forge_json ready >/dev/null
+
+  base=$(worker_git rev-parse refs/heads/dev)
+  old=$(worker_git rev-parse HEAD)
+  test "$base" != "$old"
+  test "$(worker_git branch --show-current)" = export-a
+  test "$(worker_git show "$old:fixture.txt")" = FAIL
+  test "$(worker_git rev-parse --path-format=absolute --git-common-dir)" = "$primary/.git"
+  forge_json ready | jq -e --arg base "$base" --arg old "$old" '
+    .ready == true and .original == {base:$base,head:$old}
+  ' >/dev/null
+  job=$(as_observer status | jq -er '[.jobs[] | select(.task == "export-a")] | select(length == 1) | .[0].id')
+  other_job=$(as_observer status | jq -er '.jobs[] | select(.task == "export-b") | .id')
+  worker=$(as_pilot job "$job" --local | jq -er '
+    .receipt | select(.provider == "grok" and .status == "idle" and .creation_input_state == "accepted") | .session_id
+  ')
+  other_worker=$(as_pilot job "$other_job" --local | jq -er .receipt.session_id)
+  test "$worker" != "$pilot_native"
+  test "$worker" != "$reviewer_native"
+  wait_transcript "$owner" "$worker" DOCKER_WORKER_A_DONE
+
+  as_pilot link-pr "$job" --pr 7 --remote origin >"$evidence_dir/linked-review.json"
+  as_reviewer review "$job" --expect-base "$base" --expect-head "$old" --diff >"$evidence_dir/failed-review.json"
+  jq -e --arg base "$base" --arg old "$old" '
+    .shared.link.repository == "fixture-owner/swarm-reviews" and .shared.link.number == 7 and
+    .shared.link.base_branch == "dev" and .shared.link.head_branch == "export-a" and
+    .shared.evidence.base_sha == $base and .shared.evidence.head_sha == $old and .shared.evidence.ci == "failing" and
+    .snapshot.checks.head_sha == $old and (.snapshot.diff | contains("+FAIL"))
+  ' "$evidence_dir/failed-review.json" >/dev/null
+  epoch=$(jq -er .shared.epoch "$evidence_dir/failed-review.json")
+  review_attention ci_failing "$old" failing
+
+  as_reviewer attention >"$evidence_dir/attention-before-restart.json"
+  stop_project
+  serve
+  as_reviewer attention >"$evidence_dir/attention-after-restart.json"
+  jq -es '.[0] as $before | .[1] | .project_id == $before.project_id and
+    .member_id == $before.member_id and .revision >= $before.revision' "$evidence_dir/attention-before-restart.json" \
+    "$evidence_dir/attention-after-restart.json" >/dev/null
+  review_attention ci_failing "$old" failing
+  test "$(as_pilot job "$job" --local | jq -er .receipt.session_id)" = "$worker"
+  printf '%s\n' 'The reviewer recovered the failed check after the project host restarted.'
+
+  stale=$(new_id)
+  wrong=$(new_id)
+  plain=$(new_id)
+  feedback=$(new_id)
+  reject non-owner-route.log 'another local runner|not available to this member' \
+    as_reviewer feedback-route start "$job" --from observer --expect-base "$base" --expect-head "$old"
+  start_route observer >"$evidence_dir/route-stale-grant.json"
+  worker_git switch --detach "$old"
+  queue_feedback as_observer "$stale" "$stale_note" --route-to-worker |
+    jq -e '.route_to_worker == true and .delivery.status == "pending"' >/dev/null
+  wait_for 'detached checkout route invalidation' 100 0.25 route_status authorization_ended
+  as_pilot feedback-route stop "$job" >"$evidence_dir/route-stopped.json"
+  route_status stopped
+  worker_git switch export-a
+
+  queue_feedback as_observer "$wrong" "$wrong_note" --route-to-worker >/dev/null
+  queue_feedback as_reviewer "$plain" "$plain_note" >/dev/null
+  queue_feedback as_reviewer "$feedback" "$note" --route-to-worker >"$evidence_dir/feedback.json"
+  queue_feedback as_reviewer "$feedback" "$note" --route-to-worker >"$evidence_dir/feedback-replay.json"
+  jq -es --arg feedback "$feedback" --arg old "$old" --arg reviewer "$reviewer_id" '
+    length == 2 and .[0] == .[1] and (.[0] | .id == $feedback and .head_sha == $old and .author == $reviewer and
+      .route_to_worker == true and .revision == 1 and .delivery.status == "pending")
+  ' "$evidence_dir/feedback.json" "$evidence_dir/feedback-replay.json" >/dev/null
+  start_route reviewer >"$evidence_dir/route-started.json"
+  jq -e --arg job "$job" --arg base "$base" --arg old "$old" --arg reviewer "$reviewer_id" --argjson epoch "$epoch" '
+    .job == $job and .base_sha == $base and .head_sha == $old and .epoch == $epoch and .reviewer == $reviewer
+  ' "$evidence_dir/route-started.json" >/dev/null
+
+  previous_permission=
+  action=
+  allow_worker_step edit
+  docker exec "$owner" /fixture/out/bun -e '
+    const { readdirSync, readFileSync } = await import("node:fs");
+    const job = process.argv[1];
+    const matches = readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => {
+      try {
+        const argv = readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0");
+        const command = argv.indexOf("feedback-route");
+        return argv[0] === "/fixture/out/tokn-swarm" && command > 0 &&
+          argv[command + 1] === "observe" && argv[command + 2] === job;
+      } catch { return false; }
+    });
+    if (matches.length !== 1) throw new Error("Expected one detached route for this fixture job");
+    process.kill(Number(matches[0]), "SIGKILL");
+  ' "$job"
+  wait_for 'interrupted route' 80 0.25 route_status needs_reconcile "$feedback" "$action"
+  allow_worker_step commit
+  wait_transcript "$owner" "$worker" "$reply"
+  check_once "$owner" "$worker" "$note"
+
+  start_route reviewer >"$evidence_dir/route-recovery.json"
+  jq -e --arg feedback "$feedback" --arg action "$action" '
+    .feedback_id == $feedback and .action_id == $action
+  ' "$evidence_dir/route-recovery.json" >/dev/null
+  wait_for 'recovered native input receipt' 160 0.25 route_status delivered "$feedback" "$action"
+  as_pilot feedback-route status "$job" >"$evidence_dir/route-delivery.json"
+  for excluded in "$plain_note" "$wrong_note" "$stale_note"; do
+    no_native_input "$excluded" "$owner" "$worker"
+  done
+  for excluded in "$note" "$plain_note" "$wrong_note" "$stale_note"; do
+    no_native_input "$excluded" "$owner" "$other_worker"
+    no_native_input "$excluded" "$owner" "$pilot_native"
+    no_native_input "$excluded" "$reviewer" "$reviewer_native"
+  done
+  test "$(as_pilot job "$job" --local | jq -er .receipt.session_id)" = "$worker"
+  printf '%s\n' 'The routed note reached one native worker once. Recovery kept the same delivery identity.'
+
+  revised=$(worker_git rev-parse HEAD)
+  test "$(worker_git rev-list --parents -n 1 "$revised")" = "$revised $old"
+  test "$(worker_git show -s --format=%s "$revised")" = "$commit_title"
+  test "$(worker_git diff-tree --no-commit-id --name-only -r "$revised")" = fixture.txt
+  test "$(worker_git show "$revised:fixture.txt")" = PASS
+  test -z "$(worker_git status --porcelain)"
+  test "$(bare_git rev-parse "$feature_ref")" = "$old"
+  test "$(bare_git rev-parse refs/heads/dev)" = "$base"
+  if bare_git cat-file -e "$revised^{commit}" 2>/dev/null; then
+    printf '%s\n' 'The remote already contains the unpublished worker revision.' >&2
+    exit 1
+  fi
+  test "$(feature_updates)" = "$old"
+
+  publish_revision --expect-head "$old" --commit "$revised" --preview >"$evidence_dir/publish-preview.json"
+  jq -e --arg base "$base" --arg old "$old" --arg revised "$revised" '
+    .status == "preview" and .review == "skipped" and .repository == "fixture-owner/swarm-reviews" and .number == 7 and
+    .base_sha == $base and .previous_head == $old and .commit == $revised
+  ' "$evidence_dir/publish-preview.json" >/dev/null
+  test "$(feature_updates)" = "$old"
+  test "$(receive_count)" -eq 0
+  worker_git remote set-url --push origin ssh://git@example.invalid/fixture-owner/swarm-reviews.git
+  before_invalid_url=$(transport)
+  reject invalid-push-url.log 'remote|push URL|GitHub' \
+    publish_revision --expect-head "$old" --commit "$revised"
+  test "$(transport)" = "$before_invalid_url"
+  test "$(feature_updates)" = "$old"
+  worker_git config --unset-all remote.origin.pushurl
+
+  docker exec "$owner" sh -c 'printf "%s %s\n" "$1" "$2" >/tmp/swarm-publish-lose-ack' sh "$old" "$revised"
+  publish_revision --expect-head "$old" --commit "$revised" >"$evidence_dir/published.json"
+  jq -e '.status == "published" and .review == "observed"' "$evidence_dir/published.json" >/dev/null
+  test "$(receive_count)" -eq 1
+  test "$(bare_git rev-parse "$feature_ref")" = "$revised"
+  test "$(bare_git show "$revised:fixture.txt")" = PASS
+  test "$(bare_git rev-parse refs/heads/dev)" = "$base"
+  test "$(feature_updates)" = "$(printf '%s\n%s' "$revised" "$old")"
+  transport >"$evidence_dir/transport.log"
+  grep -Fxq "receipt-lost $old $revised" "$evidence_dir/transport.log"
+  review_attention open_review "$revised" passing
+
+  publish_revision --expect-head "$old" --commit "$revised" >"$evidence_dir/publish-replay.json"
+  jq -e '.status == "already_published" and .review == "observed"' "$evidence_dir/publish-replay.json" >/dev/null
+  test "$(feature_updates)" = "$(printf '%s\n%s' "$revised" "$old")"
+  test "$(receive_count)" -eq 1
+  reject stale-approval.log 'head|commit|revision' as_reviewer review-action "$job" \
+    --expect-base "$base" --expect-head "$old" --event approve
+  printf '%s\n' 'One remote update was confirmed despite a lost receipt. Replay left the remote unchanged.'
+
+  # Advance the disposable remote during receive-pack. Its competing tip is
+  # itself an ancestor of the candidate, so ordinary fast-forward rules would allow it.
+  docker exec "$owner" sh -c '
+    set -eu
+    git -C "$1" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm competitor --allow-empty
+    git -C "$1" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm candidate --allow-empty
+  ' sh "$checkout"
+  candidate=$(worker_git rev-parse HEAD)
+  competing=$(worker_git rev-parse HEAD^)
+  test "$(worker_git rev-parse HEAD^^)" = "$revised"
+  worker_git merge-base --is-ancestor "$competing" "$candidate"
+  worker_git push -q "$bare_path" "$competing:refs/fixture/competitor"
+  docker exec "$owner" sh -c 'printf "%s %s\n" "$1" "$2" >/tmp/swarm-publish-race' sh "$revised" "$competing"
+  reject stale-lease.log 'head moved|branch update|publication' \
+    publish_revision --expect-head "$revised" --commit "$candidate"
+  test "$(receive_count)" -eq 2
+  test "$(feature_updates)" = "$(printf '%s\n%s\n%s' "$competing" "$revised" "$old")"
+  transport >"$evidence_dir/transport.log"
+  grep -Fxq "competing $revised $competing" "$evidence_dir/transport.log"
+  reject visible-competitor.log 'head changed|heads do not match' \
+    publish_revision --expect-head "$revised" --commit "$candidate"
+  test "$(receive_count)" -eq 2
+  test "$(bare_git rev-parse "$feature_ref")" = "$competing"
+  feature_updates >"$evidence_dir/feature-reflog.txt"
+  bare_git update-ref -m 'fixture restored reviewed tip' "$feature_ref" "$revised" "$competing"
+  worker_git reset --hard "$revised" >/dev/null
+
+  reject stale-review.log 'head changed' as_reviewer review "$job" --expect-base "$base" --expect-head "$old"
+  as_reviewer review "$job" --expect-base "$base" --expect-head "$revised" --diff >"$evidence_dir/passing-review.json"
+  jq -e --arg old "$old" --arg revised "$revised" --arg feedback "$feedback" --arg action "$action" \
+    --arg plain "$plain" --arg wrong "$wrong" --argjson epoch "$epoch" '
+    .shared.evidence.ci == "passing" and .snapshot.checks.head_sha == $revised and
+    .shared.epoch == $epoch + 1 and (.snapshot.diff | contains("+PASS")) and
+    any(.shared.feedback[]; .id == $feedback and .epoch == $epoch and .head_sha == $old and
+      .delivery.status == "delivered" and .delivery.action_id == $action) and
+    any(.shared.feedback[]; .id == $plain and .delivery.status == "pending" and .route_to_worker != true) and
+    any(.shared.feedback[]; .id == $wrong and .delivery.status == "pending" and .route_to_worker == true) and
+    ([.shared.feedback[] | select(.delivery.status == "delivered")] | length) == 1
+  ' "$evidence_dir/passing-review.json" >/dev/null
+  model_counts | jq -e --arg old "$old" '
+    .review.heads == [$old] and .review.write_calls == 1 and .review.commit_calls == 1 and .review.replies >= 1
+  ' >/dev/null
+  as_reviewer review-action "$job" --expect-base "$base" --expect-head "$revised" --event approve |
+    jq -e --arg revised "$revised" '.commit_id == $revised and .state == "APPROVED"' >/dev/null
+  as_reviewer merge "$job" --expect-base "$base" --expect-head "$revised" >"$evidence_dir/merge.json"
+  merged=$(jq -er --arg revised "$revised" 'select(.reviewed_head == $revised) | .merge_commit' "$evidence_dir/merge.json")
+  test "$merged" != "$revised"
+  test "$(bare_git rev-parse refs/heads/dev)" = "$merged"
+  test "$(bare_git rev-list --parents -n 1 "$merged")" = "$merged $base"
+  test "$(bare_git rev-parse "$feature_ref")" = "$revised"
+  test "$(bare_git rev-parse "$merged^{tree}")" = "$(bare_git rev-parse "$revised^{tree}")"
+  as_reviewer review "$job" --expect-head "$revised" |
+    jq -e '.shared.evidence.merged and (.shared.evidence.open | not)' >/dev/null
+
+  as_pilot complete export-a --note 'Verified exact review and integration.' >/dev/null
+  cleanup_ready() {
+    as_pilot worktree "$job" >"$evidence_dir/merged-worktree.json" &&
+      jq -e '.status == "safe_to_clean_up"' "$evidence_dir/merged-worktree.json" >/dev/null
+  }
+  wait_for 'integrated worktree cleanup eligibility' 80 0.25 cleanup_ready
+  jq -e --arg job "$job" --arg path "$checkout" --arg revised "$revised" --arg merged "$merged" '
+    .job == $job and .task == "export-a" and .status == "safe_to_clean_up" and
+    .checkout.worktree == $path and .checkout.branch == "export-a" and
+    .checkout.base_ref == "refs/heads/dev" and .checkout.head == $revised and .checkout.base_head == $merged
+  ' "$evidence_dir/merged-worktree.json" >/dev/null
+  as_reviewer job "$job" >"$evidence_dir/merged-job.json"
+  jq -e --arg job "$job" --arg revised "$revised" --arg merged "$merged" '
+    .id == $job and .task == "export-a" and .target.repository == "fixture-owner/swarm-reviews" and
+    .observation.has_session and .review.link.number == 7 and
+    .review.evidence.head_sha == $revised and .review.evidence.merge_commit == $merged
+  ' "$evidence_dir/merged-job.json" >/dev/null
+  forge_json audit >"$evidence_dir/forge-audit.json"
+  jq -e --arg old "$old" --arg revised "$revised" --arg base "$base" --arg merged "$merged" '
+    any(.checks[]; .head_sha == $old and .conclusion == "failure") and
+    any(.checks[]; .head_sha == $revised and .conclusion == "success") and
+    .approval.actor == "reviewer" and .approval.commit_id == $revised and
+    .merge == {sha:$merged,base:$base,head:$revised,actor:"reviewer"} and
+    ([.writes[] | [.actor,.method]] == [["reviewer","POST"],["reviewer","PUT"]])
+  ' "$evidence_dir/forge-audit.json" >/dev/null
+  printf 'The reviewer merged %s as %s. Both clients retained the job and review links.\n' "$revised" "$merged"
+)

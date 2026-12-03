@@ -55,8 +55,10 @@ base ancestry. Grok coordinators can opt into session-scoped Swarm tools over
 reverse ACP. They can plan shared tasks, exchange peer requests and replies,
 and launch workers using a teammate's exact local checkout approvals. They can
 read the contents of a selected shared artifact by ID. Native tool permissions
-use the existing local controls. The two-person acceptance run with real GitHub
-CI remains a subsequent milestone.
+use the existing local controls. `scripts/test-swarm-docker.sh` runs the
+dispatch-to-squash scenario with real Grok processes, separate client state,
+loopback model and forge fixtures, and a real bare Git remote. The two-person
+acceptance run with real GitHub CI remains a subsequent milestone.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.

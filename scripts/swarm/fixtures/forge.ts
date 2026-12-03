@@ -1,0 +1,194 @@
+import { strict as assert } from "node:assert";
+import { realpathSync } from "node:fs";
+
+const slug = "fixture-owner/swarm-reviews";
+const repository = { id: 8675309, full_name: slug };
+const repoRoute = `repos/${slug}`;
+const pullRoute = `${repoRoute}/pulls/7`;
+const reviewUrl = `https://github.com/${slug}/pull/7`;
+const mergeRoute = `${pullRoute}/merge-async`;
+const origin = "http://127.0.0.1:7671";
+const worker = "/fixture/workspaces/export-a";
+const primary = "/fixture/workspaces/swarm-git";
+const remote = "/fixture/workspaces/swarm-remote.git";
+const shaPattern = /^[0-9a-f]{40}$/;
+
+type ApiRequest = {
+  actor: string;
+  method: string;
+  endpoint: string;
+  input: Record<string, unknown> | null;
+  paginate: boolean;
+  include: boolean;
+};
+
+type ApiResponse = { status: number; body: unknown; raw?: boolean };
+
+function git(path: string, ...args: string[]): string {
+  const output = Bun.spawnSync([
+    "git", "-C", path, "-c", "user.name=Swarm Fixture", "-c", "user.email=swarm-fixture@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args,
+  ], { stderr: "pipe" });
+  assert.equal(output.exitCode, 0, `${args[0]} failed: ${output.stderr.toString()}`);
+  return output.stdout.toString();
+}
+
+function ref(path: string, name: string): string {
+  const value = git(path, "rev-parse", "--verify", name).trim();
+  assert.match(value, shaPattern);
+  return value;
+}
+
+function conclusion(head: string): "failure" | "success" {
+  assert.match(head, shaPattern);
+  return git(remote, "show", `${head}:fixture.txt`) === "PASS\n" ? "success" : "failure";
+}
+
+function serve(checkout: string) {
+  assert.equal(realpathSync(checkout), worker);
+  assert.equal(realpathSync(primary), primary);
+  const commonDirectory = (path: string) => git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
+  assert.equal(commonDirectory(worker), commonDirectory(primary), "Fixture worktrees are in different repositories");
+  assert.equal(git(primary, "symbolic-ref", "HEAD").trim(), "refs/heads/dev");
+  assert.equal(git(remote, "rev-parse", "--is-bare-repository").trim(), "true");
+  const original = { base: ref(remote, "refs/heads/dev"), head: ref(remote, "refs/heads/export-a") };
+  assert.notEqual(original.base, original.head, "Expected a separate failing feature commit");
+  assert.equal(git(remote, "show", `${original.head}:fixture.txt`), "FAIL\n");
+
+  const requests: ApiRequest[] = [];
+  const checks: { head_sha: string; conclusion: string }[] = [];
+  let approval: { actor: string; commit_id: string; state: string; id: number; body: string | null; html_url: string } | undefined;
+  let pending: { uuid: string; base: string; head: string; actor: string } | undefined;
+  let merge: { sha: string; base: string; head: string; actor: string } | undefined;
+
+  function verifyRequest(request: ApiRequest): ApiResponse {
+    const { actor, method, endpoint, input, paginate, include } = request;
+    assert(["pilot", "reviewer", "observer"].includes(actor), "Missing fixture actor");
+    assert(["GET", "POST", "PUT"].includes(method));
+    assert.equal(typeof endpoint, "string");
+    assert(requests.length < 256, "Exhausted fixture request budget");
+    requests.push(request);
+    const response = (body: unknown, status = 200): ApiResponse => ({ status, body });
+    const pages = (page: unknown) => {
+      assert(paginate && !include, "Paginated fixture read did not use --paginate --slurp");
+      return response([page]);
+    };
+    const head = ref(remote, "refs/heads/export-a");
+    const base = ref(remote, "refs/heads/dev");
+    if (method === "GET" && endpoint === repoRoute) return response(repository);
+    if (method === "GET" && endpoint === pullRoute) return response({
+      number: 7, title: "Verify the native export revision", html_url: reviewUrl, state: merge ? "closed" : "open",
+      draft: false, merged: Boolean(merge), merge_commit_sha: merge?.sha ?? null,
+      base: { ref: "dev", sha: base, repo: repository }, head: { ref: "export-a", sha: head, repo: repository },
+    });
+    if (method === "GET" && endpoint === `${pullRoute}/reviews?per_page=100`) {
+      return pages(approval ? [approval] : []);
+    }
+    const commitRoute = /^commits\/([0-9a-f]{40})\/(check-runs\?per_page=100&filter=latest|status\?per_page=100)$/.exec(endpoint.slice(repoRoute.length + 1));
+    if (method === "GET" && endpoint.startsWith(`${repoRoute}/`) && commitRoute) {
+      const [, selected, route] = commitRoute;
+      assert([original.head, head].includes(selected), "Requested checks for an unrelated commit");
+      if (route.startsWith("check-runs")) {
+        const state = conclusion(selected);
+        checks.push({ head_sha: selected, conclusion: state });
+        return pages({ total_count: 1, check_runs: [{
+          id: selected === original.head ? 1 : 2, name: "Export fixture check", head_sha: selected,
+          status: "completed", conclusion: state, details_url: null,
+        }] });
+      }
+      return pages({ sha: selected, total_count: 0, statuses: [] });
+    }
+    const compare = /^compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/.exec(endpoint.slice(repoRoute.length + 1));
+    if (method === "GET" && endpoint.startsWith(`${repoRoute}/`) && compare) {
+      const [, selectedBase, selectedHead] = compare;
+      assert([original.base, base].includes(selectedBase) && [original.head, head].includes(selectedHead));
+      return { status: 200, raw: true, body: git(remote, "diff", "--no-ext-diff", `${selectedBase}...${selectedHead}`, "--", "fixture.txt") };
+    }
+    if (method === "POST" && endpoint === `${pullRoute}/reviews`) {
+      assert.equal(actor, "reviewer", "Only the distinct fixture reviewer can approve");
+      assert(include && !approval && !merge, "Approval was duplicated or used the wrong gh output mode");
+      assert(input && input.commit_id === head && input.event === "APPROVE");
+      assert(head !== original.head && conclusion(head) === "success", "Reviewer tried to approve failing CI");
+      approval = { actor, commit_id: head, state: "APPROVED", id: 12345,
+        body: typeof input.body === "string" ? input.body : null, html_url: `${reviewUrl}#pullrequestreview-12345` };
+      return response(approval);
+    }
+    if (method === "PUT" && endpoint === mergeRoute) {
+      assert.equal(actor, "reviewer", "Only the approving reviewer may request the fixture merge");
+      assert(include && !pending && !merge, "Duplicate merge submission");
+      assert(approval?.commit_id === head && conclusion(head) === "success", "Merge missed exact passing approval");
+      assert.deepEqual(input, { sha: head, merge_method: "squash", merge_action: "direct_merge", bypass_rules: false });
+      assert.equal(base, original.base, "The fixture base moved before merge admission");
+      pending = { uuid: crypto.randomUUID(), base, head, actor };
+      return response({ status: "pending", details: { uuid: pending.uuid, expected_head_sha: head,
+        merge_method: "squash", merge_action: "direct_merge", bypass_rules: false } }, 202);
+    }
+    if (method === "GET" && pending && endpoint === `${mergeRoute}/${pending.uuid}`) {
+      assert(include && actor === pending.actor, "Merge poll missed its exact actor and admission");
+      if (!merge) {
+        assert(head === pending.head && base === pending.base, "Git refs changed after merge admission");
+        assert.equal(git(primary, "symbolic-ref", "HEAD").trim(), "refs/heads/dev");
+        assert.equal(git(primary, "status", "--porcelain"), "", "Disposable primary checkout must be clean");
+        git(primary, "merge-base", "--is-ancestor", base, head);
+        git(primary, "merge", "--squash", "--no-commit", head);
+        git(primary, "commit", "-m", "test: squash revised export fixture");
+        const sha = ref(primary, "refs/heads/dev");
+        assert.equal(git(primary, "rev-list", "--parents", "-n", "1", sha).trim(), `${sha} ${base}`);
+        assert.equal(git(primary, "rev-parse", `${sha}^{tree}`).trim(), git(remote, "rev-parse", `${head}^{tree}`).trim());
+        assert.equal(git(primary, "show", `${sha}:fixture.txt`), "PASS\n");
+        git(primary, "push", "--quiet", remote, sha + ":refs/heads/dev");
+        assert.equal(ref(remote, "refs/heads/dev"), sha);
+        merge = { sha, base, head, actor };
+      }
+      return response({ status: "merged", details: { sha: merge.sha } });
+    }
+    assert.fail(`Unexpected fixture forge operation ${method} ${endpoint}`);
+  }
+
+  Bun.serve({
+    hostname: "127.0.0.1", port: 7671, maxRequestBodySize: 64 * 1024,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (request.method === "GET" && path === "/ready") return Response.json({ ready: true, original });
+      if (request.method === "GET" && path === "/audit") {
+        return Response.json({ original, approval, merge, checks, writes: requests.filter(({ method }) => method !== "GET") });
+      }
+      if (request.method !== "POST" || path !== "/gh") return new Response(null, { status: 404 });
+      try {
+        return Response.json(verifyRequest(await request.json()));
+      } catch (error) {
+        console.error(error);
+        return Response.json({ error: String(error) }, { status: 422 });
+      }
+    },
+  });
+}
+
+async function cli(argv: string[]) {
+  const value = (flag: string) => argv[argv.indexOf(flag) + 1];
+  assert.equal(argv[0], "api", "Only the local forge API is emulated");
+  assert.equal(value("--hostname"), "github.com");
+  const actor = process.env.SWARM_FIXTURE_FORGE_ACTOR;
+  assert(actor && ["pilot", "reviewer", "observer"].includes(actor), "Set a fixture-only actor name");
+  const method = value("--method");
+  const endpoint = argv.at(-1);
+  const include = argv.includes("--include");
+  const paginate = argv.includes("--paginate") && argv.includes("--slurp");
+  const input = argv.includes("--input") ? JSON.parse(await Bun.stdin.text()) : null;
+  const res = await fetch(`${origin}/gh`, {
+    method: "POST", redirect: "error", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ actor, method, endpoint, include, paginate, input }),
+  });
+  const output = await res.json() as ApiResponse & { error?: string };
+  assert(res.ok, output.error ?? `Fixture forge rejected the request (${res.status})`);
+  if (include) process.stdout.write(`HTTP/2.0 ${output.status} Fixture\r\nContent-Type: application/json\r\n\r\n`);
+  process.stdout.write(output.raw ? String(output.body) : JSON.stringify(output.body));
+}
+
+const args = process.argv.slice(2);
+if (args[0] === "--serve") {
+  assert.equal(args.length, 2);
+  serve(args[1]);
+} else {
+  await cli(args);
+}
