@@ -99,10 +99,29 @@ impl Journal {
       activity,
     });
     while self.events.len() > MAX_EVENTS {
-      if let Some(dropped) = self.events.pop_front() {
-        self.dropped_through.insert(dropped.task, dropped.revision);
+      self.evict_oldest();
+    }
+  }
+
+  pub(super) fn compact(&mut self, mut excess: u64) -> Result<bool, String> {
+    let mut changed = false;
+    while let Some(dropped) = self.evict_oldest() {
+      changed = true;
+      // Estimate the saving without encoding the full state for each event.
+      // Storage checks the actual size, including the updated watermarks.
+      let bytes = serde_json::to_vec(&dropped).map_err(|error| error.to_string())?;
+      excess = excess.saturating_sub(bytes.len() as u64);
+      if excess == 0 {
+        break;
       }
     }
+    Ok(changed)
+  }
+
+  fn evict_oldest(&mut self) -> Option<TimelineEvent> {
+    let dropped = self.events.pop_front()?;
+    self.dropped_through.insert(dropped.task.clone(), dropped.revision);
+    Some(dropped)
   }
 
   pub(super) fn read(

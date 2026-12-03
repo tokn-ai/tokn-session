@@ -41,7 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokn_session_storage::{read_private_json, update_private_json};
+use tokn_session_storage::{read_private_json, update_private_json, update_private_json_with_compaction};
 use uuid::Uuid;
 
 use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
@@ -438,32 +438,37 @@ impl Store {
     let mut rejection = None;
     let mut reply = Reply::Updated;
     let mut watch_changed = false;
-    update_private_json(&self.path, MAX_PROJECT_BYTES, |existing: Option<State>| {
-      let mut state = existing
-        .filter(State::supported)
-        .ok_or("Unknown or uninitialized live project")?;
-      let revision = state.revision;
-      let activity = ActivitySource::before(&state, &command);
-      match state.mutate(credential, command) {
-        Ok(result) => {
-          watch_changed = state.revision != revision;
-          state.timeline.start(revision);
-          if watch_changed
-            && let Some(credential) = credential
-            && let Some((task, event)) = activity.and_then(|source| source.after(&state, &result))
-          {
-            state.timeline.record(state.revision, task, credential.member_id, event);
+    update_private_json_with_compaction(
+      &self.path,
+      MAX_PROJECT_BYTES,
+      |existing: Option<State>| {
+        let mut state = existing
+          .filter(State::supported)
+          .ok_or("Unknown or uninitialized live project")?;
+        let revision = state.revision;
+        let activity = ActivitySource::before(&state, &command);
+        match state.mutate(credential, command) {
+          Ok(result) => {
+            watch_changed = state.revision != revision;
+            state.timeline.start(revision);
+            if watch_changed
+              && let Some(credential) = credential
+              && let Some((task, event)) = activity.and_then(|source| source.after(&state, &result))
+            {
+              state.timeline.record(state.revision, task, credential.member_id, event);
+            }
+            reply = result;
+            state.version = STATE_VERSION;
+            Ok(state)
           }
-          reply = result;
-          state.version = STATE_VERSION;
-          Ok(state)
+          Err(error) => {
+            rejection = Some(error);
+            Err("Project operation rejected".into())
+          }
         }
-        Err(error) => {
-          rejection = Some(error);
-          Err("Project operation rejected".into())
-        }
-      }
-    })
+      },
+      |state, excess| state.timeline.compact(excess),
+    )
     .map_err(|error| rejection.unwrap_or_else(|| ProjectError::Internal(anyhow!(error))))?;
     if watch_changed {
       self.changes.send_modify(|_| {});

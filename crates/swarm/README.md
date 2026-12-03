@@ -226,7 +226,8 @@ feedback counts and artifact decisions. It keeps their order across host
 restarts and lets a teammate catch up after a disconnect. Use the batch's
 `through_revision` as the next cursor. JSON watch writes one batch per line.
 
-The host keeps the latest 256 events across the project. If a cursor predates
+The host keeps up to 256 recent events across the project and evicts older events
+so timeline growth does not prevent other project changes. If a cursor predates
 the task's retained activity, the response reports a `history_gap` and an
 `available_after` revision. Existing projects start recording after upgrade.
 Native session IDs, local checkout paths and message content stay in their

@@ -129,7 +129,10 @@ impl ActivitySource {
 mod tests {
   use super::*;
   use crate::board::Task;
-  use crate::project::{Credential, JobObservation, JobStatus, ProjectError, SharedTarget, Store, WorktreeStatus};
+  use crate::project::{
+    Credential, JobObservation, JobStatus, MAX_PROJECT_BYTES, ProjectError, SharedTarget, Store, WorktreeStatus,
+  };
+  use tokn_session_storage::update_private_json;
 
   #[test]
   fn store_replays_job_transitions_without_heartbeats_or_rejected_observations() -> anyhow::Result<()> {
@@ -287,7 +290,7 @@ mod tests {
           7,
           Activity::JobObserved {
             job,
-            observation: stopped
+            observation: stopped.clone()
           }
         ),
       ]
@@ -301,6 +304,37 @@ mod tests {
     for private in [runner.to_string(), prompt.into(), completion_note.into()] {
       assert!(!serialized.contains(&private), "unexpected private timeline value");
     }
+
+    // Simulate a nearly full store without building hundreds of fixtures.
+    update_private_json(&reopened.path, MAX_PROJECT_BYTES, |state: Option<State>| {
+      let mut state = state.unwrap();
+      let bytes = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
+      state
+        .brief
+        .push_str(&"x".repeat(MAX_PROJECT_BYTES as usize - bytes.len() - 16));
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+    let paused = JobObservation {
+      needs_input: true,
+      ..stopped
+    };
+    assert!(matches!(
+      reopened.command(Some(&owner), observe(4, paused.clone())),
+      Ok(Reply::Observed { revision: 5, .. })
+    ));
+    let selected = timeline("selected", Some(2));
+    assert!(selected.history_gap);
+    assert_eq!(selected.available_after, 3);
+    assert_eq!(selected.through_revision, 8);
+    assert_eq!(
+      selected.events.last().unwrap().activity,
+      Activity::JobObserved {
+        job,
+        observation: paused
+      }
+    );
+    assert!(!timeline("other", Some(2)).history_gap);
     Ok(())
   }
 }
