@@ -70,6 +70,26 @@ also ends the member's live watches. Project credentials grant the shared board
 actions above. The job controls and PR inspection below still run on the
 operator's machine using local Tokn and GitHub authorization.
 
+### Open a private coordinator conversation
+
+Each teammate starts a coordinator with their own local Tokn daemon. Swarm
+reads the current shared brief before launch and takes the private message on
+standard input. Choose a working directory the local coordinator is allowed to
+use.
+
+```sh
+printf '%s\n' 'Help me plan the release review.' |
+  tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator start --source pi --cwd .
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator status
+printf '%s\n' 'Which check should I review first?' |
+  tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator send
+```
+
+The private conversation keeps its native session and can continue while the
+project host is offline. Use the native ID from `coordinator status` to open
+its transcript with the local `tokn-session show` or Viewer. Share any selected
+findings through the project task and handoff commands.
+
 ### Dispatch through the Tokn daemon
 
 Preview the Git checkout before dispatching a task. Use an existing checkout

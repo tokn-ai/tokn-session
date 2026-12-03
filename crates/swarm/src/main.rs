@@ -226,7 +226,7 @@ async fn main() -> Result<()> {
     command,
   } = Cli::parse();
   if let Command::Project(project) = command {
-    return project.run(&workspace, state_dir.as_deref(), json).await;
+    return project.run(&workspace, state_dir.as_deref(), &tokn_session, json).await;
   }
   if let Command::Init { brief } = command {
     let board = Board::init(&workspace, &brief)?;
