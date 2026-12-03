@@ -1,0 +1,461 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Result;
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::{print_json, print_line, terminal_text};
+
+use super::reviews::{CiState, ReviewEvidence, ReviewSummary};
+use super::{JobStatus, ProjectSnapshot, SharedJob, WorktreeStatus};
+
+#[derive(Serialize)]
+pub(super) struct AttentionView<'a> {
+  project_id: Uuid,
+  pub(super) revision: u64,
+  member_id: Uuid,
+  items: Vec<Item<'a>>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+  WorkerNeedsInput,
+  PeerRequests,
+  WorktreeMissing,
+  JobFailed,
+  JobStopped,
+  CiFailing,
+  PendingFeedback,
+  OpenReview,
+}
+
+#[derive(Serialize)]
+struct Item<'a> {
+  kind: Kind,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  job: Option<JobReference<'a>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pull_request: Option<PullReference<'a>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  count: Option<usize>,
+  next_action: Action,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct JobReference<'a> {
+  job_id: Uuid,
+  task: &'a str,
+  owner_id: Uuid,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  owner: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  observed_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct PullReference<'a> {
+  repository: &'a str,
+  number: u64,
+  base_sha: &'a str,
+  head_sha: &'a str,
+  ci: CiState,
+  draft: bool,
+}
+
+#[derive(Serialize)]
+struct Action {
+  args: Vec<String>,
+  runner_only: bool,
+}
+
+pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionView<'_> {
+  let owners: BTreeMap<_, _> = snapshot
+    .members
+    .iter()
+    .map(|member| (member.id, member.name.as_str()))
+    .collect();
+  let jobs: BTreeMap<_, _> = snapshot.jobs.iter().map(|job| (job.id, job)).collect();
+  let closed_tasks: BTreeSet<_> = snapshot
+    .tasks
+    .iter()
+    .filter(|task| task.completion.is_some())
+    .map(|task| task.id.as_str())
+    .collect();
+  let reference = |job: &SharedJob| owners.get(&job.owner).copied();
+  let mut items = Vec::new();
+
+  if snapshot.peer_pending.incoming > 0 {
+    items.push(Item {
+      kind: Kind::PeerRequests,
+      job: None,
+      pull_request: None,
+      count: Some(snapshot.peer_pending.incoming),
+      next_action: Action {
+        args: vec!["project".into(), "peer".into(), "inbox".into()],
+        runner_only: false,
+      },
+    });
+  }
+
+  for job in &snapshot.jobs {
+    let Some(observation) = &job.observation else { continue };
+    let job_reference = JobReference::new(job, reference(job));
+    let runner_only = job.owner == member_id;
+    if observation.needs_input
+      && matches!(
+        observation.status,
+        JobStatus::Starting | JobStatus::Running | JobStatus::Idle | JobStatus::Stopping
+      )
+    {
+      items.push(Item::job(Kind::WorkerNeedsInput, job_reference, runner_only));
+    }
+
+    let reason = match (observation.status, observation.worktree) {
+      (_, WorktreeStatus::Missing) => Kind::WorktreeMissing,
+      (JobStatus::Failed, _) => Kind::JobFailed,
+      (JobStatus::Stopped, _) => Kind::JobStopped,
+      _ => continue,
+    };
+    if !closed_tasks.contains(job.task.as_str()) && !superseded(job, &snapshot.jobs) {
+      items.push(Item::job(reason, job_reference, runner_only));
+    }
+  }
+
+  let mut seen_reviews = BTreeSet::new();
+  for review in &snapshot.reviews {
+    let Some(evidence) = &review.evidence else { continue };
+    if !evidence.open || evidence.merged {
+      continue;
+    }
+    let job = jobs.get(&review.job).map(|job| JobReference::new(job, reference(job)));
+    if review.pending_feedback > 0 && job.is_some_and(|job| job.owner_id == member_id) {
+      items.push(Item::review(
+        Kind::PendingFeedback,
+        job,
+        review,
+        evidence,
+        Some(review.pending_feedback),
+      ));
+    }
+    let kind = if evidence.ci == CiState::Failing {
+      Kind::CiFailing
+    } else if evidence.draft {
+      continue;
+    } else {
+      Kind::OpenReview
+    };
+    if seen_reviews.insert((
+      review.link.repository_id,
+      review.link.number,
+      evidence.base_sha.as_str(),
+      evidence.head_sha.as_str(),
+      evidence.draft,
+      ci_label(evidence.ci),
+    )) {
+      items.push(Item::review(kind, job, review, evidence, None));
+    }
+  }
+
+  items.sort_by_key(|item| {
+    (
+      item.kind,
+      item.job.is_some_and(|job| job.owner_id != member_id),
+      item.job.map(|job| (job.task, job.job_id)),
+    )
+  });
+  AttentionView {
+    project_id: snapshot.project_id,
+    revision: snapshot.revision,
+    member_id,
+    items,
+  }
+}
+
+fn superseded(job: &SharedJob, jobs: &[SharedJob]) -> bool {
+  if job.target.repository.is_none() || job.target.branch.is_none() {
+    return false;
+  }
+  jobs.iter().any(|current| {
+    current.id != job.id
+      && current.task == job.task
+      && current.owner == job.owner
+      && current.provider == job.provider
+      && current.target == job.target
+      && current
+        .observed_at
+        .zip(job.observed_at)
+        .is_some_and(|(current, previous)| current > previous)
+      && current.observation.as_ref().is_some_and(|observation| {
+        observation.has_session
+          && matches!(observation.status, JobStatus::Running | JobStatus::Idle)
+          && matches!(observation.worktree, WorktreeStatus::Clean | WorktreeStatus::Dirty)
+      })
+  })
+}
+
+impl<'a> JobReference<'a> {
+  fn new(job: &'a SharedJob, owner: Option<&'a str>) -> Self {
+    Self {
+      job_id: job.id,
+      task: &job.task,
+      owner_id: job.owner,
+      owner,
+      observed_at: job.observed_at,
+    }
+  }
+}
+
+impl<'a> Item<'a> {
+  fn job(kind: Kind, job: JobReference<'a>, runner_only: bool) -> Self {
+    let mut args = vec!["project".into(), "job".into(), job.job_id.to_string()];
+    if runner_only {
+      args.push("--local".into());
+    }
+    Self {
+      kind,
+      job: Some(job),
+      pull_request: None,
+      count: None,
+      next_action: Action { args, runner_only },
+    }
+  }
+
+  fn review(
+    kind: Kind,
+    job: Option<JobReference<'a>>,
+    review: &'a ReviewSummary,
+    evidence: &'a ReviewEvidence,
+    count: Option<usize>,
+  ) -> Self {
+    let mut args = vec![
+      "project".into(),
+      "review".into(),
+      review.job.to_string(),
+      "--expect-base".into(),
+      evidence.base_sha.clone(),
+      "--expect-head".into(),
+      evidence.head_sha.clone(),
+    ];
+    if kind != Kind::PendingFeedback {
+      args.push("--diff".into());
+    }
+    Self {
+      kind,
+      job,
+      pull_request: Some(PullReference {
+        repository: &review.link.repository,
+        number: review.link.number,
+        base_sha: &evidence.base_sha,
+        head_sha: &evidence.head_sha,
+        ci: evidence.ci,
+        draft: evidence.draft,
+      }),
+      count,
+      next_action: Action {
+        args,
+        runner_only: false,
+      },
+    }
+  }
+
+  fn label(&self) -> String {
+    match self.kind {
+      Kind::WorkerNeedsInput => "Worker reported a question or permission request".into(),
+      Kind::PeerRequests => format!("Incoming peer requests ({})", self.count.unwrap_or_default()),
+      Kind::WorktreeMissing => "Missing worktree".into(),
+      Kind::JobFailed => "Job failed".into(),
+      Kind::JobStopped => "Job stopped".into(),
+      Kind::CiFailing => "CI failing".into(),
+      Kind::PendingFeedback => format!("Feedback ready to deliver ({})", self.count.unwrap_or_default()),
+      Kind::OpenReview => "Open pull request".into(),
+    }
+  }
+}
+
+pub(super) fn display(view: &AttentionView<'_>, json: bool) -> Result<()> {
+  if json {
+    return print_json(view);
+  }
+  if view.items.is_empty() {
+    return print_line(format_args!("Nothing needs attention"));
+  }
+  print_line(format_args!("Project attention at revision {}", view.revision))?;
+  for item in &view.items {
+    let label = item.label();
+    if let Some(pull) = item.pull_request {
+      let draft = if pull.draft { "  draft" } else { "" };
+      let status = if item.kind == Kind::CiFailing {
+        ""
+      } else {
+        ci_label(pull.ci)
+      };
+      print_line(format_args!(
+        "{label}  {} #{}  HEAD {}{draft}{}{}",
+        terminal_text(pull.repository),
+        pull.number,
+        terminal_text(pull.head_sha),
+        if status.is_empty() { "" } else { "  " },
+        status,
+      ))?;
+    } else if let Some(job) = item.job {
+      let owner = job.owner.map(terminal_text).unwrap_or_else(|| job.owner_id.to_string());
+      print_line(format_args!(
+        "{label}  {}  job {}  {owner}",
+        terminal_text(job.task),
+        job.job_id
+      ))?;
+    } else {
+      print_line(format_args!("{label}"))?;
+    }
+    let scope = if item.next_action.runner_only {
+      "On the job runner, use"
+    } else {
+      "Use"
+    };
+    let command = item.next_action.args.join(" ");
+    print_line(format_args!(
+      "  {scope} `tokn-swarm {}` with this project profile and port",
+      terminal_text(&command)
+    ))?;
+  }
+  Ok(())
+}
+
+fn ci_label(ci: CiState) -> &'static str {
+  match ci {
+    CiState::None => "no CI checks reported",
+    CiState::Unknown => "CI status unknown",
+    CiState::Pending => "CI pending",
+    CiState::Passing => "CI passing",
+    CiState::Failing => "CI failing",
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::super::{JobObservation, SharedTarget, peer_exchange::PeerPending, reviews::SharedReviewLink};
+  use super::*;
+  use crate::board::Task;
+  use serde_json::json;
+
+  fn job(id: u128, status: JobStatus, worktree: WorktreeStatus, observed_at: u64) -> SharedJob {
+    SharedJob {
+      id: Uuid::from_u128(id),
+      task: "export".into(),
+      owner: Uuid::from_u128(100),
+      provider: "grok".into(),
+      target: SharedTarget {
+        repository: Some("example/repo".into()),
+        branch: Some("export".into()),
+        base_ref: "refs/heads/dev".into(),
+        head: "a".repeat(40),
+        base_head: "b".repeat(40),
+        dirty: false,
+      },
+      revision: 2,
+      observed_at: Some(observed_at),
+      observation: Some(JobObservation {
+        status,
+        worktree,
+        needs_input: status == JobStatus::Running,
+        has_session: status != JobStatus::Failed,
+        head: None,
+      }),
+    }
+  }
+
+  fn snapshot(task: Task, jobs: Vec<SharedJob>, reviews: Vec<ReviewSummary>) -> ProjectSnapshot {
+    ProjectSnapshot {
+      project_id: Uuid::from_u128(200),
+      revision: 42,
+      board_revision: 1,
+      brief: "Fixture project brief".into(),
+      members: Vec::new(),
+      tasks: vec![task],
+      jobs,
+      reviews,
+      peer_pending: PeerPending::default(),
+    }
+  }
+
+  #[test]
+  fn superseded_failure_stays_hidden_but_the_current_worker_and_other_missing_checkout_are_actionable() -> Result<()> {
+    let older = job(1, JobStatus::Failed, WorktreeStatus::Clean, 3);
+    let current = job(2, JobStatus::Running, WorktreeStatus::Dirty, 4);
+    let mut missing = job(3, JobStatus::Stopped, WorktreeStatus::Missing, 3);
+    missing.target.branch = Some("another-export".into());
+    let task = Task::new("export", "river", "Fixture task prompt")?;
+    let snapshot = snapshot(task, vec![older, current.clone(), missing.clone()], Vec::new());
+    let view = project(&snapshot, current.owner);
+    let view = serde_json::to_value(view)?;
+    assert_eq!(view["revision"], 42);
+    let items = view["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["kind"], "worker_needs_input");
+    assert_eq!(
+      items[0]["next_action"]["args"],
+      json!(["project", "job", current.id, "--local"])
+    );
+    assert_eq!(items[1]["kind"], "worktree_missing");
+    assert_eq!(items[1]["job"]["job_id"], json!(missing.id));
+    assert!(!view.to_string().contains("Fixture task prompt"));
+    Ok(())
+  }
+
+  #[test]
+  fn an_open_review_survives_task_completion_and_feedback_follows_the_original_job_owner() -> Result<()> {
+    let stopped = job(1, JobStatus::Stopped, WorktreeStatus::Missing, 3);
+    let mut task = Task::new("export", "river", "Fixture task prompt")?;
+    task.complete("river", "Fixture completed")?;
+    let review = ReviewSummary {
+      job: stopped.id,
+      link: SharedReviewLink {
+        repository_id: 1,
+        repository: "example/repo".into(),
+        number: 42,
+        base_branch: "dev".into(),
+        head_branch: "export".into(),
+      },
+      revision: 1,
+      epoch: 1,
+      pending_feedback: 2,
+      evidence: Some(ReviewEvidence {
+        base_sha: "b".repeat(40),
+        head_sha: "c".repeat(40),
+        ci: CiState::Failing,
+        open: true,
+        draft: false,
+        merged: false,
+        merge_commit: None,
+      }),
+    };
+    let mut snapshot = snapshot(task, vec![stopped.clone()], vec![review]);
+    snapshot.peer_pending = PeerPending {
+      incoming: 1,
+      outgoing: 3,
+    };
+    let owner = serde_json::to_value(project(&snapshot, stopped.owner))?;
+    let items = owner["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["kind"], "peer_requests");
+    assert_eq!(items[0]["count"], 1);
+    assert_eq!(items[1]["kind"], "ci_failing");
+    assert_eq!(items[1]["pull_request"]["head_sha"], json!("c".repeat(40)));
+    assert_eq!(items[1]["next_action"]["args"][6], json!("c".repeat(40)));
+    assert_eq!(items[2]["kind"], "pending_feedback");
+    assert_eq!(items[2]["count"], 2);
+
+    snapshot.peer_pending = PeerPending {
+      incoming: 0,
+      outgoing: 1,
+    };
+    snapshot.reviews[0].evidence.as_mut().unwrap().ci = CiState::Passing;
+    let other = serde_json::to_value(project(&snapshot, Uuid::from_u128(101)))?;
+    let items = other["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "open_review");
+    assert_eq!(items[0]["pull_request"]["ci"], "passing");
+    Ok(())
+  }
+}

@@ -1,7 +1,10 @@
+mod attention;
 mod cli;
 mod coordinator;
 mod jobs;
 mod local_job;
+mod peer_cli;
+mod peer_exchange;
 mod publisher;
 mod review_job;
 mod reviews;
@@ -10,6 +13,7 @@ mod transport;
 pub(crate) use cli::ProjectArgs;
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
+use peer_exchange::{PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput};
 use reviews::{
   DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence, ReviewSummary, SharedReviewLink,
   StoredReview,
@@ -29,7 +33,7 @@ use uuid::Uuid;
 use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -148,6 +152,22 @@ enum Command {
     action_id: Uuid,
     outcome: DeliveryOutcome,
   },
+  PeerInbox,
+  PeerRequest {
+    id: Uuid,
+  },
+  SendPeer {
+    input: PeerRequestInput,
+  },
+  AnswerPeer {
+    id: Uuid,
+    expected_revision: u64,
+    input: PeerResponseInput,
+  },
+  CancelPeer {
+    id: Uuid,
+    expected_revision: u64,
+  },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -179,6 +199,8 @@ enum Reply {
   Job(Option<JobAdmission>),
   Review(Option<ProjectReview>),
   Feedback(FeedbackView),
+  PeerInbox(PeerInbox),
+  PeerRequest(Option<PeerRequest>),
   Observed { revision: u64, task_closed: bool },
   Updated,
 }
@@ -194,6 +216,8 @@ struct ProjectSnapshot {
   jobs: Vec<SharedJob>,
   #[serde(default)]
   reviews: Vec<ReviewSummary>,
+  #[serde(default)]
+  peer_pending: PeerPending,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -244,6 +268,8 @@ struct State {
   jobs: BTreeMap<Uuid, StoredJob>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   reviews: BTreeMap<Uuid, StoredReview>,
+  #[serde(default, skip_serializing_if = "PeerExchange::is_empty")]
+  peer_exchange: PeerExchange,
 }
 
 #[derive(Clone)]
@@ -300,6 +326,7 @@ impl Store {
         tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
         jobs: BTreeMap::new(),
         reviews: BTreeMap::new(),
+        peer_exchange: PeerExchange::default(),
       })
     })
     .map_err(anyhow::Error::msg)?;
@@ -318,8 +345,10 @@ impl Store {
     match command {
       Command::Snapshot => {
         let state = self.read().map_err(ProjectError::Internal)?;
-        state.authenticate(credential)?;
-        return Ok(Reply::Snapshot(state.snapshot()));
+        let actor = credential.ok_or(ProjectError::Unauthorized)?;
+        state.authenticate(Some(actor))?;
+        let pending = state.peer_pending(actor.member_id)?;
+        return Ok(Reply::Snapshot(state.snapshot(pending)));
       }
       Command::Job { id } => {
         let state = self.read().map_err(ProjectError::Internal)?;
@@ -331,6 +360,16 @@ impl Store {
         let state = self.read().map_err(ProjectError::Internal)?;
         state.authenticate(credential)?;
         return state.review(job).map(Reply::Review);
+      }
+      Command::PeerInbox | Command::PeerRequest { .. } => {
+        let state = self.read().map_err(ProjectError::Internal)?;
+        let actor = credential.ok_or(ProjectError::Unauthorized)?;
+        state.authenticate(Some(actor))?;
+        return match command {
+          Command::PeerInbox => state.peer_inbox(actor.member_id).map(Reply::PeerInbox),
+          Command::PeerRequest { id } => state.peer_request(actor.member_id, id).map(Reply::PeerRequest),
+          _ => unreachable!(),
+        };
       }
       _ => {}
     }
@@ -390,7 +429,7 @@ impl State {
     }
   }
 
-  fn snapshot(self) -> ProjectSnapshot {
+  fn snapshot(self, peer_pending: PeerPending) -> ProjectSnapshot {
     ProjectSnapshot {
       project_id: self.project_id,
       revision: self.revision,
@@ -413,6 +452,7 @@ impl State {
         .into_iter()
         .map(|(job, review)| review.summary(job))
         .collect(),
+      peer_pending,
     }
   }
 
@@ -502,6 +542,25 @@ impl State {
         return self
           .finish_feedback(job, member, id, expected_revision, action_id, outcome)
           .map(Reply::Feedback);
+      }
+      Command::SendPeer { input } => {
+        return self
+          .request_peer(member, input)
+          .map(|value| Reply::PeerRequest(Some(value)));
+      }
+      Command::AnswerPeer {
+        id,
+        expected_revision,
+        input,
+      } => {
+        return self
+          .answer_peer(member, id, expected_revision, input)
+          .map(|value| Reply::PeerRequest(Some(value)));
+      }
+      Command::CancelPeer { id, expected_revision } => {
+        return self
+          .cancel_peer(member, id, expected_revision)
+          .map(|value| Reply::PeerRequest(Some(value)));
       }
       _ => Err(ProjectError::Forbidden),
     }?;
@@ -693,7 +752,7 @@ impl State {
     ))
   }
 
-  fn advance_job(&mut self) {
+  fn advance_activity(&mut self) {
     self.board_revision.get_or_insert(self.revision);
     self.revision += 1;
   }

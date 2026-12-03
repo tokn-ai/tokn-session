@@ -28,9 +28,13 @@ revision from shared progress. The shared review stores its PR link, CI summary
 and explicit feedback. Base or head changes leave older feedback in its own
 review epoch. Feedback, GitHub reviews and squash requests require the
 selected base and head. Teammates use their own GitHub CLI authorization.
-The worker client claims
-and delivers review feedback to its original native session. Coordinator
-delegation and the full two-person acceptance run remain subsequent milestones.
+The worker client claims and delivers review feedback to its original native
+session. Typed peer requests and results have participant-only views and
+separate revisions. Each member can import a selected peer message into their
+original coordinator with a local delivery record. The project attention view
+groups worker input, job interruptions, failed checks, reviews and incoming
+peer requests. Scoped coordinator tool access for delegation and the full
+two-person acceptance run remain subsequent milestones.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
 verified sessions, native interaction identities, and delivery receipts.

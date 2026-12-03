@@ -217,7 +217,7 @@ impl State {
         board_revision: expected_revision,
       },
     );
-    self.advance_job();
+    self.advance_activity();
     Ok(admission)
   }
 
@@ -250,7 +250,7 @@ impl State {
     job.revision += 1;
     let revision = job.revision;
     let task_closed = self.tasks.get(&job.task).is_some_and(completed);
-    self.advance_job();
+    self.advance_activity();
     Ok((revision, task_closed))
   }
 

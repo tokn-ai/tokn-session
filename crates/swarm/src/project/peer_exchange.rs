@@ -1,0 +1,608 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::board::{validate_slug, validate_text};
+
+use super::{Access, ProjectError, ProjectResult, State, invalid, unknown_task};
+
+const MAX_PEER_REQUESTS: usize = 256;
+const MAX_PEER_TEXT_BYTES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PeerRequestKind {
+  Review,
+  Clarify,
+  Verify,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerRequestInput {
+  pub(crate) id: Uuid,
+  pub(crate) recipient: Uuid,
+  pub(crate) task: String,
+  pub(crate) kind: PeerRequestKind,
+  pub(crate) note: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PeerOutcome {
+  Answered,
+  Blocked,
+  Declined,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerResponseInput {
+  pub(crate) outcome: PeerOutcome,
+  pub(crate) summary: String,
+  #[serde(default)]
+  pub(crate) shared_job: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerResult {
+  pub(crate) summary: String,
+  pub(crate) shared_job: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PeerState {
+  Pending,
+  Answered { result: PeerResult },
+  Blocked { result: PeerResult },
+  Declined { result: PeerResult },
+  Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerRequest {
+  pub(crate) id: Uuid,
+  pub(crate) sender: Uuid,
+  pub(crate) recipient: Uuid,
+  pub(crate) task: String,
+  pub(crate) kind: PeerRequestKind,
+  pub(crate) note: String,
+  pub(crate) revision: u64,
+  pub(crate) state: PeerState,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerPending {
+  pub(crate) incoming: usize,
+  pub(crate) outgoing: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerInbox {
+  pub(crate) pending: PeerPending,
+  pub(crate) requests: Vec<PeerRequest>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PeerExchange {
+  requests: Vec<PeerRequest>,
+}
+
+impl PeerExchange {
+  pub(super) fn is_empty(&self) -> bool {
+    self.requests.is_empty()
+  }
+
+  fn index(&self, id: Uuid) -> Option<usize> {
+    self.requests.iter().position(|request| request.id == id)
+  }
+
+  fn visible(&self, member: Uuid) -> impl DoubleEndedIterator<Item = &PeerRequest> {
+    self
+      .requests
+      .iter()
+      .filter(move |request| request.is_participant(member))
+  }
+}
+
+impl State {
+  pub(super) fn request_peer(&mut self, sender: Uuid, input: PeerRequestInput) -> ProjectResult<PeerRequest> {
+    self.require_peer_actor(sender)?;
+    if let Some(index) = self.peer_exchange.index(input.id) {
+      let previous = &self.peer_exchange.requests[index];
+      if previous.matches(sender, &input) {
+        return Ok(previous.clone());
+      }
+      return Err(conflict("This peer request ID is already used"));
+    }
+    if input.id.is_nil() {
+      return Err(invalid_message("Invalid peer request ID"));
+    }
+    if input.recipient == sender || !self.is_active_peer_member(input.recipient) {
+      return Err(invalid_message("Choose a different, active project member"));
+    }
+    validate_slug(&input.task).map_err(invalid)?;
+    if !self.tasks.contains_key(&input.task) {
+      return Err(unknown_task());
+    }
+    validate_peer_text(&input.note, "Peer request note")?;
+    if self.peer_exchange.requests.len() >= MAX_PEER_REQUESTS {
+      return Err(conflict("The project reached its peer request limit"));
+    }
+    let request = PeerRequest {
+      id: input.id,
+      sender,
+      recipient: input.recipient,
+      task: input.task,
+      kind: input.kind,
+      note: input.note,
+      revision: 1,
+      state: PeerState::Pending,
+    };
+    self.peer_exchange.requests.push(request.clone());
+    self.advance_activity();
+    Ok(request)
+  }
+
+  pub(super) fn answer_peer(
+    &mut self,
+    recipient: Uuid,
+    id: Uuid,
+    expected_revision: u64,
+    input: PeerResponseInput,
+  ) -> ProjectResult<PeerRequest> {
+    let index = self.peer_request_index(recipient, id)?;
+    let request = &self.peer_exchange.requests[index];
+    if request.recipient != recipient || !self.is_active_peer_member(request.sender) {
+      return Err(ProjectError::Forbidden);
+    }
+    request.check_pending(expected_revision)?;
+    validate_peer_text(&input.summary, "Peer response summary")?;
+    if let Some(job) = input.shared_job
+      && !self
+        .jobs
+        .get(&job)
+        .is_some_and(|record| record.admission.job.task == request.task)
+    {
+      return Err(invalid_message(
+        "Choose a shared job on the same task as this peer request",
+      ));
+    }
+    let result = PeerResult {
+      summary: input.summary,
+      shared_job: input.shared_job,
+    };
+    let state = match input.outcome {
+      PeerOutcome::Answered => PeerState::Answered { result },
+      PeerOutcome::Blocked => PeerState::Blocked { result },
+      PeerOutcome::Declined => PeerState::Declined { result },
+    };
+    Ok(self.settle_peer(index, state))
+  }
+
+  pub(super) fn cancel_peer(&mut self, sender: Uuid, id: Uuid, expected_revision: u64) -> ProjectResult<PeerRequest> {
+    let index = self.peer_request_index(sender, id)?;
+    let request = &self.peer_exchange.requests[index];
+    if request.sender != sender {
+      return Err(ProjectError::Forbidden);
+    }
+    request.check_pending(expected_revision)?;
+    Ok(self.settle_peer(index, PeerState::Cancelled))
+  }
+
+  pub(super) fn peer_request(&self, member: Uuid, id: Uuid) -> ProjectResult<Option<PeerRequest>> {
+    self.require_peer_actor(member)?;
+    Ok(
+      self
+        .peer_exchange
+        .visible(member)
+        .find(|request| request.id == id)
+        .cloned(),
+    )
+  }
+
+  pub(super) fn peer_inbox(&self, member: Uuid) -> ProjectResult<PeerInbox> {
+    Ok(PeerInbox {
+      pending: self.peer_pending(member)?,
+      requests: self.peer_exchange.visible(member).rev().cloned().collect(),
+    })
+  }
+
+  /// Pending counts reflect requests whose counterpart can still participate.
+  pub(super) fn peer_pending(&self, member: Uuid) -> ProjectResult<PeerPending> {
+    self.require_peer_actor(member)?;
+    let mut pending = PeerPending::default();
+    for request in self
+      .peer_exchange
+      .visible(member)
+      .filter(|request| request.state == PeerState::Pending)
+    {
+      if request.recipient == member && self.is_active_peer_member(request.sender) {
+        pending.incoming += 1;
+      }
+      if request.sender == member && self.is_active_peer_member(request.recipient) {
+        pending.outgoing += 1;
+      }
+    }
+    Ok(pending)
+  }
+
+  fn peer_request_index(&self, member: Uuid, id: Uuid) -> ProjectResult<usize> {
+    self.require_peer_actor(member)?;
+    self
+      .peer_exchange
+      .index(id)
+      .filter(|&index| self.peer_exchange.requests[index].is_participant(member))
+      .ok_or_else(|| invalid_message("Unknown peer request"))
+  }
+
+  fn is_active_peer_member(&self, member: Uuid) -> bool {
+    self
+      .members
+      .get(&member)
+      .is_some_and(|member| matches!(member.access, Access::Active { .. }))
+  }
+
+  fn require_peer_actor(&self, member: Uuid) -> ProjectResult<()> {
+    if self.is_active_peer_member(member) {
+      Ok(())
+    } else {
+      Err(ProjectError::Unauthorized)
+    }
+  }
+
+  fn settle_peer(&mut self, index: usize, state: PeerState) -> PeerRequest {
+    let request = &mut self.peer_exchange.requests[index];
+    request.state = state;
+    request.revision += 1;
+    let request = request.clone();
+    self.advance_activity();
+    request
+  }
+}
+
+impl PeerRequest {
+  fn is_participant(&self, member: Uuid) -> bool {
+    self.sender == member || self.recipient == member
+  }
+
+  fn matches(&self, sender: Uuid, input: &PeerRequestInput) -> bool {
+    self.sender == sender
+      && self.recipient == input.recipient
+      && self.task == input.task
+      && self.kind == input.kind
+      && self.note == input.note
+  }
+
+  fn check_pending(&self, expected_revision: u64) -> ProjectResult<()> {
+    if self.revision != expected_revision {
+      return Err(conflict("Peer request changed. Read its current revision and retry"));
+    }
+    if self.state != PeerState::Pending {
+      return Err(conflict("This peer request is already closed"));
+    }
+    Ok(())
+  }
+}
+
+fn validate_peer_text(text: &str, label: &str) -> ProjectResult<()> {
+  validate_text(text, label, MAX_PEER_TEXT_BYTES).map_err(invalid)?;
+  if text
+    .chars()
+    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+  {
+    return Err(invalid_message(
+      "Peer exchange text contains unsupported control characters",
+    ));
+  }
+  Ok(())
+}
+
+fn invalid_message(message: &str) -> ProjectError {
+  ProjectError::Invalid(message.into())
+}
+
+fn conflict(message: &str) -> ProjectError {
+  ProjectError::Conflict(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::super::{Credential, SharedTarget, Store, jobs::Admit};
+  use super::*;
+  use crate::board::Task;
+  use anyhow::Result;
+
+  struct Team {
+    state: State,
+    owner: Uuid,
+    sender: Uuid,
+    recipient: Uuid,
+  }
+
+  fn team() -> Result<Team> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("state.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Shared project brief.".into(),
+      vec![
+        Task::new("design", "recipient", "Verify the design.")?,
+        Task::new("implementation", "recipient", "Verify the changes.")?,
+      ],
+    )?;
+    let mut state = store.read()?;
+    let mut invite = |name: &str| {
+      let participant = Uuid::new_v4();
+      let invitation = Credential::generate(owner.project_id, participant);
+      let credential = Credential::generate(owner.project_id, participant);
+      state.invite(name.into(), &invitation).unwrap();
+      state.join(&invitation, &credential).unwrap();
+      participant
+    };
+    let sender = invite("sender");
+    let recipient = invite("recipient");
+    Ok(Team {
+      state,
+      owner: owner.member_id,
+      sender,
+      recipient,
+    })
+  }
+
+  fn input(recipient: Uuid) -> PeerRequestInput {
+    PeerRequestInput {
+      id: Uuid::new_v4(),
+      recipient,
+      task: "design".into(),
+      kind: PeerRequestKind::Verify,
+      note: "Please verify the scoped design claim.".into(),
+    }
+  }
+
+  fn answer(shared_job: Option<Uuid>) -> PeerResponseInput {
+    PeerResponseInput {
+      outcome: PeerOutcome::Answered,
+      summary: "Verified the requested claim.".into(),
+      shared_job,
+    }
+  }
+
+  fn admit(state: &mut State, owner: Uuid, task: &str) -> Uuid {
+    let job = Uuid::new_v4();
+    state
+      .admit_job(
+        owner,
+        "recipient",
+        Admit {
+          id: job,
+          runner_id: Uuid::new_v4(),
+          task: task.into(),
+          expected_revision: state.board_revision(),
+          provider: "pi".into(),
+          target: SharedTarget {
+            repository: None,
+            branch: Some("feature/project".into()),
+            head: "a".repeat(40),
+            base_ref: "refs/heads/dev".into(),
+            base_head: "b".repeat(40),
+            dirty: false,
+          },
+        },
+      )
+      .unwrap();
+    job
+  }
+
+  #[test]
+  fn requests_are_durable_idempotent_and_visible_only_to_active_participants() -> Result<()> {
+    let Team {
+      mut state,
+      owner,
+      sender,
+      recipient,
+    } = team()?;
+    let input = input(recipient);
+    let id = input.id;
+    let revision = state.revision;
+    let board_revision = state.board_revision();
+    let requested = state.request_peer(sender, input.clone()).unwrap();
+    assert_eq!(state.revision, revision + 1);
+    assert_eq!(state.board_revision(), board_revision);
+    assert_eq!(requested.sender, sender);
+    assert_eq!(requested.state, PeerState::Pending);
+    assert_eq!(
+      state.peer_inbox(sender).unwrap().pending,
+      PeerPending {
+        incoming: 0,
+        outgoing: 1
+      }
+    );
+    assert_eq!(
+      state.peer_inbox(recipient).unwrap().pending,
+      PeerPending {
+        incoming: 1,
+        outgoing: 0
+      }
+    );
+    assert_eq!(
+      state.peer_inbox(owner).unwrap(),
+      PeerInbox {
+        pending: PeerPending::default(),
+        requests: vec![]
+      }
+    );
+    assert!(state.peer_request(owner, id).unwrap().is_none());
+    assert!(matches!(
+      state.peer_request(Uuid::new_v4(), id),
+      Err(ProjectError::Unauthorized)
+    ));
+    let mut restored: State = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+    assert_eq!(restored.request_peer(sender, input.clone()).unwrap(), requested);
+    assert_eq!(restored.revision, revision + 1);
+    assert!(matches!(
+      restored.request_peer(
+        sender,
+        PeerRequestInput {
+          kind: PeerRequestKind::Review,
+          ..input
+        }
+      ),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert!(matches!(
+      restored.cancel_peer(owner, id, 1),
+      Err(ProjectError::Invalid(_))
+    ));
+    restored.revoke("sender").unwrap();
+    assert!(matches!(
+      restored.peer_request(sender, id),
+      Err(ProjectError::Unauthorized)
+    ));
+    assert_eq!(restored.peer_inbox(recipient).unwrap().pending, PeerPending::default());
+    assert_eq!(restored.peer_request(recipient, id).unwrap(), Some(requested));
+    assert!(matches!(
+      restored.answer_peer(recipient, id, 1, answer(None)),
+      Err(ProjectError::Forbidden)
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn recipient_result_binds_the_exact_task_and_cancellation_uses_the_same_cas() -> Result<()> {
+    let Team {
+      mut state,
+      sender,
+      recipient,
+      ..
+    } = team()?;
+    let same_task = admit(&mut state, recipient, "design");
+    let other_task = admit(&mut state, recipient, "implementation");
+    let first = state.request_peer(sender, input(recipient)).unwrap();
+    let next = state.request_peer(sender, input(recipient)).unwrap();
+    assert_eq!(
+      state.peer_inbox(recipient).unwrap().requests,
+      vec![next.clone(), first.clone()]
+    );
+    assert!(matches!(
+      state.answer_peer(sender, first.id, 1, answer(None)),
+      Err(ProjectError::Forbidden)
+    ));
+    assert!(matches!(
+      state.cancel_peer(recipient, next.id, 1),
+      Err(ProjectError::Forbidden)
+    ));
+    assert!(matches!(
+      state.answer_peer(recipient, first.id, 1, answer(Some(other_task))),
+      Err(ProjectError::Invalid(_))
+    ));
+    assert!(matches!(
+      state.answer_peer(recipient, first.id, 1, answer(Some(Uuid::new_v4()))),
+      Err(ProjectError::Invalid(_))
+    ));
+    assert!(matches!(
+      state.cancel_peer(sender, next.id, 0),
+      Err(ProjectError::Conflict(_))
+    ));
+    let answered = state
+      .answer_peer(recipient, first.id, 1, answer(Some(same_task)))
+      .unwrap();
+    assert_eq!(answered.revision, 2);
+    assert_eq!(
+      answered.state,
+      PeerState::Answered {
+        result: PeerResult {
+          summary: "Verified the requested claim.".into(),
+          shared_job: Some(same_task),
+        }
+      }
+    );
+    assert_eq!(state.peer_request(sender, first.id).unwrap(), Some(answered));
+    assert!(matches!(
+      state.answer_peer(recipient, first.id, 1, answer(None)),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert!(matches!(
+      state.cancel_peer(sender, first.id, 2),
+      Err(ProjectError::Conflict(_))
+    ));
+    let withdrawn = state.cancel_peer(sender, next.id, 1).unwrap();
+    assert_eq!(withdrawn.state, PeerState::Cancelled);
+    assert!(matches!(
+      state.answer_peer(recipient, next.id, 2, answer(None)),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert_eq!(state.peer_pending(recipient).unwrap(), PeerPending::default());
+    Ok(())
+  }
+
+  #[test]
+  fn peer_messages_reject_unbounded_notes_and_unknown_payload_fields() -> Result<()> {
+    let Team {
+      mut state,
+      sender,
+      recipient,
+      ..
+    } = team()?;
+    for bad in [
+      PeerRequestInput {
+        recipient: sender,
+        ..input(recipient)
+      },
+      input(Uuid::new_v4()),
+      PeerRequestInput {
+        task: "missing".into(),
+        ..input(recipient)
+      },
+      PeerRequestInput {
+        note: "x".repeat(MAX_PEER_TEXT_BYTES + 1),
+        ..input(recipient)
+      },
+      PeerRequestInput {
+        note: "contains\u{1b}control".into(),
+        ..input(recipient)
+      },
+    ] {
+      assert!(matches!(state.request_peer(sender, bad), Err(ProjectError::Invalid(_))));
+    }
+    let request = state.request_peer(sender, input(recipient)).unwrap();
+    assert!(matches!(
+      state.answer_peer(
+        recipient,
+        request.id,
+        1,
+        PeerResponseInput {
+          outcome: PeerOutcome::Declined,
+          summary: " ".into(),
+          shared_job: None,
+        }
+      ),
+      Err(ProjectError::Invalid(_))
+    ));
+    let refused = state
+      .answer_peer(
+        recipient,
+        request.id,
+        1,
+        PeerResponseInput {
+          outcome: PeerOutcome::Declined,
+          summary: "I am unavailable today.".into(),
+          shared_job: None,
+        },
+      )
+      .unwrap();
+    assert!(matches!(refused.state, PeerState::Declined { .. }));
+    let response_with_locator = serde_json::json!({
+      "outcome": "answered", "summary": "The fixture succeeded", "session_key": "private locator"
+    });
+    assert!(serde_json::from_value::<PeerResponseInput>(response_with_locator).is_err());
+    Ok(())
+  }
+}
