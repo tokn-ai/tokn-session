@@ -6,7 +6,9 @@ pub mod review;
 #[cfg(windows)]
 mod windows;
 
-pub use client::{DaemonClient, HostedClient, discover, discover_in, ensure, ensure_with_executable, stop};
+pub use client::{
+  DaemonClient, HostedClient, configure_background_process, discover, discover_in, ensure, ensure_with_executable, stop,
+};
 pub use events::{DaemonEvent, DaemonEvents};
 pub use tokn_session_relay::stdio::run_if_requested as run_relay_child_if_requested;
 

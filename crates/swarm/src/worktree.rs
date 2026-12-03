@@ -29,6 +29,10 @@ impl WorktreeTarget {
       && self.base_ref == other.base_ref
       && self.base_head == other.base_head
   }
+
+  pub(crate) fn matches_base(&self, base: &str) -> Result<bool> {
+    Ok(base_candidates(base)?.contains(&self.base_ref))
+  }
 }
 
 pub(crate) fn inspect(directory: &Path, base: &str) -> Result<WorktreeTarget> {

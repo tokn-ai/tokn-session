@@ -1,8 +1,13 @@
 mod cli;
 mod coordinator;
+mod jobs;
+mod local_job;
+mod publisher;
 mod transport;
 
 pub(crate) use cli::ProjectArgs;
+use jobs::StoredJob;
+pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -18,6 +23,7 @@ use uuid::Uuid;
 use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024;
+const STATE_VERSION: u32 = 2;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -91,6 +97,22 @@ enum Command {
     expected_revision: u64,
     change: Change,
   },
+  AdmitJob {
+    id: Uuid,
+    runner_id: Uuid,
+    task: String,
+    expected_revision: u64,
+    provider: String,
+    target: SharedTarget,
+  },
+  ObserveJob {
+    id: Uuid,
+    expected_revision: u64,
+    observation: JobObservation,
+  },
+  Job {
+    id: Uuid,
+  },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -119,6 +141,8 @@ enum Change {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 enum Reply {
   Snapshot(ProjectSnapshot),
+  Job(Option<JobAdmission>),
+  Observed { revision: u64, task_closed: bool },
   Updated,
 }
 
@@ -126,9 +150,11 @@ enum Reply {
 struct ProjectSnapshot {
   project_id: Uuid,
   revision: u64,
+  board_revision: u64,
   brief: String,
   members: Vec<MemberView>,
   tasks: Vec<Task>,
+  jobs: Vec<SharedJob>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -170,9 +196,13 @@ struct State {
   project_id: Uuid,
   owner: Uuid,
   revision: u64,
+  #[serde(default)]
+  board_revision: Option<u64>,
   brief: String,
   members: BTreeMap<Uuid, Member>,
   tasks: BTreeMap<String, Task>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  jobs: BTreeMap<Uuid, StoredJob>,
 }
 
 #[derive(Clone)]
@@ -197,6 +227,9 @@ impl Store {
     anyhow::ensure!(tasks.len() <= MAX_TASKS, "Project has too many tasks to import");
     update_private_json(&self.path, MAX_PROJECT_BYTES, |existing: Option<State>| {
       if let Some(state) = existing {
+        if !state.supported() {
+          return Err("Unsupported live project state version".into());
+        }
         if state.owner == credential.member_id
           && state
             .authenticate(Some(credential))
@@ -207,10 +240,11 @@ impl Store {
         return Err("This live project already has a different owner profile".into());
       }
       Ok(State {
-        version: 1,
+        version: STATE_VERSION,
         project_id: credential.project_id,
         owner: credential.member_id,
         revision: 1,
+        board_revision: Some(1),
         brief,
         members: BTreeMap::from([(
           credential.member_id,
@@ -223,6 +257,7 @@ impl Store {
           },
         )]),
         tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
+        jobs: BTreeMap::new(),
       })
     })
     .map_err(anyhow::Error::msg)?;
@@ -233,34 +268,55 @@ impl Store {
     let state: State = read_private_json(&self.path, MAX_PROJECT_BYTES)
       .map_err(anyhow::Error::msg)?
       .context("Initialize the live project before serving it")?;
-    anyhow::ensure!(state.version == 1, "Unsupported live project state version");
+    anyhow::ensure!(state.supported(), "Unsupported live project state version");
     Ok(state)
   }
 
   fn command(&self, credential: Option<&Credential>, command: Command) -> ProjectResult<Reply> {
-    if matches!(command, Command::Snapshot) {
-      let state = self.read().map_err(ProjectError::Internal)?;
-      state.authenticate(credential)?;
-      return Ok(Reply::Snapshot(state.snapshot()));
+    match command {
+      Command::Snapshot => {
+        let state = self.read().map_err(ProjectError::Internal)?;
+        state.authenticate(credential)?;
+        return Ok(Reply::Snapshot(state.snapshot()));
+      }
+      Command::Job { id } => {
+        let state = self.read().map_err(ProjectError::Internal)?;
+        let credential = credential.ok_or(ProjectError::Unauthorized)?;
+        state.authenticate(Some(credential))?;
+        return state.job(id, credential.member_id).map(Reply::Job);
+      }
+      _ => {}
     }
     let _guard = self
       .mutations
       .lock()
       .map_err(|_| ProjectError::Internal(anyhow!("Project mutation lock is poisoned")))?;
     let mut rejection = None;
+    let mut reply = Reply::Updated;
+    let mut watch_changed = false;
     update_private_json(&self.path, MAX_PROJECT_BYTES, |existing: Option<State>| {
       let mut state = existing
-        .filter(|state| state.version == 1)
+        .filter(State::supported)
         .ok_or("Unknown or uninitialized live project")?;
-      if let Err(error) = state.mutate(credential, command) {
-        rejection = Some(error);
-        return Err("Project operation rejected".into());
+      let revision = state.revision;
+      match state.mutate(credential, command) {
+        Ok(result) => {
+          reply = result;
+          watch_changed = state.revision != revision;
+          state.version = STATE_VERSION;
+          Ok(state)
+        }
+        Err(error) => {
+          rejection = Some(error);
+          Err("Project operation rejected".into())
+        }
       }
-      Ok(state)
     })
     .map_err(|error| rejection.unwrap_or_else(|| ProjectError::Internal(anyhow!(error))))?;
-    self.changes.send_modify(|_| {});
-    Ok(Reply::Updated)
+    if watch_changed {
+      self.changes.send_modify(|_| {});
+    }
+    Ok(reply)
   }
 
   fn subscribe(&self) -> watch::Receiver<()> {
@@ -269,6 +325,10 @@ impl Store {
 }
 
 impl State {
+  fn supported(&self) -> bool {
+    matches!(self.version, 1 | STATE_VERSION)
+  }
+
   fn authenticate(&self, credential: Option<&Credential>) -> ProjectResult<&Member> {
     let credential = credential
       .filter(|credential| credential.project_id == self.project_id && credential.valid())
@@ -287,6 +347,7 @@ impl State {
     ProjectSnapshot {
       project_id: self.project_id,
       revision: self.revision,
+      board_revision: self.board_revision(),
       brief: self.brief,
       members: self
         .members
@@ -299,19 +360,23 @@ impl State {
         })
         .collect(),
       tasks: self.tasks.into_values().collect(),
+      jobs: self.jobs.into_values().map(|job| job.admission.job).collect(),
     }
   }
 
-  fn mutate(&mut self, credential: Option<&Credential>, command: Command) -> ProjectResult<()> {
+  fn mutate(&mut self, credential: Option<&Credential>, command: Command) -> ProjectResult<Reply> {
     if let Command::Join {
       invitation,
       credential: joining,
     } = command
     {
-      return self.join(&invitation, &joining);
+      self.join(&invitation, &joining)?;
+      return Ok(Reply::Updated);
     }
-    let actor = self.authenticate(credential)?.name.clone();
-    let owner = credential.is_some_and(|credential| credential.member_id == self.owner);
+    let credential = credential.ok_or(ProjectError::Unauthorized)?;
+    let actor = self.authenticate(Some(credential))?.name.clone();
+    let member = credential.member_id;
+    let owner = member == self.owner;
     match command {
       Command::Invite { name, invitation } if owner => self.invite(name, &invitation),
       Command::Revoke { name } if owner => self.revoke(&name),
@@ -319,8 +384,40 @@ impl State {
         expected_revision,
         change,
       } => self.change(expected_revision, &actor, owner, change),
+      Command::AdmitJob {
+        id,
+        runner_id,
+        task,
+        expected_revision,
+        provider,
+        target,
+      } => {
+        return self
+          .admit_job(
+            member,
+            &actor,
+            jobs::Admit {
+              id,
+              runner_id,
+              task,
+              expected_revision,
+              provider,
+              target,
+            },
+          )
+          .map(|admission| Reply::Job(Some(admission)));
+      }
+      Command::ObserveJob {
+        id,
+        expected_revision,
+        observation,
+      } => {
+        let (revision, task_closed) = self.observe_job(member, id, expected_revision, observation)?;
+        return Ok(Reply::Observed { revision, task_closed });
+      }
       _ => Err(ProjectError::Forbidden),
-    }
+    }?;
+    Ok(Reply::Updated)
   }
 
   fn invite(&mut self, name: String, invitation: &Credential) -> ProjectResult<()> {
@@ -439,11 +536,7 @@ impl State {
   }
 
   fn change(&mut self, expected_revision: u64, actor: &str, owner: bool, change: Change) -> ProjectResult<()> {
-    if self.revision != expected_revision {
-      return Err(ProjectError::Conflict(
-        "Project changed. Read the current revision and retry".into(),
-      ));
-    }
+    self.check_board_revision(expected_revision)?;
     match change {
       Change::Add { task, assignee, prompt } => {
         if self.tasks.contains_key(&task) || self.tasks.len() >= MAX_TASKS {
@@ -495,6 +588,25 @@ impl State {
   }
 
   fn advance(&mut self) {
+    self.board_revision = Some(self.board_revision() + 1);
+    self.revision += 1;
+  }
+
+  fn board_revision(&self) -> u64 {
+    self.board_revision.unwrap_or(self.revision)
+  }
+
+  fn check_board_revision(&self, expected_revision: u64) -> ProjectResult<()> {
+    if self.board_revision() == expected_revision {
+      return Ok(());
+    }
+    Err(ProjectError::Conflict(
+      "Project board changed. Read the current board revision and retry".into(),
+    ))
+  }
+
+  fn advance_job(&mut self) {
+    self.board_revision.get_or_insert(self.revision);
     self.revision += 1;
   }
 }

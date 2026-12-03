@@ -52,10 +52,11 @@ tokn-swarm project --profile ~/.tokn/swarm/profiles/river watch
 ```
 
 Each client identifies itself with its profile. Watch shows the current shared
-brief, members, tasks and handoffs, then any newer project snapshot. Save its
-revision and use `watch --after <revision>` to reconnect. A task edit can take
-`--at <revision>` to require the revision the teammate inspected. Add `--json`
-to stream one project snapshot per line.
+brief, members, tasks, handoffs, and jobs, then any newer project snapshot. Save
+its `revision` and use `watch --after <revision>` to reconnect. Use
+`--at <board_revision>` to edit or dispatch from the board the teammate
+inspected. Worker updates advance the watch cursor independently. Add `--json`
+to stream one snapshot per line.
 
 ```sh
 tokn-swarm project --profile ~/.tokn/swarm/profiles/alex add review-ci --assignee river --prompt 'Review the CI evidence.'
@@ -66,9 +67,8 @@ tokn-swarm project --profile ~/.tokn/swarm/profiles/alex revoke river
 The host binds only to IPv4 loopback. All clients on a nondefault port must
 use the same `project --port <port>`. Profiles pin this host's certificate
 and stay usable when the service restarts with the same project state. Revocation
-also ends the member's live watches. Project credentials grant the shared board
-actions above. The job controls and PR inspection below still run on the
-operator's machine using local Tokn and GitHub authorization.
+also ends the member's live watches. Native controls use the worker client's
+local Tokn authorization.
 
 ### Open a private coordinator conversation
 
@@ -90,7 +90,39 @@ project host is offline. Use the native ID from `coordinator status` to open
 its transcript with the local `tokn-session show` or Viewer. Share any selected
 findings through the project task and handoff commands.
 
-### Dispatch through the Tokn daemon
+### Dispatch from the live project
+
+The assigned teammate previews an existing checkout and starts a worker on
+their own machine. The shared job holds the Git branch, base, and commit of
+that launch. The local receipt binds it to one native session and worktree.
+
+```sh
+tokn-swarm target --cwd ../export-examples --base origin/dev
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex dispatch examples \
+  --source pi --cwd ../export-examples --base origin/dev
+```
+
+Copy the job ID from dispatch or project status. A teammate can inspect it
+with `project job JOB_ID` or follow updates with `project watch`. The worker
+client publishes its native status, checkout commit and dirty state, and an
+indicator when the agent needs input. The observer keeps running after the
+dispatch command exits and resumes publication when the project host
+reconnects. Use `project observe JOB_ID` on the worker client if its observer
+needs to be restarted.
+
+Use `project job JOB_ID --local --json` on the launching client to inspect
+private details and native interaction IDs. That same client can use
+`project send JOB_ID --prompt ...`, `project stop JOB_ID`, or
+`project answer JOB_ID`. Answer uses the same JSON format described below.
+
+Retry dispatch with the same job ID to recover its original task and target,
+including after a handoff or a commit created by the worker. Without
+`--request-id`, the first job for that task has a stable ID on this runner.
+Pass a fresh UUID when deliberately starting a new job. Profiles authorize
+access to the shared board. A job's local binding belongs to its launching
+runner, and the public job contains typed observations only.
+
+### Dispatch from a Git board checkout
 
 Preview the Git checkout before dispatching a task. Use an existing checkout
 with a commit and a local or remote-tracking base branch. The preview shows the

@@ -271,24 +271,7 @@ fn spawn_daemon(paths: &SessionPaths, launcher: Option<&Path>) -> Result<tokio::
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
-  #[cfg(unix)]
-  {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: setsid is async-signal-safe and takes no Rust-owned arguments.
-    unsafe {
-      command.pre_exec(|| {
-        if libc::setsid() == -1 {
-          return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-      });
-    }
-  }
-  #[cfg(windows)]
-  {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(crate::windows::background_flags()?);
-  }
+  configure_background_process(&mut command)?;
   let mut child = command
     .spawn()
     .map_err(|error| format!("Could not launch the Tokn daemon: {error}"))?;
@@ -299,6 +282,29 @@ fn spawn_daemon(paths: &SessionPaths, launcher: Option<&Path>) -> Result<tokio::
     let _ = signal.send(());
   });
   Ok(exited)
+}
+
+/// Configure a local process to survive its launching terminal.
+pub fn configure_background_process(_command: &mut Command) -> Result<(), String> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe and takes no Rust-owned arguments.
+    unsafe {
+      _command.pre_exec(|| {
+        if libc::setsid() == -1 {
+          return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+      });
+    }
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    _command.creation_flags(crate::windows::background_flags()?);
+  }
+  Ok(())
 }
 
 pub async fn stop() -> Result<(), String> {

@@ -5,7 +5,7 @@ use std::{
   time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
   Json, Router,
   extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
@@ -483,6 +483,20 @@ mod tests {
   }
 }
 
+#[derive(Debug)]
+pub(super) struct ProjectHttpError {
+  pub(super) status: reqwest::StatusCode,
+  message: String,
+}
+
+impl std::fmt::Display for ProjectHttpError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
+impl std::error::Error for ProjectHttpError {}
+
 pub(crate) struct Client {
   base: String,
   http: reqwest::Client,
@@ -569,10 +583,11 @@ impl Client {
       body.extend_from_slice(&bytes);
     }
     if !status.is_success() {
-      match serde_json::from_slice::<Failure>(&body) {
-        Ok(body) if status.is_client_error() => bail!("{}", body.error),
-        _ => bail!("Local project service rejected the request ({status})"),
-      }
+      let message = match serde_json::from_slice::<Failure>(&body) {
+        Ok(body) if status.is_client_error() => body.error,
+        _ => format!("Local project service rejected the request ({status})"),
+      };
+      return Err(ProjectHttpError { status, message }.into());
     }
     serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("Invalid response from the local project service"))
   }
