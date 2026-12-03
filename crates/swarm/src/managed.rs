@@ -142,6 +142,7 @@ impl Managed {
     source: &str,
     target: &WorktreeTarget,
     prompt: &str,
+    check: impl FnOnce(&WorktreeTarget) -> Result<()>,
   ) -> Result<Receipt> {
     self
       .create_in(request_id, source, &target.worktree, prompt, None, || {
@@ -150,7 +151,7 @@ impl Managed {
           target.same_anchors(&current),
           "The checkout or base changed before dispatch; preview the target again"
         );
-        Ok(())
+        check(&current)
       })
       .await
   }

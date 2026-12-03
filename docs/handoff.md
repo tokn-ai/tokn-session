@@ -24,7 +24,10 @@ Each teammate can start and continue a private coordinator through their
 client's Tokn daemon. The shared project provides the first brief and the
 native session stays with the client. Full managed snapshots, including
 pending dialog input, are delivered on the native event stream. Project
-assignees can admit an exact Git target and launch it on their local daemon.
+assignees can preview a direct dispatch with its private checkout and shared
+board revision. The proposed request ID and target fingerprint pin launch to
+that preview. A recorded native launch can be recovered with the same request
+after the checkout or assignment changes.
 The detached observer shares worker, attention and checkout states across
 client and project-host reconnects. The native receipt, transcript and full
 worktree path live with the launching runner. Board edits have a separate

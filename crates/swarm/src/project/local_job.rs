@@ -5,15 +5,20 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::dispatch::{self, Submission};
 use crate::managed::{FirstInputState, Managed, Receipt, SessionStatus};
 use crate::runs::{Run, Runs, absolute_destination};
 use crate::worktree::{self, WorktreeTarget};
+use crate::{print_json, print_line, target_text};
 
 use super::transport::Client;
 use super::{Command, Credential, JobAdmission, ProjectSnapshot, Reply, SharedJob, SharedTarget};
+
+#[cfg(test)]
+mod preview_tests;
 
 #[derive(Args)]
 pub(super) struct DispatchArgs {
@@ -37,6 +42,101 @@ pub(super) struct DispatchArgs {
   /// Start or recover a distinct job. The default keys the first job to this task and runner.
   #[arg(long)]
   request_id: Option<Uuid>,
+  /// Inspect a new launch without admitting a job or starting a worker.
+  #[arg(long)]
+  pub(super) preview: bool,
+  /// Require the target fingerprint from --preview with its --at and --request-id.
+  #[arg(long, requires_all = ["at", "request_id"], conflicts_with = "preview")]
+  expect_target: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DispatchPreview<'a> {
+  task: &'a str,
+  assignee: &'a str,
+  provider: &'a str,
+  board_revision: u64,
+  repository: Option<&'a str>,
+  target: &'a WorktreeTarget,
+  request_id: Uuid,
+  target_fingerprint: String,
+}
+
+impl DispatchArgs {
+  pub(super) async fn show_preview(&self, client: &Client, credential: &Credential, json: bool) -> Result<()> {
+    let snapshot = super::cli::snapshot(client, credential).await?;
+    let task = assigned_task(&snapshot, credential, &self.task)?;
+    let board_revision = snapshot.board_revision;
+    ensure!(
+      self.at.is_none_or(|revision| revision == board_revision),
+      "Project board changed since preview"
+    );
+    let target = worktree::inspect(&self.cwd, &self.base)?;
+    self.verify_expected_head(&target)?;
+    let repository = repository(&target, self.remote.as_deref())?;
+    let request_id = self.request_id.unwrap_or_else(Uuid::new_v4);
+    ensure!(!request_id.is_nil(), "A dispatch request ID cannot be nil");
+    let preview = DispatchPreview {
+      task: &task.id,
+      assignee: &task.assignee,
+      provider: &self.source,
+      board_revision,
+      repository: repository.as_deref(),
+      target: &target,
+      request_id,
+      target_fingerprint: self.fingerprint(credential, board_revision, request_id, &target, repository.as_deref())?,
+    };
+    if json {
+      return print_json(&preview);
+    }
+    print_line(format_args!(
+      "Task {}  assignee {}  provider {}",
+      preview.task, preview.assignee, preview.provider
+    ))?;
+    if let Some(repository) = preview.repository {
+      print_line(format_args!("Shared repository  {repository}"))?;
+    }
+    print_line(format_args!("{}", target_text(&target)))?;
+    print_line(format_args!(
+      "Repeat without --preview and add --request-id {} --at {} --expect-target {}",
+      preview.request_id, preview.board_revision, preview.target_fingerprint
+    ))
+  }
+
+  fn verify_expected_head(&self, target: &WorktreeTarget) -> Result<()> {
+    ensure!(
+      self
+        .expect_head
+        .as_ref()
+        .is_none_or(|expected| *expected == target.head),
+      "This dispatch target does not match the expected checkout commit"
+    );
+    Ok(())
+  }
+
+  fn fingerprint(
+    &self,
+    credential: &Credential,
+    board_revision: u64,
+    request_id: Uuid,
+    target: &WorktreeTarget,
+    repository: Option<&str>,
+  ) -> Result<String> {
+    let intent = serde_json::to_vec(&(
+      credential.project_id,
+      credential.member_id,
+      &self.task,
+      &self.source,
+      board_revision,
+      request_id,
+      self.remote.as_deref().unwrap_or("origin"),
+      repository,
+      target,
+    ))?;
+    let mut hasher = blake3::Hasher::new_derive_key("tokn swarm project dispatch preview v1");
+    hasher.update(&intent);
+    Ok(hasher.finalize().to_hex().to_string())
+  }
 }
 
 pub(super) struct LocalJobs<'a> {
@@ -94,6 +194,8 @@ impl<'a> LocalJobs<'a> {
       at: Some(grant.revision),
       remote: grant.remote.map(str::to_owned),
       request_id: Some(grant.id),
+      preview: false,
+      expect_target: None,
     };
     self.dispatch_with_grant(args, Some(grant), true, start_observer).await
   }
@@ -127,13 +229,7 @@ impl<'a> LocalJobs<'a> {
       (None, Some(grant)) => grant.target.clone(),
       (None, None) => worktree::inspect(&args.cwd, &args.base)?,
     };
-    ensure!(
-      args
-        .expect_head
-        .as_ref()
-        .is_none_or(|expected| *expected == target.head),
-      "This dispatch target does not match the expected checkout commit"
-    );
+    args.verify_expected_head(&target)?;
     let shared = match (&known, &grant) {
       (_, Some(grant)) => {
         ensure!(
@@ -145,33 +241,32 @@ impl<'a> LocalJobs<'a> {
       (Some(admission), None) => shared_target(&target, admission.job.target.repository.clone()),
       (None, None) => shared_target(&target, repository(&target, args.remote.as_deref())?),
     };
-    let recovered = if let (Some(grant), Some(admission), Some(run)) = (&grant, &known, &saved) {
+    let pinned_revision = if let Some(expected) = &args.expect_target {
+      let revision = args.at.context("A pinned dispatch needs its preview board revision")?;
+      ensure!(
+        args.request_id == Some(id)
+          && args.fingerprint(self.credential, revision, id, &target, shared.repository.as_deref())? == *expected,
+        "The dispatch target no longer matches this preview; inspect the current target again"
+      );
+      Some(revision)
+    } else {
+      None
+    };
+    let recovered = if (grant.is_some() || pinned_revision.is_some())
+      && let (Some(admission), Some(run)) = (&known, &saved)
+    {
       ensure!(
         admission.job.target == shared,
-        "The admitted worker does not match its authorized checkout"
+        "The admitted worker does not match the approved dispatch target"
       );
       self.verify_runner(admission, runner)?;
-      let binding = run
-        .managed
-        .as_ref()
-        .context("Local worker has no daemon request binding")?;
-      let accepted = if binding.receipt.is_some() {
-        true
-      } else if let Some(daemon) = Managed::existing().await? {
-        dispatch::current_receipt(&daemon, binding).await?.is_some()
-      } else {
-        false
-      };
-      if !accepted {
-        grant.verify_current()?;
-      }
-      accepted
+      has_dispatch_receipt(run).await?
     } else {
-      if let Some(grant) = &grant {
-        grant.verify_current()?;
-      }
       false
     };
+    if !recovered && let Some(grant) = &grant {
+      grant.verify_current()?;
+    }
     if !json {
       writeln!(
         io::stderr().lock(),
@@ -193,6 +288,19 @@ impl<'a> LocalJobs<'a> {
           revision == snapshot.board_revision,
           "Project board changed since preview"
         );
+        if pinned_revision.is_some() {
+          let current = worktree::inspect(&args.cwd, &args.base)?;
+          ensure!(
+            current.same_anchors(&target),
+            "The checkout or base changed since preview; inspect the current target again"
+          );
+          verify_preview_checkout(
+            &current,
+            target.dirty,
+            args.remote.as_deref(),
+            shared.repository.as_deref(),
+          )?;
+        }
         let prompt = crate::compose_prompt(&snapshot.brief, task, None)?;
         // Persist the exact local checkout and daemon request ID before the host admits it.
         dispatch::prepare(
@@ -246,6 +354,14 @@ impl<'a> LocalJobs<'a> {
       grant.verify_current()?;
       (grant.record_attempt)()?;
     }
+    if !recovered && let Some(revision) = pinned_revision {
+      let snapshot = super::cli::snapshot(self.client, self.credential).await?;
+      assigned_task(&snapshot, self.credential, &args.task)?;
+      ensure!(
+        snapshot.board_revision == revision,
+        "Project board changed since preview"
+      );
+    }
     // Start observation before invoking the daemon so a lost launch response remains observable.
     if let Err(error) = start_observer(id) {
       writeln!(
@@ -257,7 +373,15 @@ impl<'a> LocalJobs<'a> {
     if recovered {
       return Ok(admission.job);
     }
-    dispatch::submit(self.executable, &history, submission).await?;
+    if pinned_revision.is_some() {
+      let dirty = submission.target.dirty;
+      dispatch::submit_checked(self.executable, &history, submission, |current| {
+        verify_preview_checkout(current, dirty, args.remote.as_deref(), shared.repository.as_deref())
+      })
+      .await?;
+    } else {
+      dispatch::submit(self.executable, &history, submission).await?;
+    }
     Ok(admission.job)
   }
 
@@ -361,6 +485,34 @@ fn reclaimable(receipt: &Receipt, task_closed: bool, running: Option<bool>) -> b
     SessionStatus::Idle => task_closed && running == Some(false),
     SessionStatus::Starting | SessionStatus::Running | SessionStatus::Stopping => false,
   }
+}
+
+async fn has_dispatch_receipt(run: &Run) -> Result<bool> {
+  let binding = run
+    .managed
+    .as_ref()
+    .context("Local worker has no daemon request binding")?;
+  if binding.receipt.is_some() {
+    return Ok(true);
+  }
+  let Some(daemon) = Managed::existing().await? else {
+    return Ok(false);
+  };
+  Ok(dispatch::current_receipt(&daemon, binding).await?.is_some())
+}
+
+fn verify_preview_checkout(
+  current: &WorktreeTarget,
+  dirty: bool,
+  remote: Option<&str>,
+  expected_repository: Option<&str>,
+) -> Result<()> {
+  ensure!(current.dirty == dirty, "Worktree cleanliness changed since preview");
+  ensure!(
+    repository(current, remote)?.as_deref() == expected_repository,
+    "The repository changed since preview"
+  );
+  Ok(())
 }
 
 impl DispatchGrant<'_> {
