@@ -1,6 +1,9 @@
 mod board;
+mod dispatch;
+mod managed;
 mod runs;
 mod worker;
+mod worktree;
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -10,8 +13,10 @@ use std::thread;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::board::{Board, Task, validate_slug};
+use crate::dispatch::{Observation, Submission};
 use crate::runs::{Outcome, Run, Runs, TaskRuns};
 use crate::worker::Worker;
 
@@ -19,7 +24,7 @@ const MAX_JOBS: usize = 8;
 const MAX_PROMPT_BYTES: usize = 96 * 1024;
 
 #[derive(Parser)]
-#[command(version, about = "Experimental Git-shareable task board for local Grok sessions")]
+#[command(version, about = "Experimental task board and local agent dispatch")]
 struct Cli {
   #[arg(long, global = true, default_value = ".swarm")]
   workspace: PathBuf,
@@ -73,6 +78,39 @@ enum Command {
   },
   /// Show the shared task board.
   Status,
+  /// Preview the repository, checkout, and base before dispatching a worker.
+  Target {
+    #[arg(long)]
+    cwd: PathBuf,
+    #[arg(long)]
+    base: String,
+  },
+  /// Dispatch a task through the local Tokn daemon.
+  Dispatch {
+    task: String,
+    #[arg(long = "as")]
+    actor: String,
+    #[arg(long, value_parser = ["pi", "opencode", "grok", "codex", "zcode", "qoder", "dsh"])]
+    source: String,
+    #[arg(long)]
+    cwd: PathBuf,
+    #[arg(long)]
+    base: String,
+    /// Require the worktree to still be at the inspected commit.
+    #[arg(long)]
+    expect_head: Option<String>,
+    /// Create or replay a particular dispatch. The default reuses the task's latest managed request.
+    #[arg(long)]
+    request_id: Option<Uuid>,
+  },
+  /// Reconnect to a dispatched job and inspect its receipt, session, and current worktree.
+  Job {
+    task: String,
+    #[arg(long = "as")]
+    actor: String,
+    #[arg(long)]
+    request_id: Option<Uuid>,
+  },
   /// Start a new Grok session for each selected task, in parallel.
   Run {
     #[arg(long = "as")]
@@ -114,7 +152,8 @@ fn parse_job(value: &str) -> Result<Job, String> {
   })
 }
 
-fn main() -> Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
   let Cli {
     workspace,
     state_dir,
@@ -129,6 +168,14 @@ fn main() -> Result<()> {
       print_json(&board.project_id())
     } else {
       print_line(format_args!("Initialized {}", workspace.display()))
+    };
+  }
+  if let Command::Target { cwd, base } = command {
+    let target = worktree::inspect(&cwd, &base)?;
+    return if json {
+      print_json(&target)
+    } else {
+      print_line(format_args!("{}", target_text(&target)))
     };
   }
 
@@ -149,7 +196,7 @@ fn main() -> Result<()> {
   };
 
   match command {
-    Command::Init { .. } => unreachable!(),
+    Command::Init { .. } | Command::Target { .. } => unreachable!(),
     Command::Add { task, assignee, prompt } => print_task(&board.add_task(&task, &assignee, &prompt)?, json),
     Command::Handoff { task, actor, to, note } => print_task(&board.handoff(&task, &actor, &to, &note)?, json),
     Command::Complete { task, actor, note } => print_task(&board.complete(&task, &actor, &note)?, json),
@@ -168,6 +215,61 @@ fn main() -> Result<()> {
       }
     }
     Command::Runs { actor } => print_runs(&local_runs(&actor)?.list()?, json),
+    Command::Dispatch {
+      task,
+      actor,
+      source,
+      cwd,
+      base,
+      expect_head,
+      request_id,
+    } => {
+      let target = worktree::inspect(&cwd, &base)?;
+      ensure!(
+        expect_head.is_none_or(|expected| expected == target.head),
+        "worktree HEAD changed since preview"
+      );
+      let runs = local_runs(&actor)?;
+      let history = runs.lock(&task)?;
+      let task = assigned_task(&board, &task, &actor)?;
+      let prompt = compose_prompt(&board.brief()?, &task, None)?;
+      let request_id = match request_id {
+        Some(id) => id,
+        None => runs
+          .managed(&task.id, None)?
+          .and_then(|run| run.managed.map(|managed| managed.request_id))
+          .unwrap_or_else(Uuid::new_v4),
+      };
+      if !json {
+        writeln!(
+          io::stderr().lock(),
+          "Task {}  {}  request {request_id}\n{}",
+          task.id,
+          source,
+          target_text(&target)
+        )?;
+      }
+      let submission = Submission {
+        task: &task.id,
+        request_id,
+        provider: &source,
+        target,
+        prompt: &prompt,
+      };
+      let run = dispatch::submit(&worker.tokn_session, &history, submission).await?;
+      print_runs(std::slice::from_ref(&run), json)
+    }
+    Command::Job {
+      task,
+      actor,
+      request_id,
+    } => {
+      let record = local_runs(&actor)?
+        .managed(&task, request_id)?
+        .context("no locally recorded managed dispatch for this task")?;
+      let job = dispatch::observe(&worker.tokn_session, record).await?;
+      print_job(&job, json)
+    }
     Command::Run { actor, jobs } => {
       let runs = local_runs(&actor)?;
       let outcomes = run_batch(&board, &runs, &worker, &actor, jobs)?;
@@ -186,7 +288,7 @@ fn main() -> Result<()> {
       let task = assigned_task(&board, &task, &actor)?;
       let previous = history
         .latest()?
-        .filter(|record| record.outcome == Outcome::Completed)
+        .filter(|record| record.outcome == Outcome::Completed && record.managed.is_none())
         .context("the latest local attempt must be completed to continue")?;
       let session = previous
         .session_id
@@ -373,11 +475,68 @@ fn print_runs(runs: &[Run], json: bool) -> Result<()> {
       "{} #{}  {:?}  {}",
       run.task_id, run.attempt, run.outcome, session
     ))?;
+    if let Some(binding) = &run.managed {
+      print_line(format_args!("  {}  request {}", binding.provider, binding.request_id))?;
+      if let Some(receipt) = &binding.receipt {
+        print_line(format_args!("  Daemon receipt {:?}", receipt.status))?;
+      }
+    }
     if let Some(detail) = run.response.as_deref().or(run.error.as_deref()) {
       print_line(format_args!("{}", terminal_text(detail)))?;
     }
   }
   Ok(())
+}
+
+fn print_job(job: &Observation, json: bool) -> Result<()> {
+  if json {
+    return print_json(job);
+  }
+  print_runs(std::slice::from_ref(&job.run), false)?;
+  if let Some(receipt) = &job.receipt {
+    print_line(format_args!(
+      "Daemon now  {:?}  native ID {}",
+      receipt.status,
+      receipt.session_id.as_deref().unwrap_or("pending")
+    ))?;
+    if let Some(detail) = receipt.last_turn_error.as_ref().or(receipt.message.as_ref()) {
+      print_line(format_args!("{}", terminal_text(detail)))?;
+    }
+  } else if let Some(error) = &job.daemon_error {
+    print_line(format_args!("Daemon observation unavailable  {}", terminal_text(error)))?;
+  } else {
+    print_line(format_args!("Daemon has no receipt for this request"))?;
+  }
+  if let Some(live) = &job.live {
+    print_line(format_args!("Session control  {}", terminal_text(&live.message)))?;
+  } else if let Some(error) = &job.live_error {
+    print_line(format_args!("Session control unavailable  {}", terminal_text(error)))?;
+  }
+  if let Some(target) = &job.worktree {
+    print_line(format_args!("{}", target_text(target)))?;
+  } else if let Some(error) = &job.worktree_error {
+    print_line(format_args!(
+      "Worktree observation unavailable  {}",
+      terminal_text(error)
+    ))?;
+    if let Some(binding) = &job.run.managed {
+      print_line(format_args!("Saved dispatch target\n{}", target_text(&binding.target)))?;
+    }
+  }
+  Ok(())
+}
+
+fn target_text(target: &worktree::WorktreeTarget) -> String {
+  terminal_text(&format!(
+    "Repository  {}\nWorktree    {}\nCheckout    {}  {}  {}\nBase        {}  {}",
+    target.git_common_dir.display(),
+    target.worktree.display(),
+    target.branch.as_deref().unwrap_or("detached"),
+    target.head,
+    if target.dirty { "dirty" } else { "clean" },
+    target.base_ref,
+    target.base_head,
+  ))
 }
 
 fn terminal_text(text: &str) -> String {

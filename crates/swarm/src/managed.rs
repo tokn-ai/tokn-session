@@ -1,0 +1,240 @@
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokn_session_daemon::DaemonClient;
+use uuid::Uuid;
+
+use crate::worktree::{self, WorktreeTarget};
+
+pub(crate) struct Managed(DaemonClient);
+
+/// The local daemon's creation receipt, excluding the embedded history summary.
+/// The session ID may be reserved before creation. Only a session key identifies
+/// history that the daemon has verified.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Receipt {
+  pub(crate) revision: u64,
+  pub(crate) request_id: Uuid,
+  pub(crate) project_id: String,
+  pub(crate) provider: String,
+  pub(crate) status: SessionStatus,
+  pub(crate) session_id: Option<String>,
+  pub(crate) session_key: Option<String>,
+  pub(crate) creation_phase: Option<CreationPhase>,
+  pub(crate) creation_input_state: Option<FirstInputState>,
+  pub(crate) message: Option<String>,
+  pub(crate) last_turn_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionStatus {
+  Starting,
+  Running,
+  Idle,
+  Stopping,
+  Stopped,
+  Failed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CreationPhase {
+  Admitted,
+  NativeCreateUncertain,
+  NativeKnown,
+  FirstInputUncertain,
+  HistoryPending,
+  Ready,
+  Failed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FirstInputState {
+  NotAttempted,
+  Uncertain,
+  Accepted,
+  Rejected,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Live {
+  pub(crate) session_key: String,
+  pub(crate) provider: String,
+  pub(crate) transport: String,
+  pub(crate) can_cancel: bool,
+  pub(crate) is_running: Option<bool>,
+  pub(crate) available: bool,
+  pub(crate) message: String,
+}
+
+#[derive(Deserialize)]
+struct RegisteredProject {
+  project_id: String,
+  folder_path: String,
+  available: bool,
+}
+
+#[derive(Deserialize)]
+struct CreationOptions {
+  project_id: String,
+  providers: Vec<ProviderOption>,
+}
+
+#[derive(Deserialize)]
+struct ProviderOption {
+  provider: String,
+  available: bool,
+  reason: Option<String>,
+  runtime_plan_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreationError {
+  message: String,
+  may_have_started: bool,
+}
+
+impl Managed {
+  pub(crate) async fn connect(tokn_session: &Path) -> Result<Self> {
+    tokn_session_daemon::ensure_with_executable(tokn_session)
+      .await
+      .map(Self)
+      .map_err(anyhow::Error::msg)
+  }
+
+  pub(crate) async fn dispatch(
+    &self,
+    request_id: Uuid,
+    source: &str,
+    target: &WorktreeTarget,
+    prompt: &str,
+  ) -> Result<Receipt> {
+    let provider = match source {
+      "opencode" => "open_code",
+      "codex" | "pi" | "zcode" | "qoder" | "grok" | "dsh" => source,
+      _ => bail!("Unsupported managed agent provider {source}"),
+    };
+    // Use the daemon's canonical registration for this exact folder.
+    let worktree = target
+      .worktree
+      .canonicalize()
+      .context("Could not resolve the agent working directory")?;
+    ensure!(
+      worktree == target.worktree && worktree.is_dir(),
+      "The saved dispatch checkout has moved"
+    );
+    let folder_path = worktree.to_str().context("The agent working directory must be UTF-8")?;
+    let project: RegisteredProject = self
+      .request("register_project", json!({"folder_path": folder_path}))
+      .await?;
+    ensure!(
+      project.available && project.folder_path == folder_path,
+      "The daemon did not register the exact agent working directory"
+    );
+
+    // Swarm binds this ID to the immutable dispatch intent before admission.
+    // Recover an existing receipt even if the current runtime plan has changed.
+    if let Some(receipt) = self.status(request_id).await? {
+      return matching_receipt(receipt, request_id, &project.project_id, source);
+    }
+
+    let options: CreationOptions = self
+      .request(
+        "get_session_creation_options",
+        json!({"project_id": project.project_id}),
+      )
+      .await?;
+    ensure!(
+      options.project_id == project.project_id,
+      "The daemon returned a different project"
+    );
+    let option = options
+      .providers
+      .into_iter()
+      .find(|option| option.provider == provider)
+      .with_context(|| format!("The daemon does not offer {source} for this project"))?;
+    if !option.available {
+      bail!(
+        "{}",
+        option
+          .reason
+          .unwrap_or_else(|| format!("{source} is unavailable for this project"))
+      );
+    }
+
+    let current = worktree::inspect(&worktree, &target.base_ref)?;
+    ensure!(
+      target.same_anchors(&current),
+      "The checkout or base changed before dispatch; preview the target again"
+    );
+    let receipt: std::result::Result<Receipt, CreationError> = self
+      .request(
+        "create_project_session",
+        json!({
+          "request_id": request_id,
+          "project_id": project.project_id,
+          "provider": provider,
+          "runtime_plan_id": option.runtime_plan_id,
+          "prompt": prompt,
+        }),
+      )
+      .await
+      .with_context(|| format!("Could not confirm dispatch {request_id}. Check its status before retrying"))?;
+    let receipt = receipt.map_err(|error| {
+      if error.may_have_started {
+        anyhow!(
+          "{}. Check the status of dispatch {request_id} before retrying",
+          error.message
+        )
+      } else {
+        anyhow!("{}", error.message)
+      }
+    })?;
+    matching_receipt(receipt, request_id, &project.project_id, source)
+  }
+
+  pub(crate) async fn status(&self, request_id: Uuid) -> Result<Option<Receipt>> {
+    let receipt: Option<Receipt> = self
+      .request("get_managed_session", json!({"request_id": request_id}))
+      .await?;
+    ensure!(
+      receipt.as_ref().is_none_or(|receipt| receipt.request_id == request_id),
+      "The daemon returned a receipt for a different dispatch request"
+    );
+    Ok(receipt)
+  }
+
+  pub(crate) async fn live(&self, receipt: &Receipt) -> Result<Option<Live>> {
+    let Some(session_key) = receipt.session_key.as_deref() else {
+      return Ok(None);
+    };
+    let live: Live = self
+      .request("get_session_control", json!({"session_key": session_key}))
+      .await?;
+    ensure!(
+      live.session_key == session_key && live.provider == receipt.provider,
+      "The daemon returned control state for a different session"
+    );
+    Ok(Some(live))
+  }
+
+  async fn request<T: DeserializeOwned>(&self, command: &str, request: Value) -> Result<T> {
+    self
+      .0
+      .call(command, json!({"request": request}))
+      .await
+      .map_err(anyhow::Error::msg)
+  }
+}
+
+fn matching_receipt(receipt: Receipt, request_id: Uuid, project_id: &str, provider: &str) -> Result<Receipt> {
+  ensure!(
+    receipt.request_id == request_id && receipt.project_id == project_id && receipt.provider == provider,
+    "The daemon returned a dispatch receipt for a different request, project, or provider"
+  );
+  Ok(receipt)
+}

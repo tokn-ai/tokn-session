@@ -9,6 +9,12 @@ share a project brief, tasks, and handoff notes through Git. Each teammate can
 launch independent Grok sessions in parallel, inspect their local results, and
 continue the exact native sessions. See the [Swarm experiment](../crates/swarm/README.md).
 
+Swarm also previews Git worktrees and bases, dispatches through the local Tokn
+daemon, and recovers exact receipts and session control status across CLI
+invocations. The local dispatch record links the task to the Git target and
+daemon request before launch. Teammate authorization, a shared live project,
+and task-linked PR and CI review are subsequent milestones.
+
 The local desktop’s **Settings → Tools** and `tokn-session tools` group the host
 inventory into Tokn, Agents and Common tools. Desktop rows show the default
 copy and expand to show paths and available actions. Automatic launches resolve

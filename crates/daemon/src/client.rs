@@ -9,6 +9,7 @@ use reqwest::Response;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
+  path::Path,
   process::{Command, Stdio},
   time::Duration,
 };
@@ -210,6 +211,15 @@ pub async fn discover() -> Result<Option<DaemonClient>, String> {
 }
 
 pub async fn ensure() -> Result<DaemonClient, String> {
+  ensure_with_launcher(None).await
+}
+
+/// Reuse the local daemon or bootstrap it with an explicit Tokn Session CLI.
+pub async fn ensure_with_executable(executable: &Path) -> Result<DaemonClient, String> {
+  ensure_with_launcher(Some(executable)).await
+}
+
+async fn ensure_with_launcher(executable: Option<&Path>) -> Result<DaemonClient, String> {
   let paths = SessionPaths::discover()?;
   let deadline = Instant::now() + START_TIMEOUT;
   let mut launch: Option<(std::fs::File, tokio::sync::oneshot::Receiver<()>)> = None;
@@ -232,7 +242,7 @@ pub async fn ensure() -> Result<DaemonClient, String> {
       // A concurrent foreground launch can already own the registry during initialization.
       // Only the process holding the bootstrap lock may spawn a background owner.
       if RuntimeControlOwner::try_acquire(&paths)?.is_some() {
-        launch = Some((start, spawn_daemon(&paths)?));
+        launch = Some((start, spawn_daemon(&paths, executable)?));
       }
     }
     sleep(POLL_INTERVAL).await;
@@ -240,8 +250,15 @@ pub async fn ensure() -> Result<DaemonClient, String> {
   Err("Timed out waiting for the Tokn daemon. Run `tokn-session daemon` to inspect startup and close any older Desktop that owns the registry.".into())
 }
 
-fn spawn_daemon(paths: &SessionPaths) -> Result<tokio::sync::oneshot::Receiver<()>, String> {
-  let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+fn spawn_daemon(paths: &SessionPaths, launcher: Option<&Path>) -> Result<tokio::sync::oneshot::Receiver<()>, String> {
+  let executable = match launcher {
+    None => std::env::current_exe().map_err(|error| error.to_string())?,
+    Some(path) if path.components().count() == 1 => {
+      tokn_session_storage::find_executable(path, std::env::var_os("PATH").as_deref())
+        .ok_or("The configured Tokn Session CLI was not found on PATH")?
+    }
+    Some(path) => std::path::absolute(path).map_err(|error| error.to_string())?,
+  };
   let mut command = Command::new(executable);
   command
     .arg("daemon")

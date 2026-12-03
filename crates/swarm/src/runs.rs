@@ -9,6 +9,8 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::board::validate_slug;
+use crate::managed::Receipt;
+use crate::worktree::WorktreeTarget;
 
 // JSON may use six encoded bytes for a single byte of captured assistant text.
 const MAX_RECORD_BYTES: u64 = 7 * 1024 * 1024;
@@ -20,6 +22,18 @@ pub(crate) enum Outcome {
   Completed,
   Failed,
   Interrupted,
+  Dispatching,
+  Managed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ManagedRun {
+  pub(crate) request_id: Uuid,
+  pub(crate) daemon_request_id: Uuid,
+  pub(crate) provider: String,
+  pub(crate) target: WorktreeTarget,
+  pub(crate) prompt_digest: String,
+  pub(crate) receipt: Option<Receipt>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,6 +46,8 @@ pub(crate) struct Run {
   pub(crate) session_id: Option<String>,
   pub(crate) response: Option<String>,
   pub(crate) error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) managed: Option<ManagedRun>,
 }
 
 pub(crate) struct Runs(PathBuf);
@@ -55,19 +71,35 @@ impl Runs {
   }
 
   pub(crate) fn lock(&self, task: &str) -> Result<TaskRuns> {
+    let directory = self.task_directory(task)?;
+    create_private_dir(&directory)?;
+    let lock = task_lock(&directory)?;
+    match lock.try_lock() {
+      Ok(()) => Ok(TaskRuns {
+        directory,
+        _lock: TaskLock(lock),
+      }),
+      Err(TryLockError::WouldBlock) => bail!("task {task} already has a local turn running"),
+      Err(TryLockError::Error(error)) => Err(error).context("could not lock local task runs"),
+    }
+  }
+
+  pub(crate) fn managed(&self, task: &str, request_id: Option<Uuid>) -> Result<Option<Run>> {
+    let directory = self.task_directory(task)?;
+    if !directory.try_exists()? {
+      return Ok(None);
+    }
+    find_managed(&directory, request_id)
+  }
+
+  fn task_directory(&self, task: &str) -> Result<PathBuf> {
     validate_slug(task)?;
     let directory = self.0.join(task);
     ensure!(
       absolute_destination(&directory)? == directory,
       "task state directory must not be a symlink"
     );
-    create_private_dir(&directory)?;
-    let lock = task_lock(&directory)?;
-    match lock.try_lock() {
-      Ok(()) => Ok(TaskRuns { directory, _lock: lock }),
-      Err(TryLockError::WouldBlock) => bail!("task {task} already has a local turn running"),
-      Err(TryLockError::Error(error)) => Err(error).context("could not lock local task runs"),
-    }
+    Ok(directory)
   }
 
   pub(crate) fn list(&self) -> Result<Vec<Run>> {
@@ -79,14 +111,14 @@ impl Runs {
       }
       let directory = entry.path();
       let lock = task_lock(&directory)?;
-      let active = match lock.try_lock() {
-        Ok(()) => false,
-        Err(TryLockError::WouldBlock) => true,
+      let observed_idle = match lock.try_lock() {
+        Ok(()) => Some(TaskLock(lock)),
+        Err(TryLockError::WouldBlock) => None,
         Err(TryLockError::Error(error)) => return Err(error).context("could not inspect local task runs"),
       };
       for (_, path) in attempts(&directory)? {
         let mut run = read_record(&path)?;
-        if run.outcome == Outcome::Running && !active {
+        if run.outcome == Outcome::Running && observed_idle.is_some() {
           run.outcome = Outcome::Interrupted;
         }
         runs.push(run);
@@ -99,7 +131,16 @@ impl Runs {
 
 pub(crate) struct TaskRuns {
   directory: PathBuf,
-  _lock: File,
+  _lock: TaskLock,
+}
+
+struct TaskLock(File);
+
+impl Drop for TaskLock {
+  fn drop(&mut self) {
+    // A concurrently forked child can briefly retain a copy of the file descriptor.
+    let _ = self.0.unlock();
+  }
 }
 
 impl TaskRuns {
@@ -111,6 +152,25 @@ impl TaskRuns {
   }
 
   pub(crate) fn begin(&self, task: &str, cwd: PathBuf, previous: Option<&Run>, session: Option<&str>) -> Result<Run> {
+    let mut run = self.next_attempt(task, cwd, previous)?;
+    run.session_id = session.map(str::to_owned);
+    self.save(&run)?;
+    Ok(run)
+  }
+
+  pub(crate) fn begin_managed(&self, task: &str, previous: Option<&Run>, managed: ManagedRun) -> Result<Run> {
+    let mut run = self.next_attempt(task, managed.target.worktree.clone(), previous)?;
+    run.outcome = Outcome::Dispatching;
+    run.managed = Some(managed);
+    self.save(&run)?;
+    Ok(run)
+  }
+
+  pub(crate) fn managed(&self, request_id: Uuid) -> Result<Option<Run>> {
+    find_managed(&self.directory, Some(request_id))
+  }
+
+  fn next_attempt(&self, task: &str, cwd: PathBuf, previous: Option<&Run>) -> Result<Run> {
     if let Some(previous) = previous.filter(|record| record.outcome == Outcome::Running) {
       let mut interrupted = read_record(&self.record_path(previous.attempt))?;
       interrupted.outcome = Outcome::Interrupted;
@@ -120,18 +180,17 @@ impl TaskRuns {
       .map_or(0, |record| record.attempt)
       .checked_add(1)
       .context("too many task attempts")?;
-    let run = Run {
+    Ok(Run {
       task_id: task.to_owned(),
       attempt,
       cwd,
       started_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?,
       outcome: Outcome::Running,
-      session_id: session.map(str::to_owned),
+      session_id: None,
       response: None,
       error: None,
-    };
-    self.save(&run)?;
-    Ok(run)
+      managed: None,
+    })
   }
 
   pub(crate) fn save(&self, run: &Run) -> Result<()> {
@@ -151,6 +210,20 @@ impl TaskRuns {
   fn record_path(&self, attempt: u64) -> PathBuf {
     self.directory.join(format!("{attempt}.json"))
   }
+}
+
+fn find_managed(directory: &Path, request_id: Option<Uuid>) -> Result<Option<Run>> {
+  for (_, path) in attempts(directory)?.iter().rev() {
+    let record = read_record(path)?;
+    if record
+      .managed
+      .as_ref()
+      .is_some_and(|managed| request_id.is_none_or(|id| id == managed.request_id))
+    {
+      return Ok(Some(record));
+    }
+  }
+  Ok(None)
 }
 
 fn absolute_destination(path: &Path) -> Result<PathBuf> {
@@ -241,6 +314,8 @@ mod tests {
     history.begin("first-task", cwd.clone(), None, Some("existing-session"))?;
     assert_eq!(runs.list()?[0].outcome, Outcome::Running);
     assert!(runs.lock("first-task").is_err());
+    #[cfg(unix)]
+    let _inherited_descriptor = history._lock.0.try_clone()?;
     drop(history);
 
     assert_eq!(runs.list()?[0].outcome, Outcome::Interrupted);

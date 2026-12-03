@@ -29,6 +29,35 @@ git add .swarm
 git commit -m 'docs: share the calendar export brief'
 ```
 
+### Dispatch through the Tokn daemon
+
+Preview the Git checkout before dispatching a task. Use an existing checkout
+with a commit and a local or remote-tracking base branch. The preview shows the
+exact HEAD and base commit, branch, checkout, and whether there are local edits.
+
+```sh
+tokn-swarm target --cwd ../export-examples --base origin/dev
+tokn-swarm dispatch examples --as alex --source pi --cwd ../export-examples --base origin/dev
+tokn-swarm job examples --as alex
+```
+
+`dispatch` uses the daemon's configured runtime for the selected provider. Use
+`--source opencode` for OpenCode. `--expect-head` can require the same commit as
+the preview. A managed session belongs to the daemon and can outlive the Swarm
+client. `job` re-reads the exact creation receipt and, once the daemon knows the
+session key, its current control availability. It reports saved dispatch data
+even when the worktree or daemon cannot be reached. Open the same session in
+the Tokn Viewer or use `tokn-session show` with the provider and native ID to
+read the transcript.
+
+Repeating a dispatch with the same task, target, provider, and prompt reuses the
+previous request. `--request-id` can replay an earlier request or start an
+explicit new one. Use `job --request-id <uuid>` to inspect that attempt.
+Daemon-backed jobs keep their dispatch metadata, private session data, and
+working-directory paths in the local run directory.
+
+### Run the original Grok batch workflow
+
 Give each worker a working directory. Supply existing checkouts or worktrees
 when the agents need source code. The paths below are examples. Make sure they
 exist before starting the workers.
