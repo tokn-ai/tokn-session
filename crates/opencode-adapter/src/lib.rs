@@ -1008,6 +1008,11 @@ fn start_events(
                 activity_read = None;
                 match result {
                   Ok(active) => live.active(&active.data, epoch),
+                  // An unavailable state query does not invalidate the event
+                  // connection or prove the session has stopped running.
+                  Err(error) if error.kind == ErrorKind::Unavailable => {
+                    activity.reset_after(Duration::from_secs(1));
+                  }
                   Err(_) => break Err("OpenCode passive activity state became unavailable".into()),
                 }
                 continue;

@@ -26,6 +26,7 @@ struct ServerState {
 struct ReadGate {
   captured: tokio::sync::Notify,
   release: tokio::sync::Notify,
+  fail: bool,
 }
 
 struct Server {
@@ -180,7 +181,7 @@ impl Server {
             }
             return;
           }
-          let (status, value) = response(&state, method, path, body);
+          let (mut status, mut value) = response(&state, method, path, body);
           let active_gate = if path == "/api/session/active" {
             state.active_gate.lock().unwrap().take()
           } else {
@@ -190,6 +191,9 @@ impl Server {
             // Capture the native snapshot before delaying its HTTP response.
             gate.captured.notify_one();
             gate.release.notified().await;
+            if gate.fail {
+              (status, value) = (503, json!({"message":"fixture activity unavailable"}));
+            }
           }
           let content_type = "application/json";
           let output = value.to_string();
@@ -532,6 +536,105 @@ async fn pending_activity_read_never_blocks_permissions_or_overwrites_a_newer_ex
   assert!(adapter.inner.live.has_running());
   assert!(server.mutations().is_empty());
   adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_activity_reads_leave_live_events_and_the_runtime_intact() {
+  for superseded in [false, true] {
+    let server = Server::start().await;
+    server.state.current.store(true, Ordering::Release);
+    server.state.idle.store(true, Ordering::Release);
+    let adapter = server.adapter().await;
+    let descriptor = adapter.descriptor();
+    let mut events = adapter.subscribe();
+    adapter
+      .execute(request(&adapter, "baseline", Command::State))
+      .await
+      .unwrap();
+    let failed = Arc::new(ReadGate {
+      fail: true,
+      ..Default::default()
+    });
+    *server.state.active_gate.lock().unwrap() = Some(failed.clone());
+    server.state.idle.store(false, Ordering::Release);
+    let started = |id: &str| json!({"id":id,"type":"session.execution.started","data":{"sessionID":"ses_1"}});
+    server.state.native_events.lock().unwrap().push(started("first"));
+    tokio::time::timeout(Duration::from_secs(2), failed.captured.notified())
+      .await
+      .unwrap();
+    if superseded {
+      server.state.native_events.lock().unwrap().push(started("newer"));
+      tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+          if matches!(events.recv().await.unwrap().kind, RuntimeEventKind::Native(value) if value["id"] == "newer") {
+            break;
+          }
+        }
+      })
+      .await
+      .unwrap();
+    }
+
+    let recovered = Arc::new(ReadGate::default());
+    *server.state.active_gate.lock().unwrap() = Some(recovered.clone());
+    failed.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+      loop {
+        tokio::select! {
+          _ = recovered.captured.notified() => break,
+          event = events.recv() => assert!(!matches!(event.unwrap().kind, RuntimeEventKind::Disconnected { .. })),
+        }
+      }
+    })
+    .await
+    .unwrap();
+    server.state.native_events.lock().unwrap().push(
+      json!({"id":"permission","type":"permission.asked","data":{"id":"per_recovered","sessionID":"ses_1","action":"shell","resources":["printf fixture"]},"location":location()}),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+      loop {
+        let event = events.recv().await.unwrap();
+        if matches!(event.kind, RuntimeEventKind::InteractionRequested(ref interaction) if interaction.interaction_id == "permission:per_recovered") {
+          assert_eq!(event.instance_id, descriptor.instance_id);
+          break;
+        }
+        assert!(!matches!(event.kind, RuntimeEventKind::Disconnected { .. } | RuntimeEventKind::State(SessionState { status: ExecutionState::Idle, .. })));
+      }
+    }).await.unwrap();
+    server.state.idle.store(true, Ordering::Release);
+    recovered.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+      loop {
+        let event = events.recv().await.unwrap();
+        assert!(!matches!(event.kind, RuntimeEventKind::Disconnected { .. }));
+        if matches!(
+          event.kind,
+          RuntimeEventKind::State(SessionState {
+            status: ExecutionState::Idle,
+            ..
+          })
+        ) {
+          assert_eq!(event.instance_id, descriptor.instance_id);
+          break;
+        }
+      }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+      server
+        .state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, path, _)| path.starts_with("/api/event?"))
+        .count(),
+      1
+    );
+    assert!(server.mutations().is_empty());
+    adapter.close().await.unwrap();
+  }
 }
 
 #[tokio::test]
