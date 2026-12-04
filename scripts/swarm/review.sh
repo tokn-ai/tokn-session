@@ -339,6 +339,47 @@ run_swarm_review() (
     ' >"$evidence_dir/ci-observer-$phase.json"
   }
 
+  record_review_history() {
+    local phase=$1 actor=$2
+    local prefix="$evidence_dir/review-history-$phase"
+    local compare='repos/fixture-owner/swarm-reviews/compare/'
+    "as_$actor" status >"$prefix-project-before.json"
+    forge_json audit >"$prefix-forge-before.json"
+    "as_$actor" review-history "$job" >"$prefix.json"
+    "as_$actor" review-history "$job" --epoch "$epoch" --diff >"$prefix-diff.json"
+    forge_json audit >"$prefix-forge-after.json"
+    "as_$actor" status >"$prefix-project-after.json"
+
+    jq -es --arg job "$job" --arg base "$base" --arg head "$revised" '
+      .[0] as $initial | .[1] as $project | .[2] as $history | .[3] as $historical |
+      ($project.reviews[] | select(.job == $job)) as $current |
+      $history.link == $initial.shared.link and $history.link == $current.link and
+      $history.current_epoch == ($initial.shared.epoch + 1) and $current.epoch == $history.current_epoch and
+      ($current.evidence | .base_sha == $base and .head_sha == $head and .ci == "passing") and
+      $history.revisions == [
+        ($current | {epoch, evidence}), ($initial.shared | {epoch, evidence})
+      ] and
+      $historical.link == $history.link and $historical.current_epoch == $history.current_epoch and
+      $historical.revision == $history.revisions[1] and $historical.diff == $initial.snapshot.diff and
+      ($historical.diff | split("\n") | index("-BASE") != null and index("+FAIL") != null and index("+PASS") == null)
+    ' "$evidence_dir/failed-review.json" "$prefix-project-before.json" "$prefix.json" "$prefix-diff.json" >/dev/null
+    verify_task_view_redaction "$prefix.json"
+    verify_task_view_redaction "$prefix-diff.json"
+
+    # Each live runner report advances both its job revision and the project activity revision.
+    jq -es '
+      def unchanged: {project_id, board_revision, reviews, jobs: [.jobs[].id],
+        activity: (.revision - ([.jobs[].revision] | add))};
+      (.[0] | unchanged) == (.[1] | unchanged)
+    ' "$prefix-project-before.json" "$prefix-project-after.json" >/dev/null
+    jq -es --arg actor "$actor" --arg prefix "$compare" --arg commits "$base...$old" '
+      .[0] as $before | .[1] as $after |
+      $after.writes == $before.writes and
+      ($after.reads[($before.reads | length):] | map(select(.endpoint | startswith($prefix)))) ==
+        [{actor:$actor, endpoint:($prefix + $commits)}]
+    ' "$prefix-forge-before.json" "$prefix-forge-after.json" >/dev/null
+  }
+
   record_merged_task_views() {
     local before after actor client member view
     before=$(forge_json audit | jq -er .request_count)
@@ -737,10 +778,20 @@ run_swarm_review() (
   test "$(feature_updates)" = "$(printf '%s\n%s' "$revised" "$old")"
   test "$(receive_count)" -eq "$((initial_pushes + 1))"
 
+  if [[ ${transport_mode:-loopback} == ssh ]]; then
+    # The reviewer is offline here. The observer reads the shared history over its own forward.
+    record_review_history before-restart observer
+  fi
   stop_project
   serve
   if [[ ${transport_mode:-loopback} == ssh ]]; then
     resume_ssh_review_watch
+    record_review_history after-restart reviewer
+    for suffix in '' -diff; do
+      jq -es '.[0] == .[1]' "$evidence_dir/review-history-before-restart$suffix.json" \
+        "$evidence_dir/review-history-after-restart$suffix.json" >/dev/null
+    done
+    printf '%s\n' 'The reviewer recovered the same failing epoch and exact old diff after the SSH project restart.'
   fi
   record_shared_ci passing-after-restart "$revised" passing
   as_reviewer timeline export-a --after "$timeline_checkpoint" >"$evidence_dir/timeline-resumed.json"

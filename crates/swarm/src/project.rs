@@ -17,6 +17,7 @@ mod prepare;
 mod prepare_cli;
 mod prepared_worktree;
 mod publisher;
+mod review_history;
 mod review_job;
 mod reviews;
 mod revision;
@@ -39,8 +40,8 @@ pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, Shared
 use peer_exchange::{PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput};
 use prepared_worktree::{PreparedWorktree, StoredPreparation};
 use reviews::{
-  DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence, ReviewSummary, SharedReviewLink,
-  StoredReview,
+  DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence, ReviewHistory, ReviewSummary,
+  SharedReviewLink, StoredReview,
 };
 use timeline::{Journal, TimelineBatch};
 use timeline_recording::ActivitySource;
@@ -60,7 +61,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 10;
+const STATE_VERSION: u32 = 11;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -170,6 +171,9 @@ enum Command {
   Review {
     job: Uuid,
   },
+  ReviewHistory {
+    job: Uuid,
+  },
   PublishReview {
     job: Uuid,
     expected_revision: u64,
@@ -269,6 +273,7 @@ enum Reply {
   Timeline(TimelineBatch),
   Job(Option<JobAdmission>),
   Review(Option<ProjectReview>),
+  ReviewHistory(Option<ReviewHistory>),
   Feedback(FeedbackView),
   PeerInbox(PeerInbox),
   PeerRequest(Option<PeerRequest>),
@@ -473,6 +478,11 @@ impl Store {
         state.authenticate(credential)?;
         return state.review(job).map(Reply::Review);
       }
+      Command::ReviewHistory { job } => {
+        let state = self.read().map_err(ProjectError::Internal)?;
+        state.authenticate(credential)?;
+        return state.review_history(job).map(Reply::ReviewHistory);
+      }
       Command::Artifact { id } => {
         let state = self.read().map_err(ProjectError::Internal)?;
         state.authenticate(credential)?;
@@ -529,7 +539,7 @@ impl Store {
           }
         }
       },
-      |state, excess| state.timeline.compact(excess),
+      State::compact_history,
     )
     .map_err(|error| rejection.unwrap_or_else(|| ProjectError::Internal(anyhow!(error))))?;
     if watch_changed {
@@ -575,7 +585,7 @@ impl Store {
         state.version = STATE_VERSION;
         Ok(state)
       },
-      |state, excess| state.timeline.compact(excess),
+      State::compact_history,
     );
     if !unchanged {
       result.map_err(anyhow::Error::msg)?;
@@ -586,6 +596,14 @@ impl Store {
 }
 
 impl State {
+  fn compact_history(&mut self, excess: u64) -> Result<bool, String> {
+    if self.compact_review_history(excess)? {
+      // Retry the full encoding before removing any timeline entries.
+      return Ok(true);
+    }
+    self.timeline.compact(excess)
+  }
+
   fn supported(&self) -> bool {
     (1..=STATE_VERSION).contains(&self.version)
   }

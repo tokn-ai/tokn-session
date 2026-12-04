@@ -24,8 +24,9 @@ use super::open_pr::{self, OpenPrArgs};
 use super::peer_cli::{self, PeerCommand};
 use super::prepare_cli::{self, PrepareArgs};
 use super::publisher;
+use super::review_history::ReviewHistoryJobs;
 use super::review_job::{Detail, Reconciled, ReviewJobs};
-use super::reviews::{FeedbackDelivery, ReviewSummary};
+use super::reviews::{FeedbackDelivery, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
 use super::transport::{Client, retryable_project_read, serve};
 use super::{Change, Command, Credential, JobStatus, ProjectSnapshot, Reply, SharedJob, Store, WorktreeStatus};
@@ -194,6 +195,16 @@ enum ProjectCommand {
     #[arg(long)]
     expect_base: Option<String>,
     #[arg(long)]
+    diff: bool,
+  },
+  /// Read retained PR evidence, with up to four previous epochs and the current one per job.
+  ReviewHistory {
+    job: Uuid,
+    /// Select a retained review epoch. The list shows the newest epochs first.
+    #[arg(long)]
+    epoch: Option<u64>,
+    /// Fetch the diff for the selected epoch's exact base and head.
+    #[arg(long, requires = "epoch")]
     diff: bool,
   },
   /// Leave shared feedback on the inspected PR base and head.
@@ -636,6 +647,33 @@ impl ProjectArgs {
           .await?;
         return display_review(&review, json);
       }
+      ProjectCommand::ReviewHistory { job, epoch, diff } => {
+        let history_jobs = ReviewHistoryJobs::new(&client, &credential);
+        if let Some(epoch) = epoch {
+          let history = history_jobs.inspect(job, epoch, diff).await?;
+          if json {
+            return print_json(&history);
+          }
+          display_review_history_link(&history.link)?;
+          display_review_revision(&history.revision, history.current_epoch)?;
+          if let Some(diff) = &history.diff {
+            print_line(format_args!("{}", crate::terminal_text(diff)))?;
+          }
+          return Ok(());
+        }
+        let history = history_jobs.list(job).await?;
+        if json {
+          return print_json(&history);
+        }
+        display_review_history_link(&history.link)?;
+        if history.revisions.is_empty() {
+          return print_line(format_args!("No verified review evidence retained"));
+        }
+        for revision in &history.revisions {
+          display_review_revision(revision, history.current_epoch)?;
+        }
+        return Ok(());
+      }
       ProjectCommand::Feedback {
         job,
         expect_head,
@@ -1051,6 +1089,40 @@ pub(super) fn display_failure_diagnostics(diagnostics: Option<&super::reviews::F
   Ok(())
 }
 
+fn display_review_history_link(link: &SharedReviewLink) -> Result<()> {
+  print_line(format_args!(
+    "PR {} #{}  retained review evidence",
+    crate::terminal_text(&link.repository),
+    link.number
+  ))
+}
+
+fn display_review_revision(revision: &ReviewRevision, current_epoch: u64) -> Result<()> {
+  let selection = if revision.epoch == current_epoch {
+    "current"
+  } else {
+    "historical"
+  };
+  let evidence = &revision.evidence;
+  let state = if evidence.merged {
+    "merged"
+  } else if !evidence.open {
+    "closed"
+  } else if evidence.draft {
+    "draft"
+  } else {
+    "open"
+  };
+  print_line(format_args!(
+    "Epoch {}  {selection}  {state}  base {}  HEAD {}  CI {:?}",
+    revision.epoch, evidence.base_sha, evidence.head_sha, evidence.ci
+  ))?;
+  if let Some(commit) = &evidence.merge_commit {
+    print_line(format_args!("  Merge commit {commit}"))?;
+  }
+  display_failure_diagnostics(evidence.failure_diagnostics.as_ref())
+}
+
 fn display_review(review: &Detail, json: bool) -> Result<()> {
   if json {
     return print_json(review);
@@ -1166,6 +1238,25 @@ mod tests {
       unreachable!("the test parsed a project command");
     };
     Ok(project.command)
+  }
+
+  #[test]
+  fn review_history_requires_a_selected_epoch_for_a_diff() {
+    let expected_job = Uuid::parse_str(JOB).unwrap();
+    assert!(matches!(
+      project_command(&["review-history", JOB]).unwrap(),
+      ProjectCommand::ReviewHistory { job, epoch: None, diff: false } if job == expected_job
+    ));
+    assert!(matches!(
+      project_command(&["review-history", JOB, "--epoch", "3"]).unwrap(),
+      ProjectCommand::ReviewHistory { job, epoch: Some(3), diff: false } if job == expected_job
+    ));
+    assert!(matches!(
+      project_command(&["review-history", JOB, "--diff", "--epoch", "3"]).unwrap(),
+      ProjectCommand::ReviewHistory { job, epoch: Some(3), diff: true } if job == expected_job
+    ));
+    let missing_epoch = project_command(&["review-history", JOB, "--diff"]).err().unwrap();
+    assert_eq!(missing_epoch.kind(), clap::error::ErrorKind::MissingRequiredArgument);
   }
 
   #[test]

@@ -16,6 +16,7 @@ const MAX_FEEDBACK_BYTES: usize = 1024;
 const MAX_REVIEW_FEEDBACK: usize = 32;
 const MAX_PROJECT_FEEDBACK: usize = 256;
 const MAX_DELIVERY_ATTEMPTS: usize = 8;
+const MAX_PRIOR_REVIEW_EPOCHS: usize = 4;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +61,21 @@ pub(crate) struct ProjectReview {
   pub(crate) epoch: u64,
   pub(crate) evidence: Option<ReviewEvidence>,
   pub(crate) feedback: Vec<FeedbackView>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewHistory {
+  pub(super) link: SharedReviewLink,
+  pub(super) current_epoch: u64,
+  pub(super) revisions: Vec<ReviewRevision>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewRevision {
+  pub(super) epoch: u64,
+  pub(super) evidence: ReviewEvidence,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -127,6 +143,8 @@ pub(super) struct StoredReview {
   revision: u64,
   epoch: u64,
   evidence: Option<ReviewEvidence>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  prior_revisions: Vec<ReviewRevision>,
   feedback: Vec<StoredFeedback>,
 }
 
@@ -172,6 +190,7 @@ impl State {
       revision: 1,
       epoch: 0,
       evidence: None,
+      prior_revisions: Vec::new(),
       feedback: Vec::new(),
     };
     let view = review.view();
@@ -182,6 +201,28 @@ impl State {
 
   pub(super) fn review(&self, job: Uuid) -> ProjectResult<Option<ProjectReview>> {
     Ok(self.reviews.get(&job).map(StoredReview::view))
+  }
+
+  pub(super) fn review_history(&self, job: Uuid) -> ProjectResult<Option<ReviewHistory>> {
+    Ok(self.reviews.get(&job).map(StoredReview::history))
+  }
+
+  pub(super) fn compact_review_history(&mut self, mut excess: u64) -> Result<bool, String> {
+    let mut changed = false;
+    while let Some(dropped) = self
+      .reviews
+      .iter_mut()
+      .max_by_key(|(job, review)| (review.prior_revisions.len(), std::cmp::Reverse(**job)))
+      .and_then(|(_, review)| review.prior_revisions.pop())
+    {
+      changed = true;
+      let bytes = serde_json::to_vec(&dropped).map_err(|error| error.to_string())?;
+      excess = excess.saturating_sub(bytes.len() as u64);
+      if excess == 0 {
+        break;
+      }
+    }
+    Ok(changed)
   }
 
   pub(super) fn publish_review(
@@ -207,6 +248,16 @@ impl State {
       .as_ref()
       .is_none_or(|previous| previous.base_sha != evidence.base_sha || previous.head_sha != evidence.head_sha)
     {
+      if let Some(previous) = review.evidence.take() {
+        review.prior_revisions.insert(
+          0,
+          ReviewRevision {
+            epoch: review.epoch,
+            evidence: previous,
+          },
+        );
+        review.prior_revisions.truncate(MAX_PRIOR_REVIEW_EPOCHS);
+      }
       review.epoch += 1;
     }
     review.revision += 1;
@@ -455,6 +506,21 @@ impl StoredReview {
     }
   }
 
+  fn history(&self) -> ReviewHistory {
+    let current = self.evidence.as_ref().map(|evidence| ReviewRevision {
+      epoch: self.epoch,
+      evidence: evidence.clone(),
+    });
+    ReviewHistory {
+      link: self.link.clone(),
+      current_epoch: self.epoch,
+      revisions: current
+        .into_iter()
+        .chain(self.prior_revisions.iter().cloned())
+        .collect(),
+    }
+  }
+
   fn require_current(&self, epoch: u64, base_sha: &str, head_sha: &str) -> ProjectResult<()> {
     let current = self
       .evidence
@@ -518,12 +584,20 @@ fn unknown_review() -> ProjectError {
 
 #[cfg(test)]
 mod tests {
-  use super::super::{Credential, JobObservation, JobStatus, SharedTarget, Store, WorktreeStatus, jobs::Admit};
+  use super::super::{
+    Command, Credential, JobObservation, JobStatus, MAX_PROJECT_BYTES, Reply, STATE_VERSION, SharedTarget, Store,
+    WorktreeStatus,
+  };
   use super::*;
   use crate::board::Task;
   use anyhow::Result;
 
   fn project() -> Result<(State, Uuid, Uuid)> {
+    let (_directory, store, owner, job) = project_store()?;
+    Ok((store.read()?, job, owner.member_id))
+  }
+
+  fn project_store() -> Result<(tempfile::TempDir, Store, Credential, Uuid)> {
     let directory = tempfile::tempdir()?;
     let store = Store::new(directory.path().join("state.json"));
     let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
@@ -533,13 +607,11 @@ mod tests {
       "Prepare the change.".into(),
       vec![Task::new("review", "owner", "Inspect dev.")?],
     )?;
-    let mut state = store.read()?;
     let job = Uuid::new_v4();
-    state
-      .admit_job(
-        owner.member_id,
-        "owner",
-        Admit {
+    store
+      .command(
+        Some(&owner),
+        Command::AdmitJob {
           id: job,
           runner_id: Uuid::new_v4(),
           task: "review".into(),
@@ -557,7 +629,7 @@ mod tests {
         },
       )
       .unwrap();
-    Ok((state, job, owner.member_id))
+    Ok((directory, store, owner, job))
   }
 
   fn link() -> SharedReviewLink {
@@ -593,6 +665,299 @@ mod tests {
       note: "Verify the reused review receipt.".into(),
       route_to_worker: false,
     }
+  }
+
+  #[test]
+  fn history_keeps_the_final_sample_of_only_four_prior_epochs() -> Result<()> {
+    let (mut state, job, owner) = project()?;
+    state.link_review(job, owner, link()).unwrap();
+    let empty = state.review_history(job).unwrap().unwrap();
+    assert_eq!(empty.current_epoch, 0);
+    assert!(empty.revisions.is_empty());
+
+    let first = state.publish_review(job, 1, evidence()).unwrap();
+    let failed = ReviewEvidence {
+      ci: CiState::Failing,
+      ..evidence()
+    };
+    let checked = state.publish_review(job, first.revision, failed.clone()).unwrap();
+    assert_eq!(checked.epoch, first.epoch);
+    assert_eq!(state.review_history(job).unwrap().unwrap().revisions.len(), 1);
+    let rebased = state
+      .publish_review(
+        job,
+        checked.revision,
+        ReviewEvidence {
+          base_sha: "d".repeat(40),
+          ..evidence()
+        },
+      )
+      .unwrap();
+    let history = state.review_history(job).unwrap().unwrap();
+    assert_eq!(history.current_epoch, rebased.epoch);
+    assert_eq!(
+      history.revisions[1],
+      ReviewRevision {
+        epoch: first.epoch,
+        evidence: failed
+      }
+    );
+
+    let returned = state.publish_review(job, rebased.revision, evidence()).unwrap();
+    let history = state.review_history(job).unwrap().unwrap();
+    assert_eq!(
+      history.revisions.iter().map(|entry| entry.epoch).collect::<Vec<_>>(),
+      [3, 2, 1]
+    );
+    assert_eq!(
+      history.revisions[0].evidence.base_sha,
+      history.revisions[2].evidence.base_sha
+    );
+    assert_eq!(
+      history.revisions[0].evidence.head_sha,
+      history.revisions[2].evidence.head_sha
+    );
+
+    let mut current = returned;
+    for head in ['d', 'e', 'f'] {
+      current = state
+        .publish_review(
+          job,
+          current.revision,
+          ReviewEvidence {
+            head_sha: head.to_string().repeat(40),
+            ..evidence()
+          },
+        )
+        .unwrap();
+    }
+    let history = state.review_history(job).unwrap().unwrap();
+    assert_eq!(history.current_epoch, 6);
+    assert_eq!(
+      history.revisions.iter().map(|entry| entry.epoch).collect::<Vec<_>>(),
+      [6, 5, 4, 3, 2]
+    );
+    assert_eq!(history.revisions.len(), MAX_PRIOR_REVIEW_EPOCHS + 1);
+    assert_eq!(history.link, link());
+    Ok(())
+  }
+
+  #[test]
+  fn history_survives_a_legacy_store_upgrade_and_requires_active_membership() -> Result<()> {
+    let (_directory, store, owner, job) = project_store()?;
+    let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
+    let reviewer = Credential::generate(owner.project_id, invitation.member_id);
+    store
+      .command(
+        Some(&owner),
+        Command::Invite {
+          name: "reviewer".into(),
+          invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+        },
+      )
+      .unwrap();
+    store
+      .command(
+        None,
+        Command::Join {
+          invitation,
+          credential: Credential::from_bearer(&reviewer.bearer()).unwrap(),
+        },
+      )
+      .unwrap();
+    store
+      .command(Some(&owner), Command::LinkReview { job, link: link() })
+      .unwrap();
+    store
+      .command(
+        Some(&reviewer),
+        Command::PublishReview {
+          job,
+          expected_revision: 1,
+          evidence: evidence(),
+        },
+      )
+      .unwrap();
+    let old_current = ReviewEvidence {
+      head_sha: "d".repeat(40),
+      ..evidence()
+    };
+    store
+      .command(
+        Some(&reviewer),
+        Command::PublishReview {
+          job,
+          expected_revision: 2,
+          evidence: old_current.clone(),
+        },
+      )
+      .unwrap();
+
+    let read = |store: &Store| {
+      let Reply::ReviewHistory(Some(history)) = store.command(Some(&reviewer), Command::ReviewHistory { job }).unwrap()
+      else {
+        panic!("expected available review history");
+      };
+      history
+    };
+    tokn_session_storage::update_private_json(&store.path, MAX_PROJECT_BYTES, |state: Option<serde_json::Value>| {
+      let mut state = state.unwrap();
+      state["version"] = serde_json::json!(STATE_VERSION - 1);
+      state["reviews"][job.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("prior_revisions");
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+    let store = Store::new(store.path);
+    let legacy = read(&store);
+    assert_eq!(legacy.current_epoch, 2);
+    assert_eq!(
+      legacy.revisions,
+      [ReviewRevision {
+        epoch: 2,
+        evidence: old_current
+      }]
+    );
+    assert_eq!(store.read()?.version, STATE_VERSION - 1);
+
+    let revised = ReviewEvidence {
+      head_sha: "e".repeat(40),
+      ..evidence()
+    };
+    store
+      .command(
+        Some(&reviewer),
+        Command::PublishReview {
+          job,
+          expected_revision: 3,
+          evidence: revised.clone(),
+        },
+      )
+      .unwrap();
+    let restarted = Store::new(store.path);
+    let before = std::fs::read(&restarted.path)?;
+    let restored = read(&restarted);
+    assert_eq!(restored.link, link());
+    assert_eq!(restored.current_epoch, 3);
+    assert_eq!(
+      restored.revisions,
+      [
+        ReviewRevision {
+          epoch: 3,
+          evidence: revised
+        },
+        legacy.revisions[0].clone()
+      ]
+    );
+    let existing_view = restarted.command(Some(&reviewer), Command::Review { job }).unwrap();
+    assert!(serde_json::to_value(existing_view)?["data"].get("revisions").is_none());
+    assert_eq!(std::fs::read(&restarted.path)?, before);
+    assert_eq!(restarted.read()?.version, STATE_VERSION);
+    assert!(matches!(
+      restarted.command(Some(&reviewer), Command::ReviewHistory { job: Uuid::new_v4() }),
+      Ok(Reply::ReviewHistory(None))
+    ));
+    assert!(matches!(
+      restarted.command(None, Command::ReviewHistory { job }),
+      Err(ProjectError::Unauthorized)
+    ));
+    restarted
+      .command(
+        Some(&owner),
+        Command::Revoke {
+          name: "reviewer".into(),
+        },
+      )
+      .unwrap();
+    assert!(matches!(
+      restarted.command(Some(&reviewer), Command::ReviewHistory { job }),
+      Err(ProjectError::Unauthorized)
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn review_archive_compaction_preserves_existing_timeline_at_the_storage_limit() -> Result<()> {
+    let (_directory, store, owner, job) = project_store()?;
+    store
+      .command(Some(&owner), Command::LinkReview { job, link: link() })
+      .unwrap();
+    let publish = |revision, evidence| {
+      store
+        .command(
+          Some(&owner),
+          Command::PublishReview {
+            job,
+            expected_revision: revision,
+            evidence,
+          },
+        )
+        .unwrap()
+    };
+    let failing = ReviewEvidence {
+      ci: CiState::Failing,
+      failure_diagnostics: Some(FailureDiagnostics {
+        checks: (0..8)
+          .map(|index| CiFailure {
+            source: CiFailureSource::CheckRun,
+            label: format!("{index}{}", "x".repeat(80)),
+            conclusion: CiFailureConclusion::Failure,
+          })
+          .collect(),
+        omitted_count: 0,
+      }),
+      ..evidence()
+    };
+    publish(1, failing);
+    let timeline = || {
+      let Reply::Timeline(batch) = store
+        .command(
+          Some(&owner),
+          Command::Timeline {
+            task: "review".into(),
+            after: None,
+          },
+        )
+        .unwrap()
+      else {
+        panic!("expected task timeline");
+      };
+      batch
+    };
+    let before = timeline();
+    tokn_session_storage::update_private_json(&store.path, MAX_PROJECT_BYTES, |state: Option<State>| {
+      let mut state = state.unwrap();
+      let bytes = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
+      state
+        .brief
+        .push_str(&"x".repeat(MAX_PROJECT_BYTES as usize - bytes.len() - 64));
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    let revised = ReviewEvidence {
+      head_sha: "d".repeat(40),
+      ..evidence()
+    };
+    let Reply::Review(Some(current)) = publish(2, revised.clone()) else {
+      panic!("expected current review");
+    };
+    assert_eq!(current.evidence, Some(revised.clone()));
+    let history = store.read()?.review_history(job).unwrap().unwrap();
+    assert_eq!(
+      history.revisions,
+      [ReviewRevision {
+        epoch: 2,
+        evidence: revised
+      }]
+    );
+    let after = timeline();
+    assert_eq!(after.events.len(), before.events.len() + 1);
+    assert_eq!(&after.events[..before.events.len()], &before.events);
+    assert_eq!(after.available_after, before.available_after);
+    Ok(())
   }
 
   #[test]
