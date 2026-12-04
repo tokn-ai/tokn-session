@@ -41,8 +41,8 @@ pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, Shared
 use peer_exchange::{PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput};
 use prepared_worktree::{PreparedWorktree, StoredPreparation};
 use reviews::{
-  DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence, ReviewHistory, ReviewSummary,
-  SharedReviewLink, StoredReview,
+  DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReportedReviewDecision, ReviewDecisionInput,
+  ReviewEvidence, ReviewHistory, ReviewSummary, SharedReviewLink, StoredReview,
 };
 use timeline::{Journal, TimelineBatch};
 use timeline_recording::ActivitySource;
@@ -63,7 +63,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 12;
+const STATE_VERSION: u32 = 13;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -181,6 +181,10 @@ enum Command {
     expected_revision: u64,
     evidence: ReviewEvidence,
   },
+  ReportReviewDecision {
+    job: Uuid,
+    input: ReviewDecisionInput,
+  },
   QueueFeedback {
     job: Uuid,
     input: FeedbackInput,
@@ -276,6 +280,7 @@ enum Reply {
   Job(Option<JobAdmission>),
   Review(Option<ProjectReview>),
   ReviewHistory(Option<ReviewHistory>),
+  ReportedReviewDecision(ReportedReviewDecision),
   Feedback(FeedbackView),
   PeerInbox(PeerInbox),
   PeerRequest(Option<PeerRequest>),
@@ -512,6 +517,10 @@ impl Store {
     let mut rejection = None;
     let mut reply = Reply::Updated;
     let mut watch_changed = false;
+    let retained_review = match &command {
+      Command::ReportReviewDecision { job, input } => Some((*job, input.epoch)),
+      _ => None,
+    };
     update_private_json_with_compaction(
       &self.path,
       MAX_PROJECT_BYTES,
@@ -541,7 +550,7 @@ impl Store {
           }
         }
       },
-      State::compact_history,
+      |state, excess| state.compact_history(excess, retained_review),
     )
     .map_err(|error| rejection.unwrap_or_else(|| ProjectError::Internal(anyhow!(error))))?;
     if watch_changed {
@@ -594,7 +603,7 @@ impl Store {
         Ok(state)
       },
       |state, excess| {
-        let compacted = state.compact_history(excess)?;
+        let compacted = state.compact_history(excess, None)?;
         if compacted && !watch_changed.replace(true) {
           // Compaction can change what teammates see even on a private backfill.
           state.timeline.start(state.revision);
@@ -614,8 +623,8 @@ impl Store {
 }
 
 impl State {
-  fn compact_history(&mut self, excess: u64) -> Result<bool, String> {
-    if self.compact_review_history(excess)? {
+  fn compact_history(&mut self, excess: u64, retained_review: Option<(Uuid, u64)>) -> Result<bool, String> {
+    if self.compact_review_history(excess, retained_review)? {
       // Retry the full encoding before removing any timeline entries.
       return Ok(true);
     }
@@ -765,6 +774,11 @@ impl State {
         return self
           .publish_review(job, expected_revision, evidence)
           .map(|view| Reply::Review(Some(view)));
+      }
+      Command::ReportReviewDecision { job, input } => {
+        return self
+          .report_review_decision(job, member, actor, input)
+          .map(Reply::ReportedReviewDecision);
       }
       Command::QueueFeedback { job, input } => return self.queue_feedback(job, member, input).map(Reply::Feedback),
       Command::PublishArtifact { input } => {

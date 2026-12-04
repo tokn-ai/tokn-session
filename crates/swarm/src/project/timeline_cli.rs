@@ -156,6 +156,17 @@ fn display(batch: &TimelineBatch) -> Result<()> {
         pending_feedback,
         feedback_needs_confirmation,
       } => format!("Job {job} feedback  {pending_feedback} pending  {feedback_needs_confirmation} need confirmation"),
+      Activity::ReviewDecisionReported { report } => {
+        format!(
+          "{} reported {} for job {}  review epoch {}  base {}  head {}",
+          report.reported_by_name,
+          report.decision.label(),
+          report.job,
+          report.epoch,
+          report.base_sha,
+          report.head_sha,
+        )
+      }
       Activity::ArtifactPublished { artifact } => format!("Shared artifact {artifact}"),
       Activity::ArtifactDecided {
         artifact,

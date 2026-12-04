@@ -1,5 +1,12 @@
 # Sourced inside the Grok review fixture with the project and forge helpers available.
 historical_review_note=SWARM_REVIEW_RECEIPT_HISTORICAL_COMMENT
+historical_review_event=comment
+historical_review_state=COMMENTED
+if [[ $reported_review_decisions == 1 ]]; then
+  historical_review_note=SWARM_REVIEW_RECEIPT_HISTORICAL_REQUEST_CHANGES
+  historical_review_event=request-changes
+  historical_review_state=CHANGES_REQUESTED
+fi
 approval_review_note=SWARM_REVIEW_RECEIPT_EXACT_APPROVAL
 
 verify_review_action_status() {
@@ -8,7 +15,7 @@ verify_review_action_status() {
     --arg status "$status" --argjson review_id "$review_id" --argjson historical "$historical" '
     .request_id == $request and .job == $job and .repository == "fixture-owner/swarm-reviews" and .pull_number == 7 and
     .base_sha == $base and .head_sha == $head and
-    (.event | ascii_downcase) == $event and .status == $status and
+    (.event | ascii_downcase | gsub("_"; "-")) == $event and .status == $status and
     .review_id == $review_id and .historical == $historical and
     (has("body") or has("note") or has("body_digest") or has("user") or has("author") or has("author_id") | not)
   ' "$evidence" >/dev/null
@@ -31,7 +38,7 @@ begin_lost_review_action() {
     select(.user.id == 102 and .actor == "reviewer" and .commit_id == $head and (.body | startswith($note))) |
     . as $saved | select([$audit.writes[] | select(.method == "POST" and
       .endpoint == "repos/fixture-owner/swarm-reviews/pulls/7/reviews" and .input.body == $saved.body) |
-      {actor,input}] == [{actor:"reviewer",input:{commit_id:$head,event:($event | ascii_upcase),body:$saved.body}}]) |
+      {actor,input}] == [{actor:"reviewer",input:{commit_id:$head,event:($event | ascii_upcase | gsub("-"; "_")),body:$saved.body}}]) |
     .id | numbers
   ' "$prefix-saved-audit.json")
   printf '%s\n' "$review_id" >"$prefix-review-id.txt"
@@ -87,28 +94,31 @@ recover_review_action() {
   verify_review_action_status "$prefix-status.json" "$request" "$head" "$event" submitted "$review_id" "$historical"
   as_reviewer review-action "$job" --expect-base "$base" --expect-head "$head" --event "$event" --note "$note" \
     --request-id "$request" >"$prefix-replay.json"
-  jq -es --arg head "$head" --arg event "$event" --arg note "$note" --argjson review_id "$review_id" '
+  jq -es --arg head "$head" --arg note "$note" --argjson review_id "$review_id" '
     (.[0].reviews[] | select(.id == $review_id)) as $saved | .[1] |
     .id == $saved.id and .commit_id == $head and .html_url == $saved.html_url and .body == $note and
     (has("user") | not) and
-    .state == (if $event == "approve" then "APPROVED" else "COMMENTED" end)
+    .state == $saved.state
   ' "$prefix-saved-audit.json" "$prefix-replay.json" >/dev/null
 }
 
 verify_review_action_forge_audit() {
-  local audit=$1 comment_request approval_request
-  comment_request=$(cat "$evidence_dir/review-action-comment-request.txt")
-  approval_request=$(cat "$evidence_dir/review-action-approval-request.txt")
-  jq -e --arg old "$old" --arg revised "$revised" --arg comment "$comment_request" --arg approval "$approval_request" '
+  local audit=$1 historical_request approval_request
+  historical_request=$(cat "$historical_review-request.txt")
+  approval_request=$(cat "$approval_review-request.txt")
+  jq -e --arg old "$old" --arg revised "$revised" --arg historical "$historical_request" \
+    --arg approval "$approval_request" --arg historical_event "$historical_review_event" \
+    --arg historical_state "$historical_review_state" '
     def marker($request): "<!-- tokn-swarm-review:" + $request + " -->";
-    .lost_review_responses == [$comment, $approval] and .held_reviews == [] and
-    (.reviews | length == 2 and .[0].state == "COMMENTED" and .[0].commit_id == $old and
-      (.[0].body | endswith(marker($comment))) and .[1].state == "APPROVED" and .[1].commit_id == $revised and
+    .lost_review_responses == [$historical, $approval] and .held_reviews == [] and
+    (.reviews | length == 2 and .[0].state == $historical_state and .[0].commit_id == $old and
+      (.[0].body | endswith(marker($historical))) and .[1].state == "APPROVED" and .[1].commit_id == $revised and
       (.[1].body | endswith(marker($approval))) and all(.[]; .actor == "reviewer" and .user.id == 102)) and
     .approval == .reviews[1] and
     ([.writes[] | select(.method == "POST" and .endpoint == "repos/fixture-owner/swarm-reviews/pulls/7/reviews") |
       [.actor, .input.event, .input.commit_id, .input.body]] ==
-      [["reviewer", "COMMENT", $old, .reviews[0].body], ["reviewer", "APPROVE", $revised, .reviews[1].body]])
+      [["reviewer", ($historical_event | ascii_upcase | gsub("-"; "_")), $old, .reviews[0].body],
+       ["reviewer", "APPROVE", $revised, .reviews[1].body]])
   ' "$audit" >/dev/null
 }
 
@@ -121,7 +131,7 @@ verify_shared_review_action_privacy() {
     as_shared_observer "$command" export-a >"$evidence_dir/review-action-shared-$command.json"
   done
   if grep -Fq -e "$historical_review_note" -e "$approval_review_note" \
-    -f "$evidence_dir/review-action-comment-request.txt" -f "$evidence_dir/review-action-approval-request.txt" \
+    -f "$historical_review-request.txt" -f "$approval_review-request.txt" \
     "$evidence_dir"/review-action-shared-*.json; then
     fail 'A private forge review action appeared in a shared project view.'
   fi

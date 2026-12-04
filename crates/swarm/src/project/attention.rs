@@ -540,6 +540,7 @@ mod tests {
       epoch: 1,
       pending_feedback: 0,
       feedback_needs_confirmation: 0,
+      reported_decisions: Vec::new(),
       evidence: Some(ReviewEvidence {
         base_sha: "b".repeat(40),
         head_sha: "c".repeat(40),

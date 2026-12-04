@@ -4,6 +4,9 @@ run_swarm_review() (
     source "$scenario_dir/ssh-review-watch.sh"
   fi
   source "$scenario_dir/review-action-receipts.sh"
+  if [[ $reported_review_decisions == 1 ]]; then
+    source "$scenario_dir/reported-review-decisions.sh"
+  fi
   source "$scenario_dir/review-comments.sh"
   source "$scenario_dir/review-feedback-receipts.sh"
   feedback_routed=true
@@ -556,6 +559,9 @@ run_swarm_review() (
       any(.snapshot.reviews[]; .state == "APPROVED" and .commit_id == $head)
     ' "$evidence_dir/merge-required-check-red.json" >/dev/null
     record_shared_ci merge-required-check-red "$revised" failing "$check_failure"
+    if [[ $reported_review_decisions == 1 ]]; then
+      verify_reported_approval_with_blocked_ci
+    fi
 
     exercise_pinned_compare "$override"
     jq -e --arg base "$base" --arg head "$revised" --argjson epoch "$expected_epoch" '
@@ -670,7 +676,7 @@ run_swarm_review() (
 
   docker exec -d "$owner" sh -c '
     exec /fixture/out/bun /fixture/out/forge.ts --serve "$@" >/tmp/swarm-forge.log 2>&1
-  ' sh "$checkout" "$merge_case"
+  ' sh "$checkout" "$merge_case" "$reported_review_decisions"
   wait_for 'synthetic GitHub API' 40 0.25 forge_json ready >/dev/null
 
   base=$(worker_git rev-parse refs/heads/dev)
@@ -740,8 +746,11 @@ run_swarm_review() (
   verify_initial_inline_review_comments
   record_first_review_attention sampled
   review_attention as_reviewer ci_failing "$old" failing
-  comment_review="$evidence_dir/review-action-comment"
-  begin_lost_review_action "$comment_review" "$old" comment "$historical_review_note"
+  historical_review="$evidence_dir/review-action-$historical_review_event"
+  begin_lost_review_action "$historical_review" "$old" "$historical_review_event" "$historical_review_note"
+  if [[ $reported_review_decisions == 1 ]]; then
+    verify_report_unconfirmed
+  fi
 
   record_shared_ci before-restart "$old" failing
   stop_project
@@ -1015,8 +1024,11 @@ run_swarm_review() (
     .review.heads == [$old] and .review.write_calls == 1 and .review.commit_calls == 1 and .review.replies >= 1
   ' >/dev/null
   passing_shared_review=$(as_shared_observer job "$job" | jq -cS .review)
-  release_review_action "$comment_review"
-  recover_review_action "$comment_review" "$old" comment "$historical_review_note" true
+  release_review_action "$historical_review"
+  if [[ $reported_review_decisions == 1 ]]; then
+    share_historical_review_decision
+  fi
+  recover_review_action "$historical_review" "$old" "$historical_review_event" "$historical_review_note" true
   test "$(as_shared_observer job "$job" | jq -cS .review)" = "$passing_shared_review"
 
   source "$scenario_dir/watcher-recovery.sh"
@@ -1029,11 +1041,14 @@ run_swarm_review() (
   as_reviewer review-action-status "$job" >"$evidence_dir/review-action-list.json"
   jq -es '
     (.[0] | sort_by(.request_id)) == ([.[1], .[2]] | map(.historical = null) | sort_by(.request_id))
-  ' "$evidence_dir/review-action-list.json" "$comment_review-status.json" "$approval_review-status.json" >/dev/null
+  ' "$evidence_dir/review-action-list.json" "$historical_review-status.json" "$approval_review-status.json" >/dev/null
+  if [[ $reported_review_decisions == 1 ]]; then
+    share_current_review_decision
+  fi
   forge_json audit >"$evidence_dir/review-action-recovered-audit.json"
   verify_review_action_forge_audit "$evidence_dir/review-action-recovered-audit.json"
   verify_shared_review_action_privacy
-  printf '%s\n' 'The reviewer recovered the lost historical comment and current approval. Each was posted once to its exact commit.'
+  printf '%s\n' 'The reviewer recovered both lost review responses. GitHub received each review once, on its exact commit.'
   selected_merge=(merge "$job" --expect-base "$base" --expect-head "$revised")
   merge_puts=1
   case $merge_case in

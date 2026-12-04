@@ -49,7 +49,7 @@ type Review = {
   actor: string;
   user: { id: number; login: string };
   commit_id: string;
-  state: "COMMENTED" | "APPROVED";
+  state: "COMMENTED" | "CHANGES_REQUESTED" | "APPROVED";
   id: number;
   body: string;
   html_url: string;
@@ -99,7 +99,7 @@ function inlineComments(original_head: string, head: string) {
   return [[original, file], [revised]];
 }
 
-function serve(checkout: string, merge_case: MergeCase) {
+function serve(checkout: string, merge_case: MergeCase, reported_review_decisions: boolean) {
   assert.equal(realpathSync(checkout), worker);
   assert.equal(realpathSync(primary), primary);
   const commonDirectory = (path: string) => git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
@@ -146,8 +146,11 @@ function serve(checkout: string, merge_case: MergeCase) {
 
   function verifyRequest(request: ApiRequest): ApiResponse {
     const { actor, method, endpoint, input, paginate, include, accept, using_token } = request;
-    const user = users.get(actor);
-    assert(user, "Missing fixture actor");
+    const account = users.get(actor);
+    assert(account, "Missing fixture actor");
+    const user = actor === "reviewer" && reported_review_decisions
+      ? { ...account, login: "SWARM_FORGE_PRIVATE_REVIEWER" }
+      : account;
     assert(["GET", "POST", "PUT"].includes(method));
     assert.equal(typeof endpoint, "string");
     assert(requests.length < 256, "Exhausted fixture request budget");
@@ -270,15 +273,18 @@ function serve(checkout: string, merge_case: MergeCase) {
       assert(marker && !reviews.has(marker[1]), "The review POST missed its marker or was duplicated");
       const request_id = marker[1];
       const isApproval = input.event === "APPROVE";
+      const historicalEvent = reported_review_decisions ? "REQUEST_CHANGES" : "COMMENT";
       if (isApproval) {
         assert(!approval && head !== original.head && conclusion(head) === "success", "Reviewer tried to duplicate an approval or approve failing CI");
       } else {
-        assert(input.event === "COMMENT" && head === original.head && reviews.size === 0, "Only one comment on the original head is expected");
+        assert(input.event === historicalEvent && head === original.head && reviews.size === 0, "Expected one review on the original head");
       }
-      const note = isApproval ? "SWARM_REVIEW_RECEIPT_EXACT_APPROVAL" : "SWARM_REVIEW_RECEIPT_HISTORICAL_COMMENT";
+      const historicalNote = `SWARM_REVIEW_RECEIPT_HISTORICAL_${historicalEvent}`;
+      const note = isApproval ? "SWARM_REVIEW_RECEIPT_EXACT_APPROVAL" : historicalNote;
       assert.equal(input.body.slice(0, marker.index).trimEnd(), note);
       const id = isApproval ? 12345 : 12344;
-      const review: Review = { actor, user, commit_id: head, state: isApproval ? "APPROVED" : "COMMENTED", id,
+      const historicalState = reported_review_decisions ? "CHANGES_REQUESTED" : "COMMENTED";
+      const review: Review = { actor, user, commit_id: head, state: isApproval ? "APPROVED" : historicalState, id,
         body: input.body, html_url: `${reviewUrl}#pullrequestreview-${id}` };
       reviews.set(request_id, review);
       if (isApproval) approval = review;
@@ -461,11 +467,12 @@ async function cli(argv: string[]) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--serve") {
-  const [, checkout, merge_case] = args;
-  assert.equal(args.length, 3);
+  const [, checkout, merge_case, reported_review_decisions] = args;
+  assert.equal(args.length, 4);
   assert(merge_case === "exact" || merge_case === "base_moved" || merge_case === "readback_failure" ||
     merge_case === "poll_failure" || merge_case === "blocked_ci");
-  serve(checkout, merge_case);
+  assert(reported_review_decisions === "0" || reported_review_decisions === "1");
+  serve(checkout, merge_case, reported_review_decisions === "1");
 } else {
   await cli(args);
 }

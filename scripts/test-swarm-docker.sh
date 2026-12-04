@@ -37,6 +37,8 @@ Set SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1 to interrupt a disposable OpenCode
 runtime before native admission and verify exact worker and coordinator recovery.
 Set SWARM_FIXTURE_MANUAL_FEEDBACK_RECOVERY=1 to interrupt a manual Grok feedback
 delivery and recover its original native result after the revised head passes CI.
+Set SWARM_FIXTURE_REPORTED_REVIEW_DECISIONS=1 to share recovered GitHub review
+decisions on the original and revised heads in the Grok scenario.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -115,6 +117,12 @@ case $manual_feedback_recovery in
   0) ;;
   1) [[ $provider == grok ]] || fail 'Manual feedback recovery requires the Grok review scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_MANUAL_FEEDBACK_RECOVERY.' ;;
+esac
+reported_review_decisions=${SWARM_FIXTURE_REPORTED_REVIEW_DECISIONS:-0}
+case $reported_review_decisions in
+  0) ;;
+  1) [[ $provider == grok ]] || fail 'Reported review decisions require the Grok review scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_REPORTED_REVIEW_DECISIONS.' ;;
 esac
 
 case "${1:-}" in
@@ -349,6 +357,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   case $provider in
     grok)
       printf 'merge_case=%s\n' "$merge_case"
+      printf 'reported_review_decisions=%s\n' "$reported_review_decisions"
       printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
       printf 'observer_outage=%s\n' "$observer_outage"
       docker exec "$owner" sha256sum /fixture/out/grok

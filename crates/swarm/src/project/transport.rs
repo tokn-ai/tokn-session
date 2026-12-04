@@ -34,11 +34,13 @@ const WATCH_PATH: &str = "/v1/watch";
 const TIMELINE_WATCH_PATH: &str = "/v1/watch/timeline";
 const TIMELINE_ATTENTION_HEADER: &str = "x-tokn-swarm-timeline-attention";
 const PREPARED_WORKTREES_HEADER: &str = "x-tokn-swarm-prepared-worktrees";
+const REVIEW_DECISIONS_HEADER: &str = "x-tokn-swarm-review-decisions";
 const FEATURE_VERSION: &str = "1";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
 const TASK_BLOCKERS_PATH: &str = "/v2/features/task-blockers";
 const PREPARED_WORKTREES_PATH: &str = "/v2/features/prepared-worktrees";
 const REVIEW_HISTORY_PATH: &str = "/v2/features/review-history";
+const REVIEW_DECISIONS_PATH: &str = "/v2/features/review-decisions";
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -58,6 +60,7 @@ enum WireVersion {
 struct WireFeatures {
   timeline_attention: bool,
   prepared_worktrees: bool,
+  review_decisions: bool,
 }
 
 impl WireFeatures {
@@ -69,6 +72,7 @@ impl WireFeatures {
     Self {
       timeline_attention: requested(TIMELINE_ATTENTION_HEADER),
       prepared_worktrees: requested(PREPARED_WORKTREES_HEADER),
+      review_decisions: requested(REVIEW_DECISIONS_HEADER),
     }
   }
 }
@@ -118,6 +122,20 @@ impl WireVersion {
           }
         }
         Reply::Job(Some(admission)) => admission.job.preparation_revision = None,
+        _ => {}
+      }
+    }
+    if self == Self::V1 || !features.review_decisions {
+      match &mut reply {
+        Reply::Snapshot(snapshot) => {
+          for review in &mut snapshot.reviews {
+            review.reported_decisions.clear();
+          }
+        }
+        Reply::ReviewHistory(Some(history)) => history.reported_decisions.clear(),
+        Reply::Timeline(batch) => batch
+          .events
+          .retain(|event| !matches!(event.activity, Activity::ReviewDecisionReported { .. })),
         _ => {}
       }
     }
@@ -349,7 +367,11 @@ pub(super) fn router(store: Store, port: u16) -> Router {
       PREPARED_WORKTREES_PATH,
       get(|| async { Json(Capabilities { version: 1 }) }),
     )
-    .route(REVIEW_HISTORY_PATH, get(|| async { Json(Capabilities { version: 1 }) }));
+    .route(REVIEW_HISTORY_PATH, get(|| async { Json(Capabilities { version: 1 }) }))
+    .route(
+      REVIEW_DECISIONS_PATH,
+      get(|| async { Json(Capabilities { version: 1 }) }),
+    );
   project_router(routes, store, port)
 }
 
@@ -440,6 +462,7 @@ async fn read_command(version: WireVersion, request: Request) -> Result<Command,
   let command = body(json.extract().await)?;
   if is_blocker_command(&command)
     || is_prepared_worktree_write(&command)
+    || is_review_decision_write(&command)
     || matches!(command, Command::ReviewHistory { .. })
   {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
@@ -468,6 +491,10 @@ fn is_prepared_worktree_write(command: &Command) -> bool {
   )
 }
 
+fn is_review_decision_write(command: &Command) -> bool {
+  matches!(command, Command::ReportReviewDecision { .. })
+}
+
 async fn project_command(
   State(state): State<Service>,
   Extension(version): Extension<WireVersion>,
@@ -476,7 +503,9 @@ async fn project_command(
   let credential = credential(request.headers())?;
   let features = WireFeatures::requested(request.headers());
   let command = read_command(version, request).await?;
-  if is_prepared_worktree_write(&command) && !features.prepared_worktrees {
+  if (is_prepared_worktree_write(&command) && !features.prepared_worktrees)
+    || (is_review_decision_write(&command) && !features.review_decisions)
+  {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
   }
   let permit = state.commands.try_acquire_owned().map_err(|_| ApiError::busy())?;
@@ -987,6 +1016,7 @@ mod tests {
 
   #[tokio::test]
   async fn client_checks_v2_feature_support_before_sending_commands() {
+    use super::super::reviews::{ReviewDecision, ReviewDecisionInput};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (_directory, store, owner) = project();
@@ -1028,6 +1058,16 @@ mod tests {
         },
       },
       Command::ReviewHistory { job: Uuid::new_v4() },
+      Command::ReportReviewDecision {
+        job: Uuid::new_v4(),
+        input: ReviewDecisionInput {
+          id: Uuid::new_v4(),
+          epoch: 1,
+          base_sha: "a".repeat(40),
+          head_sha: "b".repeat(40),
+          decision: ReviewDecision::Approved,
+        },
+      },
     ] {
       let result = client.command(Some(&owner), command).await;
       assert!(
@@ -1072,6 +1112,207 @@ mod tests {
         assert!(history.revisions[0].evidence.failure_diagnostics.is_some());
       }
     }
+  }
+
+  #[tokio::test]
+  async fn review_decisions_are_independently_opt_in_on_writes_reads_and_watches() {
+    use super::super::reviews::{ReviewDecision, ReviewDecisionInput};
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+
+    let (_directory, store, owner) = project();
+    let (job, publication) = ci_publication(&store, &owner);
+    store.command(Some(&owner), publication).unwrap();
+    let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
+    let reviewer = Credential::generate(invitation.project_id, invitation.member_id);
+    let joining = Credential::from_bearer(&reviewer.bearer()).unwrap();
+    let ticket = Credential::from_bearer(&invitation.bearer()).unwrap();
+    store
+      .command(
+        Some(&owner),
+        Command::Invite {
+          name: "reviewer".into(),
+          invitation,
+        },
+      )
+      .unwrap();
+    store
+      .command(
+        None,
+        Command::Join {
+          invitation: ticket,
+          credential: joining,
+        },
+      )
+      .unwrap();
+
+    let after = store.read().unwrap().revision;
+    store
+      .command(
+        Some(&owner),
+        Command::ReportBlocker {
+          task: "build".into(),
+          id: Uuid::new_v4(),
+          note: "Fixture blocker".into(),
+        },
+      )
+      .unwrap();
+    let before_decision = store.read().unwrap().revision;
+    let input = ReviewDecisionInput {
+      id: Uuid::new_v4(),
+      epoch: 1,
+      base_sha: "a".repeat(40),
+      head_sha: "b".repeat(40),
+      decision: ReviewDecision::ChangesRequested,
+    };
+    let report = || Command::ReportReviewDecision {
+      job,
+      input: input.clone(),
+    };
+    let app = router(store.clone(), PORT);
+    let with_decisions = |mut request: Request, versions: &[&'static str]| {
+      for &version in versions {
+        request
+          .headers_mut()
+          .append(REVIEW_DECISIONS_HEADER, HeaderValue::from_static(version));
+      }
+      request
+    };
+    for (version, headers) in [
+      (WireVersion::V1, &[FEATURE_VERSION][..]),
+      (WireVersion::V2, &[][..]),
+      (WireVersion::V2, &["2"][..]),
+      (WireVersion::V2, &[FEATURE_VERSION, FEATURE_VERSION][..]),
+    ] {
+      let request = post(version.command(), &report(), Some(&reviewer));
+      let response = app.clone().oneshot(with_decisions(request, headers)).await.unwrap();
+      assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(store.read().unwrap().revision, before_decision);
+
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let client = Client::new(port, identity.cert.der()).unwrap();
+    let listener = TlsListener::new(socket, identity.cert.der().to_vec(), identity.key_pair.serialize_der()).unwrap();
+    let server = tokio::spawn({
+      let store = store.clone();
+      async move { axum::serve(listener, router(store, port)).await }
+    });
+    assert!(client.wire_version().await.unwrap() == WireVersion::V2);
+    let mut watches = Box::pin(async {
+      tokio::join!(
+        client.watch(&owner, before_decision),
+        client.watch_timeline(&owner, "build", before_decision),
+      )
+    });
+    assert!(
+      tokio::time::timeout(Duration::from_millis(50), &mut watches)
+        .await
+        .is_err()
+    );
+    let Reply::ReportedReviewDecision(saved) = client.command(Some(&reviewer), report()).await.unwrap() else {
+      panic!("expected a reported review decision");
+    };
+    assert_eq!(saved.reported_by, reviewer.member_id);
+    assert_eq!(saved.reported_by_name, "reviewer");
+    assert_eq!(saved.id, input.id);
+    assert_eq!(saved.decision, input.decision);
+    let Reply::ReportedReviewDecision(replayed) = client.command(Some(&reviewer), report()).await.unwrap() else {
+      panic!("expected the original report");
+    };
+    assert_eq!(replayed, saved);
+    let through = before_decision + 1;
+    assert_eq!(store.read().unwrap().revision, through);
+    let (snapshot_watch, timeline_watch) = tokio::time::timeout(Duration::from_secs(5), watches).await.unwrap();
+    let watched = snapshot_watch.unwrap().unwrap();
+    assert_eq!(watched.revision, through);
+    assert_eq!(
+      watched.reviews[0].reported_decisions.as_slice(),
+      std::slice::from_ref(&saved)
+    );
+    let Reply::ReviewHistory(Some(history)) = client
+      .command(Some(&owner), Command::ReviewHistory { job })
+      .await
+      .unwrap()
+    else {
+      panic!("expected review history");
+    };
+    assert_eq!(history.reported_decisions.as_slice(), std::slice::from_ref(&saved));
+    let watched = timeline_watch.unwrap().unwrap();
+    assert_eq!(watched.events.len(), 1);
+    assert_eq!(watched.events[0].reported_by, Some(reviewer.member_id));
+    assert_eq!(
+      watched.events[0].activity,
+      Activity::ReviewDecisionReported { report: saved.clone() }
+    );
+
+    let read_json = async |request: Request| {
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
+      let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await.unwrap();
+      serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    for (version, decision_headers, attention, decisions) in [
+      (WireVersion::V1, &[FEATURE_VERSION][..], true, false),
+      (WireVersion::V2, &[][..], true, false),
+      (WireVersion::V2, &["2"][..], false, false),
+      (WireVersion::V2, &[FEATURE_VERSION, FEATURE_VERSION][..], false, false),
+      (WireVersion::V2, &[FEATURE_VERSION][..], false, true),
+      (WireVersion::V2, &[FEATURE_VERSION][..], true, true),
+    ] {
+      let prepare = |request| {
+        let mut request = with_decisions(request, decision_headers);
+        if attention {
+          request
+            .headers_mut()
+            .insert(TIMELINE_ATTENTION_HEADER, HeaderValue::from_static(FEATURE_VERSION));
+        }
+        request
+      };
+      let snapshot = read_json(prepare(post(version.command(), &Command::Snapshot, Some(&owner)))).await;
+      let watch = read_json(prepare(post(version.watch(), &WatchRequest { after }, Some(&owner)))).await;
+      let reports = decisions.then(|| json!([saved]));
+      assert_eq!(
+        snapshot["data"]["reviews"][0].get("reported_decisions"),
+        reports.as_ref()
+      );
+      assert_eq!(watch["reviews"][0].get("reported_decisions"), reports.as_ref());
+      assert_eq!(watch["revision"], through);
+      if version == WireVersion::V2 {
+        let history = read_json(prepare(post(
+          version.command(),
+          &Command::ReviewHistory { job },
+          Some(&owner),
+        )))
+        .await;
+        assert_eq!(history["data"].get("reported_decisions"), reports.as_ref());
+      }
+      let history_request = Command::Timeline {
+        task: "build".into(),
+        after: Some(after),
+      };
+      let watch_request = TimelineWatchRequest { task: "build", after };
+      let timeline = read_json(prepare(post(version.command(), &history_request, Some(&owner)))).await;
+      let watched = read_json(prepare(post(version.timeline(), &watch_request, Some(&owner)))).await;
+      assert_eq!(timeline["data"], watched);
+      assert_eq!(watched["through_revision"], through);
+      let kinds: Vec<_> = watched["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+      let expected: Vec<_> = [
+        (version == WireVersion::V2 && attention).then_some("blocker_reported"),
+        decisions.then_some("review_decision_reported"),
+      ]
+      .into_iter()
+      .flatten()
+      .collect();
+      assert_eq!(kinds, expected);
+    }
+    server.abort();
   }
 
   #[tokio::test]
@@ -1978,6 +2219,15 @@ impl Client {
         )
         .await?;
     }
+    if is_review_decision_write(&command) {
+      self
+        .require_feature(
+          version,
+          REVIEW_DECISIONS_PATH,
+          "Update the Swarm project host before reporting review decisions",
+        )
+        .await?;
+    }
     if version == WireVersion::V1
       && let Command::PublishReview { evidence, .. } = &mut command
     {
@@ -1986,6 +2236,7 @@ impl Client {
     let features = WireFeatures {
       timeline_attention: matches!(&command, Command::Timeline { .. }),
       prepared_worktrees: true,
+      review_decisions: true,
     };
     self
       .post(version, version.command(), credential, &command, features)
@@ -2013,6 +2264,7 @@ impl Client {
         &WatchRequest { after },
         WireFeatures {
           prepared_worktrees: true,
+          review_decisions: true,
           ..WireFeatures::default()
         },
       )
@@ -2034,6 +2286,7 @@ impl Client {
         &TimelineWatchRequest { task, after },
         WireFeatures {
           timeline_attention: true,
+          review_decisions: true,
           ..WireFeatures::default()
         },
       )
@@ -2065,6 +2318,9 @@ impl Client {
       }
       if features.prepared_worktrees {
         request = request.header(PREPARED_WORKTREES_HEADER, FEATURE_VERSION);
+      }
+      if features.review_decisions {
+        request = request.header(REVIEW_DECISIONS_HEADER, FEATURE_VERSION);
       }
     }
     if let Some(credential) = credential {

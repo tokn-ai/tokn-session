@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::artifacts::DecisionOutcome;
+use super::reviews::ReportedReviewDecision;
 use super::{JobObservation, ProjectError, ProjectResult, ReviewEvidence, SharedTarget};
 
 const MAX_EVENTS: usize = 256;
@@ -82,6 +83,9 @@ pub(super) enum Activity {
     job: Uuid,
     pending_feedback: usize,
     feedback_needs_confirmation: usize,
+  },
+  ReviewDecisionReported {
+    report: ReportedReviewDecision,
   },
   ArtifactPublished {
     artifact: Uuid,

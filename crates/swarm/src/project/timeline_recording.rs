@@ -13,6 +13,7 @@ pub(super) enum ActivitySource {
   BlockerResolved,
   Review(Uuid),
   Feedback(Uuid, (usize, usize)),
+  ReviewDecisionReported,
   ArtifactPublished,
   ArtifactDecided,
 }
@@ -54,6 +55,7 @@ impl ActivitySource {
         let review = state.reviews.get(job)?.summary(*job);
         Self::Feedback(*job, (review.pending_feedback, review.feedback_needs_confirmation))
       }
+      Command::ReportReviewDecision { .. } => Self::ReviewDecisionReported,
       Command::PublishArtifact { .. } => Self::ArtifactPublished,
       Command::DecideArtifact { .. } => Self::ArtifactDecided,
       _ => return None,
@@ -133,6 +135,15 @@ impl ActivitySource {
             pending_feedback: after.0,
             feedback_needs_confirmation: after.1,
           },
+        )
+      }
+      Self::ReviewDecisionReported => {
+        let Reply::ReportedReviewDecision(report) = reply else {
+          return None;
+        };
+        (
+          state.jobs.get(&report.job)?.admission.job.task.clone(),
+          Activity::ReviewDecisionReported { report: report.clone() },
         )
       }
       Self::ArtifactPublished | Self::ArtifactDecided => {

@@ -92,6 +92,11 @@ original project member and GitHub account can inspect the saved request with
 `project review-action-status` after an interrupted response. Recovery checks
 the original submission by ID and reports whether it covers an older revision
 when the current review can be verified.
+`project share-review-decision JOB --request-id UUID` lets that same member
+and account share a confirmed approval or change request. Teammates see the
+reporter and exact commit pair in task progress, review history, and the
+timeline. Reports stay with their retained epoch in state format 13. The note
+and receipt stay private. GitHub governs merge eligibility.
 The project host marks overdue worker reports in the task and attention views
 without changing the last observation or job revision. An open job can also
 become overdue while awaiting its first report. The host persists its private
