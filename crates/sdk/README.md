@@ -205,6 +205,18 @@ The model sees the MCP tool under its own name. An agent-specific permission
 may still advertise stock `webfetch`. OpenCode applies the execution denial
 according to its policy precedence, including administrator policy.
 
-Call `extensions.apply_to(&mut profile)` before saving the profile. The SDK
-preserves other supplied environment overrides. Use `to_inline_config` when
-composing an application-owned OpenCode configuration.
+Save the managed profile, then call
+`client.set_opencode_extensions(profiles.revision, &profile.profile_id, &extensions)`
+with the observed profiles snapshot. The daemon saves the entire extension set
+as a separate layer over the profile's existing inline JSON or JSONC. It keeps
+the original document and unrelated environment values private. Same-name
+entries take effect while the overlay is installed. Pass `Extensions::default()`
+to restore the profile's original inline setting and remove overlay-only entries.
+
+The returned snapshot has the new revision. A connected process continues with
+the settings it started with. Use `runtime_inventory` and `close_runtime` to
+close the exact instance when you are ready, then start the updated profile.
+
+`extensions.apply_to(&mut profile)` and `to_inline_config()` build caller-owned
+inline configuration. Inline entries written through those methods belong to
+the underlying profile and will be visible again after clearing the overlay.

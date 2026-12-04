@@ -12,6 +12,7 @@ pub mod live_output;
 pub(crate) mod managed_sessions;
 pub mod model;
 pub mod models;
+pub mod opencode_extensions;
 pub mod projects;
 mod questions;
 pub mod relay;

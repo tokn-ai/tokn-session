@@ -110,11 +110,13 @@ original session identity, answers the question, allows one harmless file
 write, denies a separate write, and cancels a held turn. The model records
 request counts and the test checks that the denied file stays absent.
 
-The extension scenario saves a managed OpenCode profile through the SDK. The
-replacement MCP tool reads a fixture document over loopback, and the profile
-disables the stock webfetch tool. The scenario launches the overridden `explore`
-subagent, checks the custom instructions in its model request, and checks that
-its result returns to the parent.
+The extension scenario updates an existing managed OpenCode profile with
+private inline configuration. It verifies the connected runtime keeps its
+original configuration until restarted and that the new runtime retains the
+caller-owned MCP server while using the replacement tool. The scenario also
+checks the native webfetch denial and runs the overridden `explore` subagent
+with custom instructions. Clearing the extensions and restarting restores the
+original tool and subagent and removes the entries added by the extensions.
 
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its

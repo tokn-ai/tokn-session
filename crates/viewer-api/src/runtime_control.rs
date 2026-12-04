@@ -109,6 +109,7 @@ mod tests {
     );
     for command in [
       "sdk_info",
+      "set_opencode_runtime_extensions",
       "get_session_input_receipt",
       "lookup_session_input_receipt",
       "get_prepared_session_receipt",
@@ -185,6 +186,7 @@ mod tests {
     );
     for command in [
       "sdk_info",
+      "set_opencode_runtime_extensions",
       "get_session_input_receipt",
       "lookup_session_input_receipt",
       "get_prepared_session_receipt",

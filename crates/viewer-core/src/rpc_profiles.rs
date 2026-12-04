@@ -1,5 +1,6 @@
 //! Host-owned runtime configuration. Public snapshots expose secret names and
 //! kinds, while secret values are available only to the host runtime factory.
+use crate::opencode_extensions::{CONFIG_CONTENT, OpenCodeExtensions};
 use serde::{Deserialize, Serialize};
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -97,6 +98,14 @@ pub struct RpcSaveProfileRequest {
   pub profile: RpcRuntimeProfileInput,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcSetOpenCodeExtensionsRequest {
+  pub expected_revision: u64,
+  pub profile_id: String,
+  pub extensions: OpenCodeExtensions,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RpcRemoveProfileRequest {
@@ -166,6 +175,8 @@ struct StoredProfile {
   working_directory: Option<String>,
   endpoint: Option<String>,
   environment: BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "OpenCodeExtensions::is_empty")]
+  opencode_extensions: OpenCodeExtensions,
   credentials: RpcCredentials,
   is_default: bool,
 }
@@ -185,6 +196,28 @@ impl StoredProfile {
       credential_kind: self.credentials.kind(),
       is_default: self.is_default,
     }
+  }
+
+  fn is_managed_opencode(&self) -> bool {
+    self.provider == Provider::OpenCode && self.mode == RpcRuntimeMode::Managed
+  }
+
+  fn opencode_environment(&self) -> Result<Option<BTreeMap<String, String>>, String> {
+    if self.opencode_extensions.is_empty() {
+      return Ok(None);
+    }
+    if !self.is_managed_opencode() {
+      return Err("OpenCode extensions require a managed OpenCode runtime profile".into());
+    }
+    let base = self.environment.get(CONFIG_CONTENT).map(String::as_str);
+    let mut environment = self.environment.clone();
+    if let Some(content) = self.opencode_extensions.compose(base)? {
+      environment.insert(CONFIG_CONTENT.into(), content);
+    }
+    if !valid_environment(&environment) {
+      return Err("Runtime environment with OpenCode extensions exceeds its limits".into());
+    }
+    Ok(Some(environment))
   }
 }
 
@@ -247,6 +280,14 @@ impl StoredProfiles {
     } else {
       None
     };
+    let opencode_extensions = previous
+      .map(|profile| profile.opencode_extensions.clone())
+      .unwrap_or_default();
+    if !opencode_extensions.is_empty()
+      && (input.provider != Provider::OpenCode || input.mode != RpcRuntimeMode::Managed)
+    {
+      return Err("Clear the saved OpenCode extensions before changing the runtime provider or mode".into());
+    }
     Ok(StoredProfile {
       profile_id: input.profile_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
       name: input.name,
@@ -259,6 +300,7 @@ impl StoredProfiles {
       environment: input
         .environment
         .unwrap_or_else(|| previous.map(|profile| profile.environment.clone()).unwrap_or_default()),
+      opencode_extensions,
       credentials: input
         .credentials
         .unwrap_or_else(|| previous.map(|profile| profile.credentials.clone()).unwrap_or_default()),
@@ -347,10 +389,12 @@ impl RpcProfileStore {
       .into_iter()
       .find(|profile| profile.profile_id == profile_id)
       .ok_or("Runtime profile no longer exists; reload the configuration")?;
+    let profile = stored.public();
+    let environment = stored.opencode_environment()?.unwrap_or(stored.environment);
     Ok(RpcResolvedProfile {
       revision,
-      profile: stored.public(),
-      environment: stored.environment,
+      profile,
+      environment,
       credentials: stored.credentials,
     })
   }
@@ -415,6 +459,27 @@ impl RpcProfileStore {
       } else {
         stored.profiles.push(profile);
       }
+      Ok(())
+    })
+  }
+
+  /// Replace the app-supplied overlay without reading or rewriting the base
+  /// configuration on behalf of the caller. An empty overlay restores the base.
+  pub fn set_opencode_extensions(
+    &self,
+    request: RpcSetOpenCodeExtensionsRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.update(request.expected_revision, |stored| {
+      let profile = stored
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.profile_id == request.profile_id)
+        .ok_or("Runtime profile no longer exists; reload the configuration")?;
+      if !profile.is_managed_opencode() {
+        return Err("OpenCode extensions require a managed OpenCode runtime profile".into());
+      }
+      profile.opencode_extensions = request.extensions;
+      profile.opencode_environment()?;
       Ok(())
     })
   }
@@ -703,29 +768,15 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
       }
     }
   }
-  let environment_ok = profile.environment.len() <= 64
-    && profile.environment.iter().all(|(key, value)| {
-      !key.is_empty()
-        && key.len() <= 128
-        && key
-          .bytes()
-          .enumerate()
-          .all(|(index, byte)| byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit()))
-        && value.len() <= MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES
-        && !value.contains('\0')
-    })
-    && profile
-      .environment
-      .iter()
-      .map(|(key, value)| key.len() + value.len())
-      .sum::<usize>()
-      <= 64 * 1024;
-  if !environment_ok {
+  if !valid_environment(&profile.environment) {
     issue(
       &mut issues,
       "environment",
       "Environment overrides exceed their limits or contain invalid keys or values",
     );
+  }
+  if let Err(message) = profile.opencode_environment() {
+    issue(&mut issues, "environment", &message);
   }
   let credentials_ok = match &profile.credentials {
     RpcCredentials::None => true,
@@ -749,6 +800,25 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
     );
   }
   issues
+}
+
+fn valid_environment(environment: &BTreeMap<String, String>) -> bool {
+  environment.len() <= 64
+    && environment.iter().all(|(key, value)| {
+      !key.is_empty()
+        && key.len() <= 128
+        && key
+          .bytes()
+          .enumerate()
+          .all(|(index, byte)| byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit()))
+        && value.len() <= MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES
+        && !value.contains('\0')
+    })
+    && environment
+      .iter()
+      .map(|(key, value)| key.len() + value.len())
+      .sum::<usize>()
+      <= 64 * 1024
 }
 
 #[cfg(test)]
@@ -797,6 +867,155 @@ mod tests {
         profile,
       })
       .unwrap()
+  }
+
+  fn opencode_extension(name: &str) -> OpenCodeExtensions {
+    use tokn_interaction_core::{McpServer, McpTransport};
+
+    OpenCodeExtensions {
+      mcp_servers: vec![McpServer {
+        name: name.into(),
+        transport: McpTransport::Http {
+          url: "https://mcp.example/overlay".into(),
+          headers: BTreeMap::from([("Authorization".into(), "Bearer private-overlay-token".into())]),
+        },
+      }],
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn opencode_overlay_replaces_and_clears_without_rewriting_the_saved_environment() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(file.clone())).unwrap();
+    let mut input = managed(directory.path());
+    input.provider = Provider::OpenCode;
+    let base = r#"{
+      "provider": {"example": {"options": {"apiKey": "private-inline-key"}}},
+      "mcp": {"base": {"type": "remote", "url": "https://mcp.example/base", "enabled": true}}
+    }"#;
+    input.environment = Some(BTreeMap::from([
+      (CONFIG_CONTENT.into(), base.into()),
+      ("EXAMPLE_TOKEN".into(), "private-environment-value".into()),
+    ]));
+    let initial = save(&store, input.clone());
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("opencode_extensions"));
+
+    let id = initial.profiles[0].profile_id.clone();
+    let mut request = RpcSetOpenCodeExtensionsRequest {
+      expected_revision: initial.revision,
+      profile_id: id.clone(),
+      extensions: opencode_extension("first"),
+    };
+    let first = store.set_opencode_extensions(request.clone()).unwrap();
+    assert_eq!(first.revision, initial.revision + 1);
+    assert_eq!(first.profiles, initial.profiles);
+    let snapshot = serde_json::to_string(&first).unwrap();
+    for secret in [
+      "private-overlay-token",
+      "private-inline-key",
+      "private-environment-value",
+    ] {
+      assert!(!snapshot.contains(secret));
+    }
+
+    request.extensions = opencode_extension("second");
+    let saved_before_stale_write = std::fs::read(&file).unwrap();
+    assert!(store.set_opencode_extensions(request.clone()).is_err());
+    assert_eq!(store.snapshot().unwrap(), first);
+    assert_eq!(std::fs::read(&file).unwrap(), saved_before_stale_write);
+    request.expected_revision = first.revision;
+    let second = store.set_opencode_extensions(request).unwrap();
+    let reopened = RpcProfileStore::new(Some(file)).unwrap();
+    assert!(reopened.resolve_at_revision(&id, first.revision).is_err());
+    let resolved = reopened.resolve_at_revision(&id, second.revision).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&resolved.environment[CONFIG_CONTENT]).unwrap();
+    assert_eq!(resolved.environment["EXAMPLE_TOKEN"], "private-environment-value");
+    assert_eq!(config["provider"]["example"]["options"]["apiKey"], "private-inline-key");
+    assert_eq!(config["mcp"]["base"]["url"], "https://mcp.example/base");
+    assert!(config["mcp"]["servers"].get("first").is_none());
+    assert_eq!(
+      config["mcp"]["servers"]["second"]["headers"]["Authorization"],
+      "Bearer private-overlay-token"
+    );
+
+    input.profile_id = Some(id.clone());
+    input.name = "Renamed OpenCode".into();
+    input.environment = None;
+    let renamed = save(&reopened, input.clone());
+    assert_eq!(renamed.profiles[0].name, "Renamed OpenCode");
+    assert_eq!(reopened.resolve(&id).unwrap().environment, resolved.environment);
+
+    input.provider = Provider::Codex;
+    let retype = RpcSaveProfileRequest {
+      expected_revision: renamed.revision,
+      profile: input,
+    };
+    assert!(
+      reopened
+        .save(retype.clone())
+        .unwrap_err()
+        .contains("Clear the saved OpenCode extensions")
+    );
+    assert_eq!(reopened.snapshot().unwrap(), renamed);
+    let cleared = reopened
+      .set_opencode_extensions(RpcSetOpenCodeExtensionsRequest {
+        expected_revision: renamed.revision,
+        profile_id: id.clone(),
+        extensions: OpenCodeExtensions::default(),
+      })
+      .unwrap();
+    let resolved = reopened.resolve(&id).unwrap();
+    assert_eq!(resolved.environment[CONFIG_CONTENT], base);
+    assert_eq!(resolved.environment["EXAMPLE_TOKEN"], "private-environment-value");
+    let retyped = reopened
+      .save(RpcSaveProfileRequest {
+        expected_revision: cleared.revision,
+        ..retype
+      })
+      .unwrap();
+    assert_eq!(retyped.profiles[0].provider, Provider::Codex);
+    assert!(
+      reopened
+        .set_opencode_extensions(RpcSetOpenCodeExtensionsRequest {
+          expected_revision: retyped.revision,
+          profile_id: id,
+          extensions: opencode_extension("second"),
+        })
+        .is_err()
+    );
+    assert_eq!(reopened.snapshot().unwrap(), retyped);
+  }
+
+  #[test]
+  fn opencode_overlay_rejects_invalid_base_or_oversized_environment_atomically() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(file.clone())).unwrap();
+    for environment in [
+      BTreeMap::from([(CONFIG_CONTENT.into(), "{private-invalid-base".into())]),
+      (0..64)
+        .map(|index| (format!("EXAMPLE_{index}"), "value".into()))
+        .collect(),
+    ] {
+      let mut input = managed(directory.path());
+      input.provider = Provider::OpenCode;
+      input.environment = Some(environment);
+      let saved = save(&store, input);
+      let id = &saved.profiles.last().unwrap().profile_id;
+      let before = std::fs::read(&file).unwrap();
+      let result = store
+        .set_opencode_extensions(RpcSetOpenCodeExtensionsRequest {
+          expected_revision: saved.revision,
+          profile_id: id.clone(),
+          extensions: opencode_extension("second"),
+        })
+        .unwrap_err();
+      assert!(!result.contains("private-invalid-base"));
+      assert_eq!(store.snapshot().unwrap(), saved);
+      assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
   }
 
   #[test]

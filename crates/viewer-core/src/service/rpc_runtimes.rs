@@ -37,6 +37,18 @@ impl ViewerService {
     self.sessions.runtimes.changed();
     Ok(snapshot)
   }
+  pub async fn set_opencode_runtime_extensions(
+    &self,
+    request: RpcSetOpenCodeExtensionsRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_opencode_extensions(request))
+      .await
+      .map_err(|_| "Could not save OpenCode runtime extensions")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
   pub async fn delete_rpc_runtime_profile(
     &self,
     request: RpcRemoveProfileRequest,
