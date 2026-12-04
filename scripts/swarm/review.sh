@@ -164,6 +164,14 @@ run_swarm_review() (
         ;;
     esac
     previous_permission=$(jq -er .interaction_id "$evidence_dir/permission.json")
+    if [[ $step == commit && ${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0} == 1 ]]; then
+      local prefix="$evidence_dir/grok-interactive-commit" choice
+      choice=$(jq -er '.permission_decisions | index("allow_once") | numbers | . + 1' "$evidence_dir/permission.json")
+      verify_interactive_attention "$owner" "$reviewer" "$job" "$prefix" "$evidence_dir/native-attention.json"
+      SWARM_FIXTURE_FORGE_ACTOR=pilot submit_interactive_answer "$owner" "$job" "$prefix" "$choice" \
+        'Permission request' 'Allow once'
+      return
+    fi
     jq -ce --arg request_id "$(new_id)" --arg interaction_id "$previous_permission" '
       .attention | {type:"rpc", request_id:$request_id, runtime_id, instance_id, interaction_id:$interaction_id,
         response:{type:"permission", decision:"allow_once"}}

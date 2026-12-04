@@ -30,6 +30,7 @@ use super::review_job::{Detail, FeedbackReceiptDelivery, FeedbackRequest, Reconc
 use super::reviews::{FeedbackDelivery, ReportedReviewDecision, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
 use super::transport::{Client, retryable_project_read, serve};
+use super::worker_answer_prompt;
 use super::worker_answers::WorkerAnswers;
 use super::{Change, Command, Credential, JobStatus, ProjectSnapshot, Reply, SharedJob, Store, WorktreeStatus};
 
@@ -188,14 +189,19 @@ enum ProjectCommand {
   SendStatus { job: Uuid, request_id: Option<Uuid> },
   /// Stop a job on its worker client.
   Stop { job: Uuid },
-  /// Answer the exact pending interaction using a JSON object on stdin.
+  /// Answer an exact pending interaction using JSON on stdin or a terminal prompt.
   ///
   /// Use answer-status with the request ID from that answer to check its outcome.
-  Answer { job: Uuid },
+  Answer {
+    job: Uuid,
+    /// Open the original worker's pending requests and confirm a reply.
+    #[arg(long)]
+    interactive: bool,
+  },
   /// Read the original worker's private answer receipt by request ID.
   AnswerStatus {
     job: Uuid,
-    /// The request ID from the original answer JSON.
+    /// The private request ID from the original worker answer.
     #[arg(long)]
     request_id: Uuid,
   },
@@ -687,12 +693,23 @@ impl ProjectArgs {
         let (daemon, receipt) = local_jobs()?.active(job).await?;
         return crate::print_control(&daemon.stop(&receipt, Uuid::new_v4()).await?, json);
       }
-      ProjectCommand::Answer { job } => {
-        let answer = crate::read_answer()?;
+      ProjectCommand::Answer { job, interactive } => {
+        let scripted = (!interactive).then(crate::read_answer).transpose()?;
         let (state_root, runs) = worker_answer_state()?;
         let local = LocalJobReader::new(&client, &credential, &runs);
+        let (answer, preview) = if let Some(answer) = scripted {
+          (answer, None)
+        } else {
+          let preview = WorkerAnswers::preview(&local, job).await?;
+          let Some(answer) = worker_answer_prompt::prompt(&preview.attention, io::stdin().lock(), io::stderr().lock())?
+          else {
+            eprintln!("No worker answer sent.");
+            return Ok(());
+          };
+          (answer, Some(preview))
+        };
         let result = WorkerAnswers::new(&state_root, &credential)
-          .submit(&local, job, answer)
+          .submit(&local, job, answer, preview.as_ref())
           .await?;
         display_worker_answer(&result, json)?;
         ensure!(
@@ -1490,7 +1507,11 @@ mod tests {
     assert_eq!(missing_request.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     assert!(matches!(
       project_command(&["answer", JOB]).unwrap(),
-      ProjectCommand::Answer { job } if job == expected_job
+      ProjectCommand::Answer { job, interactive: false } if job == expected_job
+    ));
+    assert!(matches!(
+      project_command(&["answer", JOB, "--interactive"]).unwrap(),
+      ProjectCommand::Answer { job, interactive: true } if job == expected_job
     ));
     assert!(project_command(&["answer", JOB, "--request-id", REQUEST]).is_err());
   }

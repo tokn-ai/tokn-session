@@ -6,7 +6,9 @@ use tokn_session_storage::{read_private_json, try_acquire_private_lock, update_p
 use uuid::Uuid;
 
 use crate::dispatch;
-use crate::managed::{ActionResult, ActionStatus, Answer, AnswerFingerprint, Managed, Receipt, verify_receipt};
+use crate::managed::{
+  ActionResult, ActionStatus, Answer, AnswerFingerprint, Attention, Managed, Receipt, verify_receipt,
+};
 use crate::runs::{ManagedRun, Run};
 
 use super::Credential;
@@ -60,6 +62,11 @@ pub(super) struct WorkerAnswers {
   directory: PathBuf,
 }
 
+pub(super) struct AnswerPreview {
+  receipt: Receipt,
+  pub(super) attention: Attention,
+}
+
 impl WorkerAnswers {
   pub(super) fn new(root: &Path, credential: &Credential) -> Self {
     Self {
@@ -70,7 +77,24 @@ impl WorkerAnswers {
     }
   }
 
-  pub(super) async fn submit(&self, local: &LocalJobReader<'_>, job: Uuid, answer: Answer) -> Result<ActionResult> {
+  pub(super) async fn preview(local: &LocalJobReader<'_>, job: Uuid) -> Result<AnswerPreview> {
+    let (_, run) = local.load(job).await.map_err(local_access_error)?;
+    let binding = run.managed.as_ref().context(MISSING)?;
+    let (daemon, receipt) = current_worker(binding)
+      .await
+      .context("The local daemon has no verified receipt for this worker")?;
+    let attention = daemon.answer_attention(&receipt).await?;
+    local.recheck(&run).await.map_err(local_access_error)?;
+    Ok(AnswerPreview { receipt, attention })
+  }
+
+  pub(super) async fn submit(
+    &self,
+    local: &LocalJobReader<'_>,
+    job: Uuid,
+    answer: Answer,
+    presented: Option<&AnswerPreview>,
+  ) -> Result<ActionResult> {
     let request_id = answer.request_id();
     verify_request_id(request_id)?;
     let (admission, run) = local.load(job).await.map_err(local_access_error)?;
@@ -94,7 +118,16 @@ impl WorkerAnswers {
     let (daemon, receipt) = current_worker(binding)
       .await
       .context("The local daemon has no verified receipt for this worker")?;
-    daemon.validate_answer(&receipt, &answer).await?;
+    if let Some(preview) = presented {
+      verify_receipt(&preview.receipt, &receipt)
+        .context("The displayed worker session changed; reopen it before answering")?;
+      daemon
+        .answer_attention(&receipt)
+        .await?
+        .verify_presented_request(&preview.attention, &answer)?;
+    } else {
+      daemon.validate_answer(&receipt, &answer).await?;
+    }
     let record = Record {
       version: VERSION,
       request_id,
@@ -111,6 +144,9 @@ impl WorkerAnswers {
     // of this ID is a receipt lookup, including after interruption or expiry.
     local.recheck(&run).await.map_err(local_access_error)?;
     self.reserve(&record)?;
+    if presented.is_some() {
+      eprintln!("Swarm worker answer request {request_id}");
+    }
     let result = daemon.submit_answer(&receipt, answer).await?;
     let result = self.retain_evidence(&record, result.status)?;
     local.recheck(&run).await.map_err(local_access_error)?;

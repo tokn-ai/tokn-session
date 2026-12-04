@@ -31,6 +31,8 @@ Set SWARM_FIXTURE_FOLLOW_UP_RECEIPTS=1 to exercise recovery of private
 follow-ups after a lost result and verify that a replay sends no second input.
 Set SWARM_FIXTURE_ANSWER_RECEIPTS=1 to verify lost private worker answers
 with a native Grok permission or OpenCode question.
+Set SWARM_FIXTURE_INTERACTIVE_ANSWERS=1 to exercise private terminal answers
+from shared attention with native Grok and OpenCode workers.
 Set SWARM_FIXTURE_TASK_INTAKE=1 to verify private selected-task input and
 receipt recovery with native Grok or OpenCode coordinators.
 Set SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1 to interrupt a disposable OpenCode
@@ -101,6 +103,11 @@ case ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} in
   0) ;;
   1) [[ $provider == grok || $provider == opencode ]] || fail 'Answer receipts require Grok or OpenCode.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_ANSWER_RECEIPTS.' ;;
+esac
+case ${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0} in
+  0) ;;
+  1) [[ $provider == grok || $provider == opencode ]] || fail 'Interactive answers require Grok or OpenCode.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_INTERACTIVE_ANSWERS.' ;;
 esac
 case ${SWARM_FIXTURE_TASK_INTAKE:-0} in
   0) ;;
@@ -343,6 +350,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   printf 'transport=%s\n' "$transport_mode"
   printf 'follow_up_receipts=%s\n' "${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0}"
   printf 'answer_receipts=%s\n' "${SWARM_FIXTURE_ANSWER_RECEIPTS:-0}"
+  printf 'interactive_answers=%s\n' "${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0}"
   printf 'task_intake=%s\n' "${SWARM_FIXTURE_TASK_INTAKE:-0}"
   printf 'opencode_send_recovery=%s\n' "${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0}"
   printf 'manual_feedback_recovery=%s\n' "$manual_feedback_recovery"
@@ -518,6 +526,9 @@ if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
 fi
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 ]]; then
   source "$scenario_dir/answer-receipts.sh"
+fi
+if [[ ${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0} == 1 ]]; then
+  source "$scenario_dir/interactive-answers.sh"
 fi
 if [[ ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ]]; then
   source "$scenario_dir/task-intake.sh"

@@ -10,7 +10,10 @@ use crate::worktree::{self, WorktreeTarget};
 
 mod attention;
 mod control;
-pub(crate) use attention::{ActionResult, ActionStatus, Answer, AnswerFingerprint, Attention, verify_receipt};
+pub(crate) use attention::{
+  ActionResult, ActionStatus, Answer, AnswerFingerprint, Attention, Interaction, InteractionKind, MAX_ANSWER_LENGTH,
+  PermissionDecision, PiAnswer, PiDialog, Question, QuestionAnswer, RpcAnswer, verify_receipt,
+};
 pub(crate) use control::{ControlResult, Delivery, follow_up_fingerprint};
 
 pub(crate) struct Managed(DaemonClient);
