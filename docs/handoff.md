@@ -245,6 +245,9 @@ SDK protocol 6 can start message delivery and return the daemon's pending
 receipt. The same caller can then respond to native interactions before the
 provider confirms admission. This uses the existing input ledger and delivery
 fences. Grok ACP still supplies definitive admission through its terminal reply.
+SDK protocol 7 adds an exact read-only comparison for a saved OpenCode overlay.
+After an uncertain write, callers can check the current overlay and its revision
+without receiving stored configuration values or resubmitting the update.
 Grok uses a session's saved MCP configuration before its first prompt and when
 a new instance attaches. Live replacement applies to the current instance.
 Apps can separately save or clear the configuration for future attachments.

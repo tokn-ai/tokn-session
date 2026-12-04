@@ -111,9 +111,11 @@ write, denies a separate write, and cancels a held turn. The model records
 request counts and the test checks that the denied file stays absent.
 
 The extension scenario updates an existing managed OpenCode profile with
-private inline configuration. It verifies the connected runtime keeps its
-original configuration until restarted and that the new runtime retains the
-caller-owned MCP server while using the replacement tool. The scenario also
+private inline configuration. After discarding the write responses, a
+reconnected SDK client checks the saved overlay and revision against matching
+and changed desired configurations. The scenario verifies the connected runtime
+keeps its original configuration until restarted and the new runtime retains
+the caller-owned MCP server while using the replacement tool. It also
 checks the native webfetch denial and runs the overridden `explore` subagent
 with custom instructions and its existing per-agent permission rules. Clearing
 the extensions and restarting restores the original tool and subagent and

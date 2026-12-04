@@ -49,6 +49,16 @@ impl ViewerService {
     self.sessions.runtimes.changed();
     Ok(snapshot)
   }
+  pub async fn compare_opencode_runtime_extensions(
+    &self,
+    request: RpcCompareOpenCodeExtensionsRequest,
+  ) -> Result<RpcOpenCodeExtensionsMatch, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    tokio::task::spawn_blocking(move || profiles.compare_opencode_extensions(request))
+      .await
+      .map_err(|_| "Could not compare saved OpenCode runtime extensions")?
+  }
   pub async fn delete_rpc_runtime_profile(
     &self,
     request: RpcRemoveProfileRequest,

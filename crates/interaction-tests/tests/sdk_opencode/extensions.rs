@@ -138,6 +138,11 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   let original = client.start_runtime(Uuid::new_v4(), profile_id, saved.revision).await?;
   let original_session = launch_session(&client, &project, &original, BASE_PROMPT).await?;
   check_original_config(&original_session, &model, BASE_PROMPT, 0, true).await?;
+  let original_request_id = original_session
+    .snapshot()
+    .await?
+    .ok_or("Missing original session snapshot")?
+    .request_id;
   assert_eq!(document.activity("base").calls(), 1);
   assert_eq!(document.state.reads.load(Ordering::SeqCst), 1);
   assert_eq!(document.activity("overlay").requests(), 0);
@@ -165,16 +170,48 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
       ),
     ]),
   };
+  let empty = Extensions::default();
+  assert_eq!(
+    check_saved_overlay(&client, profile_id, &empty, true).await?,
+    saved.revision
+  );
+  assert_eq!(
+    check_saved_overlay(&client, profile_id, &extensions, false).await?,
+    saved.revision
+  );
   assert!(
     client
       .set_opencode_extensions(revision, profile_id, &extensions)
       .await
       .is_err()
   );
-  let updated = client
-    .set_opencode_extensions(saved.revision, profile_id, &extensions)
-    .await?;
-  assert!(updated.revision > saved.revision);
+  // Discard the write response and recover the persisted intent from a new SDK client.
+  drop(
+    client
+      .set_opencode_extensions(saved.revision, profile_id, &extensions)
+      .await?,
+  );
+  drop(original_session);
+  drop(client);
+  let client = Client::connect()
+    .await?
+    .ok_or("OpenCode profile daemon did not survive reconnect")?;
+  let updated_revision = check_saved_overlay(&client, profile_id, &extensions, true).await?;
+  assert_eq!(updated_revision, saved.revision + 1);
+  let changed = Extensions {
+    mcp_servers: extensions.mcp_servers.clone(),
+    subagents: extensions.subagents.clone(),
+    deny_native_web_fetch: false,
+  };
+  assert_eq!(
+    check_saved_overlay(&client, profile_id, &changed, false).await?,
+    updated_revision
+  );
+  let updated = client.runtime_profiles().await?;
+  assert_eq!(
+    updated.revision, updated_revision,
+    "comparing overlays changed the profile revision"
+  );
   assert_eq!(
     updated.profiles, saved.profiles,
     "the overlay changed public profile fields"
@@ -182,6 +219,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   assert!(!serde_json::to_string(&updated)?.contains(CALLER_TOKEN));
 
   let request_count = model.requests().len();
+  let original_session = client.session(original_request_id);
   assert_admitted(
     original_session
       .send(&Message::new(Uuid::new_v4(), LIVE_PROMPT))
@@ -198,6 +236,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     0,
     "saving the overlay changed the running process"
   );
+  drop(original_session);
 
   assert!(client.close_runtime(Uuid::new_v4(), &original).await?);
   let base_requests = document.activity("base").requests();
@@ -218,10 +257,27 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     "the superseded private MCP endpoint was contacted"
   );
 
-  let cleared = client
-    .set_opencode_extensions(updated.revision, profile_id, &Extensions::default())
-    .await?;
-  assert!(cleared.revision > updated.revision);
+  drop(
+    client
+      .set_opencode_extensions(updated.revision, profile_id, &empty)
+      .await?,
+  );
+  drop(session);
+  drop(client);
+  let client = Client::connect()
+    .await?
+    .ok_or("OpenCode profile daemon did not survive clearing the overlay")?;
+  let cleared_revision = check_saved_overlay(&client, profile_id, &empty, true).await?;
+  assert_eq!(cleared_revision, updated.revision + 1);
+  assert_eq!(
+    check_saved_overlay(&client, profile_id, &extensions, false).await?,
+    cleared_revision
+  );
+  let cleared = client.runtime_profiles().await?;
+  assert_eq!(
+    cleared.revision, cleared_revision,
+    "comparing cleared overlays changed the profile revision"
+  );
   assert_eq!(cleared.profiles, saved.profiles);
   assert!(client.close_runtime(Uuid::new_v4(), &updated_runtime).await?);
   let overlay_requests = document.activity("overlay").requests();
@@ -252,6 +308,18 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   );
   client.shutdown().await?;
   Ok(())
+}
+
+async fn check_saved_overlay(
+  client: &Client,
+  profile_id: &str,
+  desired: &Extensions,
+  expected_match: bool,
+) -> TestResult<u64> {
+  let observed = client.compare_opencode_extensions(profile_id, desired).await?;
+  assert_eq!(observed.profile_id, profile_id);
+  assert_eq!(observed.matches_current, expected_match);
+  Ok(observed.revision)
 }
 
 fn original_inline_config(document: &DocumentFixture) -> String {

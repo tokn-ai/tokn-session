@@ -1,9 +1,13 @@
 //! Application-provided overrides for a managed OpenCode runtime.
 use crate::{Client, Error, McpServer, Provider, RuntimeMode, RuntimeProfileInput, RuntimeProfiles};
 use std::collections::BTreeMap;
-use tokn_viewer_core::{opencode_extensions::OpenCodeExtensions, rpc_profiles::RpcSetOpenCodeExtensionsRequest};
+use tokn_viewer_core::{
+  opencode_extensions::OpenCodeExtensions,
+  rpc_profiles::{RpcCompareOpenCodeExtensionsRequest, RpcSetOpenCodeExtensionsRequest},
+};
 
 pub use tokn_viewer_core::opencode_extensions::SubagentDefinition;
+pub use tokn_viewer_core::rpc_profiles::RpcOpenCodeExtensionsMatch as OpenCodeExtensionsMatch;
 
 const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
 
@@ -85,5 +89,30 @@ impl Client {
         },
       )
       .await
+  }
+
+  /// Check whether the saved overlay exactly matches the desired configuration.
+  /// Use this after an uncertain write to observe the current revision and
+  /// matching state. A write still in progress may change that state later.
+  pub async fn compare_opencode_extensions(
+    &self,
+    profile_id: &str,
+    extensions: &Extensions,
+  ) -> Result<OpenCodeExtensionsMatch, Error> {
+    let observed: OpenCodeExtensionsMatch = self
+      .request(
+        "compare_opencode_runtime_extensions",
+        RpcCompareOpenCodeExtensionsRequest {
+          profile_id: profile_id.into(),
+          extensions: extensions.to_overlay(),
+        },
+      )
+      .await?;
+    if observed.profile_id != profile_id {
+      return Err(Error::InvalidResponse(
+        "The daemon compared extensions for a different profile.".into(),
+      ));
+    }
+    Ok(observed)
   }
 }

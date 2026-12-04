@@ -106,6 +106,21 @@ pub struct RpcSetOpenCodeExtensionsRequest {
   pub extensions: OpenCodeExtensions,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcCompareOpenCodeExtensionsRequest {
+  pub profile_id: String,
+  pub extensions: OpenCodeExtensions,
+}
+
+/// An exact comparison against one saved overlay at the observed revision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RpcOpenCodeExtensionsMatch {
+  pub profile_id: String,
+  pub revision: u64,
+  pub matches_current: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RpcRemoveProfileRequest {
@@ -481,6 +496,27 @@ impl RpcProfileStore {
       profile.opencode_extensions = request.extensions;
       profile.opencode_environment()?;
       Ok(())
+    })
+  }
+
+  /// Inspect saved state without writing configuration or connecting a runtime.
+  pub fn compare_opencode_extensions(
+    &self,
+    request: RpcCompareOpenCodeExtensionsRequest,
+  ) -> Result<RpcOpenCodeExtensionsMatch, String> {
+    let stored = self.read()?;
+    let profile = stored
+      .profiles
+      .into_iter()
+      .find(|profile| profile.profile_id == request.profile_id)
+      .ok_or("Runtime profile no longer exists; reload the configuration")?;
+    if !profile.is_managed_opencode() {
+      return Err("OpenCode extensions require a managed OpenCode runtime profile".into());
+    }
+    Ok(RpcOpenCodeExtensionsMatch {
+      profile_id: profile.profile_id,
+      revision: stored.revision,
+      matches_current: profile.opencode_extensions == request.extensions,
     })
   }
 
@@ -986,6 +1022,131 @@ mod tests {
         .is_err()
     );
     assert_eq!(reopened.snapshot().unwrap(), retyped);
+  }
+
+  #[test]
+  fn opencode_comparison_reads_exact_saved_state_without_rewriting_the_store() {
+    use tokn_interaction_core::McpTransport;
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(file.clone())).unwrap();
+    let mut input = managed(directory.path());
+    input.provider = Provider::OpenCode;
+    let base = r#"{"provider":{"example":{"options":{"apiKey":"private-inline-key"}}}}"#;
+    input.environment = Some(BTreeMap::from([
+      (CONFIG_CONTENT.into(), base.into()),
+      ("EXAMPLE_TOKEN".into(), "private-environment-value".into()),
+    ]));
+    let initial = save(&store, input);
+    let id = initial.profiles[0].profile_id.clone();
+    let desired = opencode_extension("example");
+    let empty = OpenCodeExtensions::default();
+    let compare = |extensions: &OpenCodeExtensions| {
+      let before = std::fs::read(&file).unwrap();
+      let result = store
+        .compare_opencode_extensions(RpcCompareOpenCodeExtensionsRequest {
+          profile_id: id.clone(),
+          extensions: extensions.clone(),
+        })
+        .unwrap();
+      assert_eq!(std::fs::read(&file).unwrap(), before);
+      assert_eq!(result.profile_id, id);
+      result
+    };
+    assert!(compare(&empty).matches_current);
+    assert!(!compare(&desired).matches_current);
+
+    let write = RpcSetOpenCodeExtensionsRequest {
+      expected_revision: initial.revision,
+      profile_id: id.clone(),
+      extensions: desired.clone(),
+    };
+    // Recover the intended state without using the successful write response.
+    store.set_opencode_extensions(write.clone()).unwrap();
+    let confirmed = compare(&desired);
+    assert_eq!(
+      serde_json::to_value(&confirmed).unwrap(),
+      json!({"profile_id": id, "revision": initial.revision + 1, "matches_current": true})
+    );
+    assert!(!compare(&empty).matches_current);
+    assert!(store.set_opencode_extensions(write).is_err());
+
+    let writer = RpcProfileStore::new(Some(file.clone())).unwrap();
+    let unrelated = save(&writer, attached());
+    assert_eq!(compare(&desired).revision, unrelated.revision);
+    assert!(compare(&desired).matches_current);
+
+    let mut replacement = desired.clone();
+    let McpTransport::Http { headers, .. } = &mut replacement.mcp_servers[0].transport else {
+      panic!("Expected an HTTP extension");
+    };
+    headers.insert("Authorization".into(), "Bearer changed-private-token".into());
+    let replaced = writer
+      .set_opencode_extensions(RpcSetOpenCodeExtensionsRequest {
+        expected_revision: unrelated.revision,
+        profile_id: id.clone(),
+        extensions: replacement.clone(),
+      })
+      .unwrap();
+    assert_eq!(
+      compare(&desired),
+      RpcOpenCodeExtensionsMatch {
+        profile_id: id.clone(),
+        revision: replaced.revision,
+        matches_current: false,
+      }
+    );
+    assert!(compare(&replacement).matches_current);
+
+    let cleared = writer
+      .set_opencode_extensions(RpcSetOpenCodeExtensionsRequest {
+        expected_revision: replaced.revision,
+        profile_id: id.clone(),
+        extensions: empty.clone(),
+      })
+      .unwrap();
+    let current = compare(&empty);
+    assert!(current.matches_current);
+    assert_eq!(current.revision, cleared.revision);
+    assert!(!compare(&replacement).matches_current);
+    let environment = store.resolve(&id).unwrap().environment;
+    assert_eq!(environment[CONFIG_CONTENT], base);
+    assert_eq!(environment["EXAMPLE_TOKEN"], "private-environment-value");
+  }
+
+  #[test]
+  fn opencode_comparison_requires_an_existing_managed_opencode_profile() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = RpcProfileStore::new(None).unwrap();
+    let other = save(&store, managed(directory.path()));
+    let attached = save(
+      &store,
+      RpcRuntimeProfileInput {
+        provider: Provider::OpenCode,
+        name: "Attached OpenCode".into(),
+        endpoint: Some("https://opencode.example/".into()),
+        working_directory: Some(directory.path().to_string_lossy().into_owned()),
+        credentials: None,
+        ..attached()
+      },
+    );
+
+    for profile_id in [
+      uuid::Uuid::new_v4().to_string(),
+      other.profiles[0].profile_id.clone(),
+      attached.profiles[1].profile_id.clone(),
+    ] {
+      assert!(
+        store
+          .compare_opencode_extensions(RpcCompareOpenCodeExtensionsRequest {
+            profile_id,
+            extensions: OpenCodeExtensions::default(),
+          })
+          .is_err()
+      );
+    }
+    assert_eq!(store.snapshot().unwrap(), attached);
   }
 
   #[test]

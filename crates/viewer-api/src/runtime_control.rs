@@ -110,6 +110,7 @@ mod tests {
     for command in [
       "sdk_info",
       "set_opencode_runtime_extensions",
+      "compare_opencode_runtime_extensions",
       "begin_sdk_session_input",
       "get_session_input_receipt",
       "lookup_session_input_receipt",
@@ -144,6 +145,13 @@ mod tests {
     let body: crate::daemon::SdkInfo =
       serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
+    assert_eq!(
+      ask("compare_opencode_runtime_extensions", "Bearer test-token", false)
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::BAD_REQUEST,
+    );
     let attach = Request::post("/api/v1/attach_session")
       .header(header::CONTENT_TYPE, "application/json")
       .header(header::AUTHORIZATION, "Bearer test-token")
@@ -188,6 +196,7 @@ mod tests {
     for command in [
       "sdk_info",
       "set_opencode_runtime_extensions",
+      "compare_opencode_runtime_extensions",
       "begin_sdk_session_input",
       "get_session_input_receipt",
       "lookup_session_input_receipt",

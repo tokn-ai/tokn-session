@@ -232,6 +232,12 @@ The returned snapshot has the new revision. A connected process continues with
 the settings it started with. Use `runtime_inventory` and `close_runtime` to
 close the exact instance when you are ready, then start the updated profile.
 
+If the result of an update is uncertain, call
+`client.compare_opencode_extensions(&profile.profile_id, &extensions)`. The
+daemon compares the complete overlay and returns the observed revision and
+`matches_current` without returning saved configuration values. This describes
+the saved state at the time of the read. An in-flight write can change it.
+
 `extensions.apply_to(&mut profile)` and `to_inline_config()` build caller-owned
 inline configuration. Inline entries written through those methods belong to
 the underlying profile and will be visible again after clearing the overlay.
