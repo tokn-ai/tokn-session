@@ -58,7 +58,7 @@ impl Session {
   /// Read the receipt without providing the original message or resending it.
   /// Missing or conflicting receipt evidence is returned as an unknown status.
   pub async fn lookup_input_receipt(&self, lookup: &InputReceiptLookup) -> Result<InputReceipt, Error> {
-    let request = lookup.request_for(&self.session_key().await?)?;
+    let request = lookup.request_for(&self.published_session_key().await?)?;
     let receipt = self.client.request("lookup_session_input_receipt", request).await?;
     checked_input(lookup.request_id, receipt)
   }

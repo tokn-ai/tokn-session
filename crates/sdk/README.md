@@ -101,9 +101,20 @@ fingerprint identifies the exact input, including attachment order, model
 intent, and delivery mode. A known or guessed message can be checked against
 the fingerprint, so the handle still needs private storage.
 
-An unknown receipt can mean the daemon lost or evicted the evidence. An
-accepted receipt confirms admission. The current session state reports turn
-completion.
+The daemon saves a private reservation before sending a follow-up. A new
+daemon can recover the admission status from the same journal. It returns a
+retained result for an exact retry and rejects reuse of the UUID with altered
+input or a different session. An interruption before admission was confirmed
+leaves the exact request protected from replay, with status `Unknown`.
+Unknown also covers inputs without matching saved evidence, such as requests
+from before durable receipts were introduced. Inspect the conversation before
+issuing new input after an ambiguous outcome.
+
+An accepted receipt confirms admission. The session state reports turn
+completion. The journal retains the request identity, fingerprint and
+delivery status. Model result details are available from the live receipt
+cache. Durable receipts remain available across restarts as long as the
+daemon's private journal is retained.
 `cancel_turn` requests cancellation through a verified native session key.
 `stop` uses the managed session identity and can cancel a pending creation.
 

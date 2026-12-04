@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 22;
+pub const SDK_PROTOCOL_VERSION: u32 = 23;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -181,16 +181,8 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "attach_session" => encode(state.service.attach_session(request!("request")).await),
     "submit_bound_input" => call!(submit_bound_input),
     "begin_sdk_session_input" => call!(begin_sdk_session_input),
-    "get_session_input_receipt" => state
-      .service
-      .get_session_input_receipt(request!("request"))
-      .map_err(invalid)
-      .and_then(encode),
-    "lookup_session_input_receipt" => state
-      .service
-      .lookup_session_input_receipt(request!("request"))
-      .map_err(invalid)
-      .and_then(encode),
+    "get_session_input_receipt" => call!(get_session_input_receipt),
+    "lookup_session_input_receipt" => call!(lookup_session_input_receipt),
     "list_session_mcp_servers" => encode(state.service.list_session_mcp_servers(request!("request")).await),
     "get_codex_mcp_server_status" => encode(state.service.get_codex_mcp_server_status(request!("request")).await),
     "session_mcp_configuration" => encode(state.service.session_mcp_configuration(request!("request")).await),

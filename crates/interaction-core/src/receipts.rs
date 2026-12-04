@@ -100,6 +100,14 @@ impl<R: Clone> ReceiptLedger<R> {
     }
   }
 
+  /// Release an in-memory reservation when a durable authority preempts it
+  /// before dispatch. A settled receipt can never be removed this way.
+  pub(crate) fn release_uncommitted(&mut self, request_id: &str) {
+    if self.entries.get(request_id).is_some_and(|entry| !entry.complete) {
+      self.entries.remove(request_id);
+    }
+  }
+
   pub fn len(&self) -> usize {
     self.entries.len()
   }

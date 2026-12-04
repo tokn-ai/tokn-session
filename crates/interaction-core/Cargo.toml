@@ -12,6 +12,7 @@ description = "Provider-independent runtime interactions, state, and command adm
 acp-stdio = ["tokio/process"]
 
 [dependencies]
+rusqlite = { version = "0.40", features = ["bundled", "limits"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

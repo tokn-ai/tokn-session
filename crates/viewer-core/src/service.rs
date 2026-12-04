@@ -772,6 +772,13 @@ impl ViewerService {
         .map_err(|error| error.to_string())?
         .join(session_directory)
     };
+    if owner == crate::runtimes::RuntimeOwnership::Daemon {
+      service.input_broker = crate::input::InputBroker(
+        tokn_interaction_core::admission::InputBroker::with_message_receipt_journal(
+          session_directory.join("input-receipts/receipts.sqlite3"),
+        ),
+      );
+    }
     service.sessions = crate::session_supervisor::SessionSupervisor::new_with_codex_human_command_reviewer(
       Some(session_directory),
       service.interactions.clone(),

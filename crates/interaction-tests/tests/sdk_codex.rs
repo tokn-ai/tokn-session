@@ -5,6 +5,8 @@ mod child_attention;
 mod live_subagents;
 #[path = "sdk_codex/mcp_overlay.rs"]
 mod mcp_overlay;
+#[path = "sdk_codex/restart_receipts.rs"]
+mod restart_receipts;
 #[path = "sdk_codex/subagents.rs"]
 mod subagents;
 #[path = "sdk_codex/web_policy.rs"]

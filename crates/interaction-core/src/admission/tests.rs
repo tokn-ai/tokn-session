@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "durable_tests.rs"]
+mod durable_tests;
+
 fn request(text: &str) -> SubmitSessionInputRequest {
   SubmitSessionInputRequest {
     delivery: None,

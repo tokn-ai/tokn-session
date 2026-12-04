@@ -348,6 +348,11 @@ native interruption of the exact child's current execution. The OpenCode
 interrupt reply acknowledges dispatch and cleanup follows asynchronously.
 The SDK can prepare and save a cancellation handle for passive lookup of its
 exact retained receipt on the same daemon after runtime retirement.
+SDK protocol 23 durably reserves daemon follow-up request UUIDs before
+dispatch and saves their admission status in a private SQLite journal. The
+exact session and payload fingerprints fence retries across daemon restarts.
+Unsettled reservations return Unknown and suppress replay. Lookup leaves the
+native runtime alone.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

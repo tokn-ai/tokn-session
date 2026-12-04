@@ -252,6 +252,13 @@ The Codex child approval case checks the request on the native child through
 the exact parent. Cancelling the approval interrupts only the child's turn,
 leaves the requested command unexecuted, and retains a response receipt.
 
+The Codex restart receipt case sends a real follow-up with an image and
+releases the upload. After a daemon restart, both SDK session locators read
+the serialized receipt handle. Exact retries leave the runtime inactive,
+and the same request ID rejects changed text or attachments before resolving
+uploads. A new request resumes the same native thread on its current saved
+profile and sends one model prompt.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \

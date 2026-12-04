@@ -684,7 +684,14 @@ impl Session {
   /// Inspect the receipt for this exact message without submitting anything.
   /// An unknown receipt indicates the daemon cannot settle its delivery.
   pub async fn input_receipt(&self, message: &Message) -> Result<InputReceipt, Error> {
-    self.message("get_session_input_receipt", message).await
+    let receipt = self
+      .client
+      .request(
+        "get_session_input_receipt",
+        message.wire_request(self.published_session_key().await?),
+      )
+      .await?;
+    checked_input(message.request_id, receipt)
   }
 
   async fn message(&self, command: &'static str, message: &Message) -> Result<InputReceipt, Error> {
