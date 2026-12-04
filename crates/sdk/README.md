@@ -193,6 +193,22 @@ can apply an already-pending MCP configuration refresh during the lookup.
 Retired bindings return `StaleTarget`. App-server versions without named status
 support return `Unsupported`.
 
+### Codex web search
+
+Save a managed Codex profile with
+`client.save_codex_runtime_profile(revision, profile, codex::CodexWebSearchPolicy::Disabled)`.
+Select that profile when preparing a session. Codex applies the saved policy
+when Tokn starts or cold-resumes a thread. The stock `web_search` tool is
+omitted from the model's tools and configured MCP servers keep their settings.
+
+Use `client.set_codex_web_search_policy(revision, profile_id, policy)` to update
+an existing profile. `Inherit` uses Codex's native configuration. An existing
+runtime holds its launch-time policy. The next runtime uses the current saved
+revision, including when it resumes the original native session after a daemon
+restart. Check `runtime_profiles()` and the profile's `codex_web_search_policy`
+after an interrupted save. Tokn keeps the override in its own profile store and
+passes it through the private app-server connection.
+
 ### Grok MCP configuration
 
 For a new Grok session, prepare the launch with `Provider::Grok` and call

@@ -50,6 +50,30 @@ impl ViewerService {
     self.sessions.runtimes.changed();
     Ok(snapshot)
   }
+  pub async fn save_codex_runtime_profile(
+    &self,
+    request: RpcSaveCodexProfileRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.save_codex_profile(request))
+      .await
+      .map_err(|_| "Could not save Codex runtime profile")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn set_codex_web_search_policy(
+    &self,
+    request: RpcSetCodexWebSearchPolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_web_search_policy(request))
+      .await
+      .map_err(|_| "Could not save the Codex web search policy")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
   pub async fn set_grok_web_policy(
     &self,
     request: RpcSetGrokWebPolicyRequest,

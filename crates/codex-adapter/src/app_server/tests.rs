@@ -541,6 +541,110 @@ async fn creation_preserves_native_history_descriptor_without_sending_input() {
 }
 
 #[tokio::test]
+async fn managed_web_search_policy_overrides_native_config_at_thread_start() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let creation = tokio::spawn(async move {
+    adapter
+      .create_thread_with_descriptor_and_web_search_policy(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          config: BTreeMap::from([
+            ("web_search".into(), json!("cached")),
+            ("model_reasoning_effort".into(), json!("low")),
+          ]),
+          ephemeral: Some(false),
+          ..Default::default()
+        },
+        wire::CodexWebSearchPolicy::Disabled,
+      )
+      .await
+  });
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  assert_eq!(
+    request["params"],
+    json!({"cwd":"/test/project","ephemeral":false,"config":{"web_search":"disabled","model_reasoning_effort":"low"}})
+  );
+  let mut created = thread("created-thread", "idle");
+  created["cwd"] = json!("/test/project");
+  created["path"] = json!("/native/history/session.jsonl");
+  created["ephemeral"] = json!(false);
+  peer
+    .answer(
+      &request,
+      json!({"thread":created,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  assert_eq!(
+    creation.await.unwrap().unwrap().target.session_id.as_deref(),
+    Some("created-thread")
+  );
+}
+
+#[tokio::test]
+async fn managed_web_search_policy_applies_to_both_native_resume_paths() {
+  for path in [None, Some("/fixture/verified rollout.jsonl")] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let resume = tokio::spawn(async move {
+      let policy = wire::CodexWebSearchPolicy::Disabled;
+      match path {
+        Some(path) => {
+          adapter
+            .resume_thread_from_rollout_with_web_search_policy("thread-one", Path::new(path), policy)
+            .await
+        }
+        None => adapter.resume_thread_with_web_search_policy("thread-one", policy).await,
+      }
+    });
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    let mut params = json!({"threadId":"thread-one","excludeTurns":true,"config":{"web_search":"disabled"}});
+    let mut resumed = thread("thread-one", "idle");
+    if let Some(path) = path {
+      params["path"] = json!(path);
+      resumed["path"] = json!(path);
+    }
+    assert_eq!(request["params"], params);
+    peer.answer(&request, json!({"thread":resumed})).await;
+    assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
+  }
+}
+
+#[tokio::test]
+async fn disabled_web_search_requires_a_supported_managed_app_server() {
+  for (ownership, user_agent) in [
+    (Ownership::Managed, "codex/0.81.0 (Linux)"),
+    (Ownership::Managed, "unknown"),
+    (Ownership::Attached, NAMED_MCP_USER_AGENT),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(ownership, user_agent).await;
+    let policy = wire::CodexWebSearchPolicy::Disabled;
+    assert_eq!(
+      adapter
+        .create_thread_with_descriptor_and_web_search_policy(ThreadOptions::default(), policy)
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    assert_eq!(
+      adapter
+        .resume_thread_with_web_search_policy("thread-one", policy)
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+    bind_test_thread(&adapter, &mut peer).await;
+  }
+}
+
+#[tokio::test]
 async fn creation_descriptor_mismatches_remain_uncertain() {
   for (field, value) in [
     ("cwd", json!("/another/project")),

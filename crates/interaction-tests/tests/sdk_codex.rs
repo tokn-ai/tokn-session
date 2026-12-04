@@ -1,4 +1,7 @@
 //! Exercise the public SDK against pinned Codex in the offline Linux runner.
+#[path = "sdk_codex/web_policy.rs"]
+mod web_policy;
+
 use axum::{
   Json, Router,
   extract::State,
@@ -28,6 +31,7 @@ const DISABLED: &str = "fixture_disabled";
 const MISSING: &str = "fixture_not_configured";
 const PROFILE_NAME: &str = "Offline Codex MCP fixture";
 const PROMPT: &str = "Reply with a short local fixture result.";
+const LOOKUP_TOOL: &str = "fixture_lookup";
 
 #[tokio::test]
 #[ignore = "requires the pinned Codex CLI package in the network-disabled SDK Docker runner"]
@@ -38,10 +42,9 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
   let executable = env::var("TOKN_SESSION_CODEX_EXECUTABLE")?;
   let project_dir = root.join("codex-mcp-project");
   fs::create_dir(&project_dir)?;
-  fs::create_dir_all(&codex_home)?;
   let model = ModelServer::start(vec![ModelStep::text("Local Codex fixture result.")]).await?;
   let mcp = McpFixture::start().await?;
-  configure(&codex_home, &project_dir, &model, &mcp)?;
+  configure(&codex_home, &project_dir, &model, &mcp, "fixture-model", "disabled")?;
 
   assert!(Client::connect().await?.is_none());
   let client = Client::connect_or_start(&cli).await?;
@@ -49,22 +52,7 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
   let profiles = client
     .save_runtime_profile(
       client.runtime_profiles().await?.revision,
-      RuntimeProfileInput {
-        profile_id: None,
-        name: PROFILE_NAME.into(),
-        provider: Provider::Codex,
-        mode: RuntimeMode::Managed,
-        executable: Some(executable),
-        arguments: Vec::new(),
-        working_directory: Some(project_dir.to_string_lossy().into_owned()),
-        endpoint: None,
-        environment: Some(BTreeMap::from([(
-          "CODEX_HOME".into(),
-          codex_home.to_string_lossy().into_owned(),
-        )])),
-        credentials: None,
-        is_default: false,
-      },
+      profile_input(PROFILE_NAME, executable, &project_dir, &codex_home, false),
     )
     .await?;
   let profile = profiles
@@ -146,15 +134,48 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
   Ok(())
 }
 
-fn configure(codex_home: &Path, project: &Path, model: &ModelServer, mcp: &McpFixture) -> TestResult {
+fn profile_input(
+  name: &str,
+  executable: String,
+  project: &Path,
+  codex_home: &Path,
+  is_default: bool,
+) -> RuntimeProfileInput {
+  RuntimeProfileInput {
+    profile_id: None,
+    name: name.into(),
+    provider: Provider::Codex,
+    mode: RuntimeMode::Managed,
+    executable: Some(executable),
+    arguments: Vec::new(),
+    working_directory: Some(project.to_string_lossy().into_owned()),
+    endpoint: None,
+    environment: Some(BTreeMap::from([(
+      "CODEX_HOME".into(),
+      codex_home.to_string_lossy().into_owned(),
+    )])),
+    credentials: None,
+    is_default,
+  }
+}
+
+fn configure(
+  codex_home: &Path,
+  project: &Path,
+  model: &ModelServer,
+  mcp: &McpFixture,
+  model_name: &str,
+  web_search: &str,
+) -> TestResult {
+  fs::create_dir_all(codex_home)?;
   fs::write(
     codex_home.join("config.toml"),
     format!(
-      r#"model = "fixture-model"
+      r#"model = {model_name:?}
 model_provider = "fixture"
 approval_policy = "never"
 sandbox_mode = "read-only"
-web_search = "disabled"
+web_search = {web_search:?}
 
 [analytics]
 enabled = false
@@ -342,7 +363,7 @@ async fn mcp_request(State(traffic): State<Arc<McpTraffic>>, Json(request): Json
     Some("tools/list") => {
       traffic.tool_lists.fetch_add(1, Ordering::SeqCst);
       json!({"tools": [{
-        "name": "fixture_lookup",
+        "name": LOOKUP_TOOL,
         "description": "Inspect a local fixture.",
         "inputSchema": {"type": "object", "properties": {}},
       }]})

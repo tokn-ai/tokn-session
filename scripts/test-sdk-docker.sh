@@ -78,7 +78,8 @@ trap 'exit 143' TERM
   cd "$root"
   {
     git ls-files --cached -z
-    git ls-files --others --exclude-standard -z -- crates/sdk crates/interaction-tests/tests/sdk_codex.rs \
+    git ls-files --others --exclude-standard -z -- crates/sdk \
+      crates/interaction-tests/tests/sdk_codex.rs crates/interaction-tests/tests/sdk_codex/ \
       crates/interaction-tests/tests/sdk_opencode.rs crates/interaction-tests/tests/sdk_opencode/ \
       crates/interaction-tests/tests/sdk_grok_mcp.rs crates/interaction-tests/tests/sdk_grok_mcp/
   } | while IFS= read -r -d '' file; do
@@ -265,6 +266,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
       fi
       printf "Testing %s\n" "$version"
       run_case sdk_reads_codex_named_mcp_status_on_the_observed_instance codex || result=1
+      run_case web_policy::sdk_controls_native_codex_web_search codex || result=1
     fi
     exit "$result"
   ' sh "$opencode_test" "$grok_test" "$codex_test" 2>&1 | tee "$evidence_dir/acceptance.log"

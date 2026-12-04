@@ -3,6 +3,7 @@
 //! Create with a retained request ID, then use a session handle to recover the
 //! managed session, send input, and answer the interactions it offers.
 
+pub mod codex;
 pub mod grok;
 mod history;
 mod images;

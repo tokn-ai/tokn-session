@@ -134,6 +134,25 @@ fn install_environment(manager: &RpcRuntimeManager, bin: &Path) {
 }
 
 #[test]
+fn discovered_codex_profile_requires_inherited_web_search_policy() {
+  let manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  executable(bin.path(), "codex");
+  install_environment(&manager, bin.path());
+  let project = tempfile::tempdir().unwrap();
+  let discovered = manager.resolve_plan(Provider::Codex, project.path(), None).unwrap();
+  let mut profile = manager
+    .0
+    .resolver
+    .resolve_profile(&discovered.configuration.id, discovered.configuration.revision)
+    .unwrap();
+  assert_eq!(profile.profile.codex_web_search_policy, CodexWebSearchPolicy::Inherit);
+  profile.profile.codex_web_search_policy = CodexWebSearchPolicy::Disabled;
+  assert!(manager.0.resolver.pin_builtin_profile(profile).is_err());
+  assert!(manager.inventory().runtimes.is_empty());
+}
+
+#[test]
 fn saved_grok_web_policy_is_part_of_the_revision_fenced_launch_plan() {
   let manager = manager();
   let bin = tempfile::tempdir().unwrap();

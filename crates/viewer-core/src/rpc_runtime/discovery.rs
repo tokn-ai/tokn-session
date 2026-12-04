@@ -106,6 +106,7 @@ pub(super) fn builtin_profile(
       environment_keys: Vec::new(),
       credential_kind: None,
       grok_web_policy: GrokWebPolicy::Inherit,
+      codex_web_search_policy: CodexWebSearchPolicy::Inherit,
       is_default: false,
     },
     environment: BTreeMap::new(),
@@ -121,6 +122,9 @@ pub(super) fn builtin_profile(
 pub(super) fn validate_builtin(profile: &RpcResolvedProfile) -> Result<(), String> {
   if !profile.profile.grok_web_policy.is_inherited() {
     return Err("The Grok web policy requires a saved managed Grok runtime profile".into());
+  }
+  if !profile.profile.codex_web_search_policy.is_inherited() {
+    return Err("The Codex web search policy requires a saved managed Codex runtime profile".into());
   }
   profile.validate_launch_ready()?;
   if configuration_id(profile)? != profile.profile.profile_id {

@@ -15,7 +15,10 @@ const CODEX_PAGINATED_ROLLOUT_NOT_FOUND: &str = "Codex could not find this chat 
 
 #[derive(Clone)]
 pub(super) enum Handle {
-  Codex(Arc<tokn_codex_adapter::CodexAdapter>),
+  Codex {
+    adapter: Arc<CodexAdapter>,
+    web_search_policy: CodexWebSearchPolicy,
+  },
   Pi(Arc<tokn_pi_adapter::PiAdapter>),
   OpenCode(Arc<tokn_opencode_adapter::OpenCodeAdapter>),
   ZCode {
@@ -72,7 +75,7 @@ impl RuntimeHandle for InstalledHandle {
 impl Handle {
   pub(super) fn adapter(&self) -> Arc<dyn InteractionAdapter> {
     match self {
-      Self::Codex(adapter) => adapter.clone(),
+      Self::Codex { adapter, .. } => adapter.clone(),
       Self::Pi(adapter) => adapter.clone(),
       Self::OpenCode(adapter) => adapter.clone(),
       Self::ZCode { adapter, .. } => adapter.clone(),
@@ -82,8 +85,12 @@ impl Handle {
     }
   }
   pub(super) async fn bind_native(&self, id: &str) -> Result<(), String> {
-    if let Self::Codex(adapter) = self {
-      bind_codex(adapter, id, None)
+    if let Self::Codex {
+      adapter,
+      web_search_policy,
+    } = self
+    {
+      bind_codex(adapter, id, None, *web_search_policy)
         .await
         .map_err(HistoryActivationError::into_message)?;
     }
@@ -92,6 +99,10 @@ impl Handle {
 }
 
 fn codex_resume_error(id: &str, error: &InteractionError) -> HistoryActivationError {
+  if error.kind == ErrorKind::Unsupported {
+    // The adapter rejects an unsupported policy before sending a resume.
+    return HistoryActivationError::NotActivated(error.message.clone());
+  }
   match classify_thread_resume_failure(id, error) {
     ThreadResumeFailure::Archived => HistoryActivationError::NotActivated(CODEX_ARCHIVED.into()),
     ThreadResumeFailure::RolloutNotFound => HistoryActivationError::NotActivated(CODEX_ROLLOUT_NOT_FOUND.into()),
@@ -112,8 +123,13 @@ fn codex_resume_error(id: &str, error: &InteractionError) -> HistoryActivationEr
   }
 }
 
-async fn bind_codex(adapter: &CodexAdapter, id: &str, history_key: Option<&str>) -> Result<(), HistoryActivationError> {
-  let Err(error) = adapter.resume_thread(id).await else {
+async fn bind_codex(
+  adapter: &CodexAdapter,
+  id: &str,
+  history_key: Option<&str>,
+  policy: CodexWebSearchPolicy,
+) -> Result<(), HistoryActivationError> {
+  let Err(error) = adapter.resume_thread_with_web_search_policy(id, policy).await else {
     return Ok(());
   };
   if let Some(key) = history_key
@@ -126,7 +142,7 @@ async fn bind_codex(adapter: &CodexAdapter, id: &str, history_key: Option<&str>)
       .await
       .map_err(HistoryActivationError::NotActivated)?;
     adapter
-      .resume_thread_from_rollout(id, &path)
+      .resume_thread_from_rollout_with_web_search_policy(id, &path, policy)
       .await
       .map_err(|error| codex_resume_error(id, &error))?;
     return Ok(());
@@ -249,7 +265,10 @@ async fn open_other_provider(
       } else {
         tokn_codex_adapter::CodexAdapter::connect(options, endpoint(profile)?, bearer(profile)).await
       };
-      adapter.map(|adapter| Handle::Codex(Arc::new(adapter)))
+      adapter.map(|adapter| Handle::Codex {
+        adapter: Arc::new(adapter),
+        web_search_policy: profile.profile.codex_web_search_policy,
+      })
     }
     Provider::Pi => tokn_pi_adapter::PiAdapter::spawn(
       tokn_pi_adapter::EndpointOptions::new(id),
@@ -552,15 +571,21 @@ impl core_runtime::RuntimeHandle for Handle {
         ));
       }
       let (native_id, working_directory, history_path) = match self {
-        Self::Codex(adapter) => {
+        Self::Codex {
+          adapter,
+          web_search_policy,
+        } => {
           let created = adapter
-            .create_thread_with_descriptor(tokn_codex_adapter::ThreadOptions {
-              cwd: Some(request.working_directory.clone()),
-              model: request.model.as_ref().map(|model| model.model_id.clone()),
-              model_provider: request.model.as_ref().and_then(|model| model.model_provider.clone()),
-              ephemeral: Some(false),
-              ..Default::default()
-            })
+            .create_thread_with_descriptor_and_web_search_policy(
+              tokn_codex_adapter::ThreadOptions {
+                cwd: Some(request.working_directory.clone()),
+                model: request.model.as_ref().map(|model| model.model_id.clone()),
+                model_provider: request.model.as_ref().and_then(|model| model.model_provider.clone()),
+                ephemeral: Some(false),
+                ..Default::default()
+              },
+              *web_search_policy,
+            )
             .await?;
           (
             created
@@ -716,8 +741,12 @@ impl core_runtime::RuntimeHandle for Handle {
 
   fn bind_history<'a>(&'a self, key: &'a str, id: &'a str) -> AdapterFuture<'a, Result<(), HistoryActivationError>> {
     Box::pin(async move {
-      if let Self::Codex(adapter) = self {
-        return bind_codex(adapter, id, Some(key)).await;
+      if let Self::Codex {
+        adapter,
+        web_search_policy,
+      } = self
+      {
+        return bind_codex(adapter, id, Some(key), *web_search_policy).await;
       }
       if let Self::Qoder {
         adapter,
@@ -1118,6 +1147,7 @@ mod tests {
         environment_keys: Vec::new(),
         credential_kind: None,
         grok_web_policy: GrokWebPolicy::Inherit,
+        codex_web_search_policy: CodexWebSearchPolicy::Inherit,
         is_default: false,
       },
       environment: BTreeMap::new(),

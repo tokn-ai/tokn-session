@@ -306,6 +306,11 @@ SDK protocol 16 reads one named MCP server's native connection state on an
 already bound Codex thread. The daemon fences the exact thread and runtime
 instance, projects the status without native tool or authentication details,
 and sends no prompt or resume. Codex may apply a pending native MCP refresh.
+SDK protocol 17 saves a revisioned stock web search policy on managed Codex
+profiles. A new runtime supplies the saved override to native thread start and
+cold resume, including the verified legacy rollout path. Existing runtimes
+retain their launch revision. Codex user and project configuration files stay
+under their existing owners.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

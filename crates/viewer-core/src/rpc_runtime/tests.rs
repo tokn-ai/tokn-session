@@ -377,6 +377,7 @@ fn runtime_errors_redact_explicit_credentials_and_environment_values() {
       environment_keys: vec!["SECRET".into()],
       credential_kind: Some("bearer".into()),
       grok_web_policy: GrokWebPolicy::Inherit,
+      codex_web_search_policy: CodexWebSearchPolicy::Inherit,
       is_default: false,
     },
     environment: BTreeMap::from([("SECRET".into(), "private-env".into())]),

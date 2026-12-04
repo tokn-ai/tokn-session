@@ -5,6 +5,13 @@ fn human_frame(native: &Value) -> bool {
 }
 
 impl Inner {
+  pub(super) fn server_version(&self) -> Option<Version> {
+    let initialize = self.initialize.lock().unwrap_or_else(|error| error.into_inner());
+    let (prefix, _) = initialize["userAgent"].as_str()?.split_once(" (")?;
+    let (_, version) = prefix.rsplit_once('/')?;
+    (version.len() <= 128).then(|| Version::parse(version).ok()).flatten()
+  }
+
   pub(super) fn ensure_open(&self) -> Result<(), InteractionError> {
     if self.transport.is_closed() {
       Err(InteractionError::unavailable("Codex app-server connection is closed"))

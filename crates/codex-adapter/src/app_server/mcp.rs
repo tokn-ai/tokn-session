@@ -1,6 +1,5 @@
 //! Inspect a single MCP server on an already bound Codex thread.
 use super::*;
-use semver::Version;
 
 impl CodexAdapter {
   pub(super) async fn named_mcp_server_status(
@@ -17,9 +16,10 @@ impl CodexAdapter {
 
     // Older servers can ignore serverName and run a broad discovery request.
     // Check the negotiated app-server version before sending anything.
-    let supports_named_status = self.inner.initialize.lock().unwrap_or_else(|error| error.into_inner())["userAgent"]
-      .as_str()
-      .is_some_and(supports_named_status);
+    let supports_named_status = self
+      .inner
+      .server_version()
+      .is_some_and(|version| version >= Version::new(0, 159, 0));
     if !supports_named_status {
       return Err(unsupported_named_status());
     }
@@ -67,16 +67,6 @@ impl CodexAdapter {
     }
     Ok(())
   }
-}
-
-fn supports_named_status(user_agent: &str) -> bool {
-  let Some((prefix, _)) = user_agent.split_once(" (") else {
-    return false;
-  };
-  let Some((_, version)) = prefix.rsplit_once('/') else {
-    return false;
-  };
-  version.len() <= 128 && Version::parse(version).is_ok_and(|version| version >= Version::new(0, 159, 0))
 }
 
 fn unsupported_named_status() -> InteractionError {

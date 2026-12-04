@@ -177,14 +177,21 @@ TOKN_SDK_GROK_BIN=/path/to/linux/grok TOKN_SDK_BUN_BIN=/path/to/linux/bun \
   scripts/test-sdk-docker.sh
 ```
 
-To add the Codex named MCP status scenario, supply the official Codex
+To add the Codex scenarios, supply the official Codex
 0.163.0-alpha.11 Linux musl archive for the builder architecture. The runner
 checks the pinned SHA-256 for ARM64 or AMD64 and extracts the complete package
-with its resource directories. The case checks an explicitly attached thread
-with connected, disabled, and unreported MCP server names. It verifies that a
-stale lookup leaves the closed runtime inactive, and that an explicit attach
-recovers the same native thread on a fresh instance. Status reads send no model
-requests.
+with its resource directories. The named MCP status case checks an explicitly
+attached thread with connected, disabled, and unreported MCP server names. It
+verifies that a stale lookup leaves the closed runtime inactive, and that an
+explicit attach recovers the same native thread on a fresh instance. Status
+reads send no model requests.
+
+The web search case checks that the first native model request inherits cached
+search or omits it according to the saved profile, while the same local MCP tool
+stays visible. The restrictive policy survives daemon restart and cold attach.
+Saving Inherit leaves the live thread restricted until a cold send resumes the
+same native thread on the updated profile. Codex configuration and project files
+keep their original bytes.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

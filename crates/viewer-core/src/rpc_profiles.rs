@@ -7,6 +7,7 @@ use std::{
   path::{Path, PathBuf},
   sync::Mutex,
 };
+pub use tokn_codex_protocol::rpc::CodexWebSearchPolicy;
 pub use tokn_grok_protocol::GrokWebPolicy;
 use tokn_interaction_core::Provider;
 use tokn_session_storage::{read_private_json, update_private_json};
@@ -16,6 +17,8 @@ const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_PROFILES: usize = 32;
 pub const MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES: usize = 16 * 1024;
+const MANAGED_GROK_WEB_POLICY: &str = "The Grok web policy requires a managed Grok runtime profile";
+const MANAGED_CODEX_WEB_SEARCH_POLICY: &str = "The Codex web search policy requires a managed Codex runtime profile";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +41,8 @@ pub struct RpcRuntimeProfile {
   pub credential_kind: Option<String>,
   #[serde(default, skip_serializing_if = "GrokWebPolicy::is_inherited")]
   pub grok_web_policy: GrokWebPolicy,
+  #[serde(default, skip_serializing_if = "CodexWebSearchPolicy::is_inherited")]
+  pub codex_web_search_policy: CodexWebSearchPolicy,
   pub is_default: bool,
 }
 
@@ -115,6 +120,22 @@ pub struct RpcSetGrokWebPolicyRequest {
   pub expected_revision: u64,
   pub profile_id: String,
   pub web_policy: GrokWebPolicy,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcSaveCodexProfileRequest {
+  pub expected_revision: u64,
+  pub profile: RpcRuntimeProfileInput,
+  pub web_search_policy: CodexWebSearchPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcSetCodexWebSearchPolicyRequest {
+  pub expected_revision: u64,
+  pub profile_id: String,
+  pub web_search_policy: CodexWebSearchPolicy,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -213,6 +234,8 @@ struct StoredProfile {
   opencode_extensions: OpenCodeExtensions,
   #[serde(default, skip_serializing_if = "GrokWebPolicy::is_inherited")]
   grok_web_policy: GrokWebPolicy,
+  #[serde(default, skip_serializing_if = "CodexWebSearchPolicy::is_inherited")]
+  codex_web_search_policy: CodexWebSearchPolicy,
   credentials: RpcCredentials,
   is_default: bool,
 }
@@ -231,6 +254,7 @@ impl StoredProfile {
       environment_keys: self.environment.keys().cloned().collect(),
       credential_kind: self.credentials.kind(),
       grok_web_policy: self.grok_web_policy,
+      codex_web_search_policy: self.codex_web_search_policy,
       is_default: self.is_default,
     }
   }
@@ -241,6 +265,10 @@ impl StoredProfile {
 
   fn is_managed_grok(&self) -> bool {
     self.provider == Provider::Grok && self.mode == RpcRuntimeMode::Managed
+  }
+
+  fn is_managed_codex(&self) -> bool {
+    self.provider == Provider::Codex && self.mode == RpcRuntimeMode::Managed
   }
 
   fn opencode_environment(&self) -> Result<Option<BTreeMap<String, String>>, String> {
@@ -259,6 +287,23 @@ impl StoredProfile {
       return Err("Runtime environment with OpenCode extensions exceeds its limits".into());
     }
     Ok(Some(environment))
+  }
+}
+
+enum WebPolicyUpdate {
+  Grok(GrokWebPolicy),
+  Codex(CodexWebSearchPolicy),
+}
+
+impl WebPolicyUpdate {
+  fn apply(self, profile: &mut StoredProfile) -> Result<(), String> {
+    match self {
+      Self::Grok(policy) if profile.is_managed_grok() => profile.grok_web_policy = policy,
+      Self::Codex(policy) if profile.is_managed_codex() => profile.codex_web_search_policy = policy,
+      Self::Grok(_) => return Err(MANAGED_GROK_WEB_POLICY.into()),
+      Self::Codex(_) => return Err(MANAGED_CODEX_WEB_SEARCH_POLICY.into()),
+    }
+    Ok(())
   }
 }
 
@@ -333,6 +378,14 @@ impl StoredProfiles {
     if !grok_web_policy.is_inherited() && (input.provider != Provider::Grok || input.mode != RpcRuntimeMode::Managed) {
       return Err("Restore the inherited Grok web policy before changing the runtime provider or mode".into());
     }
+    let codex_web_search_policy = previous
+      .map(|profile| profile.codex_web_search_policy)
+      .unwrap_or_default();
+    if !codex_web_search_policy.is_inherited()
+      && (input.provider != Provider::Codex || input.mode != RpcRuntimeMode::Managed)
+    {
+      return Err("Restore the inherited Codex web search policy before changing the runtime provider or mode".into());
+    }
     Ok(StoredProfile {
       profile_id: input.profile_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
       name: input.name,
@@ -347,6 +400,7 @@ impl StoredProfiles {
         .unwrap_or_else(|| previous.map(|profile| profile.environment.clone()).unwrap_or_default()),
       opencode_extensions,
       grok_web_policy,
+      codex_web_search_policy,
       credentials: input
         .credentials
         .unwrap_or_else(|| previous.map(|profile| profile.credentials.clone()).unwrap_or_default()),
@@ -486,22 +540,32 @@ impl RpcProfileStore {
 
   /// Save the managed Grok profile and its web policy in the same revision.
   pub fn save_grok_profile(&self, request: RpcSaveGrokProfileRequest) -> Result<RpcRuntimeProfilesSnapshot, String> {
-    self.save_profile(request.expected_revision, request.profile, Some(request.web_policy))
+    self.save_profile(
+      request.expected_revision,
+      request.profile,
+      Some(WebPolicyUpdate::Grok(request.web_policy)),
+    )
+  }
+
+  /// Save the managed Codex profile and its web search policy in one revision.
+  pub fn save_codex_profile(&self, request: RpcSaveCodexProfileRequest) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.save_profile(
+      request.expected_revision,
+      request.profile,
+      Some(WebPolicyUpdate::Codex(request.web_search_policy)),
+    )
   }
 
   fn save_profile(
     &self,
     expected_revision: u64,
     input: RpcRuntimeProfileInput,
-    web_policy: Option<GrokWebPolicy>,
+    web_policy: Option<WebPolicyUpdate>,
   ) -> Result<RpcRuntimeProfilesSnapshot, String> {
     self.update(expected_revision, |stored| {
       let mut profile = stored.resolve_input(input)?;
       if let Some(policy) = web_policy {
-        if !profile.is_managed_grok() {
-          return Err("The Grok web policy requires a managed Grok runtime profile".into());
-        }
-        profile.grok_web_policy = policy;
+        policy.apply(&mut profile)?;
       }
       if !schema_issues(&profile).is_empty() {
         return Err("Runtime profile is invalid; validate it and correct the reported fields".into());
@@ -531,17 +595,38 @@ impl RpcProfileStore {
 
   /// Change the policy for the next launch while retaining all other settings.
   pub fn set_grok_web_policy(&self, request: RpcSetGrokWebPolicyRequest) -> Result<RpcRuntimeProfilesSnapshot, String> {
-    self.update(request.expected_revision, |stored| {
+    self.set_web_policy(
+      request.expected_revision,
+      &request.profile_id,
+      WebPolicyUpdate::Grok(request.web_policy),
+    )
+  }
+
+  /// Change web search for the next managed Codex launch, retaining all other settings.
+  pub fn set_codex_web_search_policy(
+    &self,
+    request: RpcSetCodexWebSearchPolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.set_web_policy(
+      request.expected_revision,
+      &request.profile_id,
+      WebPolicyUpdate::Codex(request.web_search_policy),
+    )
+  }
+
+  fn set_web_policy(
+    &self,
+    expected_revision: u64,
+    profile_id: &str,
+    policy: WebPolicyUpdate,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.update(expected_revision, |stored| {
       let profile = stored
         .profiles
         .iter_mut()
-        .find(|profile| profile.profile_id == request.profile_id)
+        .find(|profile| profile.profile_id == profile_id)
         .ok_or("Runtime profile no longer exists; reload the configuration")?;
-      if !profile.is_managed_grok() {
-        return Err("The Grok web policy requires a managed Grok runtime profile".into());
-      }
-      profile.grok_web_policy = request.web_policy;
-      Ok(())
+      policy.apply(profile)
     })
   }
 
@@ -724,11 +809,10 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
     );
   }
   if !profile.grok_web_policy.is_inherited() && !profile.is_managed_grok() {
-    issue(
-      &mut issues,
-      "grok_web_policy",
-      "The Grok web policy requires a managed Grok runtime profile",
-    );
+    issue(&mut issues, "grok_web_policy", MANAGED_GROK_WEB_POLICY);
+  }
+  if !profile.codex_web_search_policy.is_inherited() && !profile.is_managed_codex() {
+    issue(&mut issues, "codex_web_search_policy", MANAGED_CODEX_WEB_SEARCH_POLICY);
   }
   if profile
     .working_directory
@@ -1090,6 +1174,139 @@ mod tests {
     })
     .unwrap();
     assert!(store.resolve(&profile_id).is_err());
+    assert!(store.snapshot().is_err());
+  }
+
+  #[test]
+  fn codex_web_search_policy_preserves_legacy_profiles_and_ordinary_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let mut profile = managed(directory.path());
+    profile.provider = Provider::Codex;
+    profile.environment = Some(BTreeMap::from([("FIXTURE_KEY".into(), "fixture-private-value".into())]));
+    let legacy = save(&store, profile.clone());
+    let inherited = serde_json::to_value(&legacy.profiles[0]).unwrap();
+    assert!(inherited.get("codex_web_search_policy").is_none());
+    assert!(
+      !std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("codex_web_search_policy")
+    );
+    let inherited: RpcRuntimeProfile = serde_json::from_value(inherited).unwrap();
+    assert_eq!(inherited.codex_web_search_policy, CodexWebSearchPolicy::Inherit);
+    let reopened = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let profile_id = legacy.profiles[0].profile_id.clone();
+    assert_eq!(
+      reopened.resolve(&profile_id).unwrap().profile.codex_web_search_policy,
+      CodexWebSearchPolicy::Inherit,
+    );
+    profile.profile_id = Some(profile_id.clone());
+    profile.name = "Restricted Codex".into();
+    profile.environment = None;
+    let disabled = reopened
+      .save_codex_profile(RpcSaveCodexProfileRequest {
+        expected_revision: legacy.revision,
+        profile: profile.clone(),
+        web_search_policy: CodexWebSearchPolicy::Disabled,
+      })
+      .unwrap();
+    assert_eq!(disabled.revision, legacy.revision + 1);
+    assert_eq!(disabled.profiles[0].name, profile.name);
+    let encoded = serde_json::to_value(&disabled.profiles[0]).unwrap();
+    assert_eq!(encoded["codex_web_search_policy"], "disabled");
+    assert!(!encoded.to_string().contains("fixture-private-value"));
+    assert!(reopened.resolve_at_revision(&profile_id, legacy.revision).is_err());
+
+    profile.name = "Renamed Codex".into();
+    let edited = save(&reopened, profile.clone());
+    let launch = reopened.resolve_at_revision(&profile_id, edited.revision).unwrap();
+    assert_eq!(launch.profile.codex_web_search_policy, CodexWebSearchPolicy::Disabled);
+    assert_eq!(launch.environment["FIXTURE_KEY"], "fixture-private-value");
+
+    let clear = |expected_revision| RpcSetCodexWebSearchPolicyRequest {
+      expected_revision,
+      profile_id: profile_id.clone(),
+      web_search_policy: CodexWebSearchPolicy::Inherit,
+    };
+    let before = std::fs::read(&path).unwrap();
+    assert!(reopened.set_codex_web_search_policy(clear(disabled.revision)).is_err());
+    let retype = RpcRuntimeProfileInput {
+      provider: Provider::Pi,
+      ..profile
+    };
+    let attach = RpcRuntimeProfileInput {
+      profile_id: Some(profile_id.clone()),
+      environment: Some(BTreeMap::new()),
+      ..attached()
+    };
+    for incompatible in [retype, attach.clone()] {
+      assert!(
+        reopened
+          .save(RpcSaveProfileRequest {
+            expected_revision: edited.revision,
+            profile: incompatible,
+          })
+          .unwrap_err()
+          .contains("inherited Codex web search policy"),
+      );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let cleared = reopened.set_codex_web_search_policy(clear(edited.revision)).unwrap();
+    assert_eq!(cleared.revision, edited.revision + 1);
+    assert_eq!(cleared.profiles[0].name, "Renamed Codex");
+    assert_eq!(
+      reopened.resolve(&profile_id).unwrap().environment["FIXTURE_KEY"],
+      "fixture-private-value"
+    );
+    assert!(
+      !std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("codex_web_search_policy")
+    );
+    assert_eq!(save(&reopened, attach).profiles[0].mode, RpcRuntimeMode::Attached);
+  }
+
+  #[test]
+  fn codex_web_search_policy_rejects_attached_other_provider_and_invalid_saved_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let other_provider = managed(directory.path());
+    let attached_codex = attached();
+    save(&store, other_provider.clone());
+    let saved = save(&store, attached_codex.clone());
+    for (mut input, observed) in [other_provider, attached_codex].into_iter().zip(&saved.profiles) {
+      input.profile_id = Some(observed.profile_id.clone());
+      assert!(
+        store
+          .save_codex_profile(RpcSaveCodexProfileRequest {
+            expected_revision: saved.revision,
+            profile: input,
+            web_search_policy: CodexWebSearchPolicy::Inherit,
+          })
+          .is_err(),
+      );
+      assert!(
+        store
+          .set_codex_web_search_policy(RpcSetCodexWebSearchPolicyRequest {
+            expected_revision: saved.revision,
+            profile_id: observed.profile_id.clone(),
+            web_search_policy: CodexWebSearchPolicy::Inherit,
+          })
+          .is_err(),
+      );
+    }
+    assert_eq!(store.snapshot().unwrap(), saved);
+
+    update_private_json(&path, MAX_BYTES, |current: Option<serde_json::Value>| {
+      let mut current = current.unwrap();
+      current["profiles"][1]["codex_web_search_policy"] = json!("disabled");
+      Ok(current)
+    })
+    .unwrap();
+    assert!(store.resolve(&saved.profiles[1].profile_id).is_err());
     assert!(store.snapshot().is_err());
   }
 

@@ -8,6 +8,7 @@ mod transport;
 
 pub use human::{HumanCommandApproval, HumanCommandCancellation, HumanCommandDecision, HumanCommandReviewer};
 
+use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -355,16 +356,27 @@ impl CodexAdapter {
   }
 
   pub async fn create_thread(&self, options: ThreadOptions) -> Result<SessionTarget, InteractionError> {
-    let result = self.start_thread(options).await?;
+    let result = self.start_thread(options, wire::CodexWebSearchPolicy::Inherit).await?;
     self.bind_thread(result, None)
   }
 
   /// Create once and retain the native history location. This does not send a
   /// prompt or claim that the returned history path is already durable.
   pub async fn create_thread_with_descriptor(&self, options: ThreadOptions) -> Result<CreatedThread, InteractionError> {
+    self
+      .create_thread_with_descriptor_and_web_search_policy(options, wire::CodexWebSearchPolicy::Inherit)
+      .await
+  }
+
+  /// Create a thread with a stock web-search policy on a managed app-server.
+  pub async fn create_thread_with_descriptor_and_web_search_policy(
+    &self,
+    options: ThreadOptions,
+    policy: wire::CodexWebSearchPolicy,
+  ) -> Result<CreatedThread, InteractionError> {
     let expected_cwd = options.cwd.clone();
     let expected_ephemeral = options.ephemeral;
-    let result = self.start_thread(options).await?;
+    let result = self.start_thread(options, policy).await?;
     let target = self.bind_thread(result.clone(), None)?;
     let parsed: wire::ThreadStartResponse = serde_json::from_value(result.clone()).map_err(|_| {
       InteractionError::uncertain("Codex may have created a thread, but returned incompatible creation metadata")
@@ -411,11 +423,16 @@ impl CodexAdapter {
     })
   }
 
-  async fn start_thread(&self, options: ThreadOptions) -> Result<Value, InteractionError> {
+  async fn start_thread(
+    &self,
+    mut options: ThreadOptions,
+    policy: wire::CodexWebSearchPolicy,
+  ) -> Result<Value, InteractionError> {
     self.inner.ensure_open()?;
     if options.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
       return Err(InteractionError::invalid("Codex thread cwd must be absolute"));
     }
+    self.apply_web_search_policy(&mut options.config, policy)?;
     let mut params = json!({});
     for (key, value) in [
       ("cwd", options.cwd.map(|path| json!(path))),
@@ -441,7 +458,18 @@ impl CodexAdapter {
   }
 
   pub async fn resume_thread(&self, session_id: &str) -> Result<SessionTarget, InteractionError> {
-    self.resume_thread_with_path(session_id, None).await
+    self
+      .resume_thread_with_web_search_policy(session_id, wire::CodexWebSearchPolicy::Inherit)
+      .await
+  }
+
+  /// Apply the managed policy when opening a thread from its native history.
+  pub async fn resume_thread_with_web_search_policy(
+    &self,
+    session_id: &str,
+    policy: wire::CodexWebSearchPolicy,
+  ) -> Result<SessionTarget, InteractionError> {
+    self.resume_thread_with_path(session_id, None, policy).await
   }
 
   /// Resume a plain legacy rollout already verified and canonicalized by the host.
@@ -450,6 +478,18 @@ impl CodexAdapter {
     &self,
     session_id: &str,
     path: &Path,
+  ) -> Result<SessionTarget, InteractionError> {
+    self
+      .resume_thread_from_rollout_with_web_search_policy(session_id, path, wire::CodexWebSearchPolicy::Inherit)
+      .await
+  }
+
+  /// Apply the managed policy when opening a host-verified plain rollout.
+  pub async fn resume_thread_from_rollout_with_web_search_policy(
+    &self,
+    session_id: &str,
+    path: &Path,
+    policy: wire::CodexWebSearchPolicy,
   ) -> Result<SessionTarget, InteractionError> {
     if self.inner.descriptor.ownership != Ownership::Managed {
       return Err(InteractionError::unsupported(
@@ -460,22 +500,29 @@ impl CodexAdapter {
       .to_str()
       .filter(|_| path.is_absolute() && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
       .ok_or_else(|| InteractionError::invalid("A Codex rollout path must be an absolute Unicode .jsonl path"))?;
-    self.resume_thread_with_path(session_id, Some(path)).await
+    self.resume_thread_with_path(session_id, Some(path), policy).await
   }
 
   async fn resume_thread_with_path(
     &self,
     session_id: &str,
     path: Option<&str>,
+    policy: wire::CodexWebSearchPolicy,
   ) -> Result<SessionTarget, InteractionError> {
     self.inner.ensure_open()?;
     if !mapping::valid_id(session_id) {
       return Err(InteractionError::invalid("Invalid Codex thread ID"));
     }
-    let mut params = json!({"threadId":session_id,"excludeTurns":true});
-    if let Some(path) = path {
-      params["path"] = json!(path);
-    }
+    let mut config = BTreeMap::new();
+    self.apply_web_search_policy(&mut config, policy)?;
+    let params = serde_json::to_value(wire::ThreadResumeParams {
+      thread_id: session_id.into(),
+      path: path.map(str::to_owned),
+      config: (!config.is_empty()).then_some(config),
+      exclude_turns: true,
+      ..Default::default()
+    })
+    .map_err(|_| InteractionError::invalid("Invalid Codex thread resume configuration"))?;
     let epoch = self.inner.epoch();
     let result = self
       .inner
@@ -483,6 +530,34 @@ impl CodexAdapter {
       .rpc_with_context("thread/resume", params, true, Some(epoch))
       .await?;
     self.bind_thread(result, Some(session_id))
+  }
+
+  fn apply_web_search_policy(
+    &self,
+    config: &mut BTreeMap<String, Value>,
+    policy: wire::CodexWebSearchPolicy,
+  ) -> Result<(), InteractionError> {
+    if policy.is_inherited() {
+      return Ok(());
+    }
+    if self.inner.descriptor.ownership != Ownership::Managed {
+      return Err(InteractionError::unsupported(
+        "A Codex web-search policy requires a locally managed app-server",
+      ));
+    }
+    // Codex 0.82.0 supports the typed web_search mode and config
+    // overrides for both start and resume. Older peers may ignore the key.
+    if !self
+      .inner
+      .server_version()
+      .is_some_and(|version| version >= Version::new(0, 82, 0))
+    {
+      return Err(InteractionError::unsupported(
+        "This Codex app-server does not support a managed web-search policy",
+      ));
+    }
+    config.insert("web_search".into(), json!("disabled"));
+    Ok(())
   }
 
   fn bind_thread(&self, result: Value, expected: Option<&str>) -> Result<SessionTarget, InteractionError> {
