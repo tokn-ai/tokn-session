@@ -294,6 +294,10 @@ The launch receipt retains a fingerprint before native creation, and the
 daemon checks the session's saved rules before attachment and input. New
 OpenCode children inherit the native rules. An external permission edit can
 race the native check because OpenCode accepts input through a separate call.
+SDK protocol 14 compares one exact saved Grok MCP override after an interrupted
+write. It checks the ordered configuration and reports the verified session
+key, revision, and match. A saved clear is distinct from an unset override.
+The comparison uses already published history and does not attach a runtime.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

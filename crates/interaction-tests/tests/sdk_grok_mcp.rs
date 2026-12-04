@@ -14,13 +14,14 @@ use serde_json::{Value, json};
 use std::{
   env,
   path::{Path, PathBuf},
+  sync::atomic::{AtomicUsize, Ordering},
   time::Duration,
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, InputDeliveryStatus, InputReceipt, InteractionKind, InteractionResponse, ManagedSessionStatus, McpServer,
-  McpServerState, McpServers, McpTransport, Message, PendingRequest, PermissionDecision, Provider, ResponseReceipt,
-  Session, Uuid,
+  Client, Error, InputDeliveryStatus, InputReceipt, InteractionKind, InteractionResponse, ManagedSessionStatus,
+  McpServer, McpServerState, McpServers, McpTransport, Message, PendingRequest, PermissionDecision, Provider,
+  ResponseReceipt, Session, Uuid,
 };
 
 const SERVER: &str = "sdk_fixture";
@@ -28,6 +29,11 @@ const ORIGINAL: &str = "fixture_original";
 const REPLACEMENT: &str = "fixture_replacement";
 const INITIAL_PROMPT: &str = "Discover the original fixture tool on this first turn.";
 const FOLLOW_UP_PROMPT: &str = "Discover the tool after the daemon restart.";
+const SAVED_PROMPT: &str = "Run the replacement from the recovered MCP configuration.";
+const PLAIN_PROMPT: &str = "Start the unrelated Grok fixture session.";
+const FIXTURE_RESULT_ENV: &str = "TOKN_SDK_FIXTURE_RESULT";
+const CANDIDATE_A_RESULT: &str = "Local result from MCP configuration candidate A";
+const CANDIDATE_B_RESULT: &str = "Local result from MCP configuration candidate B";
 // A solid 32×32 PNG, large enough for the native Grok vision input.
 const FIXTURE_PNG: &[u8] = &[
   137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0, 0, 32, 8, 2, 0, 0, 0, 252, 24, 237,
@@ -46,6 +52,9 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   let project_dir = root.join("project");
   std::fs::create_dir(&project_dir)?;
   let discover_tool = |tool| ModelStep::tool_call("search_tool", json!({"query":format!("{SERVER} {tool}")}));
+  let saved_steps = AtomicUsize::new(0);
+  let qualified = format!("{SERVER}__{REPLACEMENT}");
+  let saved_tool = qualified.clone();
   let model = ModelServer::start_with_request_override(
     vec![
       discover_tool(ORIGINAL),
@@ -53,23 +62,43 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
       discover_tool(REPLACEMENT),
       ModelStep::text("The replacement fixture tool is ready"),
     ],
-    |request| {
-      is_title_request(request)
-        .then(|| ModelStep::tool_call("session_title", json!({"session_title":"Grok MCP SDK fixture"})))
+    move |request| {
+      if is_title_request(request) {
+        Some(ModelStep::tool_call(
+          "session_title",
+          json!({"session_title":"Grok MCP SDK fixture"}),
+        ))
+      } else if has_current_prompt(request, SAVED_PROMPT) {
+        Some(match saved_steps.fetch_add(1, Ordering::SeqCst) {
+          0 => discover_tool(REPLACEMENT),
+          1 => ModelStep::tool_call("use_tool", json!({"tool_name": saved_tool, "tool_input": {}})),
+          _ => ModelStep::text("The saved MCP tool returned its result."),
+        })
+      } else if has_current_prompt(request, PLAIN_PROMPT) {
+        Some(ModelStep::text("The unrelated session is ready."))
+      } else {
+        None
+      }
     },
   )
   .await?;
   let config = configure_model(&grok_home, &model)?;
   let mcp_fixture = root.join("fixture.ts");
   std::fs::write(&mcp_fixture, MCP_FIXTURE)?;
-  let fixture_server = |tool: &str| McpServer {
+  let fixture_server = |tool: &str, result: Option<&str>| McpServer {
     name: SERVER.into(),
     transport: McpTransport::Stdio {
       command: bun.clone(),
       args: vec![mcp_fixture.to_string_lossy().into_owned(), tool.into()],
-      env: Default::default(),
+      env: result
+        .into_iter()
+        .map(|value| (FIXTURE_RESULT_ENV.into(), value.into()))
+        .collect(),
     },
   };
+  let original_servers = vec![fixture_server(ORIGINAL, None)];
+  let candidate_a = vec![fixture_server(REPLACEMENT, Some(CANDIDATE_A_RESULT))];
+  let candidate_b = vec![fixture_server(REPLACEMENT, Some(CANDIDATE_B_RESULT))];
 
   assert!(Client::connect().await?.is_none());
   let client = Client::connect_or_start(&cli).await?;
@@ -98,7 +127,16 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     .prepare_session(&project, Provider::Grok, INITIAL_PROMPT)
     .await?
     .with_images(std::slice::from_ref(&first_image))?
-    .with_initial_mcp_servers(vec![fixture_server(ORIGINAL)])?;
+    .with_initial_mcp_servers(original_servers.clone())?;
+  assert!(matches!(
+    client
+      .session(draft.request_id)
+      .compare_mcp_configuration(&original_servers)
+      .await,
+    Err(Error::SessionNotReady)
+  ));
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert!(model.requests().is_empty());
   let session = client.create_session(&draft).await?;
   wait_for_ready_session(&session).await?;
   let first_turn = wait_for_foreground(&model, 2).await?;
@@ -112,14 +150,15 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   );
   upload.release().await?;
   let key = session.session_key().await?;
+  let native = native_id(&session).await?;
   let initial = wait_for_catalog(&session, Some(ORIGINAL)).await?;
   let original_instance = wait_for_idle_instance(&session).await?;
   let request_id = Uuid::new_v4();
   session
-    .replace_mcp_servers(&initial, request_id, vec![fixture_server(REPLACEMENT)])
+    .replace_mcp_servers(&initial, request_id, candidate_a.clone())
     .await?;
   session
-    .replace_mcp_servers(&initial, request_id, vec![fixture_server(REPLACEMENT)])
+    .replace_mcp_servers(&initial, request_id, candidate_a.clone())
     .await?;
   let replaced = wait_for_catalog(&session, Some(REPLACEMENT)).await?;
   session
@@ -156,7 +195,7 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   assert_eq!(session.attach().await?, attached);
   let restored = wait_for_catalog(&session, Some(ORIGINAL)).await?;
   session
-    .replace_mcp_servers(&restored, Uuid::new_v4(), vec![fixture_server(REPLACEMENT)])
+    .replace_mcp_servers(&restored, Uuid::new_v4(), candidate_a.clone())
     .await?;
   wait_for_catalog(&session, Some(REPLACEMENT)).await?;
   assert_eq!(
@@ -193,17 +232,100 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     InputDeliveryStatus::Accepted
   );
   follow_up_upload.release().await?;
-  wait_for_catalog(&session, Some(REPLACEMENT)).await?;
+  let live_a = wait_for_catalog(&session, Some(REPLACEMENT)).await?;
   assert_eq!(std::fs::read_to_string(grok_home.join("config.toml"))?, config);
 
-  let before_clear = model.requests().len();
+  let before_compare = model.requests().len();
+  let initial = session.mcp_configuration().await?;
+  assert_eq!(initial.revision, 0);
+  assert_eq!(initial.server_count, 1);
+  assert_saved_mcp_compare(&session, &key, 0, &original_servers, true).await?;
+  assert_saved_mcp_compare(&session, &key, 0, &candidate_a, false).await?;
+  drop(session.set_mcp_configuration(&initial, candidate_a.clone()).await?);
+  let saved_a = session.mcp_configuration().await?;
+  assert_eq!(saved_a.revision, initial.revision + 1);
+  assert_eq!(saved_a.server_count, initial.server_count);
+  assert_saved_mcp_compare(&session, &key, saved_a.revision, &candidate_a, true).await?;
+  assert_saved_mcp_compare(&session, &key, saved_a.revision, &candidate_b, false).await?;
+  drop(session.set_mcp_configuration(&saved_a, candidate_b.clone()).await?);
+  assert_eq!(
+    live_a.catalog,
+    wait_for_catalog(&session, Some(REPLACEMENT)).await?.catalog
+  );
+  assert_eq!(model.requests().len(), before_compare);
+  client.shutdown().await?;
+  assert!(Client::connect().await?.is_none());
+
+  let client = Client::connect_or_start(&cli).await?;
+  let session = client
+    .recover_session(&draft, Some(&key))
+    .await?
+    .ok_or("Missing original session after save")?;
+  assert_eq!(session.session_key().await?, key);
+  assert_eq!(native_id(&session).await?, native);
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  let revision = saved_a.revision + 1;
+  assert_saved_mcp_compare(&session, &key, revision, &candidate_b, true).await?;
+  assert_saved_mcp_compare(&session, &key, revision, &candidate_a, false).await?;
   let saved = session.mcp_configuration().await?;
-  assert_eq!(saved.revision, 0);
-  assert_eq!(saved.server_count, 1);
+  assert_eq!(saved.revision, revision);
+  assert_eq!(saved.server_count, saved_a.server_count);
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(
+    model.requests().len(),
+    before_compare,
+    "Saved comparison contacted the model"
+  );
+
+  let attached_b = session.attach().await?;
+  assert_eq!(attached_b.session_key, key);
+  assert_ne!(attached_b.instance_id, restored_instance);
+  assert_eq!(model.requests().len(), before_compare);
+  assert_eq!(
+    live_a.catalog,
+    wait_for_catalog(&session, Some(REPLACEMENT)).await?.catalog
+  );
+  let result = execute_grok_fixture_mcp_tool(
+    &session,
+    &model,
+    GrokFixtureMcpCall {
+      prompt: SAVED_PROMPT,
+      qualified_tool: &qualified,
+      input: json!({}),
+      expected_result: CANDIDATE_B_RESULT,
+    },
+    || {},
+  )
+  .await?;
+  assert!(!result.contains(CANDIDATE_A_RESULT));
+  assert_eq!(native_id(&session).await?, native);
+
+  let plain_draft = client
+    .prepare_session(&another_project, Provider::Grok, PLAIN_PROMPT)
+    .await?;
+  let plain = client.create_session(&plain_draft).await?;
+  wait_for_ready_session(&plain).await?;
+  wait_for_idle_instance(&plain).await?;
+  let plain_key = plain.session_key().await?;
+  assert_ne!(plain_key, key);
+  assert_ne!(native_id(&plain).await?, native);
+  wait_for_catalog(&plain, None).await?;
+  let before_plain_compare = model.requests().len();
+  let plain_configuration = plain.mcp_configuration().await?;
+  assert_eq!(plain_configuration.server_count, 0);
+  assert_eq!(plain_configuration.revision, 0);
+  assert_saved_mcp_compare(&plain, &plain_key, 0, &[], false).await?;
+  assert_saved_mcp_compare(&plain, &plain_key, 0, &candidate_b, false).await?;
+  assert_saved_mcp_compare(&session, &key, revision, &candidate_b, true).await?;
+  assert_eq!(model.requests().len(), before_plain_compare);
+
+  let before_clear = model.requests().len();
   let cleared = session.set_mcp_configuration(&saved, Vec::new()).await?;
   assert_eq!(cleared.revision, saved.revision + 1);
   assert_eq!(cleared.server_count, 0);
   assert_eq!(session.set_mcp_configuration(&saved, Vec::new()).await?, cleared);
+  assert_saved_mcp_compare(&session, &key, cleared.revision, &[], true).await?;
+  assert_saved_mcp_compare(&session, &key, cleared.revision, &candidate_b, false).await?;
   wait_for_catalog(&session, Some(REPLACEMENT)).await?;
   assert_eq!(model.requests().len(), before_clear);
   client.shutdown().await?;
@@ -213,18 +335,37 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     .recover_session(&draft, Some(&key))
     .await?
     .ok_or("Missing original session after durable clear")?;
+  assert_eq!(native_id(&session).await?, native);
   assert_eq!(session.mcp_configuration().await?, cleared);
+  assert_saved_mcp_compare(&session, &key, cleared.revision, &[], true).await?;
+  assert_saved_mcp_compare(&session, &key, cleared.revision, &candidate_b, false).await?;
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
   let after_clear = session.attach().await?;
   assert_eq!(after_clear.session_key, key);
-  assert_ne!(after_clear.instance_id, restored_instance);
+  assert_ne!(after_clear.instance_id, attached_b.instance_id);
   wait_for_catalog(&session, None).await?;
   assert_eq!(
     model.requests().len(),
     before_clear,
     "Restoring a durable clear must not send a model request"
   );
+  assert_eq!(std::fs::read_to_string(grok_home.join("config.toml"))?, config);
   client.shutdown().await?;
+  Ok(())
+}
+
+async fn assert_saved_mcp_compare(
+  session: &Session,
+  key: &str,
+  revision: u64,
+  candidate: &[McpServer],
+  expected_match: bool,
+) -> TestResult {
+  let observed = session.compare_mcp_configuration(candidate).await?;
+  assert_eq!(
+    serde_json::to_value(&observed)?,
+    json!({"session_key": key, "revision": revision, "matches_current": expected_match})
+  );
   Ok(())
 }
 
@@ -298,6 +439,84 @@ fn is_title_request(request: &Value) -> bool {
   request["tools"]
     .as_array()
     .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "session_title")
+}
+
+struct GrokFixtureMcpCall<'a> {
+  prompt: &'a str,
+  qualified_tool: &'a str,
+  input: Value,
+  expected_result: &'a str,
+}
+
+async fn execute_grok_fixture_mcp_tool(
+  session: &Session,
+  model: &ModelServer,
+  call: GrokFixtureMcpCall<'_>,
+  before_approval: impl Fn(),
+) -> TestResult<String> {
+  let message = Message::new(Uuid::new_v4(), call.prompt);
+  assert_eq!(session.begin_send(&message).await?.status, InputDeliveryStatus::Pending);
+  let result = tokio::time::timeout(Duration::from_secs(25), async {
+    let mut approved = false;
+    loop {
+      if let Some(result) = foreground_requests(model)
+        .iter()
+        .filter(|request| has_current_prompt(request, call.prompt))
+        .filter_map(last_tool_output)
+        .find(|result| result.contains(call.expected_result))
+      {
+        assert!(approved, "The MCP tool ran before approval");
+        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(result);
+      }
+      for pending in session.pending_interactions().await? {
+        let PendingRequest::Native(ref native) = pending.request else {
+          return Err("Unexpected managed Grok dialog".into());
+        };
+        if native.response_pending {
+          continue;
+        }
+        assert!(!approved, "Repeated MCP tool permission");
+        assert_eq!(native.kind, InteractionKind::Permission);
+        assert_eq!(native.title, call.qualified_tool);
+        let details: Value = serde_json::from_str(native.details.as_deref().ok_or("Missing MCP permission preview")?)?;
+        assert_eq!(
+          details["input"],
+          json!({"variant": "UseTool", "tool_name": call.qualified_tool, "tool_input": call.input})
+        );
+        assert!(native.permission_decisions.contains(&PermissionDecision::AllowOnce));
+        before_approval();
+        let ResponseReceipt::Native(receipt) = session
+          .respond(
+            &pending,
+            Uuid::new_v4(),
+            InteractionResponse::Permission {
+              decision: PermissionDecision::AllowOnce,
+            },
+          )
+          .await?
+        else {
+          return Err("Missing approval receipt for the MCP tool".into());
+        };
+        assert!(matches!(
+          receipt.status,
+          InputDeliveryStatus::Accepted | InputDeliveryStatus::Pending
+        ));
+        approved = true;
+      }
+      tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+  })
+  .await
+  .map_err(|_| {
+    format!(
+      "Grok did not return the expected result for {}. Last tool output: {:?}",
+      call.qualified_tool,
+      foreground_requests(model).last().and_then(last_tool_output)
+    )
+  })??;
+  wait_for_input_admission(session, &message).await?;
+  wait_for_idle_instance(session).await?;
+  Ok(result)
 }
 
 struct GrokFixtureSpawn<'a> {
@@ -453,6 +672,21 @@ fn has_user_message(request: &Value, text: &str) -> bool {
   })
 }
 
+fn has_current_prompt(request: &Value, prompt: &str) -> bool {
+  request["messages"]
+    .as_array()
+    .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
+    .is_some_and(|message| message["content"].to_string().contains(prompt))
+}
+
+fn last_tool_output(request: &Value) -> Option<String> {
+  request["messages"]
+    .as_array()?
+    .iter()
+    .rfind(|message| message["role"] == "tool")
+    .map(|message| message["content"].to_string())
+}
+
 fn foreground_requests(model: &ModelServer) -> Vec<Value> {
   model
     .requests()
@@ -496,10 +730,7 @@ async fn wait_for_foreground(model: &ModelServer, count: usize) -> TestResult<Ve
 
 fn contains_search_result(request: &Value, tool: &str) -> bool {
   let expected = format!("{SERVER}__{tool}");
-  request["messages"]
-    .as_array()
-    .and_then(|messages| messages.iter().rev().find(|message| message["role"] == "tool"))
-    .is_some_and(|message| message["content"].to_string().contains(&expected))
+  last_tool_output(request).is_some_and(|output| output.contains(&expected))
 }
 
 fn prompt_has_image(request: &Value, prompt: &str) -> bool {
@@ -573,7 +804,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "tools/call":
       if (!documentUrl) {
-        result = { content: [{ type: "text", text: "Isolated fixture" }] };
+        result = { content: [{ type: "text", text: Bun.env.TOKN_SDK_FIXTURE_RESULT ?? "Isolated fixture" }] };
       } else if (params.name !== toolName || params.arguments?.document !== documentId) {
         result = { isError: true, content: [{ type: "text", text: "Unexpected fixture document" }] };
       } else {

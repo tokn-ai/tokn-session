@@ -29,6 +29,20 @@ pub struct SetSessionMcpConfigurationRequest {
   pub servers: Vec<McpServer>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompareSessionMcpConfigurationRequest {
+  pub session_key: String,
+  pub servers: Vec<McpServer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionMcpConfigurationMatch {
+  pub session_key: String,
+  pub revision: u64,
+  pub matches_current: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionGrokSubagentConfiguration {
   pub session_key: String,
@@ -185,6 +199,23 @@ impl ViewerService {
     self
       .access_mcp_configuration(request.session_key, Some((request.expected_revision, request.servers)))
       .await
+  }
+
+  /// Compare saved settings for the next Grok attachment without contacting the runtime.
+  pub async fn compare_session_mcp_configuration(
+    &self,
+    request: CompareSessionMcpConfigurationRequest,
+  ) -> Result<SessionMcpConfigurationMatch, InteractionError> {
+    let (revision, matches_current) = self
+      .access_grok_configuration(&request.session_key, false, move |directory, native_id, history| {
+        session_mcp::compare(directory, native_id, history, &request.servers)
+      })
+      .await?;
+    Ok(SessionMcpConfigurationMatch {
+      session_key: request.session_key,
+      revision,
+      matches_current,
+    })
   }
 
   async fn access_mcp_configuration(

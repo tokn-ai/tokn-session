@@ -570,10 +570,11 @@ impl Session {
 
   /// Recover managed progress after the caller or daemon reconnects.
   pub async fn snapshot(&self) -> Result<Option<SessionSnapshot>, Error> {
-    let result = self
-      .client
-      .request("get_managed_session", self.locator_request())
-      .await?;
+    self.read_snapshot("get_managed_session").await
+  }
+
+  async fn read_snapshot(&self, command: &'static str) -> Result<Option<SessionSnapshot>, Error> {
+    let result = self.client.request(command, self.locator_request()).await?;
     if let Some(snapshot) = &result {
       self.check_snapshot(snapshot)?;
     }
@@ -592,10 +593,19 @@ impl Session {
   /// Obtain the host-verified session key, waiting for native history in the
   /// caller if the daemon reports `SessionNotReady`.
   pub async fn session_key(&self) -> Result<String, Error> {
+    self.session_key_from("get_managed_session").await
+  }
+
+  /// Obtain a key that the daemon already published, without reconciling history.
+  pub(crate) async fn published_session_key(&self) -> Result<String, Error> {
+    self.session_key_from("get_managed_session_receipt").await
+  }
+
+  async fn session_key_from(&self, command: &'static str) -> Result<String, Error> {
     match &self.locator {
       Locator::Key(key) => Ok(key.clone()),
       Locator::Request { .. } => self
-        .snapshot()
+        .read_snapshot(command)
         .await?
         .and_then(|snapshot| snapshot.session_key)
         .ok_or(Error::SessionNotReady),

@@ -62,8 +62,9 @@ mod session_control;
 mod session_extensions;
 mod session_interactions;
 pub use session_extensions::{
-  CancelSessionSubagentRequest, CompareSessionGrokSubagentsRequest, ReplaceSessionMcpServersRequest, SessionAttachment,
-  SessionGrokSubagentConfiguration, SessionGrokSubagentConfigurationMatch, SessionMcpCatalog, SessionMcpConfiguration,
+  CancelSessionSubagentRequest, CompareSessionGrokSubagentsRequest, CompareSessionMcpConfigurationRequest,
+  ReplaceSessionMcpServersRequest, SessionAttachment, SessionGrokSubagentConfiguration,
+  SessionGrokSubagentConfigurationMatch, SessionMcpCatalog, SessionMcpConfiguration, SessionMcpConfigurationMatch,
   SessionSubagents, SetSessionGrokSubagentsRequest, SetSessionMcpConfigurationRequest,
 };
 mod session_models;

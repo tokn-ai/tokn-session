@@ -234,6 +234,21 @@ impl ViewerService {
     }
   }
 
+  /// Inspect retained progress without publishing history or recovering a live binding.
+  pub async fn get_managed_session_receipt(
+    &self,
+    request: ManagedSessionRequest,
+  ) -> Result<Option<ManagedSessionSnapshot>, String> {
+    self.check_managed_workspace()?;
+    let service = self.clone();
+    tokio::task::spawn_blocking(move || match service.rpc_creation(&request)? {
+      Some(receipt) => service.creation_snapshot(receipt).map(Some),
+      None => service.sessions.managed.get(&request),
+    })
+    .await
+    .map_err(|_| "Could not read the managed session receipt")?
+  }
+
   /// Observe an exact creation receipt without performing a creation retry or
   /// refreshing history. The caller supplies the original admission payload.
   pub async fn get_prepared_session_receipt(

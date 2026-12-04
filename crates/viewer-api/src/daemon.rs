@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 13;
+pub const SDK_PROTOCOL_VERSION: u32 = 14;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -188,6 +188,12 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "list_session_mcp_servers" => encode(state.service.list_session_mcp_servers(request!("request")).await),
     "session_mcp_configuration" => encode(state.service.session_mcp_configuration(request!("request")).await),
     "set_session_mcp_configuration" => encode(state.service.set_session_mcp_configuration(request!("request")).await),
+    "compare_session_mcp_configuration" => encode(
+      state
+        .service
+        .compare_session_mcp_configuration(request!("request"))
+        .await,
+    ),
     "replace_session_mcp_servers" => encode(state.service.replace_session_mcp_servers(request!("request")).await),
     "get_session_grok_subagents" => encode(state.service.get_session_grok_subagents(request!("request")).await),
     "set_session_grok_subagents" => encode(state.service.set_session_grok_subagents(request!("request")).await),
@@ -196,6 +202,7 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "cancel_session_subagent" => encode(state.service.cancel_session_subagent(request!("request")).await),
     "list_session_creation_models" => call!(list_session_creation_models),
     "get_managed_session" => call!(get_managed_session),
+    "get_managed_session_receipt" => call!(get_managed_session_receipt),
     "stop_managed_session" => call!(stop_managed_session),
     "resume_managed_session" => call!(resume_managed_session),
     "respond_managed_session_dialog" => call!(respond_managed_session_dialog),

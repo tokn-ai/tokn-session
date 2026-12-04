@@ -1,6 +1,6 @@
 use super::{
-  MCP_FIXTURE, configure_model, foreground_requests, is_title_request, native_id, wait_for_idle_instance,
-  wait_for_input_admission, wait_for_ready_session,
+  GrokFixtureMcpCall, MCP_FIXTURE, configure_model, execute_grok_fixture_mcp_tool, foreground_requests,
+  has_current_prompt, is_title_request, last_tool_output, native_id, wait_for_idle_instance, wait_for_ready_session,
 };
 use axum::{Router, routing::get};
 use serde_json::{Value, json};
@@ -12,13 +12,11 @@ use std::{
     Arc,
     atomic::{AtomicUsize, Ordering},
   },
-  time::Duration,
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  AgentRuntime, Client, CreateSession, InputDeliveryStatus, InteractionKind, InteractionResponse, McpServer,
-  McpTransport, Message, PendingRequest, PermissionDecision, Project, Provider, ResponseReceipt, RuntimeMode,
-  RuntimeProfileInput, Session, Uuid, grok::GrokWebPolicy,
+  AgentRuntime, Client, CreateSession, InputDeliveryStatus, McpServer, McpTransport, Message, Project, Provider,
+  RuntimeMode, RuntimeProfileInput, Session, Uuid, grok::GrokWebPolicy,
 };
 
 const INHERITED_PROFILE: &str = "Grok inherited web tools fixture";
@@ -300,70 +298,18 @@ async fn only_runtime(client: &Client, profile: &str, revision: u64) -> TestResu
 }
 
 async fn exercise_replacement(session: &Session, model: &ModelServer, reads: &AtomicUsize) -> TestResult {
-  let message = Message::new(Uuid::new_v4(), FETCH_PROMPT);
-  assert_eq!(session.begin_send(&message).await?.status, InputDeliveryStatus::Pending);
-  tokio::time::timeout(Duration::from_secs(25), async {
-    let mut approved = false;
-    loop {
-      if foreground_requests(model).iter().any(|request| {
-        has_current_prompt(request, FETCH_PROMPT)
-          && last_tool_output(request).is_some_and(|output| output.contains(DOCUMENT))
-      }) {
-        assert!(approved, "The replacement was not approved through the SDK fixture");
-        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
-      }
-      for pending in session.pending_interactions().await? {
-        let PendingRequest::Native(ref native) = pending.request else {
-          return Err("Unexpected managed Grok dialog".into());
-        };
-        if native.response_pending {
-          continue;
-        }
-        assert!(!approved, "Repeated replacement tool permission");
-        assert_eq!(native.kind, InteractionKind::Permission);
-        assert_eq!(native.title, APP_QUALIFIED);
-        let details: Value = serde_json::from_str(
-          native
-            .details
-            .as_deref()
-            .ok_or("Missing replacement permission preview")?,
-        )?;
-        assert_eq!(
-          details["input"],
-          json!({"variant":"UseTool", "tool_name":APP_QUALIFIED, "tool_input":{"document":DOCUMENT_ID}})
-        );
-        assert!(native.permission_decisions.contains(&PermissionDecision::AllowOnce));
-        assert_eq!(reads.load(Ordering::SeqCst), 0, "The MCP tool fetched before approval");
-        let ResponseReceipt::Native(receipt) = session
-          .respond(
-            &pending,
-            Uuid::new_v4(),
-            InteractionResponse::Permission {
-              decision: PermissionDecision::AllowOnce,
-            },
-          )
-          .await?
-        else {
-          return Err("Missing approval receipt for the replacement tool".into());
-        };
-        assert!(matches!(
-          receipt.status,
-          InputDeliveryStatus::Accepted | InputDeliveryStatus::Pending
-        ));
-        approved = true;
-      }
-      tokio::time::sleep(Duration::from_millis(80)).await;
-    }
-  })
-  .await
-  .map_err(|_| {
-    format!(
-      "Grok did not return the replacement document to the model. Last tool output: {:?}",
-      foreground_requests(model).last().and_then(last_tool_output)
-    )
-  })??;
-  wait_for_input_admission(session, &message).await?;
-  wait_for_idle_instance(session).await?;
+  execute_grok_fixture_mcp_tool(
+    session,
+    model,
+    GrokFixtureMcpCall {
+      prompt: FETCH_PROMPT,
+      qualified_tool: APP_QUALIFIED,
+      input: json!({"document": DOCUMENT_ID}),
+      expected_result: DOCUMENT,
+    },
+    || assert_eq!(reads.load(Ordering::SeqCst), 0, "The MCP tool fetched before approval"),
+  )
+  .await?;
   Ok(())
 }
 
@@ -388,19 +334,4 @@ fn stock_tools(model: &ModelServer, prompt: &str) -> TestResult<BTreeSet<String>
     .ok_or("Grok advertised an unnamed tool")?;
   names.remove(APP_QUALIFIED);
   Ok(names)
-}
-
-fn has_current_prompt(request: &Value, prompt: &str) -> bool {
-  request["messages"]
-    .as_array()
-    .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
-    .is_some_and(|message| message["content"].to_string().contains(prompt))
-}
-
-fn last_tool_output(request: &Value) -> Option<String> {
-  request["messages"]
-    .as_array()?
-    .iter()
-    .rfind(|message| message["role"] == "tool")
-    .map(|message| message["content"].to_string())
 }

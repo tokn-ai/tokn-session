@@ -213,6 +213,15 @@ session override. An equal current value can be retried safely. This change
 takes effect when a new runtime attaches and leaves the active provider and
 model untouched.
 
+After an interrupted save, call `session.compare_mcp_configuration(&servers)`
+with the exact candidate list. The daemon compares server order and every
+transport field, including private values, and returns only the verified
+session key, the saved revision, and `matches_current`. An empty candidate
+matches a saved clear. A session with no saved override returns a mismatch.
+The comparison reads the saved state without changing the configuration,
+refreshing session history, or attaching a runtime. The reported revision
+identifies the state observed by the comparison.
+
 ### Grok web tools
 
 For a managed Grok Build 1.0.96 runtime, pass

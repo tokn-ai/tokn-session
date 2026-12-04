@@ -136,7 +136,12 @@ recovers both exact native IDs and verifies that their permissions still differ.
 
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its
-session-scoped MCP catalog against a disposable stdio tool. A separate scenario
+session-scoped MCP catalog against a disposable stdio tool. It recovers a
+discarded save by comparing two configurations with identical catalogs and
+different private settings. After a daemon restart, the comparison leaves the
+runtime inactive. An explicit attach and approved tool call verify the saved
+configuration. A plain session has no saved match, while an explicit durable
+clear matches the empty list. A separate scenario
 compares the tools Grok actually sends to child models for stock and SDK-rendered
 Explore and Plan agents. The queue scenario holds a native model response open,
 checks two exact queued input receipts before releasing that response, and

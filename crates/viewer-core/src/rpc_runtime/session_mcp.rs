@@ -156,6 +156,23 @@ pub(crate) fn status(directory: &Path, native_id: &str, history_path: &Path) -> 
   Ok((current.revision, current.servers.len()))
 }
 
+/// Compare the exact saved override, including the distinction between an
+/// unset override and an explicit clear.
+pub(crate) fn compare(
+  directory: &Path,
+  native_id: &str,
+  history_path: &Path,
+  servers: &[McpServer],
+) -> Result<(u64, bool), InteractionError> {
+  validate_mcp_servers(servers)?;
+  let current = read(directory, native_id, history_path)
+    .map_err(|_| InteractionError::unavailable("The private Grok MCP configuration is unavailable"))?;
+  let Some(current) = current else {
+    return Ok((0, false));
+  };
+  Ok((current.revision, current.has_mcp() && current.servers == servers))
+}
+
 pub(crate) fn set(
   directory: &Path,
   native_id: &str,
@@ -280,6 +297,7 @@ pub(crate) fn set_subagents(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use tokn_interaction_core::McpTransport;
 
   #[test]
   fn an_existing_grok_binding_is_exact_and_immutable() {
@@ -312,6 +330,9 @@ mod tests {
     let history = temporary.path().join("project/session/updates.jsonl");
     let id = "session-1";
     let old = vec![McpServer::http("workspace", "https://localhost/initial")];
+    assert_eq!(compare(&directory, id, &history, &old).unwrap(), (0, false));
+    assert_eq!(compare(&directory, id, &history, &[]).unwrap(), (0, false));
+    assert!(!directory.exists());
     let legacy = serde_json::json!({"version":1,"native_id":id,"history_path":history,"servers":old});
     update_private_json(
       &record_path(&directory, id),
@@ -320,9 +341,18 @@ mod tests {
     )
     .unwrap();
     assert_eq!(status(&directory, id, &history).unwrap(), (0, 1));
+    assert_eq!(compare(&directory, id, &history, &old).unwrap(), (0, true));
+    assert_eq!(
+      compare(&directory, id, &history.with_file_name("other.jsonl"), &old)
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unavailable,
+    );
 
     let new = vec![McpServer::http("workspace", "https://localhost/replacement")];
     assert_eq!(set(&directory, id, &history, 0, new.clone()).unwrap(), (1, 1));
+    assert_eq!(compare(&directory, id, &history, &old).unwrap(), (1, false));
+    assert_eq!(compare(&directory, id, &history, &new).unwrap(), (1, true));
     assert_eq!(set(&directory, id, &history, 0, new).unwrap(), (1, 1));
     assert_eq!(
       set(&directory, id, &history, 0, Vec::new()).unwrap_err().kind,
@@ -331,10 +361,81 @@ mod tests {
     assert_eq!(set(&directory, id, &history, 1, Vec::new()).unwrap(), (2, 0));
     assert_eq!(set(&directory, id, &history, 1, Vec::new()).unwrap(), (2, 0));
     assert_eq!(status(&directory, id, &history).unwrap(), (2, 0));
+    assert_eq!(compare(&directory, id, &history, &[]).unwrap(), (2, true));
+    assert_eq!(compare(&directory, id, &history, &old).unwrap(), (2, false));
     assert_eq!(load(&directory, id, &history).unwrap().servers, Some(Vec::new()));
     let saved = std::fs::read_to_string(record_path(&directory, id)).unwrap();
     assert!(!saved.contains("localhost"));
     assert!(save_initial(&directory, id, &history, old, Vec::new()).is_err());
+  }
+
+  #[test]
+  fn mcp_comparison_checks_order_and_full_transport_without_rewriting_configuration() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("private");
+    let history = temporary.path().join("project/session/updates.jsonl");
+    let id = "fixture-session";
+    let http = McpServer {
+      name: "remote".into(),
+      transport: McpTransport::Http {
+        url: "http://localhost/fixture".into(),
+        headers: [("authorization".into(), "Bearer private-fixture".into())].into(),
+      },
+    };
+    let stdio = McpServer {
+      name: "local".into(),
+      transport: McpTransport::Stdio {
+        command: "fixture-tools".into(),
+        args: vec!["--fixture".into()],
+        env: [("FIXTURE_MODE".into(), "private-fixture".into())].into(),
+      },
+    };
+    let saved = [http.clone(), stdio.clone()];
+    set(&directory, id, &history, 0, saved.to_vec()).unwrap();
+    let record = record_path(&directory, id);
+    let bytes = std::fs::read(&record).unwrap();
+    #[cfg(unix)]
+    let previous_file = std::fs::File::open(&record).unwrap();
+
+    assert_eq!(compare(&directory, id, &history, &saved).unwrap(), (1, true));
+    assert_eq!(
+      compare(&directory, id, &history, &[stdio.clone(), http.clone()]).unwrap(),
+      (1, false)
+    );
+    let mut different_auth = http;
+    let McpTransport::Http { headers, .. } = &mut different_auth.transport else {
+      panic!("expected HTTP transport");
+    };
+    headers.insert("authorization".into(), "Bearer alternate-fixture".into());
+    assert_eq!(
+      compare(&directory, id, &history, &[different_auth, stdio.clone()]).unwrap(),
+      (1, false)
+    );
+    let mut different_env = stdio;
+    let McpTransport::Stdio { env, .. } = &mut different_env.transport else {
+      panic!("expected stdio transport");
+    };
+    env.insert("FIXTURE_MODE".into(), "alternate-fixture".into());
+    assert_eq!(
+      compare(&directory, id, &history, &[saved[0].clone(), different_env]).unwrap(),
+      (1, false)
+    );
+    assert_eq!(
+      compare(&directory, id, &history, &[saved[0].clone(), saved[0].clone()])
+        .unwrap_err()
+        .kind,
+      ErrorKind::InvalidRequest,
+    );
+
+    assert_eq!(std::fs::read(&record).unwrap(), bytes);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::MetadataExt;
+
+      let previous = previous_file.metadata().unwrap();
+      let observed = std::fs::metadata(&record).unwrap();
+      assert_eq!((observed.dev(), observed.ino()), (previous.dev(), previous.ino()));
+    }
   }
 
   #[test]
@@ -410,10 +511,12 @@ mod tests {
     save_initial(&directory, id, &history, Vec::new(), vec![definition.clone()]).unwrap();
     let attach = load(&directory, id, &history).unwrap();
     assert_eq!(attach.servers, None);
+    assert_eq!(compare(&directory, id, &history, &[]).unwrap(), (0, false));
     assert_eq!(attach.subagents, vec![definition.clone()]);
     assert_eq!(set(&directory, id, &history, 0, Vec::new()).unwrap(), (1, 0));
     let attach = load(&directory, id, &history).unwrap();
     assert_eq!(attach.servers, Some(Vec::new()));
+    assert_eq!(compare(&directory, id, &history, &[]).unwrap(), (1, true));
     assert_eq!(attach.subagents, vec![definition]);
   }
 }

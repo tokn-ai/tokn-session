@@ -1,13 +1,16 @@
 use super::*;
 use tokn_viewer_core::{
-  service::{ReplaceSessionMcpServersRequest, SessionMcpCatalog, SetSessionMcpConfigurationRequest},
+  service::{
+    CompareSessionMcpConfigurationRequest, ReplaceSessionMcpServersRequest, SessionMcpCatalog,
+    SetSessionMcpConfigurationRequest,
+  },
   session_supervisor::SessionControlRequest,
 };
 
 pub use tokn_interaction_core::{
   McpServer, McpServerCatalog, McpServerState, McpServerStatus, McpToolStatus, McpTransport,
 };
-pub use tokn_viewer_core::service::{SessionAttachment, SessionMcpConfiguration};
+pub use tokn_viewer_core::service::{SessionAttachment, SessionMcpConfiguration, SessionMcpConfigurationMatch};
 
 /// Observed server state from one native session and runtime instance.
 #[derive(Clone, Debug)]
@@ -79,6 +82,31 @@ impl Session {
       )
       .await?;
     checked_configuration(&session_key, result?)
+  }
+
+  /// Check an exact Grok MCP configuration at the observed saved revision.
+  /// A candidate empty list matches only an explicit clear. This read never
+  /// refreshes session history, starts a runtime, or saves configuration.
+  pub async fn compare_mcp_configuration(&self, servers: &[McpServer]) -> Result<SessionMcpConfigurationMatch, Error> {
+    tokn_interaction_core::validate_mcp_servers(servers)?;
+    let session_key = self.published_session_key().await?;
+    let result: Result<SessionMcpConfigurationMatch, InteractionError> = self
+      .client
+      .request(
+        "compare_session_mcp_configuration",
+        CompareSessionMcpConfigurationRequest {
+          session_key: session_key.clone(),
+          servers: servers.to_vec(),
+        },
+      )
+      .await?;
+    let comparison = result?;
+    if comparison.session_key != session_key {
+      return Err(Error::InvalidResponse(
+        "The daemon returned an MCP configuration comparison for a different session.".into(),
+      ));
+    }
+    Ok(comparison)
   }
 
   /// Save the desired server list for the next new Grok runtime attachment.
