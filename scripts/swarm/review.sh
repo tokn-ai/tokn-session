@@ -492,11 +492,13 @@ run_swarm_review() (
     wait "$reviewer_pid" || fail 'The pinned review could not recover after a same-epoch CI update.'
     as_shared_observer job "$job" >"$prefix-final-job.json"
     jq -es --arg head "$revised" '
-      .[0].review as $winner | .[2] as $view |
-      .[1].review == $winner and $view.shared == $winner and $view.checks_superseded == true and
+      .[0].review as $winner | .[2] as $view | .[4].shared as $published |
+      .[1].review == $winner and $view.shared == $published and $view.checks_superseded == true and
+      ([$winner,$published] | map({link,revision,epoch,evidence}) | .[0] == .[1]) and
       $view.snapshot.diff == .[3].snapshot.diff and
       ($view.snapshot.checks | .head_sha == $head and any(.runs[]; .name == "Export fixture check" and .conclusion == "failure"))
-    ' "$prefix-winning-job.json" "$prefix-final-job.json" "$prefix-review.json" "$evidence_dir/passing-review.json" >/dev/null
+    ' "$prefix-winning-job.json" "$prefix-final-job.json" "$prefix-review.json" \
+      "$evidence_dir/passing-review.json" "$evidence_dir/merge-required-check-green.json" >/dev/null
     forge_json audit >"$prefix-after.json"
     jq -es --arg base "$base" --arg head "$revised" '
       .[0] as $before | .[1] |
