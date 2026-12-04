@@ -722,6 +722,7 @@ for line in sys.stdin:
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "follow-up".into(),
       image_ids: Vec::new(),
+      hidden_tools: Default::default(),
     };
     for _ in 0..2 {
       assert_eq!(
@@ -777,6 +778,7 @@ for line in sys.stdin:
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "after restart".into(),
       image_ids: Vec::new(),
+      hidden_tools: Default::default(),
     };
     assert_eq!(
       service.submit_session_input(next).await.unwrap().status,

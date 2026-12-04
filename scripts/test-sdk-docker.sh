@@ -13,6 +13,8 @@ Set both TOKN_SDK_GROK_BIN and TOKN_SDK_BUN_BIN to matching Linux executables
 to also test Grok Build 1.0.96 and Bun 1.3.13.
 Set TOKN_SDK_CODEX_PACKAGE to the official Codex 0.163.0-alpha.11
 Linux musl package tarball for the builder architecture (ARM64 or AMD64).
+Set TOKN_SDK_ZCODE_PACKAGE to a trusted ZCode CLI 0.18.0 Linux ARM64 tarball
+with bin/node (24.14.0) and agent/zcode.cjs. See the interaction-tests README.
 Set SDK_DOCKER_ENGINE=podman to use Podman.
 Set SDK_CARGO_VENDOR to an existing Cargo vendor directory with config.toml
 for an offline build. The actual test always runs with networking disabled.
@@ -26,6 +28,7 @@ fi
 grok_bin=${TOKN_SDK_GROK_BIN:-}
 bun_bin=${TOKN_SDK_BUN_BIN:-}
 codex_package=${TOKN_SDK_CODEX_PACKAGE:-}
+zcode_package=${TOKN_SDK_ZCODE_PACKAGE:-}
 if [[ -n "$grok_bin$bun_bin" && ( -z "$grok_bin" || -z "$bun_bin" ) ]]; then
   echo 'Set both TOKN_SDK_GROK_BIN and TOKN_SDK_BUN_BIN to enable the Grok fixture.' >&2
   exit 2
@@ -81,7 +84,8 @@ trap 'exit 143' TERM
     git ls-files --others --exclude-standard -z -- crates/sdk \
       crates/interaction-tests/tests/sdk_codex.rs crates/interaction-tests/tests/sdk_codex/ \
       crates/interaction-tests/tests/sdk_opencode.rs crates/interaction-tests/tests/sdk_opencode/ \
-      crates/interaction-tests/tests/sdk_grok_mcp.rs crates/interaction-tests/tests/sdk_grok_mcp/
+      crates/interaction-tests/tests/sdk_grok_mcp.rs crates/interaction-tests/tests/sdk_grok_mcp/ \
+      crates/interaction-tests/tests/sdk_zcode.rs
   } | while IFS= read -r -d '' file; do
     if [[ -e "$file" || -L "$file" ]]; then printf '%s\0' "$file"; fi
   done | COPYFILE_DISABLE=1 tar --null --no-recursion -cf "$evidence_dir/checkout.tar" -T -
@@ -117,6 +121,15 @@ if [[ -n "$codex_package" ]]; then
   printf 'codex_package_sha256 %s\n' "$codex_sha256" >> "$evidence_dir/provenance.txt"
   fixture_mounts+=(--volume "$source_dir/codex-package.tar.gz:/fixtures/codex-package.tar.gz:ro")
 fi
+if [[ -n "$zcode_package" ]]; then
+  if [[ "$image_platform" != linux/arm64 ]]; then
+    printf 'The ZCode fixture requires a Linux ARM64 builder, got %s.\n' "$image_platform" >&2
+    exit 2
+  fi
+  install -m 644 "$zcode_package" "$source_dir/zcode-package.tar.gz"
+  printf 'zcode_package_sha256 %s\n' "$(digest "$source_dir/zcode-package.tar.gz")" >> "$evidence_dir/provenance.txt"
+  fixture_mounts+=(--volume "$source_dir/zcode-package.tar.gz:/fixtures/zcode-package.tar.gz:ro")
+fi
 
 volume=${SDK_DOCKER_BUILD_VOLUME:-}
 if [[ -z "$volume" ]]; then
@@ -137,7 +150,8 @@ build=(
   --env CARGO_PROFILE_TEST_DEBUG=0
   --env CARGO_INCREMENTAL=0
   --env "SDK_INCLUDE_GROK=${grok_bin:+yes}"
-  --env "SDK_INCLUDE_CODEX=${codex_package:+yes}")
+  --env "SDK_INCLUDE_CODEX=${codex_package:+yes}"
+  --env "SDK_INCLUDE_ZCODE=${zcode_package:+yes}")
 cargo_args=(--locked --jobs "${SDK_DOCKER_JOBS:-5}")
 if [[ -n ${SDK_CARGO_VENDOR:-} ]]; then
   vendor=$(cd "$SDK_CARGO_VENDOR" && pwd -P)
@@ -160,11 +174,12 @@ fi
   targets=(--test sdk_opencode)
   if [[ -n "$SDK_INCLUDE_GROK" ]]; then targets+=(--test sdk_grok_mcp); fi
   if [[ -n "$SDK_INCLUDE_CODEX" ]]; then targets+=(--test sdk_codex); fi
+  if [[ -n "$SDK_INCLUDE_ZCODE" ]]; then targets+=(--test sdk_zcode); fi
   cargo test "$@" -p tokn-interaction-tests "${targets[@]}" --no-run --message-format=json-render-diagnostics \
     > /evidence/test-build.jsonl 2> >(tee /evidence/test-build.log >&2)
   install -m 755 /build/target/debug/tokn-session /artifacts/tokn-session
   find /build/target/debug/deps -maxdepth 1 -type f -perm /111 \
-    \( -name "sdk_opencode-*" -o -name "sdk_grok_mcp-*" -o -name "sdk_codex-*" \) \
+    \( -name "sdk_opencode-*" -o -name "sdk_grok_mcp-*" -o -name "sdk_codex-*" -o -name "sdk_zcode-*" \) \
     -exec install -m 755 -t /artifacts -- {} +
 ' sdk-build "${cargo_args[@]}"
 test_suite() {
@@ -183,6 +198,8 @@ grok_test=
 if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
 codex_test=
 if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
+zcode_test=
+if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
 
 "$engine" run "${common[@]}" --init --network none "${fixture_mounts[@]}" \
   --volume "$artifact_volume:/artifacts:ro" --workdir /tmp \
@@ -193,6 +210,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
     sha256sum "$TOKN_SDK_TEST_CLI" "$suite"
     if [ -n "$2" ]; then sha256sum "$2"; fi
     if [ -n "$3" ]; then sha256sum "$3"; fi
+    if [ -n "$4" ]; then sha256sum "$4"; fi
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
     # Keep native executable paging off the host bind mount during the
     # adapters’ startup deadlines, especially on Docker Desktop and Podman VM.
@@ -217,6 +235,10 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
       export OPENCODE_MODELS_PATH="$fixture/models.json"
       export GROK_HOME="$fixture/grok"
       if [ "${2:-}" = codex ]; then export CODEX_HOME="$fixture/codex"; fi
+      if [ "${2:-}" = zcode ]; then
+        export ZCODE_DATA_BASE_DIR="$HOME" ZCODE_SESSION_DB_PATH="$fixture/sessions.sqlite"
+        export ZCODE_STORAGE_DIR="$fixture/storage" ZCODE_LOG_DIR="$fixture/logs"
+      fi
       mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" || exit
       trap "\$TOKN_SDK_TEST_CLI daemon stop" EXIT
       if ! "$suite" --ignored --list | grep -Fx "$1: test" >/dev/null; then
@@ -277,6 +299,25 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
       run_case child_attention::sdk_addresses_codex_child_approval codex || result=1
       run_case restart_receipts::sdk_recovers_codex_followup_receipts_after_daemon_restart codex || result=1
     fi
+    if [ -n "$4" ]; then
+      suite=$4
+      zcode_dir="$binaries/zcode-package"
+      mkdir "$zcode_dir"
+      tar --no-same-owner --no-same-permissions -xzf /fixtures/zcode-package.tar.gz -C "$zcode_dir"
+      export TOKN_SDK_TEST_ZCODE_NODE="$zcode_dir/bin/node" TOKN_SDK_TEST_ZCODE_ENTRY="$zcode_dir/agent/zcode.cjs"
+      version=$("$TOKN_SDK_TEST_ZCODE_NODE" --version)
+      if [ "$version" != v24.14.0 ]; then
+        printf "Expected Node.js 24.14.0, got %s\n" "$version" >&2
+        exit 1
+      fi
+      version=$("$TOKN_SDK_TEST_ZCODE_NODE" "$TOKN_SDK_TEST_ZCODE_ENTRY" --version)
+      if [ "$version" != 0.18.0 ]; then
+        printf "Expected ZCode CLI 0.18.0, got %s\n" "$version" >&2
+        exit 1
+      fi
+      printf "Testing ZCode CLI %s\n" "$version"
+      run_case sdk_hides_zcode_tools_for_one_queued_input zcode || result=1
+    fi
     exit "$result"
-  ' sh "$opencode_test" "$grok_test" "$codex_test" 2>&1 | tee "$evidence_dir/acceptance.log"
+  ' sh "$opencode_test" "$grok_test" "$codex_test" "$zcode_test" 2>&1 | tee "$evidence_dir/acceptance.log"
 printf 'SDK Docker acceptance passed. Evidence: %s\n' "$evidence_dir"

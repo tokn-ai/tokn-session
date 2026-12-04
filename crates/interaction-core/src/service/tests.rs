@@ -382,6 +382,51 @@ async fn per_input_model_intent_has_a_distinct_capability_from_idle_only_selecti
 }
 
 #[tokio::test]
+async fn hidden_tools_require_queue_delivery_and_verified_zcode_capability() {
+  for (provider, advertised, delivery, expected_error) in [
+    (Provider::Grok, true, DeliveryMode::Queue, Some(ErrorKind::Unsupported)),
+    (
+      Provider::ZCode,
+      false,
+      DeliveryMode::Queue,
+      Some(ErrorKind::Unsupported),
+    ),
+    (
+      Provider::ZCode,
+      true,
+      DeliveryMode::Guide,
+      Some(ErrorKind::InvalidRequest),
+    ),
+    (Provider::ZCode, true, DeliveryMode::Queue, None),
+  ] {
+    let service = InteractionService::default();
+    let mut adapter = FakeAdapter::new();
+    let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+    descriptor.provider = provider;
+    descriptor.capabilities = descriptor
+      .capabilities
+      .clone()
+      .with(Operation::Queue)
+      .with(Operation::Guide);
+    descriptor.capabilities.per_input_tool_visibility = advertised;
+    service.register(adapter.clone()).unwrap();
+    let mut input = message_with_delivery("hidden-tools", "prompt", delivery);
+    if let Command::Message { input, .. } = &mut input.command {
+      input.hidden_tools = crate::HiddenTools::new(["WebSearch"]).unwrap();
+    }
+    let result = service.execute(input).await;
+    if let Some(kind) = expected_error {
+      assert_eq!(result.unwrap_err().kind, kind);
+      assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
+    } else {
+      assert!(matches!(result.unwrap(), Reply::Admission(_)));
+      assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+    }
+    service.shutdown().await;
+  }
+}
+
+#[tokio::test]
 async fn last_message_edit_shares_the_message_admission_gate_and_exact_receipts() {
   let service = InteractionService::default();
   let mut adapter = FakeAdapter::new();
@@ -432,9 +477,11 @@ fn old_runtime_descriptors_do_not_gain_unnegotiated_capabilities() {
   }))
   .unwrap();
   assert!(!capabilities.per_input_model);
+  assert!(!capabilities.per_input_tool_visibility);
   assert!(!capabilities.image_input);
   let wire = serde_json::to_value(capabilities).unwrap();
   assert!(wire.get("per_input_model").is_none());
+  assert!(wire.get("per_input_tool_visibility").is_none());
   assert!(wire.get("image_input").is_none());
 }
 

@@ -9,6 +9,45 @@ fn runtime() -> tokio::runtime::Runtime {
     .unwrap()
 }
 
+#[tokio::test]
+async fn hidden_tools_preserve_existing_durable_receipts_and_fence_changed_policies() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("journal/receipts.sqlite3");
+  let target = "verified session identity";
+  let mut request = request("prompt");
+  request.delivery = Some(crate::DeliveryMode::Queue);
+  let old_fingerprint: [u8; 32] = Sha256::digest(br#"["session-input-v2","prompt",[],null,"queue"]"#).into();
+  let old_receipt_fingerprint = receipt_fingerprint(&old_fingerprint, false);
+  let store = MessageReceiptJournal::new(path.clone());
+  store
+    .reserve(&request.request_id, target, &old_receipt_fingerprint)
+    .unwrap();
+  store
+    .complete(
+      &request.request_id,
+      target,
+      &old_receipt_fingerprint,
+      &receipt(&request.request_id, InputDeliveryStatus::Accepted, "accepted"),
+    )
+    .unwrap();
+
+  let broker = InputBroker::with_message_receipt_journal(path);
+  assert_eq!(
+    broker.message_receipt(target, &request).await.unwrap().unwrap().status,
+    InputDeliveryStatus::Accepted,
+  );
+  request.hidden_tools = HiddenTools::new(["WebSearch"]).unwrap();
+  assert_eq!(
+    broker
+      .submit_custom(target, request, async {
+        panic!("a changed tool policy must not dispatch")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent,
+  );
+}
+
 #[test]
 fn durable_begin_and_retry_wait_for_the_same_committed_reservation() {
   let directory = tempfile::tempdir().unwrap();

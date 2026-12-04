@@ -50,7 +50,7 @@ impl InputReceiptLookup {
 
 impl Session {
   /// Prepare a receipt lookup for this exact message before sending it. Call
-  /// this again if the message's text, model, delivery or attachments change.
+  /// this again if the text, model, delivery, hidden tools, or attachments change.
   pub async fn prepare_input_receipt(&self, message: &Message) -> Result<InputReceiptLookup, Error> {
     InputReceiptLookup::prepare(self.session_key().await?, message)
   }
@@ -103,5 +103,25 @@ mod tests {
       InputReceiptLookup::prepare("session".into(), &message),
       Err(Error::InvalidRequest(_))
     ));
+  }
+
+  #[test]
+  fn saved_messages_bind_receipts_to_the_exact_hidden_tools() {
+    let plain = Message::new(Uuid::new_v4(), "summarize").with_delivery(DeliveryMode::Queue);
+    let saved = serde_json::to_value(&plain).unwrap();
+    assert!(saved.get("hidden_tools").is_none());
+    let plain: Message = serde_json::from_value(saved).unwrap();
+    let hidden = plain.clone().with_hidden_tools(["WebFetch"]).unwrap();
+    let saved = serde_json::to_value(&hidden).unwrap();
+    assert_eq!(saved["hidden_tools"], serde_json::json!(["WebFetch"]));
+    let restored: Message = serde_json::from_value(saved).unwrap();
+
+    let lookup = InputReceiptLookup::prepare("session".into(), &hidden).unwrap();
+    let restored_lookup = InputReceiptLookup::prepare("session".into(), &restored).unwrap();
+    let plain_lookup = InputReceiptLookup::prepare("session".into(), &plain).unwrap();
+    assert_eq!(lookup.fingerprint, restored_lookup.fingerprint);
+    assert_ne!(lookup.fingerprint, plain_lookup.fingerprint);
+    assert!(!serde_json::to_string(&lookup).unwrap().contains("WebFetch"));
+    assert!(InputReceiptLookup::prepare("session".into(), &hidden.with_delivery(DeliveryMode::Guide)).is_err());
   }
 }

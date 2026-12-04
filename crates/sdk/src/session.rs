@@ -487,6 +487,8 @@ pub struct Message {
   pub delivery: Option<DeliveryMode>,
   pub image_ids: Vec<String>,
   pub model_selection: Option<MessageModelSelection>,
+  #[serde(default, skip_serializing_if = "crate::HiddenTools::is_empty")]
+  pub hidden_tools: crate::HiddenTools,
 }
 
 impl Message {
@@ -497,12 +499,20 @@ impl Message {
       delivery: None,
       image_ids: Vec::new(),
       model_selection: None,
+      hidden_tools: crate::HiddenTools::default(),
     }
   }
 
   pub fn with_delivery(mut self, delivery: DeliveryMode) -> Self {
     self.delivery = Some(delivery);
     self
+  }
+
+  /// Hide exact tool names from the model's catalog for this input.
+  /// Use explicit Queue delivery on a ZCode runtime that advertises support.
+  pub fn with_hidden_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Result<Self, Error> {
+    self.hidden_tools = crate::HiddenTools::new(tools)?;
+    Ok(self)
   }
 
   pub(crate) fn wire_request(&self, session_key: String) -> SubmitSessionInputRequest {
@@ -513,6 +523,7 @@ impl Message {
       delivery: self.delivery,
       image_ids: self.image_ids.clone(),
       model_selection: self.model_selection.clone(),
+      hidden_tools: self.hidden_tools.clone(),
     }
   }
 }
@@ -695,6 +706,7 @@ impl Session {
   }
 
   async fn message(&self, command: &'static str, message: &Message) -> Result<InputReceipt, Error> {
+    message.hidden_tools.validate_delivery(message.delivery)?;
     let receipt = self
       .client
       .request(command, message.wire_request(self.session_key().await?))

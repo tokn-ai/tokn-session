@@ -1,4 +1,4 @@
-use crate::{CodexMcpServerState, McpServer, McpServerCatalog, RuntimeMcpStatus};
+use crate::{CodexMcpServerState, HiddenTools, McpServer, McpServerCatalog, RuntimeMcpStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin};
@@ -77,6 +77,9 @@ pub struct Capabilities {
   /// including guidance and queued work; an in-flight model call is unchanged.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub per_input_model: bool,
+  /// The runtime can hide exact model-tool names for a queued or idle-starting input.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub per_input_tool_visibility: bool,
   /// The runtime negotiated support for image prompt content independently of
   /// a model catalog. This does not assert a particular model's vision support.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -205,6 +208,8 @@ pub struct MessageInput {
   pub images: Vec<ImageInput>,
   pub model: Option<ModelIdentity>,
   pub expected_revision: Option<String>,
+  #[serde(default, skip_serializing_if = "HiddenTools::is_empty")]
+  pub hidden_tools: HiddenTools,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

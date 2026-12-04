@@ -413,6 +413,7 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
     text: "follow up".into(),
     image_ids: Vec::new(),
     model_selection: None,
+    hidden_tools: Default::default(),
   };
   let first = service.submit_session_input(input.clone()).await.unwrap();
   let duplicate = service.submit_session_input(input).await.unwrap();
@@ -518,6 +519,7 @@ async fn cold_rpc_session_with_removed_profile_does_not_activate_the_default() {
       text: "follow up".into(),
       image_ids: Vec::new(),
       model_selection: None,
+      hidden_tools: Default::default(),
     })
     .await
     .unwrap();

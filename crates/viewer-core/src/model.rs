@@ -415,6 +415,8 @@ pub struct SessionInputStatus {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub delivery_modes: Option<Vec<tokn_interaction_core::DeliveryMode>>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub per_input_tool_visibility: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub resume_required: bool,
   pub images_available: bool,
   pub images_stageable: bool,

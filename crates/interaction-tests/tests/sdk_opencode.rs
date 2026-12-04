@@ -7,9 +7,9 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, CreateSession, Event, InputDeliveryStatus, InteractionKind, InteractionResponse, ManagedSessionStatus,
-  Message, ModelStateSource, NativeInteraction, PendingInteraction, PendingRequest, PermissionDecision, Provider,
-  QuestionAnswer, ResponseReceipt, Session, SessionSnapshot, Uuid,
+  Client, CreateSession, DeliveryMode, Event, InputDeliveryStatus, InteractionKind, InteractionResponse,
+  ManagedSessionStatus, Message, ModelStateSource, NativeInteraction, PendingInteraction, PendingRequest,
+  PermissionDecision, Provider, QuestionAnswer, ResponseReceipt, Session, SessionSnapshot, Uuid,
 };
 
 #[path = "sdk_opencode/child_attention.rs"]
@@ -103,8 +103,23 @@ async fn sdk_recovers_questions_permissions_and_turns_in_the_original_session() 
   check_creation_event(events, request_id).await?;
   check_history_discovery(&client, &project, &initial).await?;
   check_live_models(&session).await?;
+  assert!(!session.input_status().await?.per_input_tool_visibility);
+  let unsupported_prompt = "Unsupported tool visibility fixture input.";
+  let masked = Message::new(Uuid::new_v4(), unsupported_prompt)
+    .with_delivery(DeliveryMode::Queue)
+    .with_hidden_tools(["Read"])?;
+  let rejected = session.send(&masked).await?;
+  assert_eq!(rejected.status, InputDeliveryStatus::NotSent);
+  assert!(rejected.message.contains("per-input tool visibility"));
 
-  exercise_interactions(client, session, request_id, initial, &model, &project_dir).await
+  exercise_interactions(client, session, request_id, initial, &model, &project_dir).await?;
+  assert!(
+    !model
+      .requests()
+      .iter()
+      .any(|request| request.to_string().contains(unsupported_prompt))
+  );
+  Ok(())
 }
 
 async fn check_live_models(session: &Session) -> TestResult {

@@ -31,8 +31,8 @@ pub use runtime::*;
 pub use session::*;
 pub use subagents::*;
 pub use tokn_interaction_core::{
-  DeliveryMode, ErrorKind, InteractionError, InteractionKind, InteractionResponse, PermissionDecision, Provider,
-  QuestionAnswer, QuestionItem, QuestionOption,
+  DeliveryMode, ErrorKind, HiddenTools, InteractionError, InteractionKind, InteractionResponse, PermissionDecision,
+  Provider, QuestionAnswer, QuestionItem, QuestionOption,
   admission::{InputDeliveryStatus, SubmitSessionInputResponse as InputReceipt},
   creation::{CreationPhase, FirstInputState},
   managed_sessions::{ManagedSessionDialog, ManagedSessionStatus},

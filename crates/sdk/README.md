@@ -218,6 +218,27 @@ before presenting or answering the request.
 
 ## Session extensions
 
+### ZCode tool visibility
+
+After attaching to ZCode CLI 0.18.0, inspect
+`session.input_status().await?.per_input_tool_visibility`. Supply exact
+model-visible names on a message with explicit `Queue` delivery.
+
+```rust,no_run
+# use tokn_session_sdk::{DeliveryMode, Error, Message, Session, Uuid};
+# async fn example(session: &Session) -> Result<(), Error> {
+let message = Message::new(Uuid::new_v4(), "Summarize the conversation so far")
+  .with_delivery(DeliveryMode::Queue)
+  .with_hidden_tools(["Read"])?;
+session.send(&message).await?;
+# Ok(()) }
+```
+
+ZCode starts the input when idle or queues it for its own turn. The policy
+filters the tools advertised to the model for that turn. ZCode continues to
+apply its native execution permissions. A plain follow-up uses the runtime
+configuration again. The receipt fingerprint binds the exact hidden tool names.
+
 ### Codex MCP status
 
 After an explicit `session.attach()`, pass the returned `SessionAttachment` to

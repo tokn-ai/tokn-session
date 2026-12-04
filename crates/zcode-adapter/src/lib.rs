@@ -2,6 +2,7 @@
 mod delivery;
 mod images;
 mod interactions;
+mod tool_visibility;
 mod transport;
 mod turns;
 mod wire;
@@ -59,6 +60,7 @@ struct Inner {
   sequence: Mutex<u64>,
   disconnected: AtomicBool,
   edit_supported: AtomicBool,
+  tool_visibility_supported: AtomicBool,
   // Serialize residency transitions while allowing independent controls.
   binding: AsyncMutex<()>,
   sessions: Mutex<HashSet<String>>,
@@ -92,6 +94,7 @@ impl ZCodeAdapter {
         "ZCode requires an existing absolute working directory and an absolute database path",
       ));
     }
+    let verified_tool_visibility = tool_visibility::probe(&options).await;
     let (transport, stdout) = Transport::launch(&options)?;
     let (events, _) = broadcast::channel(128);
     let (storage, mut verified) = watch::channel(None);
@@ -123,6 +126,7 @@ impl ZCodeAdapter {
       sequence: Mutex::new(0),
       disconnected: AtomicBool::new(false),
       edit_supported: AtomicBool::new(false),
+      tool_visibility_supported: AtomicBool::new(false),
       binding: AsyncMutex::new(()),
       sessions: Mutex::new(HashSet::new()),
       model_catalog: Mutex::new(None),
@@ -168,6 +172,12 @@ impl ZCodeAdapter {
           "ZCode app-server disconnected during startup",
         ));
       }
+      // With a Node launcher the script can be opened after spawn returns.
+      // Check the probed entrypoints after this app-server is actually ready.
+      inner.tool_visibility_supported.store(
+        verified_tool_visibility.is_some_and(|files| files.matches()),
+        Ordering::Release,
+      );
       Ok(())
     })
     .await
@@ -649,6 +659,12 @@ impl Inner {
     input: MessageInput,
     delivery: DeliveryMode,
   ) -> Result<Reply, InteractionError> {
+    input.hidden_tools.validate_delivery(Some(delivery))?;
+    if !input.hidden_tools.is_empty() && !self.tool_visibility_supported.load(Ordering::Acquire) {
+      return Err(InteractionError::unsupported(
+        "This ZCode runtime does not expose verified per-input tool visibility",
+      ));
+    }
     if (input.text.trim().is_empty() && input.images.is_empty())
       || input.text.chars().count() > tokn_interaction_core::admission::MAX_INPUT_LENGTH
       || input
@@ -673,6 +689,7 @@ impl InteractionAdapter for ZCodeAdapter {
     if self.inner.edit_supported.load(Ordering::Acquire) {
       descriptor.capabilities = descriptor.capabilities.with(Operation::EditLastMessage);
     }
+    descriptor.capabilities.per_input_tool_visibility = self.inner.tool_visibility_supported.load(Ordering::Acquire);
     descriptor
   }
 

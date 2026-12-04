@@ -52,11 +52,8 @@ impl Drop for Transport {
 
 impl Transport {
   pub fn launch(options: &LaunchOptions) -> Result<(Self, ChildStdout), InteractionError> {
-    let mut child = Command::new(&options.executable)
-      .args(&options.arguments)
+    let mut child = configured_command(options)
       .args(["app-server", "--stdio"])
-      .envs(&options.environment)
-      .current_dir(&options.directory)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       // Native stderr can contain provider credentials, filesystem paths, and user input.
@@ -228,6 +225,15 @@ impl Transport {
     }
     result
   }
+}
+
+pub(super) fn configured_command(options: &LaunchOptions) -> Command {
+  let mut command = Command::new(&options.executable);
+  command
+    .args(&options.arguments)
+    .envs(&options.environment)
+    .current_dir(&options.directory);
+  command
 }
 
 struct WriteGuard<'a> {

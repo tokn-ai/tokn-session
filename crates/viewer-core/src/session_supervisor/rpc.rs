@@ -108,6 +108,11 @@ impl SessionSupervisor {
       .ensure_rpc_binding(target, &request.request_id)
       .await
       .map_err(|error| DeliveryError::not_sent(error.message))?;
+    if !request.hidden_tools.is_empty() && !binding.capabilities.per_input_tool_visibility {
+      return Err(DeliveryError::not_sent(
+        "This runtime does not support per-input tool visibility",
+      ));
+    }
     let model = if let Some(selection) = &request.model_selection {
       if !binding.capabilities.per_input_model {
         return Err(DeliveryError::not_sent(
@@ -213,6 +218,7 @@ impl SessionSupervisor {
             text: request.text,
             images,
             model,
+            hidden_tools: request.hidden_tools,
             ..Default::default()
           },
           delivery: request.delivery.unwrap_or_else(|| rpc_message_delivery(provider)),

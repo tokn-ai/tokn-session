@@ -338,6 +338,7 @@ fn answer_message(
     request_id: request.request_id.clone(),
     text,
     image_ids: Vec::new(),
+    hidden_tools: Default::default(),
   };
   input::validate_request(&mut message)?;
   Ok((message, ids))

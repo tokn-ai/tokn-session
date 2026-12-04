@@ -265,6 +265,36 @@ TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \
   scripts/test-sdk-docker.sh
 ```
 
+The optional Linux ARM64 ZCode case holds one native model response open while
+the SDK queues an input hiding `Read` and `WebFetch`. It verifies exact receipt
+recovery and a same-request conflict with changed tool names. The queued model
+request omits only those two tools, and the next ordinary input sees both again
+on the same native session.
+
+Build the headless fixture from ZCode source revision
+`a4b4445141eb7d3b3e99eada9292775383bfc44e` (`vendor/zcode`) in a separate Linux
+ARM64 directory using Node.js 24.14.0 and pnpm 10.33.2. Use the upstream lockfile.
+
+```sh
+pnpm --filter '@zcode/cli...' install --frozen-lockfile --ignore-scripts
+pnpm --filter '@zcode/cli...' build
+```
+
+Put the Linux Node executable at `bin/node` and copy `zcode.cjs`, `provider/`
+and `THIRD-PARTY-NOTICES.md` from `apps/zcode-cli/packages/cli/dist/` to `agent/`
+in the fixture, alongside the upstream license. Copy `koffi`,
+`playwright-core`, `@napi-rs/keyring`, and `@napi-rs/keyring-linux-arm64-gnu`
+from the installed dependencies into `agent/node_modules/`, preserving scope
+directories and resolving package links. Archive `bin/` and `agent/` at the
+root of a gzip-compressed tarball. The runner checks both version banners and
+records the supplied archive SHA-256 in the run evidence.
+
+```sh
+TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
+TOKN_SDK_ZCODE_PACKAGE=/path/to/zcode-app-server-0.18.0-linux-arm64.tar.gz \
+  scripts/test-sdk-docker.sh
+```
+
 See `scripts/test-sdk-docker.sh --help` for offline builds and Podman support.
 The runner records the source archive, builder image, native fixture and
 compiled executable identities under `target/sdk-docker`, with readable build

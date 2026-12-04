@@ -443,9 +443,17 @@ impl InteractionService {
         .unwrap_or_else(|| format!("{operation:?} is unavailable on this runtime"));
       return Err(InteractionError::unsupported(reason));
     }
-    if let Command::Message { input, .. } = &request.command {
+    if let Command::Message { input, delivery } = &request.command {
       if input.text.trim().is_empty() && input.images.is_empty() {
         return Err(InteractionError::invalid("Message cannot be empty"));
+      }
+      input.hidden_tools.validate_delivery(Some(*delivery))?;
+      if !input.hidden_tools.is_empty()
+        && (descriptor.provider != Provider::ZCode || !descriptor.capabilities.per_input_tool_visibility)
+      {
+        return Err(InteractionError::unsupported(
+          "This runtime does not support per-input tool visibility",
+        ));
       }
       if input.model.is_some()
         && !descriptor.capabilities.atomic_model_on_send

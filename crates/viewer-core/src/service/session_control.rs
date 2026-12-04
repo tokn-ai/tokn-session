@@ -212,6 +212,7 @@ impl ViewerService {
       text: "session-control:cancel-turn".into(),
       image_ids: Vec::new(),
       model_selection: None,
+      hidden_tools: Default::default(),
     };
     let sessions = self.sessions.clone();
     let request_id = request.request_id;

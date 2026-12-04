@@ -353,6 +353,10 @@ dispatch and saves their admission status in a private SQLite journal. The
 exact session and payload fingerprints fence retries across daemon restarts.
 Unsettled reservations return Unknown and suppress replay. Lookup leaves the
 native runtime alone.
+SDK protocol 24 lets ZCode follow-up inputs hide exact model-visible tool
+names through native V4 Queue delivery on a verified runtime. The bound
+runtime advertises support through input status. The tool set affects the
+exact receipt fingerprint. Inputs with an empty set keep the existing digest.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

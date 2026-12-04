@@ -113,6 +113,8 @@ impl ViewerService {
                 modes.push(delivery);
               }
             }
+            response.per_input_tool_visibility =
+              binding.capabilities.per_input_tool_visibility && modes.contains(&DeliveryMode::Queue);
           }
           response.delivery_modes = Some(modes);
         }
@@ -181,6 +183,21 @@ impl ViewerService {
     };
     if let Some(receipt) = self.input_broker.message_receipt(&target.input, &request).await? {
       return Ok(receipt);
+    }
+    if !request.hidden_tools.is_empty()
+      && (target.input.provider != ViewerProvider::ZCode
+        || self
+          .sessions
+          .runtimes
+          .binding(&target.session_key)
+          .is_some_and(|binding| !binding.capabilities.per_input_tool_visibility))
+    {
+      return Ok(SubmitSessionInputResponse {
+        model_result: None,
+        request_id: request.request_id,
+        status: InputDeliveryStatus::NotSent,
+        message: "This session does not support per-input tool visibility.".into(),
+      });
     }
     let grok_queue = if target.input.provider == ViewerProvider::Grok && request.delivery == Some(DeliveryMode::Queue) {
       match self.sessions.grok_queue_binding(&target) {
@@ -668,6 +685,7 @@ mod tests {
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "caption".into(),
       image_ids: vec![uuid::Uuid::new_v4().to_string()],
+      hidden_tools: Default::default(),
     };
     service
       .input_broker
@@ -720,6 +738,7 @@ mod tests {
       text: "Review this change.".into(),
       delivery: Some(tokn_interaction_core::DeliveryMode::Prompt),
       image_ids: vec![uuid::Uuid::new_v4().to_string()],
+      hidden_tools: Default::default(),
       model_selection: Some(tokn_interaction_core::managed_sessions::MessageModelSelection {
         model_input_mode: None,
         model_provider: Some("example-provider".into()),
@@ -911,6 +930,7 @@ mod tests {
         request_id: uuid::Uuid::new_v4().to_string(),
         text: "hello".into(),
         image_ids: Vec::new(),
+        hidden_tools: Default::default(),
       })
       .await
       .unwrap();
@@ -932,6 +952,7 @@ fn input_status_response(
     message,
     max_length: MAX_INPUT_LENGTH,
     delivery_modes: None,
+    per_input_tool_visibility: false,
     resume_required: available && resume_required,
     images_available,
     images_stageable: available && image_staging_supported,

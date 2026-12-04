@@ -293,6 +293,7 @@ fn interaction_control_request(
     text: format!("session-control:interaction:{:x}", Sha256::digest(response)),
     image_ids: Vec::new(),
     model_selection: None,
+    hidden_tools: Default::default(),
   })
 }
 

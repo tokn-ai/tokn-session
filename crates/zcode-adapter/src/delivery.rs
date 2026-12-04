@@ -43,6 +43,9 @@ impl Inner {
       None
     };
     let mut payload = json!({"text":input.text,"requestedDelivery":requested_delivery});
+    if !input.hidden_tools.is_empty() {
+      payload["toolDisallowlist"] = json!(input.hidden_tools.as_slice());
+    }
     if let Some((selection, _)) = &selected {
       // Never submit modelSelectionBasis: native basis mismatch would silently
       // replace the user's explicit intent with a newer session default.

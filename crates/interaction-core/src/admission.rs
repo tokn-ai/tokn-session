@@ -3,7 +3,7 @@ mod journal;
 
 use crate::managed_sessions::{Admission, DeliveryError, ModelInputDisposition};
 pub use crate::managed_sessions::{MAX_INPUT_LENGTH, validate_image_ids};
-use crate::{ReceiptAdmission, ReceiptError, ReceiptLedger};
+use crate::{HiddenTools, ReceiptAdmission, ReceiptError, ReceiptLedger};
 use journal::{JournalError, MessageReceiptJournal};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,10 @@ use tokio::sync::watch;
 pub fn validate_request(request: &mut SubmitSessionInputRequest) -> Result<(), String> {
   uuid::Uuid::parse_str(&request.request_id).map_err(|_| "Invalid message request ID")?;
   crate::managed_sessions::validate_message(&request.text, !request.image_ids.is_empty())?;
+  request
+    .hidden_tools
+    .validate_delivery(request.delivery)
+    .map_err(|error| error.message)?;
   validate_image_ids(&request.image_ids)
 }
 
@@ -32,6 +36,8 @@ pub struct SubmitSessionInputRequest {
   pub model_selection: Option<crate::managed_sessions::MessageModelSelection>,
   #[serde(default)]
   pub delivery: Option<crate::DeliveryMode>,
+  #[serde(default, skip_serializing_if = "HiddenTools::is_empty")]
+  pub hidden_tools: HiddenTools,
 }
 
 /// Read a retained message receipt by exact identity without the original input.
@@ -73,9 +79,9 @@ pub fn message_fingerprint(text: &str, image_ids: &[String]) -> [u8; 32] {
 /// Fingerprint a validated message payload for the input receipt ledger.
 /// The ledger separately checks the exact request ID and session identity.
 pub fn input_fingerprint(request: &SubmitSessionInputRequest) -> [u8; 32] {
-  // Encode every shape as the same typed tuple. Arbitrary text could equal
-  // a serialized structured input if the text-only case hashed raw bytes.
-  Sha256::digest(
+  // Keep the v2 preimage byte-for-byte for durable receipts written before
+  // tool visibility. The tagged v3 tuple binds the canonical nonempty set.
+  let preimage = if request.hidden_tools.is_empty() {
     serde_json::to_vec(&(
       "session-input-v2",
       &request.text,
@@ -83,9 +89,17 @@ pub fn input_fingerprint(request: &SubmitSessionInputRequest) -> [u8; 32] {
       &request.model_selection,
       request.delivery,
     ))
-    .expect("typed session input fingerprint"),
-  )
-  .into()
+  } else {
+    serde_json::to_vec(&(
+      "session-input-v3",
+      &request.text,
+      &request.image_ids,
+      &request.model_selection,
+      request.delivery,
+      request.hidden_tools.as_slice(),
+    ))
+  };
+  Sha256::digest(preimage.expect("typed session input fingerprint")).into()
 }
 
 fn request_fingerprint(request: &SubmitSessionInputRequest, control: bool) -> [u8; 32] {
@@ -496,8 +510,17 @@ impl InputBroker {
   where
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
-    let fingerprint = request_fingerprint(&request, submission.control());
     let request_id = request.request_id.clone();
+    if !request.hidden_tools.is_empty() && submission.control() {
+      return receipt(
+        &request_id,
+        InputDeliveryStatus::NotSent,
+        "Session controls cannot hide model tools",
+      );
+    }
+    if let Err(error) = request.hidden_tools.validate_delivery(request.delivery) {
+      return receipt(&request_id, InputDeliveryStatus::NotSent, &error.message);
+    }
     if submission.native_queue() && request.delivery != Some(crate::DeliveryMode::Queue) {
       return receipt(
         &request_id,
@@ -505,6 +528,7 @@ impl InputBroker {
         "Native queue admission requires explicit Queue delivery",
       );
     }
+    let fingerprint = request_fingerprint(&request, submission.control());
     let reservation = match self.reserve_local(&request, fingerprint, submission) {
       Ok(reservation) => reservation,
       Err(previous) => return previous.wait(&request_id).await,

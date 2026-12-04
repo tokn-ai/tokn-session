@@ -12,7 +12,35 @@ fn request(text: &str) -> SubmitSessionInputRequest {
     request_id: uuid::Uuid::new_v4().to_string(),
     text: text.into(),
     image_ids: Vec::new(),
+    hidden_tools: HiddenTools::default(),
   }
+}
+
+#[test]
+fn hidden_tools_extend_only_nonempty_input_fingerprints() {
+  let mut legacy = request("prompt");
+  legacy.delivery = Some(crate::DeliveryMode::Queue);
+  let expected: [u8; 32] = Sha256::digest(br#"["session-input-v2","prompt",[],null,"queue"]"#).into();
+
+  let mut wire = serde_json::to_value(&legacy).unwrap();
+  assert!(wire.get("hidden_tools").is_none());
+  assert_eq!(input_fingerprint(&legacy), expected);
+  wire["hidden_tools"] = serde_json::json!([]);
+  let explicit_empty: SubmitSessionInputRequest = serde_json::from_value(wire).unwrap();
+  assert_eq!(input_fingerprint(&explicit_empty), expected);
+
+  let mut hidden = legacy.clone();
+  hidden.hidden_tools = HiddenTools::new(["WebSearch", "WebFetch"]).unwrap();
+  let mut reordered = hidden.clone();
+  reordered.hidden_tools = HiddenTools::new(["WebFetch", "WebSearch"]).unwrap();
+  let mut different = hidden.clone();
+  different.hidden_tools = HiddenTools::new(["WebFetch", "webSearch"]).unwrap();
+  assert_eq!(input_fingerprint(&hidden), input_fingerprint(&reordered));
+  assert_ne!(input_fingerprint(&hidden), input_fingerprint(&different));
+  assert_ne!(input_fingerprint(&hidden), expected);
+  validate_request(&mut hidden).unwrap();
+  hidden.delivery = None;
+  assert!(validate_request(&mut hidden).is_err());
 }
 
 #[tokio::test]

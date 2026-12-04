@@ -2,6 +2,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The CLI banner for the native sendText schema and tool visibility behavior
+/// tested on the matching pinned release.
+pub const TESTED_TOOL_VISIBILITY_VERSION: &str = "0.18.0";
+
+/// ZCode's --version command returns a bare version on one line.
+pub fn supports_tool_visibility_banner(stdout: &[u8]) -> bool {
+  let banner = stdout.strip_suffix(b"\r\n").or_else(|| stdout.strip_suffix(b"\n"));
+  banner == Some(TESTED_TOOL_VISIBILITY_VERSION.as_bytes())
+}
+
 pub fn is_response(frame: &Value) -> bool {
   frame.is_object()
     && frame.get("method").is_none()
@@ -320,6 +330,22 @@ pub struct InputOption {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[test]
+  fn tool_visibility_requires_the_exact_verified_version_banner() {
+    assert!(supports_tool_visibility_banner(b"0.18.0\n"));
+    assert!(supports_tool_visibility_banner(b"0.18.0\r\n"));
+    for unsupported in [
+      b"0.17.1\n".as_slice(),
+      b"0.18.1\n",
+      b"0.18.0-rc.1\n",
+      b"0.18.0\nextra",
+      b"ZCode 0.18.0\n",
+      b"0.18.0",
+    ] {
+      assert!(!supports_tool_visibility_banner(unsupported));
+    }
+  }
 
   #[test]
   fn rpc_response_envelopes_must_be_unambiguous_and_errors_must_be_well_formed() {
