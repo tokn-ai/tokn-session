@@ -29,6 +29,27 @@ pub struct CreateSessionWithMcpRequest {
   pub initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
 }
 
+/// Authenticated native launch with session-scoped provider configuration.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionWithExtensionsRequest {
+  pub creation: CreateProjectSessionRequest,
+  #[serde(default)]
+  pub initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
+  #[serde(default)]
+  pub initial_grok_subagents: Vec<tokn_grok_protocol::subagents::GrokSubagent>,
+}
+
+impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
+  fn from(request: CreateSessionWithMcpRequest) -> Self {
+    Self {
+      creation: request.creation,
+      initial_mcp_servers: request.initial_mcp_servers,
+      initial_grok_subagents: Vec::new(),
+    }
+  }
+}
+
 /// A draft choice is scoped to a verified catalog, not a live session revision.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionCreationModelSelection {

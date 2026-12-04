@@ -15,6 +15,7 @@ pub struct CreateNativeSessionRequest {
   pub native_id: Option<String>,
   pub model: Option<ModelIdentity>,
   pub initial_mcp_servers: Vec<crate::McpServer>,
+  pub provider_options: Option<crate::creation::ProviderCreationOptions>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -53,6 +54,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           native_id,
           model,
           initial_mcp_servers: Vec::new(),
+          provider_options: None,
         },
       )
       .await

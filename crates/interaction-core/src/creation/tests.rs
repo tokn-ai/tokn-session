@@ -139,6 +139,7 @@ fn request() -> CreationRequest {
     runtime_plan_id: None,
     model: None,
     initial_mcp_servers: Vec::new(),
+    provider_options: None,
   }
 }
 
@@ -236,7 +237,7 @@ async fn model_is_part_of_durable_creation_intent_without_changing_message_input
 }
 
 #[tokio::test]
-async fn initial_mcp_is_exact_in_the_creation_receipt_without_storing_credentials() {
+async fn initial_extensions_are_exact_in_the_creation_receipt_without_storing_private_values() {
   let temporary = tempfile::tempdir().unwrap();
   let path = temporary.path().join("receipts.json");
   let host = Arc::new(Host::default());
@@ -248,14 +249,24 @@ async fn initial_mcp_is_exact_in_the_creation_receipt_without_storing_credential
     unreachable!();
   };
   headers.insert("Authorization".into(), "Bearer fixture-secret".into());
+  let provider_options = ProviderCreationOptions::encode(&["private-provider-configuration"]).unwrap();
+  assert!(!format!("{provider_options:?}").contains("private-provider-configuration"));
+  request.provider_options = Some(provider_options.clone());
   manager.create(request.clone()).await.unwrap();
   manager.shutdown().await;
   drop(manager);
-  assert!(!std::fs::read_to_string(&path).unwrap().contains("fixture-secret"));
+  let serialized = std::fs::read_to_string(&path).unwrap();
+  assert!(!serialized.contains("fixture-secret"));
+  assert!(!serialized.contains("private-provider-configuration"));
 
   let restored = CreationManager::new(Some(path), host.clone()).unwrap();
   assert!(restored.receipt(&request).unwrap().is_some());
   restored.create(request.clone()).await.unwrap();
+  request.provider_options = None;
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  request.provider_options = Some(ProviderCreationOptions::encode(&["different configuration"]).unwrap());
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  request.provider_options = Some(provider_options);
   let crate::McpTransport::Http { headers, .. } = &mut request.initial_mcp_servers[0].transport else {
     unreachable!();
   };

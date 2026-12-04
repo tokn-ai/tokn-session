@@ -18,6 +18,37 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
 
+/// A bounded, host-encoded provider creation configuration. Durable creation
+/// receipts retain its digest, while the host handles typed interpretation.
+#[derive(Clone)]
+pub struct ProviderCreationOptions(Box<[u8]>);
+
+impl ProviderCreationOptions {
+  const MAX_BYTES: usize = 512 * 1024;
+
+  /// Encode a validated provider-specific value in the host's canonical order.
+  pub fn encode<T: Serialize>(value: &T) -> Result<Self, InteractionError> {
+    let bytes =
+      serde_json::to_vec(value).map_err(|_| InteractionError::invalid("Invalid provider creation options"))?;
+    if bytes.len() > Self::MAX_BYTES {
+      return Err(InteractionError::invalid("Provider creation options exceed 512 KiB"));
+    }
+    Ok(Self(bytes.into_boxed_slice()))
+  }
+
+  pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, InteractionError> {
+    serde_json::from_slice(&self.0).map_err(|_| InteractionError::invalid("Invalid provider creation options"))
+  }
+}
+
+impl std::fmt::Debug for ProviderCreationOptions {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("ProviderCreationOptions")
+      .finish_non_exhaustive()
+  }
+}
+
 /// Live payload only: never serialized into the ownership catalog.
 #[derive(Clone, Debug)]
 pub struct CreationRequest {
@@ -34,6 +65,7 @@ pub struct CreationRequest {
   pub model: Option<ModelIdentity>,
   /// Session-scoped servers supplied before the first provider turn.
   pub initial_mcp_servers: Vec<crate::McpServer>,
+  pub provider_options: Option<ProviderCreationOptions>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -798,6 +830,10 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
       serde_json::to_vec(&request.initial_mcp_servers)
         .map_err(|_| InteractionError::invalid("Invalid initial MCP configuration"))?,
     );
+  }
+  if let Some(options) = &request.provider_options {
+    hash.update(b"\0provider-creation-options-v1\0");
+    hash.update(&options.0);
   }
   Ok(format!("{:x}", hash.finalize()))
 }

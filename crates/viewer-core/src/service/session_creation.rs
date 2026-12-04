@@ -6,7 +6,7 @@ use crate::workspace::{
   SessionCreationOptions, SessionCreationOptionsRequest, SessionCreationProvider, SessionCreationRuntime,
 };
 use tokn_interaction_core::creation::{
-  CreationHost, CreationManager, CreationPhase, CreationRequest, CreationSnapshot,
+  CreationHost, CreationManager, CreationPhase, CreationRequest, CreationSnapshot, ProviderCreationOptions,
 };
 use tokn_interaction_core::runtime::{CreateNativeSessionRequest, CreatedNativeSession, RuntimeSelection};
 use tokn_interaction_core::runtime_plan::RuntimePlan;
@@ -251,9 +251,10 @@ impl ViewerService {
     &self,
     request: &crate::workspace::CreateProjectSessionRequest,
     initial_mcp_servers: &[McpServer],
+    provider_options: Option<&ProviderCreationOptions>,
   ) -> Result<Option<crate::workspace::ManagedSessionSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
-    let Some(existing) = self.matching_rpc_creation(request, initial_mcp_servers)? else {
+    let Some(existing) = self.matching_rpc_creation(request, initial_mcp_servers, provider_options)? else {
       return Ok(None);
     };
     self
@@ -277,6 +278,7 @@ impl ViewerService {
     &self,
     request: &crate::workspace::CreateProjectSessionRequest,
     initial_mcp_servers: &[McpServer],
+    provider_options: Option<&ProviderCreationOptions>,
   ) -> Result<Option<CreationSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -319,6 +321,7 @@ impl ViewerService {
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
       initial_mcp_servers: initial_mcp_servers.to_vec(),
+      provider_options: provider_options.cloned(),
     };
     manager
       .receipt(&intent)
@@ -353,6 +356,7 @@ impl ViewerService {
     images: Vec<crate::images::ResolvedImage>,
     runtime_plan: RuntimePlan,
     initial_mcp_servers: Vec<McpServer>,
+    provider_options: Option<ProviderCreationOptions>,
   ) -> Result<crate::workspace::ManagedSessionSnapshot, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -384,6 +388,7 @@ impl ViewerService {
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
       initial_mcp_servers,
+      provider_options,
     };
     let snapshot = manager.create(intent).await.map_err(|error| {
       if error.kind == ErrorKind::Uncertain {
@@ -528,6 +533,7 @@ impl CreationHost for Host {
             native_id: planned_id.map(str::to_owned),
             model: request.model.clone(),
             initial_mcp_servers: request.initial_mcp_servers.clone(),
+            provider_options: request.provider_options.clone(),
           },
         )
         .await

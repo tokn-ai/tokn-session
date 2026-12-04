@@ -6,11 +6,13 @@ use crate::{
   rpc_profiles::{RpcCredentials, RpcRuntimeProfileInput, RpcSaveProfileRequest},
   session_supervisor::{CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus},
   workspace::{
-    CreateProjectSessionRequest, CreateSessionWithMcpRequest, ManagedSessionRequest, RegisterProjectRequest,
+    CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, CreateSessionWithMcpRequest,
+    ManagedSessionRequest, RegisterProjectRequest,
   },
 };
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
+use tokn_grok_protocol::subagents::GrokSubagent;
 use tokn_interaction_core::creation::FirstInputState;
 use tokn_interaction_core::runtime::NativeSessionDescriptor;
 use tokn_interaction_core::{Capabilities, SessionTarget};
@@ -537,6 +539,7 @@ async fn prepared_rpc_recovery_requires_the_original_prompt_runtime_and_initial_
       runtime_plan_id: None,
       model: None,
       initial_mcp_servers: vec![server.clone()],
+      provider_options: None,
     })
     .await
     .unwrap();
@@ -559,6 +562,63 @@ async fn prepared_rpc_recovery_requires_the_original_prompt_runtime_and_initial_
     manager.get(&creation.request_id).unwrap().unwrap().revision,
     retained.revision
   );
+  assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn prepared_grok_recovery_matches_canonical_definitions_without_launching() {
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::Grok, directory.path().join("history"));
+  let project = project(&service, &directory.path().join("project"));
+  let mut creation = request(&project);
+  creation.provider = LiveProvider::Grok;
+  creation.runtime_profile_id = Some(uuid::Uuid::new_v4().to_string());
+  creation.runtime_revision = Some(1);
+  let alpha = GrokSubagent::new("alpha", "Review", "First fixture definition").unwrap();
+  let beta = GrokSubagent::new("beta", "Inspect", "Second fixture definition").unwrap();
+  let extensions = |initial_grok_subagents| CreateSessionWithExtensionsRequest {
+    creation: creation.clone(),
+    initial_mcp_servers: Vec::new(),
+    initial_grok_subagents,
+  };
+  let manager = service.creation_manager().unwrap();
+  manager
+    .create(CreationRequest {
+      request_id: creation.request_id.clone(),
+      provider: creation.provider,
+      project_id: creation.project_id.clone(),
+      working_directory: project.folder_path.into(),
+      input: MessageInput {
+        text: creation.prompt.clone(),
+        ..Default::default()
+      },
+      image_ids: Vec::new(),
+      runtime: creation_runtime(&creation).unwrap(),
+      runtime_plan: None,
+      runtime_plan_id: None,
+      model: None,
+      initial_mcp_servers: Vec::new(),
+      provider_options: Some(ProviderCreationOptions::encode(&[&alpha, &beta]).unwrap()),
+    })
+    .await
+    .unwrap();
+  let retained = settled(&service, &creation.request_id).await;
+  let recovered = service
+    .get_prepared_session_with_extensions_receipt(extensions(vec![beta.clone(), alpha.clone()]))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(recovered.revision, retained.revision);
+  let mut changed = alpha;
+  changed.prompt = "Changed fixture definition".into();
+  for definitions in [Vec::new(), vec![changed, beta]] {
+    let error = service
+      .get_prepared_session_with_extensions_receipt(extensions(definitions))
+      .await
+      .unwrap_err();
+    assert!(error.contains("different content"), "{error}");
+  }
   assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
   service.sessions.shutdown().await;
 }

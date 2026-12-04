@@ -2,10 +2,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use tokn_grok_protocol::subagents::{GrokSubagent, validate_session_subagents};
 use tokn_interaction_core::{ErrorKind, InteractionError, McpServer, validate_mcp_servers};
 use tokn_session_storage::{read_private_json, update_private_json};
 
-const MAX_BYTES: u64 = 512 * 1024;
+const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +17,35 @@ struct Config {
   #[serde(default)]
   revision: u64,
   servers: Vec<McpServer>,
+  #[serde(default, skip_serializing_if = "Subagents::is_default")]
+  subagents: Subagents,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Subagents {
+  revision: u64,
+  definitions: Vec<GrokSubagent>,
+}
+
+impl Subagents {
+  fn is_default(&self) -> bool {
+    self.revision == 0 && self.definitions.is_empty()
+  }
+
+  fn names(&self) -> Vec<String> {
+    self
+      .definitions
+      .iter()
+      .map(|definition| definition.name().into())
+      .collect()
+  }
+}
+
+#[derive(Default)]
+pub(super) struct AttachmentConfiguration {
+  pub servers: Option<Vec<McpServer>>,
+  pub subagents: Vec<GrokSubagent>,
 }
 
 pub(crate) fn directory(daemon_directory: &Path) -> PathBuf {
@@ -28,38 +58,78 @@ fn record_path(directory: &Path, native_id: &str) -> PathBuf {
 }
 
 impl Config {
+  fn empty(native_id: &str, history_path: &Path) -> Self {
+    Self {
+      version: 1,
+      native_id: native_id.into(),
+      history_path: history_path.into(),
+      revision: 0,
+      servers: Vec::new(),
+      subagents: Subagents::default(),
+    }
+  }
+
+  fn has_mcp(&self) -> bool {
+    self.revision != 0 || !self.servers.is_empty()
+  }
+
   fn verify(&self, native_id: &str, history_path: &Path) -> Result<(), String> {
     if self.version != 1
       || self.native_id != native_id
       || self.history_path != history_path
-      || (self.revision == 0 && self.servers.is_empty())
+      || (!self.has_mcp() && self.subagents.is_default())
     {
-      return Err("The private MCP configuration belongs to a different Grok session or format".into());
+      return Err("The private configuration belongs to a different Grok session or format".into());
     }
-    validate_mcp_servers(&self.servers).map_err(|error| error.message)
+    validate_mcp_servers(&self.servers).map_err(|error| error.message)?;
+    validate_session_subagents(&self.subagents.definitions).map_err(|error| error.to_string())?;
+    if !self
+      .subagents
+      .definitions
+      .windows(2)
+      .all(|pair| pair[0].name() < pair[1].name())
+    {
+      return Err("The saved Grok subagent configuration has invalid ordering".into());
+    }
+    Ok(())
   }
 }
 
-pub(super) fn save(
+fn read(directory: &Path, native_id: &str, history_path: &Path) -> Result<Option<Config>, String> {
+  let current = read_private_json::<Config>(&record_path(directory, native_id), MAX_BYTES)?;
+  if let Some(config) = &current {
+    config.verify(native_id, history_path)?;
+  }
+  Ok(current)
+}
+
+pub(super) fn save_initial(
   directory: &Path,
   native_id: &str,
   history_path: &Path,
   servers: Vec<McpServer>,
+  mut subagents: Vec<GrokSubagent>,
 ) -> Result<(), String> {
+  subagents.sort_by(|left, right| left.name().cmp(right.name()));
   update_private_json::<Config>(&record_path(directory, native_id), MAX_BYTES, |existing| {
     if let Some(current) = existing {
       current.verify(native_id, history_path)?;
-      if current.revision != 0 || current.servers != servers {
-        return Err("The Grok session already has a different private MCP launch configuration".into());
+      if current.revision != 0
+        || current.servers != servers
+        || current.subagents.revision != 0
+        || current.subagents.definitions != subagents
+      {
+        return Err("The Grok session already has a different private launch configuration".into());
       }
       return Ok(current);
     }
     let config = Config {
-      version: 1,
-      native_id: native_id.to_owned(),
-      history_path: history_path.to_owned(),
-      revision: 0,
       servers,
+      subagents: Subagents {
+        revision: 0,
+        definitions: subagents,
+      },
+      ..Config::empty(native_id, history_path)
     };
     config.verify(native_id, history_path)?;
     Ok(config)
@@ -67,23 +137,22 @@ pub(super) fn save(
   .map(|_| ())
 }
 
-pub(super) fn load(directory: &Path, native_id: &str, history_path: &Path) -> Result<Option<Vec<McpServer>>, String> {
-  let Some(config) = read_private_json::<Config>(&record_path(directory, native_id), MAX_BYTES)? else {
-    return Ok(None);
+pub(super) fn load(directory: &Path, native_id: &str, history_path: &Path) -> Result<AttachmentConfiguration, String> {
+  let Some(config) = read(directory, native_id, history_path)? else {
+    return Ok(AttachmentConfiguration::default());
   };
-  config.verify(native_id, history_path)?;
-  Ok(Some(config.servers))
+  Ok(AttachmentConfiguration {
+    servers: config.has_mcp().then_some(config.servers),
+    subagents: config.subagents.definitions,
+  })
 }
 
 pub(crate) fn status(directory: &Path, native_id: &str, history_path: &Path) -> Result<(u64, usize), InteractionError> {
-  let current = read_private_json::<Config>(&record_path(directory, native_id), MAX_BYTES)
+  let current = read(directory, native_id, history_path)
     .map_err(|_| InteractionError::unavailable("The private Grok MCP configuration is unavailable"))?;
   let Some(current) = current else {
     return Ok((0, 0));
   };
-  current
-    .verify(native_id, history_path)
-    .map_err(InteractionError::unavailable)?;
   Ok((current.revision, current.servers.len()))
 }
 
@@ -97,27 +166,26 @@ pub(crate) fn set(
   validate_mcp_servers(&servers)?;
   let mut conflict = false;
   let saved = update_private_json::<Config>(&record_path(directory, native_id), MAX_BYTES, |existing| {
-    let revision = if let Some(current) = existing {
+    let mut current = if let Some(current) = existing {
       current.verify(native_id, history_path)?;
-      if current.servers == servers {
+      if current.has_mcp() && current.servers == servers {
         // Retry after an ambiguous response only observes this exact value.
         return Ok(current);
       }
-      current.revision
+      current
     } else {
-      0
+      Config::empty(native_id, history_path)
     };
-    if revision != expected_revision {
+    if current.revision != expected_revision {
       conflict = true;
       return Err("Grok MCP settings revision changed".into());
     }
-    Ok(Config {
-      version: 1,
-      native_id: native_id.to_owned(),
-      history_path: history_path.to_owned(),
-      revision: revision.checked_add(1).ok_or("Grok MCP settings revision exhausted")?,
-      servers,
-    })
+    current.revision = current
+      .revision
+      .checked_add(1)
+      .ok_or("Grok MCP settings revision exhausted")?;
+    current.servers = servers;
+    Ok(current)
   });
   if conflict {
     return Err(InteractionError::new(
@@ -133,6 +201,82 @@ pub(crate) fn set(
   Ok((config.revision, config.servers.len()))
 }
 
+pub(crate) fn subagent_status(
+  directory: &Path,
+  native_id: &str,
+  history_path: &Path,
+) -> Result<(u64, Vec<String>), InteractionError> {
+  let current = read_subagents(directory, native_id, history_path)?;
+  Ok((current.revision, current.names()))
+}
+
+pub(crate) fn compare_subagents(
+  directory: &Path,
+  native_id: &str,
+  history_path: &Path,
+  mut definitions: Vec<GrokSubagent>,
+) -> Result<(u64, bool), InteractionError> {
+  validate_subagents(&mut definitions)?;
+  let current = read_subagents(directory, native_id, history_path)?;
+  Ok((current.revision, current.definitions == definitions))
+}
+
+fn read_subagents(directory: &Path, native_id: &str, history_path: &Path) -> Result<Subagents, InteractionError> {
+  read(directory, native_id, history_path)
+    .map(|current| current.map(|config| config.subagents).unwrap_or_default())
+    .map_err(|_| InteractionError::unavailable("The private Grok subagent configuration is unavailable"))
+}
+
+fn validate_subagents(definitions: &mut [GrokSubagent]) -> Result<(), InteractionError> {
+  validate_session_subagents(definitions).map_err(|error| InteractionError::invalid(error.to_string()))?;
+  definitions.sort_by(|left, right| left.name().cmp(right.name()));
+  Ok(())
+}
+
+pub(crate) fn set_subagents(
+  directory: &Path,
+  native_id: &str,
+  history_path: &Path,
+  expected_revision: u64,
+  mut definitions: Vec<GrokSubagent>,
+) -> Result<(u64, Vec<String>), InteractionError> {
+  validate_subagents(&mut definitions)?;
+  let mut conflict = false;
+  let saved = update_private_json::<Config>(&record_path(directory, native_id), MAX_BYTES, |existing| {
+    let mut current = if let Some(current) = existing {
+      current.verify(native_id, history_path)?;
+      current
+    } else {
+      Config::empty(native_id, history_path)
+    };
+    if current.subagents.revision != expected_revision {
+      conflict = true;
+      return Err("Grok subagent configuration revision changed".into());
+    }
+    current.subagents = Subagents {
+      revision: expected_revision
+        .checked_add(1)
+        .ok_or("Grok subagent revision exhausted")?,
+      definitions,
+    };
+    Ok(current)
+  });
+  if conflict {
+    return Err(InteractionError::new(
+      ErrorKind::Conflict,
+      "The saved Grok subagent configuration changed. Refresh before saving new settings.",
+    ));
+  }
+  let current = saved
+    .map_err(|_| {
+      InteractionError::uncertain(
+        "Could not confirm the saved Grok subagent configuration. Compare it before retrying.",
+      )
+    })?
+    .subagents;
+  Ok((current.revision, current.names()))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -143,21 +287,22 @@ mod tests {
     let directory = temporary.path().join("tools");
     let history = temporary.path().join("project/session/updates.jsonl");
     let servers = vec![McpServer::stdio("workspace", "fixture-tools")];
-    assert_eq!(load(&directory, "session-1", &history).unwrap(), None);
-    save(&directory, "session-1", &history, servers.clone()).unwrap();
-    save(&directory, "session-1", &history, servers.clone()).unwrap();
+    assert_eq!(load(&directory, "session-1", &history).unwrap().servers, None);
+    save_initial(&directory, "session-1", &history, servers.clone(), Vec::new()).unwrap();
+    save_initial(&directory, "session-1", &history, servers.clone(), Vec::new()).unwrap();
     assert!(
-      save(
+      save_initial(
         &directory,
         "session-1",
         &history,
-        vec![McpServer::stdio("other", "fixture-tools")]
+        vec![McpServer::stdio("other", "fixture-tools")],
+        Vec::new(),
       )
       .is_err()
     );
     assert!(load(&directory, "session-1", &history.with_file_name("another.jsonl")).is_err());
-    assert_eq!(load(&directory, "session-2", &history).unwrap(), None);
-    assert_eq!(load(&directory, "session-1", &history).unwrap(), Some(servers));
+    assert_eq!(load(&directory, "session-2", &history).unwrap().servers, None);
+    assert_eq!(load(&directory, "session-1", &history).unwrap().servers, Some(servers));
   }
 
   #[test]
@@ -186,9 +331,89 @@ mod tests {
     assert_eq!(set(&directory, id, &history, 1, Vec::new()).unwrap(), (2, 0));
     assert_eq!(set(&directory, id, &history, 1, Vec::new()).unwrap(), (2, 0));
     assert_eq!(status(&directory, id, &history).unwrap(), (2, 0));
-    assert_eq!(load(&directory, id, &history).unwrap(), Some(Vec::new()));
+    assert_eq!(load(&directory, id, &history).unwrap().servers, Some(Vec::new()));
     let saved = std::fs::read_to_string(record_path(&directory, id)).unwrap();
     assert!(!saved.contains("localhost"));
-    assert!(save(&directory, id, &history, old).is_err());
+    assert!(save_initial(&directory, id, &history, old, Vec::new()).is_err());
+  }
+
+  #[test]
+  fn a_saved_subagent_replacement_preserves_mcp_and_exact_session_identity() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("private");
+    let history = temporary.path().join("project/session/updates.jsonl");
+    let id = "fixture-session";
+    let servers = vec![McpServer::stdio("workspace", "fixture-tools")];
+    let alpha = GrokSubagent::new("alpha", "Review", "Use the initial private instructions").unwrap();
+    let beta = GrokSubagent::new("beta", "Check", "Review the fixture").unwrap();
+    let original = vec![beta.clone(), alpha.clone()];
+    save_initial(&directory, id, &history, servers.clone(), original.clone()).unwrap();
+    assert_eq!(
+      subagent_status(&directory, id, &history).unwrap(),
+      (0, vec!["alpha".to_owned(), "beta".to_owned()])
+    );
+    assert_eq!(
+      compare_subagents(&directory, id, &history, original).unwrap(),
+      (0, true)
+    );
+    assert!(subagent_status(&directory, id, &history.with_file_name("other.jsonl")).is_err());
+    assert_eq!(
+      subagent_status(&directory, "another-session", &history).unwrap(),
+      (0, Vec::<String>::new())
+    );
+
+    let mut updated = alpha;
+    updated.prompt = "Use the revised instructions".into();
+    assert_eq!(
+      set_subagents(&directory, id, &history, 0, vec![updated.clone()]).unwrap(),
+      (1, vec!["alpha".to_owned()])
+    );
+    assert_eq!(
+      set_subagents(&directory, id, &history, 0, vec![updated.clone()])
+        .unwrap_err()
+        .kind,
+      ErrorKind::Conflict,
+    );
+    assert_eq!(
+      compare_subagents(&directory, id, &history, vec![beta]).unwrap(),
+      (1, false)
+    );
+    let attach = load(&directory, id, &history).unwrap();
+    assert_eq!(attach.servers, Some(servers.clone()));
+    assert_eq!(attach.subagents, vec![updated]);
+    assert_eq!(status(&directory, id, &history).unwrap(), (0, 1));
+
+    assert_eq!(
+      set_subagents(&directory, id, &history, 1, Vec::new()).unwrap(),
+      (2, Vec::<String>::new())
+    );
+    assert_eq!(
+      compare_subagents(&directory, id, &history, Vec::new()).unwrap(),
+      (2, true)
+    );
+    let attach = load(&directory, id, &history).unwrap();
+    assert_eq!(attach.servers, Some(servers));
+    assert!(attach.subagents.is_empty());
+    assert!(!history.parent().unwrap().exists());
+  }
+
+  #[test]
+  fn subagent_only_configuration_does_not_set_an_empty_mcp_override() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("private");
+    let history = temporary.path().join("project/session/updates.jsonl");
+    let id = "fixture-session";
+    let definition = GrokSubagent::new("review", "Review", "Review the fixture").unwrap();
+    let duplicate = vec![definition.clone(), definition.clone()];
+    assert!(save_initial(&directory, id, &history, Vec::new(), duplicate).is_err());
+    assert!(!record_path(&directory, id).exists());
+    save_initial(&directory, id, &history, Vec::new(), vec![definition.clone()]).unwrap();
+    let attach = load(&directory, id, &history).unwrap();
+    assert_eq!(attach.servers, None);
+    assert_eq!(attach.subagents, vec![definition.clone()]);
+    assert_eq!(set(&directory, id, &history, 0, Vec::new()).unwrap(), (1, 0));
+    let attach = load(&directory, id, &history).unwrap();
+    assert_eq!(attach.servers, Some(Vec::new()));
+    assert_eq!(attach.subagents, vec![definition]);
   }
 }

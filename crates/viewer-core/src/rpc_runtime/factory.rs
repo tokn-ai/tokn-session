@@ -3,6 +3,7 @@ use core_runtime::{HistoryActivationError, RuntimeHandle, RuntimeOpenError};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 use tokn_codex_adapter::{CodexAdapter, ThreadResumeFailure, classify_thread_resume_failure};
+use tokn_grok_protocol::subagents::GrokSubagent;
 use tokn_session_tools::ToolLease;
 
 const CODEX_ARCHIVED: &str = "This Codex thread is archived. Unarchive it in Codex, then try again.";
@@ -454,6 +455,11 @@ impl core_runtime::RuntimeHandle for Handle {
           "This provider does not accept initial session MCP servers",
         ));
       }
+      if request.provider_options.is_some() && !matches!(self, Self::Grok { .. }) {
+        return Err(InteractionError::unsupported(
+          "This provider does not accept session creation extensions",
+        ));
+      }
       let (native_id, working_directory, history_path) = match self {
         Self::Codex(adapter) => {
           let created = adapter
@@ -521,17 +527,21 @@ impl core_runtime::RuntimeHandle for Handle {
           mcp_directory,
           ..
         } => {
-          let config_directory = if request.initial_mcp_servers.is_empty() {
+          let subagents: Vec<GrokSubagent> = request
+            .provider_options
+            .as_ref()
+            .map(|options| options.decode())
+            .transpose()?
+            .unwrap_or_default();
+          let config_directory = if request.initial_mcp_servers.is_empty() && subagents.is_empty() {
             None
           } else {
             Some(mcp_directory.clone().ok_or_else(|| {
-              InteractionError::unavailable(
-                "Initial session MCP servers require a private daemon configuration directory",
-              )
+              InteractionError::unavailable("Grok session extensions require a private daemon configuration directory")
             })?)
           };
           let created = adapter
-            .create_session_with_mcp(request.model.clone(), &request.initial_mcp_servers)
+            .create_session_with_extensions(request.model.clone(), &request.initial_mcp_servers, &subagents)
             .await?;
           let native_id = created
             .target
@@ -550,11 +560,13 @@ impl core_runtime::RuntimeHandle for Handle {
             let id = native_id.clone();
             let path = history_path.clone();
             let servers = request.initial_mcp_servers.clone();
-            let saved =
-              tokio::task::spawn_blocking(move || session_mcp::save(&configuration, &id, &path, servers)).await;
+            let saved = tokio::task::spawn_blocking(move || {
+              session_mcp::save_initial(&configuration, &id, &path, servers, subagents)
+            })
+            .await;
             if !matches!(saved, Ok(Ok(()))) {
               return Err(InteractionError::uncertain(
-                "Grok created a session but its private MCP configuration could not be saved. Its first message was not sent.",
+                "Grok created a session but its private configuration could not be saved. Its first message was not sent.",
               ));
             }
           }
@@ -645,10 +657,10 @@ impl core_runtime::RuntimeHandle for Handle {
         let directory = directory.clone();
         let native_id = id.to_owned();
         let configuration = mcp_directory.clone();
-        let servers = tokio::task::spawn_blocking(move || {
+        let config = tokio::task::spawn_blocking(move || {
           tokn_session_grok::verify_session_path(&root, &directory, &native_id, &locator.source_path)?;
           let Some(configuration) = configuration else {
-            return Ok(None);
+            return Ok(session_mcp::AttachmentConfiguration::default());
           };
           let expected = tokn_session_grok::session_path(&root, &directory, &native_id)?;
           session_mcp::load(&configuration, &native_id, &expected)
@@ -656,11 +668,10 @@ impl core_runtime::RuntimeHandle for Handle {
         .await
         .map_err(|_| HistoryActivationError::NotActivated("Could not verify Grok Build history".into()))?
         .map_err(HistoryActivationError::NotActivated)?;
-        match servers {
-          Some(servers) => adapter.resume_session_with_mcp(id, &servers).await,
-          None => adapter.resume_session(id).await,
-        }
-        .map_err(|error| HistoryActivationError::Unconfirmed(error.message))?;
+        adapter
+          .resume_session_with_extensions(id, config.servers.as_deref(), &config.subagents)
+          .await
+          .map_err(|error| HistoryActivationError::Unconfirmed(error.message))?;
         return Ok(());
       }
       let Self::ZCode { adapter, history_path } = self else {

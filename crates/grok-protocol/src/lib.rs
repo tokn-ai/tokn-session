@@ -2,3 +2,4 @@
 
 pub mod acp;
 pub mod rollout;
+pub mod subagents;

@@ -3,7 +3,8 @@ use crate::model::{ViewerProvider, decode_session_key};
 use crate::rpc_runtime::{RpcRuntimeManager, RpcSessionBinding, session_mcp};
 use crate::session_supervisor::{SessionControlRequest, SessionTransport, VerifiedSession};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tokn_grok_protocol::subagents::{GrokSubagent, SESSION_SUBAGENT_PLUGIN_NAME};
 use tokn_interaction_core::{Command, ErrorKind, InteractionError, McpServer, McpServerCatalog, Reply, Subagent};
 use uuid::Uuid;
 
@@ -26,6 +27,49 @@ pub struct SetSessionMcpConfigurationRequest {
   pub session_key: String,
   pub expected_revision: u64,
   pub servers: Vec<McpServer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionGrokSubagentConfiguration {
+  pub session_key: String,
+  pub revision: u64,
+  /// Provider-qualified agent names advertised by the saved configuration.
+  pub agent_names: Vec<String>,
+}
+
+impl SessionGrokSubagentConfiguration {
+  fn from_saved(session_key: String, (revision, names): (u64, Vec<String>)) -> Self {
+    Self {
+      session_key,
+      revision,
+      agent_names: names
+        .into_iter()
+        .map(|name| format!("{SESSION_SUBAGENT_PLUGIN_NAME}:{name}"))
+        .collect(),
+    }
+  }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSessionGrokSubagentsRequest {
+  pub session_key: String,
+  pub expected_revision: u64,
+  pub subagents: Vec<GrokSubagent>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompareSessionGrokSubagentsRequest {
+  pub session_key: String,
+  pub subagents: Vec<GrokSubagent>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionGrokSubagentConfigurationMatch {
+  pub session_key: String,
+  pub revision: u64,
+  pub matches_current: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -148,14 +192,84 @@ impl ViewerService {
     session_key: String,
     update: Option<(u64, Vec<McpServer>)>,
   ) -> Result<SessionMcpConfiguration, InteractionError> {
-    let locator = decode_session_key(&session_key).map_err(InteractionError::invalid)?;
+    let (revision, server_count) = self
+      .access_grok_configuration(
+        &session_key,
+        update.is_some(),
+        move |directory, native_id, history| match update {
+          Some((expected, servers)) => session_mcp::set(directory, native_id, history, expected, servers),
+          None => session_mcp::status(directory, native_id, history),
+        },
+      )
+      .await?;
+    Ok(SessionMcpConfiguration {
+      session_key,
+      revision,
+      server_count,
+    })
+  }
+
+  /// Inspect the next cold attachment's saved Grok subagent configuration.
+  pub async fn get_session_grok_subagents(
+    &self,
+    request: SessionControlRequest,
+  ) -> Result<SessionGrokSubagentConfiguration, InteractionError> {
+    let saved = self
+      .access_grok_configuration(&request.session_key, false, session_mcp::subagent_status)
+      .await?;
+    Ok(SessionGrokSubagentConfiguration::from_saved(request.session_key, saved))
+  }
+
+  /// Replace the entire saved definition set. An empty set clears it.
+  pub async fn set_session_grok_subagents(
+    &self,
+    request: SetSessionGrokSubagentsRequest,
+  ) -> Result<SessionGrokSubagentConfiguration, InteractionError> {
+    let saved = self
+      .access_grok_configuration(&request.session_key, true, move |directory, native_id, history| {
+        session_mcp::set_subagents(
+          directory,
+          native_id,
+          history,
+          request.expected_revision,
+          request.subagents,
+        )
+      })
+      .await?;
+    Ok(SessionGrokSubagentConfiguration::from_saved(request.session_key, saved))
+  }
+
+  /// Compare the saved definition set without revealing its contents or attaching to Grok.
+  pub async fn compare_session_grok_subagents(
+    &self,
+    request: CompareSessionGrokSubagentsRequest,
+  ) -> Result<SessionGrokSubagentConfigurationMatch, InteractionError> {
+    let (revision, matches_current) = self
+      .access_grok_configuration(&request.session_key, false, move |directory, native_id, history| {
+        session_mcp::compare_subagents(directory, native_id, history, request.subagents)
+      })
+      .await?;
+    Ok(SessionGrokSubagentConfigurationMatch {
+      session_key: request.session_key,
+      revision,
+      matches_current,
+    })
+  }
+
+  async fn access_grok_configuration<T: Send + 'static>(
+    &self,
+    session_key: &str,
+    mutation: bool,
+    access: impl FnOnce(&Path, &str, &Path) -> Result<T, InteractionError> + Send + 'static,
+  ) -> Result<T, InteractionError> {
+    let locator = decode_session_key(session_key).map_err(InteractionError::invalid)?;
     if locator.provider != ViewerProvider::Grok {
       return Err(InteractionError::unsupported(
-        "Saved next-attachment MCP configuration is available for Grok sessions",
+        "Saved next-attachment configuration is available for Grok sessions",
       ));
     }
     let target = self
-      .control_target(session_key.clone())
+      .control_target(session_key.into())
       .await
       .map_err(InteractionError::unavailable)?;
     if target.session_key != session_key {
@@ -169,31 +283,21 @@ impl ViewerService {
       .as_deref()
       .and_then(std::path::Path::parent)
       .map(session_mcp::directory)
-      .ok_or_else(|| InteractionError::unavailable("The private Grok MCP configuration directory is unavailable"))?;
+      .ok_or_else(|| InteractionError::unavailable("The private Grok configuration directory is unavailable"))?;
     let guard = self.sessions.gate(&target).await;
-    let mutation = update.is_some();
     tokio::task::spawn_blocking(move || {
       let _guard = guard;
       let history = exact_grok_history(&target).map_err(InteractionError::unavailable)?;
-      let native_id = &target.input.session_id;
-      let (revision, server_count) = match update {
-        Some((expected, servers)) => session_mcp::set(&directory, native_id, &history, expected, servers)?,
-        None => session_mcp::status(&directory, native_id, &history)?,
-      };
-      Ok(SessionMcpConfiguration {
-        session_key,
-        revision,
-        server_count,
-      })
+      access(&directory, &target.input.session_id, &history)
     })
     .await
     .map_err(|_| {
       if mutation {
         InteractionError::uncertain(
-          "The private Grok MCP configuration update was interrupted. Recheck the saved revision.",
+          "The private Grok configuration update was interrupted. Recheck the saved revision.",
         )
       } else {
-        InteractionError::unavailable("Could not read the private Grok MCP configuration")
+        InteractionError::unavailable("Could not read the private Grok configuration")
       }
     })?
   }

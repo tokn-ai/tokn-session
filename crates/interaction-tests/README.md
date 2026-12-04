@@ -130,6 +130,10 @@ checks two exact queued input receipts before releasing that response, and
 verifies each follow-up reaches the model in order. The fixture pins Grok's
 queue behavior and leaves prompt combination disabled. After closing the
 runtime, it checks that another queue request leaves the session inactive.
+The custom subagent scenario checks the model's catalog on the first prompt,
+in a second session from the same project, and after reattaching with replacement
+or cleared definitions. It checks saved revisions while the session is bound
+and verifies that the project's existing Markdown remains intact.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

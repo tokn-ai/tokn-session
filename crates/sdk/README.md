@@ -211,12 +211,27 @@ session. Pass the observed list and the selected child ID to
 `session.cancel_subagent()`. It verifies the runtime instance, parent, and
 child session before cancelling.
 
-`grok::GrokSubagent::new` prepares a custom named project subagent.
+On Grok Build 1.0.96, use `grok::GrokSubagent::new` and
+`launch.with_initial_grok_subagents(agents)?` to install custom subagents
+before the first prompt. The daemon supplies a private, Markdown-only plugin
+for that session. Grok exposes the agents as `tokn-session:<name>`. A prepared
+launch includes the complete definitions in its receipt fingerprint. Keep
+the serialized launch private for exact recovery.
+
+Use `session.grok_subagent_configuration()` to read the saved revision and
+qualified names. Call `session.set_grok_subagent_configuration(&observed, agents)`
+to replace the complete list for the next attachment. An empty list clears
+it. After an interrupted write, `session.compare_grok_subagent_configuration`
+checks the exact desired definitions without returning prompt contents. A
+running attachment retains the configuration it loaded. Close its runtime
+and call `session.attach()` to apply the saved change to the same native ID.
+
 `GrokSubagent::override_builtin` selects `general-purpose`, `explore`, or `plan`
-as the project definition's name. Explore and Plan keep their native base
-tools and plan permission mode. Their allow and deny selectors can narrow that
-toolset. Use `new` with the built-in name to define a fully custom replacement.
-Preview the artifact's relative path and Markdown in the intended checkout.
+as a project definition's name. Explore and Plan keep their native base tools
+and plan permission mode. Their allow and deny selectors can narrow that
+toolset. To define a project replacement with a fully custom toolset, use
+`new` with the built-in name and render the project artifact. Review its
+relative path and Markdown before applying it in the intended checkout.
 Grok discovers the file under `.grok/agents/` and resolves definitions from the
 working directory toward the repository root. A closer project definition can
 take precedence.

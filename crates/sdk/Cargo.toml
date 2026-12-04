@@ -12,6 +12,7 @@ readme = "README.md"
 base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
+tokn-grok-protocol.workspace = true
 tokn-interaction-core.workspace = true
 tokn-session-core.workspace = true
 tokn-session-daemon.workspace = true

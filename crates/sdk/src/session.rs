@@ -1,5 +1,7 @@
 use super::*;
+use crate::grok::{GrokSubagent, session_definitions};
 use serde::Deserialize;
+use tokn_grok_protocol::subagents::{GrokSubagent as NativeDefinition, validate_session_subagents};
 use tokn_interaction_core::{
   ModelIdentity,
   admission::SubmitSessionInputRequest,
@@ -12,8 +14,8 @@ use tokn_viewer_core::{
   model::SessionInputStatusRequest,
   session_supervisor::{CancelSessionTurnRequest, SessionControlRequest},
   workspace::{
-    CreateProjectSessionRequest, CreateSessionWithMcpRequest, ListSessionCreationModelsRequest, SessionCreationError,
-    SessionCreationModelSelection, SessionCreationModels,
+    CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, ListSessionCreationModelsRequest,
+    SessionCreationError, SessionCreationModelSelection, SessionCreationModels,
   },
 };
 
@@ -37,6 +39,8 @@ pub struct CreateSession {
   pub request_id: Uuid,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   initial_mcp_servers: Vec<McpServer>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  initial_grok_subagents: Vec<NativeDefinition>,
   #[serde(flatten)]
   request: Launch,
 }
@@ -175,6 +179,18 @@ impl CreateSession {
     Ok(self)
   }
 
+  /// Install custom Grok subagents before the first prompt and save them for
+  /// future attachments of the native session. Persist this launch privately.
+  pub fn with_initial_grok_subagents(mut self, agents: Vec<GrokSubagent>) -> Result<Self, Error> {
+    if !agents.is_empty() && self.provider() != Provider::Grok {
+      return Err(Error::InvalidRequest(
+        "Initial Grok subagents require a Grok session.".into(),
+      ));
+    }
+    self.initial_grok_subagents = session_definitions(agents)?;
+    Ok(self)
+  }
+
   fn wire_request(&self) -> CreateProjectSessionRequest {
     CreateProjectSessionRequest {
       request_id: self.request_id.to_string(),
@@ -199,11 +215,17 @@ impl CreateSession {
     }
   }
 
-  fn prepared_request(&self) -> CreateSessionWithMcpRequest {
-    CreateSessionWithMcpRequest {
+  fn prepared_request(&self) -> CreateSessionWithExtensionsRequest {
+    CreateSessionWithExtensionsRequest {
       creation: self.wire_request(),
       initial_mcp_servers: self.initial_mcp_servers.clone(),
+      initial_grok_subagents: self.initial_grok_subagents.clone(),
     }
+  }
+
+  fn validate_extensions(&self) -> Result<(), Error> {
+    validate_initial_mcp_servers(self.provider(), &self.initial_mcp_servers)?;
+    validate_initial_grok_subagents(self.provider(), &self.initial_grok_subagents)
   }
 
   fn handle(&self, client: &Client, session_key: Option<String>) -> Session {
@@ -258,14 +280,15 @@ impl Client {
   /// Admit the prepared request. Native creation and first-input delivery can
   /// settle later. Reopen the same request ID after an ambiguous outcome.
   pub async fn create_session(&self, launch: &CreateSession) -> Result<Session, Error> {
-    validate_initial_mcp_servers(launch.provider(), &launch.initial_mcp_servers)?;
-    let response: Result<SessionSnapshot, SessionCreationError> = if launch.initial_mcp_servers.is_empty() {
-      self.request("create_project_session", launch.wire_request()).await?
-    } else {
-      self
-        .request("create_session_with_mcp", launch.prepared_request())
-        .await?
-    };
+    launch.validate_extensions()?;
+    let response: Result<SessionSnapshot, SessionCreationError> =
+      if launch.initial_mcp_servers.is_empty() && launch.initial_grok_subagents.is_empty() {
+        self.request("create_project_session", launch.wire_request()).await?
+      } else {
+        self
+          .request("create_session_with_extensions", launch.prepared_request())
+          .await?
+      };
     let snapshot = response.map_err(|error| Error::Creation {
       request_id: launch.request_id,
       message: error.message,
@@ -284,9 +307,12 @@ impl Client {
     launch: &CreateSession,
     verified_key: Option<&str>,
   ) -> Result<Option<Session>, Error> {
-    validate_initial_mcp_servers(launch.provider(), &launch.initial_mcp_servers)?;
+    launch.validate_extensions()?;
     let observed: Option<SessionSnapshot> = self
-      .request("get_prepared_session_receipt", launch.prepared_request())
+      .request(
+        "get_prepared_session_with_extensions_receipt",
+        launch.prepared_request(),
+      )
       .await?;
     let Some(snapshot) = observed else {
       return Ok(None);
@@ -362,6 +388,7 @@ fn prepare(
   Ok(CreateSession {
     request_id,
     initial_mcp_servers: Vec::new(),
+    initial_grok_subagents: Vec::new(),
     request: Launch {
       project_id: options.project_id.clone(),
       provider,
@@ -382,6 +409,15 @@ fn validate_initial_mcp_servers(provider: Provider, servers: &[McpServer]) -> Re
     ));
   }
   Ok(validate_mcp_servers(servers)?)
+}
+
+fn validate_initial_grok_subagents(provider: Provider, agents: &[NativeDefinition]) -> Result<(), Error> {
+  if !agents.is_empty() && provider != Provider::Grok {
+    return Err(Error::InvalidRequest(
+      "Initial Grok subagents require a Grok session.".into(),
+    ));
+  }
+  Ok(validate_session_subagents(agents)?)
 }
 
 /// Daemon-confirmed progress for a managed session.
@@ -969,7 +1005,7 @@ mod tests {
   }
 
   #[test]
-  fn preserves_grok_initial_mcp_settings_when_reloading_the_launch() {
+  fn preserves_grok_initial_extensions_when_reloading_the_launch() {
     use crate::mcp::McpTransport;
     use std::collections::BTreeMap;
 
@@ -997,7 +1033,12 @@ mod tests {
         .with_initial_mcp_servers(vec![server.clone(), server.clone()]),
       Err(Error::Interaction(_))
     ));
-    let launch = grok.with_initial_mcp_servers(vec![server.clone()]).unwrap();
+    let agent = GrokSubagent::new("fixture-agent", "Check fixture data", "Read synthetic examples.").unwrap();
+    let launch = grok
+      .with_initial_mcp_servers(vec![server.clone()])
+      .unwrap()
+      .with_initial_grok_subagents(vec![agent.clone()])
+      .unwrap();
     let saved = serde_json::to_vec(&launch).unwrap();
     let reloaded: CreateSession = serde_json::from_slice(&saved).unwrap();
     let prepared = reloaded.prepared_request();
@@ -1007,8 +1048,14 @@ mod tests {
     assert_eq!(creation.provider, Provider::Grok);
     assert_eq!(creation.runtime_plan_id.as_deref(), Some("grok-plan"));
     assert_eq!(prepared.initial_mcp_servers, vec![server.clone()]);
+    assert_eq!(prepared.initial_grok_subagents[0].name(), "fixture-agent");
+    assert_eq!(prepared.initial_grok_subagents[0].prompt, "Read synthetic examples.");
 
     let opencode = prepare(&options, Provider::OpenCode, None, Uuid::new_v4(), "prompt".into()).unwrap();
+    assert!(matches!(
+      opencode.clone().with_initial_grok_subagents(vec![agent]),
+      Err(Error::InvalidRequest(_))
+    ));
     assert!(matches!(
       opencode.with_initial_mcp_servers(vec![server]),
       Err(Error::InvalidRequest(_))

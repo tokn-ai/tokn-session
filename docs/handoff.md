@@ -257,6 +257,13 @@ counts for ownership checks and keeps raw queue text private.
 Grok uses a session's saved MCP configuration before its first prompt and when
 a new instance attaches. Live replacement applies to the current instance.
 Apps can separately save or clear the configuration for future attachments.
+SDK protocol 8 adds typed custom Grok subagent definitions for the initial
+prompt and later attachments. The daemon verifies the exact launch intent,
+saves the configuration under the native session identity, and supplies
+Grok Build 1.0.96 with a private Markdown-only session plugin. Revision-fenced
+replacement and exact comparison apply to saved settings. New attachments
+load the saved definitions under the `tokn-session:` namespace. Explicit built-in
+overrides continue to use reviewed project artifacts.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

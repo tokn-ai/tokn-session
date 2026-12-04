@@ -1,8 +1,34 @@
 use super::*;
 use crate::workspace::{
-  CreateProjectSessionRequest, CreateSessionWithMcpRequest, ManagedSessionDialogResponse, ManagedSessionRequest,
-  ManagedSessionSnapshot, SessionCreationError,
+  CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, CreateSessionWithMcpRequest,
+  ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionSnapshot, SessionCreationError,
 };
+use tokn_grok_protocol::subagents::validate_session_subagents;
+use tokn_interaction_core::creation::ProviderCreationOptions;
+
+fn provider_creation_options(
+  request: &CreateSessionWithExtensionsRequest,
+) -> Result<Option<ProviderCreationOptions>, String> {
+  let subagents = &request.initial_grok_subagents;
+  if request.creation.provider != tokn_interaction_core::Provider::Grok {
+    if !request.initial_mcp_servers.is_empty() {
+      return Err("Initial session MCP servers require a Grok launch".into());
+    }
+    if !subagents.is_empty() {
+      return Err("Initial Grok subagents require a Grok launch".into());
+    }
+  }
+  tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers).map_err(|error| error.message)?;
+  if subagents.is_empty() {
+    return Ok(None);
+  }
+  validate_session_subagents(subagents).map_err(|error| error.to_string())?;
+  let mut definitions: Vec<_> = subagents.iter().collect();
+  definitions.sort_by(|left, right| left.name().cmp(right.name()));
+  ProviderCreationOptions::encode(&definitions)
+    .map(Some)
+    .map_err(|error| error.message)
+}
 
 impl ViewerService {
   pub(super) fn check_managed_workspace(&self) -> Result<(), String> {
@@ -19,7 +45,7 @@ impl ViewerService {
     &self,
     request: CreateProjectSessionRequest,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
-    self.admit_project_session(request, Vec::new()).await
+    self.admit_project_session(request, Vec::new(), None).await
   }
 
   pub async fn create_session_with_mcp(
@@ -31,10 +57,16 @@ impl ViewerService {
         "Initial session MCP servers require a Grok launch and at least one server",
       ));
     }
-    tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers)
-      .map_err(|error| SessionCreationError::not_started(error.message))?;
+    self.create_session_with_extensions(request.into()).await
+  }
+
+  pub async fn create_session_with_extensions(
+    &self,
+    request: CreateSessionWithExtensionsRequest,
+  ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    let provider_options = provider_creation_options(&request).map_err(SessionCreationError::not_started)?;
     self
-      .admit_project_session(request.creation, request.initial_mcp_servers)
+      .admit_project_session(request.creation, request.initial_mcp_servers, provider_options)
       .await
   }
 
@@ -42,6 +74,7 @@ impl ViewerService {
     &self,
     request: CreateProjectSessionRequest,
     initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
+    provider_options: Option<ProviderCreationOptions>,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
     self
       .check_managed_workspace()
@@ -75,7 +108,10 @@ impl ViewerService {
       ));
     }
     if request.provider != tokn_interaction_core::Provider::Pi {
-      if let Some(snapshot) = self.existing_rpc_creation(&request, &initial_mcp_servers).await? {
+      if let Some(snapshot) = self
+        .existing_rpc_creation(&request, &initial_mcp_servers, provider_options.as_ref())
+        .await?
+      {
         return Ok(snapshot);
       }
     } else {
@@ -149,7 +185,14 @@ impl ViewerService {
       .map_err(SessionCreationError::not_started)?;
     if request.provider != tokn_interaction_core::Provider::Pi {
       return self
-        .start_rpc_creation(request, project, images, runtime_plan, initial_mcp_servers)
+        .start_rpc_creation(
+          request,
+          project,
+          images,
+          runtime_plan,
+          initial_mcp_servers,
+          provider_options,
+        )
         .await;
     }
     let snapshot = self
@@ -189,29 +232,30 @@ impl ViewerService {
     &self,
     request: CreateSessionWithMcpRequest,
   ) -> Result<Option<ManagedSessionSnapshot>, String> {
+    self.get_prepared_session_with_extensions_receipt(request.into()).await
+  }
+
+  pub async fn get_prepared_session_with_extensions_receipt(
+    &self,
+    request: CreateSessionWithExtensionsRequest,
+  ) -> Result<Option<ManagedSessionSnapshot>, String> {
     self.check_managed_workspace()?;
     let service = self.clone();
     tokio::task::spawn_blocking(move || {
-      let CreateSessionWithMcpRequest {
-        creation,
-        initial_mcp_servers,
-      } = request;
-      validate_creation_command(&creation)?;
-      if !initial_mcp_servers.is_empty() && creation.provider != tokn_interaction_core::Provider::Grok {
-        return Err("Initial session MCP servers require a Grok launch".into());
-      }
-      tokn_interaction_core::validate_mcp_servers(&initial_mcp_servers).map_err(|error| error.message)?;
+      let creation = &request.creation;
+      validate_creation_command(creation)?;
+      let options = provider_creation_options(&request)?;
       if creation.provider == tokn_interaction_core::Provider::Pi {
-        validate_pi_runtime(&creation)?;
+        validate_pi_runtime(creation)?;
         if let Ok(manager) = service.creation_manager()
           && manager.get(&creation.request_id)?.is_some()
         {
           return Err("This creation request ID belongs to another agent".into());
         }
-        return service.sessions.managed.creation_receipt(&creation);
+        return service.sessions.managed.creation_receipt(creation);
       }
       service
-        .matching_rpc_creation(&creation, &initial_mcp_servers)
+        .matching_rpc_creation(creation, &request.initial_mcp_servers, options.as_ref())
         .map_err(|error| error.message)?
         .map(|receipt| service.creation_snapshot(receipt))
         .transpose()

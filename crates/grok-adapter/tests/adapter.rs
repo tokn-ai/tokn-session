@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::OnceLock, time::Duration};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tokn_grok_adapter::{GrokAdapter, LaunchOptions};
+use tokn_grok_protocol::subagents::GrokSubagent;
 use tokn_interaction_core::*;
 
 fn peer() -> &'static PathBuf {
@@ -60,6 +61,98 @@ fn message(target: &SessionTarget, delivery: DeliveryMode) -> InteractionRequest
       delivery,
     },
   )
+}
+
+#[tokio::test]
+async fn configured_subagents_use_a_private_package_at_create_and_exact_resume() {
+  let definitions = [GrokSubagent::new("reviewer", "Review fixture code", "Read the fixture.").unwrap()];
+  let (adapter, project) = launch("plugins").await;
+  let created = adapter
+    .create_session_with_extensions(None, &[], &definitions)
+    .await
+    .unwrap();
+  let native_id = created.target.session_id.as_deref().unwrap();
+  let path = read_plugin_path(&project);
+  let checkout = project.path().canonicalize().unwrap();
+  assert!(!path.starts_with(checkout));
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+  }
+  let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path.join("plugin.json")).unwrap()).unwrap();
+  assert_eq!(manifest, serde_json::json!({"name":"tokn-session"}));
+  assert_eq!(
+    std::fs::read_to_string(path.join("agents/reviewer.md")).unwrap(),
+    definitions[0].render().unwrap().markdown()
+  );
+  let resumed = adapter
+    .resume_session_with_extensions(native_id, Some(&[]), &definitions)
+    .await
+    .unwrap();
+  assert_eq!(resumed.target, created.target);
+  let error = adapter
+    .resume_session_with_extensions(native_id, None, &[])
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Conflict);
+  assert_eq!(
+    std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+    "initialize\nsession/new\n_x.ai/plugins/list\n"
+  );
+  adapter.close().await.unwrap();
+  assert!(!path.exists());
+
+  let (adapter, project) = launch("plugins").await;
+  let resumed = adapter
+    .resume_session_with_extensions(native_id, None, &definitions)
+    .await
+    .unwrap();
+  assert_eq!(resumed.target.session_id.as_deref(), Some(native_id));
+  assert_eq!(
+    std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+    "initialize\nsession/resume\n_x.ai/plugins/list\n"
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_subagents_require_negotiation_and_exact_native_discovery() {
+  let definitions = [GrokSubagent::new("reviewer", "Review fixture code", "Read the fixture.").unwrap()];
+  for scenario in ["plugins-unadvertised", "plugins-other-version"] {
+    let (adapter, project) = launch(scenario).await;
+    let error = adapter
+      .create_session_with_extensions(None, &[], &definitions)
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(
+      std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+      "initialize\n"
+    );
+    assert!(!project.path().join("plugin-path.json").exists());
+    adapter.close().await.unwrap();
+  }
+  for scenario in ["plugins-wrong-root", "plugins-conflict"] {
+    let (adapter, project) = launch(scenario).await;
+    let error = adapter
+      .create_session_with_extensions(None, &[], &definitions)
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Uncertain);
+    assert_eq!(
+      std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+      "initialize\nsession/new\n_x.ai/plugins/list\n"
+    );
+    let path = read_plugin_path(&project);
+    assert!(path.is_dir());
+    adapter.close().await.unwrap();
+    assert!(!path.exists());
+  }
+}
+
+fn read_plugin_path(project: &TempDir) -> PathBuf {
+  serde_json::from_slice(&std::fs::read(project.path().join("plugin-path.json")).unwrap()).unwrap()
 }
 
 #[tokio::test]

@@ -29,8 +29,11 @@ impl Inner {
     native_id: Option<&str>,
     model: Option<ModelIdentity>,
     initial_mcp: Option<&[McpServer]>,
+    subagents: Option<&[GrokSubagent]>,
   ) -> Result<CreatedSession, InteractionError> {
     let baseline = initial_mcp.map(mcp::McpBaseline::new).transpose()?;
+    let package = subagents.map(plugins::SessionPackage::prepare).transpose()?.flatten();
+    let plugin_fingerprint = package.as_ref().map(plugins::SessionPackage::fingerprint);
     let _binding = self.binding.lock().await;
     if !self.transport.is_live() {
       return Err(InteractionError::unavailable("Grok runtime is disconnected"));
@@ -47,6 +50,12 @@ impl Inner {
           return Err(InteractionError::new(
             ErrorKind::Conflict,
             "The resident Grok session was bound with different initial MCP settings",
+          ));
+        }
+        if subagents.is_some() && session.plugin_fingerprint != plugin_fingerprint {
+          return Err(InteractionError::new(
+            ErrorKind::Conflict,
+            "The resident Grok session was bound with different private subagent definitions",
           ));
         }
         return Ok(CreatedSession {
@@ -73,7 +82,16 @@ impl Inner {
     if initial_mcp.is_some_and(|servers| !servers.is_empty()) {
       self.check_extension_operation(Operation::ListMcpServers)?;
     }
+    if package.is_some() && !self.session_plugins_supported.load(Ordering::Acquire) {
+      return Err(InteractionError::unsupported(
+        "This Grok runtime did not negotiate verified session plugin support",
+      ));
+    }
     let wire_servers = self.wire_mcp_servers(initial_mcp.unwrap_or_default())?;
+    let plugin_dir = package
+      .as_ref()
+      .map(|package| self.packages.lock().unwrap().install(&self.directory, package))
+      .transpose()?;
     let params = grok_acp::SessionParams {
       cwd: &self.directory,
       mcp_servers: &wire_servers,
@@ -82,6 +100,7 @@ impl Inner {
       options: grok_acp::SessionOptions {
         yolo_mode: false,
         auto_mode: false,
+        plugin_dirs: plugin_dir.as_slice(),
       },
     };
     let value = self.transport.call(method, json!(params), true).await?;
@@ -104,12 +123,16 @@ impl Inner {
     }
     let metadata = grok_acp::ResponseMetadata::from_response(&value);
     grok::verify_session(metadata, &id, &self.directory)?;
+    if let Some((package, path)) = package.as_ref().zip(plugin_dir.as_deref()) {
+      self.verify_session_package(&id, path, package).await?;
+    }
     let catalog = models::from_config(result.config_options.as_deref(), None)
       .map_err(|_| {
         InteractionError::uncertain("Grok created or resumed a session but returned an invalid model catalog")
       })?
       .unwrap_or_default();
     let mut session = make_session(&id, catalog, baseline);
+    session.plugin_fingerprint = plugin_fingerprint;
     if self.descriptor.lock().unwrap().capabilities.supports(Operation::Queue) {
       let running = metadata
         .running_prompt_id
@@ -462,6 +485,7 @@ fn make_session(id: &str, catalog: models::Catalog, initial_mcp: Option<mcp::Mcp
     prompts: BTreeMap::new(),
     queue: None,
     initial_mcp,
+    plugin_fingerprint: None,
   }
 }
 fn apply_catalog(session: &mut Session, catalog: models::Catalog) {

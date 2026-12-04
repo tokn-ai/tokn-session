@@ -3,6 +3,7 @@ mod grok;
 mod mcp;
 mod models;
 mod permissions;
+mod plugins;
 mod queue;
 mod session;
 mod subagents;
@@ -20,7 +21,7 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_acp_protocol as acp;
-use tokn_grok_protocol::acp as grok_acp;
+use tokn_grok_protocol::{acp as grok_acp, subagents::GrokSubagent};
 use tokn_interaction_core::*;
 
 pub struct LaunchOptions {
@@ -63,11 +64,14 @@ struct Session {
   prompts: BTreeMap<String, Prompt>,
   queue: Option<queue::NativeQueue>,
   initial_mcp: Option<mcp::McpBaseline>,
+  plugin_fingerprint: Option<plugins::PluginFingerprint>,
 }
 struct Inner {
   descriptor: Mutex<RuntimeDescriptor>,
   directory: PathBuf,
   transport: transport::Transport,
+  packages: Mutex<plugins::SessionPackages>,
+  session_plugins_supported: AtomicBool,
   native: Mutex<acp::AgentCapabilities>,
   agent: Mutex<Option<acp::AgentInfo>>,
   sessions: Mutex<BTreeMap<String, Session>>,
@@ -101,6 +105,8 @@ impl GrokAdapter {
       }),
       directory,
       transport,
+      packages: Mutex::new(Default::default()),
+      session_plugins_supported: AtomicBool::new(false),
       native: Mutex::new(Default::default()),
       agent: Mutex::new(None),
       sessions: Mutex::new(BTreeMap::new()),
@@ -133,11 +139,12 @@ impl GrokAdapter {
       }
       let grok_shell = value["_meta"]["grokShell"] == true;
       let native_queue = queue::supported(grok_shell, metadata.agent_version);
-      Ok((result, grok_shell, native_queue))
+      let session_plugins = plugins::supported(grok_shell, metadata.agent_version, &value);
+      Ok((result, grok_shell, native_queue, session_plugins))
     });
-    let (initialization, grok_shell, native_queue) = match initialization {
-      Ok((result, grok_shell, native_queue)) if result.protocol_version == acp::PROTOCOL_VERSION => {
-        (result, grok_shell, native_queue)
+    let (initialization, grok_shell, native_queue, session_plugins) = match initialization {
+      Ok((result, grok_shell, native_queue, session_plugins)) if result.protocol_version == acp::PROTOCOL_VERSION => {
+        (result, grok_shell, native_queue, session_plugins)
       }
       Ok(_) => {
         inner.transport.close().await?;
@@ -172,12 +179,15 @@ impl GrokAdapter {
     inner.descriptor.lock().unwrap().capabilities = capabilities;
     *inner.native.lock().unwrap() = initialization.agent_capabilities;
     *inner.agent.lock().unwrap() = initialization.agent_info;
+    inner
+      .session_plugins_supported
+      .store(session_plugins, Ordering::Release);
     let lease = Arc::new(Lease(Arc::downgrade(&inner)));
     Ok(Self { inner, _lease: lease })
   }
 
   pub async fn create_session(&self, model: Option<ModelIdentity>) -> Result<CreatedSession, InteractionError> {
-    self.inner.bind(None, model, None).await
+    self.inner.bind(None, model, None, None).await
   }
   /// Configure client MCP servers on the native session creation request.
   /// The first prompt waits for these endpoints to become ready.
@@ -186,11 +196,21 @@ impl GrokAdapter {
     model: Option<ModelIdentity>,
     servers: &[McpServer],
   ) -> Result<CreatedSession, InteractionError> {
-    self.inner.bind(None, model, Some(servers)).await
+    self.inner.bind(None, model, Some(servers), None).await
   }
+  /// Set the MCP baseline and private subagent definitions at native creation.
+  pub async fn create_session_with_extensions(
+    &self,
+    model: Option<ModelIdentity>,
+    servers: &[McpServer],
+    subagents: &[GrokSubagent],
+  ) -> Result<CreatedSession, InteractionError> {
+    self.inner.bind(None, model, Some(servers), Some(subagents)).await
+  }
+
   pub async fn resume_session(&self, native_id: &str) -> Result<CreatedSession, InteractionError> {
     validate_id(native_id)?;
-    self.inner.bind(Some(native_id), None, None).await
+    self.inner.bind(Some(native_id), None, None, None).await
   }
   /// Restore the client MCP servers for an exact native identity.
   /// Reusing a resident binding requires its original authorized baseline.
@@ -200,11 +220,25 @@ impl GrokAdapter {
     servers: &[McpServer],
   ) -> Result<CreatedSession, InteractionError> {
     validate_id(native_id)?;
-    self.inner.bind(Some(native_id), None, Some(servers)).await
+    self.inner.bind(Some(native_id), None, Some(servers), None).await
+  }
+  /// Reattach an exact native session with its configured private subagent definitions.
+  /// Resident packages cannot be changed in place.
+  pub async fn resume_session_with_extensions(
+    &self,
+    native_id: &str,
+    servers: Option<&[McpServer]>,
+    subagents: &[GrokSubagent],
+  ) -> Result<CreatedSession, InteractionError> {
+    validate_id(native_id)?;
+    self.inner.bind(Some(native_id), None, servers, Some(subagents)).await
   }
   pub async fn close(&self) -> Result<(), InteractionError> {
     self.inner.disconnect("Grok runtime was closed");
-    self.inner.transport.close().await
+    let _binding = self.inner.binding.lock().await;
+    self.inner.transport.close().await?;
+    self.inner.packages.lock().unwrap().clear();
+    Ok(())
   }
 }
 

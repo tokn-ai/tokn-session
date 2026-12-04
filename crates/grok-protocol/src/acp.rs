@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const UPDATE_METHOD: &str = "_x.ai/session/update";
 pub const ENABLE_ALWAYS_APPROVE_OPTION: &str = "enable-always-approve";
@@ -12,6 +12,30 @@ pub const LIST_SUBAGENTS_METHOD: &str = "_x.ai/subagent/list_running";
 pub const CANCEL_SUBAGENT_METHOD: &str = "_x.ai/subagent/cancel";
 pub const QUEUE_CHANGED_METHOD: &str = "_x.ai/queue/changed";
 pub const TESTED_QUEUE_VERSION: &str = "1.0.96";
+pub const SESSION_PLUGIN_DIRS_CAPABILITY: &str = "x.ai/pluginDirs";
+pub const LIST_PLUGINS_METHOD: &str = "_x.ai/plugins/list";
+pub const TESTED_SESSION_PLUGIN_VERSION: &str = "1.0.96";
+
+#[derive(Deserialize)]
+pub struct SessionPluginCatalog {
+  pub plugins: Vec<Value>,
+}
+
+/// The subset of Grok's plugin inventory needed to confirm the private package.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPluginEntry {
+  pub root: PathBuf,
+  pub scope: String,
+  pub enabled: bool,
+  pub trusted: bool,
+  pub agent_count: usize,
+  pub agent_names: Vec<String>,
+  pub skill_count: usize,
+  pub hook_count: usize,
+  pub mcp_server_count: usize,
+  pub conflict: Option<String>,
+}
 
 /// Queue snapshots also carry prompt text and client attribution. Decode
 /// only the session and prompt identities needed by the adapter.
@@ -142,14 +166,16 @@ pub struct SessionParams<'a, T = Value> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub session_id: Option<&'a str>,
   #[serde(rename = "_meta")]
-  pub options: SessionOptions,
+  pub options: SessionOptions<'a>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionOptions {
+pub struct SessionOptions<'a> {
   pub yolo_mode: bool,
   pub auto_mode: bool,
+  #[serde(skip_serializing_if = "<[PathBuf]>::is_empty")]
+  pub plugin_dirs: &'a [PathBuf],
 }
 
 /// Borrowed projection that lets the caller distinguish absent metadata from

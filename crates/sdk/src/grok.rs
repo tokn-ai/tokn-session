@@ -1,52 +1,21 @@
-//! Project-scoped Grok Build subagent definitions.
+//! Author and manage Grok Build subagent definitions.
 
-use std::path::{Path, PathBuf};
+use crate::{Error, Session};
+use tokn_grok_protocol::subagents::{
+  GrokSubagent as NativeDefinition, SESSION_SUBAGENT_PLUGIN_NAME, SubagentError, validate_session_subagents,
+};
+use tokn_viewer_core::{
+  service::{CompareSessionGrokSubagentsRequest, SetSessionGrokSubagentsRequest},
+  session_supervisor::SessionControlRequest,
+};
 
-use serde::Serialize;
+pub use tokn_grok_protocol::subagents::{
+  GrokBuiltinSubagent, GrokMcpInheritance, GrokPromptMode, GrokSubagentArtifact,
+};
+pub use tokn_viewer_core::service::{SessionGrokSubagentConfiguration, SessionGrokSubagentConfigurationMatch};
 
-use crate::Error;
-
-const MAX_DEFINITION_BYTES: usize = 64 * 1024;
-const MAX_SELECTOR_COUNT: usize = 128;
-const MAX_SELECTOR_BYTES: usize = 256;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GrokPromptMode {
-  #[default]
-  Extend,
-  Full,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GrokMcpInheritance {
-  #[default]
-  All,
-  None,
-  Named(Vec<String>),
-  Except(Vec<String>),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GrokBuiltinSubagent {
-  GeneralPurpose,
-  Explore,
-  Plan,
-}
-
-impl GrokBuiltinSubagent {
-  pub fn name(self) -> &'static str {
-    match self {
-      Self::GeneralPurpose => "general-purpose",
-      Self::Explore => "explore",
-      Self::Plan => "plan",
-    }
-  }
-}
-
-/// A name-bound project subagent. Grok applies its own trust policy and
-/// provider tool restrictions when it loads the definition.
+/// A named Grok definition that can be rendered for a project or installed as
+/// a qualified custom subagent for a managed session.
 #[derive(Clone)]
 pub struct GrokSubagent {
   name: String,
@@ -54,10 +23,8 @@ pub struct GrokSubagent {
   pub description: String,
   pub prompt: String,
   pub prompt_mode: GrokPromptMode,
-  /// `None` inherits the native toolset. When present, the list must contain
-  /// at least one selector. Grok interprets selectors against its tools.
+  /// Set at least one native tool selector to request an explicit allowlist.
   pub allow_tools: Option<Vec<String>>,
-  /// Provider tool selectors excluded from this agent's configured toolset.
   pub deny_tools: Vec<String>,
   pub mcp_inheritance: GrokMcpInheritance,
 }
@@ -68,351 +35,166 @@ impl GrokSubagent {
     description: impl Into<String>,
     prompt: impl Into<String>,
   ) -> Result<Self, Error> {
-    let name = name.into();
-    if !valid_name(&name) {
-      return Err(Error::InvalidRequest(
-        "Use a portable Grok subagent name of up to 64 lowercase letters, digits and hyphens.".into(),
-      ));
-    }
-    Ok(Self::definition(name, description.into(), prompt.into()))
+    let definition = NativeDefinition::new(name, description, prompt)?;
+    Ok(Self::from_native(definition, None))
   }
 
-  /// Customize a built-in subagent in one project. Explore and Plan retain
-  /// their native inspection tools and plan permission mode.
-  /// Use `new` with the built-in name for an explicitly custom toolset.
+  /// Prepare a project artifact that customizes a built-in. Explore and Plan
+  /// retain their native inspection tools and plan permission mode.
   pub fn override_builtin(
     builtin: GrokBuiltinSubagent,
     description: impl Into<String>,
     prompt: impl Into<String>,
   ) -> Self {
-    let mut definition = Self::definition(builtin.name().into(), description.into(), prompt.into());
-    definition.builtin_override = Some(builtin);
-    definition
-  }
-
-  fn definition(name: String, description: String, prompt: String) -> Self {
-    Self {
-      name,
-      builtin_override: None,
-      description,
-      prompt,
-      prompt_mode: GrokPromptMode::Extend,
-      allow_tools: None,
-      deny_tools: Vec::new(),
-      mcp_inheritance: GrokMcpInheritance::All,
-    }
+    Self::from_native(
+      NativeDefinition::override_builtin(builtin, description, prompt),
+      Some(builtin),
+    )
   }
 
   pub fn name(&self) -> &str {
     &self.name
   }
 
-  /// Render one relative project path and its exact Markdown contents.
-  /// Review the artifact before applying it to the intended Git checkout.
+  /// Render the relative project path and exact Markdown for review.
   pub fn render(&self) -> Result<GrokSubagentArtifact, Error> {
-    if self.description.trim().is_empty() || self.prompt.trim().is_empty() {
-      return Err(Error::InvalidRequest(
-        "Provide a description and prompt for the Grok subagent.".into(),
-      ));
-    }
-    if self.description.len().saturating_add(self.prompt.len()) > MAX_DEFINITION_BYTES {
-      return Err(Error::InvalidRequest(
-        "The Grok subagent definition exceeds 64 KiB.".into(),
-      ));
-    }
-    if let Some(tools) = &self.allow_tools {
-      if tools.is_empty() {
-        return Err(Error::InvalidRequest(
-          "Provide at least one tool selector for an explicit Grok allowlist.".into(),
-        ));
-      }
-      validate_selectors(tools)?;
-    }
-    validate_selectors(&self.deny_tools)?;
-    if let GrokMcpInheritance::Named(servers) | GrokMcpInheritance::Except(servers) = &self.mcp_inheritance {
-      validate_selectors(servers)?;
-    }
+    Ok(self.clone().into_native()?.render()?)
+  }
 
-    let frontmatter = Frontmatter {
-      name: &self.name,
-      description: &self.description,
-      prompt_mode: self.prompt_mode,
-      tools: self.allow_tools.as_deref(),
-      disallowed_tools: &self.deny_tools,
-      mcp_inheritance: &self.mcp_inheritance,
-      builtin_baseline: self.builtin_override.and_then(builtin_baseline),
+  fn from_native(native: NativeDefinition, builtin_override: Option<GrokBuiltinSubagent>) -> Self {
+    Self {
+      name: native.name().into(),
+      builtin_override,
+      description: native.description,
+      prompt: native.prompt,
+      prompt_mode: native.prompt_mode,
+      allow_tools: native.allow_tools,
+      deny_tools: native.deny_tools,
+      mcp_inheritance: native.mcp_inheritance,
+    }
+  }
+
+  fn into_native(self) -> Result<NativeDefinition, Error> {
+    let mut native = match self.builtin_override {
+      Some(builtin) => NativeDefinition::override_builtin(builtin, self.description, self.prompt),
+      None => NativeDefinition::new(self.name, self.description, self.prompt)?,
     };
-    // Grok's YAML parser accepts JSON flow syntax. Escape every Unicode
-    // line-break character YAML could otherwise interpret inside a string.
-    let json = serde_json::to_string_pretty(&frontmatter).map_err(|error| Error::InvalidRequest(error.to_string()))?;
-    let yaml = yaml_flow(&json);
-    let markdown = format!("---\n{yaml}\n---\n\n{}\n", self.prompt.trim());
-    if markdown.len() > MAX_DEFINITION_BYTES {
+    native.prompt_mode = self.prompt_mode;
+    native.allow_tools = self.allow_tools;
+    native.deny_tools = self.deny_tools;
+    native.mcp_inheritance = self.mcp_inheritance;
+    Ok(native)
+  }
+}
+
+impl From<SubagentError> for Error {
+  fn from(error: SubagentError) -> Self {
+    Self::InvalidRequest(error.to_string())
+  }
+}
+
+pub(crate) fn session_definitions(agents: Vec<GrokSubagent>) -> Result<Vec<NativeDefinition>, Error> {
+  let definitions = agents
+    .into_iter()
+    .map(GrokSubagent::into_native)
+    .collect::<Result<Vec<_>, _>>()?;
+  validate_session_subagents(&definitions)?;
+  Ok(definitions)
+}
+
+impl Session {
+  /// Read the saved revision and qualified names for this Grok session's
+  /// next attachment. Prompt text stays in the daemon's private configuration.
+  pub async fn grok_subagent_configuration(&self) -> Result<SessionGrokSubagentConfiguration, Error> {
+    let session_key = self.session_key().await?;
+    let result: Result<_, tokn_interaction_core::InteractionError> = self
+      .client
+      .request(
+        "get_session_grok_subagents",
+        SessionControlRequest {
+          session_key: session_key.clone(),
+        },
+      )
+      .await?;
+    check_configuration(&session_key, result?)
+  }
+
+  /// Compare the complete saved configuration with the supplied definitions.
+  /// Use this to reconcile a write whose response was lost.
+  pub async fn compare_grok_subagent_configuration(
+    &self,
+    agents: Vec<GrokSubagent>,
+  ) -> Result<SessionGrokSubagentConfigurationMatch, Error> {
+    let subagents = session_definitions(agents)?;
+    let session_key = self.session_key().await?;
+    let result: Result<SessionGrokSubagentConfigurationMatch, tokn_interaction_core::InteractionError> = self
+      .client
+      .request(
+        "compare_session_grok_subagents",
+        CompareSessionGrokSubagentsRequest {
+          session_key: session_key.clone(),
+          subagents,
+        },
+      )
+      .await?;
+    let comparison = result?;
+    check_session_key(&session_key, &comparison.session_key)?;
+    Ok(comparison)
+  }
+
+  /// Replace the complete saved configuration using the observed revision. An
+  /// empty list clears it. A later native attachment sees the saved definitions.
+  pub async fn set_grok_subagent_configuration(
+    &self,
+    expected: &SessionGrokSubagentConfiguration,
+    agents: Vec<GrokSubagent>,
+  ) -> Result<SessionGrokSubagentConfiguration, Error> {
+    let subagents = session_definitions(agents)?;
+    let session_key = self.session_key().await?;
+    if expected.session_key != session_key {
       return Err(Error::InvalidRequest(
-        "The Grok subagent definition exceeds 64 KiB.".into(),
+        "This Grok subagent configuration belongs to a different session.".into(),
       ));
     }
-    Ok(GrokSubagentArtifact {
-      relative_path: Path::new(".grok").join("agents").join(format!("{}.md", self.name)),
-      markdown,
-    })
-  }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Frontmatter<'a> {
-  name: &'a str,
-  description: &'a str,
-  prompt_mode: GrokPromptMode,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  tools: Option<&'a [String]>,
-  #[serde(skip_serializing_if = "<[String]>::is_empty")]
-  disallowed_tools: &'a [String],
-  mcp_inheritance: &'a GrokMcpInheritance,
-  #[serde(flatten)]
-  builtin_baseline: Option<BuiltinBaseline>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BuiltinBaseline {
-  tool_config: BuiltinToolConfig,
-  permission_mode: &'static str,
-  inherit_skills: bool,
-}
-
-#[derive(Serialize)]
-struct BuiltinToolConfig {
-  tools: &'static [BuiltinTool],
-}
-
-#[derive(Serialize)]
-struct BuiltinTool {
-  id: &'static str,
-  kind: &'static str,
-}
-
-const READ_FILE: BuiltinTool = BuiltinTool {
-  id: "GrokBuild:read_file",
-  kind: "read",
-};
-const LIST_DIR: BuiltinTool = BuiltinTool {
-  id: "GrokBuild:list_dir",
-  kind: "list",
-};
-const GREP: BuiltinTool = BuiltinTool {
-  id: "GrokBuild:grep",
-  kind: "search",
-};
-const TODO_WRITE: BuiltinTool = BuiltinTool {
-  id: "GrokBuild:todo_write",
-  kind: "plan",
-};
-
-fn builtin_baseline(builtin: GrokBuiltinSubagent) -> Option<BuiltinBaseline> {
-  // Project definitions shadow the entire built-in. Match Grok Build's
-  // base inspection toolsets from xai-grok-agent, allowing Grok to add
-  // the same session-dependent tools it adds to the native builtins.
-  let tools: &'static [BuiltinTool] = match builtin {
-    GrokBuiltinSubagent::Explore => &[READ_FILE, LIST_DIR, GREP],
-    GrokBuiltinSubagent::Plan => &[READ_FILE, LIST_DIR, GREP, TODO_WRITE],
-    GrokBuiltinSubagent::GeneralPurpose => return None,
-  };
-  Some(BuiltinBaseline {
-    tool_config: BuiltinToolConfig { tools },
-    permission_mode: "plan",
-    inherit_skills: false,
-  })
-}
-
-fn yaml_flow(json: &str) -> String {
-  use std::fmt::Write;
-
-  let mut yaml = String::with_capacity(json.len());
-  for value in json.chars() {
-    match value {
-      '\u{7F}'..='\u{9F}' | '\u{2028}' | '\u{2029}' | '\u{FFFE}' | '\u{FFFF}' => {
-        write!(yaml, "\\u{:04X}", u32::from(value)).expect("writing to a String cannot fail");
-      }
-      _ => yaml.push(value),
+    let mut names: Vec<_> = subagents
+      .iter()
+      .map(|agent| format!("{SESSION_SUBAGENT_PLUGIN_NAME}:{}", agent.name()))
+      .collect();
+    names.sort_unstable();
+    let result: Result<_, tokn_interaction_core::InteractionError> = self
+      .client
+      .request(
+        "set_session_grok_subagents",
+        SetSessionGrokSubagentsRequest {
+          session_key: session_key.clone(),
+          expected_revision: expected.revision,
+          subagents,
+        },
+      )
+      .await?;
+    let saved = check_configuration(&session_key, result?)?;
+    if saved.agent_names != names {
+      return Err(Error::InvalidResponse(
+        "The daemon returned different saved Grok subagent names.".into(),
+      ));
     }
+    Ok(saved)
   }
-  yaml
 }
 
-fn valid_name(name: &str) -> bool {
-  let bytes = name.as_bytes();
-  bytes.len() <= 64
-    && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-    && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-    && bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-    // Project artifacts also travel through Windows checkouts, where these
-    // names remain reserved even with a Markdown extension.
-    && !matches!(name, "con" | "prn" | "aux" | "nul")
-    && !matches!(bytes, [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9'])
+fn check_configuration(
+  session_key: &str,
+  configuration: SessionGrokSubagentConfiguration,
+) -> Result<SessionGrokSubagentConfiguration, Error> {
+  check_session_key(session_key, &configuration.session_key)?;
+  Ok(configuration)
 }
 
-fn validate_selectors(values: &[String]) -> Result<(), Error> {
-  if values.len() > MAX_SELECTOR_COUNT
-    || values.iter().any(|name| {
-      name.is_empty() || name.trim() != name || name.len() > MAX_SELECTOR_BYTES || name.chars().any(char::is_control)
-    })
-  {
-    return Err(Error::InvalidRequest(
-      "Grok tool and MCP selectors must be nonempty, bounded names.".into(),
+fn check_session_key(expected: &str, actual: &str) -> Result<(), Error> {
+  if expected != actual {
+    return Err(Error::InvalidResponse(
+      "The daemon returned Grok subagent configuration for a different session.".into(),
     ));
   }
   Ok(())
-}
-
-/// A provider-native document preview. Rendering an artifact has no filesystem effects.
-#[derive(Clone)]
-pub struct GrokSubagentArtifact {
-  relative_path: PathBuf,
-  markdown: String,
-}
-
-impl GrokSubagentArtifact {
-  pub fn relative_path(&self) -> &Path {
-    &self.relative_path
-  }
-
-  pub fn markdown(&self) -> &str {
-    &self.markdown
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-  use serde_json::{Value, json};
-
-  fn split_artifact(artifact: &GrokSubagentArtifact) -> (Value, &str) {
-    let (frontmatter, body) = artifact
-      .markdown()
-      .strip_prefix("---\n")
-      .unwrap()
-      .split_once("\n---\n")
-      .unwrap();
-    (serde_json::from_str(frontmatter).unwrap(), body.trim())
-  }
-
-  #[test]
-  fn builds_custom_and_builtin_project_artifacts() {
-    let custom = GrokSubagent::new("review-2", "Explain a patch", "Focus on its visible behavior").unwrap();
-    let rendered = custom.render().unwrap();
-    assert_eq!(rendered.relative_path(), Path::new(".grok/agents/review-2.md"));
-    let (header, prompt) = split_artifact(&rendered);
-    assert_eq!(
-      header,
-      json!({
-        "name": "review-2", "description": "Explain a patch", "promptMode": "extend", "mcpInheritance": "all"
-      })
-    );
-    assert_eq!(prompt, "Focus on its visible behavior");
-
-    for builtin in [
-      GrokBuiltinSubagent::Explore,
-      GrokBuiltinSubagent::Plan,
-      GrokBuiltinSubagent::GeneralPurpose,
-    ] {
-      let definition = GrokSubagent::override_builtin(builtin, "Specialized", "Use project instructions");
-      let artifact = definition.render().unwrap();
-      assert_eq!(
-        artifact.relative_path(),
-        Path::new(".grok/agents").join(format!("{}.md", builtin.name()))
-      );
-      assert_eq!(split_artifact(&artifact).0["name"], builtin.name());
-    }
-  }
-
-  #[test]
-  fn preserves_builtin_inspection_baselines_and_custom_tool_selection() {
-    for (builtin, tools) in [
-      (
-        GrokBuiltinSubagent::Explore,
-        json!([
-          {"id":"GrokBuild:read_file","kind":"read"},
-          {"id":"GrokBuild:list_dir","kind":"list"},
-          {"id":"GrokBuild:grep","kind":"search"},
-        ]),
-      ),
-      (
-        GrokBuiltinSubagent::Plan,
-        json!([
-          {"id":"GrokBuild:read_file","kind":"read"},
-          {"id":"GrokBuild:list_dir","kind":"list"},
-          {"id":"GrokBuild:grep","kind":"search"},
-          {"id":"GrokBuild:todo_write","kind":"plan"},
-        ]),
-      ),
-    ] {
-      let mut definition = GrokSubagent::override_builtin(builtin, "Specialized", "Use project instructions");
-      definition.allow_tools = Some(vec!["read_file".into()]);
-      let artifact = definition.render().unwrap();
-      let (header, _) = split_artifact(&artifact);
-      assert_eq!(header["permissionMode"], "plan");
-      assert_eq!(header["inheritSkills"], false);
-      assert_eq!(header["toolConfig"]["tools"], tools);
-      assert_eq!(header["tools"], json!(["read_file"]));
-
-      let custom = GrokSubagent::new(builtin.name(), "Custom", "Use the app tools").unwrap();
-      let artifact = custom.render().unwrap();
-      let (header, _) = split_artifact(&artifact);
-      assert!(header.get("toolConfig").is_none());
-      assert!(header.get("permissionMode").is_none());
-    }
-  }
-
-  #[test]
-  fn preserves_native_controls_and_delimiter_like_text() {
-    let mut agent = GrokSubagent::new("custom", "Description\n---\nsecond line\u{85}", "First\n---\nSecond").unwrap();
-    agent.prompt_mode = GrokPromptMode::Full;
-    agent.allow_tools = Some(vec!["Read".into(), "Agent(explore, plan)".into()]);
-    agent.deny_tools = vec!["GrokBuild:web_fetch".into()];
-    agent.mcp_inheritance = GrokMcpInheritance::Except(vec!["fixture".into()]);
-    let rendered = agent.render().unwrap();
-    let (header, body) = split_artifact(&rendered);
-    assert_eq!(header["description"], agent.description);
-    assert!(rendered.markdown().contains("\\u0085"));
-    assert_eq!(header["promptMode"], "full");
-    assert_eq!(header["tools"], json!(["Read", "Agent(explore, plan)"]));
-    assert_eq!(header["disallowedTools"], json!(["GrokBuild:web_fetch"]));
-    assert_eq!(header["mcpInheritance"], json!({"except":["fixture"]}));
-    assert_eq!(body, agent.prompt);
-
-    for (inheritance, native) in [
-      (GrokMcpInheritance::None, json!("none")),
-      (
-        GrokMcpInheritance::Named(vec!["only-this".into()]),
-        json!({"named":["only-this"]}),
-      ),
-    ] {
-      agent.mcp_inheritance = inheritance;
-      assert_eq!(split_artifact(&agent.render().unwrap()).0["mcpInheritance"], native);
-    }
-  }
-
-  #[test]
-  fn rejects_path_names_and_ambiguous_empty_allowlists() {
-    for invalid in [
-      "",
-      "../escape",
-      "sub/agent",
-      "Con",
-      "con",
-      "com1",
-      "-edge",
-      "edge-",
-      "a_b",
-    ] {
-      assert!(GrokSubagent::new(invalid, "description", "prompt").is_err());
-    }
-    let mut agent = GrokSubagent::new("custom", "description", "prompt").unwrap();
-    agent.allow_tools = Some(Vec::new());
-    assert!(agent.render().is_err());
-    agent.allow_tools = Some(vec!["Read\nWrite".into()]);
-    assert!(agent.render().is_err());
-  }
 }

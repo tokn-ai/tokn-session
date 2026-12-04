@@ -3,6 +3,8 @@
 mod builtin_subagents;
 #[path = "sdk_grok_mcp/queue.rs"]
 mod queue;
+#[path = "sdk_grok_mcp/session_subagents.rs"]
+mod session_subagents;
 
 use serde_json::{Value, json};
 use std::{

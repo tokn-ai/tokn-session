@@ -15,6 +15,13 @@ It never falls back to `session/load`: Grok's load can restore tracked code,
 whereas resume skips replay and code restoration. Model inspection only reads
 resident catalogs; it never creates or resumes sessions to discover choices.
 
+Grok Build 1.0.96 can load typed custom subagents for one native session when
+initialization advertises `x.ai/pluginDirs`. The adapter renders a private
+package outside the checkout, verifies its exact identity and agent inventory
+in the native session before returning, and cleans it up after runtime
+shutdown. Custom subagents use the qualified name `tokn-session:<name>`.
+Apply a changed package on a fresh attachment to the same native session.
+
 Ordinary `DeliveryMode::Prompt` sends text and negotiated inline images.
 Strict Start, steering, model-on-send and revision fences are unsupported.
 The adapter publishes Running before dispatch, orders Stop after the prompt

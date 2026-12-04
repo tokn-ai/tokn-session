@@ -121,10 +121,64 @@ fn queue_peer(observe_admission: bool) {
   }
 }
 
+fn plugin_peer(scenario: &str) {
+  let trace = std::path::PathBuf::from(std::env::var("ACP_FIXTURE_TRACE").unwrap());
+  let mut plugin_root = None;
+  for line in io::stdin().lock().lines() {
+    let line = line.unwrap();
+    let method = field(&line, "method");
+    let id = field(&line, "id");
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&trace).unwrap();
+    writeln!(log, "{method}").unwrap();
+    match method {
+      "initialize" => {
+        let version = if scenario == "plugins-other-version" { "1.0.97" } else { "1.0.96" };
+        let advertised = scenario != "plugins-unadvertised";
+        reply(id, &format!(
+          r#"{{"protocolVersion":1,"_meta":{{"grokShell":true,"agentVersion":"{version}","x.ai/pluginDirs":{advertised}}},"agentCapabilities":{{"sessionCapabilities":{{"resume":{{}}}}}}}}"#
+        ));
+      }
+      "session/new" | "session/resume" => {
+        assert!(line.contains(r#""yoloMode":false"#));
+        assert!(line.contains(r#""autoMode":false"#));
+        if method == "session/resume" {
+          assert!(line.contains(r#""sessionId":"fixture-session""#));
+        }
+        if let Some((_, array)) = line.split_once(r#""pluginDirs":["#) {
+          let (without_end_quote, _) = array.split_once(r#""]"#).unwrap();
+          let root = format!(r#"{without_end_quote}""#);
+          std::fs::write(trace.with_file_name("plugin-path.json"), &root).unwrap();
+          plugin_root = Some(root);
+        }
+        reply(id, r#"{"sessionId":"fixture-session","_meta":{"sessionId":"fixture-session"}}"#);
+      }
+      "_x.ai/plugins/list" => {
+        assert!(line.contains(r#""sessionId":"fixture-session""#));
+        let mut root = plugin_root.as_deref().unwrap();
+        if scenario == "plugins-wrong-root" {
+          root = r#""/unrelated""#;
+        }
+        let conflict = if scenario == "plugins-conflict" {
+          r#","conflict":"Same name under the project""#
+        } else {
+          ""
+        };
+        reply(id, &format!(
+          r#"{{"result":{{"plugins":[{{"name":"unrelated"}},{{"name":"tokn-session","root":{root},"scope":"cli","enabled":true,"trusted":true,"agentCount":1,"agentNames":["reviewer"],"skillCount":0,"hookCount":0,"mcpServerCount":0{conflict}}}]}}}}"#
+        ));
+      }
+      _ => panic!("Unexpected native method: {method}"),
+    }
+  }
+}
+
 fn main() {
   let scenario = std::env::var("ACP_FIXTURE_SCENARIO").unwrap_or_default();
   if matches!(scenario.as_str(), "queue" | "queue-no-admission") {
     return queue_peer(scenario == "queue");
+  }
+  if scenario.starts_with("plugins") {
+    return plugin_peer(&scenario);
   }
   let mut prompt = String::new();
   let mut prompt_count = 0;
