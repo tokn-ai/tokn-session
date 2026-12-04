@@ -15,6 +15,9 @@ use crate::project::{Change, Command, JobObservation, Reply, ReviewEvidence, Sha
 
 use super::*;
 
+#[cfg(unix)]
+mod review;
+
 const TASK: &str = "review-export";
 const BRIEF: &str = "Build and review the export.";
 const PROMPT: &str = "Cover existing date ranges.";

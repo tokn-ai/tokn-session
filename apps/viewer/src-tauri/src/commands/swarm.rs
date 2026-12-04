@@ -8,7 +8,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::{Runtime, State, WebviewWindow};
 use tokio_util::sync::CancellationToken;
-use tokn_swarm::workspace::{WorkspaceConnection, WorkspaceError, WorkspaceLocalWorktree, WorkspaceSnapshot};
+use tokn_swarm::workspace::{
+  WorkspaceConnection, WorkspaceError, WorkspaceLocalWorktree, WorkspaceReviewDocument, WorkspaceReviewHistory,
+  WorkspaceReviewPin, WorkspaceSnapshot,
+};
 use uuid::Uuid;
 
 type CommandResult<T> = Result<T, &'static str>;
@@ -29,6 +32,22 @@ struct Connected {
   cancel: CancellationToken,
   watch: tokio::sync::Mutex<()>,
   inspection: tokio::sync::Mutex<()>,
+  review_reads: ReviewReads,
+}
+
+#[derive(Default)]
+struct ReviewReads(Mutex<ReviewReadState>);
+
+#[derive(Default)]
+struct ReviewReadState {
+  active: Option<(Uuid, CancellationToken)>,
+  cancelled_before_start: Option<Uuid>,
+}
+
+struct ReviewRead<'a> {
+  reads: &'a ReviewReads,
+  id: Uuid,
+  cancel: CancellationToken,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +74,30 @@ pub(crate) struct InspectWorktreeRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ReviewHistoryRequest {
+  connection_id: Uuid,
+  request_id: Uuid,
+  job: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectReviewRequest {
+  connection_id: Uuid,
+  request_id: Uuid,
+  job: Uuid,
+  pin: WorkspaceReviewPin,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CancelReviewReadRequest {
+  connection_id: Uuid,
+  request_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CloseRequest {
   connection_id: Uuid,
 }
@@ -63,6 +106,76 @@ pub(crate) struct CloseRequest {
 pub(crate) struct OpenedWorkspace {
   connection_id: Uuid,
   snapshot: WorkspaceSnapshot,
+}
+
+impl ReviewReads {
+  fn begin(&self, id: Uuid) -> CommandResult<ReviewRead<'_>> {
+    if id.is_nil() {
+      return Err("protocol_error");
+    }
+    let mut state = self.0.lock().map_err(|_| "unavailable")?;
+    if state.cancelled_before_start == Some(id) {
+      state.cancelled_before_start = None;
+      return Err("cancelled");
+    }
+    if state.active.is_some() {
+      return Err("busy");
+    }
+    let cancel = CancellationToken::new();
+    state.active = Some((id, cancel.clone()));
+    Ok(ReviewRead {
+      reads: self,
+      id,
+      cancel,
+    })
+  }
+
+  fn cancel(&self, id: Uuid) -> CommandResult<()> {
+    if id.is_nil() {
+      return Err("protocol_error");
+    }
+    let mut state = self.0.lock().map_err(|_| "unavailable")?;
+    if let Some((active, cancel)) = &state.active
+      && *active == id
+    {
+      cancel.cancel();
+    } else {
+      // Closing the one review panel can arrive before its read is scheduled.
+      state.cancelled_before_start = Some(id);
+    }
+    Ok(())
+  }
+}
+
+impl ReviewRead<'_> {
+  async fn read<T>(
+    &self,
+    connection_cancel: &CancellationToken,
+    request: impl Future<Output = Result<T, WorkspaceError>>,
+  ) -> CommandResult<T> {
+    let result = tokio::select! {
+      biased;
+      _ = connection_cancel.cancelled() => return Err("closed"),
+      _ = self.cancel.cancelled() => return Err("cancelled"),
+      result = request => result.map_err(error_code),
+    };
+    if connection_cancel.is_cancelled() {
+      return Err("closed");
+    }
+    if self.cancel.is_cancelled() {
+      return Err("cancelled");
+    }
+    result
+  }
+}
+
+impl Drop for ReviewRead<'_> {
+  fn drop(&mut self) {
+    let Ok(mut state) = self.reads.0.lock() else { return };
+    if state.active.as_ref().is_some_and(|(id, _)| *id == self.id) {
+      state.active = None;
+    }
+  }
 }
 
 impl SwarmConnections {
@@ -94,6 +207,7 @@ impl SwarmConnections {
       cancel: slot.cancel.clone(),
       watch: tokio::sync::Mutex::new(()),
       inspection: tokio::sync::Mutex::new(()),
+      review_reads: ReviewReads::default(),
     }));
     Ok(())
   }
@@ -123,6 +237,23 @@ impl SwarmConnections {
     };
     // A profile switch may have completed in the same scheduler turn as a read.
     self.get(window, id)?;
+    result
+  }
+
+  async fn read_review<T>(
+    &self,
+    window: &str,
+    connection_id: Uuid,
+    connection: &Connected,
+    request_id: Uuid,
+    request: impl Future<Output = Result<T, WorkspaceError>>,
+  ) -> CommandResult<T> {
+    let read = connection.review_reads.begin(request_id)?;
+    let result = read.read(&connection.cancel, request).await;
+    self.get(window, connection_id)?;
+    if matches!(result, Err("access_revoked")) {
+      self.close(window, Some(connection_id));
+    }
     result
   }
 
@@ -233,6 +364,56 @@ pub(crate) async fn swarm_inspect_worktree<R: Runtime>(
 }
 
 #[tauri::command]
+pub(crate) async fn swarm_review_history<R: Runtime>(
+  window: WebviewWindow<R>,
+  state: State<'_, SwarmConnections>,
+  request: ReviewHistoryRequest,
+) -> CommandResult<WorkspaceReviewHistory> {
+  let label = window.label();
+  let connection = state.get(label, request.connection_id)?;
+  state
+    .read_review(
+      label,
+      request.connection_id,
+      &connection,
+      request.request_id,
+      connection.connection.review_history(request.job),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn swarm_inspect_review<R: Runtime>(
+  window: WebviewWindow<R>,
+  state: State<'_, SwarmConnections>,
+  request: InspectReviewRequest,
+) -> CommandResult<WorkspaceReviewDocument> {
+  let label = window.label();
+  let connection = state.get(label, request.connection_id)?;
+  state
+    .read_review(
+      label,
+      request.connection_id,
+      &connection,
+      request.request_id,
+      connection.connection.inspect_review(request.job, request.pin),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn swarm_cancel_review_read<R: Runtime>(
+  window: WebviewWindow<R>,
+  state: State<'_, SwarmConnections>,
+  request: CancelReviewReadRequest,
+) -> CommandResult<()> {
+  state
+    .get(window.label(), request.connection_id)?
+    .review_reads
+    .cancel(request.request_id)
+}
+
+#[tauri::command]
 pub(crate) async fn swarm_close<R: Runtime>(
   window: WebviewWindow<R>,
   state: State<'_, SwarmConnections>,
@@ -264,6 +445,9 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::ProtocolError => "protocol_error",
     WorkspaceError::NotLocalRunner => "not_local_runner",
     WorkspaceError::InvalidStateDir => "invalid_state_dir",
+    WorkspaceError::ReviewUnavailable => "review_unavailable",
+    WorkspaceError::ReviewChanged => "review_changed",
+    WorkspaceError::ForgeUnavailable => "forge_unavailable",
   }
 }
 
@@ -351,6 +535,97 @@ mod tests {
   }
 
   #[test]
+  fn one_review_owns_the_connection_and_old_cleanup_cannot_cancel_it() {
+    let reads = ReviewReads::default();
+    let first_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let first = reads.begin(first_id).unwrap();
+    assert!(matches!(reads.begin(second_id), Err("busy")));
+    drop(first);
+
+    let second = reads.begin(second_id).unwrap();
+    reads.cancel(first_id).unwrap();
+    reads.cancel(first_id).unwrap();
+    assert!(!second.cancel.is_cancelled());
+    reads.cancel(second_id).unwrap();
+    assert!(second.cancel.is_cancelled());
+    assert!(matches!(reads.begin(Uuid::new_v4()), Err("busy")));
+    drop(second);
+    assert!(reads.begin(Uuid::new_v4()).is_ok());
+  }
+
+  #[test]
+  fn closing_a_panel_before_its_read_is_scheduled_only_cancels_that_request() {
+    let reads = ReviewReads::default();
+    let closed_id = Uuid::new_v4();
+    reads.cancel(closed_id).unwrap();
+    let selected = reads.begin(Uuid::new_v4()).unwrap();
+    assert!(matches!(reads.begin(closed_id), Err("cancelled")));
+    assert!(!selected.cancel.is_cancelled());
+  }
+
+  #[tokio::test]
+  async fn cancelling_the_request_or_closing_its_connection_drops_the_pending_review() {
+    struct NotifyOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for NotifyOnDrop<'_> {
+      fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+      }
+    }
+
+    for close_connection in [false, true] {
+      let reads = ReviewReads::default();
+      let connection = CancellationToken::new();
+      let id = Uuid::new_v4();
+      let (started, ready) = tokio::sync::oneshot::channel();
+      let dropped = std::sync::atomic::AtomicBool::new(false);
+      let read = async {
+        reads
+          .begin(id)
+          .unwrap()
+          .read(&connection, async {
+            let _guard = NotifyOnDrop(&dropped);
+            started.send(()).unwrap();
+            std::future::pending::<Result<(), WorkspaceError>>().await
+          })
+          .await
+      };
+      let stop = async {
+        ready.await.unwrap();
+        if close_connection {
+          connection.cancel();
+        } else {
+          reads.cancel(id).unwrap();
+        }
+      };
+      let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async { tokio::join!(read, stop) })
+        .await
+        .expect("cancellation drops a pending review");
+      assert_eq!(result, Err(if close_connection { "closed" } else { "cancelled" }));
+      assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+      assert!(reads.begin(Uuid::new_v4()).is_ok());
+    }
+  }
+
+  #[tokio::test]
+  async fn cancellation_discards_private_review_content_resolved_in_the_same_poll() {
+    let reads = ReviewReads::default();
+    let connection = CancellationToken::new();
+    let id = Uuid::new_v4();
+    let result = reads
+      .begin(id)
+      .unwrap()
+      .read(&connection, async {
+        reads.cancel(id).unwrap();
+        Ok("fixture private patch")
+      })
+      .await;
+    assert_eq!(result, Err("cancelled"));
+    assert!(!connection.is_cancelled());
+  }
+
+  #[test]
   fn swarm_ipc_uses_typed_requests_and_rejects_unknown_connections() {
     let app = tauri::test::mock_builder()
       .manage(SwarmConnections::default())
@@ -358,6 +633,9 @@ mod tests {
         swarm_open,
         swarm_watch,
         swarm_inspect_worktree,
+        swarm_review_history,
+        swarm_inspect_review,
+        swarm_cancel_review_read,
         swarm_close
       ])
       .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -419,6 +697,40 @@ mod tests {
     assert!(invalid_job.is_err());
     assert_ne!(invalid_job, Err(json!("closed")));
 
+    let read_id = Uuid::new_v4();
+    let pin = json!({"epoch":1,"base_sha":"a".repeat(40),"head_sha":"b".repeat(40)});
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_review_history",
+        json!({ "connection_id": unknown, "request_id": read_id, "job": job })
+      ),
+      Err(json!("closed"))
+    );
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_inspect_review",
+        json!({ "connection_id": unknown, "request_id": read_id, "job": job, "pin": pin })
+      ),
+      Err(json!("closed"))
+    );
+    let invalid_pin = invoke(
+      &window,
+      "swarm_inspect_review",
+      json!({ "connection_id": unknown, "request_id": read_id, "job": job, "pin": { "epoch": 1 } }),
+    );
+    assert!(invalid_pin.is_err());
+    assert_ne!(invalid_pin, Err(json!("closed")));
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_cancel_review_read",
+        json!({ "connection_id": unknown, "request_id": read_id })
+      ),
+      Err(json!("closed"))
+    );
+
     let state = app.state::<SwarmConnections>();
     let (main_id, main) = state.begin("main").unwrap();
     let (_, peer_cancel) = state.begin("peer").unwrap();
@@ -427,6 +739,14 @@ mod tests {
         &peer,
         "swarm_inspect_worktree",
         json!({ "connection_id": main_id, "job": job, "state_dir": "~/runner-state" })
+      ),
+      Err(json!("closed"))
+    );
+    assert_eq!(
+      invoke(
+        &peer,
+        "swarm_cancel_review_read",
+        json!({ "connection_id": main_id, "request_id": read_id })
       ),
       Err(json!("closed"))
     );

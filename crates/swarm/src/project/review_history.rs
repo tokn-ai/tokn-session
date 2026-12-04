@@ -1,8 +1,10 @@
+use std::{fmt, future::Future};
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::forge::{GitHub, Repository};
+use crate::forge::{GitHub, Repository, ReviewAuth};
 
 use super::reviews::{ReviewHistory, ReviewRevision, SharedReviewLink};
 use super::transport::Client;
@@ -10,6 +12,25 @@ use super::{Command, Credential, Reply};
 
 mod discussion;
 use discussion::Discussion;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ReviewReadError {
+  Unavailable,
+  Changed,
+  ForgeUnavailable,
+}
+
+impl fmt::Display for ReviewReadError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(match self {
+      Self::Unavailable => "Link a pull request to this job before opening review history",
+      Self::Changed => "The selected review changed. Read its history and select the exact revision again",
+      Self::ForgeUnavailable => "Could not access the linked pull request through the local GitHub CLI account",
+    })
+  }
+}
+
+impl std::error::Error for ReviewReadError {}
 
 #[derive(Serialize)]
 pub(super) struct HistoricalReview {
@@ -37,37 +58,74 @@ impl<'a> ReviewHistoryJobs<'a> {
       .command(Some(self.credential), Command::ReviewHistory { job })
       .await?
     {
-      Reply::ReviewHistory(history) => history.context("Link a pull request to this job before opening review history"),
+      Reply::ReviewHistory(history) => history.context(ReviewReadError::Unavailable),
       _ => bail!("Unexpected review history response from the Swarm project host"),
     }
   }
 
   pub(super) async fn inspect(&self, job: Uuid, epoch: u64, diff: bool, comments: bool) -> Result<HistoricalReview> {
+    self
+      .inspect_selected(job, epoch, None, diff, comments.then(ReviewAuth::connect))
+      .await
+  }
+
+  pub(super) async fn inspect_pinned(
+    &self,
+    job: Uuid,
+    epoch: u64,
+    pair: (&str, &str),
+    auth: impl Future<Output = Result<ReviewAuth>>,
+  ) -> Result<HistoricalReview> {
+    self.inspect_selected(job, epoch, Some(pair), true, Some(auth)).await
+  }
+
+  async fn inspect_selected(
+    &self,
+    job: Uuid,
+    epoch: u64,
+    expected_pair: Option<(&str, &str)>,
+    diff: bool,
+    auth: Option<impl Future<Output = Result<ReviewAuth>>>,
+  ) -> Result<HistoricalReview> {
     let history = self.list(job).await?;
-    let revision = select(&history, epoch)?;
-    if !diff && !comments {
+    let revision = if let Some(pair) = expected_pair {
+      let revision = select(&history, epoch).context(ReviewReadError::Changed)?;
+      ensure!(commit_pair(&revision) == pair, ReviewReadError::Changed);
+      revision
+    } else {
+      select(&history, epoch)?
+    };
+    if !diff && auth.is_none() {
       return Ok(detail(history, revision, None, None));
     }
 
-    let (patch, sample) = if comments {
-      let (patch, sample) = discussion::read(&history.link, &revision, history.current_epoch).await?;
+    let (patch, sample) = if let Some(auth) = auth {
+      let auth = auth.await.context(ReviewReadError::ForgeUnavailable)?;
+      let (patch, sample) = discussion::read(&auth, &history.link, &revision, history.current_epoch).await?;
       (patch, Some(sample))
     } else {
       (read_diff(&history.link, &revision).await?, None)
     };
     // Reauthenticate project membership and binding before exposing private
     // forge content. Same-epoch CI updates may still refresh the public evidence.
-    let latest = self.list(job).await?;
-    let retained = select(&latest, epoch)?;
+    let latest = match self.list(job).await {
+      Err(error) if matches!(error.downcast_ref(), Some(ReviewReadError::Unavailable)) => {
+        return Err(error.context(ReviewReadError::Changed));
+      }
+      result => result?,
+    };
+    let retained = select(&latest, epoch).context(ReviewReadError::Changed)?;
     ensure!(
-      latest.link == history.link
-        && retained.evidence.base_sha == revision.evidence.base_sha
-        && retained.evidence.head_sha == revision.evidence.head_sha,
-      "The project review binding changed while opening its history"
+      latest.link == history.link && commit_pair(&retained) == commit_pair(&revision),
+      ReviewReadError::Changed
     );
     let discussion = sample.map(|sample| sample.for_epoch(&retained, latest.current_epoch));
     Ok(detail(latest, retained, Some(patch), discussion))
   }
+}
+
+fn commit_pair(revision: &ReviewRevision) -> (&str, &str) {
+  (&revision.evidence.base_sha, &revision.evidence.head_sha)
 }
 
 async fn read_diff(link: &SharedReviewLink, revision: &ReviewRevision) -> Result<String> {

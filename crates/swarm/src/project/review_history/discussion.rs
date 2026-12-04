@@ -3,10 +3,14 @@ use serde::Serialize;
 
 use crate::forge::{ReviewAuth, ReviewComment, ReviewCommentSide, ReviewCommentSubject};
 use crate::project::review_job::forge_link;
+use crate::project::workspace::{
+  WorkspaceInlineAnchor, WorkspaceInlineComment, WorkspaceInlineDiscussion, WorkspaceReviewDiffSource,
+  WorkspaceReviewSide,
+};
 use crate::review::ensure_same_revision;
 use crate::{print_line, terminal_text};
 
-use super::{ReviewRevision, SharedReviewLink, confirm_repository_name, verify_repository};
+use super::{ReviewReadError, ReviewRevision, SharedReviewLink, confirm_repository_name, verify_repository};
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,16 +50,23 @@ pub(super) struct Sample {
 }
 
 pub(super) async fn read(
+  auth: &ReviewAuth,
   link: &SharedReviewLink,
   revision: &ReviewRevision,
   current_epoch: u64,
 ) -> Result<(String, Sample)> {
   let evidence = &revision.evidence;
-  let auth = ReviewAuth::connect().await?;
   let mut forge = forge_link(link);
-  forge.repository = verify_repository(link, auth.repository(&link.repository).await?)?;
-  let before = auth.pull(&forge.repository, forge.number).await?;
-  forge.verify(&before)?;
+  let repository = auth
+    .repository(&link.repository)
+    .await
+    .context(ReviewReadError::ForgeUnavailable)?;
+  forge.repository = verify_repository(link, repository).context(ReviewReadError::Changed)?;
+  let before = auth
+    .pull(&forge.repository, forge.number)
+    .await
+    .context(ReviewReadError::ForgeUnavailable)?;
+  forge.verify(&before).context(ReviewReadError::Changed)?;
   let diff_source = if revision.epoch == current_epoch
     && before.base.sha == evidence.base_sha
     && before.head.sha == evidence.head_sha
@@ -81,14 +92,19 @@ pub(super) async fn read(
       .await
       .context("Could not read GitHub inline discussion for the linked pull request")
   };
-  let (diff, comments) = tokio::try_join!(read_diff, read_comments)?;
-  let after = auth.pull(&forge.repository, forge.number).await?;
-  forge.verify(&after)?;
-  ensure_same_revision(&before, &after)?;
-  confirm_repository_name(
-    &forge.repository,
-    &verify_repository(link, auth.repository(&link.repository).await?)?,
-  )?;
+  let (diff, comments) = tokio::try_join!(read_diff, read_comments).context(ReviewReadError::ForgeUnavailable)?;
+  let after = auth
+    .pull(&forge.repository, forge.number)
+    .await
+    .context(ReviewReadError::ForgeUnavailable)?;
+  forge.verify(&after).context(ReviewReadError::Changed)?;
+  ensure_same_revision(&before, &after).context(ReviewReadError::Changed)?;
+  let repository = auth
+    .repository(&link.repository)
+    .await
+    .context(ReviewReadError::ForgeUnavailable)?;
+  let repository = verify_repository(link, repository).context(ReviewReadError::Changed)?;
+  confirm_repository_name(&forge.repository, &repository).context(ReviewReadError::Changed)?;
   Ok((
     diff,
     Sample {
@@ -98,6 +114,61 @@ pub(super) async fn read(
       comments,
     },
   ))
+}
+
+impl From<Discussion> for WorkspaceInlineDiscussion {
+  fn from(discussion: Discussion) -> Self {
+    Self {
+      observed_base_sha: discussion.observed_base_sha,
+      observed_head_sha: discussion.observed_head_sha,
+      diff_source: match discussion.diff_source {
+        DiffSource::PullRequest => WorkspaceReviewDiffSource::PullRequest,
+        DiffSource::Compare => WorkspaceReviewDiffSource::Compare,
+      },
+      comments: discussion
+        .comments
+        .into_iter()
+        .map(|inline| {
+          let comment = inline.comment;
+          let anchor = match (
+            inline.anchor,
+            comment.line,
+            comment.original_line,
+            workspace_side(comment.side),
+          ) {
+            (Anchor::Current, Some(line), _, Some(side)) => WorkspaceInlineAnchor::Current {
+              side,
+              line,
+              start_side: workspace_side(comment.start_side),
+              start_line: comment.start_line,
+            },
+            (Anchor::Historical, _, Some(line), _) => WorkspaceInlineAnchor::Historical {
+              line,
+              start_line: comment.original_start_line.filter(|line| *line > 0),
+            },
+            _ => WorkspaceInlineAnchor::Unavailable,
+          };
+          let author = comment.author_login().map(str::to_owned);
+          WorkspaceInlineComment {
+            id: comment.id.to_string(),
+            path: comment.path,
+            author,
+            body: comment.body,
+            reply_to: comment.in_reply_to_id.map(|id| id.to_string()),
+            anchor,
+          }
+        })
+        .collect(),
+    }
+  }
+}
+
+fn workspace_side(side: Option<ReviewCommentSide>) -> Option<WorkspaceReviewSide> {
+  match side {
+    Some(ReviewCommentSide::Left) => Some(WorkspaceReviewSide::Left),
+    Some(ReviewCommentSide::Right) => Some(WorkspaceReviewSide::Right),
+    _ => None,
+  }
 }
 
 impl Sample {

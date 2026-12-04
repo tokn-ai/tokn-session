@@ -1,0 +1,213 @@
+import { useCallback, useId, useLayoutEffect, useState } from "react";
+import { createUuid } from "../lib/id";
+import { cancelSwarmReviewRead, inspectSwarmReview, readSwarmReviewHistory } from "../lib/tauri";
+import type {
+  SwarmInlineReviewComment, SwarmReviewDocument, SwarmReviewPin, SwarmReviewReadError, SwarmReviewRevision,
+  SwarmWorkspaceReview, SwarmWorkspaceReviewEvidence, SwarmWorkspaceReviewLink,
+} from "../lib/types";
+import { swarmErrorCode } from "./SwarmWorktreeInspection";
+
+const PROBLEMS = {
+  invalid_profile: "Reconnect with a valid Swarm teammate profile.",
+  access_revoked: "This profile no longer has access to the Swarm project.",
+  unavailable: "The project host is unavailable. Try again after reconnecting.",
+  cursor_reset: "Refresh the project connection and open the review again.",
+  protocol_error: "Tokn could not verify the selected review.",
+  closed: "Reconnect to open the review.",
+  busy: "Another review read is finishing. Try again.",
+  review_unavailable: "This pull request or revision is unavailable.",
+  review_changed: "The pull request revision changed. Open the review again after the project updates.",
+  forge_unavailable: "Could not read the pull request. Check GitHub access and try again.",
+  cancelled: "The review read was canceled.",
+} satisfies Record<SwarmReviewReadError, string>;
+
+type ConnectionLost = (code: "access_revoked" | "closed") => void;
+type ReviewSelection = {
+  connection_id: string;
+  review: SwarmWorkspaceReview;
+  on_connection_lost: ConnectionLost;
+};
+type ReadState<T> = { kind: "loading" } | { kind: "ready"; value: T } | { kind: "error"; code: SwarmReviewReadError };
+
+function useReviewRead<T>(connection_id: string, on_connection_lost: ConnectionLost,
+  read: (request_id: string) => Promise<T>, attempt: number): ReadState<T> {
+  const [state, setState] = useState<ReadState<T>>({ kind: "loading" });
+  useLayoutEffect(() => {
+    let request_id: string;
+    try {
+      request_id = createUuid();
+    } catch {
+      setState({ kind: "error", code: "protocol_error" });
+      return;
+    }
+    let pending = true;
+    setState({ kind: "loading" });
+    void read(request_id).then((value) => {
+      if (!pending) return;
+      pending = false;
+      setState({ kind: "ready", value });
+    }, (error: unknown) => {
+      if (!pending) return;
+      pending = false;
+      const code = swarmErrorCode(error, PROBLEMS);
+      if (code === "access_revoked" || code === "closed") on_connection_lost(code);
+      else setState({ kind: "error", code });
+    });
+    return () => {
+      if (!pending) return;
+      pending = false;
+      void cancelSwarmReviewRead({ connection_id, request_id }).catch(() => undefined);
+    };
+  }, [connection_id, on_connection_lost, read, attempt]);
+  return state;
+}
+
+function matchingLink(first: SwarmWorkspaceReviewLink, second: SwarmWorkspaceReviewLink): boolean {
+  return first.repository === second.repository && first.number === second.number
+    && first.base_branch === second.base_branch && first.head_branch === second.head_branch;
+}
+
+function matchesPin(revision: SwarmReviewRevision, pin: SwarmReviewPin): boolean {
+  return revision.epoch === pin.epoch && revision.evidence.base_sha === pin.base_sha && revision.evidence.head_sha === pin.head_sha;
+}
+
+function ReviewReadProblem({ code, retry }: { code: SwarmReviewReadError; retry: () => void }) {
+  return <>
+    <p className="swarm-workspace__notice" role="alert">{PROBLEMS[code]}</p>
+    {code !== "review_changed" && <button className="secondary-button swarm-review__retry" type="button" onClick={retry}>
+      Retry review read
+    </button>}
+  </>;
+}
+
+export function SwarmReviewPanel({ id, connection_id, review, on_connection_lost }: ReviewSelection & { id: string }) {
+  // The card remounts this panel when its displayed pin or connection changes.
+  const [selection] = useState(() => ({ connection_id, review, on_connection_lost }));
+  const [attempt, setAttempt] = useState(0);
+  const heading_id = useId();
+  const readHistory = useCallback(async (request_id: string) => {
+    const { connection_id, review } = selection;
+    const history = await readSwarmReviewHistory({ connection_id, request_id, job: review.job });
+    if (history.job !== review.job || !matchingLink(history.link, review.link)) throw new Error("protocol_error");
+    const current = history.revisions.find((revision) => revision.epoch === history.current_epoch);
+    const expected = review.evidence && { epoch: review.epoch, base_sha: review.evidence.base_sha, head_sha: review.evidence.head_sha };
+    const matches = expected ? current && matchesPin(current, expected) : history.revisions.length === 0;
+    if (history.current_epoch !== review.epoch || !matches) throw new Error("review_changed");
+    return history;
+  }, [selection]);
+  const history = useReviewRead(selection.connection_id, selection.on_connection_lost, readHistory, attempt);
+
+  return <section id={id} className="swarm-review" aria-labelledby={heading_id}>
+    <h5 id={heading_id}>Pinned PR review</h5>
+    {history.kind === "loading" && <p className="swarm-workspace__muted" role="status">Loading review revisions…</p>}
+    {history.kind === "error" && <ReviewReadProblem code={history.code} retry={() => setAttempt((value) => value + 1)} />}
+    {history.kind === "ready" && (history.value.revisions.length === 0
+      ? <p className="swarm-workspace__muted" role="status">No verified review revisions yet</p>
+      : <ReviewRevisionPicker selection={selection} revisions={history.value.revisions} current_evidence={review.evidence} />)}
+  </section>;
+}
+
+function ReviewRevisionPicker({ selection, revisions, current_evidence }: {
+  selection: ReviewSelection;
+  revisions: SwarmReviewRevision[];
+  current_evidence: SwarmWorkspaceReviewEvidence | null;
+}) {
+  const current_epoch = selection.review.epoch;
+  const [selected_epoch, setSelectedEpoch] = useState(current_epoch);
+  const revision = revisions.find((item) => item.epoch === selected_epoch);
+  const evidence = selected_epoch === current_epoch ? current_evidence : revision?.evidence;
+  return <>
+    <label className="swarm-review__revision">
+      Review revision
+      <select value={selected_epoch} onChange={(event) => setSelectedEpoch(Number(event.target.value))}>
+        {revisions.map((item) => <option key={item.epoch} value={item.epoch}>
+          {item.epoch === current_epoch ? "Current" : "Retained"} · Epoch {item.epoch}
+        </option>)}
+      </select>
+    </label>
+    {revision && evidence && <PinnedReviewDocument key={selected_epoch} selection={selection} revision={revision}
+      open={evidence.open} merged={evidence.merged} />}
+  </>;
+}
+
+function PinnedReviewDocument({ selection, revision, open, merged }: {
+  selection: ReviewSelection;
+  revision: SwarmReviewRevision;
+  open: boolean;
+  merged: boolean;
+}) {
+  const { base_sha, head_sha } = revision.evidence;
+  const { epoch } = revision;
+  const [attempt, setAttempt] = useState(0);
+  const readDocument = useCallback(async (request_id: string) => {
+    const { connection_id, review } = selection;
+    const pin = { epoch, base_sha, head_sha };
+    const document = await inspectSwarmReview({ connection_id, request_id, job: review.job, pin });
+    if (document.job !== review.job || !matchingLink(document.link, review.link) || !matchesPin(document.revision, pin)) {
+      throw new Error("protocol_error");
+    }
+    if (document.current_epoch !== review.epoch) throw new Error("review_changed");
+    const { diff_source, observed_base_sha, observed_head_sha } = document.discussion;
+    if (epoch === review.epoch) {
+      if (diff_source !== "pull_request" || observed_base_sha !== base_sha || observed_head_sha !== head_sha) {
+        throw new Error("review_changed");
+      }
+    } else if (diff_source !== "compare") {
+      throw new Error("protocol_error");
+    }
+    return document;
+  }, [selection, epoch, base_sha, head_sha]);
+  const document = useReviewRead(selection.connection_id, selection.on_connection_lost, readDocument, attempt);
+
+  return <>
+    <dl className="swarm-workspace__facts">
+      <div><dt>Base commit</dt><dd><code>{base_sha}</code></dd></div>
+      <div><dt>Head commit</dt><dd><code>{head_sha}</code></dd></div>
+    </dl>
+    {!open && <p className="swarm-workspace__muted">{merged ? "Pull request merged" : "Pull request closed"}</p>}
+    {document.kind === "loading" && <p className="swarm-workspace__muted" role="status">Loading pinned diff and comments…</p>}
+    {document.kind === "error" && <ReviewReadProblem code={document.code} retry={() => setAttempt((value) => value + 1)} />}
+    {document.kind === "ready" && <ReviewContent document={document.value} />}
+  </>;
+}
+
+function anchorLabel({ anchor }: SwarmInlineReviewComment): string {
+  if (anchor.kind === "unavailable") return "No line anchor available";
+  if (anchor.kind === "historical") {
+    return anchor.start_line != null
+      ? `Historical · Lines ${anchor.start_line}–${anchor.line}` : `Historical · Line ${anchor.line}`;
+  }
+  const end = `${anchor.side === "left" ? "Left" : "Right"} line ${anchor.line}`;
+  return anchor.start_side != null && anchor.start_line != null
+    ? `Current · ${anchor.start_side === "left" ? "Left" : "Right"} line ${anchor.start_line} to ${end}`
+    : `Current · ${end}`;
+}
+
+function ReviewContent({ document }: { document: SwarmReviewDocument }) {
+  const { diff_source, observed_base_sha, observed_head_sha, comments } = document.discussion;
+  return <>
+    <section className="swarm-review__content" aria-label="Pinned diff">
+      <h5>Pinned diff</h5>
+      {diff_source === "compare" && <p className="swarm-workspace__muted">Retained commit comparison</p>}
+      {document.diff ? <pre className="swarm-review__diff" tabIndex={0}><code>{document.diff}</code></pre>
+        : <p className="swarm-workspace__muted">No changes in this diff</p>}
+    </section>
+    <section className="swarm-review__content" aria-label="Inline comments">
+      <h5>Inline comments</h5>
+      {diff_source === "compare" && <dl className="swarm-workspace__facts">
+        <div><dt>Discussion observed at base</dt><dd><code>{observed_base_sha}</code></dd></div>
+        <div><dt>Discussion observed at head</dt><dd><code>{observed_head_sha}</code></dd></div>
+      </dl>}
+      {comments.length ? <ol className="swarm-review__comments">
+        {comments.map((comment) => <li key={comment.id}>
+          <div className="swarm-review__comment-heading"><strong>{comment.author ?? "Unknown author"}</strong>
+            {comment.reply_to && <span>Reply to comment {comment.reply_to}</span>}
+          </div>
+          <code>{comment.path}</code>
+          <p className="swarm-workspace__muted">{anchorLabel(comment)}</p>
+          <p className="swarm-workspace__text">{comment.body}</p>
+        </li>)}
+      </ol> : <p className="swarm-workspace__muted">No inline comments on this revision</p>}
+    </section>
+  </>;
+}
