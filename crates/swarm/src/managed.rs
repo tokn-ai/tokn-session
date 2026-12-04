@@ -15,6 +15,17 @@ pub(crate) use control::{ControlResult, Delivery};
 
 pub(crate) struct Managed(DaemonClient);
 
+#[derive(Debug)]
+pub(crate) struct ReceiptMismatch(pub(crate) String);
+
+impl std::fmt::Display for ReceiptMismatch {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str(&self.0)
+  }
+}
+
+impl std::error::Error for ReceiptMismatch {}
+
 /// The local daemon's creation receipt, excluding the embedded history summary.
 /// The session ID may be reserved before creation. Only a session key identifies
 /// history that the daemon has verified.
@@ -254,10 +265,9 @@ impl Managed {
     let receipt: Option<Receipt> = self
       .request("get_managed_session", json!({"request_id": request_id}))
       .await?;
-    ensure!(
-      receipt.as_ref().is_none_or(|receipt| receipt.request_id == request_id),
-      "The daemon returned a receipt for a different dispatch request"
-    );
+    if receipt.as_ref().is_some_and(|receipt| receipt.request_id != request_id) {
+      return Err(ReceiptMismatch("The daemon returned a receipt for a different dispatch request".into()).into());
+    }
     Ok(receipt)
   }
 

@@ -90,9 +90,13 @@ accepts `--provider pi` and `--provider opencode` for isolated direct dispatch,
 exact replay, owner input, follow-up, Stop, and teammate privacy checks.
 OpenCode adds the two-coordinator planning, peer and approved-worker scenario. The
 two-person acceptance run with real GitHub CI remains a subsequent milestone.
-Swarm's local operator view subscribes to daemon events for an exact job and
-refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's
-verified sessions, native interaction identities, and delivery receipts.
+Swarm's local operator watches follow daemon events for an exact job or private
+coordinator and refresh on reconnect. Use `project job JOB --local --watch`
+on the launching runner or `project coordinator watch` on the coordinator
+client. The worker watch pauses while it cannot verify project access. The
+private coordinator watch also works while the project host is offline.
+Human requests, follow-ups, and Stop reuse the daemon's verified sessions,
+native interaction identities, and delivery receipts.
 Local managed jobs can also link a GitHub PR to the verified checkout and read
 its diff and CI evidence by exact commit.
 

@@ -68,6 +68,7 @@ drive() (
   message=$3
   marker=$4
   expected_count=${5:-1}
+  watch=${6:-}
   turn=${message%% *}
   turn_state=$(mktemp -d "$evidence_dir/coordination-turn.XXXXXX")
   (
@@ -100,6 +101,13 @@ drive() (
       coordinator_tool_expected "$turn" "$tool" || fail "Unexpected coordinator tool $tool in $turn"
       previous=$(printf '%s\n' "$pending" | jq -er '.[0] | select(.permission_decisions | index("allow_once")) | .interaction_id') ||
         fail "The coordinator did not offer per-use approval for $tool"
+      if [ -n "$watch" ]; then
+        wait_for 'the exact Grok permission in the private coordinator watch' 100 0.25 private_watch_event "$watch" '
+          .type == "snapshot" and .receipt.provider == "grok" and .receipt.session_id == $native and
+            any(.attention.interactions[]?; .kind == "permission" and .interaction_id == $permission
+              and .title == $tool and (.response_pending | not))
+        ' --arg native "$native" --arg permission "$previous" --arg tool "$tool"
+      fi
       response=$(printf '%s\n' "$attention" | jq -ce \
         --arg action "$(new_id)" --arg interaction "$previous" '
         {
@@ -466,19 +474,45 @@ fi
 grep -Fq 'No peer request with that ID is visible to this profile' "$evidence_dir/private-peer.log" ||
   fail "The private peer request was not rejected as unauthorized"
 
-drive "$reviewer" "$reviewer_native" "DOCKER_TOOL_ANSWER $request_id $request_revision" DOCKER_REVIEWER_RESPONSE_COMPLETE
+reviewer_watch="$evidence_dir/grok-coordinator-private-watch.jsonl"
+reviewer_request=$(project "$reviewer" coordinator status | jq -er .request_id)
+SWARM_FIXTURE_PROJECT_TIMEOUT=300 project "$reviewer" coordinator watch </dev/null \
+  >"$reviewer_watch" 2>"$evidence_dir/grok-coordinator-private-watch.log" &
+reviewer_watch_pid=$!
+wait_for 'the reviewer’s exact private Grok coordinator' 120 0.25 private_watch_event "$reviewer_watch" '
+  .type == "snapshot" and (.receipt | .provider == "grok" and .session_id == $native and .request_id == $request
+    and (.session_key | type == "string" and length > 0))
+' --arg native "$reviewer_native" --arg request "$reviewer_request"
+reviewer_watch_receipt=$(jq -cs --arg native "$reviewer_native" --arg request "$reviewer_request" '
+  first(.[] | select(.type == "snapshot") | .receipt | select(.session_id == $native and .request_id == $request
+    and (.session_key | type == "string" and length > 0)) | {request_id, session_id, session_key})
+' "$reviewer_watch")
+private_watch_denied grok-witness-coordinator-watch 'start a private coordinator|not available|forbidden' \
+  "$observer" coordinator watch
+drive "$reviewer" "$reviewer_native" "DOCKER_TOOL_ANSWER $request_id $request_revision" DOCKER_REVIEWER_RESPONSE_COMPLETE 1 "$reviewer_watch"
 peer_reply_settled
 assert_private_coordination
 printf '%s\n' 'The reviewer coordinator answered the peer request. The observer saw neither its contents nor the private sessions.'
 
+reviewer_watch_checkpoint=$(wc -l <"$reviewer_watch" | awk '{print $1}')
 docker exec --env HOME=/tmp/native-home --env USERPROFILE=/tmp/native-home \
   "$reviewer" /fixture/out/tokn-session daemon stop >/dev/null
+wait_for 'the private coordinator watch reports its daemon disconnect' 120 0.25 \
+  private_watch_event "$reviewer_watch" '.type == "disconnected"'
 coord_restored=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_REVIEWER_NATIVE_READY)
 [ "$coord_restored" = "$reviewer_native" ] || fail "Daemon restart replaced the reviewer’s native session"
-drive "$reviewer" "$reviewer_native" "DOCKER_TOOL_ANSWER $request_id $request_revision" DOCKER_REVIEWER_RESPONSE_COMPLETE 2
+wait_for 'the same coordinator watch recovers the original daemon receipt' 120 0.25 \
+  private_watch_recovered "$reviewer_watch" "$reviewer_watch_checkpoint" disconnected "$reviewer_watch_receipt"
+drive "$reviewer" "$reviewer_native" "DOCKER_TOOL_ANSWER $request_id $request_revision" DOCKER_REVIEWER_RESPONSE_COMPLETE 2 "$reviewer_watch"
+kill "$reviewer_watch_pid" 2>/dev/null || true
+wait "$reviewer_watch_pid" 2>/dev/null || true
+jq -es --argjson exact "$reviewer_watch_receipt" '
+  all(.[] | select(.type == "snapshot") | .receipt | select(.session_key != null);
+    {request_id, session_id, session_key} == $exact)
+' "$reviewer_watch" >/dev/null
 peer_reply_settled
 assert_private_coordination
-printf '%s\n' 'After its daemon restarted, the reviewer resumed the same native coordinator. Reply replay preserved revision 2.'
+printf '%s\n' 'The private Grok coordinator watch showed exact permissions and recovered the same native session across daemon restart. Reply replay preserved revision 2.'
 
 artifact_id=$(printf '%s\n' SWARM_REVIEW_ARTIFACT_EXPECTED_BODY |
   project "$owner" artifact publish export-a --title 'Review fixture evidence' | jq -er '.id')

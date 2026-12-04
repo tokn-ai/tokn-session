@@ -50,7 +50,8 @@ run_direct_dispatch() {
   local cancel=SWARM_PROVIDER_CANCEL cancelled_reply=SWARM_PROVIDER_UNEXPECTED_CANCELLED_REPLY
   local baseline="$evidence_dir/direct-before.json" preview="$evidence_dir/direct-preview.json"
   local watch_log="$evidence_dir/direct-watch.jsonl" launch="$evidence_dir/direct-launch.json"
-  local base new_base tree request revision fingerprint job_id watch_pid send_pid
+  local local_watch="$evidence_dir/direct-private-watch.jsonl"
+  local base new_base tree request revision fingerprint job_id watch_pid local_watch_pid send_pid checkpoint
   local receipt verified_receipt native session_key daemon_request turns history private_value shared_state
   local -a provider_private_values=("$checkout" "$first_reply" "$follow_up" "$follow_reply" "$cancel" "$cancelled_reply")
   local -a dispatch=(dispatch "$task" --source "$provider" --cwd "$checkout" --base dev)
@@ -117,13 +118,23 @@ run_direct_dispatch() {
   job_id=$(jq -er --arg request "$request" --arg base "$base" --arg provider "$provider" '
     select(.id == $request and .provider == $provider and .target.head == $base) | .id
   ' "$launch")
+  SWARM_FIXTURE_PROJECT_TIMEOUT=300 project "$owner" job "$job_id" --local --watch </dev/null \
+    >"$local_watch" 2>"$evidence_dir/direct-private-watch.log" &
+  local_watch_pid=$!
   wait_for 'the first native model turn' 150 0.25 direct_turn_started 0
   wait_for 'reviewer observes the running worker' 150 0.25 direct_observed_job "$job_id" running
+  wait_for 'the owner watches the running worker' 150 0.25 private_watch_event "$local_watch" '
+    .type == "snapshot" and .receipt.provider == $provider and
+      (.receipt.status == "running" or .live.is_running == true)
+  ' --arg provider "$provider"
   project "$reviewer" job "$job_id" >"$evidence_dir/direct-running.json"
   direct_reject direct-private-worker 'not available|not authorized|forbidden' \
     project "$reviewer" job "$job_id" --local
+  private_watch_denied direct-watch-without-local 'local' "$owner" job "$job_id" --watch
+  private_watch_denied direct-teammate-private-watch 'not available|not authorized|forbidden' \
+    "$reviewer" job "$job_id" --local --watch
 
-  provider_exercise_input "$job_id" initial
+  provider_exercise_input "$job_id" initial "$local_watch"
   wait_for 'the accepted first input and native session' 160 0.25 direct_receipt_bound "$job_id"
   wait_for 'reviewer observes the idle worker' 120 0.25 direct_observed_job "$job_id" idle
   receipt=$(project "$owner" job "$job_id" --local | jq -e '.receipt | {session_id, session_key, request_id}')
@@ -144,6 +155,8 @@ run_direct_dispatch() {
   test "$(provider_turn_count)" -eq "$turns"
   direct_reject direct-handoff-private-worker 'not available|not authorized|forbidden' \
     project "$reviewer" job "$job_id" --local
+  private_watch_denied direct-handoff-private-watch 'not available|not authorized|forbidden' \
+    "$reviewer" job "$job_id" --local --watch
 
   project "$owner" send "$job_id" --prompt "$follow_up" </dev/null >"$evidence_dir/direct-follow-up.json" &
   send_pid=$!
@@ -153,8 +166,13 @@ run_direct_dispatch() {
   jq -e '.status == "accepted" or .status == "pending"' "$evidence_dir/direct-follow-up.json" >/dev/null
   wait_for 'the original session receives its follow-up reply' 120 0.25 direct_transcript_has "$native" "$follow_reply"
   wait_for 'the follow-up settles' 120 0.25 direct_observed_job "$job_id" idle
+  wait_for 'the owner’s private stream shows the follow-up reply' 120 0.25 private_watch_event "$local_watch" '
+    .type == "snapshot" and .receipt.session_key == $key and
+      ((.activity.latest_assistant_message.preview // "" | contains($reply)) or
+        any(.live.live_output.parts[]?; .text | contains($reply)))
+  ' --arg key "$session_key" --arg reply "$follow_reply"
 
-  provider_exercise_input "$job_id" additional
+  provider_exercise_input "$job_id" additional "$local_watch"
   wait_for 'native input settles' 120 0.25 direct_observed_job "$job_id" idle
   turns=$(provider_turn_count)
   project "$owner" send "$job_id" --prompt "$cancel" </dev/null >"$evidence_dir/direct-cancel-turn.json" \
@@ -169,6 +187,26 @@ run_direct_dispatch() {
 
   verified_receipt=$(project "$owner" job "$job_id" --local | jq -e '.receipt | {session_id, session_key, request_id}')
   test "$verified_receipt" = "$receipt"
+  wait_for 'the exact managed receipt in the private stream' 120 0.25 private_watch_event "$local_watch" '
+    .type == "snapshot" and (.receipt | {request_id, session_id, session_key}) == $exact and
+      .live.session_key == $exact.session_key
+  ' --argjson exact "$receipt"
+  checkpoint=$(wc -l <"$local_watch" | awk '{print $1}')
+  turns=$(provider_turn_count)
+  stop_project
+  wait_for 'the private stream pauses during project disconnect' 120 0.25 \
+    private_watch_event "$local_watch" '.type == "project_disconnected"'
+  serve
+  wait_for 'the owner reauthorizes the same private worker stream' 120 0.25 \
+    private_watch_recovered "$local_watch" "$checkpoint" project_disconnected "$receipt"
+  test "$(provider_turn_count)" -eq "$turns"
+  kill "$local_watch_pid" 2>/dev/null || true
+  wait "$local_watch_pid" 2>/dev/null || true
+  jq -es --argjson exact "$receipt" '
+    all(.[] | select(.type == "snapshot") | .receipt | select(.session_key != null);
+      {request_id, session_id, session_key} == $exact)
+  ' "$local_watch" >/dev/null
+
   history=$(provider_transcript "$native")
   jq -es --arg first "$first" --arg follow "$follow_up" --arg cancel "$cancel" --arg unexpected "$cancelled_reply" '
     . as $history |
@@ -208,9 +246,10 @@ run_direct_dispatch() {
     --argjson watch_updates "$(jq -s length "$watch_log")" '
       {provider:$provider, job:$job, admitted_head:$head, watch_updates:$watch_updates,
         preview_inert:true, stale_confirmation_rejected:true, exact_replay:true, same_native_session:true,
-        typed_input_needed:true, follow_up:true, stopped:true, private_fields_withheld:true}
+        typed_input_needed:true, follow_up:true, stopped:true, private_fields_withheld:true,
+        private_watch_reconnected:true, teammate_private_watch_denied:true}
     ' >"$evidence_dir/direct-proof.json"
-  printf '%s\n' "Native $provider dispatch confirmed preview, running state, exact replay, owner input, follow-up, Stop and reviewer privacy."
+  printf '%s\n' "Native $provider dispatch confirmed preview, running state, exact replay, owner input, follow-up, Stop, and a private watch of the same session across project restart."
 }
 
 run_direct_dispatch

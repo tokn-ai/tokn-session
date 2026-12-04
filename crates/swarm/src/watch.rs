@@ -4,9 +4,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokn_session_daemon::DaemonEvent;
+use uuid::Uuid;
 
 use crate::dispatch::current_receipt;
-use crate::managed::{Attention, Live, Managed, Receipt};
+use crate::managed::{Attention, Live, Managed, Receipt, ReceiptMismatch, verify_receipt};
 use crate::runs::ManagedRun;
 
 #[derive(Serialize)]
@@ -36,7 +37,33 @@ pub(crate) struct ReplyPreview {
   pub(crate) preview: String,
 }
 
-pub(crate) async fn watch(binding: &ManagedRun, mut emit: impl FnMut(WatchUpdate) -> Result<()>) -> Result<()> {
+pub(crate) async fn watch(
+  binding: &ManagedRun,
+  observed: &mut Option<Receipt>,
+  emit: impl FnMut(WatchUpdate) -> Result<()>,
+) -> Result<()> {
+  watch_receipt(
+    binding.daemon_request_id,
+    async |daemon: &Managed| {
+      let receipt = current_receipt(daemon, binding).await?;
+      if let Some(receipt) = &receipt {
+        if let Some(previous) = observed.as_ref().or(binding.receipt.as_ref()) {
+          verify_receipt(previous, receipt).map_err(|error| ReceiptMismatch(error.to_string()))?;
+        }
+        *observed = Some(receipt.clone());
+      }
+      Ok(receipt)
+    },
+    emit,
+  )
+  .await
+}
+
+pub(crate) async fn watch_receipt(
+  request_id: Uuid,
+  mut lookup: impl AsyncFnMut(&Managed) -> Result<Option<Receipt>>,
+  mut emit: impl FnMut(WatchUpdate) -> Result<()>,
+) -> Result<()> {
   let mut last: Option<Value> = None;
   let mut delay = Duration::from_millis(250);
   loop {
@@ -44,16 +71,18 @@ pub(crate) async fn watch(binding: &ManagedRun, mut emit: impl FnMut(WatchUpdate
       && let Ok(mut stream) = daemon.events().await
     {
       let mut activity = None;
-      let mut snapshot = load_snapshot(&daemon, binding, &activity).await;
-      if snapshot.is_ok() {
+      loop {
+        let current = match load_snapshot(&daemon, &mut lookup, &activity).await {
+          Ok(snapshot) => snapshot,
+          Err(error) if error.is::<ReceiptMismatch>() => return Err(error),
+          Err(_) => break,
+        };
         delay = Duration::from_millis(250);
-      }
-      while let Ok(current) = snapshot {
         let session_key = current.receipt.as_ref().and_then(|receipt| receipt.session_key.clone());
         emit_changed(&mut last, WatchUpdate::Snapshot(Box::new(current)), &mut emit)?;
         let invalidated = loop {
           match stream.next().await {
-            Ok(Some(event)) if relevant(&event, binding.daemon_request_id, session_key.as_deref()) => {
+            Ok(Some(event)) if relevant(&event, request_id, session_key.as_deref()) => {
               if event.event == "session-notification" {
                 activity = session_key.clone().zip(serde_json::from_value(event.payload).ok());
               }
@@ -66,7 +95,6 @@ pub(crate) async fn watch(binding: &ManagedRun, mut emit: impl FnMut(WatchUpdate
         if !invalidated {
           break;
         }
-        snapshot = load_snapshot(&daemon, binding, &activity).await;
       }
     }
     emit_changed(&mut last, WatchUpdate::Disconnected, &mut emit)?;
@@ -77,10 +105,10 @@ pub(crate) async fn watch(binding: &ManagedRun, mut emit: impl FnMut(WatchUpdate
 
 async fn load_snapshot(
   daemon: &Managed,
-  binding: &ManagedRun,
+  lookup: &mut impl AsyncFnMut(&Managed) -> Result<Option<Receipt>>,
   activity: &Option<(String, Activity)>,
 ) -> Result<Snapshot> {
-  let receipt = current_receipt(daemon, binding).await?;
+  let receipt = lookup(daemon).await?;
   let (live, attention, agent_error) = if let Some(receipt) = &receipt {
     let (live, attention) = tokio::join!(daemon.live(receipt), daemon.attention(receipt));
     match (live, attention) {
@@ -104,12 +132,12 @@ async fn load_snapshot(
   })
 }
 
-pub(crate) fn relevant(event: &DaemonEvent, request_id: uuid::Uuid, session_key: Option<&str>) -> bool {
+pub(crate) fn relevant(event: &DaemonEvent, request_id: Uuid, session_key: Option<&str>) -> bool {
   match event.event.as_str() {
     "managed-session-changed" => {
       event.payload["request_id"]
         .as_str()
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .and_then(|id| Uuid::parse_str(id).ok())
         == Some(request_id)
     }
     "session-notification" => session_key.is_some_and(|key| event.payload["session_key"].as_str() == Some(key)),
@@ -135,7 +163,6 @@ fn emit_changed(
 mod tests {
   use super::*;
   use serde_json::json;
-  use uuid::Uuid;
 
   #[test]
   fn watches_only_the_requested_creation_and_exact_native_key() {

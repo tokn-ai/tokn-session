@@ -152,7 +152,9 @@ exercise_watcher_recovery() {
 }
 
 verify_watcher_recovery_lifecycle() {
-  local request_count
+  local request_count revocable_job watch_pid watch_status=0
+  local revocable_stream="$evidence_dir/private-watch-before-revoke.jsonl"
+  local revocable_error="$evidence_dir/private-watch-revoked.log"
   wait_for 'the completed job observer exits' 100 0.25 watcher_count "$owner" worker 0
   as_pilot recover-watchers >"$evidence_dir/recover-finished.json"
   jq -e --arg job "$job" '
@@ -160,7 +162,33 @@ verify_watcher_recovery_lifecycle() {
   ' "$evidence_dir/recover-finished.json" >/dev/null
   watcher_count "$owner" worker 0
 
+  docker exec "$observer" sh -eu -c '
+    git init -q -b dev /tmp/swarm-revocable-worker
+    git -C /tmp/swarm-revocable-worker -c user.name=Fixture -c user.email=fixture@example.invalid \
+      -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm fixture --allow-empty
+    git -C /tmp/swarm-revocable-worker switch -q -c revocation-check
+  '
+  as_pilot add revocation-check --assignee observer --prompt 'Summarize this isolated fixture.' >/dev/null
+  revocable_job=$(as_observer dispatch revocation-check --source grok \
+    --cwd /tmp/swarm-revocable-worker --base dev | jq -er '.id')
+  wait_for 'the observer owns a verified native worker' 120 0.25 \
+    revocable_worker_ready "$revocable_job"
+  SWARM_FIXTURE_PROJECT_TIMEOUT=30 as_observer job "$revocable_job" --local --watch </dev/null \
+    >"$revocable_stream" 2>"$revocable_error" &
+  watch_pid=$!
+  wait_for 'the revocable worker’s exact private watch receipt' 120 0.25 \
+    private_watch_event "$revocable_stream" '
+      .type == "snapshot" and (.receipt | {session_id, session_key, request_id}) == $verified and
+        .live.session_key == $verified.session_key
+    ' --argjson verified "$(jq -ce '.receipt | {session_id, session_key, request_id}' "$evidence_dir/revocable-job.json")"
+  kill -0 "$watch_pid"
   as_pilot revoke observer >/dev/null
+  wait "$watch_pid" || watch_status=$?
+  test "$watch_status" -eq 1
+  grep -Fq 'Could not verify access to the private job watch' "$revocable_error"
+  private_watch_denied private-watch-after-revoke 'invalid|not available|forbidden' \
+    "$observer" job "$revocable_job" --local --watch
+
   request_count=$(forge_json audit | jq -er .request_count)
   as_observer recover-watchers >"$evidence_dir/recover-revoked.json"
   jq -e --arg job "$job" '
@@ -171,4 +199,14 @@ verify_watcher_recovery_lifecycle() {
   ' >/dev/null
   watcher_count "$observer" ci 0
   test "$(forge_json audit | jq -er .request_count)" -eq "$request_count"
+  printf '%s\n' 'Revoking the witness terminated its open private worker watch and denied another connection.'
+}
+
+revocable_worker_ready() {
+  as_observer job "$1" --local >"$evidence_dir/revocable-job.json" &&
+    jq -e '
+      .receipt.status == "idle" and .receipt.creation_input_state == "accepted" and
+      ([.receipt.session_id, .receipt.request_id, .receipt.session_key] | all(type == "string" and length > 0)) and
+      .live.session_key == .receipt.session_key
+    ' "$evidence_dir/revocable-job.json" >/dev/null
 }

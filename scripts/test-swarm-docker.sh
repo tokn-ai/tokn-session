@@ -296,11 +296,41 @@ wait_for() {
 project() {
   local container=$1
   shift
+  local -a command=(/fixture/out/tokn-swarm --json --workspace /tmp/swarm-board --state-dir /tmp/swarm-service
+    --tokn-session /fixture/out/tokn-session project --profile /tmp/swarm-profile)
+  if [[ -n ${SWARM_FIXTURE_PROJECT_TIMEOUT:-} ]]; then
+    command=(timeout "$SWARM_FIXTURE_PROJECT_TIMEOUT" "${command[@]}")
+  fi
   docker exec -i \
     "${provider_env[@]}" \
     --env "SWARM_FIXTURE_FORGE_ACTOR=${SWARM_FIXTURE_FORGE_ACTOR:-}" \
-    "$container" /fixture/out/tokn-swarm --json --workspace /tmp/swarm-board --state-dir /tmp/swarm-service \
-    --tokn-session /fixture/out/tokn-session project --profile /tmp/swarm-profile "$@"
+    "$container" "${command[@]}" "$@"
+}
+
+private_watch_event() {
+  local stream=$1 filter=$2
+  shift 2
+  jq -es "$@" "any(.[]; $filter)" "$stream" >/dev/null 2>&1
+}
+
+private_watch_denied() {
+  local label=$1 expected=$2
+  shift 2
+  if SWARM_FIXTURE_PROJECT_TIMEOUT=15 project "$@" </dev/null \
+    >"$evidence_dir/$label.jsonl" 2>"$evidence_dir/$label.log"; then
+    fail "Expected $label to be rejected."
+  fi
+  [[ ! -s "$evidence_dir/$label.jsonl" ]] || fail "The rejected watch $label emitted an event."
+  grep -Eiq -- "$expected" "$evidence_dir/$label.log"
+}
+
+private_watch_recovered() {
+  local stream=$1 checkpoint=$2 disconnected=$3 receipt=$4
+  jq -es --argjson checkpoint "$checkpoint" --arg event "$disconnected" --argjson exact "$receipt" '
+    .[$checkpoint:] | (map(.type) | index($event)) as $offset |
+    $offset != null and any(.[$offset + 1:][];
+      .type == "snapshot" and (.receipt | {request_id, session_id, session_key}) == $exact)
+  ' "$stream" >/dev/null 2>&1
 }
 
 serve() {

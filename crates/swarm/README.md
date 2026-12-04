@@ -176,14 +176,17 @@ use.
 printf '%s\n' 'Help me plan the release review.' |
   tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator start --source pi --cwd .
 tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator status
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator watch
 printf '%s\n' 'Which check should I review first?' |
   tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator send
 ```
 
 The private conversation keeps its native session and can continue while the
-project host is offline. Use the native ID from `coordinator status` to open
-its transcript with the local `tokn-session show` or Viewer. Share any selected
-findings through the project task and handoff commands.
+project host is offline. The watch follows current output and pending native
+requests, and reconnects to the same coordinator when the local daemon returns.
+Use the native ID from `coordinator status` to open the full transcript with
+the local `tokn-session show` or Viewer. Share selected findings through the
+project task and handoff commands.
 
 ### Let a coordinator use Swarm tools
 
@@ -203,10 +206,11 @@ printf '%s\n' 'Start the approved examples task and ask River to verify the resu
   tokn-swarm project --profile ~/.tokn/swarm/profiles/alex coordinator send
 ```
 
-Use `coordinator requests` to inspect pending native tool permissions and
-`coordinator answer` for the selected request. The answer uses the same JSON
-format as `project answer`. The tool service keeps its credential on the
-launching client. Grok uses its native session-scoped tool registration.
+Use `coordinator watch --json` for live request IDs or `coordinator requests`
+for a single snapshot. Send the selected response with `coordinator answer`
+using the same JSON format as `project answer`. The tool service keeps its
+credential on the launching client. Grok uses its native session-scoped tool
+registration.
 OpenCode 2.3.2 uses a dedicated managed server and a private local MCP
 connection to the same tools. It keeps the original session ID and requires
 a per-use approval for each tool call. Use the Tokn CLI daemon for this
@@ -352,10 +356,14 @@ dispatch command exits and resumes publication when the project host
 reconnects. Use `project observe JOB_ID` on the worker client if its observer
 needs to be restarted.
 
-Use `project job JOB_ID --local --json` on the launching client to inspect
-private details and native interaction IDs. That same client can use
-`project send JOB_ID --prompt ...`, `project stop JOB_ID`, or
-`project answer JOB_ID`. Answer uses the same JSON format described below.
+Use `project job JOB_ID --local --watch` on the launching client to follow the
+exact worker's private output and pending requests. Add `--json` for a stream
+of snapshots, including the interaction IDs needed by `project answer JOB_ID`.
+The watch reconnects to the local daemon and verifies project access on the
+original runner. It pauses private updates while the project host is unreachable.
+Use `project job JOB_ID --local --json` for a single snapshot.
+The same client can use `project send JOB_ID --prompt ...` and
+`project stop JOB_ID`. Answer uses the JSON format described below.
 
 Retry the same pinned dispatch to recover its original job, including after
 a handoff or a commit created by a launched worker. Without

@@ -335,8 +335,9 @@ pub async fn run_cli() -> Result<()> {
     Command::Watch(selection) => {
       let run = selection.load(&local_runs(&selection.actor)?)?;
       let binding = run.managed.context("missing managed job binding")?;
+      let mut observed = None;
       tokio::select! {
-        result = watch::watch(&binding, |update| print_watch(update, json)) => result,
+        result = watch::watch(&binding, &mut observed, |update| print_watch(update, json)) => result,
         result = tokio::signal::ctrl_c() => result.context("cannot listen for interrupt"),
       }
     }
@@ -762,7 +763,7 @@ fn print_review(snapshot: &review::Snapshot) -> Result<()> {
   Ok(())
 }
 
-fn print_watch(update: watch::WatchUpdate, json: bool) -> Result<()> {
+pub(crate) fn print_watch(update: watch::WatchUpdate, json: bool) -> Result<()> {
   if json {
     return print_json_line(&update);
   }
@@ -786,7 +787,7 @@ fn print_watch(update: watch::WatchUpdate, json: bool) -> Result<()> {
     .and_then(|live| live.is_running)
     .or_else(|| snapshot.activity.as_ref().and_then(|activity| activity.is_running));
   if let Some(running) = running {
-    print_line(format_args!("Worker  {}", if running { "running" } else { "idle" }))?;
+    print_line(format_args!("Agent  {}", if running { "running" } else { "idle" }))?;
   }
   if let Some(live) = snapshot.live.and_then(|live| live.live_output) {
     for part in live.parts {
