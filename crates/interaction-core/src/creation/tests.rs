@@ -298,17 +298,12 @@ async fn settled(manager: &CreationManager, id: &str) -> CreationSnapshot {
   .unwrap()
 }
 
-#[tokio::test]
-async fn coordinator_endpoint_is_immutable_and_recovers_with_its_native_identity() {
+fn coordinator_request(provider: Provider) -> CreationRequest {
   use crate::runtime_plan::{RuntimeConfigurationIdentity, RuntimePlan, RuntimeReuseScope, RuntimeStrategy};
-  let directory = tempfile::tempdir().unwrap();
-  let path = directory.path().join("creations.json");
-  let host = Arc::new(Host::default());
-  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
   let mut request = request();
-  request.provider = Provider::Grok;
+  request.provider = provider;
   request.runtime_plan = Some(RuntimePlan {
-    provider: Provider::Grok,
+    provider,
     configuration: RuntimeConfigurationIdentity {
       id: uuid::Uuid::new_v4().to_string(),
       revision: 1,
@@ -318,12 +313,22 @@ async fn coordinator_endpoint_is_immutable_and_recovers_with_its_native_identity
     strategy: RuntimeStrategy::SharedRuntime,
     working_directory: request.working_directory.clone(),
   });
-  let endpoint = crate::CoordinatorToolEndpoint {
+  request.coordinator_tools = Some(crate::CoordinatorToolEndpoint {
     port: 49152,
     token: "ab".repeat(32),
     certificate_der: vec![0x30, 3, 2, 1, 1],
-  };
-  request.coordinator_tools = Some(endpoint.clone());
+  });
+  request
+}
+
+#[tokio::test]
+async fn coordinator_endpoint_is_immutable_and_recovers_with_its_native_identity() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("creations.json");
+  let host = Arc::new(Host::default());
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let mut request = coordinator_request(Provider::Grok);
+  let endpoint = request.coordinator_tools.clone().unwrap();
   manager.create(request.clone()).await.unwrap();
   let saved = settled(&manager, &request.request_id).await;
   assert_eq!(saved.first_input, FirstInputState::Accepted);
@@ -337,7 +342,10 @@ async fn coordinator_endpoint_is_immutable_and_recovers_with_its_native_identity
   }
 
   let reopened = CreationManager::new(Some(path), host.clone()).unwrap();
-  let receipt = reopened.coordinator_for_native(&native_id).unwrap().unwrap();
+  let receipt = reopened
+    .coordinator_for_native(Provider::Grok, &native_id)
+    .unwrap()
+    .unwrap();
   assert_eq!(receipt.coordinator_tools, Some(endpoint.clone()));
   assert!(!format!("{receipt:?}").contains(&endpoint.token));
   reopened.create(request.clone()).await.unwrap();
@@ -357,6 +365,48 @@ async fn coordinator_endpoint_is_immutable_and_recovers_with_its_native_identity
   }
   assert_eq!(host.creates.load(Ordering::SeqCst), 1);
   assert_eq!(host.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn opencode_coordinator_recovers_its_reserved_identity_without_sending_after_lost_creation() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("creations.json");
+  let host = Arc::new(Host::default());
+  host.uncertain_create.store(true, Ordering::SeqCst);
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let request = coordinator_request(Provider::OpenCode);
+  manager.create(request.clone()).await.unwrap();
+  let saved = settled(&manager, &request.request_id).await;
+  assert_eq!(saved.phase, CreationPhase::NativeCreateUncertain);
+  assert!(saved.created.is_none());
+  assert!(saved.session_key.is_none());
+  let reserved = saved.planned_native_id.unwrap();
+  drop(manager);
+
+  let reopened = CreationManager::new(Some(path), host.clone()).unwrap();
+  assert!(
+    reopened
+      .coordinator_for_native(Provider::Grok, &reserved)
+      .unwrap()
+      .is_none()
+  );
+  let receipt = reopened
+    .coordinator_for_native(Provider::OpenCode, &reserved)
+    .unwrap()
+    .unwrap();
+  assert!(receipt.session_key.is_none());
+
+  host.history_ready.store(true, Ordering::SeqCst);
+  reopened.refresh(&request.request_id).await.unwrap();
+  reopened.create(request.clone()).await.unwrap();
+  let verified = reopened
+    .coordinator_for_native(Provider::OpenCode, &reserved)
+    .unwrap()
+    .unwrap();
+  assert_eq!(verified.coordinator_tools, request.coordinator_tools);
+  assert_eq!(verified.session_key, Some(format!("verified-{}", request.request_id)));
+  assert_eq!(host.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(host.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

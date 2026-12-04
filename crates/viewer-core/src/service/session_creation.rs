@@ -1,7 +1,7 @@
 //! Host policy and history publication for the shared creation coordinator.
 use super::*;
 use crate::rpc_profiles::RpcRuntimeMode;
-use crate::rpc_runtime::RpcRuntimeManager;
+use crate::rpc_runtime::{CoordinatorTarget, RpcRuntimeManager};
 use crate::workspace::{
   SessionCreationOptions, SessionCreationOptionsRequest, SessionCreationProvider, SessionCreationRuntime,
 };
@@ -497,9 +497,18 @@ impl CreationHost for Host {
         let request_id = request.request_id.clone();
         let endpoint = endpoint.clone();
         let base = base.clone();
+        let native_id = planned_id.map(str::to_owned);
+        let reservation = native_id.clone();
         let selection = tokio::task::spawn_blocking(move || {
           runtimes
-            .coordinator_plan(&base, &request_id, &endpoint, None)?
+            .coordinator_plan(
+              &base,
+              &request_id,
+              &endpoint,
+              CoordinatorTarget::Create {
+                planned_id: reservation.as_deref(),
+              },
+            )?
             .shared_runtime_selection()
         })
         .await
@@ -511,7 +520,7 @@ impl CreationHost for Host {
             request.provider,
             request.working_directory.clone(),
             Some(selection),
-            None,
+            native_id,
             None,
           )
           .await;
@@ -649,6 +658,7 @@ impl CreationHost for Host {
       let receipt = receipt.clone();
       let created = receipt.created.clone();
       let planned = receipt.planned_native_id.clone();
+      let scoped = receipt.coordinator_tools.is_some();
       let provider = receipt.provider;
       let cwd = receipt.working_directory.clone();
       let key = tokio::task::spawn_blocking(move || history.publish(&receipt))
@@ -664,7 +674,7 @@ impl CreationHost for Host {
         {
           return Err("The created runtime is still present, but its session binding could not be recovered. Check Agent runtimes and retry this creation.".into());
         }
-      } else if let (Some(id), Some(key)) = (planned, &key) {
+      } else if !scoped && let (Some(id), Some(key)) = (planned, &key) {
         // A lost create acknowledgement still leaves a host-planned identity.
         // Adopt only an existing exact owner after local history verification;
         // reconciliation never creates, resumes, or sends the first prompt.

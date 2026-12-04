@@ -9,6 +9,16 @@ use tokn_session_client::{AgentClient, AppendAction, AppendSessionRequest, Creat
 use tokn_session_render::{render_pretty, render_session_jsonl, render_session_list, render_session_tree};
 
 fn main() {
+  if std::env::args_os()
+    .skip(1)
+    .eq([tokn_opencode_adapter::COORDINATOR_BRIDGE_ARG])
+  {
+    if let Err(error) = tokn_opencode_adapter::run_coordinator_bridge() {
+      eprintln!("OpenCode coordinator tool bridge stopped: {error}");
+      std::process::exit(1);
+    }
+    return;
+  }
   tokn_session_daemon::run_relay_child_if_requested();
   if let Err(err) = run() {
     eprintln!("error: {err}");

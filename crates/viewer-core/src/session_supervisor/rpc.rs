@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::{ListSessionModelsResponse, ModelInputMode, SessionModelState, SessionModelStatus};
+use crate::rpc_runtime::CoordinatorTarget;
 use tokn_interaction_core::{
   Command, ErrorKind, ImageInput, InputDisposition, InteractionError, MessageInput, Operation, PendingInteraction,
   Reply,
@@ -10,22 +11,24 @@ impl SessionSupervisor {
     &self,
     target: &VerifiedSession,
   ) -> Result<Option<tokn_interaction_core::runtime_plan::RuntimePlan>, String> {
-    if target.input.provider != ViewerProvider::Grok {
-      return Ok(None);
-    }
+    let provider = match target.input.provider {
+      ViewerProvider::Grok => Provider::Grok,
+      ViewerProvider::OpenCode => Provider::OpenCode,
+      _ => return Ok(None),
+    };
     let Some(manager) = self.creations.get() else {
       return if self.creation_path.is_some() {
-        Err("The Grok Build creation catalog is unavailable".into())
+        Err("The coordinator creation catalog is unavailable".into())
       } else {
         Ok(None)
       };
     };
     let manager = manager.as_ref().map_err(Clone::clone)?;
-    let Some(receipt) = manager.coordinator_for_native(&target.input.session_id)? else {
+    let Some(receipt) = manager.coordinator_for_native(provider, &target.input.session_id)? else {
       return Ok(None);
     };
     if receipt.session_key.as_deref() != Some(&target.session_key) || receipt.working_directory != target.cwd {
-      return Err("The selected Grok Build history does not match the coordinator's creation receipt".into());
+      return Err("The selected history does not match the coordinator's creation receipt".into());
     }
     let base = receipt
       .runtime_plan
@@ -36,7 +39,12 @@ impl SessionSupervisor {
     let runtimes = self.runtimes.clone();
     let native_id = target.input.session_id.clone();
     tokio::task::spawn_blocking(move || {
-      runtimes.coordinator_plan(&base, &receipt.request_id, &endpoint, Some(&native_id))
+      runtimes.coordinator_plan(
+        &base,
+        &receipt.request_id,
+        &endpoint,
+        CoordinatorTarget::Restore { native_id: &native_id },
+      )
     })
     .await
     .map_err(|_| "Could not resolve the coordinator runtime")?
@@ -103,8 +111,8 @@ impl SessionSupervisor {
       .is_some()
     {
       return Ok(input::InputCapability {
-        message: "Send will resume the verified Grok Build coordinator with its original tool binding.".into(),
-        images_available: true,
+        message: "Send will resume the verified coordinator with its original tool binding.".into(),
+        images_available: provider == Provider::Grok,
       });
     }
     self

@@ -54,6 +54,9 @@ To exercise direct workers with Pi or OpenCode, use the same runner with
 loopback model. Two separate teammate profiles verify the read-only preview,
 stale target rejection, exact launch replay after handoff, owner-only native
 input, follow-up, Stop, and shared progress privacy.
+The OpenCode scenario also runs two private coordinators through native
+tool approvals, a shared plan, a peer exchange, and a recorded worker
+approval with a restart and exact retry.
 
 ```sh
 SWARM_PI_RUNTIME=/path/to/linux/pi-runtime \
@@ -182,9 +185,9 @@ project host is offline. Use the native ID from `coordinator status` to open
 its transcript with the local `tokn-session show` or Viewer. Share any selected
 findings through the project task and handoff commands.
 
-### Let a Grok coordinator use Swarm tools
+### Let a coordinator use Swarm tools
 
-Start a new Grok conversation with `--tools` to let it read shared project
+Start a new Grok or OpenCode conversation with `--tools` to let it read shared project
 status, add planned tasks, and send or answer peer requests. It can see recent
 artifact summaries on a task and read a shared artifact by its exact ID. The coordinator
 can launch a worker after its teammate has approved that task's exact checkout
@@ -200,11 +203,15 @@ printf '%s\n' 'Start the approved examples task and ask River to verify the resu
   tokn-swarm project --profile ~/.tokn/swarm/profiles/alex coordinator send
 ```
 
-Use `coordinator requests` to inspect pending Grok tool permissions and
+Use `coordinator requests` to inspect pending native tool permissions and
 `coordinator answer` for the selected request. The answer uses the same JSON
 format as `project answer`. The tool service keeps its credential on the
-launching client and the native Grok process receives a session-scoped tool
-registration. The peer inbox follows the same participant permissions as the
+launching client. Grok uses its native session-scoped tool registration.
+OpenCode 2.3.2 uses a dedicated managed server and a private local MCP
+connection to the same tools. It keeps the original session ID and requires
+a per-use approval for each tool call. Use the Tokn CLI daemon for this
+OpenCode scope and provide its model settings in the local OpenCode config.
+The peer inbox follows the same participant permissions as the
 human commands below. Use `coordinator revoke-worker TASK` to withdraw a
 worker approval or `coordinator revoke-tools` to close the coordinator's
 project tool access. Calls already admitted can finish.

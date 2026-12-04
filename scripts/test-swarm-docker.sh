@@ -69,6 +69,10 @@ if [[ $provider == grok ]]; then
 else
   [[ -r "$scenario_dir/direct-dispatch.sh" && -r "$scenario_dir/providers/$provider.sh" ]] ||
     fail 'The checkout is missing its Swarm provider scenario.'
+  if [[ $provider == opencode ]]; then
+    [[ -r "$scenario_dir/opencode-coordination.sh" ]] ||
+      fail 'The checkout is missing its OpenCode coordination scenario.'
+  fi
 fi
 docker image inspect "$runtime_image" >/dev/null 2>&1 ||
   fail "Runtime image is not cached. Pull $runtime_image before running acceptance."
@@ -354,5 +358,9 @@ if [[ $provider == grok ]]; then
 else
   source "$scenario_dir/providers/$provider.sh"
   source "$scenario_dir/direct-dispatch.sh"
+  if [[ $provider == opencode ]]; then
+    source "$scenario_dir/opencode-coordination.sh"
+    run_opencode_coordination
+  fi
 fi
 printf 'Swarm Docker %s acceptance passed. Evidence is in %s\n' "$provider" "$evidence_dir"

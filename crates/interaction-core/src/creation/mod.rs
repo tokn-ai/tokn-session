@@ -18,6 +18,11 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
 
+/// Providers whose private coordinator scope is stored with RPC creation.
+pub fn supports_coordinator_tools(provider: Provider) -> bool {
+  matches!(provider, Provider::Grok | Provider::OpenCode)
+}
+
 /// Live payload only: never serialized into the ownership catalog.
 #[derive(Clone, Debug)]
 pub struct CreationRequest {
@@ -220,14 +225,19 @@ impl CreationManager {
       .collect()
   }
 
-  pub fn coordinator_for_native(&self, native_id: &str) -> Result<Option<CreationSnapshot>, String> {
+  pub fn coordinator_for_native(
+    &self,
+    provider: Provider,
+    native_id: &str,
+  ) -> Result<Option<CreationSnapshot>, String> {
     let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
     let mut receipts = state.receipts.values().filter(|receipt| {
-      receipt.coordinator_tools.is_some()
-        && receipt
-          .created
-          .as_ref()
-          .is_some_and(|created| created.native.native_id == native_id)
+      receipt.provider == provider
+        && receipt.coordinator_tools.is_some()
+        && receipt.created.as_ref().map_or_else(
+          || provider == Provider::OpenCode && receipt.planned_native_id.as_deref() == Some(native_id),
+          |created| created.native.native_id == native_id,
+        )
     });
     let receipt = receipts.next().cloned();
     if receipts.next().is_some() {
@@ -771,7 +781,7 @@ fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
   }
   if let Some(endpoint) = &request.coordinator_tools {
     endpoint.validate().map_err(InteractionError::invalid)?;
-    if request.provider != Provider::Grok
+    if !supports_coordinator_tools(request.provider)
       || request.runtime.is_some()
       || request.model.is_some()
       || !request
@@ -780,7 +790,7 @@ fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
         .is_some_and(|plan| plan.ownership == crate::Ownership::Managed)
     {
       return Err(InteractionError::invalid(
-        "Coordinator tools require an automatically selected managed Grok runtime",
+        "Coordinator tools require automatic managed Grok or OpenCode creation",
       ));
     }
   }

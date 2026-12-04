@@ -106,8 +106,11 @@ impl ViewerService {
       .await
       .map_err(|_| "Could not verify session history")??;
     if tokn_interaction_core::CoordinatorToolEndpoint::is_runtime_profile_id(&request.profile_id)
-      || (provider == tokn_interaction_core::Provider::Grok
-        && self.creation_manager()?.coordinator_for_native(&native_id)?.is_some())
+      || (tokn_interaction_core::creation::supports_coordinator_tools(provider)
+        && self
+          .creation_manager()?
+          .coordinator_for_native(provider, &native_id)?
+          .is_some())
     {
       return Err("Coordinator runtimes bind only through their verified creation receipt".into());
     }
@@ -135,25 +138,22 @@ impl ViewerService {
   }
   pub(super) fn verify_opencode_control(&self, locator: &SessionLocator) -> Result<(), String> {
     use tokn_session_opencode::{OpenCodeHistoryFormat, OpenCodeSessionSource};
+    // The creation catalog also holds the scope for an explicit resume.
+    let creations = self.creation_manager().ok();
     match OpenCodeSessionSource::new(Some(locator.source_path.clone())).history_format_exact(&locator.session_id)? {
       OpenCodeHistoryFormat::V2 => Ok(()),
       OpenCodeHistoryFormat::Empty
-        if self
-          .sessions
-          .creations
-          .get()
-          .and_then(|manager| manager.as_ref().ok())
-          .is_some_and(|manager| {
-            manager.list().iter().any(|receipt| {
-              receipt.provider == tokn_interaction_core::Provider::OpenCode
-                && receipt
-                  .session_key
-                  .as_deref()
-                  .and_then(|key| decode_session_key(key).ok())
-                  .as_ref()
-                  == Some(locator)
-            })
-          }) =>
+        if creations.is_some_and(|manager| {
+          manager.list().iter().any(|receipt| {
+            receipt.provider == tokn_interaction_core::Provider::OpenCode
+              && receipt
+                .session_key
+                .as_deref()
+                .and_then(|key| decode_session_key(key).ok())
+                .as_ref()
+                == Some(locator)
+          })
+        }) =>
       {
         Ok(())
       }

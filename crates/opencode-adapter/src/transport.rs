@@ -30,6 +30,24 @@ impl Transport {
     workspace_id: Option<String>,
     credentials: Option<Credentials>,
   ) -> Result<Self, InteractionError> {
+    Self::new_inner(endpoint, directory, workspace_id, credentials, false)
+  }
+
+  pub fn new_local(
+    endpoint: &str,
+    directory: String,
+    credentials: Option<Credentials>,
+  ) -> Result<Self, InteractionError> {
+    Self::new_inner(endpoint, directory, None, credentials, true)
+  }
+
+  fn new_inner(
+    endpoint: &str,
+    directory: String,
+    workspace_id: Option<String>,
+    credentials: Option<Credentials>,
+    local_only: bool,
+  ) -> Result<Self, InteractionError> {
     let endpoint = Url::parse(endpoint).map_err(|_| InteractionError::invalid("Invalid OpenCode endpoint URL"))?;
     if !matches!(endpoint.scheme(), "http" | "https")
       || endpoint.host_str().is_none()
@@ -38,6 +56,7 @@ impl Transport {
       || endpoint.query().is_some()
       || endpoint.fragment().is_some()
       || endpoint.path() != "/"
+      || (local_only && (endpoint.scheme() != "http" || endpoint.host_str() != Some("127.0.0.1")))
     {
       return Err(InteractionError::invalid(
         "OpenCode endpoint must be an HTTP(S) server origin without embedded credentials",
@@ -47,9 +66,10 @@ impl Transport {
       return Err(InteractionError::invalid("OpenCode directory must be an absolute path"));
     }
     let builder = || {
-      Client::builder()
+      let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(5));
+      if local_only { builder.no_proxy() } else { builder }
     };
     let client = builder()
       .timeout(Duration::from_secs(20))

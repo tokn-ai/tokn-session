@@ -35,7 +35,7 @@ pub(super) enum CoordinatorCommand {
     source: String,
     #[arg(long)]
     cwd: PathBuf,
-    /// Give this Grok coordinator Swarm project tools and access to approved workers.
+    /// Give this Grok or OpenCode coordinator Swarm tools and access to approved workers.
     #[arg(long)]
     tools: bool,
   },
@@ -141,8 +141,8 @@ pub(super) async fn run(
   match command {
     CoordinatorCommand::Start { source, cwd, tools } => {
       ensure!(
-        !tools || source == "grok",
-        "Coordinator project tools currently require Grok"
+        !tools || matches!(source.as_str(), "grok" | "opencode"),
+        "Coordinator project tools require Grok or OpenCode"
       );
       let message = read_message(io::stdin().lock())?;
       let cwd = cwd
