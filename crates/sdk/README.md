@@ -319,3 +319,36 @@ the saved state at the time of the read. An in-flight write can change it.
 `extensions.apply_to(&mut profile)` and `to_inline_config()` build caller-owned
 inline configuration. Inline entries written through those methods belong to
 the underlying profile and will be visible again after clearing the overlay.
+
+For OpenCode 2.3.2, pass a `ToolPolicy` to save an exact native MCP permission
+with the server that supplies the tool. This example asks for approval on
+`documents_fetch_document`, supplied by a server named `documents` in
+`extensions.mcp_servers`.
+
+```rust,ignore
+use tokn_session_sdk::opencode::{PermissionEffect, ToolPolicy};
+
+let policy = ToolPolicy {
+  deny_native_web_search: true,
+  ..ToolPolicy::default()
+}
+.with_mcp_permission("documents", "fetch_document", PermissionEffect::Ask);
+let saved = client
+  .set_opencode_extensions_with_tool_policy(profiles.revision, &profile.profile_id, &extensions, &policy)
+  .await?;
+```
+
+Use OpenCode's normalized tool name after the server prefix. The rule matches
+that exact OpenCode action, so choose unique names across the effective tool
+catalog. OpenCode still applies its native policy precedence and any saved
+approvals. Handle a pending `Ask` through `Session::pending_interactions` and
+`Session::respond`. A rule for one action grants no permission to other
+actions on the same server. `deny_native_web_search` disables stock search,
+including explicit provider selection. Use `Extensions::deny_native_web_fetch`
+to disable stock fetch as well.
+
+Use `compare_opencode_extensions_with_tool_policy` to check the exact saved
+overlay and policy after an interrupted write. `set_opencode_extensions`
+replaces the complete overlay with an empty tool policy. For caller-owned
+profiles, `apply_to_with_tool_policy` and `to_inline_config_with_tool_policy`
+render the same rules into the base configuration.

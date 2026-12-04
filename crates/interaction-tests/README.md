@@ -115,11 +115,13 @@ private inline configuration. After discarding the write responses, a
 reconnected SDK client checks the saved overlay and revision against matching
 and changed desired configurations. The scenario verifies the connected runtime
 keeps its original configuration until restarted and the new runtime retains
-the caller-owned MCP server while using the replacement tool. It also
-checks the native webfetch denial and runs the overridden `explore` subagent
-with custom instructions and its existing per-agent permission rules. Clearing
-the extensions and restarting restores the original tool and subagent and
-removes the entries added by the extensions.
+the caller-owned MCP server. The replacement's exact native permission asks
+for one approval before fetching a loopback document. A sibling action on the
+same server stays blocked. Both stock web tools are omitted from the primary
+catalog, and attempted calls fail in the primary session and the overridden
+`explore` subagent. The child receives its custom instructions and retains its
+existing per-agent permission rules. Clearing the extensions and restarting
+restores the original MCP tool and subagent and allows native webfetch again.
 
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its

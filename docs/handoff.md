@@ -280,6 +280,11 @@ relative link and publishes versions in an ignored project directory. Revisions
 and exact comparisons fence updates. Clear switches to an empty generation so
 Grok can fall back to user definitions or the built-in. Existing and externally
 replaced project files remain under their editor's ownership.
+SDK protocol 11 adds native OpenCode MCP tool permissions and a stock search
+switch to the revisioned overlay. One exact action can request approval
+without granting access to sibling tools. The overlay keeps OpenCode's native
+permission precedence and guards stock search through the tool and explicit
+provider search paths. Clearing the overlay restores the saved base.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

@@ -7,13 +7,13 @@ use jsonc_parser::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tokn_interaction_core::{McpServer, McpTransport, validate_mcp_servers};
 
 use crate::rpc_profiles::MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES;
 
 pub(crate) const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
-const WEBFETCH_POLICY: &str = "webfetch:*";
+const MAX_MCP_TOOL_PERMISSIONS: usize = 128;
 
 /// Tools and agents to load before a managed OpenCode runtime starts.
 /// OpenCode applies its own configuration precedence and permissions.
@@ -25,6 +25,71 @@ pub struct OpenCodeExtensions {
   /// Deny the native `webfetch` tool through OpenCode permission and policy rules.
   /// Provide a separately named alternative through an MCP server.
   pub deny_native_web_fetch: bool,
+  #[serde(skip_serializing_if = "OpenCodeToolPolicy::is_empty")]
+  pub tool_policy: OpenCodeToolPolicy,
+}
+
+/// Native tool rules attached to an OpenCode overlay.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenCodeToolPolicy {
+  /// Disable the stock model tool and OpenCode's native web-search providers.
+  /// MCP search tools retain their own permissions.
+  pub deny_native_web_search: bool,
+  /// Native permission effects keyed by a server in this overlay and the
+  /// tool's normalized name. OpenCode evaluates the resulting exact action
+  /// (`server_tool`), with its own agent, session, and managed policy precedence.
+  pub mcp_permissions: BTreeMap<String, BTreeMap<String, OpenCodePermissionEffect>>,
+}
+
+impl OpenCodeToolPolicy {
+  /// Assign or replace the rule for one tool. Names are validated with the overlay.
+  pub fn with_mcp_permission(
+    mut self,
+    server: impl Into<String>,
+    tool: impl Into<String>,
+    effect: OpenCodePermissionEffect,
+  ) -> Self {
+    self
+      .mcp_permissions
+      .entry(server.into())
+      .or_default()
+      .insert(tool.into(), effect);
+    self
+  }
+
+  pub fn is_empty(&self) -> bool {
+    !self.deny_native_web_search && self.mcp_permissions.is_empty()
+  }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenCodePermissionEffect {
+  Ask,
+  Allow,
+  Deny,
+}
+
+#[derive(Default)]
+struct ToolRules {
+  permissions: Vec<Value>,
+  policies: Vec<Value>,
+}
+
+impl ToolRules {
+  fn add(&mut self, action: &str, effect: OpenCodePermissionEffect) {
+    self
+      .permissions
+      .push(json!({"action": action, "resource": "*", "effect": effect}));
+    // Agent and session rules can supersede ordinary permissions. The exact
+    // tool.use deny also covers those invocations.
+    if effect == OpenCodePermissionEffect::Deny {
+      self
+        .policies
+        .push(json!({"action": "tool.use", "resource": format!("{action}:*"), "effect": "deny"}));
+    }
+  }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -36,18 +101,27 @@ pub struct SubagentDefinition {
 
 impl OpenCodeExtensions {
   pub fn is_empty(&self) -> bool {
-    self.mcp_servers.is_empty() && self.subagents.is_empty() && !self.deny_native_web_fetch
+    self.mcp_servers.is_empty()
+      && self.subagents.is_empty()
+      && !self.deny_native_web_fetch
+      && self.tool_policy.is_empty()
   }
 
   /// Render the standalone configuration used by caller-owned environments.
   pub fn to_inline_config(&self) -> Result<String, String> {
-    self.validate()?;
+    let rules = self.tool_rules()?;
     let mut config = Map::new();
     if self.deny_native_web_fetch {
       config.insert("permission".into(), json!({"webfetch": "deny"}));
-      // Per-agent permissions can supersede global visibility rules. This
-      // policy also prevents execution when such an agent advertises webfetch.
-      config.insert("policies".into(), json!([webfetch_policy()]));
+    }
+    if self.tool_policy.deny_native_web_search {
+      config.insert("websearch".into(), Value::Bool(false));
+    }
+    if !rules.permissions.is_empty() {
+      config.insert("permissions".into(), Value::Array(rules.permissions));
+    }
+    if !rules.policies.is_empty() {
+      config.insert("policies".into(), Value::Array(rules.policies));
     }
     if !self.mcp_servers.is_empty() {
       let servers = self
@@ -79,7 +153,7 @@ impl OpenCodeExtensions {
     if self.is_empty() {
       return Ok(base.map(str::to_owned));
     }
-    self.validate()?;
+    let rules = self.tool_rules()?;
     let root = parse_document(base.unwrap_or("{}"))?;
     let document = root
       .object_value()
@@ -113,18 +187,19 @@ impl OpenCodeExtensions {
     for (name, agent) in &self.subagents {
       apply_subagent(&document, name, agent)?;
     }
-    if self.deny_native_web_fetch {
-      append_rule(
-        &document,
-        "permissions",
-        json!({"action":"webfetch", "resource":"*", "effect":"deny"}),
-      )?;
-      append_rule(&document, "policies", webfetch_policy())?;
+    if self.tool_policy.deny_native_web_search {
+      set_property(&document, "websearch", Value::Bool(false));
     }
+    append_rules(&document, "permissions", rules.permissions)?;
+    append_rules(&document, "policies", rules.policies)?;
     check_size(root.to_string()).map(Some)
   }
 
-  fn validate(&self) -> Result<(), String> {
+  pub(crate) fn validate(&self) -> Result<(), String> {
+    self.tool_rules().map(|_| ())
+  }
+
+  fn tool_rules(&self) -> Result<ToolRules, String> {
     validate_mcp_servers(&self.mcp_servers).map_err(|error| error.message)?;
     if self.subagents.len() > 32 {
       return Err("Provide at most 32 OpenCode subagent definitions".into());
@@ -132,7 +207,44 @@ impl OpenCodeExtensions {
     for (name, agent) in &self.subagents {
       validate_subagent(name, agent)?;
     }
-    Ok(())
+    let mut rules = ToolRules::default();
+    if self.deny_native_web_fetch {
+      rules.add("webfetch", OpenCodePermissionEffect::Deny);
+    }
+    if self.tool_policy.deny_native_web_search {
+      rules.add("websearch", OpenCodePermissionEffect::Deny);
+      rules
+        .policies
+        .push(json!({"action": "websearch.use", "resource": "*", "effect": "deny"}));
+    }
+    let mut actions = BTreeSet::new();
+    for (server, tools) in &self.tool_policy.mcp_permissions {
+      if !self.mcp_servers.iter().any(|configured| configured.name == *server) {
+        return Err("OpenCode tool permissions require a server in the same MCP overlay".into());
+      }
+      if tools.is_empty() {
+        return Err("Provide at least one OpenCode tool permission for each selected MCP server".into());
+      }
+      for (tool, effect) in tools {
+        if tool.is_empty()
+          || tool.len() > 128
+          || !tool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+          return Err("OpenCode tool permissions require an exact normalized MCP tool name".into());
+        }
+        let action = format!("{server}_{tool}");
+        if !actions.insert(action.to_ascii_lowercase()) {
+          return Err("OpenCode MCP tool permissions must have distinct native action names".into());
+        }
+        if actions.len() > MAX_MCP_TOOL_PERMISSIONS {
+          return Err("Provide at most 128 OpenCode MCP tool permissions".into());
+        }
+        rules.add(&action, *effect);
+      }
+    }
+    Ok(rules)
   }
 }
 
@@ -184,12 +296,17 @@ fn set_property(object: &CstObject, key: &str, value: Value) {
   }
 }
 
-fn append_rule(object: &CstObject, key: &str, rule: Value) -> Result<(), String> {
-  let rules = property(object, key)
+fn append_rules(object: &CstObject, key: &str, rules: Vec<Value>) -> Result<(), String> {
+  if rules.is_empty() {
+    return Ok(());
+  }
+  let existing = property(object, key)
     .unwrap_or_else(|| object.append(key, CstInputValue::Array(Vec::new())))
     .array_value()
     .ok_or_else(|| format!("Inline OpenCode {key} setting must be an array"))?;
-  rules.append(to_cst_value(rule));
+  for rule in rules {
+    existing.append(to_cst_value(rule));
+  }
   Ok(())
 }
 
@@ -319,10 +436,6 @@ fn to_cst_value(value: Value) -> CstInputValue {
   }
 }
 
-fn webfetch_policy() -> Value {
-  json!({"action":"tool.use", "resource": WEBFETCH_POLICY, "effect":"deny"})
-}
-
 fn open_code_server(transport: &McpTransport) -> Result<Value, String> {
   Ok(match transport {
     McpTransport::Stdio { command, args, env } => {
@@ -377,6 +490,7 @@ mod tests {
           prompt: "Use the documents collection.".into(),
         },
       )]),
+      ..Default::default()
     };
     let document: Value = serde_json::from_str(&extensions.to_inline_config().unwrap()).unwrap();
     assert_eq!(document["mcp"]["documents"]["type"], "remote");
@@ -411,6 +525,7 @@ mod tests {
         },
       )]),
       deny_native_web_fetch: true,
+      ..Default::default()
     };
     let composed = extensions.compose(Some(base)).unwrap().unwrap();
     assert!(composed.contains(r#""permission": {"webfetch":"allow", "*":"deny"}"#));
@@ -433,6 +548,99 @@ mod tests {
       OpenCodeExtensions::default().compose(Some(base)).unwrap().as_deref(),
       Some(base)
     );
+  }
+
+  #[test]
+  fn older_overlays_round_trip_without_an_empty_tool_policy() {
+    let saved = json!({"mcp_servers": [], "subagents": {}, "deny_native_web_fetch": true});
+    let extensions: OpenCodeExtensions = serde_json::from_value(saved.clone()).unwrap();
+    assert!(extensions.tool_policy.is_empty());
+    assert_eq!(serde_json::to_value(extensions).unwrap(), saved);
+  }
+
+  #[test]
+  fn appends_exact_tool_permissions_and_native_search_guards_to_jsonc() {
+    let base = r#"{
+      // Retain the caller's legacy and ordered settings.
+      "permission": {"docs_*":"deny", "*":"ask"},
+      "permissions": [{"action":"docs_lookup", "resource":"*", "effect":"deny"}],
+      "policies": [{"action":"provider.use", "resource":"example", "effect":"deny"}],
+      "websearch": {"provider":"exa"},
+      "mcp": {"servers": {"docs": {"type":"remote", "url":"https://example.org/old"}}},
+    }"#;
+    let extensions = OpenCodeExtensions {
+      mcp_servers: vec![McpServer::http("docs", "https://example.org/new")],
+      tool_policy: OpenCodeToolPolicy {
+        deny_native_web_search: true,
+        ..Default::default()
+      }
+      .with_mcp_permission("docs", "lookup", OpenCodePermissionEffect::Allow)
+      .with_mcp_permission("docs", "lookup_private", OpenCodePermissionEffect::Deny)
+      .with_mcp_permission("docs", "lookup_sensitive", OpenCodePermissionEffect::Ask),
+      ..Default::default()
+    };
+    let composed = extensions.compose(Some(base)).unwrap().unwrap();
+    assert!(composed.contains("// Retain the caller's legacy and ordered settings."));
+    assert!(composed.contains(r#""permission": {"docs_*":"deny", "*":"ask"}"#));
+    assert!(composed.contains(r#""websearch": false"#));
+    let root = parse_document(&composed).unwrap().object_value().unwrap();
+    let permissions: Value = serde_json::from_str(&root.array_value("permissions").unwrap().to_string()).unwrap();
+    let policies: Value = serde_json::from_str(&root.array_value("policies").unwrap().to_string()).unwrap();
+    assert_eq!(
+      permissions,
+      json!([
+        {"action":"docs_lookup", "resource":"*", "effect":"deny"},
+        {"action":"websearch", "resource":"*", "effect":"deny"},
+        {"action":"docs_lookup", "resource":"*", "effect":"allow"},
+        {"action":"docs_lookup_private", "resource":"*", "effect":"deny"},
+        {"action":"docs_lookup_sensitive", "resource":"*", "effect":"ask"},
+      ])
+    );
+    assert_eq!(
+      policies,
+      json!([
+        {"action":"provider.use", "resource":"example", "effect":"deny"},
+        {"action":"tool.use", "resource":"websearch:*", "effect":"deny"},
+        {"action":"websearch.use", "resource":"*", "effect":"deny"},
+        {"action":"tool.use", "resource":"docs_lookup_private:*", "effect":"deny"},
+      ])
+    );
+
+    let inline: Value = serde_json::from_str(&extensions.to_inline_config().unwrap()).unwrap();
+    assert_eq!(
+      inline["permissions"].as_array().unwrap(),
+      &permissions.as_array().unwrap()[1..]
+    );
+    assert_eq!(
+      inline["policies"].as_array().unwrap(),
+      &policies.as_array().unwrap()[1..]
+    );
+    assert_eq!(inline["websearch"], false);
+  }
+
+  #[test]
+  fn rejects_permissions_for_other_servers_patterns_and_ambiguous_native_actions() {
+    let mut extensions = OpenCodeExtensions {
+      mcp_servers: vec![
+        McpServer::http("docs", "https://example.org/a"),
+        McpServer::http("docs_lookup", "https://example.org/b"),
+      ],
+      ..Default::default()
+    };
+    extensions.tool_policy =
+      OpenCodeToolPolicy::default().with_mcp_permission("external", "lookup", OpenCodePermissionEffect::Allow);
+    assert!(extensions.validate().unwrap_err().contains("same MCP overlay"));
+
+    for tool in ["*", "lookup?private", "lookup.private", ""] {
+      extensions.tool_policy =
+        OpenCodeToolPolicy::default().with_mcp_permission("docs", tool, OpenCodePermissionEffect::Allow);
+      assert!(extensions.validate().unwrap_err().contains("exact normalized"));
+    }
+
+    extensions.tool_policy = OpenCodeToolPolicy::default()
+      .with_mcp_permission("docs", "lookup_private", OpenCodePermissionEffect::Deny)
+      .with_mcp_permission("docs_lookup", "private", OpenCodePermissionEffect::Allow);
+    assert!(extensions.validate().unwrap_err().contains("distinct native action"));
   }
 
   fn subagent_overlay(names: &[&str]) -> OpenCodeExtensions {

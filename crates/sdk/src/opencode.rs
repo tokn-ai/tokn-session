@@ -6,7 +6,9 @@ use tokn_viewer_core::{
   rpc_profiles::{RpcCompareOpenCodeExtensionsRequest, RpcSetOpenCodeExtensionsRequest},
 };
 
-pub use tokn_viewer_core::opencode_extensions::SubagentDefinition;
+pub use tokn_viewer_core::opencode_extensions::{
+  OpenCodePermissionEffect as PermissionEffect, OpenCodeToolPolicy as ToolPolicy, SubagentDefinition,
+};
 pub use tokn_viewer_core::rpc_profiles::RpcOpenCodeExtensionsMatch as OpenCodeExtensionsMatch;
 
 const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
@@ -26,6 +28,11 @@ impl Extensions {
   /// Configure a caller-owned environment before saving a profile. Use
   /// `Client::set_opencode_extensions` for daemon-managed updates.
   pub fn apply_to(&self, profile: &mut RuntimeProfileInput) -> Result<(), Error> {
+    self.apply_to_with_tool_policy(profile, &ToolPolicy::default())
+  }
+
+  /// Configure a caller-owned environment with these extensions and tool rules.
+  pub fn apply_to_with_tool_policy(&self, profile: &mut RuntimeProfileInput, policy: &ToolPolicy) -> Result<(), Error> {
     if profile.provider != Provider::OpenCode || profile.mode != RuntimeMode::Managed {
       return Err(Error::InvalidRequest(
         "OpenCode extensions require a managed OpenCode runtime profile".into(),
@@ -45,7 +52,7 @@ impl Extensions {
         "This profile already has inline OpenCode configuration. Use Client::set_opencode_extensions.".into(),
       ));
     }
-    let content = self.to_inline_config()?;
+    let content = self.to_inline_config_with_tool_policy(policy)?;
     profile
       .environment
       .get_or_insert_with(BTreeMap::new)
@@ -56,14 +63,23 @@ impl Extensions {
   /// Render an inline OpenCode configuration for applications composing
   /// their own runtime profile. It can contain connection credentials.
   pub fn to_inline_config(&self) -> Result<String, Error> {
-    self.to_overlay().to_inline_config().map_err(Error::InvalidRequest)
+    self.to_inline_config_with_tool_policy(&ToolPolicy::default())
   }
 
-  fn to_overlay(&self) -> OpenCodeExtensions {
+  /// Render caller-owned OpenCode configuration with explicit tool permissions.
+  pub fn to_inline_config_with_tool_policy(&self, policy: &ToolPolicy) -> Result<String, Error> {
+    self
+      .to_overlay(policy)
+      .to_inline_config()
+      .map_err(Error::InvalidRequest)
+  }
+
+  fn to_overlay(&self, policy: &ToolPolicy) -> OpenCodeExtensions {
     OpenCodeExtensions {
       mcp_servers: self.mcp_servers.clone(),
       subagents: self.subagents.clone(),
       deny_native_web_fetch: self.deny_native_web_fetch,
+      tool_policy: policy.clone(),
     }
   }
 }
@@ -80,12 +96,26 @@ impl Client {
     extensions: &Extensions,
   ) -> Result<RuntimeProfiles, Error> {
     self
+      .set_opencode_extensions_with_tool_policy(expected_revision, profile_id, extensions, &ToolPolicy::default())
+      .await
+  }
+
+  /// Replace the saved overlay and its native tool permissions in one revision.
+  /// The profile's settings apply together the next time its runtime starts.
+  pub async fn set_opencode_extensions_with_tool_policy(
+    &self,
+    expected_revision: u64,
+    profile_id: &str,
+    extensions: &Extensions,
+    policy: &ToolPolicy,
+  ) -> Result<RuntimeProfiles, Error> {
+    self
       .request(
         "set_opencode_runtime_extensions",
         RpcSetOpenCodeExtensionsRequest {
           expected_revision,
           profile_id: profile_id.into(),
-          extensions: extensions.to_overlay(),
+          extensions: extensions.to_overlay(policy),
         },
       )
       .await
@@ -99,12 +129,24 @@ impl Client {
     profile_id: &str,
     extensions: &Extensions,
   ) -> Result<OpenCodeExtensionsMatch, Error> {
+    self
+      .compare_opencode_extensions_with_tool_policy(profile_id, extensions, &ToolPolicy::default())
+      .await
+  }
+
+  /// Compare the complete saved overlay, including its exact tool permissions.
+  pub async fn compare_opencode_extensions_with_tool_policy(
+    &self,
+    profile_id: &str,
+    extensions: &Extensions,
+    policy: &ToolPolicy,
+  ) -> Result<OpenCodeExtensionsMatch, Error> {
     let observed: OpenCodeExtensionsMatch = self
       .request(
         "compare_opencode_runtime_extensions",
         RpcCompareOpenCodeExtensionsRequest {
           profile_id: profile_id.into(),
-          extensions: extensions.to_overlay(),
+          extensions: extensions.to_overlay(policy),
         },
       )
       .await?;

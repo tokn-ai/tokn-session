@@ -571,6 +571,7 @@ impl RpcProfileStore {
     &self,
     request: RpcCompareOpenCodeExtensionsRequest,
   ) -> Result<RpcOpenCodeExtensionsMatch, String> {
+    request.extensions.validate()?;
     let stored = self.read()?;
     let profile = stored
       .profiles
@@ -1213,6 +1214,7 @@ mod tests {
 
   #[test]
   fn opencode_comparison_reads_exact_saved_state_without_rewriting_the_store() {
+    use crate::opencode_extensions::{OpenCodePermissionEffect, OpenCodeToolPolicy};
     use tokn_interaction_core::McpTransport;
 
     let directory = tempfile::tempdir().unwrap();
@@ -1227,7 +1229,12 @@ mod tests {
     ]));
     let initial = save(&store, input);
     let id = initial.profiles[0].profile_id.clone();
-    let desired = opencode_extension("example");
+    let mut desired = opencode_extension("example");
+    desired.tool_policy = OpenCodeToolPolicy {
+      deny_native_web_search: true,
+      ..OpenCodeToolPolicy::default()
+    }
+    .with_mcp_permission("example", "fetch_document", OpenCodePermissionEffect::Ask);
     let empty = OpenCodeExtensions::default();
     let compare = |extensions: &OpenCodeExtensions| {
       let before = std::fs::read(&file).unwrap();
@@ -1244,6 +1251,30 @@ mod tests {
     assert!(compare(&empty).matches_current);
     assert!(!compare(&desired).matches_current);
 
+    let invalid = OpenCodeExtensions {
+      tool_policy: OpenCodeToolPolicy::default().with_mcp_permission("example", "*", OpenCodePermissionEffect::Allow),
+      ..desired.clone()
+    };
+    let before = std::fs::read(&file).unwrap();
+    assert!(
+      store
+        .set_opencode_extensions(RpcSetOpenCodeExtensionsRequest {
+          expected_revision: initial.revision,
+          profile_id: id.clone(),
+          extensions: invalid.clone(),
+        })
+        .is_err()
+    );
+    assert!(
+      store
+        .compare_opencode_extensions(RpcCompareOpenCodeExtensionsRequest {
+          profile_id: id.clone(),
+          extensions: invalid,
+        })
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
     let write = RpcSetOpenCodeExtensionsRequest {
       expected_revision: initial.revision,
       profile_id: id.clone(),
@@ -1257,6 +1288,13 @@ mod tests {
       json!({"profile_id": id, "revision": initial.revision + 1, "matches_current": true})
     );
     assert!(!compare(&empty).matches_current);
+    assert!(!compare(&opencode_extension("example")).matches_current);
+    let mut other_policy = desired.clone();
+    other_policy.tool_policy =
+      other_policy
+        .tool_policy
+        .with_mcp_permission("example", "fetch_document", OpenCodePermissionEffect::Allow);
+    assert!(!compare(&other_policy).matches_current);
     assert!(store.set_opencode_extensions(write).is_err());
 
     let writer = RpcProfileStore::new(Some(file.clone())).unwrap();

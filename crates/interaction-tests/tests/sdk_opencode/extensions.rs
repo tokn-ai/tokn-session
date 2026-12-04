@@ -9,15 +9,15 @@ use axum::{
 };
 use serde_json::Value;
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
   },
 };
 use tokn_session_sdk::{
   AgentRuntime, McpServer, Project, RuntimeMode, RuntimeProfileInput,
-  opencode::{Extensions, SubagentDefinition},
+  opencode::{Extensions, PermissionEffect, SubagentDefinition, ToolPolicy},
 };
 
 const SUBAGENT_DESCRIPTION: &str = "SDK-specific explore agent for the isolated document";
@@ -25,13 +25,22 @@ const SUBAGENT_PROMPT: &str = "When exploring, use the SDK fixture's custom inst
 const SUBAGENT_TASK: &str = "Reply with the local fixture result.";
 const SUBAGENT_REPLY: &str = "Isolated explore subagent completed.";
 const DOCUMENT: &str = "The SDK replacement fetched this fixture document.";
+const STOCK_DOCUMENT: &str = "The restored OpenCode webfetch reached this fixture document.";
 const MCP_TOOL: &str = "sdk_fetch_fetch_document";
+const BASE_MCP_TOOL: &str = "sdk_fetch_fetch_original_document";
+const SIBLING_TOOL: &str = "sdk_fetch_preview_document";
 const CALLER_TOKEN: &str = "sdk-local-caller-token";
 const BASE_DESCRIPTION: &str = "Private profile's original explore agent";
 const TEMPORARY_DESCRIPTION: &str = "Temporary SDK-only audit agent";
 const BASE_PROMPT: &str = "Read the document with the saved profile's original MCP tool.";
 const LIVE_PROMPT: &str = "Inspect tools while the original runtime remains connected.";
 const RESTORED_PROMPT: &str = "Read the document with the restored profile's original MCP tool.";
+const OVERLAY_PROMPT: &str = "Start by reading the known document with the SDK replacement.";
+const SIBLING_PROMPT: &str = "Attempt the ungranted action from the replacement MCP server.";
+const WEBFETCH_PROMPT: &str = "Attempt the stock webfetch tool in the primary fixture.";
+const WEBSEARCH_PROMPT: &str = "Attempt the stock websearch tool in the primary fixture.";
+const CHILD_PROMPT: &str = "Start the configured explore subagent.";
+const RESTORED_FETCH_PROMPT: &str = "Read the loopback document with the restored stock webfetch.";
 
 #[tokio::test]
 #[ignore = "run the isolated native provider with scripts/test-sdk-docker.sh"]
@@ -43,63 +52,20 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   std::fs::create_dir(&project_dir)?;
 
   let document = DocumentFixture::start().await?;
-  let document_url = document.state.url.clone();
-  let stock_url = document.stock_url.clone();
-  let attempts = Arc::new(AtomicUsize::new(0));
-  let script_attempts = attempts.clone();
-  let model = ModelServer::start_with_request_override(
-    vec![
-      ModelStep::text("SDK extension fixture"),
-      ModelStep::text("Ready for the configured tool."),
-      ModelStep::tool_call(MCP_TOOL, json!({"url": document.state.url})),
-      ModelStep::text("Custom fetch complete."),
-      ModelStep::tool_call(
-        "subagent",
-        json!({"agent": "explore", "description": "Check the fixture", "prompt": SUBAGENT_TASK}),
-      ),
-      ModelStep::text("The fixture subagent started."),
-    ],
-    move |request| {
-      if has_message(request, "user", LIVE_PROMPT) {
-        Some(ModelStep::text("The original profile is still active."))
-      } else if [BASE_PROMPT, RESTORED_PROMPT]
-        .iter()
-        .any(|prompt| has_message(request, "user", prompt))
-      {
-        if advertises_tool(request, MCP_TOOL) && !has_message(request, "tool", DOCUMENT) {
-          Some(ModelStep::tool_call(MCP_TOOL, json!({"url": document_url})))
-        } else {
-          Some(ModelStep::text("The saved profile's MCP tool is available."))
-        }
-      } else if is_subagent_request(request) {
-        if script_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-          Some(ModelStep::tool_call(
-            "webfetch",
-            json!({"url": stock_url, "format": "text"}),
-          ))
-        } else {
-          Some(ModelStep::text(SUBAGENT_REPLY))
-        }
-      } else if has_message(request, "user", SUBAGENT_REPLY) {
-        Some(ModelStep::text("The parent received its child result."))
-      } else {
-        None
-      }
-    },
-  )
-  .await?;
-  // The base configuration allows webfetch globally and for explore. The
-  // profile must deny both while preserving the unrelated MCP policy.
+  let model = fixture_model(&document).await?;
+  // The prior configuration allows both native web tools globally and for
+  // explore. Only the original MCP action is allowed before the SDK overlay.
   configure(
     &root,
     &model,
-    json!({"*": "deny", "sdk_fetch_*": "allow", "sdk_temporary_*": "allow", "caller_*": "allow",
-      "subagent": "allow", "task": "allow", "webfetch": "allow"}),
+    json!({"*": "deny", (BASE_MCP_TOOL): "allow", "sdk_temporary_*": "allow", "caller_*": "allow",
+      "subagent": "allow", "task": "allow", "webfetch": "allow", "websearch": "allow"}),
   )?;
   let config_path = root.join("opencode.json");
   let mut base: Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
   base["agent"] = json!({"explore": {
-    "mode": "subagent", "description": "Prior explore", "permission": {"webfetch": "allow"}
+    "mode": "subagent", "description": "Prior explore",
+    "permission": {"webfetch": "allow", "websearch": "allow"}
   }});
   base["mcp"] = json!({
     "sdk_fetch": {"type": "remote", "enabled": true, "url": document.mcp_url("unused")},
@@ -170,25 +136,33 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
       ),
     ]),
   };
+  let policy = ToolPolicy {
+    deny_native_web_search: true,
+    mcp_permissions: BTreeMap::from([(
+      "sdk_fetch".into(),
+      BTreeMap::from([("fetch_document".into(), PermissionEffect::Ask)]),
+    )]),
+  };
   let empty = Extensions::default();
+  let empty_policy = ToolPolicy::default();
   assert_eq!(
-    check_saved_overlay(&client, profile_id, &empty, true).await?,
+    check_saved_overlay(&client, profile_id, &empty, &empty_policy, true).await?,
     saved.revision
   );
   assert_eq!(
-    check_saved_overlay(&client, profile_id, &extensions, false).await?,
+    check_saved_overlay(&client, profile_id, &extensions, &policy, false).await?,
     saved.revision
   );
   assert!(
     client
-      .set_opencode_extensions(revision, profile_id, &extensions)
+      .set_opencode_extensions_with_tool_policy(revision, profile_id, &extensions, &policy)
       .await
       .is_err()
   );
   // Discard the write response and recover the persisted intent from a new SDK client.
   drop(
     client
-      .set_opencode_extensions(saved.revision, profile_id, &extensions)
+      .set_opencode_extensions_with_tool_policy(saved.revision, profile_id, &extensions, &policy)
       .await?,
   );
   drop(original_session);
@@ -196,7 +170,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   let client = Client::connect()
     .await?
     .ok_or("OpenCode profile daemon did not survive reconnect")?;
-  let updated_revision = check_saved_overlay(&client, profile_id, &extensions, true).await?;
+  let updated_revision = check_saved_overlay(&client, profile_id, &extensions, &policy, true).await?;
   assert_eq!(updated_revision, saved.revision + 1);
   let changed = Extensions {
     mcp_servers: extensions.mcp_servers.clone(),
@@ -204,7 +178,11 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     deny_native_web_fetch: false,
   };
   assert_eq!(
-    check_saved_overlay(&client, profile_id, &changed, false).await?,
+    check_saved_overlay(&client, profile_id, &changed, &policy, false).await?,
+    updated_revision
+  );
+  assert_eq!(
+    check_saved_overlay(&client, profile_id, &extensions, &empty_policy, false).await?,
     updated_revision
   );
   let updated = client.runtime_profiles().await?;
@@ -245,7 +223,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     .await?;
   assert_ne!(original.instance_id, updated_runtime.instance_id);
   let request_count = model.requests().len();
-  let session = launch_session(&client, &project, &updated_runtime, "Start with the SDK extensions.").await?;
+  let session = launch_session(&client, &project, &updated_runtime, OVERLAY_PROMPT).await?;
   exercise_overlay(&session, &model, &document, request_count).await?;
   assert_eq!(
     session.control_status().await?.instance_id.as_deref(),
@@ -259,7 +237,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
 
   drop(
     client
-      .set_opencode_extensions(updated.revision, profile_id, &empty)
+      .set_opencode_extensions_with_tool_policy(updated.revision, profile_id, &empty, &empty_policy)
       .await?,
   );
   drop(session);
@@ -267,10 +245,10 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   let client = Client::connect()
     .await?
     .ok_or("OpenCode profile daemon did not survive clearing the overlay")?;
-  let cleared_revision = check_saved_overlay(&client, profile_id, &empty, true).await?;
+  let cleared_revision = check_saved_overlay(&client, profile_id, &empty, &empty_policy, true).await?;
   assert_eq!(cleared_revision, updated.revision + 1);
   assert_eq!(
-    check_saved_overlay(&client, profile_id, &extensions, false).await?,
+    check_saved_overlay(&client, profile_id, &extensions, &policy, false).await?,
     cleared_revision
   );
   let cleared = client.runtime_profiles().await?;
@@ -289,6 +267,12 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   let request_count = model.requests().len();
   let restored_session = launch_session(&client, &project, &restored, RESTORED_PROMPT).await?;
   check_original_config(&restored_session, &model, RESTORED_PROMPT, request_count, true).await?;
+  let result = probe_tool(&restored_session, &model, RESTORED_FETCH_PROMPT, "webfetch").await?;
+  assert!(
+    result.contains(STOCK_DOCUMENT),
+    "Restored webfetch did not return the local document: {result}"
+  );
+  assert_eq!(document.state.stock_reads.load(Ordering::SeqCst), 1);
   assert_eq!(
     restored_session.control_status().await?.instance_id.as_deref(),
     Some(restored.instance_id.as_str())
@@ -314,9 +298,12 @@ async fn check_saved_overlay(
   client: &Client,
   profile_id: &str,
   desired: &Extensions,
+  policy: &ToolPolicy,
   expected_match: bool,
 ) -> TestResult<u64> {
-  let observed = client.compare_opencode_extensions(profile_id, desired).await?;
+  let observed = client
+    .compare_opencode_extensions_with_tool_policy(profile_id, desired, policy)
+    .await?;
   assert_eq!(observed.profile_id, profile_id);
   assert_eq!(observed.matches_current, expected_match);
   Ok(observed.revision)
@@ -326,7 +313,7 @@ fn original_inline_config(document: &DocumentFixture) -> String {
   let config = json!({
     "agent": {"explore": {
       "mode": "subagent", "description": BASE_DESCRIPTION,
-      "permission": {"caller_*": "deny"}
+      "permission": {"caller_*": "deny", "webfetch": "allow", "websearch": "allow"}
     }},
     "mcp": {
       "sdk_fetch": {"type": "remote", "enabled": true, "url": document.mcp_url("base")},
@@ -339,6 +326,54 @@ fn original_inline_config(document: &DocumentFixture) -> String {
     "{{\n// Configuration supplied privately by the app.\n{},\n}}",
     &config[1..config.len() - 1]
   )
+}
+
+async fn fixture_model(document: &DocumentFixture) -> TestResult<ModelServer> {
+  let document_url = document.state.url.clone();
+  let stock_url = document.stock_url.clone();
+  let called = Mutex::new(BTreeSet::new());
+  let child_steps = AtomicUsize::new(0);
+  ModelServer::start_with_request_override(Vec::new(), move |request| {
+    let fetch = || json!({"url": stock_url, "format": "text"});
+    let search = || json!({"query": "synthetic local OpenCode permission fixture"});
+    if has_message(
+      request,
+      "system",
+      "You name conversations so the user can find them later",
+    ) {
+      return Some(ModelStep::text("SDK extension fixture"));
+    }
+    if is_subagent_request(request) {
+      return Some(match child_steps.fetch_add(1, Ordering::SeqCst) {
+        0 => ModelStep::tool_call("webfetch", fetch()),
+        1 => ModelStep::tool_call("websearch", search()),
+        _ => ModelStep::text(SUBAGENT_REPLY),
+      });
+    }
+    let call = [
+      (BASE_PROMPT, BASE_MCP_TOOL),
+      (RESTORED_PROMPT, BASE_MCP_TOOL),
+      (OVERLAY_PROMPT, MCP_TOOL),
+      (SIBLING_PROMPT, SIBLING_TOOL),
+      (WEBFETCH_PROMPT, "webfetch"),
+      (WEBSEARCH_PROMPT, "websearch"),
+      (RESTORED_FETCH_PROMPT, "webfetch"),
+      (CHILD_PROMPT, "subagent"),
+    ]
+    .into_iter()
+    .find(|(prompt, _)| has_current_prompt(request, prompt) && called.lock().unwrap().insert(*prompt));
+    if let Some((_, tool)) = call {
+      let arguments = match tool {
+        "webfetch" => fetch(),
+        "websearch" => search(),
+        "subagent" => json!({"agent": "explore", "description": "Check the fixture", "prompt": SUBAGENT_TASK}),
+        _ => json!({"url": document_url}),
+      };
+      return Some(ModelStep::tool_call(tool, arguments));
+    }
+    Some(ModelStep::text("Local OpenCode extension fixture response."))
+  })
+  .await
 }
 
 async fn launch_session(
@@ -367,40 +402,40 @@ async fn check_original_config(
   request_count: usize,
   fetch_document: bool,
 ) -> TestResult {
-  let expected_count = request_count + if fetch_document { 2 } else { 1 };
-  if let Err(error) = model
-    .wait_for_requests_with_timeout(expected_count, Duration::from_secs(60))
-    .await
-  {
-    return Err(
-      format!(
-        "{error}. Managed OpenCode profile at {prompt:?}: {:?}",
-        session.snapshot().await
-      )
-      .into(),
-    );
-  }
-  let requests = model.requests();
-  let request = requests[request_count..]
-    .iter()
-    .find(|request| has_message(request, "user", prompt) && request["tools"].is_array())
-    .ok_or("OpenCode sent no tool inventory for the original profile")?;
-  assert!(advertises_tool(request, MCP_TOOL));
+  let request = wait_for_fixture_request(model, request_count, |request| {
+    has_current_prompt(request, prompt) && request["tools"].is_array()
+  })
+  .await;
+  let request = match request {
+    Ok(request) => request,
+    Err(error) => {
+      return Err(
+        format!(
+          "{error}. Managed OpenCode profile at {prompt:?}: {:?}",
+          session.snapshot().await
+        )
+        .into(),
+      );
+    }
+  };
+  assert!(advertises_tool(&request, BASE_MCP_TOOL));
+  assert!(!advertises_tool(&request, MCP_TOOL));
+  assert!(!advertises_tool(&request, SIBLING_TOOL));
   assert!(
-    advertises_tool(request, "caller_fetch_document"),
+    advertises_tool(&request, "caller_fetch_document"),
     "the caller-owned private MCP header was lost"
   );
-  assert!(!advertises_tool(request, "sdk_temporary_fetch_document"));
-  assert!(advertises_subagent(request, BASE_DESCRIPTION));
-  assert!(!advertises_subagent(request, SUBAGENT_DESCRIPTION));
-  assert!(!advertises_subagent(request, TEMPORARY_DESCRIPTION));
+  assert!(!advertises_tool(&request, "sdk_temporary_fetch_document"));
+  assert!(advertises_tool(&request, "webfetch"));
+  assert!(advertises_tool(&request, "websearch"));
+  assert!(advertises_subagent(&request, BASE_DESCRIPTION));
+  assert!(!advertises_subagent(&request, SUBAGENT_DESCRIPTION));
+  assert!(!advertises_subagent(&request, TEMPORARY_DESCRIPTION));
   if fetch_document {
-    model.wait_for_requests(expected_count + 1).await?;
-    assert!(
-      model.requests()[request_count..]
-        .iter()
-        .any(|request| has_message(request, "tool", DOCUMENT))
-    );
+    wait_for_fixture_request(model, request_count, |request| {
+      has_current_prompt(request, prompt) && has_message(request, "tool", DOCUMENT)
+    })
+    .await?;
   }
   wait_ready(session).await?;
   Ok(())
@@ -412,102 +447,129 @@ async fn exercise_overlay(
   document: &DocumentFixture,
   offset: usize,
 ) -> TestResult {
-  if let Err(error) = model
-    .wait_for_requests_with_timeout(offset + 2, Duration::from_secs(60))
-    .await
-  {
-    return Err(
-      format!(
-        "{error}. Managed OpenCode extension startup: {:?}",
-        session.snapshot().await
-      )
-      .into(),
-    );
-  }
-  wait_ready(session).await?;
-
-  assert_admitted(
-    session
-      .send(&Message::new(Uuid::new_v4(), "Read the known local fixture document."))
-      .await?
-      .status,
-  );
-  model.wait_for_requests(offset + 3).await?;
-  let requests = model.requests();
-  let request = &requests[offset + 2];
+  let request = wait_for_fixture_request(model, offset, |request| {
+    has_current_prompt(request, OVERLAY_PROMPT) && request["tools"].is_array()
+  })
+  .await;
+  let request = match request {
+    Ok(request) => request,
+    Err(error) => {
+      return Err(
+        format!(
+          "{error}. Managed OpenCode extension startup: {:?}",
+          session.snapshot().await
+        )
+        .into(),
+      );
+    }
+  };
   assert!(
-    advertises_tool(request, MCP_TOOL),
+    advertises_tool(&request, MCP_TOOL),
     "OpenCode did not advertise the replacement MCP tool"
   );
+  assert!(!advertises_tool(&request, BASE_MCP_TOOL));
+  assert!(!advertises_tool(&request, SIBLING_TOOL));
   assert!(
-    advertises_tool(request, "caller_fetch_document"),
+    advertises_tool(&request, "caller_fetch_document"),
     "the caller-owned private MCP header was lost"
   );
-  assert!(advertises_tool(request, "sdk_temporary_fetch_document"));
+  assert!(advertises_tool(&request, "sdk_temporary_fetch_document"));
+  for tool in ["webfetch", "websearch"] {
+    assert!(!advertises_tool(&request, tool), "OpenCode advertised stock {tool}");
+  }
   assert!(
-    !advertises_tool(request, "webfetch"),
-    "OpenCode still advertised the denied stock webfetch tool"
-  );
-  assert!(
-    advertises_subagent(request, SUBAGENT_DESCRIPTION),
+    advertises_subagent(&request, SUBAGENT_DESCRIPTION),
     "OpenCode did not advertise the overridden explore subagent"
   );
-  assert!(!advertises_subagent(request, BASE_DESCRIPTION));
-  assert!(advertises_subagent(request, TEMPORARY_DESCRIPTION));
-  model.wait_for_requests(offset + 4).await?;
-  wait_ready(session).await?;
-  let requests = model.requests();
-  assert!(
-    has_message(&requests[offset + 3], "tool", DOCUMENT),
-    "OpenCode did not return the fetched document to its model"
+  assert!(!advertises_subagent(&request, BASE_DESCRIPTION));
+  assert!(advertises_subagent(&request, TEMPORARY_DESCRIPTION));
+
+  let pending = wait_for_interaction(session, InteractionKind::Permission).await?;
+  let request = native(&pending);
+  assert_eq!(request.title, MCP_TOOL);
+  assert!(!request.response_pending);
+  let details: Value = serde_json::from_str(
+    request
+      .details
+      .as_deref()
+      .ok_or("Missing native MCP permission preview")?,
+  )?;
+  assert_eq!(details["action"], MCP_TOOL);
+  assert_eq!(details["resources"], json!(["*"]));
+  assert_eq!(request.permission_decisions.len(), 2);
+  assert!(request.permission_decisions.contains(&PermissionDecision::AllowOnce));
+  assert!(request.permission_decisions.contains(&PermissionDecision::Deny));
+  assert_eq!(document.activity("overlay").calls(), 0);
+  assert_eq!(
+    document.state.reads.load(Ordering::SeqCst),
+    1,
+    "The MCP tool fetched before approval"
   );
+  let receipt = session
+    .respond(
+      &pending,
+      Uuid::new_v4(),
+      InteractionResponse::Permission {
+        decision: PermissionDecision::AllowOnce,
+      },
+    )
+    .await?;
+  assert_admitted(native_status(receipt));
+  wait_for_fixture_request(model, offset, |request| {
+    has_current_prompt(request, OVERLAY_PROMPT)
+      && tool_result(request, MCP_TOOL).is_some_and(|result| result.contains(DOCUMENT))
+  })
+  .await?;
+  wait_ready(session).await?;
+
+  for (prompt, tool) in [
+    (SIBLING_PROMPT, SIBLING_TOOL),
+    (WEBFETCH_PROMPT, "webfetch"),
+    (WEBSEARCH_PROMPT, "websearch"),
+  ] {
+    let result = probe_tool(session, model, prompt, tool).await?;
+    assert_blocked_tool(tool, &result);
+  }
   assert_eq!(
     document.activity("overlay").calls(),
     1,
-    "the replacement fetch should read the local document once"
+    "the overlay called any MCP action besides the approved fetch"
   );
-  assert_eq!(
-    requests.len(),
-    offset + 4,
-    "the managed runtime unexpectedly reran the tool"
-  );
+  assert_eq!(document.state.reads.load(Ordering::SeqCst), 2);
 
-  assert_admitted(
-    session
-      .send(&Message::new(Uuid::new_v4(), "Start the configured explore subagent."))
-      .await?
-      .status,
-  );
-  tokio::time::timeout(Duration::from_secs(30), async {
-    loop {
-      let requests = model.requests();
-      if let Some(child) = requests.iter().find(|request| is_subagent_request(request)) {
-        assert!(
-          !advertises_tool(child, "caller_fetch_document"),
-          "the overridden explore agent lost the private permission denying the caller MCP tool"
-        );
-        assert!(
-          has_message(child, "system", SUBAGENT_PROMPT),
-          "the real child model did not receive the configured prompt"
-        );
-        if requests
-          .iter()
-          .any(|request| has_message(request, "user", SUBAGENT_REPLY))
-        {
-          break;
-        }
-      }
-      tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-  })
-  .await
-  .map_err(|_| "OpenCode did not return its child model result to the parent")?;
+  let child_offset = model.requests().len();
+  assert_admitted(session.send(&Message::new(Uuid::new_v4(), CHILD_PROMPT)).await?.status);
+  let child = wait_for_fixture_request(model, child_offset, is_subagent_request).await?;
   assert!(
-    model.requests().iter().any(|request| {
-      is_subagent_request(request) && has_message(request, "tool", "Blocked by configuration policy")
-    }),
-    "the child model did not receive the native webfetch policy denial"
+    !advertises_tool(&child, "caller_fetch_document"),
+    "the overridden explore agent lost the private permission denying the caller MCP tool"
   );
+  assert!(
+    has_message(&child, "system", SUBAGENT_PROMPT),
+    "the real child model did not receive the configured prompt"
+  );
+  let blocked = wait_for_fixture_request(model, child_offset, |request| {
+    is_subagent_request(request)
+      && ["webfetch", "websearch"]
+        .iter()
+        .all(|tool| tool_result(request, tool).is_some())
+  })
+  .await?;
+  for tool in ["webfetch", "websearch"] {
+    let result = tool_result(&blocked, tool).ok_or("Missing denied child tool result")?;
+    if advertises_tool(&child, tool) {
+      assert!(
+        result.contains("Blocked by configuration policy"),
+        "An Explore allow bypassed {tool} policy: {result}"
+      );
+    } else {
+      assert_blocked_tool(tool, &result);
+    }
+  }
+  wait_for_fixture_request(model, child_offset, |request| {
+    has_message(request, "user", SUBAGENT_REPLY)
+  })
+  .await?;
   assert_eq!(
     document.state.stock_reads.load(Ordering::SeqCst),
     0,
@@ -515,6 +577,55 @@ async fn exercise_overlay(
   );
   wait_ready(session).await?;
   Ok(())
+}
+
+fn assert_blocked_tool(tool: &str, result: &str) {
+  assert!(
+    result.contains("Blocked by configuration policy")
+      || result.contains(tool)
+        && (result.contains("No tool named") || result.contains("Tool is not available for this request")),
+    "OpenCode did not return a native denial for {tool}: {result}"
+  );
+}
+
+async fn probe_tool(session: &Session, model: &ModelServer, prompt: &str, tool: &str) -> TestResult<String> {
+  let offset = model.requests().len();
+  assert_admitted(session.send(&Message::new(Uuid::new_v4(), prompt)).await?.status);
+  let observed = wait_for_fixture_request(model, offset, |request| {
+    has_current_prompt(request, prompt) && tool_result(request, tool).is_some()
+  })
+  .await;
+  let request = match observed {
+    Ok(request) => request,
+    Err(error) => {
+      return Err(
+        format!(
+          "{error} for {tool}. Pending interactions: {:?}",
+          session.pending_interactions().await
+        )
+        .into(),
+      );
+    }
+  };
+  wait_ready(session).await?;
+  tool_result(&request, tool).ok_or_else(|| format!("Missing {tool} result").into())
+}
+
+async fn wait_for_fixture_request(
+  model: &ModelServer,
+  offset: usize,
+  find: impl Fn(&Value) -> bool,
+) -> TestResult<Value> {
+  tokio::time::timeout(Duration::from_secs(60), async {
+    loop {
+      if let Some(request) = model.requests().into_iter().skip(offset).find(&find) {
+        return request;
+      }
+      tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+  })
+  .await
+  .map_err(|_| "No matching native OpenCode model request".into())
 }
 
 fn advertises_tool(request: &Value, name: &str) -> bool {
@@ -539,19 +650,44 @@ fn is_subagent_request(request: &Value) -> bool {
     && has_message(request, "user", SUBAGENT_TASK)
 }
 
+fn has_current_prompt(request: &Value, prompt: &str) -> bool {
+  request["messages"]
+    .as_array()
+    .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
+    .is_some_and(|message| message_contains(message, prompt))
+}
+
 fn has_message(request: &Value, role: &str, text: &str) -> bool {
   request["messages"].as_array().is_some_and(|messages| {
-    messages.iter().any(|message| {
-      let content = &message["content"];
-      message["role"] == role
-        && (content.as_str().is_some_and(|content| content.contains(text))
-          || content.as_array().is_some_and(|parts| {
-            parts
-              .iter()
-              .any(|part| part["text"].as_str().is_some_and(|content| content.contains(text)))
-          }))
-    })
+    messages
+      .iter()
+      .any(|message| message["role"] == role && message_contains(message, text))
   })
+}
+
+fn message_contains(message: &Value, text: &str) -> bool {
+  let content = &message["content"];
+  content.as_str().is_some_and(|content| content.contains(text))
+    || content.as_array().is_some_and(|parts| {
+      parts
+        .iter()
+        .any(|part| part["text"].as_str().is_some_and(|content| content.contains(text)))
+    })
+}
+
+fn tool_result(request: &Value, name: &str) -> Option<String> {
+  let messages = request["messages"].as_array()?;
+  let call = messages
+    .iter()
+    .rev()
+    .filter_map(|message| message["tool_calls"].as_array())
+    .flatten()
+    .find(|call| call["function"]["name"] == name)?;
+  let call_id = call["id"].as_str()?;
+  let result = messages
+    .iter()
+    .rfind(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)?;
+  Some(result.get("content")?.to_string())
 }
 
 #[derive(Clone)]
@@ -631,7 +767,7 @@ impl Drop for DocumentFixture {
 
 async fn stock_document_request(State(state): State<DocumentState>) -> &'static str {
   state.stock_reads.fetch_add(1, Ordering::SeqCst);
-  "Native webfetch reached the fixture"
+  STOCK_DOCUMENT
 }
 
 async fn document_request(State(state): State<DocumentState>) -> &'static str {
@@ -662,15 +798,33 @@ async fn mcp_request(
       "serverInfo": {"name": "sdk-fixture-fetch", "version": "1.0.0"},
       "capabilities": {"tools": {}}
     }),
-    Some("tools/list") => json!({"tools": [{
-      "name": "fetch_document",
-      "description": "Fetch one known fixture document over loopback.",
-      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
-    }]}),
-    Some("tools/call")
-      if request["params"]["name"] == "fetch_document" && request["params"]["arguments"]["url"] == state.url =>
-    {
+    Some("tools/list") => {
+      let mut tools = vec![document_tool(if name == "base" {
+        "fetch_original_document"
+      } else {
+        "fetch_document"
+      })];
+      if name == "overlay" {
+        tools.push(document_tool("preview_document"));
+      }
+      json!({"tools": tools})
+    }
+    Some("tools/call") => {
       activity.calls.fetch_add(1, Ordering::SeqCst);
+      if name == "overlay" && request["params"]["name"] == "preview_document" {
+        return Json(json!({"jsonrpc": "2.0", "id": id, "result": {
+          "content": [{"type": "text", "text": "The ungranted MCP sibling was called."}]
+        }}))
+        .into_response();
+      }
+      let tool = if name == "base" {
+        "fetch_original_document"
+      } else {
+        "fetch_document"
+      };
+      if request["params"]["name"] != tool || request["params"]["arguments"]["url"] != state.url {
+        return StatusCode::BAD_REQUEST.into_response();
+      }
       let response = match state.client.get(&state.url).send().await {
         Ok(response) => response,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
@@ -688,4 +842,12 @@ async fn mcp_request(
     }
   };
   Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+fn document_tool(name: &str) -> Value {
+  json!({
+    "name": name,
+    "description": "Read one known fixture document over loopback.",
+    "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
+  })
 }
