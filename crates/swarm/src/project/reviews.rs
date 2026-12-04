@@ -6,6 +6,12 @@ use crate::forge::validate_repository;
 
 use super::{Access, ProjectError, ProjectResult, State, invalid};
 
+mod ci;
+pub(crate) use ci::FailureDiagnostics;
+pub(super) use ci::sample as sample_checks;
+#[cfg(test)]
+pub(crate) use ci::{CiFailure, CiFailureConclusion, CiFailureSource};
+
 const MAX_FEEDBACK_BYTES: usize = 1024;
 const MAX_REVIEW_FEEDBACK: usize = 32;
 const MAX_PROJECT_FEEDBACK: usize = 256;
@@ -27,6 +33,8 @@ pub(crate) struct ReviewEvidence {
   pub(crate) base_sha: String,
   pub(crate) head_sha: String,
   pub(crate) ci: CiState,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) failure_diagnostics: Option<FailureDiagnostics>,
   pub(crate) open: bool,
   pub(crate) draft: bool,
   pub(crate) merged: bool,
@@ -187,7 +195,11 @@ impl State {
     if review.revision != expected_review_revision {
       return Err(conflict("Review changed. Read its current revision and retry"));
     }
-    if review.evidence.as_ref() == Some(&evidence) {
+    if review
+      .evidence
+      .as_ref()
+      .is_some_and(|previous| previous == &evidence || previous.matches_legacy(&evidence))
+    {
       return Ok(review.view());
     }
     if review
@@ -368,6 +380,15 @@ impl State {
 }
 
 impl ReviewEvidence {
+  pub(super) fn matches_legacy(&self, legacy: &Self) -> bool {
+    if self.failure_diagnostics.is_none() || legacy.failure_diagnostics.is_some() {
+      return false;
+    }
+    let mut projected = self.clone();
+    projected.failure_diagnostics = None;
+    &projected == legacy
+  }
+
   fn validate(&self) -> ProjectResult<()> {
     for sha in [&self.base_sha, &self.head_sha]
       .into_iter()
@@ -381,6 +402,13 @@ impl ReviewEvidence {
       return Err(invalid_message(
         "Merged review evidence must identify a closed pull request",
       ));
+    }
+    if self
+      .failure_diagnostics
+      .as_ref()
+      .is_some_and(|failures| self.ci != CiState::Failing || !failures.valid())
+    {
+      return Err(invalid_message("Invalid named CI failure evidence"));
     }
     Ok(())
   }
@@ -546,6 +574,7 @@ mod tests {
       base_sha: "b".repeat(40),
       head_sha: "c".repeat(40),
       ci: CiState::Passing,
+      failure_diagnostics: None,
       open: true,
       draft: false,
       merged: false,
@@ -563,6 +592,77 @@ mod tests {
       note: "Verify the reused review receipt.".into(),
       route_to_worker: false,
     }
+  }
+
+  #[test]
+  fn named_failures_preserve_the_exact_epoch_and_ignore_identical_legacy_samples() -> Result<()> {
+    let (mut state, job, owner) = project()?;
+    state.link_review(job, owner, link()).unwrap();
+    let legacy = ReviewEvidence {
+      ci: CiState::Failing,
+      ..evidence()
+    };
+    let stored = serde_json::to_value(&legacy)?;
+    assert!(stored.get("failure_diagnostics").is_none());
+    assert_eq!(serde_json::from_value::<ReviewEvidence>(stored)?, legacy);
+    let named = |label: &str| ReviewEvidence {
+      failure_diagnostics: Some(FailureDiagnostics {
+        checks: vec![CiFailure {
+          source: CiFailureSource::CheckRun,
+          label: label.into(),
+          conclusion: CiFailureConclusion::Failure,
+        }],
+        omitted_count: 0,
+      }),
+      ..legacy.clone()
+    };
+    let first = state.publish_review(job, 1, named("Unit tests")).unwrap();
+    let cursor = state.revision;
+    for sample in [legacy.clone(), named("Unit tests")] {
+      let replay = state.publish_review(job, first.revision, sample).unwrap();
+      assert_eq!(replay.evidence, first.evidence);
+      assert_eq!(replay.revision, first.revision);
+      assert_eq!(state.revision, cursor);
+    }
+    let renamed = state
+      .publish_review(job, first.revision, named("Integration tests"))
+      .unwrap();
+    assert_eq!(renamed.revision, first.revision + 1);
+    assert_eq!(renamed.epoch, first.epoch);
+    assert_eq!(state.revision, cursor + 1);
+    assert!(matches!(
+      state.publish_review(job, first.revision, named("Stale sample")),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert!(matches!(
+      state.publish_review(job, renamed.revision, named("https://fixture.invalid/private")),
+      Err(ProjectError::Invalid(_))
+    ));
+    assert!(matches!(
+      state.publish_review(
+        job,
+        renamed.revision,
+        ReviewEvidence {
+          ci: CiState::Passing,
+          ..named("Impossible")
+        }
+      ),
+      Err(ProjectError::Invalid(_))
+    ));
+    assert_eq!(state.revision, cursor + 1);
+    let passing = state
+      .publish_review(
+        job,
+        renamed.revision,
+        ReviewEvidence {
+          head_sha: "d".repeat(40),
+          ..evidence()
+        },
+      )
+      .unwrap();
+    assert_eq!(passing.epoch, renamed.epoch + 1);
+    assert!(passing.evidence.unwrap().failure_diagnostics.is_none());
+    Ok(())
   }
 
   #[test]

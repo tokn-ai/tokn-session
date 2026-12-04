@@ -18,6 +18,8 @@ const primary = "/fixture/workspaces/swarm-git";
 const remote = "/fixture/workspaces/swarm-remote.git";
 const failedCheckOverride = "/tmp/swarm-recovery-failing-sha";
 const shaPattern = /^[0-9a-f]{40}$/;
+const check_url = "https://forge.invalid/SWARM_CI_FORGE_ONLY_CHECK_URL";
+const status_url = "https://forge.invalid/SWARM_CI_FORGE_ONLY_STATUS_URL";
 
 type ApiRequest = {
   actor: string;
@@ -164,10 +166,21 @@ function serve(checkout: string, merge_case: MergeCase) {
         checks.push({ head_sha: selected, conclusion: state });
         return pages({ total_count: 1, check_runs: [{
           id: selected === original.head ? 1 : 2, name: "Export fixture check", head_sha: selected,
-          status: "completed", conclusion: state, details_url: null,
+          status: "completed", conclusion: state, details_url: check_url,
+          output: {
+            title: "SWARM_CI_FORGE_ONLY_TITLE", summary: "SWARM_CI_FORGE_ONLY_SUMMARY",
+            text: "SWARM_CI_FORGE_ONLY_LOG", annotations_url: "https://forge.invalid/SWARM_CI_FORGE_ONLY_ANNOTATIONS",
+          },
         }] });
       }
-      return pages({ sha: selected, total_count: 0, statuses: [] });
+      const statuses = selected === original.head ? [{
+        id: 3,
+        context: "continuous-integration/export-fixture",
+        state: "error",
+        target_url: status_url,
+        description: "SWARM_CI_FORGE_ONLY_STATUS_DESCRIPTION",
+      }] : [];
+      return pages({ sha: selected, total_count: statuses.length, statuses });
     }
     const compare = /^compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/.exec(endpoint.slice(repoRoute.length + 1));
     if (method === "GET" && endpoint.startsWith(`${repoRoute}/`) && compare) {
@@ -260,6 +273,7 @@ async function cli(argv: string[]) {
   assert.equal(argv[0], "api", "Only the local forge API is emulated");
   assert.equal(value("--hostname"), "github.com");
   const actor = process.env.SWARM_FIXTURE_FORGE_ACTOR;
+  if (!actor) await Bun.write("/tmp/swarm-forge-without-actor", "attempted\n");
   assert(actor && ["pilot", "reviewer", "observer"].includes(actor), "Set a fixture-only actor name");
   const method = value("--method");
   const endpoint = argv.at(-1);

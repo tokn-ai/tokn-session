@@ -48,7 +48,10 @@ a completed remote merge with different ancestry. Shared review evidence
 tracks the PR that GitHub reports.
 An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
-worker and preserves the last verified evidence on a failed sample. Project and
+worker and preserves the last verified evidence on a failed sample. Bounded
+failure names and outcomes share the review sample's base and head. Attention,
+task history, and the read-only Viewer render them without forge links or logs.
+Versioned project responses keep older readers compatible. Project and
 attention watches resume their last displayed revision after transient errors.
 `project recover-watchers` restores the original runner's job observers and
 the profile's enabled checks-only CI watches after a client restart. It checks

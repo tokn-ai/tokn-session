@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{print_json, print_line, terminal_text};
 
-use super::reviews::{CiState, ReviewEvidence, ReviewSummary};
+use super::reviews::{CiState, FailureDiagnostics, ReviewEvidence, ReviewSummary};
 use super::{JobStatus, ProjectSnapshot, SharedJob, WorktreeStatus};
 
 #[derive(Serialize)]
@@ -61,6 +61,8 @@ struct PullReference<'a> {
   base_sha: &'a str,
   head_sha: &'a str,
   ci: CiState,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  failure_diagnostics: Option<&'a FailureDiagnostics>,
   draft: bool,
 }
 
@@ -123,7 +125,7 @@ pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionV
     }
   }
 
-  let mut seen_reviews = BTreeSet::new();
+  let mut reviews_by_revision = BTreeMap::new();
   for review in &snapshot.reviews {
     let Some(evidence) = &review.evidence else { continue };
     let job = jobs.get(&review.job).map(|job| JobReference::new(job, reference(job)));
@@ -156,17 +158,24 @@ pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionV
     } else {
       Kind::OpenReview
     };
-    if seen_reviews.insert((
+    let key = (
       review.link.repository_id,
       review.link.number,
       evidence.base_sha.as_str(),
       evidence.head_sha.as_str(),
       evidence.draft,
       ci_label(evidence.ci),
-    )) {
-      items.push(Item::review(kind, job, review, evidence, None));
+    );
+    let selected = reviews_by_revision.entry(key).or_insert((kind, job, review, evidence));
+    if selected.3.failure_diagnostics.is_none() && evidence.failure_diagnostics.is_some() {
+      *selected = (kind, job, review, evidence);
     }
   }
+  items.extend(
+    reviews_by_revision
+      .into_values()
+      .map(|(kind, job, review, evidence)| Item::review(kind, job, review, evidence, None)),
+  );
 
   items.sort_by_key(|item| {
     (
@@ -260,6 +269,7 @@ impl<'a> Item<'a> {
         base_sha: &evidence.base_sha,
         head_sha: &evidence.head_sha,
         ci: evidence.ci,
+        failure_diagnostics: evidence.failure_diagnostics.as_ref(),
         draft: evidence.draft,
       }),
       count,
@@ -306,13 +316,17 @@ pub(super) fn display(view: &AttentionView<'_>, json: bool) -> Result<()> {
         ci_label(pull.ci)
       };
       print_line(format_args!(
-        "{label}  {} #{}  HEAD {}{draft}{}{}",
+        "{label}  {} #{}  base {}  HEAD {}{draft}{}{}",
         terminal_text(pull.repository),
         pull.number,
+        terminal_text(pull.base_sha),
         terminal_text(pull.head_sha),
         if status.is_empty() { "" } else { "  " },
         status,
       ))?;
+      if item.kind == Kind::CiFailing {
+        super::cli::display_failure_diagnostics(pull.failure_diagnostics)?;
+      }
     } else if let Some(job) = item.job {
       let owner = job.owner.map(terminal_text).unwrap_or_else(|| job.owner_id.to_string());
       print_line(format_args!(
@@ -352,6 +366,7 @@ mod tests {
   use super::super::{JobObservation, SharedTarget, peer_exchange::PeerPending, reviews::SharedReviewLink};
   use super::*;
   use crate::board::Task;
+  use crate::project::reviews::{CiFailure, CiFailureConclusion, CiFailureSource};
   use serde_json::json;
 
   fn job(id: u128, status: JobStatus, worktree: WorktreeStatus, observed_at: u64) -> SharedJob {
@@ -441,6 +456,7 @@ mod tests {
         base_sha: "b".repeat(40),
         head_sha: "c".repeat(40),
         ci: CiState::Failing,
+        failure_diagnostics: None,
         open: true,
         draft: false,
         merged: false,
@@ -481,6 +497,61 @@ mod tests {
     assert_eq!(owner["items"][0]["count"], 1);
     let other = serde_json::to_value(project(&snapshot, Uuid::from_u128(101)))?;
     assert!(other["items"].as_array().unwrap().is_empty());
+    Ok(())
+  }
+
+  #[test]
+  fn duplicate_failure_uses_the_evidence_with_named_checks() -> Result<()> {
+    let first = job(1, JobStatus::Idle, WorktreeStatus::Clean, 3);
+    let second = job(2, JobStatus::Idle, WorktreeStatus::Clean, 4);
+    let legacy = ReviewSummary {
+      job: first.id,
+      link: SharedReviewLink {
+        repository_id: 1,
+        repository: "example/repo".into(),
+        number: 42,
+        base_branch: "dev".into(),
+        head_branch: "export".into(),
+      },
+      revision: 1,
+      epoch: 1,
+      pending_feedback: 0,
+      feedback_needs_confirmation: 0,
+      evidence: Some(ReviewEvidence {
+        base_sha: "b".repeat(40),
+        head_sha: "c".repeat(40),
+        ci: CiState::Failing,
+        failure_diagnostics: None,
+        open: true,
+        draft: false,
+        merged: false,
+        merge_commit: None,
+      }),
+    };
+    let mut enriched = legacy.clone();
+    enriched.job = second.id;
+    enriched.evidence.as_mut().unwrap().failure_diagnostics = Some(FailureDiagnostics {
+      checks: vec![CiFailure {
+        source: CiFailureSource::CheckRun,
+        label: "Export checks".into(),
+        conclusion: CiFailureConclusion::Failure,
+      }],
+      omitted_count: 0,
+    });
+    let snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![first, second.clone()],
+      vec![legacy, enriched],
+    );
+    let view = serde_json::to_value(project(&snapshot, second.owner))?;
+    let items = view["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["job"]["job_id"], json!(second.id));
+    assert_eq!(items[0]["pull_request"]["base_sha"], "b".repeat(40));
+    assert_eq!(
+      items[0]["pull_request"]["failure_diagnostics"]["checks"][0]["label"],
+      "Export checks"
+    );
     Ok(())
   }
 }

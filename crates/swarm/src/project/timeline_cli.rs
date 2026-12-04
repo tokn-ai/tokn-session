@@ -164,6 +164,13 @@ fn display(batch: &TimelineBatch) -> Result<()> {
       } => format!("Artifact {artifact} revision {artifact_revision}  {outcome:?}"),
     };
     print_line(format_args!("{}  {}", event.revision, crate::terminal_text(&line)))?;
+    if let Activity::ReviewUpdated {
+      evidence: Some(evidence),
+      ..
+    } = &event.activity
+    {
+      super::cli::display_failure_diagnostics(evidence.failure_diagnostics.as_ref())?;
+    }
   }
   Ok(())
 }

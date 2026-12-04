@@ -11,7 +11,7 @@ use crate::worktree;
 use super::local_job::LocalJobs;
 use super::reviews::{
   CiState, DeliveryOutcome, FeedbackDelivery, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence,
-  SharedReviewLink,
+  SharedReviewLink, sample_checks,
 };
 use super::transport::{Client, ProjectHttpError};
 use super::{Command, Credential, JobAdmission, Reply, cli};
@@ -128,7 +128,7 @@ impl<'a> ReviewJobs<'a> {
   ) -> Result<Detail> {
     let current = self.current(job).await?;
     let snapshot = review::snapshot_pinned(&forge_link(&current.link), expected_base, expected_head, diff).await?;
-    let evidence = pull_evidence(&snapshot.pull, ci_state(&snapshot.checks));
+    let evidence = sampled_pull_evidence(&snapshot.pull, &snapshot.checks)?;
     let shared = self.publish(job, &current, evidence).await?;
     Ok(Detail { shared, snapshot })
   }
@@ -145,7 +145,7 @@ impl<'a> ReviewJobs<'a> {
       "The project review no longer matches the watched pull request"
     );
     let (pull, checks) = review::sample_ci(&forge_link(link)).await?;
-    let evidence = pull_evidence(&pull, ci_state(&checks));
+    let evidence = self.wire_evidence(sampled_pull_evidence(&pull, &checks)?).await?;
     if current.evidence.as_ref() == Some(&evidence) {
       return Ok(current);
     }
@@ -180,7 +180,7 @@ impl<'a> ReviewJobs<'a> {
     let checks = GitHub::checks(&link.repository, commit).await?;
     let pull = link.current().await?;
     verify_published_pull(&pull, expected_base, commit)?;
-    let evidence = pull_evidence(&pull, ci_state(&checks));
+    let evidence = sampled_pull_evidence(&pull, &checks)?;
     let view = self
       .publish_with_readback(job, &current, evidence, same_commit_pair)
       .await?;
@@ -197,6 +197,13 @@ impl<'a> ReviewJobs<'a> {
       .await
   }
 
+  async fn wire_evidence(&self, mut evidence: ReviewEvidence) -> Result<ReviewEvidence> {
+    if evidence.failure_diagnostics.is_some() && !self.client.supports_failure_diagnostics().await? {
+      evidence.failure_diagnostics = None;
+    }
+    Ok(evidence)
+  }
+
   async fn publish_with_readback(
     &self,
     job: Uuid,
@@ -204,6 +211,7 @@ impl<'a> ReviewJobs<'a> {
     evidence: ReviewEvidence,
     matches: impl FnOnce(&ReviewEvidence, &ReviewEvidence) -> bool,
   ) -> Result<ProjectReview> {
+    let evidence = self.wire_evidence(evidence).await?;
     let publication = self
       .command_review(Command::PublishReview {
         job,
@@ -219,6 +227,7 @@ impl<'a> ReviewJobs<'a> {
           .is_some_and(|error| error.status == reqwest::StatusCode::CONFLICT) =>
       {
         let view = self.current(job).await?;
+        let evidence = self.wire_evidence(evidence).await?;
         ensure!(
           view.link == current.link && view.evidence.as_ref().is_some_and(|actual| matches(actual, &evidence)),
           "The shared review changed while reading this PR. Refresh the review"
@@ -984,6 +993,7 @@ fn pull_evidence(pull: &Pull, ci: CiState) -> ReviewEvidence {
     base_sha: pull.base.sha.clone(),
     head_sha: pull.head.sha.clone(),
     ci,
+    failure_diagnostics: None,
     open: pull.state == "open",
     draft: pull.draft,
     merged: pull.merged,
@@ -991,38 +1001,15 @@ fn pull_evidence(pull: &Pull, ci: CiState) -> ReviewEvidence {
   }
 }
 
-fn ci_state(checks: &Checks) -> CiState {
-  let states = checks
-    .runs
-    .iter()
-    .map(|check| {
-      if check.status != "completed" {
-        return match check.status.as_str() {
-          "in_progress" | "queued" | "requested" | "waiting" | "pending" => CiState::Pending,
-          _ => CiState::Unknown,
-        };
-      }
-      match check.conclusion.as_deref() {
-        Some("success" | "neutral" | "skipped") => CiState::Passing,
-        Some("failure" | "cancelled" | "action_required" | "startup_failure" | "stale" | "timed_out") => {
-          CiState::Failing
-        }
-        _ => CiState::Unknown,
-      }
-    })
-    .chain(checks.statuses.iter().map(|status| match status.state.as_str() {
-      "error" | "failure" => CiState::Failing,
-      "expected" | "pending" => CiState::Pending,
-      "success" => CiState::Passing,
-      _ => CiState::Unknown,
-    }));
-  states.fold(CiState::None, |current, state| match (current, state) {
-    (CiState::Failing, _) | (_, CiState::Failing) => CiState::Failing,
-    (CiState::Pending, _) | (_, CiState::Pending) => CiState::Pending,
-    (CiState::Unknown, _) | (_, CiState::Unknown) => CiState::Unknown,
-    (CiState::Passing, _) | (_, CiState::Passing) => CiState::Passing,
-    _ => CiState::None,
-  })
+fn sampled_pull_evidence(pull: &Pull, checks: &Checks) -> Result<ReviewEvidence> {
+  ensure!(
+    pull.head.sha == checks.head_sha,
+    "GitHub returned CI evidence for a different pull request head"
+  );
+  let (ci, failure_diagnostics) = sample_checks(checks);
+  let mut evidence = pull_evidence(pull, ci);
+  evidence.failure_diagnostics = failure_diagnostics;
+  Ok(evidence)
 }
 
 #[cfg(test)]
@@ -1034,6 +1021,7 @@ mod tests {
       base_sha: "a".repeat(40),
       head_sha: "b".repeat(40),
       ci: CiState::Passing,
+      failure_diagnostics: None,
       open: true,
       draft: false,
       merged: false,

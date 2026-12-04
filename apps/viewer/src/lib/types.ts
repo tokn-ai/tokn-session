@@ -85,12 +85,22 @@ export interface SwarmWorkspaceReview {
     base_sha: string;
     head_sha: string;
     ci: "pending" | "failing" | "passing" | "none" | "unknown";
+    failure_diagnostics?: {
+      checks: SwarmWorkspaceCiFailure[];
+      omitted_count: number;
+    };
     open: boolean;
     draft: boolean;
     merged: boolean;
     merge_commit?: string;
   } | null;
   pending_feedback: number;
+}
+
+export interface SwarmWorkspaceCiFailure {
+  source: "check_run" | "commit_status";
+  label: string;
+  conclusion: "failure" | "error" | "cancelled" | "action_required" | "startup_failure" | "stale" | "timed_out";
 }
 
 export interface SwarmWorkspaceArtifact {

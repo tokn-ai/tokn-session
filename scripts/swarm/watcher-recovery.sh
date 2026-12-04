@@ -111,10 +111,12 @@ exercise_watcher_recovery() {
   wait_for 'the restored watcher shares failed CI on the same exact head' 80 0.25 \
     review_attention as_reviewer ci_failing "$revised" failing
   as_reviewer job "$job" >"$shared_after"
-  jq -es --arg head "$revised" '
+  jq -es --arg head "$revised" --argjson failure "$ci_failures" '
     .[0] as $before | .[1] as $after |
     $after.id == $before.id and $before.observation.worktree == "clean" and $after.observation.worktree == "dirty" and
     $before.review.evidence.ci == "passing" and $after.review.evidence.ci == "failing" and
+    $before.review.evidence.failure_diagnostics == null and
+    $after.review.evidence.failure_diagnostics == ($failure | .checks |= map(select(.source == "check_run"))) and
     $before.review.evidence.head_sha == $head and $after.review.evidence.head_sha == $head and
     $before.review.link == $after.review.link and $before.review.epoch == $after.review.epoch
   ' "$shared_before" "$shared_after" >/dev/null
@@ -147,7 +149,7 @@ exercise_watcher_recovery() {
   docker exec "$owner" rm -- "$marker" /tmp/swarm-recovery-failing-sha
   wait_for 'the restored observer reports the clean checkout' 100 0.25 watcher_worktree_is clean
   as_reviewer review "$job" --expect-base "$base" --expect-head "$revised" |
-    jq -e '.shared.evidence.ci == "passing"' >/dev/null
+    jq -e '.shared.evidence | .ci == "passing" and .failure_diagnostics == null' >/dev/null
   printf '%s\n' 'Explicit recovery restored one job observer and one checks-only CI watcher across concurrent calls.'
 }
 

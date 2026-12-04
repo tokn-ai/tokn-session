@@ -8,35 +8,108 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-  Json, Router,
+  Extension, Json, RequestExt, Router,
+  body::{Body, Bytes},
   extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
   http::{HeaderMap, HeaderValue, StatusCode, header},
   middleware::{self, Next},
   response::{IntoResponse, Response},
-  routing::post,
+  routing::{get, post},
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
   net::{TcpListener, TcpStream},
-  sync::Semaphore,
+  sync::{Mutex, Semaphore},
   task::JoinSet,
   time::Instant,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
-use super::timeline::TimelineBatch;
+use super::timeline::{Activity, TimelineBatch};
 use super::{Command, Credential, ProjectError, ProjectSnapshot, Reply, Store};
 
 const COMMAND_PATH: &str = "/v1/command";
 const WATCH_PATH: &str = "/v1/watch";
 const TIMELINE_WATCH_PATH: &str = "/v1/watch/timeline";
+const CAPABILITIES_PATH: &str = "/v2/capabilities";
+const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const WATCH_WINDOW: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HANDSHAKES: usize = 16;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WireVersion {
+  V1,
+  V2,
+}
+
+impl WireVersion {
+  fn routes(self) -> Router<Service> {
+    Router::new()
+      .route(self.command(), post(project_command))
+      .route(self.watch(), post(project_watch))
+      .route(self.timeline(), post(timeline_watch))
+      .layer(Extension(self))
+  }
+
+  fn command(self) -> &'static str {
+    match self {
+      Self::V1 => COMMAND_PATH,
+      Self::V2 => "/v2/command",
+    }
+  }
+
+  fn watch(self) -> &'static str {
+    match self {
+      Self::V1 => WATCH_PATH,
+      Self::V2 => "/v2/watch",
+    }
+  }
+
+  fn timeline(self) -> &'static str {
+    match self {
+      Self::V1 => TIMELINE_WATCH_PATH,
+      Self::V2 => "/v2/watch/timeline",
+    }
+  }
+
+  fn reply(self, mut reply: Reply) -> Reply {
+    if self == Self::V1 {
+      match &mut reply {
+        Reply::Snapshot(snapshot) => snapshot
+          .reviews
+          .iter_mut()
+          .for_each(|review| omit_failure_diagnostics(&mut review.evidence)),
+        Reply::Review(Some(review)) => omit_failure_diagnostics(&mut review.evidence),
+        Reply::Timeline(batch) => {
+          for event in &mut batch.events {
+            if let Activity::ReviewUpdated { evidence, .. } = &mut event.activity {
+              omit_failure_diagnostics(evidence);
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    reply
+  }
+}
+
+fn omit_failure_diagnostics(evidence: &mut Option<super::ReviewEvidence>) {
+  if let Some(evidence) = evidence {
+    evidence.failure_diagnostics = None;
+  }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Capabilities {
+  version: u8,
+}
 
 #[derive(Clone)]
 struct Service {
@@ -189,11 +262,16 @@ impl axum::serve::Listener for TlsListener {
 }
 
 pub(super) fn router(store: Store, port: u16) -> Router {
+  let routes = WireVersion::V1
+    .routes()
+    .merge(WireVersion::V2.routes())
+    .route(CAPABILITIES_PATH, get(|| async { Json(Capabilities { version: 2 }) }));
+  project_router(routes, store, port)
+}
+
+fn project_router(routes: Router<Service>, store: Store, port: u16) -> Router {
   let host = HeaderValue::from_str(&format!("127.0.0.1:{port}")).expect("a numeric host is a valid header");
-  Router::new()
-    .route(COMMAND_PATH, post(project_command))
-    .route(WATCH_PATH, post(project_watch))
-    .route(TIMELINE_WATCH_PATH, post(timeline_watch))
+  routes
     .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
     .layer(middleware::from_fn_with_state(host, native_only))
     .with_state(Service {
@@ -246,25 +324,52 @@ fn credential(headers: &HeaderMap) -> Result<Option<Credential>, ApiError> {
 }
 
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-  payload.map(|Json(value)| value).map_err(|error| {
-    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-      ApiError(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "Project request exceeds its size limit".into(),
-      )
-    } else {
-      ApiError(StatusCode::BAD_REQUEST, "Invalid project request body".into())
+  payload
+    .map(|Json(value)| value)
+    .map_err(|error| invalid_body(error.status()))
+}
+
+fn invalid_body(status: StatusCode) -> ApiError {
+  if status == StatusCode::PAYLOAD_TOO_LARGE {
+    ApiError(
+      StatusCode::PAYLOAD_TOO_LARGE,
+      "Project request exceeds its size limit".into(),
+    )
+  } else {
+    ApiError(StatusCode::BAD_REQUEST, "Invalid project request body".into())
+  }
+}
+
+async fn read_command(version: WireVersion, request: Request) -> Result<Command, ApiError> {
+  if version == WireVersion::V2 {
+    return body(request.extract().await);
+  }
+  // Run the same strict JSON decoder for the old route, including duplicate
+  // keys. Also reject a v2-only evidence field when its value is null.
+  let headers = request.headers().clone();
+  let bytes: Bytes = request
+    .extract()
+    .await
+    .map_err(|error: axum::extract::rejection::BytesRejection| invalid_body(error.status()))?;
+  let mut json = Request::new(Body::from(bytes.clone()));
+  *json.headers_mut() = headers;
+  let command = body(json.extract().await)?;
+  if matches!(&command, Command::PublishReview { .. }) {
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid_body(StatusCode::BAD_REQUEST))?;
+    if raw["evidence"].get("failure_diagnostics").is_some() {
+      return Err(invalid_body(StatusCode::BAD_REQUEST));
     }
-  })
+  }
+  Ok(command)
 }
 
 async fn project_command(
   State(state): State<Service>,
-  headers: HeaderMap,
-  command: Result<Json<Command>, JsonRejection>,
+  Extension(version): Extension<WireVersion>,
+  request: Request,
 ) -> Result<Json<Reply>, ApiError> {
-  let credential = credential(&headers)?;
-  let command = body(command)?;
+  let credential = credential(request.headers())?;
+  let command = read_command(version, request).await?;
   let permit = state.commands.try_acquire_owned().map_err(|_| ApiError::busy())?;
   // Keep both the permit and the operation alive if the HTTP client disconnects.
   tokio::task::spawn_blocking(move || {
@@ -272,7 +377,7 @@ async fn project_command(
     state
       .store
       .command(credential.as_ref(), command)
-      .map(Json)
+      .map(|reply| Json(version.reply(reply)))
       .map_err(ApiError::from)
   })
   .await
@@ -281,6 +386,7 @@ async fn project_command(
 
 async fn project_watch(
   State(state): State<Service>,
+  Extension(version): Extension<WireVersion>,
   headers: HeaderMap,
   request: Result<Json<WatchRequest>, JsonRejection>,
 ) -> Result<Json<Option<ProjectSnapshot>>, ApiError> {
@@ -291,7 +397,7 @@ async fn project_watch(
     credential,
     after,
     || Command::Snapshot,
-    |reply| match reply {
+    |reply| match version.reply(reply) {
       Reply::Snapshot(snapshot) => Ok((snapshot.revision, snapshot)),
       _ => Err(ApiError::internal()),
     },
@@ -302,6 +408,7 @@ async fn project_watch(
 
 async fn timeline_watch(
   State(state): State<Service>,
+  Extension(version): Extension<WireVersion>,
   headers: HeaderMap,
   request: Result<Json<TimelineWatchRequest<String>>, JsonRejection>,
 ) -> Result<Json<Option<TimelineBatch>>, ApiError> {
@@ -315,7 +422,7 @@ async fn timeline_watch(
       task: task.clone(),
       after: Some(after),
     },
-    |reply| match reply {
+    |reply| match version.reply(reply) {
       Reply::Timeline(batch) => Ok((batch.through_revision, batch)),
       _ => Err(ApiError::internal()),
     },
@@ -394,6 +501,205 @@ mod tests {
       request = request.header(header::AUTHORIZATION, format!("Bearer {}", credential.bearer()));
     }
     request.body(Body::from(serde_json::to_vec(payload).unwrap())).unwrap()
+  }
+
+  fn ci_publication(store: &Store, owner: &Credential) -> (Uuid, Command) {
+    use super::super::{
+      Change, ReviewEvidence, SharedReviewLink, SharedTarget,
+      reviews::{CiFailure, CiFailureConclusion, CiFailureSource, CiState, FailureDiagnostics},
+    };
+    let Reply::Snapshot(initial) = store.command(Some(owner), Command::Snapshot).unwrap() else {
+      panic!("expected a project snapshot");
+    };
+    store
+      .command(
+        Some(owner),
+        Command::Update {
+          expected_revision: initial.board_revision,
+          change: Change::Add {
+            task: "build".into(),
+            assignee: "lead".into(),
+            prompt: "Build export".into(),
+          },
+        },
+      )
+      .unwrap();
+    let job = Uuid::new_v4();
+    store
+      .command(
+        Some(owner),
+        Command::AdmitJob {
+          id: job,
+          runner_id: Uuid::new_v4(),
+          task: "build".into(),
+          provider: "grok".into(),
+          expected_revision: initial.board_revision + 1,
+          target: SharedTarget {
+            repository: Some("example/export".into()),
+            branch: Some("export".into()),
+            head: "b".repeat(40),
+            base_ref: "refs/heads/dev".into(),
+            base_head: "a".repeat(40),
+            dirty: false,
+          },
+        },
+      )
+      .unwrap();
+    let Reply::Review(Some(review)) = store
+      .command(
+        Some(owner),
+        Command::LinkReview {
+          job,
+          link: SharedReviewLink {
+            repository_id: 1,
+            repository: "example/export".into(),
+            number: 2,
+            base_branch: "dev".into(),
+            head_branch: "export".into(),
+          },
+        },
+      )
+      .unwrap()
+    else {
+      panic!("expected a linked review");
+    };
+    (
+      job,
+      Command::PublishReview {
+        job,
+        expected_revision: review.revision,
+        evidence: ReviewEvidence {
+          base_sha: "a".repeat(40),
+          head_sha: "b".repeat(40),
+          ci: CiState::Failing,
+          open: true,
+          draft: false,
+          merged: false,
+          merge_commit: None,
+          failure_diagnostics: Some(FailureDiagnostics {
+            checks: vec![CiFailure {
+              source: CiFailureSource::CheckRun,
+              label: "Build export".into(),
+              conclusion: CiFailureConclusion::Failure,
+            }],
+            omitted_count: 0,
+          }),
+        },
+      },
+    )
+  }
+
+  #[tokio::test]
+  async fn v1_rejects_enriched_writes_and_projects_every_review_read() {
+    let (_directory, store, owner) = project();
+    let (job, publication) = ci_publication(&store, &owner);
+    let app = router(store, PORT);
+    let mut null_diagnostics = serde_json::to_value(&publication).unwrap();
+    null_diagnostics["evidence"]["failure_diagnostics"] = serde_json::Value::Null;
+    for request in [
+      post(COMMAND_PATH, &publication, Some(&owner)),
+      post(COMMAND_PATH, &null_diagnostics, Some(&owner)),
+    ] {
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let response = app
+      .clone()
+      .oneshot(post(WireVersion::V2.command(), &publication, Some(&owner)))
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    for version in [WireVersion::V1, WireVersion::V2] {
+      for request in [
+        post(version.command(), &Command::Snapshot, Some(&owner)),
+        post(version.command(), &Command::Review { job }, Some(&owner)),
+        post(
+          version.command(),
+          &Command::Timeline {
+            task: "build".into(),
+            after: None,
+          },
+          Some(&owner),
+        ),
+        post(version.watch(), &WatchRequest { after: 0 }, Some(&owner)),
+        post(
+          version.timeline(),
+          &TimelineWatchRequest {
+            task: "build",
+            after: 0,
+          },
+          Some(&owner),
+        ),
+      ] {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+          .await
+          .unwrap();
+        let json = std::str::from_utf8(&bytes).unwrap();
+        assert!(json.contains("\"ci\":\"failing\""));
+        assert_eq!(json.contains("\"failure_diagnostics\":"), version == WireVersion::V2);
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn client_negotiates_v1_and_strips_diagnostics_before_its_single_post() {
+    let (_directory, store, owner) = project();
+    let (_job, publication) = ci_publication(&store, &owner);
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let client = Client::new(port, identity.cert.der()).unwrap();
+    let listener = TlsListener::new(socket, identity.cert.der().to_vec(), identity.key_pair.serialize_der()).unwrap();
+    let app = project_router(WireVersion::V1.routes(), store, port);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    assert!(!client.supports_failure_diagnostics().await.unwrap());
+    let Reply::Review(Some(review)) = client.command(Some(&owner), publication).await.unwrap() else {
+      panic!("expected updated v1 review");
+    };
+    assert!(review.evidence.unwrap().failure_diagnostics.is_none());
+    server.abort();
+  }
+
+  #[tokio::test]
+  async fn client_renegotiates_a_changed_host_without_replaying_the_current_post() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_directory, store, owner) = project();
+    let (job, publication) = ci_publication(&store, &owner);
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let client = Client::new(port, identity.cert.der()).unwrap();
+    let listener = TlsListener::new(socket, identity.cert.der().to_vec(), identity.key_pair.serialize_der()).unwrap();
+    let supports_v2 = Arc::new(AtomicBool::new(true));
+    let probe = supports_v2.clone();
+    let routes = WireVersion::V1.routes().route(
+      CAPABILITIES_PATH,
+      get(move || async move {
+        if probe.load(Ordering::Relaxed) {
+          Json(Capabilities { version: 2 }).into_response()
+        } else {
+          StatusCode::NOT_FOUND.into_response()
+        }
+      }),
+    );
+    let app = project_router(routes, store.clone(), port);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    assert!(client.supports_failure_diagnostics().await.unwrap());
+    supports_v2.store(false, Ordering::Relaxed);
+    let result = client.command(Some(&owner), publication).await;
+    assert!(retryable_project_read(
+      &result.err().expect("the selected v2 command route is absent")
+    ));
+    let Reply::Review(Some(recent)) = store.command(Some(&owner), Command::Review { job }).unwrap() else {
+      panic!("expected unchanged v1 review");
+    };
+    assert!(recent.evidence.is_none(), "the POST was unexpectedly replayed on v1");
+    assert!(!client.supports_failure_diagnostics().await.unwrap());
+    server.abort();
   }
 
   #[tokio::test]
@@ -963,6 +1269,31 @@ fn connection_error(error: reqwest::Error, message: &'static str) -> anyhow::Err
 pub(crate) struct Client {
   base: String,
   http: reqwest::Client,
+  protocol: Mutex<Option<(WireVersion, Instant)>>,
+}
+
+struct WireResponse {
+  status: reqwest::StatusCode,
+  empty_router_response: bool,
+  body: Vec<u8>,
+}
+
+impl WireResponse {
+  fn route_absent(&self) -> bool {
+    self.status == StatusCode::NOT_FOUND && self.empty_router_response && self.body.is_empty()
+  }
+
+  fn json<T: DeserializeOwned>(self) -> Result<T> {
+    if !self.status.is_success() {
+      let status = self.status;
+      let message = match serde_json::from_slice::<Failure>(&self.body) {
+        Ok(body) if status.is_client_error() => body.error,
+        _ => format!("Local project service rejected the request ({status})"),
+      };
+      return Err(ProjectHttpError { status, message }.into());
+    }
+    serde_json::from_slice(&self.body).map_err(|_| anyhow::anyhow!("Invalid response from the local project service"))
+  }
 }
 
 impl Client {
@@ -992,15 +1323,50 @@ impl Client {
     Ok(Self {
       base: format!("https://{host}"),
       http,
+      protocol: Mutex::new(None),
     })
   }
 
-  pub(crate) async fn command(&self, credential: Option<&Credential>, command: Command) -> Result<Reply> {
-    self.post(COMMAND_PATH, credential, &command).await
+  pub(super) async fn supports_failure_diagnostics(&self) -> Result<bool> {
+    Ok(self.wire_version().await? == WireVersion::V2)
+  }
+
+  async fn wire_version(&self) -> Result<WireVersion> {
+    let mut cached = self.protocol.lock().await;
+    if let Some((version, expires)) = *cached
+      && Instant::now() < expires
+    {
+      return Ok(version);
+    }
+    // Negotiate with a read before sending any command. Only the pinned
+    // server's empty default route miss attests that this is a v1 host.
+    let response = receive(self.http.get(format!("{}{CAPABILITIES_PATH}", self.base))).await?;
+    let version = if response.route_absent() {
+      WireVersion::V1
+    } else {
+      let capabilities: Capabilities = response.json()?;
+      ensure!(capabilities.version == 2, "Unrecognized Swarm project protocol version");
+      WireVersion::V2
+    };
+    *cached = Some((version, Instant::now() + CAPABILITIES_TTL));
+    Ok(version)
+  }
+
+  pub(crate) async fn command(&self, credential: Option<&Credential>, mut command: Command) -> Result<Reply> {
+    let version = self.wire_version().await?;
+    if version == WireVersion::V1
+      && let Command::PublishReview { evidence, .. } = &mut command
+    {
+      evidence.failure_diagnostics = None;
+    }
+    self.post(version, version.command(), credential, &command).await
   }
 
   pub(crate) async fn watch(&self, credential: &Credential, after: u64) -> Result<Option<ProjectSnapshot>> {
-    self.post(WATCH_PATH, Some(credential), &WatchRequest { after }).await
+    let version = self.wire_version().await?;
+    self
+      .post(version, version.watch(), Some(credential), &WatchRequest { after })
+      .await
   }
 
   pub(super) async fn watch_timeline(
@@ -1009,9 +1375,11 @@ impl Client {
     task: &str,
     after: u64,
   ) -> Result<Option<TimelineBatch>> {
+    let version = self.wire_version().await?;
     self
       .post(
-        TIMELINE_WATCH_PATH,
+        version,
+        version.timeline(),
         Some(credential),
         &TimelineWatchRequest { task, after },
       )
@@ -1020,6 +1388,7 @@ impl Client {
 
   async fn post<T: Serialize, R: DeserializeOwned>(
     &self,
+    version: WireVersion,
     path: &str,
     credential: Option<&Credential>,
     payload: &T,
@@ -1037,36 +1406,52 @@ impl Client {
     if let Some(credential) = credential {
       request = request.bearer_auth(credential.bearer());
     }
-    let mut response = request
-      .send()
-      .await
-      .map_err(|error| connection_error(error, "Could not confirm the local project request"))?;
-    let status = response.status();
+    let response = receive(request).await?;
+    if version == WireVersion::V2 && response.route_absent() {
+      // The host may have restarted with a different version since discovery.
+      // A later read can renegotiate, but never replay this command here.
+      let mut cached = self.protocol.lock().await;
+      if cached.is_some_and(|(known, _)| known == version) {
+        *cached = None;
+      }
+      return Err(ProjectConnectionError("The Swarm project protocol changed; read the current project state").into());
+    }
+    response.json()
+  }
+}
+
+async fn receive(request: reqwest::RequestBuilder) -> Result<WireResponse> {
+  let mut response = request
+    .send()
+    .await
+    .map_err(|error| connection_error(error, "Could not confirm the local project request"))?;
+  let status = response.status();
+  let headers = response.headers();
+  let empty_router_response = headers
+    .get(header::CACHE_CONTROL)
+    .is_some_and(|value| value == "no-store")
+    && !headers.contains_key(header::CONTENT_TYPE);
+  ensure!(
+    response
+      .content_length()
+      .is_none_or(|bytes| bytes <= MAX_RESPONSE_BYTES as u64),
+    "Project response exceeds its size limit"
+  );
+  let mut body = Vec::new();
+  while let Some(bytes) = response
+    .chunk()
+    .await
+    .map_err(|error| connection_error(error, "Lost the local project response"))?
+  {
     ensure!(
-      response
-        .content_length()
-        .is_none_or(|bytes| bytes <= MAX_RESPONSE_BYTES as u64),
+      body.len().saturating_add(bytes.len()) <= MAX_RESPONSE_BYTES,
       "Project response exceeds its size limit"
     );
-    let mut body = Vec::new();
-    while let Some(bytes) = response
-      .chunk()
-      .await
-      .map_err(|error| connection_error(error, "Lost the local project response"))?
-    {
-      ensure!(
-        body.len().saturating_add(bytes.len()) <= MAX_RESPONSE_BYTES,
-        "Project response exceeds its size limit"
-      );
-      body.extend_from_slice(&bytes);
-    }
-    if !status.is_success() {
-      let message = match serde_json::from_slice::<Failure>(&body) {
-        Ok(body) if status.is_client_error() => body.error,
-        _ => format!("Local project service rejected the request ({status})"),
-      };
-      return Err(ProjectHttpError { status, message }.into());
-    }
-    serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("Invalid response from the local project service"))
+    body.extend_from_slice(&bytes);
   }
+  Ok(WireResponse {
+    status,
+    empty_router_response,
+    body,
+  })
 }

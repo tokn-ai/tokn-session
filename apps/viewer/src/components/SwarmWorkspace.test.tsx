@@ -37,8 +37,17 @@ function snapshot(overrides: Partial<SwarmWorkspaceSnapshot> = {}): SwarmWorkspa
       { id: "audit", task: "audit-export", owner: "writer", provider: "pi", target: { ...worker_target, branch: "worker/audit" },
         observation: null },
     ],
-    reviews: [{ job: "worker", link: { repository: "fixture-team/swarm", number: 7, base_branch: "dev", head_branch: "worker/export" },
-      epoch: 1, evidence: { base_sha, head_sha: review_head, ci: "failing", open: true, draft: false, merged: false }, pending_feedback: 1 }],
+    reviews: [{
+      job: "worker", link: { repository: "fixture-team/swarm", number: 7, base_branch: "dev", head_branch: "worker/export" },
+      epoch: 1, pending_feedback: 1,
+      evidence: {
+        base_sha, head_sha: review_head, ci: "failing", open: true, draft: false, merged: false,
+        failure_diagnostics: {
+          checks: [{ source: "check_run", label: "Export checks", conclusion: "timed_out" }],
+          omitted_count: 1,
+        },
+      },
+    }],
     artifacts: [{ id: "artifact", task: "publish-export", title: "Export examples", author: "writer", revision: 3,
       latest_decision: { outcome: "accepted" } }],
     ...overrides,
@@ -88,6 +97,8 @@ it("shows one task at a time with all workers and each exact review linked by jo
   expect(review).toHaveTextContent("Failing");
   expect(review).toHaveTextContent("Review covers a different commit");
   expect(review).toHaveTextContent(review_head);
+  expect(within(review).getByRole("list", { name: "Failed checks" })).toHaveTextContent("Export checks Timed out");
+  expect(review).toHaveTextContent("1 additional failing check");
   expect(within(parallel!).getByText("Grok Build · river")).toBeInTheDocument();
   expect(within(parallel!).queryByRole("region", { name: "Pull request" })).not.toBeInTheDocument();
   expect(within(details).getByText("Export examples")).toBeInTheDocument();
@@ -101,6 +112,30 @@ it("shows one task at a time with all workers and each exact review linked by jo
   expect(screen.queryByText("fixture-team/swarm#7")).not.toBeInTheDocument();
   unmount();
   expect(close).toHaveBeenCalledExactlyOnceWith("reviewer-connection");
+});
+
+it("clears named failures when the next observed revision passes", async () => {
+  const update = deferred<SwarmWorkspaceSnapshot | null>();
+  watch.mockReturnValueOnce(update.promise);
+  render(<SwarmWorkspace />);
+  connect();
+  expect(await screen.findByText("Export checks")).toBeInTheDocument();
+
+  const review = snapshot().reviews[0]!;
+  await act(async () => {
+    update.resolve(snapshot({
+      revision: 6,
+      reviews: [{
+        ...review,
+        epoch: 2,
+        evidence: { base_sha, head_sha: checkout_head, ci: "passing", open: true, draft: false, merged: false },
+      }],
+    }));
+  });
+  const details = screen.getByRole("region", { name: "Pull request" });
+  expect(details).toHaveTextContent("Passing");
+  expect(details).toHaveTextContent(checkout_head);
+  expect(within(details).queryByRole("list", { name: "Failed checks" })).not.toBeInTheDocument();
 });
 
 it("shows stale data while the host is unavailable and resumes from the last revision", async () => {

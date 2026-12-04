@@ -571,11 +571,15 @@ tokn-swarm project --profile ~/.tokn/swarm/profiles/river ci stop "$job_id"
 
 The watcher continues after the command exits and after the worker stops. It
 publishes the CI summary for the verified base and head pair and moves to a new
-review epoch when that pair changes. While GitHub or the project host is
-temporarily unavailable, the previous verified evidence stays visible. Use
-`ci status` on the watcher client to see when it last refreshed. Project `watch` and
-`attention --watch` resume from the last displayed revision after a temporary
-host outage.
+review epoch when that pair changes. Project attention, task history, and the
+Viewer's pull request card show a bounded list of failed check names and
+outcomes for the observed revision. Teammates can read those names with their
+Swarm profile. Logs, links, and annotations are handled by the forge client.
+
+While GitHub or the project host is temporarily unavailable, the previous
+verified evidence stays visible. Use `ci status` on the watcher client to see
+when it last refreshed. Project `watch` and `attention --watch` resume from the
+last displayed revision after a temporary host outage.
 
 ### Restore watchers after restarting a client
 
