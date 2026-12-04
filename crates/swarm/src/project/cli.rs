@@ -201,7 +201,7 @@ enum ProjectCommand {
   /// Read the original worker's private answer receipt by request ID.
   AnswerStatus {
     job: Uuid,
-    /// The request ID from the original answer JSON.
+    /// The private request ID from the original worker answer.
     #[arg(long)]
     request_id: Uuid,
   },
