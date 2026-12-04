@@ -431,6 +431,33 @@ Use `project attention --watch` to follow the queue or `--watch --after` with
 the last activity revision to resume it. Read an agent's private request on
 the worker client with `project job JOB_ID --local`.
 
+### Ask a teammate to review an exact revision
+
+Read the current review epoch, base, and head with `project review-history`.
+Send those values to the named reviewer with the linked job ID.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex peer request-review "$job_id" \
+  --to river --epoch "$epoch" --expect-base "$base" --expect-head "$head" \
+  --note 'Review the export tests on this revision.'
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river peer inbox
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river peer review "$peer_request"
+```
+
+The inbox shows the selected PR and revision to the sender and reviewer.
+The reviewer opens the exact diff and retained CI evidence using their own
+GitHub CLI access, then can answer with `peer reply`. When an open PR moves,
+the old handoff is marked superseded. It can still open its exact comparison
+while that review epoch remains in history. Send a fresh review request for
+the revised commit. An unavailable inbox label means the current linked
+review is closed or no longer available.
+
+If the response to `request-review` is interrupted, repeat it with the
+printed `--request-id` and the original fields. Exact replay returns the
+original handoff even after the PR advances. The command also accepts the
+original recipient's member ID as `--to`. Creating a handoff only updates
+the project. Review and merge actions remain subject to GitHub authorization.
+
 ### Report a task blocker
 
 A teammate can record a human decision or dependency needed for an open task.

@@ -36,6 +36,7 @@ const TIMELINE_ATTENTION_HEADER: &str = "x-tokn-swarm-timeline-attention";
 const PREPARED_WORKTREES_HEADER: &str = "x-tokn-swarm-prepared-worktrees";
 const REVIEW_DECISIONS_HEADER: &str = "x-tokn-swarm-review-decisions";
 const INTEGRATION_COMPLETIONS_HEADER: &str = "x-tokn-swarm-integration-completions";
+const PEER_REVIEW_HANDOFFS_HEADER: &str = "x-tokn-swarm-peer-review-handoffs";
 const FEATURE_VERSION: &str = "1";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
 const TASK_BLOCKERS_PATH: &str = "/v2/features/task-blockers";
@@ -43,6 +44,7 @@ const PREPARED_WORKTREES_PATH: &str = "/v2/features/prepared-worktrees";
 const REVIEW_HISTORY_PATH: &str = "/v2/features/review-history";
 const REVIEW_DECISIONS_PATH: &str = "/v2/features/review-decisions";
 const INTEGRATION_COMPLETIONS_PATH: &str = "/v2/features/integration-completions";
+const PEER_REVIEW_HANDOFFS_PATH: &str = "/v2/features/peer-review-handoffs";
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -64,6 +66,7 @@ struct WireFeatures {
   prepared_worktrees: bool,
   review_decisions: bool,
   integration_completions: bool,
+  peer_review_handoffs: bool,
 }
 
 impl WireFeatures {
@@ -77,6 +80,7 @@ impl WireFeatures {
       prepared_worktrees: requested(PREPARED_WORKTREES_HEADER),
       review_decisions: requested(REVIEW_DECISIONS_HEADER),
       integration_completions: requested(INTEGRATION_COMPLETIONS_HEADER),
+      peer_review_handoffs: requested(PEER_REVIEW_HANDOFFS_HEADER),
     }
   }
 }
@@ -153,6 +157,21 @@ impl WireVersion {
             }
           }
         }
+        _ => {}
+      }
+    }
+    if self == Self::V1 || !features.peer_review_handoffs {
+      match &mut reply {
+        Reply::PeerInbox(inbox) => {
+          inbox.review_states.clear();
+          for request in &mut inbox.requests {
+            request.pinned_review = None;
+          }
+        }
+        Reply::PeerRequest(Some(request)) => request.pinned_review = None,
+        // A legacy coordinator cannot receive the exact pin alongside a
+        // routed note. Leave that handoff available to a compatible reader.
+        Reply::RoutedPeers(requests) => requests.retain(|request| request.pinned_review.is_none()),
         _ => {}
       }
     }
@@ -392,6 +411,10 @@ pub(super) fn router(store: Store, port: u16) -> Router {
     .route(
       INTEGRATION_COMPLETIONS_PATH,
       get(|| async { Json(Capabilities { version: 1 }) }),
+    )
+    .route(
+      PEER_REVIEW_HANDOFFS_PATH,
+      get(|| async { Json(Capabilities { version: 1 }) }),
     );
   project_router(routes, store, port)
 }
@@ -485,6 +508,7 @@ async fn read_command(version: WireVersion, request: Request) -> Result<Command,
     || is_prepared_worktree_write(&command)
     || is_review_decision_write(&command)
     || is_integration_completion_write(&command)
+    || is_peer_review_handoff_write(&command)
     || matches!(command, Command::ReviewHistory { .. })
   {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
@@ -521,6 +545,10 @@ fn is_integration_completion_write(command: &Command) -> bool {
   matches!(command, Command::CompleteIntegrated { .. })
 }
 
+fn is_peer_review_handoff_write(command: &Command) -> bool {
+  matches!(command, Command::SendPeerReview { .. })
+}
+
 async fn project_command(
   State(state): State<Service>,
   Extension(version): Extension<WireVersion>,
@@ -532,6 +560,7 @@ async fn project_command(
   if (is_prepared_worktree_write(&command) && !features.prepared_worktrees)
     || (is_review_decision_write(&command) && !features.review_decisions)
     || (is_integration_completion_write(&command) && !features.integration_completions)
+    || (is_peer_review_handoff_write(&command) && !features.peer_review_handoffs)
   {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
   }
@@ -756,6 +785,111 @@ mod tests {
         },
       },
     )
+  }
+
+  #[tokio::test]
+  async fn pinned_review_handoffs_are_private_and_keep_the_legacy_peer_wire_shape() {
+    use super::super::peer_exchange::PeerReviewInput;
+
+    let (_directory, store, owner) = project();
+    let (job, publication) = ci_publication(&store, &owner);
+    store.command(Some(&owner), publication).unwrap();
+    let invite = |name: &str| {
+      let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
+      let member = Credential::generate(owner.project_id, invitation.member_id);
+      store
+        .command(
+          Some(&owner),
+          Command::Invite {
+            name: name.into(),
+            invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+          },
+        )
+        .unwrap();
+      store
+        .command(
+          None,
+          Command::Join {
+            invitation,
+            credential: Credential::from_bearer(&member.bearer()).unwrap(),
+          },
+        )
+        .unwrap();
+      member
+    };
+    let reviewer = invite("reviewer");
+    let witness = invite("witness");
+    let id = Uuid::new_v4();
+    let command = Command::SendPeerReview {
+      input: PeerReviewInput {
+        id,
+        recipient: reviewer.member_id,
+        job,
+        epoch: 1,
+        base_sha: "a".repeat(40),
+        head_sha: "b".repeat(40),
+        note: "Private fixture review handoff".into(),
+      },
+    };
+    let app = router(store.clone(), PORT);
+    let opted_in = |mut request: Request| {
+      request
+        .headers_mut()
+        .insert(PEER_REVIEW_HANDOFFS_HEADER, HeaderValue::from_static(FEATURE_VERSION));
+      request
+    };
+    let v2 = WireVersion::V2.command();
+    for request in [
+      opted_in(post(COMMAND_PATH, &command, Some(&owner))),
+      post(v2, &command, Some(&owner)),
+    ] {
+      assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+      );
+    }
+    assert!(matches!(
+      store.command(Some(&reviewer), Command::PeerRequest { id }).unwrap(),
+      Reply::PeerRequest(None)
+    ));
+    let response = app
+      .clone()
+      .oneshot(opted_in(post(v2, &command, Some(&owner))))
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+      .await
+      .unwrap();
+    let Reply::PeerRequest(Some(request)) = serde_json::from_slice(&body).unwrap() else {
+      panic!("expected a pinned peer request");
+    };
+    assert_eq!(request.pinned_review.unwrap().job, job);
+    for (path, member, opted) in [
+      (COMMAND_PATH, &reviewer, true),
+      (v2, &reviewer, false),
+      (v2, &reviewer, true),
+      (v2, &witness, true),
+    ] {
+      let request = post(path, &Command::PeerInbox, Some(member));
+      let request = if opted { opted_in(request) } else { request };
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
+      let body = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+        .await
+        .unwrap();
+      let Reply::PeerInbox(inbox) = serde_json::from_slice(&body).unwrap() else {
+        panic!("expected peer inbox");
+      };
+      let visible = member.member_id == reviewer.member_id;
+      let upgraded = visible && path == v2 && opted;
+      assert_eq!(inbox.requests.len(), usize::from(visible));
+      assert_eq!(inbox.review_states.len(), usize::from(upgraded));
+      if visible {
+        assert_eq!(inbox.requests[0].id, id);
+        assert_eq!(inbox.requests[0].pinned_review.is_some(), upgraded);
+      }
+    }
   }
 
   #[tokio::test]
@@ -2438,6 +2572,15 @@ impl Client {
         )
         .await?;
     }
+    if is_peer_review_handoff_write(&command) {
+      self
+        .require_feature(
+          version,
+          PEER_REVIEW_HANDOFFS_PATH,
+          "Update the Swarm project host before requesting review of an exact revision",
+        )
+        .await?;
+    }
     if version == WireVersion::V1
       && let Command::PublishReview { evidence, .. } = &mut command
     {
@@ -2448,6 +2591,7 @@ impl Client {
       prepared_worktrees: true,
       review_decisions: true,
       integration_completions: true,
+      peer_review_handoffs: true,
     };
     self
       .post(version, version.command(), credential, &command, features)
@@ -2537,6 +2681,9 @@ impl Client {
       }
       if features.integration_completions {
         request = request.header(INTEGRATION_COMPLETIONS_HEADER, FEATURE_VERSION);
+      }
+      if features.peer_review_handoffs {
+        request = request.header(PEER_REVIEW_HANDOFFS_HEADER, FEATURE_VERSION);
       }
     }
     if let Some(credential) = credential {

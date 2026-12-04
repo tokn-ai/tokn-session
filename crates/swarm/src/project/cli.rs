@@ -26,7 +26,7 @@ use super::open_pr::{self, OpenPrArgs};
 use super::peer_cli::{self, PeerCommand};
 use super::prepare_cli::{self, PrepareArgs};
 use super::publisher;
-use super::review_history::ReviewHistoryJobs;
+use super::review_history::{HistoricalReview, ReviewHistoryJobs};
 use super::review_job::{Detail, FeedbackReceiptDelivery, FeedbackRequest, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReportedReviewDecision, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
@@ -760,21 +760,7 @@ impl ProjectArgs {
           if json {
             return print_json(&history);
           }
-          display_review_history_link(&history.link)?;
-          display_review_revision(&history.revision, history.current_epoch)?;
-          for report in &history.reported_decisions {
-            display_review_decision(report)?;
-          }
-          if let Some(discussion) = &history.discussion {
-            discussion.display_comparison_notice()?;
-          }
-          if let Some(diff) = &history.diff {
-            print_line(format_args!("{}", crate::terminal_text(diff)))?;
-          }
-          if let Some(discussion) = &history.discussion {
-            discussion.display()?;
-          }
-          return Ok(());
+          return display_historical_review(&history);
         }
         let history = history_jobs.list(job).await?;
         if json {
@@ -1304,6 +1290,24 @@ pub(super) fn display_failure_diagnostics(diagnostics: Option<&super::reviews::F
       "  Additional failing checks {}",
       diagnostics.omitted_count
     ))?;
+  }
+  Ok(())
+}
+
+pub(super) fn display_historical_review(history: &HistoricalReview) -> Result<()> {
+  display_review_history_link(&history.link)?;
+  display_review_revision(&history.revision, history.current_epoch)?;
+  for report in &history.reported_decisions {
+    display_review_decision(report)?;
+  }
+  if let Some(discussion) = &history.discussion {
+    discussion.display_comparison_notice()?;
+  }
+  if let Some(diff) = &history.diff {
+    print_line(format_args!("{}", crate::terminal_text(diff)))?;
+  }
+  if let Some(discussion) = &history.discussion {
+    discussion.display()?;
   }
   Ok(())
 }

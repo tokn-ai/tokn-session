@@ -86,6 +86,14 @@ verified GitHub CLI account. The exact live pair uses GitHub's PR diff.
 Retained pairs keep the commit comparison and label original GitHub
 coordinates as historical. The read rechecks both PR commits and project
 access before exposing private comment bodies. It leaves shared state untouched.
+Use `project peer request-review JOB --to TEAMMATE --epoch N --expect-base BASE
+--expect-head HEAD --note NOTE` to hand off a current exact review.
+The project derives the task and linked PR from the job. The participants'
+inboxes show the pin and whether the open PR has superseded it.
+`project peer review ID` opens the exact retained review through local GitHub
+authorization. A replay returns the original request without retargeting it.
+Explicit coordinator imports include the same pin. State format 15 retains the
+handoff, and upgraded V2 clients opt in to its private peer response fields.
 Fresh GitHub reviews reserve a private request before submission. Swarm uses
 the same GitHub CLI credential for account verification and submission. The
 original project member and GitHub account can inspect the saved request with
