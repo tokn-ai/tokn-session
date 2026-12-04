@@ -27,6 +27,29 @@ recipient_pilot_receipts() {
   done
 }
 
+recipient_interruption_audit() {
+  docker exec "$owner" /fixture/out/bun -e '
+    const response = await fetch("http://127.0.0.1:7670/worker-interruption/" + process.argv[1],
+      { signal: AbortSignal.timeout(2000) });
+    if (!response.ok) process.exit(1);
+    console.log(await response.text());
+  ' "$1"
+}
+
+recipient_interruption_once() {
+  recipient_interruption_audit "$1" >"$2" && jq -e '.requests == 1' "$2" >/dev/null
+}
+
+recipient_interruption_observed() {
+  local job=$1 status=$2 base=$3 output=$4
+  project "$owner" job "$job" >"$output" && jq -e --arg job "$job" --arg member "$reviewer_id" \
+    --arg status "$status" --arg head "$base" '
+      .id == $job and .owner == $member and .task == "export-b" and .provider == "grok" and
+      (.target | .branch == "export-b-follow-up" and .head == $head and .base_head == $head and (.dirty | not)) and
+      (.observation | .status == $status and .has_session and .worktree == "clean" and .head == $head)
+    ' "$output" >/dev/null
+}
+
 run_recipient_handoff() {
   local task=export-b branch=export-b-follow-up repository=fixture-owner/swarm-reviews
   local primary=/fixture/reviewer-private/source checkout=/fixture/reviewer-private/export-b-follow-up
@@ -34,6 +57,7 @@ run_recipient_handoff() {
   local prefix="$evidence_dir/recipient-handoff"
   local base target_head checkpoint request fingerprint worker_job worker_native interaction
   local peer peer_revision worker_reply artifact reply_marker command actor client original restored
+  local interruption= send_pid cursor
   local worker_message='Create synthetic export B.'
 
   base=$(docker exec "$owner" git --git-dir="$source" rev-parse refs/heads/dev)
@@ -138,8 +162,27 @@ COMMAND
   wait_transcript "$reviewer" "$worker_native" "$reply_marker"
   check_once "$reviewer" "$worker_native" "$worker_message"
 
-  docker exec --env HOME=/tmp/native-home --env USERPROFILE=/tmp/native-home \
-    "$reviewer" /fixture/out/tokn-session daemon stop >/dev/null
+  if [[ $interrupt_active_worker == 1 ]]; then
+    interruption=$(new_id)
+    cursor=$(project "$owner" timeline "$task" | jq -er '.through_revision | numbers')
+    SWARM_FIXTURE_PROJECT_TIMEOUT=55 project "$reviewer" send "$worker_job" \
+      --prompt "SWARM_HANDOFF_INTERRUPT $interruption" </dev/null \
+      >"$prefix-interrupt-send.json" 2>"$prefix-interrupt-send.log" &
+    send_pid=$!
+    wait_for 'the exact Grok worker reaches the held model turn' 80 0.25 \
+      recipient_interruption_once "$interruption" "$prefix-interrupt-model-running.json"
+    wait_for 'the pilot sees the reviewer worker active' 60 0.25 \
+      recipient_interruption_observed "$worker_job" running "$base" "$prefix-interrupt-running.json"
+    docker exec --env HOME=/tmp/native-home --env USERPROFILE=/tmp/native-home \
+      "$reviewer" timeout 25 /fixture/out/tokn-session daemon stop >"$prefix-interrupt-stop.log"
+    wait_for 'the pilot sees the same reviewer worker unavailable' 80 0.25 \
+      recipient_interruption_observed "$worker_job" unavailable "$base" "$prefix-interrupt-unavailable.json"
+    wait "$send_pid" || true
+    jq -e '.status == "unknown"' "$prefix-interrupt-send.json" >/dev/null
+  else
+    docker exec --env HOME=/tmp/native-home --env USERPROFILE=/tmp/native-home \
+      "$reviewer" /fixture/out/tokn-session daemon stop >/dev/null
+  fi
   restored=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_REVIEWER_NATIVE_READY)
   test "$restored" = "$reviewer_native"
   drive "$reviewer" "$reviewer_native" "DOCKER_HANDOFF_EXECUTE $peer $peer_revision" "DOCKER_HANDOFF_STARTED $worker_job" 2
@@ -148,6 +191,28 @@ COMMAND
   jq -es 'map(.receipt | {request_id,session_id,session_key}) | length == 2 and .[0] == .[1]' \
     "$prefix-worker.json" "$prefix-worker-replay.json" >/dev/null
   check_once "$reviewer" "$worker_native" "$worker_message"
+  if [[ -n $interruption ]]; then
+    SWARM_FIXTURE_PROJECT_TIMEOUT=45 project "$reviewer" send "$worker_job" \
+      --prompt "SWARM_HANDOFF_RESUMED $interruption" </dev/null \
+      >"$prefix-reconnect-send.json" 2>"$prefix-reconnect-send.log"
+    jq -e '.status == "accepted"' "$prefix-reconnect-send.json" >/dev/null
+    wait_transcript "$reviewer" "$worker_native" "DOCKER_HANDOFF_RECONNECTED $interruption"
+    check_once "$reviewer" "$worker_native" "SWARM_HANDOFF_RESUMED $interruption"
+    wait_for 'the pilot sees the original reviewer worker idle after the new turn' 80 0.25 \
+      recipient_interruption_observed "$worker_job" idle "$base" "$prefix-interrupt-recovered.json"
+    project "$observer" timeline "$task" --after "$cursor" >"$prefix-interrupt-timeline.json"
+    jq -e --arg job "$worker_job" --arg reviewer "$reviewer_id" --arg id "$interruption" '
+      (.history_gap | not) and (. | tostring | contains($id) | not) and
+      ([.events[] | select(.kind == "job_observed" and .job == $job and .reported_by == $reviewer) |
+        .observation.status] as $phases |
+        ($phases | index("running")) as $active |
+        $active != null and
+        ($phases[$active + 1:] | index("unavailable")) as $missing |
+        $missing != null and ($phases[$active + $missing + 2:] | index("idle")) != null)
+    ' "$prefix-interrupt-timeline.json" >/dev/null
+    recipient_interruption_once "$interruption" "$prefix-interrupt-model-recovered.json"
+    printf '%s\n' 'The pilot observed the reviewer worker become unavailable. After the daemon restarted, the same Grok session answered a fresh prompt.'
+  fi
   transcript "$reviewer" "$worker_native" >"$prefix-native.jsonl"
   worker_reply=$(jq -ers --arg reply "$reply_marker" --arg stdout "SWARM_HANDOFF_REVIEWED_EXPORT_A $target_head FAIL" '
     select(any(.[]; .type == "tool_call" and .record_kind == "result" and .is_error == false and

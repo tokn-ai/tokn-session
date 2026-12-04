@@ -108,6 +108,16 @@ default merge case, the reviewer approves that head and asks the local
 forge to squash it into the disposable `dev` branch. The two-person run
 with real GitHub CI is still upcoming.
 
+### Verify worker recovery after runner loss
+
+Set `SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER=1` when running the Grok fixture.
+This works with either transport. The fixture interrupts the reviewer's
+runner during a real worker turn and checks that the pilot can still see
+the original job and checkout. After restarting the runner, it replays
+the original dispatch and sends a fresh prompt to the same native session.
+The shared timeline records the unavailable worker and its recovery, and
+the synthetic model verifies the interrupted prompt reached it once.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.

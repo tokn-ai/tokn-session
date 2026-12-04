@@ -23,6 +23,8 @@ scenario takes opencode in DIRECTORY or SWARM_OPENCODE_BIN in either mode.
 Set SWARM_FIXTURE_MERGE_CASE to base_moved, readback_failure, poll_failure, or
 blocked_ci to exercise an intervening base push, a one-time read outage, or
 a required-check rejection and retry in the Grok scenario.
+Set SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER=1 to stop the reviewer’s runner
+during a Grok worker turn and verify recovery of the original worker.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -64,6 +66,12 @@ case $merge_case in
     [[ $provider == grok ]] || fail 'Merge variants require the Grok review scenario.'
     ;;
   *) fail 'Choose exact, base_moved, readback_failure, poll_failure, or blocked_ci for SWARM_FIXTURE_MERGE_CASE.' ;;
+esac
+interrupt_active_worker=${SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER:-0}
+case $interrupt_active_worker in
+  0) ;;
+  1) [[ $provider == grok ]] || fail 'Active-worker interruption requires the Grok review scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER.' ;;
 esac
 
 case "${1:-}" in
@@ -286,6 +294,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   case $provider in
     grok)
       printf 'merge_case=%s\n' "$merge_case"
+      printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
       docker exec "$owner" sha256sum /fixture/out/grok
       docker exec "$owner" /fixture/out/grok --version
       ;;
