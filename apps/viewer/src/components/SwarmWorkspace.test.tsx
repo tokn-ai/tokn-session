@@ -13,6 +13,7 @@ vi.mock("../lib/tauri", () => ({
 const base_sha = "a".repeat(40);
 const review_head = "b".repeat(40);
 const checkout_head = "c".repeat(40);
+const reported_at = 1_782_819_600;
 const open = vi.mocked(openSwarmWorkspace);
 const watch = vi.mocked(watchSwarmWorkspace);
 const close = vi.mocked(closeSwarmWorkspace);
@@ -29,13 +30,16 @@ function snapshot(overrides: Partial<SwarmWorkspaceSnapshot> = {}): SwarmWorkspa
       { id: "publish-export", assignee: "river", prompt: "Publish and review the export.", completed: false },
       { id: "audit-export", assignee: "sam", prompt: "Check older exports.", completed: true },
     ],
+    prepared_worktrees: [],
     jobs: [
       { id: "worker", task: "publish-export", owner: "writer", provider: "opencode", target: worker_target,
+        observed_at: reported_at, report_stale: false, preparation_revision: null,
         observation: { status: "running", worktree: "changed", needs_input: true, has_session: true, head: checkout_head } },
       { id: "parallel", task: "publish-export", owner: "reviewer", provider: "grok", target: { ...worker_target, branch: "worker/parallel" },
+        observed_at: reported_at, report_stale: false, preparation_revision: null,
         observation: { status: "idle", worktree: "clean", needs_input: false, has_session: true, head: review_head } },
       { id: "audit", task: "audit-export", owner: "writer", provider: "pi", target: { ...worker_target, branch: "worker/audit" },
-        observation: null },
+        observed_at: null, report_stale: false, preparation_revision: null, observation: null },
     ],
     reviews: [{
       job: "worker", link: { repository: "fixture-team/swarm", number: 7, base_branch: "dev", head_branch: "worker/export" },
@@ -136,6 +140,88 @@ it("clears named failures when the next observed revision passes", async () => {
   expect(details).toHaveTextContent("Passing");
   expect(details).toHaveTextContent(checkout_head);
   expect(within(details).queryByRole("list", { name: "Failed checks" })).not.toBeInTheDocument();
+});
+
+it("follows preparation into the exact worker and retains the worker after reconnect and handoff", async () => {
+  const readiness = deferred<SwarmWorkspaceSnapshot>();
+  const dispatch = deferred<SwarmWorkspaceSnapshot>();
+  const reconnect = deferred<SwarmWorkspaceSnapshot>();
+  const worker_id = "ee1486c9-aa7f-44dd-a8e5-cbe85664a057";
+  const worker = snapshot().jobs[0]!;
+  const target = { ...worker.target, head: base_sha };
+  const verified_at = reported_at - 30;
+  const prepared = { task: worker.task, owner: "reviewer", target, revision: 6, verified_at, linked_job: null };
+  const job = { ...worker, id: worker_id, owner: prepared.owner, target, preparation_revision: prepared.revision };
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: snapshot({ jobs: [], reviews: [] }) });
+  watch.mockReturnValueOnce(readiness.promise).mockReturnValueOnce(dispatch.promise)
+    .mockRejectedValueOnce("unavailable").mockReturnValueOnce(reconnect.promise);
+  render(<SwarmWorkspace />);
+  connect();
+
+  const empty = await screen.findByRole("region", { name: "Prepared worktree" });
+  expect(empty).toHaveTextContent("No prepared worktree shared");
+  expect(screen.getByText("No workers dispatched")).toBeInTheDocument();
+  await act(async () => {
+    readiness.resolve(snapshot({ revision: 6, jobs: [], reviews: [], prepared_worktrees: [prepared] }));
+  });
+  const worktree = screen.getByRole("region", { name: "Prepared worktree" });
+  expect(within(worktree).getByText("river")).toBeInTheDocument();
+  expect(worktree).toHaveTextContent("Clean when verified");
+  expect(worktree).toHaveTextContent("fixture-team/swarm");
+  expect(worktree).toHaveTextContent("worker/export");
+  expect(worktree).toHaveTextContent("refs/heads/dev");
+  expect(within(worktree).getByText(base_sha)).toBeVisible();
+  expect(worktree.querySelector("time")).toHaveAttribute("datetime", new Date(verified_at * 1000).toISOString());
+  expect(within(worktree).queryByRole("link")).not.toBeInTheDocument();
+
+  await act(async () => {
+    dispatch.resolve(snapshot({ revision: 7, jobs: [job], reviews: [], prepared_worktrees: [{ ...prepared, linked_job: worker_id }] }));
+  });
+  expect(await screen.findByText(/Showing the last project update/)).toBeInTheDocument();
+  const link = within(worktree).getByRole("link", { name: worker_id });
+  const job_card = screen.getByRole("article");
+  expect(link).toHaveAttribute("href", `#${job_card.id}`);
+  expect(job_card).toHaveAttribute("tabindex", "-1");
+  expect(job_card).toHaveTextContent("Last reported running");
+  expect(job_card).toHaveTextContent(worker_id);
+
+  const tasks = snapshot().tasks.map((task) => task.id === prepared.task ? { ...task, assignee: "sam" } : task);
+  await waitFor(() => expect(watch).toHaveBeenNthCalledWith(4, { connection_id: "reviewer-connection", after: 7 }), { timeout: 2500 });
+  await act(async () => { reconnect.resolve(snapshot({ revision: 8, board_revision: 5, jobs: [job], reviews: [], tasks })); });
+  expect(screen.queryByRole("region", { name: "Prepared worktree" })).not.toBeInTheDocument();
+  expect(screen.getByText("Assigned to sam · Open")).toBeInTheDocument();
+  expect(screen.getByRole("article")).toHaveTextContent(/Preparation revision\s*6/);
+  expect(screen.getByRole("article")).toHaveTextContent(worker_id);
+  expect(screen.queryByText(/Showing the last project update/)).not.toBeInTheDocument();
+});
+
+it("labels stale observation facts as historical until a fresh worker report arrives", async () => {
+  const update = deferred<SwarmWorkspaceSnapshot>();
+  const current = snapshot();
+  const writer = current.jobs[0]!;
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: { ...current, jobs: [{ ...writer, report_stale: true }] } });
+  watch.mockReturnValueOnce(update.promise);
+  render(<SwarmWorkspace />);
+  connect();
+
+  const card = await screen.findByRole("article");
+  expect(card).toHaveTextContent("Worker report stale");
+  expect(card).toHaveTextContent("Last reported running");
+  expect(card).toHaveTextContent("Input was requested");
+  expect(card).toHaveTextContent(/Last reported worktree\s*Changed/);
+  expect(card).toHaveTextContent("Last reported checkout commit");
+  expect(card).toHaveTextContent("Review differs from the last reported checkout");
+  expect(card.querySelector("time")).toHaveAttribute("datetime", new Date(reported_at * 1000).toISOString());
+  expect(within(card).queryByText("Needs input")).not.toBeInTheDocument();
+
+  await act(async () => {
+    update.resolve({ ...current, revision: 6, jobs: [{ ...writer, observed_at: reported_at + 45 }] });
+  });
+  expect(card).toHaveTextContent("Running");
+  expect(card).toHaveTextContent("Needs input");
+  expect(card).toHaveTextContent("Review covers a different commit");
+  expect(card.querySelector("time")).toHaveAttribute("datetime", new Date((reported_at + 45) * 1000).toISOString());
+  expect(within(card).queryByText("Worker report stale")).not.toBeInTheDocument();
 });
 
 it("shows stale data while the host is unavailable and resumes from the last revision", async () => {

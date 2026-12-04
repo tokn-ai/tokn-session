@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { providerLabel } from "../lib/state";
+import { formatTimestamp, providerLabel } from "../lib/state";
 import { closeSwarmWorkspace, openSwarmWorkspace, watchSwarmWorkspace } from "../lib/tauri";
 import {
-  PROVIDERS, type SwarmWorkspaceCiFailure, type SwarmWorkspaceError, type SwarmWorkspaceJob, type SwarmWorkspaceReview,
-  type SwarmWorkspaceSnapshot, type SwarmWorkspaceTask,
+  PROVIDERS, type SwarmWorkspaceCiFailure, type SwarmWorkspaceError, type SwarmWorkspaceJob,
+  type SwarmWorkspacePreparedWorktree, type SwarmWorkspaceReview, type SwarmWorkspaceSnapshot, type SwarmWorkspaceTask,
 } from "../lib/types";
 import { PanelIcon } from "./Icons";
 import "./SwarmWorkspace.css";
@@ -100,7 +100,42 @@ function releaseConnection(connection_id: string) {
   void closeSwarmWorkspace(connection_id).catch(() => undefined);
 }
 
-function ReviewDetails({ review, checkout_head }: { review: SwarmWorkspaceReview; checkout_head: string | null }) {
+function ReportTime({ seconds }: { seconds: number }) {
+  const date = new Date(seconds * 1000);
+  if (!Number.isFinite(date.getTime())) return <>Timestamp unavailable</>;
+  const timestamp = date.toISOString();
+  return <time dateTime={timestamp} title={timestamp}>{formatTimestamp(timestamp)}</time>;
+}
+
+function PreparedWorktreeDetails({ prepared, owner_name, worker_anchor }: {
+  prepared: SwarmWorkspacePreparedWorktree;
+  owner_name: string;
+  worker_anchor: string | null;
+}) {
+  const { target } = prepared;
+  return <section className="swarm-workspace__preparation" aria-label="Prepared worktree">
+    <h3>Prepared worktree</h3>
+    <dl className="swarm-workspace__facts">
+      <div><dt>Prepared by</dt><dd>{owner_name}</dd></div>
+      <div><dt>Clean when verified</dt><dd><ReportTime seconds={prepared.verified_at} /></dd></div>
+      <div><dt>Repository</dt><dd>{target.repository ?? "Local repository"}</dd></div>
+      <div><dt>Branch</dt><dd>{target.branch ?? "Detached HEAD"}</dd></div>
+      <div><dt>Base</dt><dd>{target.base_ref}<code>{target.base_head}</code></dd></div>
+      <div><dt>Preparation revision</dt><dd>{prepared.revision}</dd></div>
+      {prepared.linked_job && <div><dt>Linked worker</dt><dd>
+        {worker_anchor
+          ? <a className="swarm-workspace__worker-link" href={`#${worker_anchor}`}><code>{prepared.linked_job}</code></a>
+          : <code>{prepared.linked_job}</code>}
+      </dd></div>}
+    </dl>
+  </section>;
+}
+
+function ReviewDetails({ review, checkout_head, report_is_historical }: {
+  review: SwarmWorkspaceReview;
+  checkout_head: string | null;
+  report_is_historical: boolean;
+}) {
   const { link, evidence } = review;
   const failures = evidence?.failure_diagnostics;
   const state = !evidence ? "Linked" : evidence.merged ? "Merged" : !evidence.open ? "Closed" : evidence.draft ? "Draft" : "Open";
@@ -110,7 +145,9 @@ function ReviewDetails({ review, checkout_head }: { review: SwarmWorkspaceReview
       <div><dt>Pull request</dt><dd>{state}</dd></div>
       <div><dt>CI</dt><dd>
         <span className="swarm-workspace__status" data-tone={evidence?.ci}>{evidence ? CI_STATUS[evidence.ci] : "Awaiting review"}</span>
-        {evidence && checkout_head && checkout_head !== evidence.head_sha && <span className="swarm-workspace__muted">Review covers a different commit</span>}
+        {evidence && checkout_head && checkout_head !== evidence.head_sha && <span className="swarm-workspace__muted">
+          {report_is_historical ? "Review differs from the last reported checkout" : "Review covers a different commit"}
+        </span>}
       </dd></div>
       <div><dt>Review base</dt><dd>{link.base_branch}{evidence && <code>{evidence.base_sha}</code>}</dd></div>
       <div><dt>Review head</dt><dd>{link.head_branch}{evidence && <code>{evidence.head_sha}</code>}</dd></div>
@@ -134,47 +171,78 @@ function ReviewDetails({ review, checkout_head }: { review: SwarmWorkspaceReview
   </section>;
 }
 
-function WorkerJob({ job, review, owner_name }: { job: SwarmWorkspaceJob; review?: SwarmWorkspaceReview; owner_name: string }) {
+function WorkerJob({ job, review, owner_name, anchor, snapshot_stale }: {
+  job: SwarmWorkspaceJob;
+  review?: SwarmWorkspaceReview;
+  owner_name: string;
+  anchor: string;
+  snapshot_stale: boolean;
+}) {
   const { observation, target } = job;
   const checkout_head = observation?.head ?? null;
+  const report_is_historical = job.report_stale || snapshot_stale;
   const known_provider = PROVIDERS.find((candidate) => candidate === job.provider);
   const provider = known_provider ? providerLabel(known_provider) : job.provider;
   const worktree = observation ? WORKTREE_STATUS[observation.worktree] : target.dirty ? "Dirty at admission" : "Awaiting observation";
-  return <article className="swarm-workspace__job">
+  const status = observation ? WORKER_STATUS[observation.status] : "Awaiting observation";
+  const observed_checkout_label = report_is_historical ? "Last reported checkout commit" : "Checkout commit";
+  return <article className="swarm-workspace__job" id={anchor} tabIndex={-1}>
     <header>
       <h4>{provider} · {owner_name}</h4>
       <div className="swarm-workspace__worker-status">
-        <span className="swarm-workspace__status" data-tone={observation?.status}>
-          {observation ? WORKER_STATUS[observation.status] : "Awaiting observation"}
+        {job.report_stale && <span className="swarm-workspace__status" data-tone="stale">Worker report stale</span>}
+        <span className="swarm-workspace__status" data-tone={report_is_historical ? undefined : observation?.status}>
+          {report_is_historical && observation ? `Last reported ${status.toLowerCase()}` : status}
         </span>
-        {observation?.needs_input && <span className="swarm-workspace__status" data-tone="needs_input">Needs input</span>}
+        {observation?.needs_input && <span className="swarm-workspace__status" data-tone={report_is_historical ? undefined : "needs_input"}>
+          {report_is_historical ? "Input was requested" : "Needs input"}
+        </span>}
       </div>
     </header>
     <dl className="swarm-workspace__facts">
       <div><dt>Repository</dt><dd>{target.repository ?? "Local repository"}</dd></div>
-      <div><dt>Worktree</dt><dd>{worktree}</dd></div>
-      <div><dt>Branch</dt><dd>{target.branch ?? "Detached HEAD"}</dd></div>
-      <div><dt>{checkout_head ? "Checkout commit" : "Admitted commit"}</dt><dd><code>{checkout_head ?? target.head}</code></dd></div>
+      <div><dt>{report_is_historical && observation ? "Last reported worktree" : "Worktree"}</dt><dd>{worktree}</dd></div>
+      <div><dt>Admitted branch</dt><dd>{target.branch ?? "Detached HEAD"}</dd></div>
+      <div><dt>{checkout_head ? observed_checkout_label : "Admitted commit"}</dt><dd><code>{checkout_head ?? target.head}</code></dd></div>
       <div><dt>Admitted base</dt><dd>{target.base_ref}<code>{target.base_head}</code></dd></div>
+      {job.observed_at !== null && <div><dt>Last report</dt><dd><ReportTime seconds={job.observed_at} /></dd></div>}
+      <div><dt>Worker ID</dt><dd><code>{job.id}</code></dd></div>
+      {job.preparation_revision !== null && <div><dt>Preparation revision</dt><dd>{job.preparation_revision}</dd></div>}
     </dl>
-    {review && <ReviewDetails review={review} checkout_head={checkout_head} />}
+    {review && <ReviewDetails review={review} checkout_head={checkout_head} report_is_historical={report_is_historical} />}
   </article>;
 }
 
-function TaskDetails({ task, snapshot, detail_id }: { task: SwarmWorkspaceTask; snapshot: SwarmWorkspaceSnapshot; detail_id: string }) {
+function TaskDetails({ task, snapshot, detail_id, snapshot_stale }: {
+  task: SwarmWorkspaceTask;
+  snapshot: SwarmWorkspaceSnapshot;
+  detail_id: string;
+  snapshot_stale: boolean;
+}) {
   const jobs = snapshot.jobs.filter((job) => job.task === task.id);
+  const prepared = snapshot.prepared_worktrees.find((candidate) => candidate.task === task.id);
   const reviews = new Map(snapshot.reviews.map((review) => [review.job, review]));
   const artifacts = snapshot.artifacts.filter((artifact) => artifact.task === task.id);
   const names = new Map(snapshot.members.map((member) => [member.id, member.name]));
+  const workerAnchor = (job_id: string) => `${detail_id}-worker-${job_id}`;
+  const linked_worker = jobs.find((job) => job.id === prepared?.linked_job && job.preparation_revision === prepared.revision);
   return <section className="swarm-workspace__task" id={detail_id} aria-labelledby={`${detail_id}-title`}>
     <div className="swarm-workspace__task-head">
       <h2 id={`${detail_id}-title`}>{task.id}</h2>
       <p>Assigned to {task.assignee} · {task.completed ? "Completed" : "Open"}</p>
     </div>
     <p className="swarm-workspace__text">{task.prompt}</p>
+    {prepared
+      ? <PreparedWorktreeDetails prepared={prepared} owner_name={names.get(prepared.owner) ?? "Unknown teammate"}
+          worker_anchor={linked_worker ? workerAnchor(linked_worker.id) : null} />
+      : !task.completed && jobs.length === 0 && <section aria-label="Prepared worktree">
+          <h3>Prepared worktree</h3>
+          <p className="swarm-workspace__muted">No prepared worktree shared</p>
+        </section>}
     <h3>Workers</h3>
     {jobs.length ? <div className="swarm-workspace__job-list">
-      {jobs.map((job) => <WorkerJob key={job.id} job={job} review={reviews.get(job.id)} owner_name={names.get(job.owner) ?? "Unknown teammate"} />)}
+      {jobs.map((job) => <WorkerJob key={job.id} job={job} review={reviews.get(job.id)}
+        owner_name={names.get(job.owner) ?? "Unknown teammate"} anchor={workerAnchor(job.id)} snapshot_stale={snapshot_stale} />)}
     </div> : <p className="swarm-workspace__muted">No workers dispatched</p>}
     <h3>Artifacts</h3>
     {artifacts.length ? <ul className="swarm-workspace__artifacts">
@@ -269,7 +337,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
               </button>
             </li>)}</ul>
           </nav>
-          <TaskDetails task={task} snapshot={view.snapshot} detail_id={detail_id} />
+          <TaskDetails task={task} snapshot={view.snapshot} detail_id={detail_id} snapshot_stale={view.stale} />
         </div> : <p className="swarm-workspace__muted" role="status">No tasks yet</p>}
       </div> : <div className="swarm-workspace__content">
         <form className="swarm-workspace__form" onSubmit={(event) => { void connect(event); }} aria-busy={view.kind === "connecting"}>

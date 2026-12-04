@@ -7,7 +7,7 @@ use super::artifacts::DecisionOutcome;
 use super::cli::{load, profile_path, snapshot};
 use super::reviews::CiState;
 use super::transport::{Client, ProjectHttpError, retryable_project_read};
-use super::{Credential, JobStatus, ProjectSnapshot, WorktreeStatus};
+use super::{Credential, JobStatus, ProjectSnapshot, SharedTarget, WorktreeStatus};
 
 #[cfg(test)]
 mod tests;
@@ -122,6 +122,7 @@ pub struct WorkspaceSnapshot {
   pub brief: String,
   pub members: Vec<WorkspaceMember>,
   pub tasks: Vec<WorkspaceTask>,
+  pub prepared_worktrees: Vec<WorkspacePreparedWorktree>,
   pub jobs: Vec<WorkspaceJob>,
   pub reviews: Vec<WorkspaceReview>,
   pub artifacts: Vec<WorkspaceArtifact>,
@@ -143,13 +144,28 @@ pub struct WorkspaceTask {
 }
 
 #[derive(Serialize)]
+pub struct WorkspacePreparedWorktree {
+  pub task: String,
+  pub owner: Uuid,
+  pub target: WorkspaceTarget,
+  pub revision: u64,
+  /// Host timestamp of the last verified preparation report, in Unix seconds.
+  pub verified_at: u64,
+  pub linked_job: Option<Uuid>,
+}
+
+#[derive(Serialize)]
 pub struct WorkspaceJob {
   pub id: Uuid,
   pub task: String,
   pub owner: Uuid,
   pub provider: String,
   pub target: WorkspaceTarget,
+  pub preparation_revision: Option<u64>,
   pub observation: Option<WorkspaceObservation>,
+  /// Host timestamp of the last accepted worker report, in Unix seconds.
+  pub observed_at: Option<u64>,
+  pub report_stale: bool,
 }
 
 #[derive(Serialize)]
@@ -160,6 +176,19 @@ pub struct WorkspaceTarget {
   pub base_ref: String,
   pub base_head: String,
   pub dirty: bool,
+}
+
+impl From<SharedTarget> for WorkspaceTarget {
+  fn from(target: SharedTarget) -> Self {
+    Self {
+      repository: target.repository,
+      branch: target.branch,
+      head: target.head,
+      base_ref: target.base_ref,
+      base_head: target.base_head,
+      dirty: target.dirty,
+    }
+  }
 }
 
 #[derive(Serialize)]
@@ -318,6 +347,7 @@ impl From<DecisionOutcome> for WorkspaceDecisionOutcome {
 
 impl WorkspaceSnapshot {
   fn from_project(snapshot: ProjectSnapshot, member_id: Uuid) -> Self {
+    let stale_job_reports = snapshot.stale_job_reports;
     Self {
       project_id: snapshot.project_id,
       member_id,
@@ -343,6 +373,18 @@ impl WorkspaceSnapshot {
           completed: task.completion.is_some(),
         })
         .collect(),
+      prepared_worktrees: snapshot
+        .prepared_worktrees
+        .into_iter()
+        .map(|prepared| WorkspacePreparedWorktree {
+          task: prepared.task,
+          owner: prepared.owner,
+          target: prepared.target.into(),
+          revision: prepared.revision,
+          verified_at: prepared.verified_at,
+          linked_job: prepared.linked_job,
+        })
+        .collect(),
       jobs: snapshot
         .jobs
         .into_iter()
@@ -351,14 +393,8 @@ impl WorkspaceSnapshot {
           task: job.task,
           owner: job.owner,
           provider: job.provider,
-          target: WorkspaceTarget {
-            repository: job.target.repository,
-            branch: job.target.branch,
-            head: job.target.head,
-            base_ref: job.target.base_ref,
-            base_head: job.target.base_head,
-            dirty: job.target.dirty,
-          },
+          target: job.target.into(),
+          preparation_revision: job.preparation_revision,
           observation: job.observation.map(|observation| WorkspaceObservation {
             status: observation.status.into(),
             worktree: observation.worktree.into(),
@@ -366,6 +402,8 @@ impl WorkspaceSnapshot {
             has_session: observation.has_session,
             head: observation.head,
           }),
+          observed_at: job.observed_at,
+          report_stale: stale_job_reports.contains(&job.id),
         })
         .collect(),
       reviews: snapshot

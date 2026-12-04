@@ -7,10 +7,11 @@ use tokn_session_storage::update_private_json;
 use crate::board::Task;
 use crate::project::artifacts::{ArtifactInput, DecisionInput};
 use crate::project::cli::Profile;
+use crate::project::jobs::REPORT_TIMEOUT_SECONDS;
 use crate::project::peer_exchange::{PeerRequestInput, PeerRequestKind};
 use crate::project::reviews::{CiFailure, CiFailureConclusion, CiFailureSource, FailureDiagnostics, FeedbackInput};
 use crate::project::transport::{TlsListener, router};
-use crate::project::{Change, Command, JobObservation, ReviewEvidence, SharedReviewLink, SharedTarget, Store};
+use crate::project::{Change, Command, JobObservation, Reply, ReviewEvidence, SharedReviewLink, SharedTarget, Store};
 
 use super::*;
 
@@ -172,6 +173,7 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
     .unwrap();
   let head_commit = serde_json::to_value(owner.snapshot().await.unwrap()).unwrap();
   assert!(head_commit["jobs"][0]["observation"].is_null());
+  assert!(head_commit["jobs"][0]["observed_at"].is_null());
   project
     .store
     .command(
@@ -188,6 +190,11 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
         },
       },
     )
+    .unwrap();
+  let observed_at = project.store.read().unwrap().jobs[&job]
+    .admission
+    .job
+    .observed_at
     .unwrap();
   project
     .store
@@ -295,6 +302,13 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
     )
     .unwrap();
   let review_profile = project.profile("review-profile", &project.reviewer, &project.identity);
+  let legacy_shape = project
+    .store
+    .command(Some(&project.reviewer), Command::Snapshot)
+    .unwrap();
+  let serialized = serde_json::to_value(legacy_shape).unwrap();
+  assert!(serialized["data"].get("prepared_worktrees").is_none());
+  assert!(serialized["data"]["jobs"][0].get("preparation_revision").is_none());
   let (_, review_view) = WorkspaceConnection::open(&review_profile, host.port).await.unwrap();
   let mut reviewer = serde_json::to_value(review_view).unwrap();
   let mut lead = serde_json::to_value(owner.snapshot().await.unwrap()).unwrap();
@@ -322,6 +336,7 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
       view["tasks"],
       json!([{ "id": TASK, "assignee": "lead", "prompt": PROMPT, "completed": false }])
     );
+    assert_eq!(view["prepared_worktrees"], json!([]));
     assert_eq!(
       view["jobs"][0],
       json!({
@@ -330,6 +345,7 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
           "repository": "example/export", "branch": "review-export", "head": head,
           "base_ref": "refs/heads/dev", "base_head": base, "dirty": false
         },
+        "preparation_revision": null, "observed_at": observed_at, "report_stale": false,
         "observation": { "status": "running", "worktree": "dirty", "needs_input": true, "has_session": true, "head": head }
       })
     );
@@ -366,6 +382,157 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
     WorkspaceConnection::open(&wrong_pin, host.port).await,
     Err(WorkspaceError::ProtocolError)
   ));
+  host.stop().await;
+}
+
+#[tokio::test]
+async fn prepared_worktree_and_linked_job_are_visible_after_reconnect_without_private_identifiers() {
+  let mut project = Project::new();
+  let host = project.serve(0).await;
+  let owner_profile = project.profile("owner-worktree-profile", &project.owner, &project.identity);
+  let reviewer_profile = project.profile("reviewer-worktree-profile", &project.reviewer, &project.identity);
+  let (owner, before) = WorkspaceConnection::open(&owner_profile, host.port).await.unwrap();
+  let (reviewer, reviewer_before) = WorkspaceConnection::open(&reviewer_profile, host.port).await.unwrap();
+  assert!(before.prepared_worktrees.is_empty() && before.jobs.is_empty());
+  assert_eq!(before.revision, reviewer_before.revision);
+
+  let publication_id = Uuid::new_v4();
+  let base = "a".repeat(40);
+  let target = SharedTarget {
+    repository: Some("example/export".into()),
+    branch: Some("review-export".into()),
+    head: base.clone(),
+    base_ref: "refs/heads/dev".into(),
+    base_head: base.clone(),
+    dirty: false,
+  };
+  let Reply::PreparedWorktree(prepared) = project
+    .store
+    .command(
+      Some(&project.owner),
+      Command::PublishPreparedWorktree {
+        task: TASK.into(),
+        publication_id,
+        expected_board_revision: before.board_revision,
+        expected_preparation_revision: None,
+        target: target.clone(),
+      },
+    )
+    .unwrap()
+  else {
+    panic!("expected prepared worktree publication");
+  };
+  let expected = |linked_job| {
+    json!({
+      "task": TASK, "owner": project.owner.member_id, "target": target,
+      "revision": prepared.revision, "verified_at": prepared.verified_at, "linked_job": linked_job
+    })
+  };
+  let ready = reviewer.watch(before.revision).await.unwrap().unwrap();
+  assert_eq!(ready.board_revision, before.board_revision);
+  assert_eq!(ready.revision, prepared.revision);
+  assert!(ready.jobs.is_empty());
+  let owner_ready = owner.snapshot().await.unwrap();
+  for view in [&ready, &owner_ready] {
+    assert_eq!(
+      serde_json::to_value(&view.prepared_worktrees).unwrap(),
+      json!([expected(None)])
+    );
+  }
+
+  let port = host.port;
+  host.stop().await;
+  assert!(matches!(
+    reviewer.watch(ready.revision).await,
+    Err(WorkspaceError::Unavailable)
+  ));
+  let job = Uuid::new_v4();
+  let runner_id = Uuid::new_v4();
+  project
+    .store
+    .command(
+      Some(&project.owner),
+      Command::AdmitJob {
+        id: job,
+        runner_id,
+        task: TASK.into(),
+        expected_revision: ready.board_revision,
+        preparation_revision: Some(prepared.revision),
+        provider: "grok".into(),
+        target: target.clone(),
+      },
+    )
+    .unwrap();
+  let observation = JobObservation {
+    status: JobStatus::Running,
+    worktree: WorktreeStatus::Clean,
+    needs_input: false,
+    has_session: true,
+    head: Some(base),
+  };
+  let report = |expected_revision| Command::ObserveJob {
+    id: job,
+    expected_revision,
+    observation: observation.clone(),
+  };
+  project.store.command(Some(&project.owner), report(1)).unwrap();
+  let reported_at = project.store.read().unwrap().jobs[&job]
+    .admission
+    .job
+    .observed_at
+    .unwrap();
+  project.store = Store::new(project.store.path.clone());
+  let host = project.serve(port).await;
+  let active = reviewer.watch(ready.revision).await.unwrap().unwrap();
+  assert_eq!(active.member_id, project.reviewer.member_id);
+  assert_eq!(active.jobs[0].id, job);
+  assert_eq!(active.jobs[0].preparation_revision, Some(prepared.revision));
+  assert_eq!(active.jobs[0].observed_at, Some(reported_at));
+  assert!(!active.jobs[0].report_stale);
+  let workspace = serde_json::to_value(&active).unwrap();
+  assert_eq!(workspace["prepared_worktrees"], json!([expected(Some(job))]));
+  project
+    .store
+    .expire_job_reports(reported_at + REPORT_TIMEOUT_SECONDS)
+    .unwrap();
+  let stale = reviewer.watch(active.revision).await.unwrap().unwrap();
+  let expected_observation = &workspace["jobs"][0]["observation"];
+  assert!(stale.jobs[0].report_stale);
+  assert_eq!(stale.jobs[0].observed_at, Some(reported_at));
+  let stale = serde_json::to_value(&stale).unwrap();
+  assert_eq!(&stale["jobs"][0]["observation"], expected_observation);
+  project.store.command(Some(&project.owner), report(2)).unwrap();
+  let recovered = reviewer
+    .watch(stale["revision"].as_u64().unwrap())
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(!recovered.jobs[0].report_stale);
+  assert_eq!(
+    serde_json::to_value(&recovered.jobs[0].observation).unwrap(),
+    *expected_observation
+  );
+
+  for view in [
+    workspace,
+    stale,
+    serde_json::to_value(ready).unwrap(),
+    serde_json::to_value(recovered).unwrap(),
+  ] {
+    let encoded = view.to_string();
+    for private in [
+      project.owner.secret.as_str(),
+      project.reviewer.secret.as_str(),
+      project.directory.path().to_str().unwrap(),
+      &runner_id.to_string(),
+      &publication_id.to_string(),
+    ] {
+      assert!(
+        !encoded.contains(private),
+        "private value crossed the workspace boundary"
+      );
+    }
+  }
   host.stop().await;
 }
 
