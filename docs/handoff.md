@@ -75,8 +75,12 @@ assignment and completion use the board revision.
 the profile's enabled checks-only CI watches after a client restart. It checks
 the retained bindings and reports the local disposition of each watcher.
 The per-task timeline retains typed job, checkout, review, CI and board changes
-in the project store. Teammates can replay them from a cursor after restart.
-It reports a history gap after eviction or when a cursor predates the upgrade.
+in the project store. It also records attributed blocker reports and resolutions,
+host-detected stale reports grouped by task, and the next accepted observation
+after expiry. Notes remain in the task view. Teammates can replay activity from
+a cursor after restart. The response reports retention gaps. Older clients
+receive the earlier event shapes. The new attention activity begins with the
+upgraded host and uses state format 9.
 The worker client claims and delivers review feedback to its original native
 session. Its owner can authorize a background route for one note expressly
 routed by a named teammate to an exact PR epoch and live Grok worker. The

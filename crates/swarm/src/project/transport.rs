@@ -32,6 +32,8 @@ use super::{Command, Credential, ProjectError, ProjectSnapshot, Reply, Store};
 const COMMAND_PATH: &str = "/v1/command";
 const WATCH_PATH: &str = "/v1/watch";
 const TIMELINE_WATCH_PATH: &str = "/v1/watch/timeline";
+const TIMELINE_ATTENTION_HEADER: &str = "x-tokn-swarm-timeline-attention";
+const TIMELINE_ATTENTION_VERSION: &str = "1";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
 const TASK_BLOCKERS_PATH: &str = "/v2/features/task-blockers";
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
@@ -79,7 +81,12 @@ impl WireVersion {
     }
   }
 
-  fn reply(self, mut reply: Reply) -> Reply {
+  fn reply(self, mut reply: Reply, timeline_attention: bool) -> Reply {
+    if let Reply::Timeline(batch) = &mut reply
+      && (self == Self::V1 || !timeline_attention)
+    {
+      batch.project_legacy();
+    }
     if self == Self::V1 {
       match &mut reply {
         Reply::Snapshot(snapshot) => {
@@ -103,6 +110,11 @@ impl WireVersion {
     }
     reply
   }
+}
+
+fn requests_timeline_attention(headers: &HeaderMap) -> bool {
+  let mut values = headers.get_all(TIMELINE_ATTENTION_HEADER).iter();
+  values.next().is_some_and(|value| value == TIMELINE_ATTENTION_VERSION) && values.next().is_none()
 }
 
 fn omit_failure_diagnostics(evidence: &mut Option<super::ReviewEvidence>) {
@@ -414,6 +426,7 @@ async fn project_command(
   request: Request,
 ) -> Result<Json<Reply>, ApiError> {
   let credential = credential(request.headers())?;
+  let timeline_attention = requests_timeline_attention(request.headers());
   let command = read_command(version, request).await?;
   let permit = state.commands.try_acquire_owned().map_err(|_| ApiError::busy())?;
   // Keep both the permit and the operation alive if the HTTP client disconnects.
@@ -422,7 +435,7 @@ async fn project_command(
     state
       .store
       .command(credential.as_ref(), command)
-      .map(|reply| Json(version.reply(reply)))
+      .map(|reply| Json(version.reply(reply, timeline_attention)))
       .map_err(ApiError::from)
   })
   .await
@@ -442,7 +455,7 @@ async fn project_watch(
     credential,
     after,
     || Command::Snapshot,
-    |reply| match version.reply(reply) {
+    |reply| match version.reply(reply, false) {
       Reply::Snapshot(snapshot) => Ok((snapshot.revision, snapshot)),
       _ => Err(ApiError::internal()),
     },
@@ -458,6 +471,7 @@ async fn timeline_watch(
   request: Result<Json<TimelineWatchRequest<String>>, JsonRejection>,
 ) -> Result<Json<Option<TimelineBatch>>, ApiError> {
   let credential = credential(&headers)?.ok_or(ProjectError::Unauthorized)?;
+  let timeline_attention = requests_timeline_attention(&headers);
   let TimelineWatchRequest { task, after } = body(request)?;
   watch_revision(
     state,
@@ -467,7 +481,7 @@ async fn timeline_watch(
       task: task.clone(),
       after: Some(after),
     },
-    |reply| match version.reply(reply) {
+    |reply| match version.reply(reply, timeline_attention) {
       Reply::Timeline(batch) => Ok((batch.through_revision, batch)),
       _ => Err(ApiError::internal()),
     },
@@ -1078,6 +1092,166 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn timeline_attention_is_opt_in_on_v2_reads_and_watches() {
+    use super::super::{JobObservation, JobStatus, WorktreeStatus};
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+
+    let (_directory, store, owner) = project();
+    let (job, _) = ci_publication(&store, &owner);
+    let initial = store.read().unwrap();
+    let after = initial.revision;
+    let job_revision = initial.jobs[&job].admission.job.revision;
+    let blocker = Uuid::new_v4();
+    for command in [
+      Command::ReportBlocker {
+        task: "build".into(),
+        id: blocker,
+        note: "Fixture blocker detail".into(),
+      },
+      Command::ResolveBlocker {
+        id: blocker,
+        note: "Fixture resolution detail".into(),
+      },
+    ] {
+      store.command(Some(&owner), command).unwrap();
+    }
+    let sample = JobObservation {
+      status: JobStatus::Running,
+      worktree: WorktreeStatus::Clean,
+      needs_input: false,
+      has_session: true,
+      head: Some("b".repeat(40)),
+    };
+    let observe = |expected_revision, observation| {
+      store
+        .command(
+          Some(&owner),
+          Command::ObserveJob {
+            id: job,
+            expected_revision,
+            observation,
+          },
+        )
+        .unwrap();
+    };
+    observe(job_revision, sample.clone());
+    store.expire_job_reports(u64::MAX).unwrap();
+    observe(job_revision + 1, sample.clone());
+    store.expire_job_reports(u64::MAX).unwrap();
+    let fresh_head = "c".repeat(40);
+    observe(
+      job_revision + 2,
+      JobObservation {
+        status: JobStatus::Idle,
+        head: Some(fresh_head.clone()),
+        ..sample
+      },
+    );
+    let through = store.read().unwrap().revision;
+    let upgraded = [
+      "blocker_reported",
+      "blocker_resolved",
+      "job_observed",
+      "job_reports_stale",
+      "job_report_recovered",
+      "job_reports_stale",
+      "job_report_recovered",
+    ];
+    let legacy = ["job_observed", "job_observed"];
+    let app = router(store.clone(), PORT);
+    for (version, header_values, rich) in [
+      (WireVersion::V1, &[][..], false),
+      (WireVersion::V1, &[TIMELINE_ATTENTION_VERSION][..], false),
+      (WireVersion::V2, &[][..], false),
+      (WireVersion::V2, &["2"][..], false),
+      (
+        WireVersion::V2,
+        &[TIMELINE_ATTENTION_VERSION, TIMELINE_ATTENTION_VERSION][..],
+        false,
+      ),
+      (WireVersion::V2, &[TIMELINE_ATTENTION_VERSION][..], true),
+    ] {
+      let read = post(
+        version.command(),
+        &Command::Timeline {
+          task: "build".into(),
+          after: Some(after),
+        },
+        Some(&owner),
+      );
+      let watch = post(
+        version.timeline(),
+        &TimelineWatchRequest { task: "build", after },
+        Some(&owner),
+      );
+      for (mut request, envelope) in [(read, true), (watch, false)] {
+        for &value in header_values {
+          request
+            .headers_mut()
+            .append(TIMELINE_ATTENTION_HEADER, HeaderValue::from_static(value));
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        let batch = if envelope { &json["data"] } else { &json };
+        assert_eq!(batch["through_revision"], through);
+        assert_eq!(batch["history_gap"], false);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains("Fixture blocker detail"));
+        assert!(!text.contains("Fixture resolution detail"));
+        let events = batch["events"].as_array().unwrap();
+        let kinds = events
+          .iter()
+          .map(|event| event["kind"].as_str().unwrap())
+          .collect::<Vec<_>>();
+        let expected: &[&str] = if rich { &upgraded } else { &legacy };
+        assert_eq!(kinds.as_slice(), expected);
+        assert_eq!(events.last().unwrap()["observation"]["head"], fresh_head);
+        assert_eq!(events.last().unwrap()["reported_by"], json!(owner.member_id));
+        if rich {
+          assert_eq!(events[0]["blocker"], json!(blocker));
+          assert_eq!(events[1]["blocker"], json!(blocker));
+          assert_eq!(events[3].get("reported_by"), Some(&Value::Null));
+          assert_eq!(events[3]["jobs"], json!([job]));
+          assert!(events[4]["observation"].is_null());
+        }
+      }
+    }
+
+    // The real client opts in for both paths without changing the request bodies.
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let client = Client::new(port, identity.cert.der()).unwrap();
+    let listener = TlsListener::new(socket, identity.cert.der().to_vec(), identity.key_pair.serialize_der()).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router(store, port)).await });
+    let Reply::Timeline(read) = client
+      .command(
+        Some(&owner),
+        Command::Timeline {
+          task: "build".into(),
+          after: Some(after),
+        },
+      )
+      .await
+      .unwrap()
+    else {
+      panic!("expected a timeline");
+    };
+    let watched = client.watch_timeline(&owner, "build", after).await.unwrap().unwrap();
+    assert_eq!(watched, read);
+    assert_eq!(read.events.len(), upgraded.len());
+    let error = client.watch_timeline(&owner, "build", through + 1).await.unwrap_err();
+    assert_eq!(
+      error.downcast_ref::<ProjectHttpError>().unwrap().status,
+      StatusCode::CONFLICT
+    );
+    server.abort();
+  }
+
+  #[tokio::test]
   async fn artifact_watch_summarizes_a_reloaded_project_and_revocation_blocks_detail() {
     use super::super::artifacts::{ArtifactInput, DecisionInput, DecisionOutcome};
     use super::super::{Change, MAX_PROJECT_BYTES, STATE_VERSION};
@@ -1564,7 +1738,10 @@ impl Client {
     {
       evidence.failure_diagnostics = None;
     }
-    self.post(version, version.command(), credential, &command).await
+    let timeline_attention = matches!(&command, Command::Timeline { .. });
+    self
+      .post(version, version.command(), credential, &command, timeline_attention)
+      .await
   }
 
   async fn require_task_blockers(&self, version: WireVersion) -> Result<()> {
@@ -1585,7 +1762,13 @@ impl Client {
   pub(crate) async fn watch(&self, credential: &Credential, after: u64) -> Result<Option<ProjectSnapshot>> {
     let version = self.wire_version().await?;
     self
-      .post(version, version.watch(), Some(credential), &WatchRequest { after })
+      .post(
+        version,
+        version.watch(),
+        Some(credential),
+        &WatchRequest { after },
+        false,
+      )
       .await
   }
 
@@ -1602,6 +1785,7 @@ impl Client {
         version.timeline(),
         Some(credential),
         &TimelineWatchRequest { task, after },
+        true,
       )
       .await
   }
@@ -1612,6 +1796,7 @@ impl Client {
     path: &str,
     credential: Option<&Credential>,
     payload: &T,
+    timeline_attention: bool,
   ) -> Result<R> {
     let body = serde_json::to_vec(payload).map_err(|_| anyhow::anyhow!("Could not encode the project request"))?;
     ensure!(
@@ -1623,6 +1808,10 @@ impl Client {
       .post(format!("{}{path}", self.base))
       .header(reqwest::header::CONTENT_TYPE, "application/json")
       .body(body);
+    // Older v2 hosts ignore the header and return the original event types.
+    if version == WireVersion::V2 && timeline_attention {
+      request = request.header(TIMELINE_ATTENTION_HEADER, TIMELINE_ATTENTION_VERSION);
+    }
     if let Some(credential) = credential {
       request = request.bearer_auth(credential.bearer());
     }

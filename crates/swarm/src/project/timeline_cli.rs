@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
+use uuid::Uuid;
 
 use crate::{print_json, print_json_line, print_line};
 
 use super::timeline::{Activity, TimelineBatch};
 use super::transport::{Client, retryable_project_read};
-use super::{Command, Credential, Reply};
+use super::{Command, Credential, JobObservation, Reply};
 
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
@@ -113,18 +114,17 @@ fn display(batch: &TimelineBatch) -> Result<()> {
         target.base_ref,
         target.base_head,
       ),
-      Activity::JobObserved { job, observation } => {
-        let mut line = format!(
-          "Job {job}  {:?}  worktree {:?}",
-          observation.status, observation.worktree
-        );
-        if let Some(head) = &observation.head {
-          line.push_str(&format!("  HEAD {head}"));
+      Activity::JobObserved { job, observation } => observed_job(*job, observation),
+      Activity::JobReportsStale { jobs } => {
+        let jobs = jobs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        format!("Project host detected stale worker reports  jobs {jobs}")
+      }
+      Activity::JobReportRecovered { job, observation } => {
+        if let Some(observation) = observation {
+          format!("Worker report recovered  {}", observed_job(*job, observation))
+        } else {
+          format!("Worker report recovered  job {job}")
         }
-        if observation.needs_input {
-          line.push_str("  needs input");
-        }
-        line
       }
       Activity::ReviewUpdated {
         job,
@@ -162,6 +162,18 @@ fn display(batch: &TimelineBatch) -> Result<()> {
         outcome,
         artifact_revision,
       } => format!("Artifact {artifact} revision {artifact_revision}  {outcome:?}"),
+      Activity::BlockerReported { blocker } | Activity::BlockerResolved { blocker } => {
+        let action = if matches!(&event.activity, Activity::BlockerReported { .. }) {
+          "Reported"
+        } else {
+          "Resolved"
+        };
+        let actor = event
+          .reported_by
+          .map(|member| format!("  by {member}"))
+          .unwrap_or_default();
+        format!("{action} blocker {blocker}{actor}")
+      }
     };
     print_line(format_args!("{}  {}", event.revision, crate::terminal_text(&line)))?;
     if let Activity::ReviewUpdated {
@@ -173,4 +185,18 @@ fn display(batch: &TimelineBatch) -> Result<()> {
     }
   }
   Ok(())
+}
+
+fn observed_job(job: Uuid, observation: &JobObservation) -> String {
+  let mut line = format!(
+    "Job {job}  {:?}  worktree {:?}",
+    observation.status, observation.worktree
+  );
+  if let Some(head) = &observation.head {
+    line.push_str(&format!("  HEAD {head}"));
+  }
+  if observation.needs_input {
+    line.push_str("  needs input");
+  }
+  line
 }

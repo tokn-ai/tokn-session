@@ -426,17 +426,27 @@ tokn-swarm --json project timeline examples --after "$last_revision"
 ```
 
 The timeline records the shared changes accepted by the project host,
-including assignments, jobs and checkout observations, linked PRs, CI,
-feedback counts and artifact decisions. It keeps their order across host
-restarts and lets a teammate catch up after a disconnect. Use the batch's
-`through_revision` as the next cursor. JSON watch writes one batch per line.
+including assignments, blockers, worker report freshness, checkout observations,
+linked PRs, CI, feedback counts, and artifact decisions. It keeps their order
+across host restarts and lets a teammate catch up after a disconnect. Use the
+batch's `through_revision` as the next cursor. JSON watch writes one batch per
+line.
+
+Blocker events identify the blocker and the teammate who reported or resolved
+it. Read the notes in `project task`. A host expiry event groups the stale
+worker reports for one task and has a null `reported_by`. The first accepted
+report after expiry records recovery, including the new observation when it
+changed.
 
 The host keeps up to 256 recent events across the project and evicts older events
 so timeline growth does not prevent other project changes. If a cursor predates
 the task's retained activity, the response reports a `history_gap` and an
-`available_after` revision. Existing projects start recording after upgrade.
+`available_after` revision. Attention events begin after the host upgrade.
+Older clients receive the timeline events they support. When upgrading a
+client, reread retained history to see attention events behind its old cursor.
 Native session IDs, local checkout paths and message content stay in their
-existing private or explicitly shared views.
+existing private or explicitly shared views. A host rollback requires a
+project state backup from before the upgrade to state format 9.
 
 ### Prepare a worktree for an assigned task
 

@@ -58,7 +58,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 8;
+const STATE_VERSION: u32 = 9;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -538,14 +538,20 @@ impl Store {
         let mut state = existing
           .filter(State::supported)
           .ok_or("Unknown or uninitialized live project")?;
-        let expired: Vec<_> = state.expired_job_reports(now).collect();
-        if expired.is_empty() {
+        let mut by_task = BTreeMap::<String, Vec<Uuid>>::new();
+        for job in state.expired_job_reports(now) {
+          by_task.entry(job.task.clone()).or_default().push(job.id);
+        }
+        if by_task.is_empty() {
           unchanged = true;
           return Err("No worker reports expired".into());
         }
-        state.stale_job_reports.extend(expired);
         state.timeline.start(state.revision);
         state.advance_activity();
+        for (task, jobs) in by_task {
+          state.stale_job_reports.extend(jobs.iter().copied());
+          state.timeline.record_stale_reports(state.revision, task, jobs);
+        }
         state.version = STATE_VERSION;
         Ok(state)
       },

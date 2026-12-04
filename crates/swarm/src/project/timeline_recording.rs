@@ -8,7 +8,9 @@ use super::{Change, Command, Reply, State};
 pub(super) enum ActivitySource {
   Task(String, Activity),
   Admission,
-  Observation(Uuid),
+  Observation { job: Uuid, changed: bool, was_stale: bool },
+  BlockerReported,
+  BlockerResolved,
   Review(Uuid),
   Feedback(Uuid, (usize, usize)),
   ArtifactPublished,
@@ -34,11 +36,19 @@ impl ActivitySource {
       Command::AdmitJob { .. } => Self::Admission,
       Command::ObserveJob { id, observation, .. } => {
         let current = state.jobs.get(id)?.admission.job.observation.as_ref();
-        if current == Some(observation) {
+        let changed = current != Some(observation);
+        let was_stale = state.stale_job_reports.contains(id);
+        if !changed && !was_stale {
           return None;
         }
-        Self::Observation(*id)
+        Self::Observation {
+          job: *id,
+          changed,
+          was_stale,
+        }
       }
+      Command::ReportBlocker { .. } => Self::BlockerReported,
+      Command::ResolveBlocker { .. } => Self::BlockerResolved,
       Command::LinkReview { job, .. } | Command::PublishReview { job, .. } => Self::Review(*job),
       Command::QueueFeedback { job, .. } | Command::ClaimFeedback { job, .. } | Command::FinishFeedback { job, .. } => {
         let review = state.reviews.get(job)?.summary(*job);
@@ -67,15 +77,35 @@ impl ActivitySource {
           },
         )
       }
-      Self::Observation(job) => {
+      Self::Observation {
+        job,
+        changed,
+        was_stale,
+      } => {
         let shared = &state.jobs.get(&job)?.admission.job;
-        (
-          shared.task.clone(),
+        let activity = if was_stale {
+          Activity::JobReportRecovered {
+            job,
+            observation: if changed { shared.observation.clone() } else { None },
+          }
+        } else {
           Activity::JobObserved {
             job,
             observation: shared.observation.clone()?,
-          },
-        )
+          }
+        };
+        (shared.task.clone(), activity)
+      }
+      Self::BlockerReported | Self::BlockerResolved => {
+        let Reply::Blocker(blocker) = reply else {
+          return None;
+        };
+        let activity = if matches!(self, Self::BlockerResolved) {
+          Activity::BlockerResolved { blocker: blocker.id }
+        } else {
+          Activity::BlockerReported { blocker: blocker.id }
+        };
+        (blocker.task.clone(), activity)
       }
       Self::Review(job) => {
         let review = state.reviews.get(&job)?.summary(job);
@@ -262,7 +292,7 @@ mod tests {
       batch
         .events
         .iter()
-        .all(|event| event.task == "selected" && event.reported_by == owner.member_id)
+        .all(|event| event.task == "selected" && event.reported_by == Some(owner.member_id))
     );
     assert_eq!(
       batch
