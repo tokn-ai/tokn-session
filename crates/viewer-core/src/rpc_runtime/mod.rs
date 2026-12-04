@@ -102,7 +102,14 @@ struct Host {
 #[derive(Clone)]
 pub(crate) struct CoordinatorScope {
   endpoint: CoordinatorToolEndpoint,
+  planned_native_id: Option<String>,
   native: Arc<Mutex<CoordinatorNative>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CoordinatorTarget<'a> {
+  Create { planned_id: Option<&'a str> },
+  Restore { native_id: &'a str },
 }
 
 enum CoordinatorNative {
@@ -112,29 +119,64 @@ enum CoordinatorNative {
 }
 
 impl CoordinatorScope {
-  fn new(endpoint: CoordinatorToolEndpoint, native_id: Option<&str>) -> Self {
+  fn new(endpoint: CoordinatorToolEndpoint, target: CoordinatorTarget<'_>) -> Self {
+    let (planned_native_id, native) = match target {
+      CoordinatorTarget::Create { planned_id } => (planned_id.map(str::to_owned), CoordinatorNative::New),
+      CoordinatorTarget::Restore { native_id } => (None, CoordinatorNative::Known(native_id.into())),
+    };
     Self {
       endpoint,
-      native: Arc::new(Mutex::new(match native_id {
-        Some(id) => CoordinatorNative::Known(id.into()),
-        None => CoordinatorNative::New,
-      })),
+      planned_native_id,
+      native: Arc::new(Mutex::new(native)),
     }
   }
 
-  fn begin_creation(&self) -> Result<(), InteractionError> {
+  fn expected_native_id(&self) -> Option<String> {
+    match &*self.native.lock().unwrap_or_else(|error| error.into_inner()) {
+      CoordinatorNative::Known(id) => Some(id.clone()),
+      _ => self.planned_native_id.clone(),
+    }
+  }
+
+  fn check_target(&self, target: CoordinatorTarget<'_>) -> bool {
     let mut native = self.native.lock().unwrap_or_else(|error| error.into_inner());
-    if !matches!(*native, CoordinatorNative::New) {
+    match target {
+      CoordinatorTarget::Create { planned_id } => {
+        matches!(*native, CoordinatorNative::New) && self.planned_native_id.as_deref() == planned_id
+      }
+      CoordinatorTarget::Restore { native_id } => match &*native {
+        CoordinatorNative::Known(known) => known == native_id,
+        _ if self.planned_native_id.as_deref() == Some(native_id) => {
+          *native = CoordinatorNative::Known(native_id.into());
+          true
+        }
+        _ => false,
+      },
+    }
+  }
+
+  fn begin_creation(&self, planned_id: Option<&str>) -> Result<(), InteractionError> {
+    let mut native = self.native.lock().unwrap_or_else(|error| error.into_inner());
+    if !matches!(*native, CoordinatorNative::New) || self.planned_native_id.as_deref() != planned_id {
       return Err(InteractionError::invalid(
-        "Coordinator tools already belong to a session",
+        "Coordinator tools already belong to a session or require a different reserved identity",
       ));
     }
     *native = CoordinatorNative::Creating;
     Ok(())
   }
 
-  fn created(&self, id: &str) {
-    *self.native.lock().unwrap_or_else(|error| error.into_inner()) = CoordinatorNative::Known(id.into());
+  fn created(&self, id: &str) -> Result<(), InteractionError> {
+    let mut native = self.native.lock().unwrap_or_else(|error| error.into_inner());
+    if !matches!(*native, CoordinatorNative::Creating)
+      || self.planned_native_id.as_deref().is_some_and(|planned| planned != id)
+    {
+      return Err(InteractionError::uncertain(
+        "Native creation did not confirm the coordinator identity",
+      ));
+    }
+    *native = CoordinatorNative::Known(id.into());
+    Ok(())
   }
 
   fn owns(&self, id: &str) -> bool {
@@ -151,9 +193,9 @@ impl RpcRuntimeManager {
     base: &runtime_plan::RuntimePlan,
     request_id: &str,
     endpoint: &CoordinatorToolEndpoint,
-    native_id: Option<&str>,
+    target: CoordinatorTarget<'_>,
   ) -> Result<runtime_plan::RuntimePlan, String> {
-    self.0.resolver.coordinator_plan(base, request_id, endpoint, native_id)
+    self.0.resolver.coordinator_plan(base, request_id, endpoint, target)
   }
 
   pub(crate) fn resolve_plan(

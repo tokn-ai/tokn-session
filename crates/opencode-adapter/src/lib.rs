@@ -1,6 +1,8 @@
 //! Rust control adapter for OpenCode's native V2 server, not its historical V1 store.
 
 mod api;
+mod coordinator_mcp;
+mod coordinator_runtime;
 mod forms;
 mod live;
 mod managed;
@@ -8,6 +10,10 @@ mod normalize;
 mod transport;
 
 use base64::Engine;
+pub use coordinator_mcp::{
+  COORDINATOR_BRIDGE_ARG, COORDINATOR_BRIDGE_ENV, CoordinatorBridgeConfig, run_coordinator_bridge,
+};
+use coordinator_runtime::CoordinatorRuntime;
 use serde_json::{Value, json};
 use std::{
   collections::BTreeMap,
@@ -73,6 +79,7 @@ struct Inner {
   event_task: Mutex<Option<JoinHandle<()>>>,
   child: Mutex<Option<Child>>,
   output_tasks: Mutex<Vec<JoinHandle<()>>>,
+  coordinator: Option<CoordinatorRuntime>,
 }
 
 impl Drop for Inner {
@@ -95,12 +102,38 @@ pub struct OpenCodeAdapter {
 
 impl OpenCodeAdapter {
   pub async fn connect(options: ConnectionOptions) -> Result<Self, InteractionError> {
-    Self::connect_inner(options, None).await
+    Self::connect_inner(options, None, None).await
   }
 
   pub async fn launch(options: LaunchOptions) -> Result<Self, InteractionError> {
+    Self::launch_inner(options, None).await
+  }
+
+  pub async fn launch_coordinator(
+    options: LaunchOptions,
+    bridge: CoordinatorBridgeConfig,
+    bridge_executable: PathBuf,
+    database: PathBuf,
+  ) -> Result<Self, InteractionError> {
+    let (options, scope) = tokio::task::spawn_blocking(move || {
+      let scope = CoordinatorRuntime::prepare(&options, bridge, &bridge_executable, &database)?;
+      Ok::<_, InteractionError>((options, scope))
+    })
+    .await
+    .map_err(|_| InteractionError::unavailable("Could not prepare an isolated OpenCode coordinator"))??;
+    coordinator_runtime::verify_binary(&options.executable, &scope).await?;
+    Self::launch_inner(options, Some(scope)).await
+  }
+
+  async fn launch_inner(
+    options: LaunchOptions,
+    coordinator: Option<CoordinatorRuntime>,
+  ) -> Result<Self, InteractionError> {
     let password = uuid::Uuid::new_v4().to_string();
-    let launch = managed::Launch::start(&options, &password).await?;
+    let launch = match &coordinator {
+      Some(scope) => managed::Launch::start_coordinator(&options, &password, scope).await?,
+      None => managed::Launch::start(&options, &password).await?,
+    };
     let connection = ConnectionOptions {
       runtime_id: options.runtime_id,
       endpoint: launch.endpoint.clone(),
@@ -111,23 +144,37 @@ impl OpenCodeAdapter {
         password,
       }),
     };
-    Self::connect_inner(connection, Some(launch)).await
+    Self::connect_inner(connection, Some(launch), coordinator).await
   }
 
   async fn connect_inner(
     options: ConnectionOptions,
     mut launch: Option<managed::Launch>,
+    coordinator: Option<CoordinatorRuntime>,
   ) -> Result<Self, InteractionError> {
     if options.runtime_id.trim().is_empty() {
       return Err(InteractionError::invalid("OpenCode runtime ID is required"));
     }
-    let transport = Transport::new(
-      &options.endpoint,
-      options.directory.clone(),
-      options.workspace_id.clone(),
-      options.credentials,
-    )?;
+    let transport = if coordinator.is_some() {
+      Transport::new_local(&options.endpoint, options.directory.clone(), options.credentials)?
+    } else {
+      Transport::new(
+        &options.endpoint,
+        options.directory.clone(),
+        options.workspace_id.clone(),
+        options.credentials,
+      )?
+    };
     let (dialect, document, version) = api::discover(&transport).await?;
+    if let Some(scope) = &coordinator {
+      if dialect != api::Dialect::Current || version.as_deref() != Some(coordinator_runtime::VERSION) {
+        return Err(InteractionError::unsupported(
+          "OpenCode did not confirm the verified coordinator runtime version",
+        ));
+      }
+      scope.verify_tools(&transport).await?;
+      scope.verify_saved_permissions(&transport).await?;
+    }
     if dialect == api::Dialect::Current && options.workspace_id.is_some() {
       return Err(InteractionError::unsupported(
         "This OpenCode API does not expose workspace identity; use an explicitly directory-scoped runtime",
@@ -157,6 +204,7 @@ impl OpenCodeAdapter {
       live.clone(),
       receiver,
       valid_instance.clone(),
+      coordinator.as_ref().map(|scope| scope.native_id.clone()),
     );
     Ok(Self {
       inner: Arc::new(Inner {
@@ -179,6 +227,7 @@ impl OpenCodeAdapter {
             .map(|launch| std::mem::take(&mut launch.pumps))
             .unwrap_or_default(),
         ),
+        coordinator,
       }),
     })
   }
@@ -221,6 +270,16 @@ impl OpenCodeAdapter {
   ) -> Result<CreatedSession, InteractionError> {
     self.ensure_open()?;
     self.check_child().await?;
+    let agent = if let Some(scope) = &self.inner.coordinator {
+      if session_id != Some(scope.native_id.as_str()) || agent.is_some() {
+        return Err(InteractionError::invalid(
+          "OpenCode coordinator creation requires its reserved session and agent",
+        ));
+      }
+      Some(scope.agent.clone())
+    } else {
+      agent
+    };
     let model = model
       .map(|model| {
         model
@@ -240,7 +299,7 @@ impl OpenCodeAdapter {
         workspace_id: self.inner.workspace_id.clone(),
         extra: BTreeMap::new(),
       },
-      agent,
+      agent: agent.clone(),
       model,
     })
     .map_err(|_| InteractionError::invalid("Invalid OpenCode creation request"))?;
@@ -259,6 +318,11 @@ impl OpenCodeAdapter {
     if session_id.is_some_and(|expected| expected != session.data.id) {
       return Err(InteractionError::uncertain(
         "OpenCode may have created a session, but returned a different preallocated identity",
+      ));
+    }
+    if self.inner.coordinator.is_some() && session.data.agent != agent {
+      return Err(InteractionError::uncertain(
+        "OpenCode returned a different coordinator agent",
       ));
     }
     if session
@@ -332,6 +396,7 @@ impl OpenCodeAdapter {
   }
 
   async fn session(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
+    self.check_coordinator_target(id)?;
     let envelope: Envelope<wire::SessionInfo> = self.inner.transport.json(&["api", "session", id]).await?;
     if envelope.data.id != id {
       return Err(InteractionError::new(
@@ -340,8 +405,31 @@ impl OpenCodeAdapter {
       ));
     }
     self.check_location(&envelope.data.location)?;
+    if let Some(scope) = &self.inner.coordinator
+      && envelope.data.agent.as_deref() != Some(scope.agent.as_str())
+    {
+      return Err(InteractionError::new(
+        ErrorKind::StaleTarget,
+        "The OpenCode coordinator agent changed",
+      ));
+    }
     self.inner.live.remember_info(&envelope.data);
     Ok(envelope.data)
+  }
+
+  fn check_coordinator_target(&self, id: &str) -> Result<(), InteractionError> {
+    if self
+      .inner
+      .coordinator
+      .as_ref()
+      .is_some_and(|scope| scope.native_id != id)
+    {
+      return Err(InteractionError::new(
+        ErrorKind::StaleTarget,
+        "OpenCode coordinator tools belong to another session",
+      ));
+    }
+    Ok(())
   }
 
   async fn require_v2_session(&self, id: &str) -> Result<(), InteractionError> {
@@ -554,6 +642,10 @@ impl OpenCodeAdapter {
       });
     }
     self.require_v2_session(session).await?;
+    if let Some(scope) = &self.inner.coordinator {
+      scope.verify_tools(&self.inner.transport).await?;
+      scope.verify_saved_permissions(&self.inner.transport).await?;
+    }
     let native_id = format!("msg_tokn_{request_id}");
     let prompt = wire::PromptRequest {
       id: native_id.clone(),
@@ -629,6 +721,18 @@ impl OpenCodeAdapter {
     interaction_id: String,
     response: InteractionResponse,
   ) -> Result<Reply, InteractionError> {
+    if self.inner.coordinator.is_some()
+      && matches!(
+        response,
+        InteractionResponse::Permission {
+          decision: PermissionDecision::AllowAlways
+        }
+      )
+    {
+      return Err(InteractionError::invalid(
+        "OpenCode coordinator tools require an approval for each use",
+      ));
+    }
     self.require_v2_session(session).await?;
     let pending = self.pending(session).await?;
     let request = pending
@@ -720,6 +824,9 @@ impl InteractionAdapter for OpenCodeAdapter {
         return Err(InteractionError::unsupported(
           "This OpenCode connection does not support the requested operation",
         ));
+      }
+      if let Some(session_id) = request.target.session_id.as_deref() {
+        self.check_coordinator_target(session_id)?;
       }
       if let Command::Metadata = &request.command {
         return self
@@ -860,6 +967,7 @@ fn start_events(
   live: Arc<live::LiveState>,
   mut stop: watch::Receiver<bool>,
   valid_instance: Arc<AtomicBool>,
+  coordinator_id: Option<String>,
 ) -> JoinHandle<()> {
   tokio::spawn(async move {
     let emit = |session_id: Option<String>, kind| live.emit(session_id, kind);
@@ -933,6 +1041,12 @@ fn start_events(
                 .as_str()
                 .or_else(|| value.pointer("/data/form/sessionID").and_then(Value::as_str))
                 .map(str::to_owned);
+              if coordinator_id
+                .as_deref()
+                .is_some_and(|id| session_id.as_deref() != Some(id))
+              {
+                continue;
+              }
               // Current durable execution events are process-global and omit
               // location. Admit only their recognized lifecycle shape for an
               // exact identity already checked against this runtime's scope.

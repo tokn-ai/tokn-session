@@ -11,8 +11,11 @@ const question = "OPENCODE_PRIVATE_QUESTION_MARKER";
 const selected = "OPENCODE_PRIVATE_SELECTED_OPTION";
 const call_id = "call_swarm_fixture_question";
 const audit = { user_turns: 0, native_questions: 0, answered_questions: 0, follow_ups: 0, cancel_turns: 0, cancel_disconnected: 0 };
+const coordinator_tools: { turn: string; requested: string; advertised: string[] }[] = [];
 const held = new Map<number, () => void>();
 const encoder = new TextEncoder();
+const team_task = "opencode-team-worker";
+const team_worker_prompt = "OPENCODE_SWARM_WORKER_PROMPT";
 
 type ModelMessage = { role: string; content?: unknown; tool_call_id?: string };
 type CompletionRequest = {
@@ -29,6 +32,31 @@ function data(record: object): string {
   return `data: ${JSON.stringify(record)}\n\n`;
 }
 
+function coordinatorTool(input: string) {
+  const uuid = "([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
+  const plan = /\bOPENCODE_SWARM_PLAN (deny|allow) (\d+)\b/.exec(input);
+  if (plan) {
+    return { turn: "plan_" + plan[1], name: "add_task", verify: team_task,
+      args: { task: team_task, assignee: "pilot", board_revision: Number(plan[2]), prompt: team_worker_prompt } };
+  }
+  const peer = new RegExp("^OPENCODE_SWARM_REQUEST " + uuid + " " + uuid + "$").exec(input.trim());
+  if (peer) {
+    return { turn: "request", name: "request_peer", verify: peer[2], args: {
+      task: team_task, recipient: peer[1], request_id: peer[2], kind: "verify", note: "OPENCODE_SWARM_PEER_PRIVATE_NOTE",
+    } };
+  }
+  const answer = new RegExp("^OPENCODE_SWARM_ANSWER " + uuid + " (\\d+)$").exec(input.trim());
+  if (answer) {
+    return { turn: "answer", name: "answer_peer", verify: answer[1], args: {
+      id: answer[1], revision: Number(answer[2]), outcome: "answered", summary: "OPENCODE_SWARM_PEER_PRIVATE_RESULT",
+    } };
+  }
+  const launch = /^OPENCODE_SWARM_LAUNCH (ungranted|approved|replay)$/.exec(input.trim());
+  if (launch) {
+    return { turn: "launch_" + launch[1], name: "start_worker", verify: team_task, args: { task: team_task } };
+  }
+}
+
 Bun.serve({
   hostname: "127.0.0.1",
   port: 7670,
@@ -36,7 +64,7 @@ Bun.serve({
 
   async fetch(request) {
     const { pathname } = new URL(request.url);
-    if (request.method === "GET" && pathname === "/audit") return Response.json(audit);
+    if (request.method === "GET" && pathname === "/audit") return Response.json({ ...audit, coordinator_tools });
     const release = /^\/release\/(\d+)$/.exec(pathname);
     if (request.method === "POST" && release) {
       const finish = held.get(Number(release[1]));
@@ -55,6 +83,11 @@ Bun.serve({
     const messages = body.messages ?? [];
     const latest = messages.findLastIndex((message) => message.role === "user" && !messageText(message).startsWith("<system-reminder>"));
     const input = messageText(messages[latest]);
+    const tools = (body.tools ?? []).map((tool) => tool.function?.name ?? tool.name ?? "");
+    const coordinator = coordinatorTool(input);
+    const coordinator_call_id = coordinator ? "call_opencode_" + coordinator.turn : undefined;
+    const coordinator_name = coordinator && tools.find((name) =>
+      new RegExp("^swarm_[0-9a-f]{32}_" + coordinator.name + "$").test(name));
     let content = "Auxiliary fixture response.";
     let output: { content: string } | { tool_calls: { id: string; index: number; type: string; function: { name: string; arguments: string } }[] };
     let finish_reason = "stop";
@@ -68,8 +101,7 @@ Bun.serve({
         audit.answered_questions++;
         content = initial_reply;
       } else {
-        const tools = body.tools?.map((tool) => tool.function?.name ?? tool.name);
-        assert(tools?.includes("question"), "OpenCode did not expose its native question tool");
+        assert(tools.includes("question"), "OpenCode did not expose its native question tool");
         audit.user_turns++;
         audit.native_questions++;
         finish_reason = "tool_calls";
@@ -85,6 +117,31 @@ Bun.serve({
       audit.cancel_turns++;
       content = cancelled_reply;
       stopping = true;
+    } else if (input.includes("OPENCODE_SWARM_PILOT_PRIVATE_INITIAL")) {
+      content = "OPENCODE_SWARM_PILOT_READY";
+    } else if (input.includes("OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL")) {
+      content = "OPENCODE_SWARM_REVIEWER_READY";
+    } else if (input.includes(team_worker_prompt)) {
+      assert(!tools.some((name) => name.startsWith("swarm_")), "The worker received private coordinator tools");
+      content = "OPENCODE_SWARM_WORKER_READY";
+    } else if (body.stream && coordinator) {
+      const result = messages.slice(latest + 1).find((message) =>
+        message.role === "tool" && message.tool_call_id === coordinator_call_id);
+      if (result) {
+        if (coordinator.turn === "launch_ungranted") {
+          const failed = JSON.parse(messageText(result));
+          assert.equal(failed.error?.type, "tool.execution");
+          assert.deepEqual(failed.content, []);
+        } else if (coordinator.turn !== "plan_deny") {
+          assert(messageText(result).includes(coordinator.verify), "Swarm tool did not return matching typed evidence");
+        }
+        content = "OPENCODE_SWARM_RESULT_" + coordinator.turn;
+      } else if (coordinator_name) {
+        assert(!["bash", "shell", "edit", "read", "question", "execute", "webfetch"].some((name) => tools.includes(name)),
+          "The protected OpenCode coordinator exposed an unrelated tool");
+        coordinator_tools.push({ turn: coordinator.turn, requested: coordinator_name, advertised: tools.slice().sort() });
+        finish_reason = "tool_calls";
+      }
     }
 
     const base = { id: `swarm-fixture-${crypto.randomUUID()}`, model, created: 1 };
@@ -95,7 +152,11 @@ Bun.serve({
     }
     const chunk = (delta: object, finish_reason: string | null = null) =>
       ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] });
-    if (finish_reason === "tool_calls") {
+    if (finish_reason === "tool_calls" && coordinator && coordinator_call_id && coordinator_name) {
+      output = { tool_calls: [{ id: coordinator_call_id, index: 0, type: "function", function: {
+        name: coordinator_name, arguments: JSON.stringify(coordinator.args),
+      } }] };
+    } else if (finish_reason === "tool_calls") {
       output = { tool_calls: [{ id: call_id, index: 0, type: "function", function: {
         name: "question",
         arguments: JSON.stringify({ questions: [{ question, header: "Fixture choice", multiple: false,

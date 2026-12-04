@@ -14,7 +14,10 @@ const CODEX_PAGINATED_ROLLOUT_NOT_FOUND: &str = "Codex could not find this chat 
 pub(super) enum Handle {
   Codex(Arc<tokn_codex_adapter::CodexAdapter>),
   Pi(Arc<tokn_pi_adapter::PiAdapter>),
-  OpenCode(Arc<tokn_opencode_adapter::OpenCodeAdapter>),
+  OpenCode {
+    adapter: Arc<tokn_opencode_adapter::OpenCodeAdapter>,
+    coordinator: Option<CoordinatorScope>,
+  },
   ZCode {
     adapter: Arc<tokn_zcode_adapter::ZCodeAdapter>,
     history_path: PathBuf,
@@ -63,7 +66,7 @@ impl Handle {
     match self {
       Self::Codex(adapter) => adapter.clone(),
       Self::Pi(adapter) => adapter.clone(),
-      Self::OpenCode(adapter) => adapter.clone(),
+      Self::OpenCode { adapter, .. } => adapter.clone(),
       Self::ZCode { adapter, .. } => adapter.clone(),
       Self::Qoder { adapter, .. } => adapter.clone(),
       Self::Grok { adapter, .. } => adapter.clone(),
@@ -71,6 +74,14 @@ impl Handle {
     }
   }
   pub(super) async fn bind_native(&self, id: &str) -> Result<(), String> {
+    if let Self::OpenCode {
+      coordinator: Some(scope),
+      ..
+    } = self
+      && !scope.owns(id)
+    {
+      return Err("Coordinator tools belong to another native session".into());
+    }
     if let Self::Codex(adapter) = self {
       bind_codex(adapter, id, None)
         .await
@@ -198,6 +209,20 @@ fn bearer(profile: &RpcResolvedProfile) -> Option<&str> {
     None
   }
 }
+
+fn coordinator_bridge_executable() -> Result<PathBuf, String> {
+  if let Ok(executable) = std::env::current_exe()
+    && executable.file_stem().is_some_and(|name| name == "tokn-session")
+  {
+    return Ok(executable);
+  }
+  let store = tokn_session_tools::ToolStore::for_host()?;
+  let bundled = tokn_session_tools::bundled_tool_dir();
+  tokn_session_tools::discovery::launch_path(tokn_session_tools::ToolId::ToknSession, &store, bundled.as_deref())?
+    .filter(|executable| executable.is_absolute())
+    .ok_or_else(|| "OpenCode coordinator tools require the Tokn Session CLI on this machine".into())
+}
+
 pub(super) async fn open(
   id: &str,
   profile: &RpcResolvedProfile,
@@ -238,15 +263,34 @@ pub(super) async fn open(
     .await
     .map(|adapter| Handle::Pi(Arc::new(adapter))),
     Provider::OpenCode => {
+      if profile.coordinator.is_some() && !owned {
+        return Err("OpenCode coordinator tools require a dedicated managed runtime".into());
+      }
       let adapter = if owned {
-        tokn_opencode_adapter::OpenCodeAdapter::launch(tokn_opencode_adapter::LaunchOptions {
+        let options = tokn_opencode_adapter::LaunchOptions {
           runtime_id: id.into(),
           executable: path(profile)?,
           directory: cwd(profile)?.to_string_lossy().into(),
           port: 0,
           environment: profile.environment.clone(),
-        })
-        .await
+        };
+        if let Some(scope) = &profile.coordinator {
+          let native_id = scope
+            .expected_native_id()
+            .ok_or("OpenCode coordinator tools require a reserved native identity")?;
+          tokn_opencode_adapter::OpenCodeAdapter::launch_coordinator(
+            options,
+            tokn_opencode_adapter::CoordinatorBridgeConfig {
+              endpoint: scope.endpoint.clone(),
+              native_id,
+            },
+            coordinator_bridge_executable()?,
+            tokn_session_opencode::OpenCodeSessionSource::new(None).database_path()?,
+          )
+          .await
+        } else {
+          tokn_opencode_adapter::OpenCodeAdapter::launch(options).await
+        }
       } else {
         tokn_opencode_adapter::OpenCodeAdapter::connect(tokn_opencode_adapter::ConnectionOptions {
           runtime_id: id.into(),
@@ -263,7 +307,10 @@ pub(super) async fn open(
         })
         .await
       };
-      adapter.map(|adapter| Handle::OpenCode(Arc::new(adapter)))
+      adapter.map(|adapter| Handle::OpenCode {
+        adapter: Arc::new(adapter),
+        coordinator: profile.coordinator.clone(),
+      })
     }
     Provider::ZCode => {
       if !owned {
@@ -471,12 +518,18 @@ impl core_runtime::RuntimeHandle for Handle {
             created.history_path,
           )
         }
-        Self::OpenCode(adapter) => {
+        Self::OpenCode { adapter, coordinator } => {
           let id = request
             .native_id
             .as_deref()
             .ok_or_else(|| InteractionError::invalid("OpenCode creation requires a reserved ID"))?;
+          if let Some(scope) = coordinator {
+            scope.begin_creation(Some(id))?;
+          }
           let created = adapter.create_session_with_id(id, None, request.model.clone()).await?;
+          if let Some(scope) = coordinator {
+            scope.created(id)?;
+          }
           (
             created
               .target
@@ -519,7 +572,7 @@ impl core_runtime::RuntimeHandle for Handle {
           ..
         } => {
           if let Some(scope) = coordinator {
-            scope.begin_creation()?;
+            scope.begin_creation(None)?;
           }
           let created = adapter.create_session(request.model.clone()).await?;
           let native_id = created
@@ -527,7 +580,7 @@ impl core_runtime::RuntimeHandle for Handle {
             .session_id
             .ok_or_else(|| InteractionError::uncertain("Grok Build omitted the created session ID"))?;
           if let Some(scope) = coordinator {
-            scope.created(&native_id);
+            scope.created(&native_id)?;
           }
           let history_path = tokn_session_grok::session_path(history_root, &created.working_directory, &native_id)
             .map_err(|_| {

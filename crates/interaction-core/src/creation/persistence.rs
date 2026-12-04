@@ -188,7 +188,8 @@ fn validate_receipt(receipt: &CreationSnapshot) -> Result<(), String> {
   }
   if let Some(endpoint) = &receipt.coordinator_tools {
     endpoint.validate()?;
-    if receipt.provider != Provider::Grok
+    if !supports_coordinator_tools(receipt.provider)
+      || (receipt.provider == Provider::OpenCode && receipt.planned_native_id.is_none())
       || receipt.runtime.is_some()
       || receipt.model.is_some()
       || !receipt

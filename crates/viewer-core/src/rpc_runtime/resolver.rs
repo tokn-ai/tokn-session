@@ -122,15 +122,22 @@ impl RuntimeResolver {
     base: &RuntimePlan,
     request_id: &str,
     endpoint: &CoordinatorToolEndpoint,
-    native_id: Option<&str>,
+    target: CoordinatorTarget<'_>,
   ) -> Result<RuntimePlan, String> {
     endpoint.validate()?;
-    if base.provider != Provider::Grok || base.ownership != Ownership::Managed {
-      return Err("Coordinator tools require managed Grok Build".into());
+    if !tokn_interaction_core::creation::supports_coordinator_tools(base.provider)
+      || base.ownership != Ownership::Managed
+    {
+      return Err("Coordinator tools require managed Grok or OpenCode".into());
     }
-    let current = self.resolve_plan(Provider::Grok, &base.working_directory, None)?;
+    if let CoordinatorTarget::Create { planned_id } = target
+      && planned_id.is_some() != (base.provider == Provider::OpenCode)
+    {
+      return Err("The coordinator creation has an invalid native identity reservation".into());
+    }
+    let current = self.resolve_plan(base.provider, &base.working_directory, None)?;
     if current != *base {
-      return Err("The coordinator's original Grok Build configuration changed".into());
+      return Err("The coordinator's original runtime configuration changed".into());
     }
     let mut profile = self.resolve_profile(&base.configuration.id, base.configuration.revision)?;
     let id = CoordinatorToolEndpoint::runtime_profile_id(request_id);
@@ -143,13 +150,17 @@ impl RuntimeResolver {
         .coordinator
         .as_ref()
         .ok_or("Coordinator profile is unavailable")?;
-      if scope.endpoint != *endpoint || native_id.is_some_and(|id| !scope.owns(id)) {
+      if existing.profile.provider != base.provider || scope.endpoint != *endpoint || !scope.check_target(target) {
         return Err("Coordinator runtime does not match its creation receipt".into());
       }
     } else {
       profile.profile.profile_id = id.clone();
-      profile.profile.name = "Swarm coordinator Grok Build".into();
-      profile.coordinator = Some(CoordinatorScope::new(endpoint.clone(), native_id));
+      profile.profile.name = match base.provider {
+        Provider::Grok => "Swarm coordinator Grok Build",
+        _ => "Swarm coordinator OpenCode",
+      }
+      .into();
+      profile.coordinator = Some(CoordinatorScope::new(endpoint.clone(), target));
       profiles.insert(id.clone(), profile);
     }
     let mut plan = base.clone();

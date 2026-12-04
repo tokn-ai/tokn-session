@@ -76,14 +76,19 @@ groups worker input, job interruptions, failed checks, reviews and incoming
 peer requests. The launching runner can inspect the exact worktree for a job
 and assess cleanup eligibility from live worker state, Git registration and
 base ancestry. Grok coordinators can opt into session-scoped Swarm tools over
-reverse ACP. They can plan shared tasks, exchange peer requests and replies,
+reverse ACP. Scoped OpenCode 2.3.2 coordinators use a dedicated authenticated
+native server and private local MCP bridge. The bridge checks the reserved
+native session ID on each call. Tokn retains per-use native approval and
+restores the same managed session. Both providers can plan shared tasks,
+exchange peer requests and replies,
 and launch workers using a teammate's exact local checkout approvals. They can
 read the contents of a selected shared artifact by ID. Native tool permissions
 use the existing local controls. `scripts/test-swarm-docker.sh` runs the
 dispatch-to-squash scenario with real Grok processes, separate client state,
 loopback model and forge fixtures, and a real bare Git remote. The same runner
 accepts `--provider pi` and `--provider opencode` for isolated direct dispatch,
-exact replay, owner input, follow-up, Stop, and teammate privacy checks. The
+exact replay, owner input, follow-up, Stop, and teammate privacy checks.
+OpenCode adds the two-coordinator planning, peer and approved-worker scenario. The
 two-person acceptance run with real GitHub CI remains a subsequent milestone.
 Swarm's local operator view subscribes to daemon events for an exact job and
 refreshes on reconnect. Human requests, follow-ups, and Stop reuse the daemon's

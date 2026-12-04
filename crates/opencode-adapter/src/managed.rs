@@ -1,5 +1,5 @@
 //! Owned startup reads the child's native readiness line instead of probing a port.
-use crate::{InteractionError, LaunchOptions};
+use crate::{InteractionError, LaunchOptions, coordinator_runtime::CoordinatorRuntime};
 use reqwest::Url;
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -17,13 +17,22 @@ pub(crate) struct Launch {
 
 impl Launch {
   pub async fn start(options: &LaunchOptions, password: &str) -> Result<Self, InteractionError> {
-    Self::start_with_timeout(options, password, Duration::from_secs(30)).await
+    Self::start_with_timeout(options, password, Duration::from_secs(30), None).await
+  }
+
+  pub async fn start_coordinator(
+    options: &LaunchOptions,
+    password: &str,
+    scope: &CoordinatorRuntime,
+  ) -> Result<Self, InteractionError> {
+    Self::start_with_timeout(options, password, Duration::from_secs(30), Some(scope)).await
   }
 
   async fn start_with_timeout(
     options: &LaunchOptions,
     password: &str,
     timeout: Duration,
+    scope: Option<&CoordinatorRuntime>,
   ) -> Result<Self, InteractionError> {
     if options.runtime_id.trim().is_empty()
       || !std::path::Path::new(&options.directory).is_absolute()
@@ -33,10 +42,19 @@ impl Launch {
         "OpenCode runtime ID and an existing absolute launch directory are required",
       ));
     }
-    let mut child = Command::new(&options.executable)
+    let mut command = Command::new(&options.executable);
+    if let Some(scope) = scope {
+      // Start outside the checkout so any native startup-time environment
+      // files cannot take priority over the private configuration.
+      command
+        .current_dir(scope.working_directory())
+        .env_clear()
+        .envs(&scope.environment);
+    } else {
+      command.current_dir(&options.directory).envs(&options.environment);
+    }
+    let mut child = command
       .args(["serve", "--hostname", "127.0.0.1", "--port", &options.port.to_string()])
-      .current_dir(&options.directory)
-      .envs(&options.environment)
       .env("OPENCODE_SERVER_USERNAME", "opencode")
       .env("OPENCODE_SERVER_PASSWORD", password)
       .env("OPENCODE_PASSWORD", password)
@@ -251,7 +269,7 @@ mod tests {
   #[cfg(unix)]
   #[tokio::test]
   async fn owned_launch_uses_child_readiness_url_for_port_zero_and_reaps_child() {
-    let mut launch = Launch::start_with_timeout(&fixture_options("ready"), "test-secret", Duration::from_secs(2))
+    let mut launch = Launch::start_with_timeout(&fixture_options("ready"), "test-secret", Duration::from_secs(2), None)
       .await
       .unwrap();
     assert_eq!(launch.endpoint, "http://127.0.0.1:4321/");
@@ -264,10 +282,16 @@ mod tests {
   #[cfg(unix)]
   #[tokio::test]
   async fn owned_launch_requires_readiness_from_its_child() {
-    let result =
-      Launch::start_with_timeout(&fixture_options("silent"), "test-secret", Duration::from_millis(100)).await;
+    let result = Launch::start_with_timeout(
+      &fixture_options("silent"),
+      "test-secret",
+      Duration::from_millis(100),
+      None,
+    )
+    .await;
     assert!(result.err().unwrap().message.contains("readiness timed out"));
-    let result = Launch::start_with_timeout(&fixture_options("exit"), "test-secret", Duration::from_secs(2)).await;
+    let result =
+      Launch::start_with_timeout(&fixture_options("exit"), "test-secret", Duration::from_secs(2), None).await;
     assert!(result.is_err());
   }
 }

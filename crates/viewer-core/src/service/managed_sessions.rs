@@ -34,13 +34,13 @@ impl ViewerService {
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
     if let Some(endpoint) = &request.coordinator_tools {
       endpoint.validate().map_err(SessionCreationError::not_started)?;
-      if request.provider != tokn_interaction_core::Provider::Grok
+      if !tokn_interaction_core::creation::supports_coordinator_tools(request.provider)
         || request.runtime_profile_id.is_some()
         || request.runtime_revision.is_some()
         || request.model.is_some()
       {
         return Err(SessionCreationError::not_started(
-          "Coordinator tools require automatic managed Grok Build creation",
+          "Coordinator tools require automatic managed Grok or OpenCode creation",
         ));
       }
     }

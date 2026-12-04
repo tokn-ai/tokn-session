@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokn-codex-adapter = { workspace = true, features = ["app-server"] }
 tokn-interaction-core.workspace = true
+tokn-opencode-adapter.workspace = true
 tokn-session-client.workspace = true
 tokn-session-codex.workspace = true
 tokn-session-core.workspace = true
