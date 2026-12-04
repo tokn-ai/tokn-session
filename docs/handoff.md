@@ -111,6 +111,10 @@ after expiry. Notes remain in the task view. Teammates can replay activity from
 a cursor after restart. The response reports retention gaps. Older clients
 receive the earlier event shapes. The new attention activity begins with the
 upgraded host and uses state format 9.
+The held-turn Grok SSH fixture also drops the witness's project forward
+during runner loss. The witness reconnects and replays the same job from its
+saved cursor, while the runner recovers the original session and the held
+native input reaches the model once.
 The worker client claims and delivers review feedback to its original native
 session. Its owner can authorize a background route for one note expressly
 routed by a named teammate to an exact PR epoch and live Grok worker. The
