@@ -718,8 +718,21 @@ differs from the shared result in `shared.evidence`.
 Feedback belongs to the inspected commit pair. A base or head change starts
 a new review epoch and keeps earlier notes on their original epoch. The worker
 client checks the PR and its local checkout before delivering a note to the
-original native session. If the delivery is unconfirmed, inspect the session
-and record the outcome using `project reconcile-feedback` with the action ID.
+original native session. It prints a delivery action ID before claiming the
+note. If the command is interrupted, use that ID with the same runner profile
+and local state directory.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex recover-feedback "$job_id" "$feedback_id" \
+  --action-id "$delivery_action_id"
+```
+
+Recovery reads the saved outcome or the original daemon receipt and can settle
+feedback from a previous review epoch. A confirmed non-send makes the note
+eligible for a new delivery on its current review. An unresolved receipt
+remains visible to the runner. For an older claim without local recovery data,
+or when the receipt remains unresolved, inspect the original session and use
+`project reconcile-feedback` to record the observed outcome.
 
 Use `review-history` to list the current and up to four previous review
 epochs for a job, newest first. Each epoch shows the exact base, head, and

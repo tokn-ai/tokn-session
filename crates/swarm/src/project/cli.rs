@@ -26,7 +26,7 @@ use super::peer_cli::{self, PeerCommand};
 use super::prepare_cli::{self, PrepareArgs};
 use super::publisher;
 use super::review_history::ReviewHistoryJobs;
-use super::review_job::{Detail, FeedbackRequest, Reconciled, ReviewJobs};
+use super::review_job::{Detail, FeedbackReceiptDelivery, FeedbackRequest, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
 use super::transport::{Client, retryable_project_read, serve};
@@ -60,6 +60,17 @@ struct SharedJobDetail<'a> {
   report_stale: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   review: Option<&'a ReviewSummary>,
+}
+
+#[derive(Serialize)]
+struct FeedbackRecoveryReport<'a> {
+  job: Uuid,
+  id: Uuid,
+  epoch: u64,
+  base_sha: &'a str,
+  head_sha: &'a str,
+  route_to_worker: bool,
+  delivery: FeedbackReceiptDelivery,
 }
 
 #[derive(Args)]
@@ -255,6 +266,14 @@ enum ProjectCommand {
     feedback: Uuid,
     #[arg(long, default_value = "origin")]
     remote: String,
+  },
+  /// Recover the original worker's feedback delivery receipt.
+  RecoverFeedback {
+    job: Uuid,
+    feedback: Uuid,
+    /// The delivery action ID printed by deliver-feedback.
+    #[arg(long)]
+    action_id: Uuid,
   },
   /// Record the outcome of a delivery after inspecting the original native session.
   ReconcileFeedback {
@@ -819,7 +838,9 @@ impl ProjectArgs {
         .await;
       }
       ProjectCommand::DeliverFeedback { job, feedback, remote } => {
-        let feedback = reviews.deliver(&local_jobs()?, job, feedback, &remote).await?;
+        let feedback = reviews
+          .deliver(&local_jobs()?, &local_state_dir(state_dir)?, job, feedback, &remote)
+          .await?;
         if json {
           print_json(&feedback)?;
         } else {
@@ -830,6 +851,46 @@ impl ProjectArgs {
           "Inspect the native session and feedback delivery status before retrying"
         );
         return Ok(());
+      }
+      ProjectCommand::RecoverFeedback {
+        job,
+        feedback,
+        action_id,
+      } => {
+        let feedback = reviews
+          .recover_manual(&local_jobs()?, &local_state_dir(state_dir)?, job, feedback, action_id)
+          .await?;
+        let delivery = FeedbackReceiptDelivery::from(feedback.delivery);
+        if json {
+          print_json(&FeedbackRecoveryReport {
+            job,
+            id: feedback.id,
+            epoch: feedback.epoch,
+            base_sha: &feedback.base_sha,
+            head_sha: &feedback.head_sha,
+            route_to_worker: feedback.route_to_worker,
+            delivery,
+          })?;
+        } else {
+          print_line(format_args!(
+            "Feedback {}  {}\n  job {}  epoch {}\n  base {}\n  HEAD {}",
+            feedback.id,
+            delivery.as_str(),
+            job,
+            feedback.epoch,
+            feedback.base_sha,
+            feedback.head_sha,
+          ))?;
+        }
+        return match feedback.delivery {
+          FeedbackDelivery::Delivered { .. } | FeedbackDelivery::NotSent { .. } => Ok(()),
+          FeedbackDelivery::Claimed { .. } | FeedbackDelivery::Uncertain { .. } => {
+            bail!(
+              "Inspect the native session and use project reconcile-feedback with this action ID after confirming the delivery outcome"
+            )
+          }
+          FeedbackDelivery::Pending => bail!("This feedback has no outstanding delivery action"),
+        };
       }
       ProjectCommand::ReconcileFeedback {
         job,
@@ -1458,6 +1519,32 @@ mod tests {
     let missing = project_command(&["feedback-status", JOB]).err().unwrap();
     assert_eq!(missing.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     assert!(project_command(&["feedback-status", JOB, "--request-id", "invalid-uuid"]).is_err());
+  }
+
+  #[test]
+  fn feedback_recovery_requires_the_original_action_id() {
+    const ACTION: &str = "789b0ccc-187d-4264-bef6-e95b98fcd994";
+    let job = Uuid::parse_str(JOB).unwrap();
+    let feedback = Uuid::parse_str(REQUEST).unwrap();
+    let action = Uuid::parse_str(ACTION).unwrap();
+    assert!(matches!(
+      project_command(&["recover-feedback", JOB, REQUEST, "--action-id", ACTION, "--json"]).unwrap(),
+      ProjectCommand::RecoverFeedback { job: selected, feedback: item, action_id }
+        if selected == job && item == feedback && action_id == action
+    ));
+    let missing = project_command(&["recover-feedback", JOB, REQUEST]).err().unwrap();
+    assert_eq!(missing.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert!(project_command(&["recover-feedback", JOB, REQUEST, "--action-id", "invalid-uuid"]).is_err());
+    assert!(matches!(
+      project_command(&["deliver-feedback", JOB, REQUEST]).unwrap(),
+      ProjectCommand::DeliverFeedback { job: selected, feedback: item, remote }
+        if selected == job && item == feedback && remote == "origin"
+    ));
+    assert!(matches!(
+      project_command(&["reconcile-feedback", JOB, REQUEST, "--action-id", ACTION, "--outcome", "not-sent"]).unwrap(),
+      ProjectCommand::ReconcileFeedback { job: selected, feedback: item, action_id, outcome: Reconciled::NotSent }
+        if selected == job && item == feedback && action_id == action
+    ));
   }
 
   #[test]

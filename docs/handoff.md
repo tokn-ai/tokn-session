@@ -141,6 +141,13 @@ session. Its owner can authorize a background route for one note expressly
 routed by a named teammate to an exact PR epoch and live Grok worker. The
 runner verifies membership, assignment, and checkout before sending and uses
 read-only daemon receipts to settle an uncertain report after reconnect.
+Manual `project deliver-feedback` saves the exact action before claiming and
+records when it may have submitted native input. The runner can use `project
+recover-feedback JOB FEEDBACK --action-id ACTION` to settle the same action
+from a saved result or the original daemon receipt. Recovery accepts a
+retained review epoch. Delivery reported as uncertain appears in the runner's
+attention view. An observed native outcome is saved before the project report
+so it can survive an interruption of either connection.
 The original reviewer can recover a queued note through `project
 feedback-status JOB --request-id ID` with project authorization alone. The
 receipt identifies its epoch, commits, and delivery status. Repeating the

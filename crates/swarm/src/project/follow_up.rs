@@ -382,7 +382,7 @@ fn task_intake_fingerprint<T: Serialize + ?Sized>(request_id: Uuid, selector: &T
   Ok(blake3::derive_key("tokn swarm task intake intent v1", &intent))
 }
 
-fn session_identity(receipt: &Receipt) -> Result<[u8; 32]> {
+pub(super) fn session_identity(receipt: &Receipt) -> Result<[u8; 32]> {
   let key = receipt
     .session_key
     .as_deref()

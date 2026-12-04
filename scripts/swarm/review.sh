@@ -6,6 +6,11 @@ run_swarm_review() (
   source "$scenario_dir/review-action-receipts.sh"
   source "$scenario_dir/review-comments.sh"
   source "$scenario_dir/review-feedback-receipts.sh"
+  feedback_routed=true
+  if [[ $manual_feedback_recovery == 1 ]]; then
+    feedback_routed=false
+    source "$scenario_dir/manual-feedback-recovery.sh"
+  fi
   checkout=/fixture/workspaces/export-a
   primary=/fixture/workspaces/swarm-git
   bare_path=/fixture/workspaces/swarm-remote.git
@@ -138,11 +143,13 @@ run_swarm_review() (
           any(to_entries[]; (.key | test("path|file"; "i")) and .value == $path) and
           any(to_entries[]; (.key | test("content|text"; "i")) and .value == "PASS\n")
         ' "$evidence_dir/permission-input.json" >/dev/null
-        as_pilot feedback-route status "$job" >"$evidence_dir/route-selected.json"
-        action=$(jq -er --arg job "$job" --arg feedback "$feedback" '
-          select(.job == $job and (.status == "delivering" or .status == "needs_reconcile") and .feedback_id == $feedback) |
-          .action_id | select(test("^[a-f0-9-]{36}$"))
-        ' "$evidence_dir/route-selected.json")
+        if [[ $feedback_routed == true ]]; then
+          as_pilot feedback-route status "$job" >"$evidence_dir/route-selected.json"
+          action=$(jq -er --arg job "$job" --arg feedback "$feedback" '
+            select(.job == $job and (.status == "delivering" or .status == "needs_reconcile") and .feedback_id == $feedback) |
+            .action_id | select(test("^[a-f0-9-]{36}$"))
+          ' "$evidence_dir/route-selected.json")
+        fi
         wait_for 'shared worker input request' 100 0.25 worker_needs_input
         ;;
       commit)
@@ -765,47 +772,56 @@ run_swarm_review() (
 
   queue_feedback as_observer "$wrong" "$wrong_note" --route-to-worker >/dev/null
   queue_feedback as_reviewer "$plain" "$plain_note" >/dev/null
-  queue_feedback as_reviewer "$feedback" "$note" --expect-epoch "$epoch" --route-to-worker >"$evidence_dir/feedback.json"
-  queue_feedback as_feedback_author_without_forge "$feedback" "$note" --expect-epoch "$epoch" --route-to-worker \
+  feedback_queue_flags=(--expect-epoch "$epoch")
+  if [[ $feedback_routed == true ]]; then
+    feedback_queue_flags+=(--route-to-worker)
+  fi
+  queue_feedback as_reviewer "$feedback" "$note" "${feedback_queue_flags[@]}" >"$evidence_dir/feedback.json"
+  queue_feedback as_feedback_author_without_forge "$feedback" "$note" "${feedback_queue_flags[@]}" \
     >"$evidence_dir/feedback-replay.json"
-  jq -es --arg feedback "$feedback" --arg old "$old" --arg reviewer "$reviewer_id" '
+  jq -es --arg feedback "$feedback" --arg old "$old" --arg reviewer "$reviewer_id" --argjson routed "$feedback_routed" '
     length == 2 and .[0] == .[1] and (.[0] | .id == $feedback and .head_sha == $old and .author == $reviewer and
-      .route_to_worker == true and .revision == 1 and .delivery.status == "pending")
+      .route_to_worker == $routed and .revision == 1 and .delivery.status == "pending")
   ' "$evidence_dir/feedback.json" "$evidence_dir/feedback-replay.json" >/dev/null
   record_queued_feedback_receipt
-  start_route reviewer >"$evidence_dir/route-started.json"
-  jq -e --arg job "$job" --arg base "$base" --arg old "$old" --arg reviewer "$reviewer_id" --argjson epoch "$epoch" '
-    .job == $job and .base_sha == $base and .head_sha == $old and .epoch == $epoch and .reviewer == $reviewer
-  ' "$evidence_dir/route-started.json" >/dev/null
 
   previous_permission=
   action=
-  allow_worker_step edit
-  docker exec "$owner" /fixture/out/bun -e '
-    const { readdirSync, readFileSync } = await import("node:fs");
-    const job = process.argv[1];
-    const matches = readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => {
-      try {
-        const argv = readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0");
-        const command = argv.indexOf("feedback-route");
-        return argv[0] === "/fixture/out/tokn-swarm" && command > 0 &&
-          argv[command + 1] === "observe" && argv[command + 2] === job;
-      } catch { return false; }
-    });
-    if (matches.length !== 1) throw new Error("Expected one detached route for this fixture job");
-    process.kill(Number(matches[0]), "SIGKILL");
-  ' "$job"
-  wait_for 'interrupted route' 80 0.25 route_status needs_reconcile "$feedback" "$action"
-  allow_worker_step commit
-  wait_transcript "$owner" "$worker" "$reply"
-  check_once "$owner" "$worker" "$note"
+  if [[ $manual_feedback_recovery == 1 ]]; then
+    interrupt_manual_feedback_delivery
+  else
+    start_route reviewer >"$evidence_dir/route-started.json"
+    jq -e --arg job "$job" --arg base "$base" --arg old "$old" --arg reviewer "$reviewer_id" --argjson epoch "$epoch" '
+      .job == $job and .base_sha == $base and .head_sha == $old and .epoch == $epoch and .reviewer == $reviewer
+    ' "$evidence_dir/route-started.json" >/dev/null
+    allow_worker_step edit
+    docker exec "$owner" /fixture/out/bun -e '
+      const { readdirSync, readFileSync } = await import("node:fs");
+      const job = process.argv[1];
+      const matches = readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => {
+        try {
+          const argv = readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0");
+          const command = argv.indexOf("feedback-route");
+          return argv[0] === "/fixture/out/tokn-swarm" && command > 0 &&
+            argv[command + 1] === "observe" && argv[command + 2] === job;
+        } catch { return false; }
+      });
+      if (matches.length !== 1) throw new Error("Expected one detached route for this fixture job");
+      process.kill(Number(matches[0]), "SIGKILL");
+    ' "$job"
+    wait_for 'interrupted route' 80 0.25 route_status needs_reconcile "$feedback" "$action"
+    allow_worker_step commit
+    wait_transcript "$owner" "$worker" "$reply"
+    check_once "$owner" "$worker" "$note"
 
-  start_route reviewer >"$evidence_dir/route-recovery.json"
-  jq -e --arg feedback "$feedback" --arg action "$action" '
-    .feedback_id == $feedback and .action_id == $action
-  ' "$evidence_dir/route-recovery.json" >/dev/null
-  wait_for 'recovered native input receipt' 160 0.25 route_status delivered "$feedback" "$action"
-  as_pilot feedback-route status "$job" >"$evidence_dir/route-delivery.json"
+    start_route reviewer >"$evidence_dir/route-recovery.json"
+    jq -e --arg feedback "$feedback" --arg action "$action" '
+      .feedback_id == $feedback and .action_id == $action
+    ' "$evidence_dir/route-recovery.json" >/dev/null
+    wait_for 'recovered native input receipt' 160 0.25 route_status delivered "$feedback" "$action"
+    as_pilot feedback-route status "$job" >"$evidence_dir/route-delivery.json"
+    printf '%s\n' 'The routed note reached one native worker once. Recovery kept the same delivery identity.'
+  fi
   for excluded in "$plain_note" "$wrong_note" "$stale_note"; do
     no_native_input "$excluded" "$owner" "$worker"
   done
@@ -816,7 +832,6 @@ run_swarm_review() (
     no_native_input "$excluded" "$reviewer" "$reviewer_native"
   done
   test "$(as_pilot job "$job" --local | jq -er .receipt.session_id)" = "$worker"
-  printf '%s\n' 'The routed note reached one native worker once. Recovery kept the same delivery identity.'
 
   # Retain the reviewer's task history cursor across publication and host restart.
   as_reviewer timeline export-a --after "$timeline_start" >"$evidence_dir/timeline-before-disconnect.json"
@@ -893,6 +908,9 @@ run_swarm_review() (
     printf '%s\n' 'The reviewer recovered the same failing epoch and exact old diff after the SSH project restart.'
   fi
   verify_advanced_inline_review_comments
+  if [[ $manual_feedback_recovery == 1 ]]; then
+    recover_historical_manual_feedback
+  fi
   record_shared_ci passing-after-restart "$revised" passing
   as_reviewer timeline export-a --after "$timeline_checkpoint" >"$evidence_dir/timeline-resumed.json"
   jq -e --arg job "$job" --arg base "$base" --arg head "$revised" --argjson epoch "$epoch" \
