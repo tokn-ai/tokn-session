@@ -781,7 +781,7 @@ run_swarm_review() (
     >"$evidence_dir/feedback-replay.json"
   jq -es --arg feedback "$feedback" --arg old "$old" --arg reviewer "$reviewer_id" --argjson routed "$feedback_routed" '
     length == 2 and .[0] == .[1] and (.[0] | .id == $feedback and .head_sha == $old and .author == $reviewer and
-      .route_to_worker == $routed and .revision == 1 and .delivery.status == "pending")
+      (.route_to_worker // false) == $routed and .revision == 1 and .delivery.status == "pending")
   ' "$evidence_dir/feedback.json" "$evidence_dir/feedback-replay.json" >/dev/null
   record_queued_feedback_receipt
 
