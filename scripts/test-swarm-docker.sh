@@ -20,6 +20,9 @@ in build mode. The Pi direct-worker scenario takes SWARM_PI_RUNTIME, a Linux
 runtime directory containing node and the @earendil-works/pi-coding-agent
 package installed under runtime/node_modules. The OpenCode direct-worker
 scenario takes opencode in DIRECTORY or SWARM_OPENCODE_BIN in either mode.
+Set SWARM_FIXTURE_MERGE_CASE to base_moved, readback_failure, or poll_failure
+to exercise an intervening base push or a one-time Git data or merge status
+outage in the Grok scenario.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. The image can be
 overridden with SWARM_RUNTIME_IMAGE or SWARM_BUILDER_IMAGE. Runtime containers
@@ -41,6 +44,14 @@ fi
 case $provider in
   grok|pi|opencode) ;;
   *) fail 'Choose grok, pi, or opencode after --provider.' ;;
+esac
+merge_case=${SWARM_FIXTURE_MERGE_CASE:-exact}
+case $merge_case in
+  exact) ;;
+  base_moved|readback_failure|poll_failure)
+    [[ $provider == grok ]] || fail 'Merge variants require the Grok review scenario.'
+    ;;
+  *) fail 'Choose exact, base_moved, readback_failure, or poll_failure for SWARM_FIXTURE_MERGE_CASE.' ;;
 esac
 
 case "${1:-}" in
@@ -237,6 +248,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "container:$owner"); f
   docker exec "$owner" /fixture/out/bun --version
   case $provider in
     grok)
+      printf 'merge_case=%s\n' "$merge_case"
       docker exec "$owner" sha256sum /fixture/out/grok
       docker exec "$owner" /fixture/out/grok --version
       ;;

@@ -16,6 +16,8 @@ use super::reviews::{
 use super::transport::{Client, ProjectHttpError};
 use super::{Command, Credential, JobAdmission, Reply, cli};
 
+mod merge;
+
 #[derive(Serialize)]
 pub(super) struct Detail {
   pub(super) shared: ProjectReview,
@@ -640,28 +642,6 @@ impl<'a> ReviewJobs<'a> {
     self.finish(job, feedback, action_id, outcome).await
   }
 
-  pub(super) async fn merge(&self, job: Uuid, expected_base: &str, expected_head: &str) -> Result<String> {
-    let view = self.current(job).await?;
-    let evidence = selected(&view, expected_base, expected_head)?;
-    let link = forge_link(&view.link);
-    let pull = verify_selected(&link, evidence).await?;
-    ensure!(!pull.draft, "Mark the PR ready for review before requesting a merge");
-    let commit = GitHub::merge_squash(&link.repository, link.number, expected_head).await?;
-    let publication = async {
-      let pull = link.current().await?;
-      let merged = confirmed_merge_evidence(&pull, evidence, &commit)?;
-      self.publish(job, &view, merged).await
-    }
-    .await;
-    if let Err(error) = publication {
-      eprintln!(
-        "GitHub confirmed the merge. Refresh the project review to publish the merged commit. {}",
-        crate::terminal_text(&error.to_string())
-      );
-    }
-    Ok(commit)
-  }
-
   pub(super) async fn integration(&self, job: Uuid, worktree: &worktree::WorktreeTarget) -> Result<PrIntegration> {
     let current = match self
       .client
@@ -1011,23 +991,6 @@ fn pull_evidence(pull: &Pull, ci: CiState) -> ReviewEvidence {
   }
 }
 
-fn confirmed_merge_evidence(pull: &Pull, reviewed: &ReviewEvidence, merge_commit: &str) -> Result<ReviewEvidence> {
-  ensure!(
-    pull.merged
-      && pull.state == "closed"
-      && !pull.draft
-      && pull.head.sha == reviewed.head_sha
-      && pull.merge_commit_sha.as_deref() == Some(merge_commit),
-    "GitHub's pull request state has not confirmed this merge commit"
-  );
-  let ci = if pull.base.sha == reviewed.base_sha {
-    reviewed.ci
-  } else {
-    CiState::Unknown
-  };
-  Ok(pull_evidence(pull, ci))
-}
-
 fn ci_state(checks: &Checks) -> CiState {
   let states = checks
     .runs
@@ -1065,7 +1028,6 @@ fn ci_state(checks: &Checks) -> CiState {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::forge::PullRef;
 
   fn evidence() -> ReviewEvidence {
     ReviewEvidence {
@@ -1224,40 +1186,5 @@ mod tests {
       selected(&shared, &refreshed.base_sha, &reviewed.head_sha).ok(),
       Some(&refreshed)
     );
-  }
-
-  #[test]
-  fn merged_evidence_requires_the_confirmed_commit_and_uses_githubs_actual_base() -> Result<()> {
-    let reviewed = evidence();
-    let merge_commit = "d".repeat(40);
-    let mut pull = Pull {
-      number: 42,
-      title: "Review the work".into(),
-      html_url: "https://github.com/example/repo/pull/42".into(),
-      state: "open".into(),
-      draft: false,
-      merged: false,
-      merge_commit_sha: Some(merge_commit.clone()),
-      base: PullRef {
-        reference: "dev".into(),
-        sha: "c".repeat(40),
-        repo: None,
-      },
-      head: PullRef {
-        reference: "work".into(),
-        sha: reviewed.head_sha.clone(),
-        repo: None,
-      },
-    };
-    assert!(confirmed_merge_evidence(&pull, &reviewed, &merge_commit).is_err());
-    pull.state = "closed".into();
-    pull.merged = true;
-    assert!(confirmed_merge_evidence(&pull, &reviewed, &"e".repeat(40)).is_err());
-    let merged = confirmed_merge_evidence(&pull, &reviewed, &merge_commit)?;
-    assert!(!merged.open && merged.merged);
-    assert_eq!(merged.base_sha, pull.base.sha);
-    assert_eq!(merged.merge_commit.as_deref(), Some(merge_commit.as_str()));
-    assert_eq!(merged.ci, CiState::Unknown);
-    Ok(())
   }
 }
