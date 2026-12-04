@@ -1,12 +1,13 @@
 use super::*;
 use tokn_viewer_core::{
-  service::{ReplaceSessionMcpServersRequest, SessionMcpCatalog},
+  service::{ReplaceSessionMcpServersRequest, SessionMcpCatalog, SetSessionMcpConfigurationRequest},
   session_supervisor::SessionControlRequest,
 };
 
 pub use tokn_interaction_core::{
   McpServer, McpServerCatalog, McpServerState, McpServerStatus, McpToolStatus, McpTransport,
 };
+pub use tokn_viewer_core::service::{SessionAttachment, SessionMcpConfiguration};
 
 /// Observed server state from one native session and runtime instance.
 #[derive(Clone, Debug)]
@@ -17,6 +18,33 @@ pub struct McpServers {
 }
 
 impl Session {
+  /// Bind this verified RPC session without sending a message to the model.
+  pub async fn attach(&self) -> Result<SessionAttachment, Error> {
+    let session_key = self.session_key().await?;
+    let result: Result<SessionAttachment, InteractionError> = self
+      .client
+      .request(
+        "attach_session",
+        SessionControlRequest {
+          session_key: session_key.clone(),
+        },
+      )
+      .await
+      .map_err(|error| match error {
+        Error::Daemon(DaemonError::Rejected { status: 404, .. }) => {
+          InteractionError::unsupported("This daemon version does not expose explicit session attachment").into()
+        }
+        error => error,
+      })?;
+    let attached = result?;
+    if attached.session_key != session_key || attached.instance_id.is_empty() {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a different or unverified session attachment.".into(),
+      ));
+    }
+    Ok(attached)
+  }
+
   /// Read MCP servers from an already bound native runtime.
   pub async fn mcp_servers(&self) -> Result<McpServers, Error> {
     let session_key = self.session_key().await?;
@@ -35,6 +63,57 @@ impl Session {
       session_key,
       instance_id: observed.instance_id,
     })
+  }
+
+  /// Read the saved configuration revision for a future Grok attachment.
+  /// The daemon returns no commands, arguments, URLs, environment or headers.
+  pub async fn mcp_configuration(&self) -> Result<SessionMcpConfiguration, Error> {
+    let session_key = self.session_key().await?;
+    let result: Result<SessionMcpConfiguration, InteractionError> = self
+      .client
+      .request(
+        "session_mcp_configuration",
+        SessionControlRequest {
+          session_key: session_key.clone(),
+        },
+      )
+      .await?;
+    checked_configuration(&session_key, result?)
+  }
+
+  /// Save the desired server list for the next new Grok runtime attachment.
+  /// An empty list durably clears the session override. Existing runtimes
+  /// retain their live configuration. Repeating the current value is safe.
+  pub async fn set_mcp_configuration(
+    &self,
+    expected: &SessionMcpConfiguration,
+    servers: Vec<McpServer>,
+  ) -> Result<SessionMcpConfiguration, Error> {
+    let session_key = self.session_key().await?;
+    if session_key != expected.session_key {
+      return Err(Error::InvalidRequest(
+        "This MCP configuration belongs to a different session.".into(),
+      ));
+    }
+    let server_count = servers.len();
+    let result: Result<SessionMcpConfiguration, InteractionError> = self
+      .client
+      .request(
+        "set_session_mcp_configuration",
+        SetSessionMcpConfigurationRequest {
+          session_key: session_key.clone(),
+          expected_revision: expected.revision,
+          servers,
+        },
+      )
+      .await?;
+    let saved = checked_configuration(&session_key, result?)?;
+    if saved.server_count != server_count {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a different saved MCP server count.".into(),
+      ));
+    }
+    Ok(saved)
   }
 
   /// Replace the session's configured MCP servers against the same observed
@@ -65,4 +144,16 @@ impl Session {
       .await?;
     Ok(result?)
   }
+}
+
+fn checked_configuration(
+  session_key: &str,
+  configuration: SessionMcpConfiguration,
+) -> Result<SessionMcpConfiguration, Error> {
+  if configuration.session_key != session_key {
+    return Err(Error::InvalidResponse(
+      "The daemon returned MCP configuration for a different session.".into(),
+    ));
+  }
+  Ok(configuration)
 }

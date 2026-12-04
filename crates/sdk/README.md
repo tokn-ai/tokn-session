@@ -45,6 +45,9 @@ to retry the exact launch. The prepared launch includes the runtime plan
 selected by the daemon. Use `launch_options` and `prepare_session_using` to
 select an explicit profile and choose your own request UUID. If native dispatch
 may have started, recover by its original UUID first.
+`recover_session` checks the complete prepared launch against the retained
+receipt without resending it. Pass a previously verified session key when
+one is available.
 
 Use `client.events()` to follow managed snapshots and runtime changes. Take
 a fresh baseline after reconnecting. `Event::SessionNotification` carries the
@@ -62,7 +65,10 @@ receipt confirms admission. The current session state reports turn completion.
 ## Human interactions
 
 Call `Session::pending_interactions` and present each `PendingRequest` to the
-operator. `PendingRequest::Native` exposes questions with option labels and
+operator. `Event::InteractionsChanged` signals when to refresh native requests
+for its session key. When the event has no key, refresh all observed sessions.
+Managed dialogs update through `Event::ManagedSessionChanged`.
+`PendingRequest::Native` exposes questions with option labels and
 allowed permission decisions. `PendingRequest::ManagedDialog` carries the
 provider's dialog kind and available controls. Call `Session::respond` with an
 explicit `InteractionResponse`, the interaction selected by the operator, and
@@ -71,12 +77,15 @@ uncertain native reply. The SDK sends its original session, instance and request
 identity so a provider can decline responses for a retired interaction.
 For a managed dialog, inspect the latest snapshot before replying again.
 
+Ordinary Codex app-server questions and approvals appear through
+`pending_interactions` when the session is bound. Present the offered decisions
+with the command details. `humanCommand` checkpoints use the focused native
+Desktop reviewer.
+
 Providers that surface a question in history expose its normalized request ID.
 Use `recorded_question` to check the current answer availability for that
-exact ID and `answer_recorded_question` to submit it. Codex `humanCommand`
-decisions require the focused native Desktop reviewer. Keep prompts,
-credentials, question replies and serialized handles in private application
-state.
+exact ID and `answer_recorded_question` to submit it. Keep prompts, credentials,
+question replies and serialized handles in private application state.
 
 ## Session extensions
 
@@ -88,19 +97,32 @@ environment variables, URLs, or headers. After an ambiguous outcome, recover
 the original launch by its request ID before attempting any retry. A retry
 must use the same server configuration.
 
+Use a unique name for each initial server. A Grok catalog entry for a
+same-name workspace or global server can mask the session endpoint. If the
+ready entry reports a different endpoint, Tokn leaves the prompt unsent and
+reports the conflicting name.
+
 The daemon stores the initial set in its private configuration for that native
-session. An explicit send after a restart restores that set when it opens the
-same session. The creation receipt carries a fingerprint of the settings.
+session. After a restart, use `session.attach()` to open the same RPC session and
+restore its initial tools without sending a message. This lets you inspect and
+replace its tools before the next prompt. The creation receipt carries a
+fingerprint of the settings.
 
 Use `session.mcp_servers()` to inspect an already bound runtime. Its
 catalog describes server readiness and exposed tools. Pass the observed
 catalog to `session.replace_mcp_servers` with a fresh request UUID and the
 full desired session override. Supplying an empty list clears the override.
 The runtime instance check prevents applying a mutation to a replacement
-process. Replacements apply to the current instance. A new instance uses the
-session's initial set. Native and administrator configuration can add or
-take precedence over those entries. Provider policies determine which
-registered tools a session can use.
+process. Replacements apply to the current instance. Native and administrator
+configuration can add or take precedence over those entries. Provider
+policies determine which registered tools a session can use.
+
+Use `session.mcp_configuration()` to read the saved Grok configuration revision
+and server count. Call `session.set_mcp_configuration(&observed, servers)` to
+save the next attachment's full override. An empty list durably clears the
+session override. An equal current value can be retried safely. This change
+takes effect when a new runtime attaches and leaves the active provider and
+model untouched.
 
 ### Grok subagents
 

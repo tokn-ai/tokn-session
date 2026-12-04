@@ -228,11 +228,13 @@ host, reaps managed agents and detaches external connections.
 clients. It covers runtime profiles and lifecycle, prepared launches and
 durable session IDs, typed input receipts, events, and explicit replies to
 native questions and permissions. Pair the SDK with a daemon that speaks
-the same version. Grok launches can supply session MCP servers before the first
-prompt. The daemon saves that set in private state and reapplies it when opening
-the exact session after a restart. Live inspection and replacement use the idle,
-verified instance. Reconnect and
-inspect receipts or session state after an interrupted mutation. See the
+the same version. Recovery checks the original launch fingerprint, and the
+private stream signals changes to a bound session's pending requests. RPC
+sessions can attach to the exact recorded session without sending a prompt.
+Grok uses a session's saved MCP configuration before its first prompt and when
+a new instance attaches. Live replacement applies to the current instance.
+Apps can separately save or clear the configuration for future attachments.
+Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads

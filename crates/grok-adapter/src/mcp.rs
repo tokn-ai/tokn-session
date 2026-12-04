@@ -116,10 +116,28 @@ impl Inner {
     tokio::time::timeout(INITIAL_MCP_TIMEOUT, async {
       loop {
         let (_, catalog) = self.native_mcp_catalog(session_id).await?;
-        if required.iter().all(|server| {
+        let mut ready = true;
+        for server in required {
           let mut candidates = catalog.iter().filter(|entry| entry.name == server.name);
-          candidates.next().is_some_and(|entry| candidate_ready(entry, server)) && candidates.next().is_none()
-        }) {
+          let proof = match (candidates.next(), candidates.next()) {
+            (Some(entry), None) => endpoint_proof(entry, server),
+            _ => EndpointProof::Pending,
+          };
+          match proof {
+            EndpointProof::Ready => {}
+            EndpointProof::Pending => ready = false,
+            EndpointProof::Conflict => {
+              return Err(InteractionError::new(
+                ErrorKind::Conflict,
+                format!(
+                  "Grok's catalog cannot verify the requested MCP endpoint for '{}'. Use a unique session MCP server name.",
+                  server.name
+                ),
+              ));
+            }
+          }
+        }
+        if ready {
           return Ok(());
         }
         tokio::time::sleep(INITIAL_MCP_POLL_INTERVAL).await;
@@ -181,11 +199,17 @@ impl Inner {
   }
 }
 
-fn candidate_ready(entry: &grok_acp::McpCatalogEntry, required: &RequiredMcpServer) -> bool {
+enum EndpointProof {
+  Pending,
+  Ready,
+  Conflict,
+}
+
+fn endpoint_proof(entry: &grok_acp::McpCatalogEntry, required: &RequiredMcpServer) -> EndpointProof {
   if !entry.session.as_ref().is_some_and(|state| {
     state.enabled && !state.auth_required && !state.setup_required && state.status.as_deref() == Some("ready")
   }) {
-    return false;
+    return EndpointProof::Pending;
   }
   use grok_acp::McpCatalogEndpoint;
   let endpoint = match &entry.endpoint {
@@ -194,7 +218,7 @@ fn candidate_ready(entry: &grok_acp::McpCatalogEntry, required: &RequiredMcpServ
     Some(McpCatalogEndpoint::Stdio { command, args, env })
       if command.as_os_str().is_empty() && args.is_empty() && env.is_empty() =>
     {
-      return true;
+      return EndpointProof::Ready;
     }
     Some(McpCatalogEndpoint::Stdio { command, args, env }) => Endpoint::Stdio {
       command,
@@ -205,9 +229,13 @@ fn candidate_ready(entry: &grok_acp::McpCatalogEntry, required: &RequiredMcpServ
         .collect(),
     },
     Some(McpCatalogEndpoint::Http { url }) => Endpoint::RemoteUrl(url),
-    _ => return false,
+    _ => return EndpointProof::Pending,
   };
-  fingerprint(&endpoint).is_ok_and(|actual| actual == required.endpoint)
+  match fingerprint(&endpoint) {
+    Ok(actual) if actual == required.endpoint => EndpointProof::Ready,
+    Ok(_) => EndpointProof::Conflict,
+    Err(_) => EndpointProof::Pending,
+  }
 }
 
 fn fingerprint(value: &(impl Serialize + ?Sized)) -> Result<[u8; 32], InteractionError> {

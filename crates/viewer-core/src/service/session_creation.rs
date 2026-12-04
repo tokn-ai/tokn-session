@@ -253,6 +253,32 @@ impl ViewerService {
     initial_mcp_servers: &[McpServer],
   ) -> Result<Option<crate::workspace::ManagedSessionSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
+    let Some(existing) = self.matching_rpc_creation(request, initial_mcp_servers)? else {
+      return Ok(None);
+    };
+    self
+      .claim_creation_route(request)
+      .await
+      .map_err(SessionCreationError::not_started)?;
+    let snapshot = self
+      .creation_manager()
+      .map_err(SessionCreationError::uncertain)?
+      .refresh(&request.request_id)
+      .await
+      .map_err(SessionCreationError::uncertain)?
+      .unwrap_or(existing);
+    self
+      .creation_snapshot(snapshot)
+      .map(Some)
+      .map_err(SessionCreationError::uncertain)
+  }
+
+  pub(super) fn matching_rpc_creation(
+    &self,
+    request: &crate::workspace::CreateProjectSessionRequest,
+    initial_mcp_servers: &[McpServer],
+  ) -> Result<Option<CreationSnapshot>, crate::workspace::SessionCreationError> {
+    use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
     if self
       .sessions
@@ -274,10 +300,6 @@ impl ViewerService {
     else {
       return Ok(None);
     };
-    self
-      .claim_creation_route(request)
-      .await
-      .map_err(SessionCreationError::not_started)?;
     let runtime = creation_runtime(request).map_err(SessionCreationError::not_started)?;
     let intent = CreationRequest {
       request_id: request.request_id.clone(),
@@ -300,16 +322,7 @@ impl ViewerService {
     };
     manager
       .receipt(&intent)
-      .map_err(|error| SessionCreationError::uncertain(error.message))?;
-    let snapshot = manager
-      .refresh(&request.request_id)
-      .await
-      .map_err(SessionCreationError::uncertain)?
-      .unwrap_or(existing);
-    self
-      .creation_snapshot(snapshot)
-      .map(Some)
-      .map_err(SessionCreationError::uncertain)
+      .map_err(|error| SessionCreationError::uncertain(error.message))
   }
 
   pub(super) async fn preflight_creation_runtime(

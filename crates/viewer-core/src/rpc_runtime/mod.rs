@@ -2,7 +2,7 @@
 pub(crate) mod discovery;
 mod factory;
 mod resolver;
-mod session_mcp;
+pub(crate) mod session_mcp;
 #[cfg(test)]
 pub(crate) mod tests;
 mod workflow;
@@ -239,7 +239,7 @@ impl RpcRuntimeManager {
   ) -> Self {
     let parent = path.as_ref().and_then(|path| path.parent());
     let lease_directory = parent.map(|path| path.join("rpc-leases"));
-    let grok_mcp_directory = parent.map(|path| path.join("grok-session-mcp"));
+    let grok_mcp_directory = parent.map(session_mcp::directory);
     let ownership = crate::session_ownership::SessionOwnership::new(parent.map(|path| path.join("session-leases")));
     let profiles = Arc::new(RpcProfileStore::configured(path));
     let resolver = resolver::RuntimeResolver {
@@ -284,6 +284,13 @@ impl RpcRuntimeManager {
 
   pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.0.runtimes.subscribe_events()
+  }
+
+  pub(crate) fn bound_session_keys(&self, event: &RuntimeEvent) -> Vec<String> {
+    self
+      .0
+      .runtimes
+      .bound_session_keys(&event.runtime_id, &event.instance_id, event.session_id.as_deref())
   }
 
   pub(crate) fn record_live_output(&self, event: &RuntimeEvent) -> bool {

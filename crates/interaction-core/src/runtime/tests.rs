@@ -283,10 +283,30 @@ async fn created_sessions_share_a_runtime_and_adoption_never_resumes_or_stops_it
   let binding = runtime.adopt_created(&first, "verified-one".into()).await.unwrap();
   runtime.adopt_created(&second, "verified-two".into()).await.unwrap();
   assert_eq!(binding.target, first.target);
+  let runtime_id = &first.target.runtime_id;
+  let instance_id = &first.target.instance_id;
+  assert_eq!(
+    runtime.bound_session_keys(runtime_id, instance_id, Some("created-one")),
+    ["verified-one"]
+  );
+  assert!(
+    runtime
+      .bound_session_keys(runtime_id, "retired-instance", Some("created-one"))
+      .is_empty()
+  );
+  assert_eq!(
+    runtime.bound_session_keys(runtime_id, instance_id, None),
+    ["verified-one", "verified-two"]
+  );
   let adapter = shared.adapter.lock().unwrap().clone().unwrap();
   assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
   assert_eq!(adapter.sends.load(Ordering::SeqCst), 1);
   runtime.release_binding("verified-one").await.unwrap();
+  assert!(
+    runtime
+      .bound_session_keys(runtime_id, instance_id, Some("created-one"))
+      .is_empty()
+  );
   assert!(runtime.binding("verified-two").is_some());
   assert_eq!(adapter.closes.load(Ordering::SeqCst), 0);
   runtime.shutdown().await;

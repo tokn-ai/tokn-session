@@ -102,32 +102,10 @@ impl SessionSupervisor {
       }
     }
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
-    let binding = if self.runtimes.binding(&target.session_key).is_some() {
-      self
-        .runtimes
-        .ensure_session(
-          &request.request_id,
-          &target.session_key,
-          provider,
-          &target.input.session_id,
-          &target.cwd,
-        )
-        .await
-    } else {
-      let descriptor = target.runtime_descriptor().map_err(DeliveryError::not_sent)?;
-      let supervisor = self.clone();
-      let cwd = target.cwd.clone();
-      let provider = descriptor.provider();
-      let plan = tokio::task::spawn_blocking(move || supervisor.resolve_runtime_plan(provider, &cwd, None))
-        .await
-        .map_err(|_| DeliveryError::not_sent("Could not resolve the session runtime"))?
-        .map_err(DeliveryError::not_sent)?;
-      self
-        .runtimes
-        .ensure_verified_session(&request.request_id, &target.session_key, plan, descriptor)
-        .await
-    }
-    .map_err(DeliveryError::not_sent)?;
+    let binding = self
+      .ensure_rpc_binding(target, &request.request_id)
+      .await
+      .map_err(|error| DeliveryError::not_sent(error.message))?;
     if matches!(provider, Provider::Qoder | Provider::Grok) && !images.is_empty() && !binding.capabilities.image_input {
       return Err(DeliveryError::not_sent(
         "This ACP runtime did not advertise image input",
@@ -175,6 +153,40 @@ impl SessionSupervisor {
       .await
       .map_err(delivery_error)?;
     admission(reply)
+  }
+
+  /// Bind the existing exact native session without admitting any input.
+  pub(crate) async fn ensure_rpc_binding(
+    &self,
+    target: &VerifiedSession,
+    request_id: &str,
+  ) -> Result<crate::rpc_runtime::RpcSessionBinding, InteractionError> {
+    let provider = target.provider().map_err(InteractionError::unsupported)?;
+    let result = if self.runtimes.binding(&target.session_key).is_some() {
+      self
+        .runtimes
+        .ensure_session(
+          request_id,
+          &target.session_key,
+          provider,
+          &target.input.session_id,
+          &target.cwd,
+        )
+        .await
+    } else {
+      let descriptor = target.runtime_descriptor().map_err(InteractionError::invalid)?;
+      let supervisor = self.clone();
+      let cwd = target.cwd.clone();
+      let plan = tokio::task::spawn_blocking(move || supervisor.resolve_runtime_plan(provider, &cwd, None))
+        .await
+        .map_err(|_| InteractionError::unavailable("Could not resolve the session runtime"))?
+        .map_err(InteractionError::unavailable)?;
+      self
+        .runtimes
+        .ensure_verified_session(request_id, &target.session_key, plan, descriptor)
+        .await
+    };
+    result.map_err(InteractionError::uncertain)
   }
 
   /// Query only an existing binding. Model inspection never resumes a thread.

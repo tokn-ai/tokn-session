@@ -73,7 +73,7 @@ pub(super) fn interaction(
   id: &wire::RpcId,
   method: &str,
   params: &Value,
-  native: Value,
+  mut native: Value,
 ) -> Result<PendingInteraction, InteractionError> {
   if method == "item/commandExecution/requestApproval" {
     match params.get("kind") {
@@ -177,15 +177,22 @@ pub(super) fn interaction(
       (InteractionKind::Question, "Codex question".to_owned(), questions)
     }
     "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-      let title = params
-        .get("reason")
-        .and_then(Value::as_str)
-        .or_else(|| params.get("command").and_then(Value::as_str))
-        .unwrap_or(if method.contains("fileChange") {
-          "Approve file changes"
-        } else {
-          "Approve command execution"
-        });
+      let command = params.get("command").and_then(Value::as_str);
+      let title =
+        params
+          .get("reason")
+          .and_then(Value::as_str)
+          .or(command)
+          .unwrap_or(if method.contains("fileChange") {
+            "Approve file changes"
+          } else {
+            "Approve command execution"
+          });
+      let envelope = native
+        .as_object_mut()
+        .ok_or_else(|| InteractionError::invalid("Malformed Codex request envelope"))?;
+      envelope.insert("permission_decisions".into(), json!(permission_decisions(params)?));
+      envelope.insert("details".into(), json!(command.filter(|command| *command != title)));
       (InteractionKind::Permission, title.to_owned(), Vec::new())
     }
     _ => return Err(InteractionError::unsupported("Unsupported Codex server request")),
@@ -198,6 +205,30 @@ pub(super) fn interaction(
     questions,
     native,
   })
+}
+
+fn permission_decisions(params: &Value) -> Result<Vec<PermissionDecision>, InteractionError> {
+  let Some(advertised) = params.get("availableDecisions").filter(|value| !value.is_null()) else {
+    return Ok(vec![PermissionDecision::AllowOnce, PermissionDecision::Deny]);
+  };
+  let advertised = advertised
+    .as_array()
+    .ok_or_else(|| InteractionError::invalid("Invalid Codex approval decisions"))?;
+  Ok(
+    advertised
+      .iter()
+      .filter_map(|value| match value.as_str() {
+        Some("accept") => Some(PermissionDecision::AllowOnce),
+        Some("decline") => Some(PermissionDecision::Deny),
+        _ => None,
+      })
+      .fold(Vec::new(), |mut decisions, decision| {
+        if !decisions.contains(&decision) {
+          decisions.push(decision);
+        }
+        decisions
+      }),
+  )
 }
 
 pub(super) fn response(
@@ -253,11 +284,11 @@ pub(super) fn response(
   let decision = match response {
     InteractionResponse::Permission {
       decision: PermissionDecision::AllowOnce,
-    } => "accept",
+    } => PermissionDecision::AllowOnce,
     InteractionResponse::Permission {
       decision: PermissionDecision::Deny,
     }
-    | InteractionResponse::Reject => "decline",
+    | InteractionResponse::Reject => PermissionDecision::Deny,
     InteractionResponse::Permission {
       decision: PermissionDecision::AllowAlways,
     } => {
@@ -271,15 +302,15 @@ pub(super) fn response(
       ));
     }
   };
-  if let Some(available) = params.get("availableDecisions").filter(|value| !value.is_null()) {
-    let available = available
-      .as_array()
-      .ok_or_else(|| InteractionError::invalid("Invalid Codex approval decisions"))?;
-    if !available.iter().any(|value| value.as_str() == Some(decision)) {
-      return Err(InteractionError::unsupported(
-        "This decision was not offered by the Codex approval request",
-      ));
-    }
+  if !permission_decisions(params)?.contains(&decision) {
+    return Err(InteractionError::unsupported(
+      "This decision was not offered by the Codex approval request",
+    ));
   }
-  Ok(json!({"decision":decision}))
+  let native = if decision == PermissionDecision::AllowOnce {
+    "accept"
+  } else {
+    "decline"
+  };
+  Ok(json!({"decision":native}))
 }

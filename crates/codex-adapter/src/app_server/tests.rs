@@ -1014,6 +1014,7 @@ async fn approval_responses_never_widen_native_decisions() {
     )
     .await;
   let pending = next_interaction(&mut events).await;
+  assert_eq!(pending.native["permission_decisions"], json!(["deny"]));
   for (id, decision) in [
     ("not-offered", PermissionDecision::AllowOnce),
     ("permanent", PermissionDecision::AllowAlways),

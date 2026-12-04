@@ -129,16 +129,21 @@ async fn exercise_interactions(
   model: &ModelServer,
   project_dir: &Path,
 ) -> TestResult {
+  let session_key = initial.session_key.as_deref().ok_or("Missing managed session key")?;
+  let mut attention = client.events().await?;
+  assert!(matches!(attention.next().await?, Some(Event::Ready)));
   let question_message = Message::new(Uuid::new_v4(), "Ask the scripted fixture question.");
   assert_eq!(
     session.input_receipt(&question_message).await?.status,
     InputDeliveryStatus::Unknown
   );
   assert_admitted(session.send(&question_message).await?.status);
+  wait_for_attention(&mut attention, session_key).await?;
   let first_pending = wait_for_interaction(&session, InteractionKind::Question).await?;
   let first_native = native(&first_pending);
   assert_eq!(first_native.questions.len(), 1);
   assert_eq!(first_native.questions[0].options[1].label, "Blue");
+  drop(attention);
   drop(session);
   drop(client);
 
@@ -261,6 +266,19 @@ async fn exercise_interactions(
   client.shutdown().await?;
   assert!(Client::connect().await?.is_none());
   Ok(())
+}
+
+async fn wait_for_attention(events: &mut tokn_session_sdk::Events, session_key: &str) -> TestResult {
+  tokio::time::timeout(Duration::from_secs(25), async {
+    while let Some(event) = events.next().await? {
+      if matches!(event, Event::InteractionsChanged { .. }) && event.session_key() == Some(session_key) {
+        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+      }
+    }
+    Err("The SDK stream ended before reporting attention for the session".into())
+  })
+  .await
+  .map_err(|_| "The SDK stream did not report attention for the session")?
 }
 
 fn assert_admitted(status: InputDeliveryStatus) {

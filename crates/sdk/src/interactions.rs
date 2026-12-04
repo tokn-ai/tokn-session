@@ -75,7 +75,7 @@ impl Session {
     let native: SessionInteractions = self
       .client
       .request(
-        "list_session_interactions",
+        "list_sdk_session_interactions",
         SessionInteractionsRequest {
           session_key: session_key.clone(),
         },
@@ -109,7 +109,7 @@ impl Session {
         let receipt = self
           .client
           .request(
-            "respond_session_interaction",
+            "respond_sdk_session_interaction",
             RespondSessionInteractionRequest {
               session_key: session_key.clone(),
               request_id: request_id.to_string(),

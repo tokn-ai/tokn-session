@@ -14,7 +14,8 @@ to also test Grok Build 1.0.96 and Bun 1.3.13.
 Set SDK_DOCKER_ENGINE=podman to use Podman.
 Set SDK_CARGO_VENDOR to an existing Cargo vendor directory with config.toml
 for an offline build. The actual test always runs with networking disabled.
-Set SDK_DOCKER_BUILD_VOLUME to reuse a dedicated local container volume.
+Set SDK_DOCKER_BUILD_VOLUME to reuse a local Cargo build volume. Each run
+uses a separate, read-only set of executables for acceptance.
 USAGE
   exit 0
 fi
@@ -30,18 +31,34 @@ engine=${SDK_DOCKER_ENGINE:-docker}
 image=${SDK_DOCKER_IMAGE:-docker.io/library/rust:1.99.0-trixie}
 command -v "$engine" >/dev/null
 command -v jq >/dev/null
-"$engine" image inspect "$image" >/dev/null
+read -r image_id image_platform <<< "$("$engine" image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image")"
+[[ -n "$image_id" && -n "$image_platform" ]]
+if command -v sha256sum >/dev/null; then
+  hash_command=(sha256sum)
+else
+  hash_command=(shasum -a 256)
+fi
+digest() {
+  local result
+  result=$("${hash_command[@]}" < "$1")
+  printf '%s\n' "${result%% *}"
+}
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 source_dir=$(mktemp -d "${TMPDIR:-/tmp}/tokn-sdk-source.XXXXXXXX")
 source_dir=$(cd "$source_dir" && pwd -P)
-mkdir -p "$root/target/sdk-docker" "$source_dir/checkout"
+mkdir -p "$root/target/sdk-docker"
 evidence_dir=$(mktemp -d "$root/target/sdk-docker/acceptance.XXXXXXXX")
-printf 'checkout base %s\n' "$(git -C "$root" rev-parse HEAD)" > "$evidence_dir/provenance.txt"
+build_evidence="$evidence_dir/build"
+mkdir "$build_evidence"
 temporary_volume=
+artifact_volume=
 
 cleanup() {
   local result=$?
   set +e
+  if [[ -n "$artifact_volume" ]]; then
+    "$engine" volume rm "$artifact_volume" >/dev/null
+  fi
   if [[ -n "$temporary_volume" ]]; then
     "$engine" volume rm "$temporary_volume" >/dev/null
   fi
@@ -61,18 +78,21 @@ trap 'exit 143' TERM
     git ls-files --others --exclude-standard -z -- crates/sdk \
       crates/interaction-tests/tests/sdk_opencode.rs crates/interaction-tests/tests/sdk_opencode/ \
       crates/interaction-tests/tests/sdk_grok_mcp.rs
-  } | tar --null --no-recursion -cf - -T -
-) | tar -xf - -C "$source_dir/checkout"
-# Cargo sees each snapshot at /checkout. Fresh workspace mtimes invalidate
-# stale artifacts in an explicitly reused build volume.
-find "$source_dir/checkout" -type f -exec touch {} +
+  } | while IFS= read -r -d '' file; do
+    if [[ -e "$file" || -L "$file" ]]; then printf '%s\0' "$file"; fi
+  done | COPYFILE_DISABLE=1 tar --null --no-recursion -cf "$evidence_dir/checkout.tar" -T -
+)
+printf 'checkout_base %s\nbuilder_image %s\nbuilder_id %s\nbuilder_platform %s\nsource_archive_sha256 %s\n' \
+  "$(git -C "$root" rev-parse HEAD)" "$image" "$image_id" "$image_platform" \
+  "$(digest "$evidence_dir/checkout.tar")" > "$evidence_dir/provenance.txt"
 install -m 755 "$TOKN_SDK_OPENCODE_BIN" "$source_dir/opencode"
-test_targets=(--test sdk_opencode)
+printf 'opencode_sha256 %s\n' "$(digest "$source_dir/opencode")" >> "$evidence_dir/provenance.txt"
 fixture_mounts=(--volume "$source_dir/opencode:/fixtures/opencode:ro")
 if [[ -n "$grok_bin" ]]; then
   install -m 755 "$grok_bin" "$source_dir/grok"
   install -m 755 "$bun_bin" "$source_dir/bun"
-  test_targets+=(--test sdk_grok_mcp)
+  printf 'grok_sha256 %s\nbun_sha256 %s\n' "$(digest "$source_dir/grok")" \
+    "$(digest "$source_dir/bun")" >> "$evidence_dir/provenance.txt"
   fixture_mounts+=(--volume "$source_dir/grok:/fixtures/grok:ro" --volume "$source_dir/bun:/fixtures/bun:ro")
 fi
 
@@ -81,16 +101,20 @@ if [[ -z "$volume" ]]; then
   temporary_volume=$("$engine" volume create)
   volume=$temporary_volume
 fi
-common=(--rm --pull never --cap-drop ALL --security-opt=no-new-privileges
-  --volume "$source_dir/checkout:/checkout:ro"
+artifact_volume=$("$engine" volume create)
+common=(--rm --pull never --cap-drop ALL --security-opt=no-new-privileges)
+build=(
+  --tmpfs /checkout:rw,exec,mode=1777
+  --volume "$evidence_dir/checkout.tar:/source/checkout.tar:ro"
   --volume "$volume:/build"
-  --workdir /checkout
+  --volume "$artifact_volume:/artifacts"
+  --volume "$build_evidence:/evidence"
   --env CARGO_TARGET_DIR=/build/target
   --env CARGO_HOME=/build/cargo
   --env CARGO_PROFILE_DEV_DEBUG=0
   --env CARGO_PROFILE_TEST_DEBUG=0
-  --env CARGO_INCREMENTAL=0)
-build=()
+  --env CARGO_INCREMENTAL=0
+  --env "SDK_INCLUDE_GROK=${grok_bin:+yes}")
 cargo_args=(--locked --jobs "${SDK_DOCKER_JOBS:-5}")
 if [[ -n ${SDK_CARGO_VENDOR:-} ]]; then
   vendor=$(cd "$SDK_CARGO_VENDOR" && pwd -P)
@@ -99,27 +123,49 @@ if [[ -n ${SDK_CARGO_VENDOR:-} ]]; then
   cargo_args+=(--offline --config /vendor/config.toml --config 'source.vendored-sources.directory="/vendor"')
 fi
 
-"$engine" run "${common[@]}" ${build[@]+"${build[@]}"} "$image" \
-  cargo build "${cargo_args[@]}" -p tokn-session-cli 2>&1 | tee "$evidence_dir/build.log"
-"$engine" run "${common[@]}" ${build[@]+"${build[@]}"} "$image" \
-  cargo test "${cargo_args[@]}" -p tokn-interaction-tests "${test_targets[@]}" --no-run --message-format json \
-  > "$source_dir/test-build.jsonl" 2> >(tee "$evidence_dir/test-build.log" >&2)
+"$engine" run "${common[@]}" "${build[@]}" "$image_id" bash -euo pipefail -c '
+  # Keep the linked CLI and test binaries in one build generation even when
+  # another invocation is reusing the same Cargo target volume.
+  exec 9>/build/sdk-build.lock
+  flock -x 9
+  cd /checkout
+  tar --no-same-owner --no-same-permissions -xf /source/checkout.tar
+  # Cargo sees each snapshot at /checkout. Refresh source mtimes after
+  # taking the lock so a queued build cannot inherit a different snapshot.
+  find /checkout -type f -exec touch {} +
+  cargo build "$@" -p tokn-session-cli 2>&1 | tee /evidence/build.log
+  targets=(--test sdk_opencode)
+  if [[ -n "$SDK_INCLUDE_GROK" ]]; then targets+=(--test sdk_grok_mcp); fi
+  cargo test "$@" -p tokn-interaction-tests "${targets[@]}" --no-run --message-format=json-render-diagnostics \
+    > /evidence/test-build.jsonl 2> >(tee /evidence/test-build.log >&2)
+  install -m 755 /build/target/debug/tokn-session /artifacts/tokn-session
+  find /build/target/debug/deps -maxdepth 1 -type f -perm /111 \
+    \( -name "sdk_opencode-*" -o -name "sdk_grok_mcp-*" \) \
+    -exec install -m 755 -t /artifacts -- {} +
+' sdk-build "${cargo_args[@]}"
 test_suite() {
   local result
-  result=$(jq -er --arg target "$1" \
+  result=$(jq -r --arg target "$1" \
     'select(.reason == "compiler-artifact" and .target.name == $target and .executable != null).executable' \
-    "$source_dir/test-build.jsonl") || return 1
-  [[ "$result" == /build/target/* && "$result" != *$'\n'* ]] || return 1
-  printf '%s\n' "$result"
+    "$build_evidence/test-build.jsonl")
+  if [[ "$result" != /build/target/debug/deps/"$1"-* || "$result" == *$'\n'* ]]; then
+    printf 'Cargo did not report one executable for %s.\n' "$1" >&2
+    return 1
+  fi
+  printf '/artifacts/%s\n' "${result##*/}"
 }
 opencode_test=$(test_suite sdk_opencode)
 grok_test=
 if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
 
 "$engine" run "${common[@]}" --init --network none "${fixture_mounts[@]}" \
-  --env TOKN_SDK_TEST_CLI=/build/target/debug/tokn-session \
-  "$image" sh -eu -c '
+  --volume "$artifact_volume:/artifacts:ro" --workdir /tmp \
+  --env TOKN_SDK_TEST_CLI=/artifacts/tokn-session \
+  "$image_id" sh -eu -c '
     suite=$1
+    printf "Executable SHA-256\n"
+    sha256sum "$TOKN_SDK_TEST_CLI" "$suite"
+    if [ -n "$2" ]; then sha256sum "$2"; fi
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
     # Keep native executable paging off the host bind mount during the
     # adapters’ startup deadlines, especially on Docker Desktop and Podman VM.
@@ -145,7 +191,10 @@ if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
       export GROK_HOME="$fixture/grok"
       mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" || exit
       trap "\$TOKN_SDK_TEST_CLI daemon stop" EXIT
-      "$suite" --ignored --list | grep -Fx "$1: test" >/dev/null || exit
+      if ! "$suite" --ignored --list | grep -Fx "$1: test" >/dev/null; then
+        printf "Missing SDK acceptance case %s\n" "$1" >&2
+        exit 1
+      fi
       "$suite" --ignored --exact "$1" --nocapture
     )
     result=0
@@ -160,7 +209,11 @@ if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
         "grok 1.0.96"|"grok 1.0.96 ("*")") printf "Testing %s\n" "$version" ;;
         *) printf "Expected Grok Build 1.0.96, got %s\n" "$version" >&2; exit 1 ;;
       esac
-      test "$("$binaries/bun" --version)" = 1.3.13
+      version=$("$binaries/bun" --version)
+      if [ "$version" != 1.3.13 ]; then
+        printf "Expected Bun 1.3.13, got %s\n" "$version" >&2
+        exit 1
+      fi
       export TOKN_SESSION_GROK_EXECUTABLE="$binaries/grok" TOKN_SDK_TEST_BUN="$binaries/bun"
       export GROK_CLAUDE_MCPS_ENABLED=false GROK_CURSOR_MCPS_ENABLED=false GROK_CODEX_MCPS_ENABLED=false
       export GROK_MANAGED_MCPS_ENABLED=false GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED=false GROK_TELEMETRY_ENABLED=false

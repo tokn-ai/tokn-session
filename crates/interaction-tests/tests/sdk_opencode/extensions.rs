@@ -21,6 +21,9 @@ use tokn_session_sdk::{
 };
 
 const SUBAGENT_DESCRIPTION: &str = "SDK-specific explore agent for the isolated document";
+const SUBAGENT_PROMPT: &str = "When exploring, use the SDK fixture's custom instructions.";
+const SUBAGENT_TASK: &str = "Reply with the local fixture result.";
+const SUBAGENT_REPLY: &str = "Isolated explore subagent completed.";
 const DOCUMENT: &str = "The SDK replacement fetched this fixture document.";
 const MCP_TOOL: &str = "sdk_fetch_fetch_document";
 
@@ -34,12 +37,28 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   std::fs::create_dir(&project_dir)?;
 
   let document = DocumentFixture::start().await?;
-  let model = ModelServer::start(vec![
-    ModelStep::text("SDK extension fixture"),
-    ModelStep::text("Ready for the configured tool."),
-    ModelStep::tool_call("sdk_fetch_fetch_document", json!({"url": document.state.url})),
-    ModelStep::text("Custom fetch complete."),
-  ])
+  let model = ModelServer::start_with_request_override(
+    vec![
+      ModelStep::text("SDK extension fixture"),
+      ModelStep::text("Ready for the configured tool."),
+      ModelStep::tool_call(MCP_TOOL, json!({"url": document.state.url})),
+      ModelStep::text("Custom fetch complete."),
+      ModelStep::tool_call(
+        "subagent",
+        json!({"agent": "explore", "description": "Check the fixture", "prompt": SUBAGENT_TASK}),
+      ),
+      ModelStep::text("The fixture subagent started."),
+    ],
+    |request| {
+      if is_subagent_request(request) {
+        Some(ModelStep::text(SUBAGENT_REPLY))
+      } else if has_message(request, "user", SUBAGENT_REPLY) {
+        Some(ModelStep::text("The parent received its child result."))
+      } else {
+        None
+      }
+    },
+  )
   .await?;
   // The project's base configuration allows webfetch explicitly. The inline
   // managed profile must override it while preserving the named MCP permission.
@@ -70,7 +89,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
       "explore".into(),
       SubagentDefinition {
         description: SUBAGENT_DESCRIPTION.into(),
-        prompt: "Read the fixture with the supplied MCP tool.".into(),
+        prompt: SUBAGENT_PROMPT.into(),
       },
     )]),
   }
@@ -136,8 +155,56 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     "the replacement fetch should read the local document once"
   );
   assert_eq!(requests.len(), 4, "the managed runtime unexpectedly reran the tool");
+
+  assert_admitted(
+    session
+      .send(&Message::new(Uuid::new_v4(), "Start the configured explore subagent."))
+      .await?
+      .status,
+  );
+  tokio::time::timeout(Duration::from_secs(30), async {
+    loop {
+      let requests = model.requests();
+      if let Some(child) = requests.iter().find(|request| is_subagent_request(request)) {
+        assert!(
+          has_message(child, "system", SUBAGENT_PROMPT),
+          "the real child model did not receive the configured prompt"
+        );
+        if requests
+          .iter()
+          .any(|request| has_message(request, "user", SUBAGENT_REPLY))
+        {
+          break;
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
+  .await
+  .map_err(|_| "OpenCode did not return its child model result to the parent")?;
+  wait_ready(&session).await?;
   client.shutdown().await?;
   Ok(())
+}
+
+fn is_subagent_request(request: &Value) -> bool {
+  has_message(request, "user", "You are a subagent spawned by another session.")
+    && has_message(request, "user", SUBAGENT_TASK)
+}
+
+fn has_message(request: &Value, role: &str, text: &str) -> bool {
+  request["messages"].as_array().is_some_and(|messages| {
+    messages.iter().any(|message| {
+      let content = &message["content"];
+      message["role"] == role
+        && (content.as_str().is_some_and(|content| content.contains(text))
+          || content.as_array().is_some_and(|parts| {
+            parts
+              .iter()
+              .any(|part| part["text"].as_str().is_some_and(|content| content.contains(text)))
+          }))
+    })
+  })
 }
 
 #[derive(Clone)]

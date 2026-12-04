@@ -103,16 +103,18 @@ authenticated endpoints communicate over loopback inside the container.
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode scripts/test-sdk-docker.sh
 ```
 
-The first scenario creates a session through the public Rust SDK, reconnects while a
-native question is pending, and checks delivery receipts and the original
-session identity. It answers an exact question, allows one harmless file
+The first scenario creates a session through the public Rust SDK, receives a
+notification for that session when a native question needs attention, and
+reconnects while the question is pending. It checks delivery receipts and the
+original session identity, answers the question, allows one harmless file
 write, denies a separate write, and cancels a held turn. The model records
 request counts and the test checks that the denied file stays absent.
 
 The extension scenario saves a managed OpenCode profile through the SDK. The
-model sees the replacement MCP document tool and the overridden `explore`
-subagent. The replacement reads a fixture document over loopback, and the
-profile disables the stock webfetch tool.
+replacement MCP tool reads a fixture document over loopback, and the profile
+disables the stock webfetch tool. The scenario launches the overridden `explore`
+subagent, checks the custom instructions in its model request, and checks that
+its result returns to the parent.
 
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its
@@ -125,6 +127,10 @@ TOKN_SDK_GROK_BIN=/path/to/linux/grok TOKN_SDK_BUN_BIN=/path/to/linux/bun \
 ```
 
 See `scripts/test-sdk-docker.sh --help` for offline builds and Podman support.
+The runner records the source archive, builder image, native fixture and
+compiled executable identities under `target/sdk-docker`, with readable build
+logs and Cargo compiler messages. Runs can reuse a Cargo build volume while
+executing their own read-only copies of the compiled binaries.
 
 ## Capture and replay
 

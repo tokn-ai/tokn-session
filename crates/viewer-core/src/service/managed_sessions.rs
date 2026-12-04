@@ -46,17 +46,7 @@ impl ViewerService {
     self
       .check_managed_workspace()
       .map_err(SessionCreationError::not_started)?;
-    tokn_interaction_core::managed_sessions::validate_creation_request(&request.pi_request())
-      .map_err(SessionCreationError::not_started)?;
-    if uuid::Uuid::parse_str(&request.request_id)
-      .map(|id| id.to_string())
-      .as_deref()
-      != Ok(request.request_id.as_str())
-    {
-      return Err(SessionCreationError::not_started(
-        "Use a canonical UUID for the creation request ID",
-      ));
-    }
+    validate_creation_command(&request).map_err(SessionCreationError::not_started)?;
     let _admission = self.sessions.creation_gate(&request.request_id).await;
     if request.provider == tokn_interaction_core::Provider::Pi {
       if let Ok(manager) = self.creation_manager() {
@@ -89,11 +79,7 @@ impl ViewerService {
         return Ok(snapshot);
       }
     } else {
-      if request.runtime_profile_id.is_some() || request.runtime_revision.is_some() {
-        return Err(SessionCreationError::not_started(
-          "Pi uses its managed-session configuration; choose Automatic",
-        ));
-      }
+      validate_pi_runtime(&request).map_err(SessionCreationError::not_started)?;
       self
         .sessions
         .managed
@@ -195,6 +181,43 @@ impl ViewerService {
       Some(snapshot) => self.enrich_managed_session(snapshot).await.map(Some),
       None => Ok(None),
     }
+  }
+
+  /// Observe an exact creation receipt without performing a creation retry or
+  /// refreshing history. The caller supplies the original admission payload.
+  pub async fn get_prepared_session_receipt(
+    &self,
+    request: CreateSessionWithMcpRequest,
+  ) -> Result<Option<ManagedSessionSnapshot>, String> {
+    self.check_managed_workspace()?;
+    let service = self.clone();
+    tokio::task::spawn_blocking(move || {
+      let CreateSessionWithMcpRequest {
+        creation,
+        initial_mcp_servers,
+      } = request;
+      validate_creation_command(&creation)?;
+      if !initial_mcp_servers.is_empty() && creation.provider != tokn_interaction_core::Provider::Grok {
+        return Err("Initial session MCP servers require a Grok launch".into());
+      }
+      tokn_interaction_core::validate_mcp_servers(&initial_mcp_servers).map_err(|error| error.message)?;
+      if creation.provider == tokn_interaction_core::Provider::Pi {
+        validate_pi_runtime(&creation)?;
+        if let Ok(manager) = service.creation_manager()
+          && manager.get(&creation.request_id)?.is_some()
+        {
+          return Err("This creation request ID belongs to another agent".into());
+        }
+        return service.sessions.managed.creation_receipt(&creation);
+      }
+      service
+        .matching_rpc_creation(&creation, &initial_mcp_servers)
+        .map_err(|error| error.message)?
+        .map(|receipt| service.creation_snapshot(receipt))
+        .transpose()
+    })
+    .await
+    .map_err(|_| "Could not inspect the prepared session receipt")?
   }
 
   pub async fn stop_managed_session(&self, request: ManagedSessionRequest) -> Result<ManagedSessionSnapshot, String> {
@@ -381,6 +404,25 @@ impl ViewerService {
     apply_project_group(&mut summary, &groups);
     Ok(Some(summary))
   }
+}
+
+fn validate_creation_command(request: &CreateProjectSessionRequest) -> Result<(), String> {
+  tokn_interaction_core::managed_sessions::validate_creation_request(&request.pi_request())?;
+  if uuid::Uuid::parse_str(&request.request_id)
+    .map(|id| id.to_string())
+    .as_deref()
+    != Ok(request.request_id.as_str())
+  {
+    return Err("Use a canonical UUID for the creation request ID".into());
+  }
+  Ok(())
+}
+
+fn validate_pi_runtime(request: &CreateProjectSessionRequest) -> Result<(), String> {
+  if request.runtime_profile_id.is_some() || request.runtime_revision.is_some() {
+    return Err("Pi uses its managed-session configuration; choose Automatic".into());
+  }
+  Ok(())
 }
 
 #[cfg(test)]
@@ -856,6 +898,52 @@ for line in sys.stdin:
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     assert!(service.list_registered_projects().unwrap().projects.is_empty());
     assert!(service.session_index.list_present_sessions().unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn prepared_pi_recovery_matches_the_managed_creation_receipt() {
+    let (directory, mut service, project, _) = fixture();
+    service.sessions.managed = crate::managed_sessions::ManagedSessions::with_test_executable(
+      None,
+      directory.path().join("no-agent-executable"),
+    )
+    .unwrap();
+    let creation = CreateProjectSessionRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      project_id: project.project_id.clone(),
+      provider: tokn_interaction_core::Provider::Pi,
+      prompt: "fixture prompt".into(),
+      runtime_profile_id: None,
+      runtime_revision: None,
+      runtime_plan_id: None,
+      model: None,
+      image_ids: Vec::new(),
+    };
+    service
+      .sessions
+      .managed
+      .create_with_images(creation.clone(), project, Vec::new())
+      .await
+      .unwrap();
+    let exact = CreateSessionWithMcpRequest {
+      creation: creation.clone(),
+      initial_mcp_servers: Vec::new(),
+    };
+    let recovered = service.get_prepared_session_receipt(exact).await.unwrap().unwrap();
+    assert_eq!(recovered.request_id, creation.request_id);
+    assert_eq!(recovered.provider, "pi");
+
+    let mut different = creation;
+    different.prompt = "different prompt".into();
+    let error = service
+      .get_prepared_session_receipt(CreateSessionWithMcpRequest {
+        creation: different,
+        initial_mcp_servers: Vec::new(),
+      })
+      .await
+      .unwrap_err();
+    assert!(error.contains("different content"), "{error}");
+    service.sessions.shutdown().await;
   }
 
   #[tokio::test]

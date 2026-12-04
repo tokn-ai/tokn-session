@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 1;
+pub const SDK_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -144,6 +144,7 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
   }
   Some(match command {
     "get_session_creation_options" => call!(get_session_creation_options),
+    "attach_session" => encode(state.service.attach_session(request!("request")).await),
     "submit_bound_input" => call!(submit_bound_input),
     "get_session_input_receipt" => state
       .service
@@ -151,6 +152,8 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
       .map_err(invalid)
       .and_then(encode),
     "list_session_mcp_servers" => encode(state.service.list_session_mcp_servers(request!("request")).await),
+    "session_mcp_configuration" => encode(state.service.session_mcp_configuration(request!("request")).await),
+    "set_session_mcp_configuration" => encode(state.service.set_session_mcp_configuration(request!("request")).await),
     "replace_session_mcp_servers" => encode(state.service.replace_session_mcp_servers(request!("request")).await),
     "list_session_subagents" => encode(state.service.list_session_subagents(request!("request")).await),
     "cancel_session_subagent" => encode(state.service.cancel_session_subagent(request!("request")).await),
@@ -161,6 +164,9 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "respond_managed_session_dialog" => call!(respond_managed_session_dialog),
     "create_project_session" => encode(state.service.create_project_session(request!("request")).await),
     "create_session_with_mcp" => encode(state.service.create_session_with_mcp(request!("request")).await),
+    "get_prepared_session_receipt" => call!(get_prepared_session_receipt),
+    "list_sdk_session_interactions" => call!(list_sdk_session_interactions),
+    "respond_sdk_session_interaction" => call!(respond_sdk_session_interaction),
     "get_runtime_instance_status" => {
       let instance: String = request!("instance_id");
       state.service.runtime_instance_status(&instance).map_err(invalid)

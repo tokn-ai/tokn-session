@@ -61,7 +61,8 @@ mod session_control;
 mod session_extensions;
 mod session_interactions;
 pub use session_extensions::{
-  CancelSessionSubagentRequest, ReplaceSessionMcpServersRequest, SessionMcpCatalog, SessionSubagents,
+  CancelSessionSubagentRequest, ReplaceSessionMcpServersRequest, SessionAttachment, SessionMcpCatalog,
+  SessionMcpConfiguration, SessionSubagents, SetSessionMcpConfigurationRequest,
 };
 mod session_models;
 mod trajectory_state;

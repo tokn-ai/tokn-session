@@ -87,11 +87,12 @@ fn main() {
         assert!(line.contains("\"sessionId\":\"fixture-session\""));
         if scenario=="mcp-unsupported" {
           send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"Unknown command\"}}}}"));
+        } else if scenario == "mcp-initial-collision" {
+          reply(id, r#"{"result":{"sessionMcpResolved":true,"servers":[{"type":"stdio","name":"docs","command":"another-configured-mcp","session":{"enabled":true,"status":"ready"}}]}}"#);
         } else if scenario == "mcp-initial" {
           initial_mcp_lists += 1;
           let endpoint = match initial_mcp_lists {
-            1 => r#""command":"fixture-mcp","args":["--test"],"env":[{"name":"TEST","value":"fixture"}],"session":{"enabled":true,"status":"initializing"}"#,
-            2 => r#""command":"another-configured-mcp","session":{"enabled":true,"status":"ready"}"#,
+            1 => r#""command":"another-configured-mcp","session":{"enabled":true,"status":"initializing"}"#,
             _ => r#""command":"","session":{"enabled":true,"status":"ready"}"#,
           };
           reply(id, &format!(r#"{{"result":{{"sessionMcpResolved":true,"servers":[{{"type":"stdio","name":"docs",{endpoint}}}]}}}}"#));
@@ -133,7 +134,7 @@ fn main() {
       "session/new" | "session/resume" => {
         assert!(line.contains("\"yoloMode\":false"));
         assert!(line.contains("\"autoMode\":false"));
-        if scenario == "mcp-initial" {
+        if matches!(scenario.as_str(), "mcp-initial" | "mcp-initial-collision") {
           assert!(line.contains(r#""mcpServers":[{"args":["--test"],"command":"fixture-mcp","env":[{"name":"TEST","value":"fixture"}],"name":"docs"}]"#));
         } else if scenario == "mcp-initial-http" {
           assert!(line.contains(r#""mcpServers":[{"headers":[{"name":"Authorization","value":"Bearer fixture"}],"name":"docs","type":"http","url":"https://localhost/mcp"}]"#));

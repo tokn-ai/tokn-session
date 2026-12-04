@@ -23,13 +23,13 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   let project_dir = root.join("project");
   std::fs::create_dir(&project_dir)?;
   std::fs::create_dir(&grok_home)?;
-  let discover_tool = || ModelStep::tool_call("search_tool", json!({"query":"sdk_fixture fixture original"}));
+  let discover_tool = |tool| ModelStep::tool_call("search_tool", json!({"query":format!("{SERVER} {tool}")}));
   let model = ModelServer::start_with_request_override(
     vec![
-      discover_tool(),
+      discover_tool(ORIGINAL),
       ModelStep::text("The original fixture tool is ready"),
-      discover_tool(),
-      ModelStep::text("The original fixture tool is restored"),
+      discover_tool(REPLACEMENT),
+      ModelStep::text("The replacement fixture tool is ready"),
     ],
     |request| {
       is_title_request(request)
@@ -82,7 +82,7 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   })
   .await??;
   let first_turn = wait_for_foreground(&model, 2).await?;
-  assert!(contains_search_result(&first_turn[1]));
+  assert!(contains_search_result(&first_turn[1], ORIGINAL));
   let key = session.session_key().await?;
   let initial = wait_for_catalog(&session, Some(ORIGINAL)).await?;
   let original_instance = wait_for_idle_instance(&session).await?;
@@ -121,6 +121,23 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     "Recovery must leave foreground traffic unchanged: {:?}",
     describe_requests(&model)
   );
+  let before_attach = model.requests().len();
+  let attached = session.attach().await?;
+  assert_eq!(attached.session_key, key);
+  assert_ne!(attached.instance_id, original_instance);
+  assert_eq!(session.attach().await?, attached);
+  let restored = wait_for_catalog(&session, Some(ORIGINAL)).await?;
+  session
+    .replace_mcp_servers(&restored, Uuid::new_v4(), vec![fixture_server(REPLACEMENT)])
+    .await?;
+  wait_for_catalog(&session, Some(REPLACEMENT)).await?;
+  assert_eq!(
+    model.requests().len(),
+    before_attach,
+    "Attaching and refreshing tools must not send a model request: {:?}",
+    describe_requests(&model)
+  );
+
   let follow_up = Message::new(Uuid::new_v4(), FOLLOW_UP_PROMPT);
   let receipt = session.send(&follow_up).await?;
   assert!(
@@ -132,17 +149,46 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     receipt.message
   );
   let requests = wait_for_foreground(&model, 4).await?;
-  assert!(contains_search_result(&requests[3]));
+  assert!(contains_search_result(&requests[3], REPLACEMENT));
   assert_eq!(requests.len(), 4);
   assert!(requests[2].to_string().contains(FOLLOW_UP_PROMPT));
   let restored_instance = wait_for_idle_instance(&session).await?;
-  assert_ne!(restored_instance, original_instance);
+  assert_eq!(restored_instance, attached.instance_id);
   assert_eq!(
     session.input_receipt(&follow_up).await?.status,
     InputDeliveryStatus::Accepted
   );
-  wait_for_catalog(&session, Some(ORIGINAL)).await?;
+  wait_for_catalog(&session, Some(REPLACEMENT)).await?;
   assert_eq!(std::fs::read_to_string(grok_home.join("config.toml"))?, config);
+
+  let before_clear = model.requests().len();
+  let saved = session.mcp_configuration().await?;
+  assert_eq!(saved.revision, 0);
+  assert_eq!(saved.server_count, 1);
+  let cleared = session.set_mcp_configuration(&saved, Vec::new()).await?;
+  assert_eq!(cleared.revision, saved.revision + 1);
+  assert_eq!(cleared.server_count, 0);
+  assert_eq!(session.set_mcp_configuration(&saved, Vec::new()).await?, cleared);
+  wait_for_catalog(&session, Some(REPLACEMENT)).await?;
+  assert_eq!(model.requests().len(), before_clear);
+  client.shutdown().await?;
+
+  let client = Client::connect_or_start(&cli).await?;
+  let session = client
+    .recover_session(&draft, Some(&key))
+    .await?
+    .ok_or("Missing original session after durable clear")?;
+  assert_eq!(session.mcp_configuration().await?, cleared);
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  let after_clear = session.attach().await?;
+  assert_eq!(after_clear.session_key, key);
+  assert_ne!(after_clear.instance_id, restored_instance);
+  wait_for_catalog(&session, None).await?;
+  assert_eq!(
+    model.requests().len(),
+    before_clear,
+    "Restoring a durable clear must not send a model request"
+  );
   client.shutdown().await?;
   Ok(())
 }
@@ -189,7 +235,8 @@ fn describe_requests(model: &ModelServer) -> Vec<Value> {
         "follow_up_prompt": messages.contains(FOLLOW_UP_PROMPT),
         "title_request": is_title_request(request),
         "tool_count": request["tools"].as_array().map(Vec::len),
-        "search_result": contains_search_result(request),
+        "original_tool": contains_search_result(request, ORIGINAL),
+        "replacement_tool": contains_search_result(request, REPLACEMENT),
       })
     })
     .collect()
@@ -210,8 +257,8 @@ async fn wait_for_foreground(model: &ModelServer, count: usize) -> TestResult<Ve
   )
 }
 
-fn contains_search_result(request: &Value) -> bool {
-  let expected = format!("{SERVER}__{ORIGINAL}");
+fn contains_search_result(request: &Value, tool: &str) -> bool {
+  let expected = format!("{SERVER}__{tool}");
   request["messages"]
     .as_array()
     .and_then(|messages| messages.iter().rev().find(|message| message["role"] == "tool"))

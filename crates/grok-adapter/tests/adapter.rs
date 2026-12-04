@@ -89,9 +89,25 @@ async fn initial_mcp_is_configured_on_create_and_waits_before_the_first_prompt()
       "session/new",
       "_x.ai/mcp/list",
       "_x.ai/mcp/list",
-      "_x.ai/mcp/list",
       "session/prompt",
     ]
+  );
+}
+
+#[tokio::test]
+async fn same_name_mcp_with_a_conflicting_ready_endpoint_cannot_admit_a_prompt() {
+  let (adapter, directory) = launch("mcp-initial-collision").await;
+  let created = adapter.create_session_with_mcp(None, &[mcp_server()]).await.unwrap();
+  let error = adapter
+    .execute(message(&created.target, DeliveryMode::Prompt))
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Conflict);
+  assert!(error.message.contains("Use a unique session MCP server name"));
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert_eq!(
+    trace.lines().collect::<Vec<_>>(),
+    ["initialize", "session/new", "_x.ai/mcp/list"]
   );
 }
 

@@ -72,6 +72,13 @@ impl CreateSession {
     }
   }
 
+  fn prepared_request(&self) -> CreateSessionWithMcpRequest {
+    CreateSessionWithMcpRequest {
+      creation: self.wire_request(),
+      initial_mcp_servers: self.initial_mcp_servers.clone(),
+    }
+  }
+
   fn handle(&self, client: &Client, session_key: Option<String>) -> Session {
     Session {
       client: client.clone(),
@@ -117,18 +124,11 @@ impl Client {
   /// settle later. Reopen the same request ID after an ambiguous outcome.
   pub async fn create_session(&self, launch: &CreateSession) -> Result<Session, Error> {
     validate_initial_mcp_servers(launch.provider(), &launch.initial_mcp_servers)?;
-    let creation = launch.wire_request();
     let response: Result<SessionSnapshot, SessionCreationError> = if launch.initial_mcp_servers.is_empty() {
-      self.request("create_project_session", creation).await?
+      self.request("create_project_session", launch.wire_request()).await?
     } else {
       self
-        .request(
-          "create_session_with_mcp",
-          CreateSessionWithMcpRequest {
-            creation,
-            initial_mcp_servers: launch.initial_mcp_servers.clone(),
-          },
-        )
+        .request("create_session_with_mcp", launch.prepared_request())
         .await?
     };
     let snapshot = response.map_err(|error| Error::Creation {
@@ -141,7 +141,7 @@ impl Client {
     Ok(session)
   }
 
-  /// Read the receipt for a persisted launch without submitting that launch.
+  /// Read the receipt for this exact launch without dispatching or refreshing it.
   /// Supply the verified key when an earlier observation already identified
   /// the native session. A successful recovery retains its validated key.
   pub async fn recover_session(
@@ -149,8 +149,17 @@ impl Client {
     launch: &CreateSession,
     verified_key: Option<&str>,
   ) -> Result<Option<Session>, Error> {
-    let observed = launch.handle(self, verified_key.map(str::to_owned)).snapshot().await?;
-    Ok(observed.map(|snapshot| launch.handle(self, snapshot.session_key)))
+    validate_initial_mcp_servers(launch.provider(), &launch.initial_mcp_servers)?;
+    let observed: Option<SessionSnapshot> = self
+      .request("get_prepared_session_receipt", launch.prepared_request())
+      .await?;
+    let Some(snapshot) = observed else {
+      return Ok(None);
+    };
+    launch
+      .handle(self, verified_key.map(str::to_owned))
+      .check_snapshot(&snapshot)?;
+    Ok(Some(launch.handle(self, snapshot.session_key)))
   }
 
   /// Open a managed session handle using the durable creation request identity.
@@ -522,6 +531,10 @@ pub enum Event {
   Ready,
   ManagedSessionChanged(SessionSnapshot),
   SessionNotification(SessionNotification),
+  /// Read pending interactions again. A missing key invalidates all observed sessions.
+  InteractionsChanged {
+    session_key: Option<String>,
+  },
   RuntimesChanged,
 }
 
@@ -531,6 +544,7 @@ impl Event {
     match self {
       Self::ManagedSessionChanged(snapshot) => snapshot.session_key.as_deref(),
       Self::SessionNotification(notification) => Some(&notification.session_key),
+      Self::InteractionsChanged { session_key } => session_key.as_deref(),
       Self::Ready | Self::RuntimesChanged => None,
     }
   }
@@ -575,6 +589,17 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
         .map_err(|_| Error::InvalidResponse("Invalid session notification.".into()))?,
     ),
     "rpc-runtimes-changed" | "rpc-session-workers-changed" => Event::RuntimesChanged,
+    "session-interactions-changed" => {
+      #[derive(Deserialize)]
+      struct InteractionChange {
+        session_key: Option<String>,
+      }
+      let change: InteractionChange = serde_json::from_value(event.payload)
+        .map_err(|_| Error::InvalidResponse("Invalid interaction change event.".into()))?;
+      Event::InteractionsChanged {
+        session_key: change.session_key,
+      }
+    }
     _ => return Ok(None),
   };
   Ok(Some(value))
@@ -670,12 +695,13 @@ mod tests {
     let launch = grok.with_initial_mcp_servers(vec![server.clone()]).unwrap();
     let saved = serde_json::to_vec(&launch).unwrap();
     let reloaded: CreateSession = serde_json::from_slice(&saved).unwrap();
-    let creation = reloaded.wire_request();
+    let prepared = reloaded.prepared_request();
+    let creation = prepared.creation;
     assert_eq!(creation.request_id, request_id.to_string());
     assert_eq!(creation.project_id, "project");
     assert_eq!(creation.provider, Provider::Grok);
     assert_eq!(creation.runtime_plan_id.as_deref(), Some("grok-plan"));
-    assert_eq!(reloaded.initial_mcp_servers, vec![server.clone()]);
+    assert_eq!(prepared.initial_mcp_servers, vec![server.clone()]);
 
     let opencode = prepare(&options, Provider::OpenCode, None, Uuid::new_v4(), "prompt".into()).unwrap();
     assert!(matches!(
@@ -795,5 +821,13 @@ mod tests {
       Err(Error::InvalidResponse(_))
     ));
     assert!(decode_event(raw("relay-changed", json!({}))).unwrap().is_none());
+    let attention = decode_event(raw("session-interactions-changed", json!({"session_key":"opaque"})))
+      .unwrap()
+      .unwrap();
+    assert_eq!(attention.session_key(), Some("opaque"));
+    assert!(matches!(
+      decode_event(raw("session-interactions-changed", json!({"session_key":null}))).unwrap(),
+      Some(Event::InteractionsChanged { session_key: None })
+    ));
   }
 }

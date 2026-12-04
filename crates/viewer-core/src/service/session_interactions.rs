@@ -15,6 +15,22 @@ impl ViewerService {
     &self,
     request: SessionInteractionsRequest,
   ) -> Result<SessionInteractions, String> {
+    self.list_native_interactions(request, false).await
+  }
+
+  pub async fn list_sdk_session_interactions(
+    &self,
+    request: SessionInteractionsRequest,
+  ) -> Result<SessionInteractions, String> {
+    self.check_managed_workspace()?;
+    self.list_native_interactions(request, true).await
+  }
+
+  async fn list_native_interactions(
+    &self,
+    request: SessionInteractionsRequest,
+    include_codex: bool,
+  ) -> Result<SessionInteractions, String> {
     let target = self.control_target(request.session_key).await?;
     let mut result = SessionInteractions {
       session_key: target.session_key.clone(),
@@ -22,15 +38,7 @@ impl ViewerService {
       instance_id: None,
       interactions: Vec::new(),
     };
-    // Recorded Codex questions and managed Pi dialogs retain their existing UI.
-    if !matches!(
-      target.input.provider,
-      ViewerProvider::ZCode
-        | ViewerProvider::Qoder
-        | ViewerProvider::Grok
-        | ViewerProvider::OpenCode
-        | ViewerProvider::Dsh
-    ) {
+    if !native_interaction_provider(target.input.provider, include_codex) {
       return Ok(result);
     }
     let Some(binding) = self.sessions.runtimes.binding(&target.session_key) else {
@@ -64,6 +72,21 @@ impl ViewerService {
     &self,
     request: RespondSessionInteractionRequest,
   ) -> Result<SubmitSessionInputResponse, String> {
+    self.respond_native_interaction(request, false).await
+  }
+
+  pub async fn respond_sdk_session_interaction(
+    &self,
+    request: RespondSessionInteractionRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.respond_native_interaction(request, true).await
+  }
+
+  async fn respond_native_interaction(
+    &self,
+    request: RespondSessionInteractionRequest,
+    include_codex: bool,
+  ) -> Result<SubmitSessionInputResponse, String> {
     self.check_managed_workspace()?;
     let rejected = |message| {
       crate::session_supervisor::input_response(request.request_id.clone(), Err(DeliveryError::not_sent(message)))
@@ -79,14 +102,7 @@ impl ViewerService {
       Ok(target) => target,
       Err(message) => return Ok(rejected(&message)),
     };
-    if !matches!(
-      target.input.provider,
-      ViewerProvider::ZCode
-        | ViewerProvider::Qoder
-        | ViewerProvider::Grok
-        | ViewerProvider::OpenCode
-        | ViewerProvider::Dsh
-    ) {
+    if !native_interaction_provider(target.input.provider, include_codex) {
       return Ok(rejected("This provider uses its existing interaction controls"));
     }
     let broker_target = InputTarget {
@@ -141,6 +157,17 @@ impl ViewerService {
       .await;
     Ok(response_status(result))
   }
+}
+
+fn native_interaction_provider(provider: ViewerProvider, include_codex: bool) -> bool {
+  matches!(
+    provider,
+    ViewerProvider::ZCode
+      | ViewerProvider::Qoder
+      | ViewerProvider::Grok
+      | ViewerProvider::OpenCode
+      | ViewerProvider::Dsh
+  ) || include_codex && provider == ViewerProvider::Codex
 }
 
 fn response_status(mut result: SubmitSessionInputResponse) -> SubmitSessionInputResponse {

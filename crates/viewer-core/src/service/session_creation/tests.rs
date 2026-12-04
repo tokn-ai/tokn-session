@@ -5,7 +5,9 @@ use crate::{
   repository::ViewerRepository,
   rpc_profiles::{RpcCredentials, RpcRuntimeProfileInput, RpcSaveProfileRequest},
   session_supervisor::{CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus},
-  workspace::{CreateProjectSessionRequest, ManagedSessionRequest, RegisterProjectRequest},
+  workspace::{
+    CreateProjectSessionRequest, CreateSessionWithMcpRequest, ManagedSessionRequest, RegisterProjectRequest,
+  },
 };
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
@@ -227,13 +229,13 @@ impl CodexPeer {
             let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = frame else { break };
             let request: Value = serde_json::from_str(&text).unwrap();
             requests.lock().unwrap().push(request.clone());
-            let Some(id) = request.get("id") else { continue };
+            let (Some(id), Some(method)) = (request.get("id"), request["method"].as_str()) else { continue };
             let thread = |active: bool| json!({
               "id":"created-codex", "cwd":cwd, "path":history, "ephemeral":false,
               "status":{"type":if active {"active"} else {"idle"}},
               "model":actual_model, "modelProvider":"test", "turns":[],
             });
-            let result = match request["method"].as_str().unwrap() {
+            let result = match method {
               "initialize" => json!({"userAgent":"creation-test"}),
               "thread/start" => {
                 assert!(!history.exists(), "native history must remain deferred until first input");
@@ -498,6 +500,207 @@ async fn rpc_creation_uuid_cannot_admit_pi_while_a_duplicate_rpc_call_observes_i
   assert!(service.sessions.managed.get(&identity).unwrap().is_none());
   assert_eq!(peer.count("thread/start"), 1);
   assert_eq!(peer.count("turn/start"), 1);
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn prepared_rpc_recovery_requires_the_original_prompt_runtime_and_initial_mcp() {
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::Grok, directory.path().join("history"));
+  let project = project(&service, &directory.path().join("project"));
+  let mut creation = request(&project);
+  creation.provider = LiveProvider::Grok;
+  // An unconfigured profile keeps this test independent of installed agents.
+  creation.runtime_profile_id = Some(uuid::Uuid::new_v4().to_string());
+  creation.runtime_revision = Some(1);
+  let server = McpServer::http("fixture", "https://fixture.example/mcp");
+  let exact = || CreateSessionWithMcpRequest {
+    creation: creation.clone(),
+    initial_mcp_servers: vec![server.clone()],
+  };
+  let manager = service.creation_manager().unwrap();
+  assert!(service.get_prepared_session_receipt(exact()).await.unwrap().is_none());
+  assert!(manager.get(&creation.request_id).unwrap().is_none());
+  manager
+    .create(CreationRequest {
+      request_id: creation.request_id.clone(),
+      provider: creation.provider,
+      project_id: creation.project_id.clone(),
+      working_directory: project.folder_path.into(),
+      input: MessageInput {
+        text: creation.prompt.clone(),
+        ..Default::default()
+      },
+      image_ids: Vec::new(),
+      runtime: creation_runtime(&creation).unwrap(),
+      runtime_plan: None,
+      runtime_plan_id: None,
+      model: None,
+      initial_mcp_servers: vec![server.clone()],
+    })
+    .await
+    .unwrap();
+  let retained = settled(&service, &creation.request_id).await;
+  let recovered = service.get_prepared_session_receipt(exact()).await.unwrap().unwrap();
+  assert_eq!(recovered.request_id, retained.request_id);
+  assert_eq!(recovered.revision, retained.revision);
+
+  let mut different_prompt = exact();
+  different_prompt.creation.prompt = "different prompt".into();
+  let mut different_revision = exact();
+  different_revision.creation.runtime_revision = Some(2);
+  let mut different_servers = exact();
+  different_servers.initial_mcp_servers.clear();
+  for mismatch in [different_prompt, different_revision, different_servers] {
+    let error = service.get_prepared_session_receipt(mismatch).await.unwrap_err();
+    assert!(error.contains("different content"), "{error}");
+  }
+  assert_eq!(
+    manager.get(&creation.request_id).unwrap().unwrap().revision,
+    retained.revision
+  );
+  assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_codex_interactions_use_the_bound_thread_without_exposing_human_commands() {
+  use crate::interactions::{RespondSessionInteractionRequest, SessionInteractionsRequest};
+  use tokn_interaction_core::{InteractionKind, InteractionResponse, PermissionDecision, QuestionAnswer};
+
+  let directory = tempfile::tempdir().unwrap();
+  let history = directory.path().canonicalize().unwrap();
+  let service = service(ViewerProvider::Codex, history.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let peer = CodexPeer::start(history.join("created.jsonl"), project.folder_path.clone().into(), true).await;
+  save_profile(&service, LiveProvider::Codex, peer.endpoint.clone(), None, true).await;
+  let creation = request(&project);
+  service.create_project_session(creation.clone()).await.unwrap();
+  let key = settled(&service, &creation.request_id).await.session_key.unwrap();
+  for frame in [
+    json!({"id":"ordinary-approval","method":"item/commandExecution/requestApproval","params":{
+      "threadId":"created-codex","turnId":"test-turn","itemId":"ordinary-item","kind":"command",
+      "command":"printf fixture","reason":"Run the fixture command?","availableDecisions":["decline","accept","acceptForSession"]
+    }}),
+    json!({"id":"ordinary-question","method":"item/tool/requestUserInput","params":{
+      "threadId":"created-codex","turnId":"test-turn","itemId":"question-item","isBlocking":true,
+      "questions":[{"id":"pick","header":"Fixture color","question":"Pick one","options":[{"label":"Blue","description":"Second option"}]}]
+    }}),
+    json!({"id":"desktop-checkpoint","method":"item/commandExecution/requestApproval","params":{
+      "threadId":"created-codex","turnId":"test-turn","itemId":"human-item","kind":"humanCommand",
+      "approvalId":"human-approval","cwd":project.folder_path,"command":"printf checkpoint",
+      "availableDecisions":["accept","decline","cancel"]
+    }}),
+  ] {
+    peer.notifications.send(frame).unwrap();
+  }
+  let list_request = || SessionInteractionsRequest {
+    session_key: key.clone(),
+  };
+  let pending = tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let result = service.list_sdk_session_interactions(list_request()).await.unwrap();
+      if result.interactions.len() >= 2 {
+        break result;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(pending.interactions.len(), 2);
+  assert!(
+    service
+      .list_session_interactions(list_request())
+      .await
+      .unwrap()
+      .interactions
+      .is_empty()
+  );
+  let approval = pending
+    .interactions
+    .iter()
+    .find(|item| item.kind == InteractionKind::Permission)
+    .unwrap();
+  assert_eq!(approval.details.as_deref(), Some("printf fixture"));
+  assert_eq!(
+    approval.permission_decisions,
+    [PermissionDecision::Deny, PermissionDecision::AllowOnce]
+  );
+  let question = pending
+    .interactions
+    .iter()
+    .find(|item| item.kind == InteractionKind::Question)
+    .unwrap();
+  assert_eq!(question.questions[0].options[0].label, "Blue");
+  let respond = |interaction_id: String, response| RespondSessionInteractionRequest {
+    session_key: key.clone(),
+    request_id: uuid::Uuid::new_v4().to_string(),
+    runtime_id: pending.runtime_id.clone().unwrap(),
+    instance_id: pending.instance_id.clone().unwrap(),
+    interaction_id,
+    response,
+  };
+  let allow = InteractionResponse::Permission {
+    decision: PermissionDecision::AllowOnce,
+  };
+  let forged = respond("request:\"desktop-checkpoint\"".into(), allow.clone());
+  assert_eq!(
+    service.respond_sdk_session_interaction(forged).await.unwrap().status,
+    InputDeliveryStatus::NotSent
+  );
+  let approve = respond(approval.interaction_id.clone(), allow);
+  assert_eq!(
+    service
+      .respond_session_interaction(approve.clone())
+      .await
+      .unwrap()
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  for request in [
+    approve.clone(),
+    approve,
+    respond(
+      question.interaction_id.clone(),
+      InteractionResponse::Answers {
+        answers: vec![QuestionAnswer {
+          question_id: "pick".into(),
+          answers: vec!["Blue".into()],
+          custom: None,
+        }],
+      },
+    ),
+  ] {
+    assert_eq!(
+      service.respond_sdk_session_interaction(request).await.unwrap().status,
+      InputDeliveryStatus::Accepted
+    );
+  }
+  tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let replies: Vec<_> = peer
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame.get("result").is_some())
+        .cloned()
+        .collect();
+      if replies.len() >= 3 {
+        assert_eq!(replies.len(), 3);
+        assert!(replies.contains(&json!({"id":"desktop-checkpoint","result":{"decision":"decline"}})));
+        assert!(replies.contains(&json!({"id":"ordinary-approval","result":{"decision":"accept"}})));
+        assert!(
+          replies.contains(&json!({"id":"ordinary-question","result":{"answers":{"pick":{"answers":["Blue"]}}}}))
+        );
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap();
   service.sessions.shutdown().await;
 }
 

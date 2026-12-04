@@ -110,8 +110,14 @@ mod tests {
     for command in [
       "sdk_info",
       "get_session_input_receipt",
+      "get_prepared_session_receipt",
+      "list_sdk_session_interactions",
+      "respond_sdk_session_interaction",
+      "attach_session",
       "create_session_with_mcp",
       "list_session_mcp_servers",
+      "session_mcp_configuration",
+      "set_session_mcp_configuration",
       "replace_session_mcp_servers",
       "list_session_subagents",
       "cancel_session_subagent",
@@ -135,6 +141,15 @@ mod tests {
     let body: crate::daemon::SdkInfo =
       serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
+    let attach = Request::post("/api/v1/attach_session")
+      .header(header::CONTENT_TYPE, "application/json")
+      .header(header::AUTHORIZATION, "Bearer test-token")
+      .body(Body::from(r#"{"request":{"session_key":"invalid"}} "#))
+      .unwrap();
+    let attachment = app.clone().oneshot(attach).await.unwrap();
+    assert_eq!(attachment.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&attachment.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["Err"]["kind"], "invalid_request");
     let response = ask("list_rpc_runtimes", "Bearer test-token", false).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -170,8 +185,14 @@ mod tests {
     for command in [
       "sdk_info",
       "get_session_input_receipt",
+      "get_prepared_session_receipt",
+      "list_sdk_session_interactions",
+      "respond_sdk_session_interaction",
+      "attach_session",
       "create_session_with_mcp",
       "list_session_mcp_servers",
+      "session_mcp_configuration",
+      "set_session_mcp_configuration",
       "replace_session_mcp_servers",
       "list_session_subagents",
       "cancel_session_subagent",

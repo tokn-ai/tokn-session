@@ -821,6 +821,24 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .get(key)
       .cloned()
   }
+  /// Resolve published session keys against the exact event producer. A
+  /// runtime-wide event applies only to bindings on that same instance.
+  pub fn bound_session_keys(&self, runtime_id: &str, instance_id: &str, native_id: Option<&str>) -> Vec<String> {
+    self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .bindings
+      .values()
+      .filter(|binding| {
+        binding.target.runtime_id == runtime_id
+          && binding.target.instance_id == instance_id
+          && native_id.is_none_or(|id| binding.target.session_id.as_deref() == Some(id))
+      })
+      .map(|binding| binding.session_key.clone())
+      .collect()
+  }
   /// The owner lease can outlive published history bindings during activation
   /// or recovery. Only the complete absence of an owner permits independent control.
   pub fn native_bindings(&self, provider: Provider, native_id: &str) -> Result<Vec<SessionBinding>, String> {
