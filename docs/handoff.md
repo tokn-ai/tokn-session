@@ -317,6 +317,13 @@ project's effective native configuration for collisions, and passes private
 profile environment references for stdio and streamable HTTP. Profile reads
 project only aliases and assigned names. Comparisons identify the saved
 revision without opening a thread or returning transport settings.
+SDK protocol 19 adds saved managed Codex child roles on Unix. The runtime
+owns private role files until it reaps the app-server. Native thread start
+and cold resume apply the saved custom roles and same-name stock overrides.
+The active instance retains its launch definitions, while profile reads expose
+only names and equality comparisons report the saved revision.
+First-input admission retries a raced state or pending-interaction baseline
+read on the same connected runtime before dispatching the prompt.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

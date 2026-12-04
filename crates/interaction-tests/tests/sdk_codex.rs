@@ -1,6 +1,8 @@
 //! Exercise the public SDK against pinned Codex in the offline Linux runner.
 #[path = "sdk_codex/mcp_overlay.rs"]
 mod mcp_overlay;
+#[path = "sdk_codex/subagents.rs"]
+mod subagents;
 #[path = "sdk_codex/web_policy.rs"]
 mod web_policy;
 
@@ -84,6 +86,7 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
     )
     .await?;
   let session = client.create_session(&draft).await?;
+  model.wait_for_requests(1).await?;
   let first = wait_idle(&session).await?;
   let native_id = first.session_id.ok_or("Missing native Codex thread ID")?;
   let key = first.session_key.ok_or("Missing verified Codex session key")?;
@@ -182,7 +185,19 @@ fn configure(
   fs::write(
     codex_home.join("config.toml"),
     format!(
-      r#"model = {model_name:?}
+      "{base}\n[mcp_servers.{READY}]\nurl = {ready_url:?}\nstartup_timeout_sec = 5\n\n\
+       [mcp_servers.{DISABLED}]\nenabled = false\nurl = {disabled_url:?}\n",
+      base = model_config(project, model, model_name, web_search),
+      ready_url = format!("{mcp_url}/ready"),
+      disabled_url = format!("{mcp_url}/disabled"),
+    ),
+  )?;
+  Ok(())
+}
+
+fn model_config(project: &Path, model: &ModelServer, model_name: &str, web_search: &str) -> String {
+  format!(
+    r#"model = {model_name:?}
 model_provider = "fixture"
 approval_policy = "never"
 sandbox_mode = "read-only"
@@ -202,20 +217,10 @@ supports_websockets = false
 
 [projects.{project:?}]
 trust_level = "trusted"
-
-[mcp_servers.{READY}]
-url = "{mcp_url}/ready"
-startup_timeout_sec = 5
-
-[mcp_servers.{DISABLED}]
-enabled = false
-url = "{mcp_url}/disabled"
 "#,
-      model_url = model.url(),
-      project = project.to_string_lossy(),
-    ),
-  )?;
-  Ok(())
+    model_url = model.url(),
+    project = project.to_string_lossy(),
+  )
 }
 
 async fn wait_idle(session: &Session) -> TestResult<SessionSnapshot> {

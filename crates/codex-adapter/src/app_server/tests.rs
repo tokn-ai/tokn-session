@@ -116,6 +116,10 @@ async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
 }
 
 async fn peer_with_user_agent(ownership: Ownership, user_agent: &str) -> (CodexAdapter, Peer) {
+  peer_with_child(ownership, user_agent, None).await
+}
+
+async fn peer_with_child(ownership: Ownership, user_agent: &str, child: Option<OwnedChild>) -> (CodexAdapter, Peer) {
   let (adapter, native) = tokio::io::duplex(1024 * 1024);
   let (reader, writer) = tokio::io::split(adapter);
   let (native_reader, native_writer) = tokio::io::split(native);
@@ -128,7 +132,7 @@ async fn peer_with_user_agent(ownership: Ownership, user_agent: &str) -> (CodexA
     if ownership == Ownership::Attached {
       CodexAdapter::attach(options, reader, writer).await
     } else {
-      let (transport, incoming) = Transport::stdio(reader, writer, None, options.request_timeout);
+      let (transport, incoming) = Transport::stdio(reader, writer, child, options.request_timeout);
       CodexAdapter::initialize(options, ownership, transport, incoming, None).await
     }
   });
@@ -786,6 +790,235 @@ async fn managed_mcp_does_not_read_config_on_attached_or_incompatible_servers() 
         .is_err()
     );
   }
+}
+
+#[cfg(unix)]
+fn child_with_managed_role(project: &Path) -> OwnedChild {
+  let definition = wire::CodexSubagent {
+    name: "explorer".into(),
+    description: "Private fixture description".into(),
+    developer_instructions: "Private fixture instructions\n[features]\nshell_tool = true".into(),
+  };
+  let files = subagents::RoleFiles::install(project, &[definition]).unwrap();
+  let child = tokio::process::Command::new("/bin/sleep")
+    .arg("60")
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+  OwnedChild::new(child, files)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_roles_compose_with_mcp_and_web_settings_on_start_and_both_resume_paths() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let project = tempfile::tempdir().unwrap();
+  let cwd = project.path().to_path_buf();
+  let child = child_with_managed_role(&cwd);
+  let (adapter, mut peer) = peer_with_child(Ownership::Managed, NAMED_MCP_USER_AGENT, Some(child)).await;
+  let copy = adapter.clone();
+  let start_cwd = cwd.clone();
+  let creation = tokio::spawn(async move {
+    copy
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some(start_cwd),
+          ephemeral: Some(false),
+          config: BTreeMap::from([("model_reasoning_effort".into(), json!("low"))]),
+          ..Default::default()
+        },
+        managed_mcp_config(&managed_mcp_fixture()),
+      )
+      .await
+  });
+  let config_read = peer.next().await;
+  assert_eq!(config_read["method"], wire::CONFIG_READ);
+  assert_eq!(config_read["params"], json!({"cwd":cwd,"includeLayers":false}));
+  peer.answer(&config_read, json!({"config":{"mcp_servers":{}}})).await;
+  let start = peer.next().await;
+  assert_eq!(start["method"], "thread/start");
+  assert!(start["id"].as_str().unwrap().starts_with("tokn:private:"));
+  let agents = start["params"]["config"]["agents"].clone();
+  let role_path = PathBuf::from(agents["explorer"]["config_file"].as_str().unwrap());
+  assert!(role_path.is_absolute());
+  assert!(!role_path.starts_with(cwd.canonicalize().unwrap()));
+  assert_eq!(
+    std::fs::symlink_metadata(&role_path).unwrap().permissions().mode() & 0o777,
+    0o400
+  );
+  let private_dir = role_path.parent().unwrap();
+  assert_eq!(
+    std::fs::metadata(private_dir).unwrap().permissions().mode() & 0o777,
+    0o700
+  );
+  let document: toml::Table = toml::from_str(&std::fs::read_to_string(&role_path).unwrap()).unwrap();
+  assert_eq!(document.len(), 1);
+  assert_eq!(
+    document["developer_instructions"].as_str(),
+    Some("Private fixture instructions\n[features]\nshell_tool = true")
+  );
+  let mut thread = thread("thread-one", "idle");
+  thread["cwd"] = json!(cwd);
+  thread["ephemeral"] = json!(false);
+  thread["path"] = json!("/fixture/history.jsonl");
+  assert_eq!(
+    start["params"],
+    json!({"cwd":cwd,"ephemeral":false,"config":{
+      "agents":{"explorer":{"description":"Private fixture description","config_file":role_path}},
+      "web_search":"disabled","mcp_servers":managed_mcp_fixture(),"model_reasoning_effort":"low"
+    }})
+  );
+  assert!(!start.to_string().contains("Private fixture instructions"));
+  peer
+    .answer(
+      &start,
+      json!({"thread":thread,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  creation.await.unwrap().unwrap();
+
+  for rollout in [None, Some(PathBuf::from("/fixture/history.jsonl"))] {
+    let copy = adapter.clone();
+    let resume_cwd = cwd.clone();
+    let resume_rollout = rollout.clone();
+    let resume = tokio::spawn(async move {
+      copy
+        .resume_thread_with_managed_config(
+          "thread-one",
+          Some(&resume_cwd),
+          resume_rollout.as_deref(),
+          managed_mcp_config(&managed_mcp_fixture()),
+        )
+        .await
+    });
+    let config_read = peer.next().await;
+    assert_eq!(config_read["method"], wire::CONFIG_READ);
+    assert_eq!(config_read["params"], json!({"cwd":cwd,"includeLayers":false}));
+    peer.answer(&config_read, json!({"config":{"mcp_servers":{}}})).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+    let mut params = json!({"threadId":"thread-one","cwd":cwd,"excludeTurns":true,
+      "config":{"agents":agents,"web_search":"disabled","mcp_servers":managed_mcp_fixture()}});
+    if let Some(path) = rollout {
+      params["path"] = json!(path);
+    }
+    assert_eq!(request["params"], params);
+    peer.answer(&request, json!({"thread":thread})).await;
+    resume.await.unwrap().unwrap();
+  }
+  assert!(role_path.is_file());
+  adapter.close().await.unwrap();
+  assert!(!private_dir.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_roles_reject_raw_override_and_redact_native_errors() {
+  let project = tempfile::tempdir().unwrap();
+  let child = child_with_managed_role(project.path());
+  let (adapter, mut peer) = peer_with_child(Ownership::Managed, NAMED_MCP_USER_AGENT, Some(child)).await;
+  let error = adapter
+    .create_thread(ThreadOptions {
+      cwd: Some(project.path().into()),
+      config: BTreeMap::from([("agents.explorer.config_file".into(), json!("private.toml"))]),
+      ..Default::default()
+    })
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::InvalidRequest);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  for (native_error, expected_failure) in [
+    ("a private fixture diagnostic", ThreadResumeFailure::Other),
+    (
+      "no rollout found for thread id thread-one",
+      ThreadResumeFailure::RolloutNotFound,
+    ),
+  ] {
+    let copy = adapter.clone();
+    let cwd = project.path().to_owned();
+    let resume = tokio::spawn(async move {
+      copy
+        .resume_thread_with_managed_config("thread-one", Some(&cwd), None, ManagedThreadConfig::default())
+        .await
+    });
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    peer
+      .send(json!({"id":request["id"],"error":{"code":-32600,"message":native_error}}))
+      .await;
+    let ManagedThreadResumeError::Native(error) = resume.await.unwrap().unwrap_err() else {
+      panic!("expected a native resume rejection");
+    };
+    assert_eq!(classify_thread_resume_failure("thread-one", &error), expected_failure);
+    assert!(!error.message.contains("private fixture diagnostic"));
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn older_codex_with_private_roles_refuses_thread_requests() {
+  let project = tempfile::tempdir().unwrap();
+  let child = child_with_managed_role(project.path());
+  let (adapter, mut peer) = peer_with_child(Ownership::Managed, "codex/0.162.0 (Linux)", Some(child)).await;
+  let error = adapter
+    .create_thread(ThreadOptions {
+      cwd: Some(project.path().to_owned()),
+      ..Default::default()
+    })
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unsupported);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_role_startup_reports_preparation_and_reaped_initialization_failures() {
+  let definitions = [wire::CodexSubagent {
+    name: "explorer".into(),
+    description: "Private fixture description".into(),
+    developer_instructions: "Private fixture instructions".into(),
+  }];
+  let project = tempfile::tempdir().unwrap();
+  let launch = |working_directory| LaunchOptions {
+    executable: PathBuf::from("/bin/sh"),
+    working_directory,
+    arguments: vec!["-c".into(), "exit 1".into()],
+    environment: BTreeMap::new(),
+  };
+  let rejected = CodexAdapter::spawn_with_subagents_and_cleanup(
+    EndpointOptions::new("test-role-artifact"),
+    launch(std::env::temp_dir().canonicalize().unwrap()),
+    None,
+    &definitions,
+  )
+  .await
+  .err()
+  .unwrap();
+  assert!(rejected.cleanup_confirmed);
+  assert!(rejected.error.message.contains("outside the selected checkout"));
+
+  let exited = CodexAdapter::spawn_with_subagents_and_cleanup(
+    EndpointOptions::new("test-role-initialize"),
+    launch(project.path().to_owned()),
+    None,
+    &definitions,
+  )
+  .await
+  .err()
+  .unwrap();
+  assert!(exited.cleanup_confirmed);
+  assert!(!exited.error.message.contains("Private fixture"));
 }
 
 #[tokio::test]

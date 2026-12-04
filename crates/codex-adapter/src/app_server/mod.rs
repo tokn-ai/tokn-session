@@ -4,6 +4,7 @@ mod human;
 mod mapping;
 mod mcp;
 mod state;
+mod subagents;
 mod transport;
 
 pub use human::{HumanCommandApproval, HumanCommandCancellation, HumanCommandDecision, HumanCommandReviewer};
@@ -28,7 +29,7 @@ use tokio::{
 };
 use tokn_codex_protocol::rpc as wire;
 use tokn_interaction_core::*;
-use transport::{Incoming, Transport};
+use transport::{Incoming, OwnedChild, Transport};
 
 const MAX_SESSIONS: usize = 1024;
 const MAX_INTERACTIONS: usize = 128;
@@ -70,6 +71,21 @@ pub struct LaunchOptions {
   pub working_directory: PathBuf,
   pub arguments: Vec<OsString>,
   pub environment: BTreeMap<OsString, OsString>,
+}
+
+#[derive(Debug)]
+pub struct CodexLaunchError {
+  pub error: InteractionError,
+  pub cleanup_confirmed: bool,
+}
+
+impl CodexLaunchError {
+  fn not_started(error: InteractionError) -> Self {
+    Self {
+      error,
+      cleanup_confirmed: true,
+    }
+  }
 }
 
 /// Starting/resuming a thread is explicit; inspection never activates history.
@@ -250,7 +266,7 @@ impl CodexAdapter {
   }
 
   pub async fn spawn(options: EndpointOptions, launch: LaunchOptions) -> Result<Self, InteractionError> {
-    Self::spawn_inner(options, launch, None).await
+    Self::spawn_with_subagents(options, launch, None, &[]).await
   }
 
   /// Opt into native human checkpoints only when a trusted host-owned reviewer
@@ -260,20 +276,36 @@ impl CodexAdapter {
     launch: LaunchOptions,
     reviewer: HumanCommandReviewer,
   ) -> Result<Self, InteractionError> {
-    Self::spawn_inner(options, launch, Some(reviewer)).await
+    Self::spawn_with_subagents(options, launch, Some(reviewer), &[]).await
   }
 
-  async fn spawn_inner(
+  /// Launch with private role files scoped to this managed app-server.
+  pub async fn spawn_with_subagents(
     options: EndpointOptions,
     launch: LaunchOptions,
     reviewer: Option<HumanCommandReviewer>,
+    definitions: &[wire::CodexSubagent],
   ) -> Result<Self, InteractionError> {
-    validate_options(&options)?;
+    Self::spawn_with_subagents_and_cleanup(options, launch, reviewer, definitions)
+      .await
+      .map_err(|error| error.error)
+  }
+
+  /// Preserve whether launch failed before spawn or the resulting child was reaped.
+  pub async fn spawn_with_subagents_and_cleanup(
+    options: EndpointOptions,
+    launch: LaunchOptions,
+    reviewer: Option<HumanCommandReviewer>,
+    definitions: &[wire::CodexSubagent],
+  ) -> Result<Self, CodexLaunchError> {
+    validate_options(&options).map_err(CodexLaunchError::not_started)?;
     if launch.executable.as_os_str().is_empty() || !launch.working_directory.is_absolute() {
-      return Err(InteractionError::invalid(
+      return Err(CodexLaunchError::not_started(InteractionError::invalid(
         "Codex needs an executable and an absolute working directory",
-      ));
+      )));
     }
+    let mut role_files =
+      subagents::RoleFiles::install(&launch.working_directory, definitions).map_err(CodexLaunchError::not_started)?;
     let mut command = tokio::process::Command::new(launch.executable);
     command
       .args(launch.arguments)
@@ -284,28 +316,45 @@ impl CodexAdapter {
       .stdout(std::process::Stdio::piped())
       .stderr(std::process::Stdio::piped())
       .kill_on_drop(true);
-    let mut child = command
-      .spawn()
-      .map_err(|error| InteractionError::unavailable(format!("Could not start Codex app-server: {error}")))?;
-    let reader = child
-      .stdout
-      .take()
-      .ok_or_else(|| InteractionError::unavailable("Codex stdout is unavailable"))?;
-    let writer = child
-      .stdin
-      .take()
-      .ok_or_else(|| InteractionError::unavailable("Codex stdin is unavailable"))?;
+    // A failed spawn may leave cleanup outside the returned child handle.
+    if let Some(files) = &mut role_files {
+      files.retain_until_reaped();
+    }
+    let child = command.spawn().map_err(|error| CodexLaunchError {
+      error: InteractionError::unavailable(format!("Could not start Codex app-server: {error}")),
+      cleanup_confirmed: false,
+    })?;
+    let mut child = OwnedChild::new(child, role_files);
+    let Some((reader, writer)) = child.take_pipes() else {
+      let cleanup_confirmed = child.reap(false).await.is_ok();
+      return Err(CodexLaunchError {
+        error: InteractionError::unavailable("Codex app-server pipes are unavailable"),
+        cleanup_confirmed,
+      });
+    };
     let (transport, incoming) = Transport::stdio(reader, writer, Some(child), options.request_timeout);
-    Self::initialize(options, Ownership::Managed, transport, incoming, reviewer).await
+    Self::initialize_with_cleanup(options, Ownership::Managed, transport, incoming, reviewer).await
   }
 
   async fn initialize(
     options: EndpointOptions,
     ownership: Ownership,
     transport: Arc<Transport>,
-    mut incoming: mpsc::Receiver<Incoming>,
+    incoming: mpsc::Receiver<Incoming>,
     reviewer: Option<HumanCommandReviewer>,
   ) -> Result<Self, InteractionError> {
+    Self::initialize_with_cleanup(options, ownership, transport, incoming, reviewer)
+      .await
+      .map_err(|error| error.error)
+  }
+
+  async fn initialize_with_cleanup(
+    options: EndpointOptions,
+    ownership: Ownership,
+    transport: Arc<Transport>,
+    mut incoming: mpsc::Receiver<Incoming>,
+    reviewer: Option<HumanCommandReviewer>,
+  ) -> Result<Self, CodexLaunchError> {
     let inner = Arc::new(Inner {
       descriptor: RuntimeDescriptor {
         runtime_id: options.runtime_id,
@@ -365,18 +414,22 @@ impl CodexAdapter {
           .lock()
           .unwrap_or_else(|error| error.into_inner()) = value;
         if let Err(error) = adapter.inner.transport.notify("initialized", json!({})).await {
-          let _ = adapter.inner.transport.close().await;
-          return Err(error);
+          let cleanup_confirmed = adapter.inner.transport.close().await.is_ok();
+          return Err(CodexLaunchError {
+            error,
+            cleanup_confirmed,
+          });
         }
         Ok(adapter)
       }
       result => {
-        let _ = adapter.inner.transport.close().await;
-        Err(
-          result
+        let cleanup_confirmed = adapter.inner.transport.close().await.is_ok();
+        Err(CodexLaunchError {
+          error: result
             .err()
             .unwrap_or_else(|| InteractionError::unavailable("Malformed Codex initialization response")),
-        )
+          cleanup_confirmed,
+        })
       }
     }
   }
@@ -472,6 +525,11 @@ impl CodexAdapter {
       return Err(InteractionError::invalid("Codex thread cwd must be absolute"));
     }
     self.apply_web_search_policy(&mut options.config, managed.web_search_policy)?;
+    let roles = self.managed_roles()?;
+    if let Some(roles) = &roles {
+      let cwd = managed_thread_cwd(options.cwd.as_deref())?;
+      roles.apply(Path::new(cwd), &mut options.config)?;
+    }
     if let Some(servers) = managed.mcp_servers.filter(|servers| !servers.is_empty()) {
       if options
         .config
@@ -483,7 +541,7 @@ impl CodexAdapter {
         ));
       }
       self.validate_managed_mcp(servers)?;
-      let cwd = mcp::managed_mcp_cwd(options.cwd.as_deref())?;
+      let cwd = managed_thread_cwd(options.cwd.as_deref())?;
       self.preflight_managed_mcp(cwd, servers).await?;
       options.config.insert("mcp_servers".into(), json!(servers));
     }
@@ -503,11 +561,8 @@ impl CodexAdapter {
     if !options.config.is_empty() {
       params["config"] = json!(options.config);
     }
-    let epoch = self.inner.epoch();
     self
-      .inner
-      .transport
-      .rpc_with_context("thread/start", params, true, Some(epoch))
+      .open_thread_rpc("thread/start", params, roles.is_some(), None)
       .await
   }
 
@@ -587,21 +642,25 @@ impl CodexAdapter {
     self
       .apply_web_search_policy(&mut config, managed.web_search_policy)
       .map_err(NotActivated)?;
-    let cwd = if let Some(servers) = managed.mcp_servers.filter(|servers| !servers.is_empty()) {
+    let servers = managed.mcp_servers.filter(|servers| !servers.is_empty());
+    if let Some(servers) = servers {
       self.validate_managed_mcp(servers).map_err(NotActivated)?;
+    }
+    let roles = self.managed_roles().map_err(NotActivated)?;
+    let cwd = if servers.is_some() || roles.is_some() {
       let read_cwd = if verified_cwd.is_none() {
-        Some(
-          self
-            .read_managed_mcp_thread_cwd(session_id)
-            .await
-            .map_err(NotActivated)?,
-        )
+        Some(self.read_managed_thread_cwd(session_id).await.map_err(NotActivated)?)
       } else {
         None
       };
-      let cwd = mcp::managed_mcp_cwd(verified_cwd.or(read_cwd.as_deref())).map_err(NotActivated)?;
-      self.preflight_managed_mcp(cwd, servers).await.map_err(NotActivated)?;
-      config.insert("mcp_servers".into(), json!(servers));
+      let cwd = managed_thread_cwd(verified_cwd.or(read_cwd.as_deref())).map_err(NotActivated)?;
+      if let Some(roles) = &roles {
+        roles.apply(Path::new(cwd), &mut config).map_err(NotActivated)?;
+      }
+      if let Some(servers) = servers {
+        self.preflight_managed_mcp(cwd, servers).await.map_err(NotActivated)?;
+        config.insert("mcp_servers".into(), json!(servers));
+      }
       Some(cwd.to_owned())
     } else {
       None
@@ -615,14 +674,58 @@ impl CodexAdapter {
       ..Default::default()
     })
     .map_err(|_| NotActivated(InteractionError::invalid("Invalid Codex thread resume configuration")))?;
-    let epoch = self.inner.epoch();
     let result = self
-      .inner
-      .transport
-      .rpc_with_context("thread/resume", params, true, Some(epoch))
+      .open_thread_rpc("thread/resume", params, roles.is_some(), Some(session_id))
       .await
       .map_err(Native)?;
     self.bind_thread(result, Some(session_id)).map_err(Native)
+  }
+
+  fn managed_roles(&self) -> Result<Option<Arc<subagents::RoleOverlay>>, InteractionError> {
+    let roles = self.inner.transport.role_overlay();
+    if roles.is_some()
+      && !self
+        .inner
+        .server_version()
+        .is_some_and(|version| version >= Version::parse("0.163.0-alpha.11").expect("valid Codex version"))
+    {
+      return Err(InteractionError::unsupported(
+        "This Codex app-server does not support managed subagent roles",
+      ));
+    }
+    Ok(roles)
+  }
+
+  async fn open_thread_rpc(
+    &self,
+    method: &str,
+    params: Value,
+    has_private_roles: bool,
+    resume_id: Option<&str>,
+  ) -> Result<Value, InteractionError> {
+    let epoch = Some(self.inner.epoch());
+    let transport = &self.inner.transport;
+    if has_private_roles {
+      transport
+        .rpc_private_with_context(method, params, true, epoch)
+        .await
+        .map_err(|error| {
+          if resume_id.is_some_and(|id| classify_thread_resume_failure(id, &error) != ThreadResumeFailure::Other) {
+            return error;
+          }
+          InteractionError::new(
+            error.kind,
+            "Could not open the thread with managed Codex subagent roles",
+          )
+        })
+    } else {
+      transport.rpc_with_context(method, params, true, epoch).await
+    }
+  }
+
+  /// Whether exact thread working-directory verification is required on cold bind.
+  pub fn has_managed_subagents(&self) -> bool {
+    self.inner.transport.role_overlay().is_some()
   }
 
   fn apply_web_search_policy(
@@ -1123,6 +1226,16 @@ impl CodexAdapter {
     .await
     .map_err(|_| InteractionError::uncertain("Codex admission task was interrupted"))?
   }
+}
+
+fn managed_thread_cwd(path: Option<&Path>) -> Result<&str, InteractionError> {
+  path
+    .filter(|path| path.is_absolute())
+    .and_then(Path::to_str)
+    .filter(|cwd| !cwd.contains('\0'))
+    .ok_or_else(|| {
+      InteractionError::invalid("Managed Codex thread overrides require a verified absolute working directory")
+    })
 }
 
 fn no_active_turn() -> InteractionError {

@@ -14,7 +14,7 @@ use std::{
   path::{Path, PathBuf},
   sync::Mutex,
 };
-pub use tokn_codex_protocol::rpc::CodexWebSearchPolicy;
+pub use tokn_codex_protocol::rpc::{CodexSubagent, CodexWebSearchPolicy, validate_codex_subagents};
 pub use tokn_grok_protocol::GrokWebPolicy;
 use tokn_interaction_core::Provider;
 use tokn_session_storage::{read_private_json, update_private_json};
@@ -27,6 +27,7 @@ pub const MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES: usize = 16 * 1024;
 const MANAGED_GROK_WEB_POLICY: &str = "The Grok web policy requires a managed Grok runtime profile";
 const MANAGED_CODEX_WEB_SEARCH_POLICY: &str = "The Codex web search policy requires a managed Codex runtime profile";
 const MANAGED_CODEX_MCP: &str = "Codex MCP servers require a managed Codex runtime profile";
+const MANAGED_CODEX_SUBAGENTS: &str = "Codex subagents require a managed Codex runtime profile";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +54,8 @@ pub struct RpcRuntimeProfile {
   pub codex_web_search_policy: CodexWebSearchPolicy,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub codex_mcp_servers: Vec<CodexMcpServerInfo>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub codex_subagent_names: Vec<String>,
   pub is_default: bool,
 }
 
@@ -173,6 +176,29 @@ pub struct CodexMcpConfigurationMatch {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct RpcSetCodexSubagentsRequest {
+  pub expected_revision: u64,
+  pub profile_id: String,
+  pub subagents: Vec<CodexSubagent>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcCompareCodexSubagentsRequest {
+  pub profile_id: String,
+  pub subagents: Vec<CodexSubagent>,
+}
+
+/// Exact equality of the saved definitions at the observed profile revision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CodexSubagentConfigurationMatch {
+  pub profile_id: String,
+  pub revision: u64,
+  pub matches_current: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpcSetOpenCodeExtensionsRequest {
   pub expected_revision: u64,
   pub profile_id: String,
@@ -222,6 +248,7 @@ pub struct RpcResolvedProfile {
   pub profile: RpcRuntimeProfile,
   pub environment: BTreeMap<String, String>,
   pub codex_mcp_servers: BTreeMap<String, Value>,
+  pub codex_subagents: Vec<CodexSubagent>,
   pub credentials: RpcCredentials,
 }
 
@@ -272,6 +299,8 @@ struct StoredProfile {
   codex_web_search_policy: CodexWebSearchPolicy,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   codex_mcp_servers: Vec<StoredCodexMcpServer>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  codex_subagents: Vec<CodexSubagent>,
   credentials: RpcCredentials,
   is_default: bool,
 }
@@ -292,6 +321,11 @@ impl StoredProfile {
       grok_web_policy: self.grok_web_policy,
       codex_web_search_policy: self.codex_web_search_policy,
       codex_mcp_servers: self.codex_mcp_servers.iter().map(StoredCodexMcpServer::info).collect(),
+      codex_subagent_names: self
+        .codex_subagents
+        .iter()
+        .map(|subagent| subagent.name.clone())
+        .collect(),
       is_default: self.is_default,
     }
   }
@@ -434,6 +468,12 @@ impl StoredProfiles {
     if !codex_mcp_servers.is_empty() && (input.provider != Provider::Codex || input.mode != RpcRuntimeMode::Managed) {
       return Err("Clear the saved Codex MCP servers before changing the runtime provider or mode".into());
     }
+    let codex_subagents = previous
+      .map(|profile| profile.codex_subagents.clone())
+      .unwrap_or_default();
+    if !codex_subagents.is_empty() && (input.provider != Provider::Codex || input.mode != RpcRuntimeMode::Managed) {
+      return Err("Clear the saved Codex subagents before changing the runtime provider or mode".into());
+    }
     let environment = input
       .environment
       .unwrap_or_else(|| previous.map(|profile| profile.environment.clone()).unwrap_or_default());
@@ -457,6 +497,7 @@ impl StoredProfiles {
       grok_web_policy,
       codex_web_search_policy,
       codex_mcp_servers,
+      codex_subagents,
       credentials: input
         .credentials
         .unwrap_or_else(|| previous.map(|profile| profile.credentials.clone()).unwrap_or_default()),
@@ -557,6 +598,7 @@ impl RpcProfileStore {
       profile,
       environment,
       codex_mcp_servers,
+      codex_subagents: stored.codex_subagents,
       credentials: stored.credentials,
     })
   }
@@ -751,6 +793,48 @@ impl RpcProfileStore {
         .iter()
         .map(|entry| &entry.server)
         .eq(&request.servers),
+    })
+  }
+
+  /// Replace the complete managed Codex subagent set for future runtime instances.
+  pub fn set_codex_subagents(
+    &self,
+    request: RpcSetCodexSubagentsRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    validate_codex_subagents(&request.subagents)?;
+    self.update(request.expected_revision, |stored| {
+      let profile = stored
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.profile_id == request.profile_id)
+        .ok_or("Runtime profile no longer exists; reload the configuration")?;
+      if !profile.is_managed_codex() {
+        return Err(MANAGED_CODEX_SUBAGENTS.into());
+      }
+      profile.codex_subagents = request.subagents;
+      Ok(())
+    })
+  }
+
+  /// Compare saved definitions without disclosing their contents or starting a runtime.
+  pub fn compare_codex_subagents(
+    &self,
+    request: RpcCompareCodexSubagentsRequest,
+  ) -> Result<CodexSubagentConfigurationMatch, String> {
+    validate_codex_subagents(&request.subagents)?;
+    let stored = self.read()?;
+    let profile = stored
+      .profiles
+      .into_iter()
+      .find(|profile| profile.profile_id == request.profile_id)
+      .ok_or("Runtime profile no longer exists; reload the configuration")?;
+    if !profile.is_managed_codex() {
+      return Err(MANAGED_CODEX_SUBAGENTS.into());
+    }
+    Ok(CodexSubagentConfigurationMatch {
+      profile_id: profile.profile_id,
+      revision: stored.revision,
+      matches_current: profile.codex_subagents == request.subagents,
     })
   }
 
@@ -952,6 +1036,12 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
     {
       issue(&mut issues, "codex_mcp_servers", &error);
     }
+  }
+  if !profile.codex_subagents.is_empty() && !profile.is_managed_codex() {
+    issue(&mut issues, "codex_subagents", MANAGED_CODEX_SUBAGENTS);
+  }
+  if let Err(error) = validate_codex_subagents(&profile.codex_subagents) {
+    issue(&mut issues, "codex_subagents", &error);
   }
   if profile
     .working_directory
@@ -1730,6 +1820,190 @@ mod tests {
       assert!(store.snapshot().is_err());
       assert!(store.resolve(&profile_id).is_err());
     }
+  }
+
+  fn codex_subagent_fixture() -> Vec<CodexSubagent> {
+    vec![
+      CodexSubagent {
+        name: "reviewer".into(),
+        description: "Private role description fixture".into(),
+        developer_instructions: "Private role instruction fixture".into(),
+      },
+      CodexSubagent {
+        name: "explorer".into(),
+        description: "Override the native explorer".into(),
+        developer_instructions: "Use the app's exploration instructions".into(),
+      },
+    ]
+  }
+
+  #[test]
+  fn codex_subagent_profiles_keep_definitions_private_and_compare_exact_saved_revisions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let mut input = managed(directory.path());
+    input.provider = Provider::Codex;
+    input.environment = Some([("APP_TOKEN".into(), "private-environment-fixture".into())].into());
+    let legacy = save(&store, input.clone());
+    let profile_id = legacy.profiles[0].profile_id.clone();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("codex_subagents"));
+    let legacy_public = serde_json::to_value(&legacy.profiles[0]).unwrap();
+    assert!(legacy_public.get("codex_subagent_names").is_none());
+    let decoded: RpcRuntimeProfile = serde_json::from_value(legacy_public).unwrap();
+    assert!(decoded.codex_subagent_names.is_empty());
+
+    let set = |expected_revision, subagents| RpcSetCodexSubagentsRequest {
+      expected_revision,
+      profile_id: profile_id.clone(),
+      subagents,
+    };
+    let compare = |subagents| RpcCompareCodexSubagentsRequest {
+      profile_id: profile_id.clone(),
+      subagents,
+    };
+    let reopened = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let definitions = codex_subagent_fixture();
+    assert!(reopened.resolve(&profile_id).unwrap().codex_subagents.is_empty());
+    assert!(
+      !reopened
+        .compare_codex_subagents(compare(definitions.clone()))
+        .unwrap()
+        .matches_current
+    );
+    assert!(
+      reopened
+        .compare_codex_subagents(compare(Vec::new()))
+        .unwrap()
+        .matches_current
+    );
+
+    let configured = store
+      .set_codex_subagents(set(legacy.revision, definitions.clone()))
+      .unwrap();
+    let public = serde_json::to_value(&configured).unwrap();
+    assert_eq!(
+      public["profiles"][0]["codex_subagent_names"],
+      json!(["reviewer", "explorer"])
+    );
+    assert!(public["profiles"][0].get("codex_subagents").is_none());
+    let public = public.to_string();
+    assert!(!public.contains(&definitions[0].description));
+    assert!(!public.contains(&definitions[0].developer_instructions));
+    assert!(!public.contains("private-environment-fixture"));
+    let persisted = std::fs::read(&path).unwrap();
+    assert_eq!(reopened.resolve(&profile_id).unwrap().codex_subagents, definitions);
+    assert_eq!(
+      reopened.compare_codex_subagents(compare(definitions.clone())).unwrap(),
+      CodexSubagentConfigurationMatch {
+        profile_id: profile_id.clone(),
+        revision: configured.revision,
+        matches_current: true,
+      },
+    );
+    let mut changed = definitions.clone();
+    changed[0].developer_instructions.push_str(". Different instructions.");
+    assert!(
+      !reopened
+        .compare_codex_subagents(compare(changed))
+        .unwrap()
+        .matches_current
+    );
+    let mut reordered = definitions.clone();
+    reordered.reverse();
+    assert!(
+      !reopened
+        .compare_codex_subagents(compare(reordered))
+        .unwrap()
+        .matches_current
+    );
+    assert!(reopened.set_codex_subagents(set(legacy.revision, Vec::new())).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), persisted);
+
+    input.profile_id = Some(profile_id.clone());
+    input.name = "Renamed Codex".into();
+    input.environment = None;
+    let edited = save(&reopened, input.clone());
+    let resolved = reopened.resolve_at_revision(&profile_id, edited.revision).unwrap();
+    assert_eq!(resolved.codex_subagents, definitions);
+    assert_eq!(resolved.environment["APP_TOKEN"], "private-environment-fixture");
+    let mut other_provider = input.clone();
+    other_provider.provider = Provider::Pi;
+    let mut other_mode = attached();
+    other_mode.profile_id = Some(profile_id.clone());
+    for replacement in [other_provider.clone(), other_mode] {
+      let result = reopened.save(RpcSaveProfileRequest {
+        expected_revision: edited.revision,
+        profile: replacement,
+      });
+      assert!(result.unwrap_err().contains("Clear the saved Codex subagents"));
+    }
+
+    let cleared = reopened.set_codex_subagents(set(edited.revision, Vec::new())).unwrap();
+    assert!(cleared.profiles[0].codex_subagent_names.is_empty());
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("codex_subagents"));
+    assert!(
+      !reopened
+        .compare_codex_subagents(compare(definitions))
+        .unwrap()
+        .matches_current
+    );
+    assert!(
+      reopened
+        .compare_codex_subagents(compare(Vec::new()))
+        .unwrap()
+        .matches_current
+    );
+    assert_eq!(save(&reopened, other_provider).profiles[0].provider, Provider::Pi);
+  }
+
+  #[test]
+  fn codex_subagent_profiles_reject_incompatible_profiles_and_invalid_definitions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    save(&store, attached());
+    let incompatible = save(&store, managed(directory.path()));
+    for profile in &incompatible.profiles {
+      let profile_id = profile.profile_id.clone();
+      let result = store.set_codex_subagents(RpcSetCodexSubagentsRequest {
+        expected_revision: incompatible.revision,
+        profile_id: profile_id.clone(),
+        subagents: Vec::new(),
+      });
+      assert_eq!(result.unwrap_err(), MANAGED_CODEX_SUBAGENTS);
+      let result = store.compare_codex_subagents(RpcCompareCodexSubagentsRequest {
+        profile_id,
+        subagents: Vec::new(),
+      });
+      assert_eq!(result.unwrap_err(), MANAGED_CODEX_SUBAGENTS);
+    }
+    assert_eq!(store.snapshot().unwrap(), incompatible);
+
+    let mut input = managed(directory.path());
+    input.provider = Provider::Codex;
+    let configured = save(&store, input);
+    let profile_id = configured.profiles[2].profile_id.clone();
+    let mut duplicate = codex_subagent_fixture();
+    duplicate[1].name = duplicate[0].name.clone();
+    assert!(
+      store
+        .set_codex_subagents(RpcSetCodexSubagentsRequest {
+          expected_revision: configured.revision,
+          profile_id: profile_id.clone(),
+          subagents: duplicate.clone(),
+        })
+        .is_err()
+    );
+    assert_eq!(store.snapshot().unwrap(), configured);
+    update_private_json(&path, MAX_BYTES, |current: Option<Value>| {
+      let mut current = current.unwrap();
+      current["profiles"][2]["codex_subagents"] = json!(duplicate);
+      Ok(current)
+    })
+    .unwrap();
+    assert!(store.snapshot().is_err());
+    assert!(store.resolve(&profile_id).is_err());
   }
 
   fn opencode_extension(name: &str) -> OpenCodeExtensions {

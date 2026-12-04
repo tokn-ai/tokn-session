@@ -53,7 +53,7 @@ impl CodexAdapter {
     self.inner.ensure_open()
   }
 
-  pub(super) async fn read_managed_mcp_thread_cwd(&self, id: &str) -> Result<PathBuf, InteractionError> {
+  pub(super) async fn read_managed_thread_cwd(&self, id: &str) -> Result<PathBuf, InteractionError> {
     let response = self
       .inner
       .transport
@@ -68,7 +68,9 @@ impl CodexAdapter {
         "Could not verify the working directory of the selected Codex thread",
       ));
     }
-    Ok(PathBuf::from(managed_mcp_cwd(thread["cwd"].as_str().map(Path::new))?))
+    Ok(PathBuf::from(managed_thread_cwd(
+      thread["cwd"].as_str().map(Path::new),
+    )?))
   }
 
   pub(super) async fn named_mcp_server_status(
@@ -136,14 +138,6 @@ impl CodexAdapter {
     }
     Ok(())
   }
-}
-
-pub(super) fn managed_mcp_cwd(path: Option<&Path>) -> Result<&str, InteractionError> {
-  path
-    .filter(|path| path.is_absolute())
-    .and_then(Path::to_str)
-    .filter(|cwd| !cwd.contains('\0'))
-    .ok_or_else(|| InteractionError::invalid("Managed Codex MCP requires a verified absolute working directory"))
 }
 
 fn managed_mcp_name(name: &str) -> bool {

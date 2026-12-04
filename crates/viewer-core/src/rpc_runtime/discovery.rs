@@ -108,10 +108,12 @@ pub(super) fn builtin_profile(
       grok_web_policy: GrokWebPolicy::Inherit,
       codex_web_search_policy: CodexWebSearchPolicy::Inherit,
       codex_mcp_servers: Vec::new(),
+      codex_subagent_names: Vec::new(),
       is_default: false,
     },
     environment: BTreeMap::new(),
     codex_mcp_servers: BTreeMap::new(),
+    codex_subagents: Vec::new(),
     credentials: RpcCredentials::None,
   };
   profile.profile.profile_id = configuration_id(&profile)?;

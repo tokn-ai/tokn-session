@@ -13,6 +13,7 @@ default = ["app-server"]
 app-server = [
   "dep:tokn-interaction-core",
   "dep:tokn-codex-protocol",
+  "dep:serde",
   "dep:serde_json",
   "dep:semver",
   "dep:tokio",
@@ -21,12 +22,15 @@ app-server = [
   "dep:base64",
   "dep:futures-util",
   "dep:tokio-tungstenite",
+  "dep:tempfile",
+  "dep:toml",
 ]
 
 [dependencies]
 tokn-session-storage.workspace = true
 tokn-interaction-core = { workspace = true, optional = true }
 tokn-codex-protocol = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 semver = { version = "1", optional = true }
 tokio = { workspace = true, features = ["process"], optional = true }
@@ -35,6 +39,8 @@ sha2 = { version = "0.10", optional = true }
 base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", optional = true }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"], optional = true }
+tempfile = { version = "3", optional = true }
+toml = { version = "1.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dirs.workspace = true

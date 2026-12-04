@@ -67,11 +67,48 @@ struct Pending {
   reply: oneshot::Sender<Result<Value, InteractionError>>,
 }
 
+pub(super) struct OwnedChild {
+  child: Child,
+  role_files: Option<super::subagents::RoleFiles>,
+}
+
+impl OwnedChild {
+  pub(super) fn new(child: Child, mut role_files: Option<super::subagents::RoleFiles>) -> Self {
+    if let Some(files) = &mut role_files {
+      files.retain_until_reaped();
+    }
+    Self { child, role_files }
+  }
+
+  pub(super) fn take_pipes(&mut self) -> Option<(tokio::process::ChildStdout, tokio::process::ChildStdin)> {
+    Some((self.child.stdout.take()?, self.child.stdin.take()?))
+  }
+
+  pub(super) async fn reap(mut self, allow_grace: bool) -> Result<(), InteractionError> {
+    let exited = allow_grace
+      && matches!(
+        tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await,
+        Ok(Ok(_))
+      );
+    if !exited {
+      let _ = self.child.start_kill();
+      tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+        .await
+        .map_err(|_| InteractionError::unavailable("Codex child cleanup timed out"))?
+        .map_err(|_| InteractionError::unavailable("Codex child cleanup failed"))?;
+    }
+    if let Some(files) = self.role_files {
+      files.remove_after_reap();
+    }
+    Ok(())
+  }
+}
+
 pub(super) struct Transport {
   writer: Arc<AsyncMutex<Option<Writer>>>,
   pending: Mutex<HashMap<RpcId, Pending>>,
   incoming: mpsc::Sender<Incoming>,
-  child: Mutex<Option<Child>>,
+  child: Mutex<Option<OwnedChild>>,
   tasks: Mutex<Vec<JoinHandle<()>>>,
   stderr: Mutex<StderrTail>,
   closed: AtomicBool,
@@ -84,7 +121,7 @@ impl Transport {
   pub(super) fn stdio<R, W>(
     reader: R,
     writer: W,
-    child: Option<Child>,
+    child: Option<OwnedChild>,
     request_timeout: Duration,
   ) -> (Arc<Self>, mpsc::Receiver<Incoming>)
   where
@@ -233,8 +270,12 @@ impl Transport {
     (transport, incoming)
   }
 
-  fn new(writer: Writer, mut child: Option<Child>, request_timeout: Duration) -> (Arc<Self>, mpsc::Receiver<Incoming>) {
-    let stderr = child.as_mut().and_then(|child| child.stderr.take());
+  fn new(
+    writer: Writer,
+    mut child: Option<OwnedChild>,
+    request_timeout: Duration,
+  ) -> (Arc<Self>, mpsc::Receiver<Incoming>) {
+    let stderr = child.as_mut().and_then(|child| child.child.stderr.take());
     let (incoming, receiver) = mpsc::channel(MAX_INCOMING + 1);
     let (cleanup, _) = watch::channel(None);
     let transport = Arc::new(Self {
@@ -269,6 +310,15 @@ impl Transport {
       }));
     }
     (transport, receiver)
+  }
+
+  pub(super) fn role_overlay(&self) -> Option<Arc<super::subagents::RoleOverlay>> {
+    let child = self.child.lock().unwrap_or_else(|error| error.into_inner());
+    child
+      .as_ref()?
+      .role_files
+      .as_ref()
+      .map(super::subagents::RoleFiles::overlay)
   }
 
   fn track(&self, task: JoinHandle<()>) {
@@ -306,8 +356,18 @@ impl Transport {
 
   /// Do not publish a sensitive reply once its original caller is gone.
   pub(super) async fn rpc_private(&self, method: &str, params: Value) -> Result<Value, InteractionError> {
+    self.rpc_private_with_context(method, params, false, None).await
+  }
+
+  pub(super) async fn rpc_private_with_context(
+    &self,
+    method: &str,
+    params: Value,
+    mutation: bool,
+    context: Option<u64>,
+  ) -> Result<Value, InteractionError> {
     self
-      .rpc_with_id_prefix(method, params, false, None, PRIVATE_RPC_ID_PREFIX)
+      .rpc_with_id_prefix(method, params, mutation, context, PRIVATE_RPC_ID_PREFIX)
       .await
   }
 
@@ -593,23 +653,8 @@ impl Transport {
           }
         }
       }
-      let result = if let Some(mut child) = child {
-        if matches!(
-          tokio::time::timeout(Duration::from_secs(2), child.wait()).await,
-          Ok(Ok(_))
-        ) {
-          Ok(())
-        } else {
-          let _ = child.start_kill();
-          tokio::time::timeout(Duration::from_secs(3), child.wait())
-            .await
-            .map_err(|_| InteractionError::unavailable("Codex child cleanup timed out"))
-            .and_then(|result| {
-              result
-                .map(|_| ())
-                .map_err(|_| InteractionError::unavailable("Codex child cleanup failed"))
-            })
-        }
+      let result = if let Some(child) = child {
+        child.reap(true).await
       } else {
         Ok(())
       };
@@ -644,10 +689,10 @@ impl Drop for Transport {
     }
     // Owned launch config also sets kill_on_drop. Attached endpoints store no child.
     if let Some(mut child) = self.child.get_mut().unwrap_or_else(|error| error.into_inner()).take() {
-      let _ = child.start_kill();
+      let _ = child.child.start_kill();
       if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
-          let _ = child.wait().await;
+          let _ = child.reap(false).await;
         });
       }
     }
@@ -957,7 +1002,20 @@ mod tests {
   #[cfg(unix)]
   #[tokio::test]
   async fn cancelling_owned_close_preserves_shared_cleanup_and_reaps_child() {
-    use std::process::Stdio;
+    use std::{collections::BTreeMap, path::PathBuf, process::Stdio};
+
+    let project = tempfile::tempdir().unwrap();
+    let roles = [wire::CodexSubagent {
+      name: "explorer".into(),
+      description: "Harmless fixture description".into(),
+      developer_instructions: "Reply with a greeting.".into(),
+    }];
+    let files = super::super::subagents::RoleFiles::install(project.path(), &roles)
+      .unwrap()
+      .unwrap();
+    let mut config = BTreeMap::new();
+    files.overlay().apply(project.path(), &mut config).unwrap();
+    let role_path = PathBuf::from(config["agents"]["explorer"]["config_file"].as_str().unwrap());
 
     let mut child = tokio::process::Command::new("/bin/sh")
       .args(["-c", "exec /bin/sleep 60"])
@@ -971,7 +1029,12 @@ mod tests {
     let pid = child.id().unwrap();
     let reader = child.stdout.take().unwrap();
     let writer = child.stdin.take().unwrap();
-    let (transport, mut incoming) = Transport::stdio(reader, writer, Some(child), Duration::from_secs(2));
+    let (transport, mut incoming) = Transport::stdio(
+      reader,
+      writer,
+      Some(OwnedChild::new(child, Some(files))),
+      Duration::from_secs(2),
+    );
     let process_exists = || async {
       tokio::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
@@ -993,11 +1056,16 @@ mod tests {
     first_close.abort();
     assert!(first_close.await.unwrap_err().is_cancelled());
     assert!(process_exists().await);
+    assert!(
+      role_path.is_file(),
+      "private role files disappeared before the child was reaped"
+    );
     tokio::time::timeout(Duration::from_secs(10), transport.close())
       .await
       .expect("shared owned-process cleanup did not finish")
       .unwrap();
     assert!(!process_exists().await, "owned process was not killed and reaped");
+    assert!(!role_path.exists(), "private role files survived the reaped child");
     tokio::time::timeout(Duration::from_millis(200), transport.close())
       .await
       .expect("completed cleanup was not shared with later callers")

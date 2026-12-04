@@ -5,8 +5,10 @@
 
 mod envelope;
 mod mcp;
+mod subagents;
 mod types;
 
 pub use envelope::*;
 pub use mcp::*;
+pub use subagents::*;
 pub use types::*;

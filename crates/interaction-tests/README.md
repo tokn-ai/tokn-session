@@ -202,6 +202,15 @@ returns a harmless MCP result from that endpoint to the model. It also
 checks that a collision with a user-owned native name prevents the managed
 server from connecting or sending model input.
 
+The managed child role case spawns a custom role, a managed replacement for
+the stock explorer, and a caller-owned role. Its loopback model checks the
+developer instructions in each native child request and the spawn result
+returned to the parent. A second profile keeps the stock explorer, and the
+managed profile recovers the same parent after a daemon restart. Clearing
+the saved roles restores the stock explorer on a fresh instance. The
+fixture also verifies revision fences and preserves caller config, role,
+and project files.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \

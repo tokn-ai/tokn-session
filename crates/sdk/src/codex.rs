@@ -1,16 +1,19 @@
-//! Configure stock web search and MCP servers for managed Codex profiles.
+//! Configure tools and child roles for managed Codex runtime profiles.
 
 use crate::{Client, Error, Provider, RuntimeMode, RuntimeProfileInput, RuntimeProfiles};
 use tokn_viewer_core::{
   codex_mcp::validate_codex_mcp_servers,
   rpc_profiles::{
-    RpcCompareCodexMcpServersRequest, RpcSaveCodexProfileRequest, RpcSetCodexMcpServersRequest,
-    RpcSetCodexWebSearchPolicyRequest,
+    RpcCompareCodexMcpServersRequest, RpcCompareCodexSubagentsRequest, RpcSaveCodexProfileRequest,
+    RpcSetCodexMcpServersRequest, RpcSetCodexSubagentsRequest, RpcSetCodexWebSearchPolicyRequest,
+    validate_codex_subagents,
   },
 };
 
 pub use tokn_viewer_core::codex_mcp::{CodexMcpServer, CodexMcpServerInfo, CodexMcpTransport};
-pub use tokn_viewer_core::rpc_profiles::{CodexMcpConfigurationMatch, CodexWebSearchPolicy};
+pub use tokn_viewer_core::rpc_profiles::{
+  CodexMcpConfigurationMatch, CodexSubagent, CodexSubagentConfigurationMatch, CodexWebSearchPolicy,
+};
 
 impl Client {
   /// Save a managed Codex runtime profile and its stock web search policy in
@@ -119,6 +122,65 @@ impl Client {
     if compared.profile_id != profile_id {
       return Err(Error::InvalidResponse(
         "The daemon returned a comparison for a different Codex profile.".into(),
+      ));
+    }
+    Ok(compared)
+  }
+
+  /// Save the complete managed role list. An empty list clears the overrides.
+  /// A new Codex instance applies the saved definitions on start and cold resume.
+  pub async fn set_codex_subagents(
+    &self,
+    expected_revision: u64,
+    profile_id: &str,
+    subagents: Vec<CodexSubagent>,
+  ) -> Result<RuntimeProfiles, Error> {
+    validate_codex_subagents(&subagents).map_err(Error::InvalidRequest)?;
+    let expected_names: Vec<_> = subagents.iter().map(|subagent| subagent.name.clone()).collect();
+    let saved: RuntimeProfiles = self
+      .request(
+        "set_codex_subagents",
+        RpcSetCodexSubagentsRequest {
+          expected_revision,
+          profile_id: profile_id.into(),
+          subagents,
+        },
+      )
+      .await?;
+    let matched = saved.profiles.iter().any(|profile| {
+      profile.profile_id == profile_id
+        && profile.provider == Provider::Codex
+        && profile.mode == RuntimeMode::Managed
+        && profile.codex_subagent_names == expected_names
+    });
+    if !matched || expected_revision.checked_add(1) != Some(saved.revision) {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a different Codex profile, child role list, or revision.".into(),
+      ));
+    }
+    Ok(saved)
+  }
+
+  /// Compare the exact ordered definitions against the saved revision. This
+  /// read neither opens a runtime nor returns the saved descriptions or instructions.
+  pub async fn compare_codex_subagents(
+    &self,
+    profile_id: &str,
+    subagents: &[CodexSubagent],
+  ) -> Result<CodexSubagentConfigurationMatch, Error> {
+    validate_codex_subagents(subagents).map_err(Error::InvalidRequest)?;
+    let compared: CodexSubagentConfigurationMatch = self
+      .request(
+        "compare_codex_subagents",
+        RpcCompareCodexSubagentsRequest {
+          profile_id: profile_id.into(),
+          subagents: subagents.to_vec(),
+        },
+      )
+      .await?;
+    if compared.profile_id != profile_id {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a role comparison for a different Codex profile.".into(),
       ));
     }
     Ok(compared)

@@ -232,6 +232,27 @@ edits can race the separate collision check and thread request. After a lost
 save response, call `client.compare_codex_mcp_servers(profile_id, &servers)`
 to compare the ordered definitions at the returned revision.
 
+### Managed Codex child roles
+
+Call `client.set_codex_subagents(revision, profile_id, subagents)` with
+`codex::CodexSubagent` definitions to add custom child roles or override
+a stock role such as `explorer` under its native name. Supply a name,
+description, and developer instructions for each role. Descriptions and
+instructions can reach the model. Existing native configuration precedence
+continues to apply, including machine-managed settings.
+
+Managed roles are available on Unix hosts with Codex app-server
+0.163.0-alpha.11 or later. Tokn writes each runtime's definitions to private
+TOML files and supplies them on thread creation and cold resume. A running
+instance retains its launch-time definitions. Saving an empty list clears the
+overrides for the next instance, and the native configuration stays available.
+Cold resume uses the current saved profile. A child recorded under a removed
+custom role can require that role again when Codex recovers it.
+
+Profile reads expose only the role names. After a lost save response, use
+`client.compare_codex_subagents(profile_id, &subagents)` to check the full
+ordered definitions at the returned revision without starting Codex.
+
 ### Grok MCP configuration
 
 For a new Grok session, prepare the launch with `Provider::Grok` and call

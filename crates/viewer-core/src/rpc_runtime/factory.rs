@@ -141,7 +141,7 @@ async fn bind_codex(
   history_key: Option<&str>,
   managed: ManagedThreadConfig<'_>,
 ) -> Result<(), HistoryActivationError> {
-  let needs_cwd = managed.mcp_servers.is_some_and(|servers| !servers.is_empty());
+  let needs_cwd = adapter.has_managed_subagents() || managed.mcp_servers.is_some_and(|servers| !servers.is_empty());
   let verified_cwd = match history_key {
     Some(key) if needs_cwd => Some(
       verified_codex_history(key, id, false)
@@ -279,42 +279,63 @@ async fn open(
   if profile.profile.provider == Provider::Grok {
     return open_grok(id, profile, grok_mcp_directory, grok_subagents).await;
   }
-  open_other_provider(id, profile, reviewer)
+  if profile.profile.provider == Provider::Codex {
+    return open_codex(id, profile, reviewer).await;
+  }
+  open_other_provider(id, profile)
     .await
     .map_err(RuntimeOpenError::unconfirmed)
 }
 
-async fn open_other_provider(
+async fn open_codex(
   id: &str,
   profile: &RpcResolvedProfile,
   reviewer: Option<crate::CodexHumanCommandReviewer>,
-) -> Result<Handle, String> {
+) -> Result<Handle, RuntimeOpenError> {
+  let has_roles = !profile.codex_subagents.is_empty();
+  let preparation_error = |message| RuntimeOpenError {
+    message,
+    cleanup_confirmed: has_roles,
+  };
+  let options = tokn_codex_adapter::EndpointOptions::new(id);
+  let adapter = if profile.profile.mode == RpcRuntimeMode::Managed {
+    let launch = tokn_codex_adapter::LaunchOptions {
+      executable: path(profile).map_err(preparation_error)?,
+      working_directory: cwd(profile).map_err(preparation_error)?,
+      arguments: profile.profile.arguments.iter().map(OsString::from).collect(),
+      environment: env(profile),
+    };
+    CodexAdapter::spawn_with_subagents_and_cleanup(options, launch, reviewer, &profile.codex_subagents)
+      .await
+      .map_err(|error| RuntimeOpenError {
+        message: error.error.to_string(),
+        cleanup_confirmed: has_roles && error.cleanup_confirmed,
+      })?
+  } else {
+    if has_roles {
+      return Err(RuntimeOpenError::not_started(
+        "Managed Codex subagent roles require a locally managed app-server",
+      ));
+    }
+    CodexAdapter::connect(
+      options,
+      endpoint(profile).map_err(RuntimeOpenError::unconfirmed)?,
+      bearer(profile),
+    )
+    .await
+    .map_err(|error| RuntimeOpenError::unconfirmed(error.to_string()))?
+  };
+  Ok(Handle::Codex {
+    adapter: Arc::new(adapter),
+    web_search_policy: profile.profile.codex_web_search_policy,
+    mcp_servers: Arc::new(profile.codex_mcp_servers.clone()),
+  })
+}
+
+async fn open_other_provider(id: &str, profile: &RpcResolvedProfile) -> Result<Handle, String> {
   let owned = profile.profile.mode == RpcRuntimeMode::Managed;
   let result = match profile.profile.provider {
-    Provider::Codex => {
-      let options = tokn_codex_adapter::EndpointOptions::new(id);
-      let adapter = if owned {
-        let launch = tokn_codex_adapter::LaunchOptions {
-          executable: path(profile)?,
-          working_directory: cwd(profile)?,
-          arguments: profile.profile.arguments.iter().map(OsString::from).collect(),
-          environment: env(profile),
-        };
-        match reviewer {
-          Some(reviewer) => {
-            tokn_codex_adapter::CodexAdapter::spawn_with_human_command_reviewer(options, launch, reviewer).await
-          }
-          None => tokn_codex_adapter::CodexAdapter::spawn(options, launch).await,
-        }
-      } else {
-        tokn_codex_adapter::CodexAdapter::connect(options, endpoint(profile)?, bearer(profile)).await
-      };
-      adapter.map(|adapter| Handle::Codex {
-        adapter: Arc::new(adapter),
-        web_search_policy: profile.profile.codex_web_search_policy,
-        mcp_servers: Arc::new(profile.codex_mcp_servers.clone()),
-      })
-    }
+    Provider::Codex => unreachable!("Codex startup preserves managed role cleanup evidence"),
     Provider::Pi => tokn_pi_adapter::PiAdapter::spawn(
       tokn_pi_adapter::EndpointOptions::new(id),
       tokn_pi_adapter::LaunchOptions {
@@ -1208,12 +1229,35 @@ mod tests {
         grok_web_policy: GrokWebPolicy::Inherit,
         codex_web_search_policy: CodexWebSearchPolicy::Inherit,
         codex_mcp_servers: Vec::new(),
+        codex_subagent_names: Vec::new(),
         is_default: false,
       },
       environment: BTreeMap::new(),
       credentials: RpcCredentials::None,
       codex_mcp_servers: BTreeMap::new(),
+      codex_subagents: Vec::new(),
     }
+  }
+
+  #[tokio::test]
+  async fn codex_role_launch_preparation_leaves_no_unconfirmed_runtime() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile = profile(directory.path());
+    profile.profile.provider = Provider::Codex;
+    profile.codex_subagents = vec![tokn_codex_protocol::rpc::CodexSubagent {
+      name: "../invalid".into(),
+      description: "Private fixture description".into(),
+      developer_instructions: "Private fixture instructions".into(),
+    }];
+    let failure = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    assert!(failure.cleanup_confirmed);
+    assert!(failure.message.contains("role names"));
+    assert!(!failure.message.contains("Private fixture"));
+
+    profile.codex_subagents.clear();
+    profile.profile.executable = None;
+    let inherited = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    assert!(!inherited.cleanup_confirmed);
   }
 
   #[test]

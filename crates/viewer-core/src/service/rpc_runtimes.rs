@@ -96,6 +96,28 @@ impl ViewerService {
       .await
       .map_err(|_| "Could not compare saved Codex MCP servers")?
   }
+  pub async fn set_codex_subagents(
+    &self,
+    request: RpcSetCodexSubagentsRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_subagents(request))
+      .await
+      .map_err(|_| "Could not save managed Codex subagents")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn compare_codex_subagents(
+    &self,
+    request: RpcCompareCodexSubagentsRequest,
+  ) -> Result<CodexSubagentConfigurationMatch, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    tokio::task::spawn_blocking(move || profiles.compare_codex_subagents(request))
+      .await
+      .map_err(|_| "Could not compare saved Codex subagents")?
+  }
   pub async fn set_grok_web_policy(
     &self,
     request: RpcSetGrokWebPolicyRequest,
