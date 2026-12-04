@@ -96,7 +96,10 @@ dispatch-to-squash scenario with real Grok processes, separate client state,
 loopback model and forge fixtures, and a real bare Git remote. The reviewer
 picks up a handed-off task, launches a worker from their own approved
 worktree, and returns verification of the exact revision that goes to PR
-review. The same runner
+review. The `blocked_ci` variant exercises an approved head whose required
+check fails after review. The asynchronous merge fails without changing the
+Git refs. The same reviewer can squash after teammates see CI pass on that
+head. The same runner
 accepts `--provider pi` and `--provider opencode` for isolated direct dispatch,
 exact replay, owner input, follow-up, Stop, and teammate privacy checks.
 OpenCode adds the two-coordinator planning, peer and approved-worker scenario. The

@@ -32,7 +32,8 @@ type ApiRequest = {
 
 type ApiResponse = { status: number; body: unknown; raw?: boolean; lost?: boolean };
 type OpenedPull = { actor: string; number: number; base: string; head: string; request_id: string; body: string };
-type MergeCase = "exact" | "base_moved" | "readback_failure" | "poll_failure";
+type MergeCase = "exact" | "base_moved" | "readback_failure" | "poll_failure" | "blocked_ci";
+type MergeAttempt = { uuid: string; actor: string; base: string; head: string; status: 202 };
 
 function git(path: string, ...args: string[]): string {
   const output = Bun.spawnSync([
@@ -71,13 +72,14 @@ function serve(checkout: string, merge_case: MergeCase) {
   const requests: ApiRequest[] = [];
   const checks: { head_sha: string; conclusion: string }[] = [];
   const git_commit_reads: { actor: string; sha: string; status: number }[] = [];
-  const merge_polls: { actor: string; uuid: string; status: number }[] = [];
+  const merge_attempts: MergeAttempt[] = [];
+  const merge_polls: { actor: string; uuid: string; status: number; decision?: "failed" | "merged" }[] = [];
   const pullAttempts: { actor: string; status: number }[] = [];
   let opened: OpenedPull | undefined;
   let lostCreateResponses = 0;
   let stalePullReadbacks = 0;
   let approval: { actor: string; commit_id: string; state: string; id: number; body: string | null; html_url: string } | undefined;
-  let pending: { uuid: string; base: string; head: string; actor: string } | undefined;
+  let rejected_admission: string | undefined;
   let merge: { sha: string; base: string; head: string; actor: string } | undefined;
   let moved_base: string | undefined;
 
@@ -199,8 +201,11 @@ function serve(checkout: string, merge_case: MergeCase) {
     }
     if (method === "PUT" && endpoint === mergeRoute) {
       assert.equal(actor, "reviewer", "Only the approving reviewer may request the fixture merge");
-      assert(include && !pending && !merge, "Duplicate merge submission");
-      assert(approval?.commit_id === head && conclusion(head) === "success", "Merge missed exact passing approval");
+      const previous = merge_attempts.at(-1);
+      assert(include && !merge && (!previous || (merge_case === "blocked_ci" &&
+        merge_attempts.length === 1 && previous.uuid === rejected_admission)), "Duplicate merge submission");
+      assert(approval?.actor === actor && approval.commit_id === head, "Merge missed exact reviewer approval");
+      if (merge_case !== "blocked_ci") assert.equal(conclusion(head), "success", "Merge missed passing CI");
       assert.deepEqual(input, { sha: head, merge_method: "squash", merge_action: "direct_merge", bypass_rules: false });
       assert.equal(base, original.base, "The fixture base moved before merge admission");
       if (merge_case === "base_moved") {
@@ -211,14 +216,28 @@ function serve(checkout: string, merge_case: MergeCase) {
         git(primary, "push", "--quiet", remote, moved_base + ":refs/heads/dev");
         assert.equal(ref(remote, "refs/heads/export-a"), head);
       }
-      pending = { uuid: crypto.randomUUID(), base: moved_base ?? base, head, actor };
+      const pending: MergeAttempt = { uuid: crypto.randomUUID(), base: moved_base ?? base, head, actor, status: 202 };
+      merge_attempts.push(pending);
       return response({ status: "pending", details: { uuid: pending.uuid, expected_head_sha: head,
         merge_method: "squash", merge_action: "direct_merge", bypass_rules: false } }, 202);
     }
-    if (method === "GET" && pending && endpoint === `${mergeRoute}/${pending.uuid}`) {
+    const pending = merge_attempts.find(({ uuid }) => endpoint === `${mergeRoute}/${uuid}`);
+    if (method === "GET" && pending) {
       assert(include && actor === pending.actor, "Merge poll missed its exact actor and admission");
+      if (merge_case === "blocked_ci" && pending === merge_attempts[0]) {
+        if (!rejected_admission) {
+          assert(head === pending.head && base === pending.base, "Git refs changed before CI enforcement");
+          assert.equal(conclusion(pending.head), "failure", "The first exact-head merge must encounter required CI failure");
+          rejected_admission = pending.uuid;
+        }
+        merge_polls.push({ actor, uuid: pending.uuid, status: 200, decision: "failed" });
+        return response({ status: "failed", details: { message: "Required check Export fixture check is failing" } });
+      }
       if (!merge) {
         assert(head === pending.head && base === pending.base, "Git refs changed after merge admission");
+        if (merge_case === "blocked_ci") {
+          assert.equal(conclusion(pending.head), "success", "The retry must observe required CI passing on the same head");
+        }
         assert.equal(git(primary, "symbolic-ref", "HEAD").trim(), "refs/heads/dev");
         assert.equal(git(primary, "status", "--porcelain"), "", "Disposable primary checkout must be clean");
         git(primary, "merge-base", "--is-ancestor", original.base, head);
@@ -237,7 +256,7 @@ function serve(checkout: string, merge_case: MergeCase) {
         merge_polls.push({ actor, uuid: pending.uuid, status: 503 });
         return response({ message: "Temporary fixture merge status outage" }, 503);
       }
-      merge_polls.push({ actor, uuid: pending.uuid, status: 200 });
+      merge_polls.push({ actor, uuid: pending.uuid, status: 200, ...(merge_case === "blocked_ci" && { decision: "merged" }) });
       return response({ status: "merged", details: { sha: merge.sha } });
     }
     assert.fail(`Unexpected fixture forge operation ${method} ${endpoint}`);
@@ -254,7 +273,7 @@ function serve(checkout: string, merge_case: MergeCase) {
           request_count: requests.length,
           reads: requests.filter(({ method }) => method === "GET").map(({ actor, endpoint }) => ({ actor, endpoint })),
           approval, merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
-          merge_polls, merge_admission: pending?.uuid ?? null,
+          merge_attempts, merge_polls, merge_admission: merge_attempts.at(-1)?.uuid ?? null,
           writes: requests.filter(({ method }) => method !== "GET") });
       }
       if (request.method !== "POST" || path !== "/gh") return new Response(null, { status: 404 });
@@ -301,7 +320,7 @@ if (args[0] === "--serve") {
   const [, checkout, merge_case] = args;
   assert.equal(args.length, 3);
   assert(merge_case === "exact" || merge_case === "base_moved" || merge_case === "readback_failure" ||
-    merge_case === "poll_failure");
+    merge_case === "poll_failure" || merge_case === "blocked_ci");
   serve(checkout, merge_case);
 } else {
   await cli(args);

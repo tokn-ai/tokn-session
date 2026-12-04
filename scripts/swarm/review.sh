@@ -42,13 +42,13 @@ run_swarm_review() (
   }
 
   verify_merge_requests() {
-    local audit=$1 parent=$2 commit=$3 statuses=$4
+    local audit=$1 parent=$2 commit=$3 statuses=$4 expected_puts=${5:-1}
     jq -e --arg case "$merge_case" --arg head "$revised" --arg parent "$parent" --arg commit "$commit" \
-      --argjson statuses "$statuses" '
+      --argjson statuses "$statuses" --argjson expected_puts "$expected_puts" '
       .merge_case == $case and .merge == {sha:$commit,base:$parent,head:$head,actor:"reviewer"} and
       (.git_commit_reads | all(.[]; .actor == "reviewer" and .sha == $commit) and map(.status) == $statuses) and
-      ([.writes[] | select(.method == "PUT") | [.actor,.endpoint]] ==
-        [["reviewer","repos/fixture-owner/swarm-reviews/pulls/7/merge-async"]])
+      ([.writes[] | select(.method == "PUT")] | length == $expected_puts and
+        all(.[]; .actor == "reviewer" and .endpoint == "repos/fixture-owner/swarm-reviews/pulls/7/merge-async"))
     ' "$audit" >/dev/null
   }
 
@@ -174,7 +174,7 @@ run_swarm_review() (
   }
 
   record_shared_ci() {
-    local phase=$1 head=$2 state=$3 kind=ci_failing expected="$ci_failures"
+    local phase=$1 head=$2 state=$3 kind=ci_failing expected=${4:-$ci_failures}
     local attention="$evidence_dir/attention-$phase.json" timeline="$evidence_dir/timeline-ci-$phase.json"
     local snapshot="$evidence_dir/ci-snapshot-$phase.json" before after label
     if [[ $state == passing ]]; then
@@ -227,6 +227,72 @@ run_swarm_review() (
     jq -n --arg head "$head" --argjson count "$after" '
       {head_sha:$head, forge_request_count:$count, observer_forge_requests:0}
     ' >"$evidence_dir/ci-observer-$phase.json"
+  }
+
+  blocked_merge_git_state() {
+    bare_git show-ref --heads
+    bare_git reflog show --format=%H refs/heads/dev
+    docker exec "$owner" git -C "$primary" worktree list --porcelain
+    worker_git status --porcelain
+  }
+
+  exercise_required_check() {
+    local override=/tmp/swarm-recovery-failing-sha
+    local denied_audit="$evidence_dir/merge-required-check-audit.json"
+    local check_failure expected_epoch
+    expected_epoch=$(jq -er .shared.epoch "$evidence_dir/passing-review.json")
+    check_failure=$(jq -c '.checks |= map(select(.source == "check_run"))' <<<"$ci_failures")
+    blocked_merge_git_state >"$evidence_dir/merge-required-check-git-before.txt"
+    bare_git reflog show --format=%H refs/heads/dev >"$evidence_dir/merge-required-check-dev-before.txt"
+    docker exec "$owner" sh -eu -c 'test ! -e "$1"; printf "%s\n" "$2" >"$1"' sh "$override" "$revised"
+    record_shared_ci merge-required-check-stale "$revised" passing
+
+    expect_unverified_squash merge-required-check-denied
+    grep -Fq 'GitHub could not merge the PR under its current requirements' "$evidence_dir/merge-required-check-denied.log"
+    forge_json audit >"$denied_audit"
+    jq -e --arg base "$base" --arg head "$revised" '
+      .merge_admission as $uuid |
+      .merge_case == "blocked_ci" and ($uuid | test("^[a-f0-9-]{36}$")) and
+      .merge == null and .git_commit_reads == [] and
+      .merge_attempts == [{actor:"reviewer",uuid:$uuid,head:$head,base:$base,status:202}] and
+      (.merge_polls | map({actor,uuid,status,decision})) == [{actor:"reviewer",uuid:$uuid,status:200,decision:"failed"}] and
+      .approval.actor == "reviewer" and .approval.commit_id == $head and
+      ([.writes[] | select(.method == "PUT") | [.actor,.endpoint]] ==
+        [["reviewer","repos/fixture-owner/swarm-reviews/pulls/7/merge-async"]])
+    ' "$denied_audit" >/dev/null
+    blocked_merge_git_state >"$evidence_dir/merge-required-check-git-after.txt"
+    cmp "$evidence_dir/merge-required-check-git-before.txt" "$evidence_dir/merge-required-check-git-after.txt"
+    test "$(bare_git rev-parse refs/heads/dev)" = "$base"
+    test "$(bare_git rev-parse "$feature_ref")" = "$revised"
+    test "$(worker_git rev-parse HEAD)" = "$revised"
+
+    as_reviewer review "$job" --expect-base "$base" --expect-head "$revised" >"$evidence_dir/merge-required-check-red.json"
+    jq -e --arg base "$base" --arg head "$revised" --argjson epoch "$expected_epoch" --argjson failure "$check_failure" '
+      .shared.epoch == $epoch and
+      (.shared.evidence | .open and (.merged | not) and .base_sha == $base and .head_sha == $head and
+        .ci == "failing" and .failure_diagnostics == $failure) and
+      any(.snapshot.reviews[]; .state == "APPROVED" and .commit_id == $head)
+    ' "$evidence_dir/merge-required-check-red.json" >/dev/null
+    record_shared_ci merge-required-check-red "$revised" failing "$check_failure"
+
+    docker exec "$owner" rm -- "$override"
+    as_reviewer review "$job" --expect-base "$base" --expect-head "$revised" >"$evidence_dir/merge-required-check-green.json"
+    jq -e --arg base "$base" --arg head "$revised" --argjson epoch "$expected_epoch" '
+      .shared.epoch == $epoch and
+      (.shared.evidence | .open and (.merged | not) and .base_sha == $base and .head_sha == $head and
+        .ci == "passing" and .failure_diagnostics == null) and
+      any(.snapshot.reviews[]; .state == "APPROVED" and .commit_id == $head)
+    ' "$evidence_dir/merge-required-check-green.json" >/dev/null
+    record_shared_ci merge-required-check-green "$revised" passing
+    jq -es --arg job "$job" --arg head "$revised" --argjson failure "$check_failure" '
+      def latest_review:
+        [.events[] | select(.kind == "review_updated" and .job == $job and .evidence.head_sha == $head)] | last;
+      (.[0] | latest_review) as $red | (.[1] | latest_review) as $green |
+      $red.evidence.ci == "failing" and $red.evidence.failure_diagnostics == $failure and
+      $green.evidence.ci == "passing" and $green.evidence.failure_diagnostics == null and
+      $green.revision > $red.revision and $green.epoch == $red.epoch
+    ' "$evidence_dir/timeline-ci-merge-required-check-red.json" \
+      "$evidence_dir/timeline-ci-merge-required-check-green.json" >/dev/null
   }
 
   publish_revision() {
@@ -636,6 +702,7 @@ run_swarm_review() (
   as_reviewer review-action "$job" --expect-base "$base" --expect-head "$revised" --event approve |
     jq -e --arg revised "$revised" '.commit_id == $revised and .state == "APPROVED"' >/dev/null
   selected_merge=(merge "$job" --expect-base "$base" --expect-head "$revised")
+  merge_puts=1
   case $merge_case in
     base_moved)
       expect_unverified_squash merge-base-moved
@@ -680,6 +747,11 @@ run_swarm_review() (
       verify_merge_requests "$evidence_dir/merge-poll-failure-audit.json" "$base" "$merged" '[]'
       merge_read_statuses='[200]'
       ;;
+    blocked_ci)
+      exercise_required_check
+      merge_read_statuses='[200]'
+      merge_puts=2
+      ;;
     exact)
       merge_read_statuses='[200]'
       ;;
@@ -692,7 +764,7 @@ run_swarm_review() (
   ' "$evidence_dir/merge.json")
   verify_squash "$base" "$merged"
   forge_json audit >"$evidence_dir/merge-verification-audit.json"
-  verify_merge_requests "$evidence_dir/merge-verification-audit.json" "$base" "$merged" "$merge_read_statuses"
+  verify_merge_requests "$evidence_dir/merge-verification-audit.json" "$base" "$merged" "$merge_read_statuses" "$merge_puts"
   as_reviewer job "$job" >"$evidence_dir/merge-verified-shared.json"
   jq -e --arg head "$revised" --arg merge "$merged" '
     .review.evidence | .merged and (.open | not) and
@@ -707,6 +779,22 @@ run_swarm_review() (
         [{actor:"reviewer", uuid:$uuid, status:503}, {actor:"reviewer", uuid:$uuid, status:200}]
     ' "$evidence_dir/merge-verification-audit.json" >/dev/null
     printf '%s\n' 'After the merge status outage, the same command polled the original admission and verified the squash.'
+  fi
+  if [[ $merge_case == blocked_ci ]]; then
+    jq -es --arg base "$base" --arg head "$revised" '
+      .[0] as $denied | .[1] as $success |
+      $denied.merge_admission as $first | $success.merge_admission as $retry |
+      ($retry | test("^[a-f0-9-]{36}$")) and $first != $retry and
+      $success.approval == $denied.approval and
+      $success.merge_attempts == [$denied.merge_attempts[0], {actor:"reviewer",uuid:$retry,head:$head,base:$base,status:202}] and
+      $success.merge_polls == [$denied.merge_polls[0], {actor:"reviewer",uuid:$retry,status:200,decision:"merged"}]
+    ' "$evidence_dir/merge-required-check-audit.json" "$evidence_dir/merge-verification-audit.json" >/dev/null
+    bare_git reflog show --format=%H refs/heads/dev >"$evidence_dir/merge-required-check-dev-after.txt"
+    {
+      printf '%s\n' "$merged"
+      cat "$evidence_dir/merge-required-check-dev-before.txt"
+    } | cmp - "$evidence_dir/merge-required-check-dev-after.txt"
+    printf '%s\n' 'The required check blocked the first merge. After it passed on the same head, the reviewer retried and dev advanced once.'
   fi
   as_reviewer review "$job" --expect-head "$revised" |
     jq -e '.shared.evidence.merged and (.shared.evidence.open | not)' >/dev/null
@@ -735,7 +823,7 @@ run_swarm_review() (
   verify_watcher_recovery_lifecycle
   wait_for 'the revoked member peer route to end' 80 0.25 peer_route_revocation_seen
   forge_json audit >"$evidence_dir/forge-audit.json"
-  jq -e --arg old "$old" --arg revised "$revised" --arg base "$base" --arg merged "$merged" '
+  jq -e --arg old "$old" --arg revised "$revised" --arg base "$base" --arg merged "$merged" --argjson merge_puts "$merge_puts" '
     any(.checks[]; .head_sha == $old and .conclusion == "failure") and
     any(.checks[]; .head_sha == $revised and .conclusion == "success") and
     .approval.actor == "reviewer" and .approval.commit_id == $revised and
@@ -743,8 +831,8 @@ run_swarm_review() (
     ([.writes[] | [.actor,.method,.endpoint]] == [
       ["observer","POST","repos/fixture-owner/swarm-reviews/pulls"],
       ["pilot","POST","repos/fixture-owner/swarm-reviews/pulls"],
-      ["reviewer","POST","repos/fixture-owner/swarm-reviews/pulls/7/reviews"],
-      ["reviewer","PUT","repos/fixture-owner/swarm-reviews/pulls/7/merge-async"]])
+      ["reviewer","POST","repos/fixture-owner/swarm-reviews/pulls/7/reviews"]] +
+      [range($merge_puts) | ["reviewer","PUT","repos/fixture-owner/swarm-reviews/pulls/7/merge-async"]])
   ' "$evidence_dir/forge-audit.json" >/dev/null
   printf 'The reviewer merged %s as %s. Both clients retained the job and review links.\n' "$revised" "$merged"
 )
