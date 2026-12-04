@@ -52,6 +52,14 @@ retry, routed reviewer feedback, exact Git publication, simulated squash
 merge, and worktree cleanup eligibility.
 Evidence is written to the reported directory under `target/swarm-docker`.
 
+To exercise required CI at merge time, run the Grok scenario with
+`SWARM_FIXTURE_MERGE_CASE=blocked_ci`. The fixture fails a required check on
+the approved head after the reviewer sees passing CI. The forge admits the
+asynchronous request and then rejects the merge. The scenario checks that
+Git refs and worktrees are unchanged, the observer sees the same head fail
+and pass, and the reviewer’s retry produces one squash with the reviewed
+base as its sole parent.
+
 To exercise direct workers with Pi or OpenCode, use the same runner with
 `--provider`. Both scenarios run the real provider locally against a scripted
 loopback model. Two separate teammate profiles verify the read-only preview,
