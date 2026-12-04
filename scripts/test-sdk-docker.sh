@@ -251,6 +251,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
       run_case sdk_replaces_mcp_tools_in_one_grok_session || result=1
       run_case builtin_subagents::sdk_preserves_grok_builtin_subagent_tools || result=1
       run_case child_attention::sdk_denies_grok_child_approval_through_its_exact_parent || result=1
+      run_case questions::sdk_answers_and_cancels_native_grok_root_questions || result=1
       run_case queue::sdk_queues_grok_input_during_a_native_turn || result=1
       run_case session_subagents::sdk_preserves_grok_session_subagent_isolation || result=1
       run_case web_policy::sdk_controls_native_grok_web_tools || result=1

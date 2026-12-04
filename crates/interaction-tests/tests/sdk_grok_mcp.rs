@@ -5,6 +5,8 @@ mod builtin_subagents;
 mod child_attention;
 #[path = "sdk_grok_mcp/managed_builtin_subagents.rs"]
 mod managed_builtin_subagents;
+#[path = "sdk_grok_mcp/questions.rs"]
+mod questions;
 #[path = "sdk_grok_mcp/queue.rs"]
 mod queue;
 #[path = "sdk_grok_mcp/session_subagents.rs"]

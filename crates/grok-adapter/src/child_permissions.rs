@@ -197,6 +197,7 @@ impl Inner {
         child_session_id,
         attempt_id,
       } if parent_session_id == session_id
+        && self.supports_child_permissions()
         && child_session_id != session_id
         && [&child_session_id, &subagent_id, &attempt_id]
           .into_iter()
@@ -221,7 +222,7 @@ impl Inner {
         subagent_id,
         child_session_id,
         attempt_id,
-      } => {
+      } if self.supports_child_permissions() => {
         self.update_child_permissions(|children| {
           children.finish(&session_id, &child_session_id, &subagent_id, &attempt_id)
         });
@@ -229,13 +230,19 @@ impl Inner {
       PendingInteraction {
         tool_call_id,
         kind: ChildInteractionKind::Permission,
-      } => {
+      } if self.supports_child_permissions() => {
         self
           .permissions
           .lock()
           .unwrap()
           .children
           .pending(&session_id, &tool_call_id);
+      }
+      PendingInteraction {
+        tool_call_id,
+        kind: ChildInteractionKind::Question,
+      } if self.supports_root_questions() => {
+        self.observe_root_question_pending(&session_id, &tool_call_id);
       }
       InteractionResolved { tool_call_id } => {
         self.observe_root_permission_resolution(&session_id, &tool_call_id);

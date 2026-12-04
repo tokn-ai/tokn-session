@@ -216,7 +216,7 @@ async fn grok_child_permissions_preserve_exact_origin_without_replaying() {
   adapter.close().await.unwrap();
 }
 
-async fn wait_for_trace(path: &std::path::Path, line: &str) -> String {
+pub(super) async fn wait_for_trace(path: &std::path::Path, line: &str) -> String {
   tokio::time::timeout(Duration::from_secs(5), async {
     loop {
       let trace = std::fs::read_to_string(path).unwrap();

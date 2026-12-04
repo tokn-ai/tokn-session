@@ -102,6 +102,7 @@ struct Inner {
   package: Option<plugins::ProcessPackage>,
   native: Mutex<acp::AgentCapabilities>,
   agent: Mutex<Option<acp::AgentInfo>>,
+  root_questions: AtomicBool,
   sessions: Mutex<BTreeMap<String, Session>>,
   binding: AsyncMutex<()>,
   dispatch: Arc<AsyncMutex<()>>,
@@ -174,6 +175,7 @@ impl GrokAdapter {
       package,
       native: Mutex::new(Default::default()),
       agent: Mutex::new(None),
+      root_questions: AtomicBool::new(false),
       sessions: Mutex::new(BTreeMap::new()),
       binding: AsyncMutex::new(()),
       dispatch: Arc::new(AsyncMutex::new(())),
@@ -222,9 +224,10 @@ impl GrokAdapter {
       }
       let native_queue = queue::supported(grok_shell, metadata.agent_version);
       let child_permissions = grok_shell && metadata.agent_version == Some(grok_acp::TESTED_CHILD_PERMISSION_VERSION);
-      Ok((result, grok_shell, native_queue, child_permissions))
+      let root_questions = grok_shell && metadata.agent_version == Some(grok_acp::TESTED_QUESTION_VERSION);
+      Ok((result, grok_shell, native_queue, child_permissions, root_questions))
     });
-    let (initialization, grok_shell, native_queue, child_permissions) = match initialization {
+    let (initialization, grok_shell, native_queue, child_permissions, root_questions) = match initialization {
       Ok(initialization) => initialization,
       Err(error) => {
         let cleanup_confirmed = inner.close_transport().await.is_ok();
@@ -259,6 +262,7 @@ impl GrokAdapter {
     inner.descriptor.lock().unwrap().capabilities = capabilities;
     *inner.native.lock().unwrap() = initialization.agent_capabilities;
     *inner.agent.lock().unwrap() = initialization.agent_info;
+    inner.root_questions.store(root_questions, Ordering::Release);
     let lease = Arc::new(Lease(Arc::downgrade(&inner)));
     Ok(Self { inner, _lease: lease })
   }
@@ -352,6 +356,10 @@ impl Inner {
       .unwrap()
       .capabilities
       .supports(Operation::ChildInteractions)
+  }
+
+  fn supports_root_questions(&self) -> bool {
+    self.root_questions.load(Ordering::Acquire)
   }
 
   async fn extension_call(
@@ -483,7 +491,9 @@ impl Inner {
       self.observe_queue(frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null))?;
       return Ok(());
     }
-    if method == Some(grok_acp::SESSION_NOTIFICATION_METHOD) && self.supports_child_permissions() {
+    if method == Some(grok_acp::SESSION_NOTIFICATION_METHOD)
+      && (self.supports_child_permissions() || self.supports_root_questions())
+    {
       self.observe_permission_notification(frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null));
       return Ok(());
     }
@@ -492,14 +502,16 @@ impl Inner {
     }
     let params = frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null);
     let generation = params["_meta"]["promptId"].as_str().map(str::to_owned);
-    let child_prompt = if self.supports_child_permissions() {
+    let live_prompt = if self.supports_child_permissions() || self.supports_root_questions() {
       grok_acp::live_permission_prompt(&params).map(str::to_owned)
     } else {
       None
     };
     let update: acp::SessionUpdate = decode(params, false)?;
-    if let Some(prompt) = child_prompt {
-      self.observe_child_permission_tool(&update.session_id, &prompt, &update.update);
+    if self.supports_child_permissions()
+      && let Some(prompt) = live_prompt.as_deref()
+    {
+      self.observe_child_permission_tool(&update.session_id, prompt, &update.update);
     }
     self.observe_model_update(&update.session_id, &update.update)?;
     let token = self
@@ -532,6 +544,9 @@ impl Inner {
       }
       return Ok(());
     };
+    if self.supports_root_questions() && live_prompt.as_deref() == Some(token.as_str()) {
+      self.observe_root_question_tool(&update.session_id, &token, &update.update);
+    }
     self.observe_permission_update(&update.session_id, &token, &update.update);
     // Host-only live data includes a generation fence; public consumers must project safe fields.
     self.publish(

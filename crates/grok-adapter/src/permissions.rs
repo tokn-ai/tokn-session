@@ -5,6 +5,9 @@ use std::collections::{BTreeSet, VecDeque};
 #[path = "child_permissions.rs"]
 mod child_permissions;
 use child_permissions::{ChildPermissions, ChildScope};
+#[path = "questions.rs"]
+mod questions;
+use questions::{QuestionDetails, QuestionPhase, QuestionWitness, question_cancelled};
 
 const MAX_PENDING: usize = 64;
 const MAX_REVERSE_ID_BYTES: usize = 1024;
@@ -16,6 +19,7 @@ pub(super) struct Permissions {
   records: BTreeMap<String, Record>,
   replies_in_flight: Vec<ReservedReply>,
   tool_generations: BTreeMap<(String, String), String>,
+  question_tools: BTreeMap<(String, String), QuestionWitness>,
   children: ChildPermissions,
   retired: BTreeSet<String>,
   retirement_order: VecDeque<String>,
@@ -49,10 +53,17 @@ struct Record {
   tool: String,
   envelope: Value,
   fingerprint: String,
-  allow: Option<String>,
-  deny: Option<String>,
+  reply: ReplyKind,
   public: PendingInteraction,
   dispatched: bool,
+}
+
+enum ReplyKind {
+  Permission {
+    allow: Option<String>,
+    deny: Option<String>,
+  },
+  Question(QuestionDetails),
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -71,6 +82,42 @@ impl Record {
     let mut public = self.public.clone();
     public.native["response_pending"] = json!(self.dispatched);
     public
+  }
+
+  fn result(&self, response: InteractionResponse) -> Result<Value, InteractionError> {
+    let (allow, deny) = match &self.reply {
+      ReplyKind::Permission { allow, deny } => (allow, deny),
+      ReplyKind::Question(details) => return details.respond(&self.public.questions, response),
+    };
+    let option = match response {
+      InteractionResponse::Permission {
+        decision: PermissionDecision::AllowOnce,
+      } => Some(
+        allow
+          .as_ref()
+          .ok_or_else(|| InteractionError::invalid("Grok did not offer an allow-once option"))?,
+      ),
+      InteractionResponse::Permission {
+        decision: PermissionDecision::Deny,
+      }
+      | InteractionResponse::Reject => deny.as_ref(),
+      _ => {
+        return Err(InteractionError::unsupported(
+          "Grok supports only the offered allow-once or deny permission response",
+        ));
+      }
+    };
+    Ok(json!({"outcome": match option {
+      Some(option) => json!({"outcome":"selected","optionId":option}),
+      None => json!({"outcome":"cancelled"}),
+    }}))
+  }
+
+  fn cancelled_result(&self) -> Value {
+    match self.reply {
+      ReplyKind::Permission { .. } => json!({"outcome":{"outcome":"cancelled"}}),
+      ReplyKind::Question(_) => question_cancelled(),
+    }
   }
 }
 
@@ -120,7 +167,7 @@ impl Permissions {
   fn ensure_reply_capacity(&self, count: usize) -> Result<(), InteractionError> {
     if self.replies_in_flight.len() + count > MAX_PENDING {
       return Err(InteractionError::unavailable(
-        "Too many Grok permission replies are still in flight",
+        "Too many Grok interaction replies are still in flight",
       ));
     }
     Ok(())
@@ -166,6 +213,19 @@ impl Permissions {
 
   fn retire_resolved_root(&mut self, session: &str, generation: &str, tool: &str) -> Option<String> {
     let key = (session.to_owned(), tool.to_owned());
+    if let Some(witness) = self.question_tools.get_mut(&key)
+      && witness.generation == generation
+      && witness.phase != QuestionPhase::ToolObserved
+    {
+      // The native question may expire with no reply. Do not reopen its witness.
+      witness.phase = QuestionPhase::ClosedToNewRequests;
+      let id = question_id(session, generation, tool);
+      if self.records.contains_key(&id) {
+        self.retire(id.clone());
+        return Some(id);
+      }
+      return None;
+    }
     if self.tool_generations.get(&key).map(String::as_str) != Some(generation) {
       return None;
     }
@@ -185,6 +245,13 @@ fn business_id(session: &str, generation: &str, tool: &str) -> String {
   )
 }
 
+fn question_id(session: &str, generation: &str, tool: &str) -> String {
+  format!(
+    "grok-question-{:x}",
+    Sha256::digest(format!("question\0{session}\0{generation}\0{tool}").as_bytes())
+  )
+}
+
 impl Inner {
   pub(super) async fn receive_request(
     &self,
@@ -196,11 +263,18 @@ impl Inner {
       return Err(InteractionError::unavailable("Grok sent an invalid request identity"));
     }
     let permission = method == "session/request_permission";
-    let fingerprint = permission
+    let question = method == grok_acp::ASK_USER_QUESTION_METHOD && self.supports_root_questions();
+    let fingerprint = (permission || question)
       .then(|| serde_json::to_vec(&params).ok())
       .flatten()
       .filter(|bytes| bytes.len() <= 256 * 1024)
-      .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+      .map(|bytes| {
+        let mut digest = Sha256::new();
+        digest.update(method.as_bytes());
+        digest.update([0]);
+        digest.update(bytes);
+        format!("{:x}", digest.finalize())
+      });
     if self
       .permissions
       .lock()
@@ -208,6 +282,20 @@ impl Inner {
       .is_retransmission(&envelope, fingerprint.as_deref())?
     {
       return Ok(());
+    }
+    if question {
+      return match fingerprint {
+        Some(fingerprint) => self.receive_question(envelope, fingerprint, params).await,
+        None => {
+          self
+            .transport
+            .send(
+              json!({"jsonrpc":"2.0","id":envelope,"result":question_cancelled()}),
+              false,
+            )
+            .await
+        }
+      };
     }
     if !permission {
       return self
@@ -306,10 +394,13 @@ impl Inner {
           .map(PermissionScope::Child),
         (None, Some((generation, require_correlation))) => {
           let session = request.session_id;
+          let key = (session.clone(), tool.clone());
           let unambiguous = origin.is_some() || !permissions.children.could_own_tool(&session, &tool);
           (unambiguous
-            && (!require_correlation
-              || permissions.tool_generations.get(&(session.clone(), tool.clone())) == Some(&generation)))
+            && (!require_correlation || permissions.tool_generations.get(&key) == Some(&generation))
+            && !permissions.question_tools.get(&key).is_some_and(|question| {
+              question.generation == generation && question.phase != QuestionPhase::ToolObserved
+            }))
           .then_some(PermissionScope::Root { session, generation })
         }
         _ => None,
@@ -328,14 +419,19 @@ impl Inner {
           tool,
           envelope,
           fingerprint,
-          allow,
-          deny,
+          reply: ReplyKind::Permission { allow, deny },
           public,
           dispatched: false,
         })
       })
     };
-    match record.transpose()?.unwrap_or(Registration::Rejected) {
+    self
+      .finish_registration(record.transpose()?.unwrap_or(Registration::Rejected), cancelled)
+      .await
+  }
+
+  async fn finish_registration(&self, registration: Registration, cancelled: Value) -> Result<(), InteractionError> {
+    match registration {
       Registration::Rejected => self.transport.send(cancelled, false).await,
       Registration::Added(public) => {
         self.publish(
@@ -399,34 +495,13 @@ impl Inner {
       if record.dispatched {
         return Err(InteractionError::new(
           ErrorKind::Conflict,
-          "A response was already dispatched for this Grok permission",
+          "A response was already dispatched for this Grok interaction",
         ));
       }
-      let option = match response {
-        InteractionResponse::Permission {
-          decision: PermissionDecision::AllowOnce,
-        } => Some(
-          record
-            .allow
-            .clone()
-            .ok_or_else(|| InteractionError::invalid("Grok did not offer an allow-once option"))?,
-        ),
-        InteractionResponse::Permission {
-          decision: PermissionDecision::Deny,
-        }
-        | InteractionResponse::Reject => record.deny.clone(),
-        _ => {
-          return Err(InteractionError::unsupported(
-            "Grok supports only the offered allow-once or deny permission response",
-          ));
-        }
-      };
+      let result = record.result(response)?;
       permissions.ensure_reply_capacity(1)?;
       let envelope = permissions.reserve_reply(id);
-      let frame = json!({"jsonrpc":"2.0","id":envelope,"result":{"outcome": match option {
-        Some(option) => json!({"outcome":"selected","optionId":option}),
-        None => json!({"outcome":"cancelled"}),
-      }}});
+      let frame = json!({"jsonrpc":"2.0","id":envelope,"result":result});
       (
         frame,
         ReplyReservation {
@@ -464,27 +539,29 @@ impl Inner {
     Some((session.active_managed_prompt()?.to_owned(), session.queue.is_some()))
   }
 
+  fn with_current_root_prompt<T>(&self, session: &str, use_prompt: impl FnOnce(&str) -> T) -> Option<T> {
+    let sessions = self.sessions.lock().unwrap();
+    let current = sessions
+      .get(session)
+      .filter(|live| live.state.status == ExecutionState::Running)?;
+    current.active_managed_prompt().map(use_prompt)
+  }
+
   fn observe_root_permission_resolution(&self, session: &str, tool: &str) {
     if validate_id(tool).is_err() {
       return;
     }
-    let resolved = {
-      let sessions = self.sessions.lock().unwrap();
-      let Some(generation) = sessions
-        .get(session)
-        .filter(|current| current.state.status == ExecutionState::Running)
-        .and_then(|current| current.active_managed_prompt())
-      else {
-        return;
-      };
-      // The notification has no prompt ID. Only remove an answered request
-      // with an independent tool witness in the exact current generation.
-      self
-        .permissions
-        .lock()
-        .unwrap()
-        .retire_resolved_root(session, generation, tool)
-    };
+    // The notification has no prompt ID. Both phases require an independent
+    // witness in the exact current root generation.
+    let resolved = self
+      .with_current_root_prompt(session, |generation| {
+        self
+          .permissions
+          .lock()
+          .unwrap()
+          .retire_resolved_root(session, generation, tool)
+      })
+      .flatten();
     if let Some(interaction_id) = resolved {
       self.publish(
         Some(session.to_owned()),
@@ -522,6 +599,9 @@ impl Inner {
     permissions.tool_generations.retain(|(owner, tool_id), observed| {
       owner != session || observed != generation || tool.is_some_and(|tool| tool_id != tool)
     });
+    permissions.question_tools.retain(|(owner, tool_id), observed| {
+      owner != session || observed.generation != generation || tool.is_some_and(|tool| tool_id != tool)
+    });
     let ids: Vec<_> = permissions
       .records
       .iter()
@@ -552,8 +632,9 @@ impl Inner {
       ids
         .iter()
         .map(|id| {
+          let result = permissions.records[id].cancelled_result();
           let envelope = permissions.reserve_reply(id);
-          let frame = json!({"jsonrpc":"2.0","id":envelope,"result":{"outcome":{"outcome":"cancelled"}}});
+          let frame = json!({"jsonrpc":"2.0","id":envelope,"result":result});
           (
             frame,
             ReplyReservation {
@@ -572,12 +653,12 @@ impl Inner {
   }
 }
 fn reused_envelope() -> InteractionError {
-  InteractionError::unavailable("Grok reused the RPC identity of a pending permission")
+  InteractionError::unavailable("Grok reused the RPC identity of a pending interaction")
 }
 fn stale_permission() -> InteractionError {
   InteractionError::new(
     ErrorKind::StaleTarget,
-    "Grok permission is no longer pending for this turn",
+    "Grok interaction is no longer pending for this turn",
   )
 }
 
@@ -603,8 +684,10 @@ mod tests {
       tool: "tool".into(),
       envelope: json!(7),
       fingerprint: "original".into(),
-      allow: None,
-      deny: None,
+      reply: ReplyKind::Permission {
+        allow: None,
+        deny: None,
+      },
       dispatched: false,
     }
   }

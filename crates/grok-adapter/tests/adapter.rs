@@ -7,6 +7,8 @@ use tokn_interaction_core::*;
 
 #[path = "scenarios/child_permissions.rs"]
 mod child_permissions;
+#[path = "scenarios/questions.rs"]
+mod questions;
 
 fn peer() -> &'static PathBuf {
   static PEER: OnceLock<(TempDir, PathBuf)> = OnceLock::new();

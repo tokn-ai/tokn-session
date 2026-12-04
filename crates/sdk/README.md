@@ -151,7 +151,7 @@ Use `Session::begin_send` when the same task needs to present an interaction
 while the provider processes the message. A new send returns a pending receipt
 once the daemon records it. The daemon continues delivery while the caller
 handles questions or permissions and later reads the outcome with
-`input_receipt` or `lookup_input_receipt`. Grok can wait for approval before
+`input_receipt` or `lookup_input_receipt`. Grok can wait for a question or approval before
 returning a native result, so a task awaiting `Session::send` needs a separate
 task to handle its pending interactions.
 
@@ -171,6 +171,13 @@ Ordinary Codex app-server questions and approvals appear through
 `pending_interactions` when the session is bound. Present the offered decisions
 with the command details. `humanCommand` checkpoints use the focused native
 Desktop reviewer.
+
+Grok Build 1.0.96 surfaces ordinary blocking questions from the bound root
+session. Send `InteractionResponse::Answers` with one `QuestionAnswer` per
+question. Use the offered option labels and preserve multiple selections when
+the question allows them. The `custom` field carries a free-text answer or a
+note accompanying selected options. Use `InteractionResponse::Reject` to
+decline the question batch.
 
 Providers that surface a question in history expose its normalized request ID.
 Use `recorded_question` to check the current answer availability for that

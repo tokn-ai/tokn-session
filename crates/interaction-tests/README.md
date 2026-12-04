@@ -194,6 +194,13 @@ runtime cannot observe or answer the child's request. The denial reaches the
 child without an MCP tool call, the parent receives the native denial result,
 and a fresh SDK client recovers the exact response receipt.
 
+The Grok root question case observes a keyed native question and verifies
+the model waits for its answer. An unrelated root on the same runtime cannot
+answer it. Single and multiple choices, a note attached to a choice, and a
+standalone written answer reach the model. An exact response receipt survives
+SDK reconnect. A later cancellation returns the native decline result, and an
+exact retry sends no new model input.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_GROK_BIN=/path/to/linux/grok TOKN_SDK_BUN_BIN=/path/to/linux/bun \

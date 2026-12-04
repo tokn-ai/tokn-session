@@ -2,6 +2,7 @@
 use std::io::{self, BufRead, Write};
 
 mod child_permissions;
+mod questions;
 
 fn send(value: &str) {
   println!("{value}");
@@ -218,6 +219,9 @@ fn main() {
   let scenario = std::env::var("ACP_FIXTURE_SCENARIO").unwrap_or_default();
   if scenario.starts_with("child-permissions") {
     return child_permissions::run(&scenario);
+  }
+  if scenario.starts_with("questions-") {
+    return questions::run(&scenario);
   }
   if matches!(scenario.as_str(), "queue" | "queue-no-admission") {
     return queue_peer(scenario == "queue");

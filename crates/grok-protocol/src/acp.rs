@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+#[path = "acp/questions.rs"]
+mod questions;
+
+pub use questions::{
+  ASK_USER_QUESTION_METHOD, AskUserQuestion, AskUserQuestionMode, AskUserQuestionOption, AskUserQuestionRequest,
+  AskUserQuestionResponse, QuestionAnnotation, TESTED_QUESTION_VERSION,
+};
+
 pub const UPDATE_METHOD: &str = "_x.ai/session/update";
 pub const ENABLE_ALWAYS_APPROVE_OPTION: &str = "enable-always-approve";
 pub const LIST_MCP_METHOD: &str = "_x.ai/mcp/list";
@@ -78,6 +86,7 @@ pub enum ChildPermissionUpdate {
 #[serde(rename_all = "snake_case")]
 pub enum ChildInteractionKind {
   Permission,
+  Question,
   #[serde(other)]
   Other,
 }
