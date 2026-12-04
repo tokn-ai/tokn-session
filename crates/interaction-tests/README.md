@@ -193,6 +193,15 @@ Saving Inherit leaves the live thread restricted until a cold send resumes the
 same native thread on the updated profile. Codex configuration and project files
 keep their original bytes.
 
+The managed MCP case verifies that a saved server can share a logical name
+with a user-configured server and still get a distinct native name. The
+loopback endpoints check that each route receives only its own headers. The
+case recovers the saved configuration by exact comparison, then verifies
+the same native thread picks up a rotated endpoint on a cold resume and
+returns a harmless MCP result from that endpoint to the model. It also
+checks that a collision with a user-owned native name prevents the managed
+server from connecting or sending model input.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \

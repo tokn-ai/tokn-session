@@ -84,6 +84,36 @@ pub struct ThreadOptions {
   pub ephemeral: Option<bool>,
 }
 
+/// Thread overrides owned by one local, managed app-server profile.
+#[derive(Clone, Copy, Default)]
+pub struct ManagedThreadConfig<'a> {
+  pub web_search_policy: wire::CodexWebSearchPolicy,
+  pub mcp_servers: Option<&'a BTreeMap<String, Value>>,
+}
+
+impl From<wire::CodexWebSearchPolicy> for ManagedThreadConfig<'_> {
+  fn from(web_search_policy: wire::CodexWebSearchPolicy) -> Self {
+    Self {
+      web_search_policy,
+      mcp_servers: None,
+    }
+  }
+}
+
+#[derive(Debug)]
+pub enum ManagedThreadResumeError {
+  NotActivated(InteractionError),
+  Native(InteractionError),
+}
+
+impl ManagedThreadResumeError {
+  fn into_interaction_error(self) -> InteractionError {
+    match self {
+      Self::NotActivated(error) | Self::Native(error) => error,
+    }
+  }
+}
+
 /// Native creation facts for host-side history verification. A returned path
 /// may not exist until Codex persists the first user input.
 #[derive(Clone, Debug)]
@@ -356,7 +386,7 @@ impl CodexAdapter {
   }
 
   pub async fn create_thread(&self, options: ThreadOptions) -> Result<SessionTarget, InteractionError> {
-    let result = self.start_thread(options, wire::CodexWebSearchPolicy::Inherit).await?;
+    let result = self.start_thread(options, ManagedThreadConfig::default()).await?;
     self.bind_thread(result, None)
   }
 
@@ -374,9 +404,18 @@ impl CodexAdapter {
     options: ThreadOptions,
     policy: wire::CodexWebSearchPolicy,
   ) -> Result<CreatedThread, InteractionError> {
+    self.create_thread_with_managed_config(options, policy.into()).await
+  }
+
+  /// Register managed MCP servers before creating the thread.
+  pub async fn create_thread_with_managed_config(
+    &self,
+    options: ThreadOptions,
+    managed: ManagedThreadConfig<'_>,
+  ) -> Result<CreatedThread, InteractionError> {
     let expected_cwd = options.cwd.clone();
     let expected_ephemeral = options.ephemeral;
-    let result = self.start_thread(options, policy).await?;
+    let result = self.start_thread(options, managed).await?;
     let target = self.bind_thread(result.clone(), None)?;
     let parsed: wire::ThreadStartResponse = serde_json::from_value(result.clone()).map_err(|_| {
       InteractionError::uncertain("Codex may have created a thread, but returned incompatible creation metadata")
@@ -426,13 +465,28 @@ impl CodexAdapter {
   async fn start_thread(
     &self,
     mut options: ThreadOptions,
-    policy: wire::CodexWebSearchPolicy,
+    managed: ManagedThreadConfig<'_>,
   ) -> Result<Value, InteractionError> {
     self.inner.ensure_open()?;
     if options.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
       return Err(InteractionError::invalid("Codex thread cwd must be absolute"));
     }
-    self.apply_web_search_policy(&mut options.config, policy)?;
+    self.apply_web_search_policy(&mut options.config, managed.web_search_policy)?;
+    if let Some(servers) = managed.mcp_servers.filter(|servers| !servers.is_empty()) {
+      if options
+        .config
+        .keys()
+        .any(|key| key == "mcp_servers" || key.starts_with("mcp_servers."))
+      {
+        return Err(InteractionError::invalid(
+          "Codex managed MCP conflicts with a thread config override",
+        ));
+      }
+      self.validate_managed_mcp(servers)?;
+      let cwd = mcp::managed_mcp_cwd(options.cwd.as_deref())?;
+      self.preflight_managed_mcp(cwd, servers).await?;
+      options.config.insert("mcp_servers".into(), json!(servers));
+    }
     let mut params = json!({});
     for (key, value) in [
       ("cwd", options.cwd.map(|path| json!(path))),
@@ -469,7 +523,10 @@ impl CodexAdapter {
     session_id: &str,
     policy: wire::CodexWebSearchPolicy,
   ) -> Result<SessionTarget, InteractionError> {
-    self.resume_thread_with_path(session_id, None, policy).await
+    self
+      .resume_thread_with_managed_config(session_id, None, None, policy.into())
+      .await
+      .map_err(ManagedThreadResumeError::into_interaction_error)
   }
 
   /// Resume a plain legacy rollout already verified and canonicalized by the host.
@@ -491,45 +548,81 @@ impl CodexAdapter {
     path: &Path,
     policy: wire::CodexWebSearchPolicy,
   ) -> Result<SessionTarget, InteractionError> {
-    if self.inner.descriptor.ownership != Ownership::Managed {
-      return Err(InteractionError::unsupported(
-        "A host rollout path requires a locally managed Codex runtime",
-      ));
-    }
-    let path = path
-      .to_str()
-      .filter(|_| path.is_absolute() && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
-      .ok_or_else(|| InteractionError::invalid("A Codex rollout path must be an absolute Unicode .jsonl path"))?;
-    self.resume_thread_with_path(session_id, Some(path), policy).await
+    self
+      .resume_thread_with_managed_config(session_id, None, Some(path), policy.into())
+      .await
+      .map_err(ManagedThreadResumeError::into_interaction_error)
   }
 
-  async fn resume_thread_with_path(
+  /// The host may supply a verified cwd from exact native history. Otherwise
+  /// read the existing thread metadata before checking the workspace config.
+  pub async fn resume_thread_with_managed_config(
     &self,
     session_id: &str,
-    path: Option<&str>,
-    policy: wire::CodexWebSearchPolicy,
-  ) -> Result<SessionTarget, InteractionError> {
-    self.inner.ensure_open()?;
+    verified_cwd: Option<&Path>,
+    rollout_path: Option<&Path>,
+    managed: ManagedThreadConfig<'_>,
+  ) -> Result<SessionTarget, ManagedThreadResumeError> {
+    use ManagedThreadResumeError::{Native, NotActivated};
+
+    let path = rollout_path
+      .map(|path| {
+        if self.inner.descriptor.ownership != Ownership::Managed {
+          return Err(InteractionError::unsupported(
+            "A host rollout path requires a locally managed Codex runtime",
+          ));
+        }
+        path
+          .to_str()
+          .filter(|_| path.is_absolute() && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
+          .ok_or_else(|| InteractionError::invalid("A Codex rollout path must be an absolute Unicode .jsonl path"))
+      })
+      .transpose()
+      .map_err(NotActivated)?;
+    self.inner.ensure_open().map_err(NotActivated)?;
     if !mapping::valid_id(session_id) {
-      return Err(InteractionError::invalid("Invalid Codex thread ID"));
+      return Err(NotActivated(InteractionError::invalid("Invalid Codex thread ID")));
     }
     let mut config = BTreeMap::new();
-    self.apply_web_search_policy(&mut config, policy)?;
+    self
+      .apply_web_search_policy(&mut config, managed.web_search_policy)
+      .map_err(NotActivated)?;
+    let cwd = if let Some(servers) = managed.mcp_servers.filter(|servers| !servers.is_empty()) {
+      self.validate_managed_mcp(servers).map_err(NotActivated)?;
+      let read_cwd = if verified_cwd.is_none() {
+        Some(
+          self
+            .read_managed_mcp_thread_cwd(session_id)
+            .await
+            .map_err(NotActivated)?,
+        )
+      } else {
+        None
+      };
+      let cwd = mcp::managed_mcp_cwd(verified_cwd.or(read_cwd.as_deref())).map_err(NotActivated)?;
+      self.preflight_managed_mcp(cwd, servers).await.map_err(NotActivated)?;
+      config.insert("mcp_servers".into(), json!(servers));
+      Some(cwd.to_owned())
+    } else {
+      None
+    };
     let params = serde_json::to_value(wire::ThreadResumeParams {
       thread_id: session_id.into(),
       path: path.map(str::to_owned),
+      cwd,
       config: (!config.is_empty()).then_some(config),
       exclude_turns: true,
       ..Default::default()
     })
-    .map_err(|_| InteractionError::invalid("Invalid Codex thread resume configuration"))?;
+    .map_err(|_| NotActivated(InteractionError::invalid("Invalid Codex thread resume configuration")))?;
     let epoch = self.inner.epoch();
     let result = self
       .inner
       .transport
       .rpc_with_context("thread/resume", params, true, Some(epoch))
-      .await?;
-    self.bind_thread(result, Some(session_id))
+      .await
+      .map_err(Native)?;
+    self.bind_thread(result, Some(session_id)).map_err(Native)
   }
 
   fn apply_web_search_policy(

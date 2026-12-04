@@ -2,6 +2,14 @@
 use serde::{Deserialize, Serialize};
 
 pub const MCP_SERVER_STATUS_LIST: &str = "mcpServerStatus/list";
+pub const CONFIG_READ: &str = "config/read";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveConfigReadParams<'a> {
+  pub cwd: &'a str,
+  pub include_layers: bool,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

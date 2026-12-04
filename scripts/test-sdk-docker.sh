@@ -267,6 +267,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
       printf "Testing %s\n" "$version"
       run_case sdk_reads_codex_named_mcp_status_on_the_observed_instance codex || result=1
       run_case web_policy::sdk_controls_native_codex_web_search codex || result=1
+      run_case mcp_overlay::sdk_manages_codex_profile_mcp_servers codex || result=1
     fi
     exit "$result"
   ' sh "$opencode_test" "$grok_test" "$codex_test" 2>&1 | tee "$evidence_dir/acceptance.log"

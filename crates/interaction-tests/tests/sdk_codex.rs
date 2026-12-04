@@ -1,4 +1,6 @@
 //! Exercise the public SDK against pinned Codex in the offline Linux runner.
+#[path = "sdk_codex/mcp_overlay.rs"]
+mod mcp_overlay;
 #[path = "sdk_codex/web_policy.rs"]
 mod web_policy;
 
@@ -22,8 +24,9 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, CodexMcpServerState, Error, ErrorKind, ManagedSessionStatus, Provider, RuntimeMode, RuntimeProfileInput,
-  Session, SessionAttachment, SessionSnapshot, Uuid,
+  AgentRuntime, Client, CodexMcpServerState, CreateSession, Error, ErrorKind, InputDeliveryStatus,
+  ManagedSessionStatus, Message, Project, Provider, RuntimeMode, RuntimeProfileInput, Session, SessionAttachment,
+  SessionSnapshot, Uuid,
 };
 
 const READY: &str = "fixture_ready";
@@ -32,6 +35,7 @@ const MISSING: &str = "fixture_not_configured";
 const PROFILE_NAME: &str = "Offline Codex MCP fixture";
 const PROMPT: &str = "Reply with a short local fixture result.";
 const LOOKUP_TOOL: &str = "fixture_lookup";
+const MODEL: &str = "gpt-5.4";
 
 #[tokio::test]
 #[ignore = "requires the pinned Codex CLI package in the network-disabled SDK Docker runner"]
@@ -44,7 +48,14 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
   fs::create_dir(&project_dir)?;
   let model = ModelServer::start(vec![ModelStep::text("Local Codex fixture result.")]).await?;
   let mcp = McpFixture::start().await?;
-  configure(&codex_home, &project_dir, &model, &mcp, "fixture-model", "disabled")?;
+  configure(
+    &codex_home,
+    &project_dir,
+    &model,
+    &mcp.base_url,
+    "fixture-model",
+    "disabled",
+  )?;
 
   assert!(Client::connect().await?.is_none());
   let client = Client::connect_or_start(&cli).await?;
@@ -84,7 +95,7 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
   assert_eq!(observed.session_key, key);
   assert_eq!(observed.instance_id, runtime.instance_id);
   let by_key = client.session_by_key(key.clone());
-  assert_connected(&by_key, &observed).await?;
+  assert_connected(&by_key, &observed, READY).await?;
   assert_named_status(&by_key, &observed, DISABLED, CodexMcpServerState::Disabled).await?;
   assert_named_status(&by_key, &observed, MISSING, CodexMcpServerState::NotReported).await?;
   assert_eq!(
@@ -119,7 +130,7 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
     Some(native_id.as_str())
   );
   assert_stale(&by_key, &observed).await?;
-  assert_connected(&by_key, &attached).await?;
+  assert_connected(&by_key, &attached, READY).await?;
   assert_eq!(
     model.requests().len(),
     requests.len(),
@@ -163,7 +174,7 @@ fn configure(
   codex_home: &Path,
   project: &Path,
   model: &ModelServer,
-  mcp: &McpFixture,
+  mcp_url: &str,
   model_name: &str,
   web_search: &str,
 ) -> TestResult {
@@ -202,7 +213,6 @@ url = "{mcp_url}/disabled"
 "#,
       model_url = model.url(),
       project = project.to_string_lossy(),
-      mcp_url = mcp.base_url,
     ),
   )?;
   Ok(())
@@ -234,16 +244,95 @@ async fn wait_idle(session: &Session) -> TestResult<SessionSnapshot> {
   .map_err(|_| format!("Codex fixture never became idle: {latest:?}"))?
 }
 
-async fn assert_connected(session: &Session, observed: &SessionAttachment) -> TestResult {
+async fn launch(
+  client: &Client,
+  project: &Project,
+  profile: &str,
+  prompt: &str,
+) -> TestResult<(CreateSession, Session)> {
+  let draft = client
+    .prepare_session_using(project, Provider::Codex, Some(profile), Uuid::new_v4(), prompt)
+    .await?;
+  let session = client.create_session(&draft).await?;
+  Ok((draft, session))
+}
+
+async fn only_runtime(client: &Client, profile: &str, revision: u64) -> TestResult<AgentRuntime> {
+  let inventory = client.runtime_inventory().await?;
+  let [runtime] = inventory.runtimes.as_slice() else {
+    return Err(
+      format!(
+        "Expected one active Codex fixture runtime, got {:?}",
+        inventory.runtimes
+      )
+      .into(),
+    );
+  };
+  assert_eq!(runtime.provider, Provider::Codex);
+  assert_eq!(runtime.profile_id, profile);
+  assert_eq!(runtime.profile_revision, revision);
+  Ok(runtime.clone())
+}
+
+async fn send_probe(session: &Session, prompt: &str) -> TestResult {
+  let receipt = session.send(&Message::new(Uuid::new_v4(), prompt)).await?;
+  assert_eq!(receipt.status, InputDeliveryStatus::Accepted, "{}", receipt.message);
+  Ok(())
+}
+
+async fn model_tools(model: &ModelServer, count: usize, prompt: &str) -> TestResult<Vec<Value>> {
+  model.wait_for_requests(count).await?;
+  let mut requests = model.requests();
+  assert_eq!(
+    requests.len(),
+    count,
+    "Unexpected extra Codex model request for {prompt:?}"
+  );
+  let mut request = requests.pop().ok_or("Missing expected Codex model request")?;
+  assert_eq!(request["model"], MODEL);
+  assert!(
+    has_current_prompt(&request, prompt),
+    "Expected Codex prompt {prompt:?} at model request {count}"
+  );
+  match request["tools"].take() {
+    Value::Array(tools) => Ok(tools),
+    _ => Err("Missing native Codex model tools".into()),
+  }
+}
+
+fn has_current_prompt(request: &Value, prompt: &str) -> bool {
+  request["input"]
+    .as_array()
+    .and_then(|items| items.iter().rev().find(|item| item["role"] == "user"))
+    .and_then(|item| item["content"].as_array())
+    .is_some_and(|parts| parts.iter().any(|part| part["text"] == prompt))
+}
+
+fn has_mcp_tool(tools: &[Value], server: &str, name: &str) -> bool {
+  let namespace = format!("mcp__{server}");
+  tools.iter().any(|tool| {
+    tool["type"] == "namespace"
+      && tool["name"] == namespace
+      && tool["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+  })
+}
+
+fn is_native_web_search(tool: &Value) -> bool {
+  matches!(tool["type"].as_str(), Some("web_search" | "web_search_preview"))
+}
+
+async fn assert_connected(session: &Session, observed: &SessionAttachment, name: &str) -> TestResult {
   let mut latest = None;
   tokio::time::timeout(Duration::from_secs(20), async {
     loop {
-      let status = session.codex_mcp_server_status(observed, READY).await?;
+      let status = session.codex_mcp_server_status(observed, name).await?;
       if status.state == CodexMcpServerState::Connected {
         assert_projection(
           serde_json::to_value(status)?,
           observed,
-          READY,
+          name,
           CodexMcpServerState::Connected,
         );
         return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
@@ -348,12 +437,24 @@ impl Drop for McpFixture {
 }
 
 async fn mcp_request(State(traffic): State<Arc<McpTraffic>>, Json(request): Json<Value>) -> Response {
+  match request["method"].as_str() {
+    Some("initialize") => {
+      traffic.initializations.fetch_add(1, Ordering::SeqCst);
+    }
+    Some("tools/list") => {
+      traffic.tool_lists.fetch_add(1, Ordering::SeqCst);
+    }
+    _ => {}
+  }
+  mcp_reply(&request, LOOKUP_TOOL)
+}
+
+fn mcp_reply(request: &Value, tool: &str) -> Response {
   let Some(id) = request.get("id") else {
     return StatusCode::ACCEPTED.into_response();
   };
   let result = match request["method"].as_str() {
     Some("initialize") => {
-      traffic.initializations.fetch_add(1, Ordering::SeqCst);
       json!({
         "protocolVersion": request["params"]["protocolVersion"],
         "serverInfo": {"name": "codex-readiness-fixture", "version": "1"},
@@ -361,11 +462,11 @@ async fn mcp_request(State(traffic): State<Arc<McpTraffic>>, Json(request): Json
       })
     }
     Some("tools/list") => {
-      traffic.tool_lists.fetch_add(1, Ordering::SeqCst);
       json!({"tools": [{
-        "name": LOOKUP_TOOL,
+        "name": tool,
         "description": "Inspect a local fixture.",
         "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": true},
       }]})
     }
     Some("ping") => json!({}),

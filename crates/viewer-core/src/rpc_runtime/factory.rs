@@ -2,7 +2,9 @@ use super::*;
 use core_runtime::{CreateNativeSessionRequest, HistoryActivationError, RuntimeHandle, RuntimeOpenError};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
-use tokn_codex_adapter::{CodexAdapter, ThreadResumeFailure, classify_thread_resume_failure};
+use tokn_codex_adapter::{
+  CodexAdapter, ManagedThreadConfig, ManagedThreadResumeError, ThreadResumeFailure, classify_thread_resume_failure,
+};
 use tokn_grok_protocol::subagents::GrokSubagent;
 use tokn_interaction_core::creation::{ProviderCreationOptions, retained_native_input_guard};
 use tokn_opencode_protocol::rpc::SessionToolDenials;
@@ -18,6 +20,7 @@ pub(super) enum Handle {
   Codex {
     adapter: Arc<CodexAdapter>,
     web_search_policy: CodexWebSearchPolicy,
+    mcp_servers: Arc<BTreeMap<String, Value>>,
   },
   Pi(Arc<tokn_pi_adapter::PiAdapter>),
   OpenCode(Arc<tokn_opencode_adapter::OpenCodeAdapter>),
@@ -88,11 +91,20 @@ impl Handle {
     if let Self::Codex {
       adapter,
       web_search_policy,
+      mcp_servers,
     } = self
     {
-      bind_codex(adapter, id, None, *web_search_policy)
-        .await
-        .map_err(HistoryActivationError::into_message)?;
+      bind_codex(
+        adapter,
+        id,
+        None,
+        ManagedThreadConfig {
+          web_search_policy: *web_search_policy,
+          mcp_servers: Some(mcp_servers),
+        },
+      )
+      .await
+      .map_err(HistoryActivationError::into_message)?;
     }
     Ok(())
   }
@@ -127,10 +139,27 @@ async fn bind_codex(
   adapter: &CodexAdapter,
   id: &str,
   history_key: Option<&str>,
-  policy: CodexWebSearchPolicy,
+  managed: ManagedThreadConfig<'_>,
 ) -> Result<(), HistoryActivationError> {
-  let Err(error) = adapter.resume_thread_with_web_search_policy(id, policy).await else {
-    return Ok(());
+  let needs_cwd = managed.mcp_servers.is_some_and(|servers| !servers.is_empty());
+  let verified_cwd = match history_key {
+    Some(key) if needs_cwd => Some(
+      verified_codex_history(key, id, false)
+        .await
+        .and_then(|(_, cwd)| cwd.ok_or_else(|| "Could not verify the Codex thread working directory".into()))
+        .map_err(HistoryActivationError::NotActivated)?,
+    ),
+    _ => None,
+  };
+  let error = match adapter
+    .resume_thread_with_managed_config(id, verified_cwd.as_deref(), None, managed)
+    .await
+  {
+    Ok(_) => return Ok(()),
+    Err(ManagedThreadResumeError::NotActivated(error)) => {
+      return Err(HistoryActivationError::NotActivated(error.message));
+    }
+    Err(ManagedThreadResumeError::Native(error)) => error,
   };
   if let Some(key) = history_key
     && adapter.descriptor().ownership == Ownership::Managed
@@ -138,19 +167,27 @@ async fn bind_codex(
   {
     // The native lookup definitively rejected this ID. A local app server may
     // recover a verified legacy rollout without selecting another runtime.
-    let path = verified_codex_rollout(key, id)
+    let (path, rollout_cwd) = verified_codex_history(key, id, true)
       .await
       .map_err(HistoryActivationError::NotActivated)?;
+    if needs_cwd && rollout_cwd != verified_cwd {
+      return Err(HistoryActivationError::NotActivated(
+        "The selected Codex history changed. Refresh the conversation.".into(),
+      ));
+    }
     adapter
-      .resume_thread_from_rollout_with_web_search_policy(id, &path, policy)
+      .resume_thread_with_managed_config(id, verified_cwd.as_deref(), Some(&path), managed)
       .await
-      .map_err(|error| codex_resume_error(id, &error))?;
+      .map_err(|error| match error {
+        ManagedThreadResumeError::NotActivated(error) => HistoryActivationError::NotActivated(error.message),
+        ManagedThreadResumeError::Native(error) => codex_resume_error(id, &error),
+      })?;
     return Ok(());
   }
   Err(codex_resume_error(id, &error))
 }
 
-async fn verified_codex_rollout(key: &str, id: &str) -> Result<PathBuf, String> {
+async fn verified_codex_history(key: &str, id: &str, legacy_only: bool) -> Result<(PathBuf, Option<PathBuf>), String> {
   let locator = crate::model::decode_session_key(key).map_err(|_| "Could not verify the selected Codex history")?;
   if locator.provider != crate::model::ViewerProvider::Codex || locator.session_id != id {
     return Err("The selected history does not match the Codex thread".into());
@@ -165,23 +202,30 @@ async fn verified_codex_rollout(key: &str, id: &str) -> Result<PathBuf, String> 
     {
       return Err(CODEX_ARCHIVED);
     }
-    if path.extension().is_none_or(|extension| extension != "jsonl") {
+    if legacy_only && path.extension().is_none_or(|extension| extension != "jsonl") {
       return Err(CODEX_ROLLOUT_NOT_FOUND);
     }
     let header = tokn_session_codex::history_header(&path)
       .map_err(|_| "Could not verify the selected Codex history. Refresh the conversation.")?;
-    if header.native()["payload"]["id"].as_str() != Some(locator.session_id.as_str()) {
+    let metadata = &header.native()["payload"];
+    if metadata["id"].as_str() != Some(locator.session_id.as_str()) {
       return Err("The selected Codex history changed. Refresh the conversation.");
     }
     // Paginated histories use a thread store that resolves native IDs in
     // its own Codex home even when an explicit rollout path is supplied.
-    match &header.native()["payload"]["history_mode"] {
-      Value::Null => {}
-      Value::String(mode) if mode == "legacy" => {}
-      Value::String(mode) if mode == "paginated" => return Err(CODEX_PAGINATED_ROLLOUT_NOT_FOUND),
-      _ => return Err(CODEX_ROLLOUT_NOT_FOUND),
+    if legacy_only {
+      match &metadata["history_mode"] {
+        Value::Null => {}
+        Value::String(mode) if mode == "legacy" => {}
+        Value::String(mode) if mode == "paginated" => return Err(CODEX_PAGINATED_ROLLOUT_NOT_FOUND),
+        _ => return Err(CODEX_ROLLOUT_NOT_FOUND),
+      }
     }
-    Ok(path)
+    let cwd = metadata["cwd"]
+      .as_str()
+      .map(PathBuf::from)
+      .filter(|path| path.is_absolute());
+    Ok((path, cwd))
   })
   .await
   .map_err(|_| "Could not verify the selected Codex history".to_owned())?
@@ -268,6 +312,7 @@ async fn open_other_provider(
       adapter.map(|adapter| Handle::Codex {
         adapter: Arc::new(adapter),
         web_search_policy: profile.profile.codex_web_search_policy,
+        mcp_servers: Arc::new(profile.codex_mcp_servers.clone()),
       })
     }
     Provider::Pi => tokn_pi_adapter::PiAdapter::spawn(
@@ -574,9 +619,10 @@ impl core_runtime::RuntimeHandle for Handle {
         Self::Codex {
           adapter,
           web_search_policy,
+          mcp_servers,
         } => {
           let created = adapter
-            .create_thread_with_descriptor_and_web_search_policy(
+            .create_thread_with_managed_config(
               tokn_codex_adapter::ThreadOptions {
                 cwd: Some(request.working_directory.clone()),
                 model: request.model.as_ref().map(|model| model.model_id.clone()),
@@ -584,7 +630,10 @@ impl core_runtime::RuntimeHandle for Handle {
                 ephemeral: Some(false),
                 ..Default::default()
               },
-              *web_search_policy,
+              ManagedThreadConfig {
+                web_search_policy: *web_search_policy,
+                mcp_servers: Some(mcp_servers),
+              },
             )
             .await?;
           (
@@ -744,9 +793,19 @@ impl core_runtime::RuntimeHandle for Handle {
       if let Self::Codex {
         adapter,
         web_search_policy,
+        mcp_servers,
       } = self
       {
-        return bind_codex(adapter, id, Some(key), *web_search_policy).await;
+        return bind_codex(
+          adapter,
+          id,
+          Some(key),
+          ManagedThreadConfig {
+            web_search_policy: *web_search_policy,
+            mcp_servers: Some(mcp_servers),
+          },
+        )
+        .await;
       }
       if let Self::Qoder {
         adapter,
@@ -1148,10 +1207,12 @@ mod tests {
         credential_kind: None,
         grok_web_policy: GrokWebPolicy::Inherit,
         codex_web_search_policy: CodexWebSearchPolicy::Inherit,
+        codex_mcp_servers: Vec::new(),
         is_default: false,
       },
       environment: BTreeMap::new(),
       credentials: RpcCredentials::None,
+      codex_mcp_servers: BTreeMap::new(),
     }
   }
 

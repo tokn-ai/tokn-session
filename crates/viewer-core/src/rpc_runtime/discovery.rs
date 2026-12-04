@@ -107,9 +107,11 @@ pub(super) fn builtin_profile(
       credential_kind: None,
       grok_web_policy: GrokWebPolicy::Inherit,
       codex_web_search_policy: CodexWebSearchPolicy::Inherit,
+      codex_mcp_servers: Vec::new(),
       is_default: false,
     },
     environment: BTreeMap::new(),
+    codex_mcp_servers: BTreeMap::new(),
     credentials: RpcCredentials::None,
   };
   profile.profile.profile_id = configuration_id(&profile)?;
@@ -125,6 +127,9 @@ pub(super) fn validate_builtin(profile: &RpcResolvedProfile) -> Result<(), Strin
   }
   if !profile.profile.codex_web_search_policy.is_inherited() {
     return Err("The Codex web search policy requires a saved managed Codex runtime profile".into());
+  }
+  if !profile.profile.codex_mcp_servers.is_empty() || !profile.codex_mcp_servers.is_empty() {
+    return Err("Codex MCP servers require a saved managed Codex runtime profile".into());
   }
   profile.validate_launch_ready()?;
   if configuration_id(profile)? != profile.profile.profile_id {

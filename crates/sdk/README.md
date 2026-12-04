@@ -209,6 +209,29 @@ restart. Check `runtime_profiles()` and the profile's `codex_web_search_policy`
 after an interrupted save. Tokn keeps the override in its own profile store and
 passes it through the private app-server connection.
 
+### Managed Codex MCP servers
+
+Call `client.set_codex_mcp_servers(revision, profile_id, servers)` to save the
+ordered list for a managed profile on Codex app-server 0.163.0-alpha.11 or
+later. Supply `codex::CodexMcpServer`
+definitions using `Stdio` or `StreamableHttp`. Pass an empty list to clear the
+Tokn-managed registrations. A new runtime applies the saved list on thread
+creation and cold resume. An existing runtime keeps its launch-time list.
+
+Save secret values in the profile's private environment. Streamable HTTP
+`env_http_headers` maps header names to those environment keys. Stdio
+`env_vars` selects keys to pass to the subprocess. The native configuration
+contains references to environment keys. Profile reads report app aliases and
+daemon-assigned `native_name` values while keeping transport settings private.
+Use the returned native name with `session.codex_mcp_server_status()`.
+
+Tokn assigns separate native names and checks the exact project's effective
+Codex configuration for collisions before opening the thread. A changed
+connection or referenced credential rotates its native name. Native config
+edits can race the separate collision check and thread request. After a lost
+save response, call `client.compare_codex_mcp_servers(profile_id, &servers)`
+to compare the ordered definitions at the returned revision.
+
 ### Grok MCP configuration
 
 For a new Grok session, prepare the launch with `Provider::Grok` and call

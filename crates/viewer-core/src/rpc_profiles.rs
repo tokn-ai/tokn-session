@@ -1,7 +1,14 @@
 //! Host-owned runtime configuration. Public snapshots expose secret names and
 //! kinds, while secret values are available only to the host runtime factory.
-use crate::opencode_extensions::{CONFIG_CONTENT, OpenCodeExtensions};
+use crate::{
+  codex_mcp::{
+    self, CodexMcpServer, CodexMcpServerInfo, StoredCodexMcpServer, validate_codex_mcp_servers,
+    validate_environment_references,
+  },
+  opencode_extensions::{CONFIG_CONTENT, OpenCodeExtensions},
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
   collections::{BTreeMap, BTreeSet},
   path::{Path, PathBuf},
@@ -19,6 +26,7 @@ const MAX_PROFILES: usize = 32;
 pub const MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES: usize = 16 * 1024;
 const MANAGED_GROK_WEB_POLICY: &str = "The Grok web policy requires a managed Grok runtime profile";
 const MANAGED_CODEX_WEB_SEARCH_POLICY: &str = "The Codex web search policy requires a managed Codex runtime profile";
+const MANAGED_CODEX_MCP: &str = "Codex MCP servers require a managed Codex runtime profile";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +51,8 @@ pub struct RpcRuntimeProfile {
   pub grok_web_policy: GrokWebPolicy,
   #[serde(default, skip_serializing_if = "CodexWebSearchPolicy::is_inherited")]
   pub codex_web_search_policy: CodexWebSearchPolicy,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub codex_mcp_servers: Vec<CodexMcpServerInfo>,
   pub is_default: bool,
 }
 
@@ -140,6 +150,29 @@ pub struct RpcSetCodexWebSearchPolicyRequest {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct RpcSetCodexMcpServersRequest {
+  pub expected_revision: u64,
+  pub profile_id: String,
+  pub servers: Vec<CodexMcpServer>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcCompareCodexMcpServersRequest {
+  pub profile_id: String,
+  pub servers: Vec<CodexMcpServer>,
+}
+
+/// Exact equality of the saved declarations at the observed profile revision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CodexMcpConfigurationMatch {
+  pub profile_id: String,
+  pub revision: u64,
+  pub matches_current: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpcSetOpenCodeExtensionsRequest {
   pub expected_revision: u64,
   pub profile_id: String,
@@ -188,6 +221,7 @@ pub struct RpcResolvedProfile {
   pub revision: u64,
   pub profile: RpcRuntimeProfile,
   pub environment: BTreeMap<String, String>,
+  pub codex_mcp_servers: BTreeMap<String, Value>,
   pub credentials: RpcCredentials,
 }
 
@@ -236,6 +270,8 @@ struct StoredProfile {
   grok_web_policy: GrokWebPolicy,
   #[serde(default, skip_serializing_if = "CodexWebSearchPolicy::is_inherited")]
   codex_web_search_policy: CodexWebSearchPolicy,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  codex_mcp_servers: Vec<StoredCodexMcpServer>,
   credentials: RpcCredentials,
   is_default: bool,
 }
@@ -255,6 +291,7 @@ impl StoredProfile {
       credential_kind: self.credentials.kind(),
       grok_web_policy: self.grok_web_policy,
       codex_web_search_policy: self.codex_web_search_policy,
+      codex_mcp_servers: self.codex_mcp_servers.iter().map(StoredCodexMcpServer::info).collect(),
       is_default: self.is_default,
     }
   }
@@ -339,10 +376,15 @@ impl StoredProfiles {
       return Err("Unsupported or oversized runtime profile storage; restore it before making changes".into());
     }
     let mut ids = BTreeSet::new();
+    let mut codex_mcp_names = BTreeSet::new();
     let mut defaults = Vec::new();
     for profile in &self.profiles {
       if !ids.insert(profile.profile_id.clone())
         || !schema_issues(profile).is_empty()
+        || profile
+          .codex_mcp_servers
+          .iter()
+          .any(|entry| !entry.valid_native_name() || !codex_mcp_names.insert(entry.native_name.as_str()))
         || (profile.is_default && defaults.contains(&profile.provider))
       {
         return Err("Invalid runtime profile storage; restore it before making changes".into());
@@ -386,6 +428,21 @@ impl StoredProfiles {
     {
       return Err("Restore the inherited Codex web search policy before changing the runtime provider or mode".into());
     }
+    let mut codex_mcp_servers = previous
+      .map(|profile| profile.codex_mcp_servers.clone())
+      .unwrap_or_default();
+    if !codex_mcp_servers.is_empty() && (input.provider != Provider::Codex || input.mode != RpcRuntimeMode::Managed) {
+      return Err("Clear the saved Codex MCP servers before changing the runtime provider or mode".into());
+    }
+    let environment = input
+      .environment
+      .unwrap_or_else(|| previous.map(|profile| profile.environment.clone()).unwrap_or_default());
+    if let Some(previous) = previous {
+      validate_environment_references(codex_mcp_servers.iter().map(|entry| &entry.server), &environment)?;
+      for entry in &mut codex_mcp_servers {
+        entry.rotate_if_environment_changed(&previous.environment, &environment);
+      }
+    }
     Ok(StoredProfile {
       profile_id: input.profile_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
       name: input.name,
@@ -395,12 +452,11 @@ impl StoredProfiles {
       arguments: input.arguments,
       working_directory: input.working_directory,
       endpoint: input.endpoint,
-      environment: input
-        .environment
-        .unwrap_or_else(|| previous.map(|profile| profile.environment.clone()).unwrap_or_default()),
+      environment,
       opencode_extensions,
       grok_web_policy,
       codex_web_search_policy,
+      codex_mcp_servers,
       credentials: input
         .credentials
         .unwrap_or_else(|| previous.map(|profile| profile.credentials.clone()).unwrap_or_default()),
@@ -490,11 +546,17 @@ impl RpcProfileStore {
       .find(|profile| profile.profile_id == profile_id)
       .ok_or("Runtime profile no longer exists; reload the configuration")?;
     let profile = stored.public();
+    let codex_mcp_servers = stored
+      .codex_mcp_servers
+      .iter()
+      .map(|entry| (entry.native_name.clone(), entry.native_table()))
+      .collect();
     let environment = stored.opencode_environment()?.unwrap_or(stored.environment);
     Ok(RpcResolvedProfile {
       revision,
       profile,
       environment,
+      codex_mcp_servers,
       credentials: stored.credentials,
     })
   }
@@ -627,6 +689,68 @@ impl RpcProfileStore {
         .find(|profile| profile.profile_id == profile_id)
         .ok_or("Runtime profile no longer exists; reload the configuration")?;
       policy.apply(profile)
+    })
+  }
+
+  /// Replace the complete managed Codex MCP set for future launches.
+  pub fn set_codex_mcp_servers(
+    &self,
+    request: RpcSetCodexMcpServersRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    validate_codex_mcp_servers(&request.servers)?;
+    self.update(request.expected_revision, |stored| {
+      let profile = stored
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.profile_id == request.profile_id)
+        .ok_or("Runtime profile no longer exists; reload the configuration")?;
+      if !profile.is_managed_codex() {
+        return Err(MANAGED_CODEX_MCP.into());
+      }
+      validate_environment_references(&request.servers, &profile.environment)?;
+      let mut previous: BTreeMap<_, _> = std::mem::take(&mut profile.codex_mcp_servers)
+        .into_iter()
+        .map(|entry| (entry.server.name.clone(), entry))
+        .collect();
+      profile.codex_mcp_servers = request
+        .servers
+        .into_iter()
+        .map(|server| {
+          if let Some(entry) = previous.remove(&server.name).filter(|entry| entry.server == server) {
+            entry
+          } else {
+            StoredCodexMcpServer::new(server)
+          }
+        })
+        .collect();
+      Ok(())
+    })
+  }
+
+  /// Inspect the saved declarations without rewriting configuration or starting a runtime.
+  pub fn compare_codex_mcp_servers(
+    &self,
+    request: RpcCompareCodexMcpServersRequest,
+  ) -> Result<CodexMcpConfigurationMatch, String> {
+    validate_codex_mcp_servers(&request.servers)?;
+    let stored = self.read()?;
+    let profile = stored
+      .profiles
+      .into_iter()
+      .find(|profile| profile.profile_id == request.profile_id)
+      .ok_or("Runtime profile no longer exists; reload the configuration")?;
+    if !profile.is_managed_codex() {
+      return Err(MANAGED_CODEX_MCP.into());
+    }
+    validate_environment_references(&request.servers, &profile.environment)?;
+    Ok(CodexMcpConfigurationMatch {
+      profile_id: profile.profile_id,
+      revision: stored.revision,
+      matches_current: profile
+        .codex_mcp_servers
+        .iter()
+        .map(|entry| &entry.server)
+        .eq(&request.servers),
     })
   }
 
@@ -814,6 +938,21 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
   if !profile.codex_web_search_policy.is_inherited() && !profile.is_managed_codex() {
     issue(&mut issues, "codex_web_search_policy", MANAGED_CODEX_WEB_SEARCH_POLICY);
   }
+  if !profile.codex_mcp_servers.is_empty() {
+    if !profile.is_managed_codex() {
+      issue(&mut issues, "codex_mcp_servers", MANAGED_CODEX_MCP);
+    }
+    if let Err(error) = codex_mcp::validate_definitions(profile.codex_mcp_servers.iter().map(|entry| &entry.server))
+      .and_then(|()| {
+        validate_environment_references(
+          profile.codex_mcp_servers.iter().map(|entry| &entry.server),
+          &profile.environment,
+        )
+      })
+    {
+      issue(&mut issues, "codex_mcp_servers", &error);
+    }
+  }
   if profile
     .working_directory
     .as_ref()
@@ -1000,14 +1139,7 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
 fn valid_environment(environment: &BTreeMap<String, String>) -> bool {
   environment.len() <= 64
     && environment.iter().all(|(key, value)| {
-      !key.is_empty()
-        && key.len() <= 128
-        && key
-          .bytes()
-          .enumerate()
-          .all(|(index, byte)| byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit()))
-        && value.len() <= MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES
-        && !value.contains('\0')
+      valid_environment_key(key) && value.len() <= MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES && !value.contains('\0')
     })
     && environment
       .iter()
@@ -1016,9 +1148,19 @@ fn valid_environment(environment: &BTreeMap<String, String>) -> bool {
       <= 64 * 1024
 }
 
+pub(crate) fn valid_environment_key(key: &str) -> bool {
+  !key.is_empty()
+    && key.len() <= 128
+    && key
+      .bytes()
+      .enumerate()
+      .all(|(index, byte)| byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::codex_mcp::CodexMcpTransport;
   use serde_json::json;
 
   fn managed(directory: &Path) -> RpcRuntimeProfileInput {
@@ -1308,6 +1450,286 @@ mod tests {
     .unwrap();
     assert!(store.resolve(&saved.profiles[1].profile_id).is_err());
     assert!(store.snapshot().is_err());
+  }
+
+  fn codex_mcp_fixture() -> Vec<CodexMcpServer> {
+    vec![
+      CodexMcpServer {
+        name: "documents".into(),
+        transport: CodexMcpTransport::StreamableHttp {
+          url: "http://localhost/private-endpoint".into(),
+          env_http_headers: [("Authorization".into(), "APP_TOKEN".into())].into(),
+        },
+      },
+      CodexMcpServer {
+        name: "local".into(),
+        transport: CodexMcpTransport::Stdio {
+          command: "fixture-tools".into(),
+          args: vec!["--fixture".into()],
+          env_vars: vec!["LOCAL_OPTION".into()],
+        },
+      },
+    ]
+  }
+
+  #[test]
+  fn codex_mcp_servers_compare_the_exact_declarations_and_retain_only_unchanged_native_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let mut input = managed(directory.path());
+    input.provider = Provider::Codex;
+    input.environment = Some(
+      [
+        ("APP_TOKEN".into(), "Bearer fixture-secret".into()),
+        ("LOCAL_OPTION".into(), "a".into()),
+      ]
+      .into(),
+    );
+    let legacy = save(&store, input);
+    let profile_id = &legacy.profiles[0].profile_id;
+    assert!(
+      serde_json::to_value(&legacy.profiles[0])
+        .unwrap()
+        .get("codex_mcp_servers")
+        .is_none()
+    );
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("codex_mcp_servers"));
+    let set = |expected_revision, servers| RpcSetCodexMcpServersRequest {
+      expected_revision,
+      profile_id: profile_id.clone(),
+      servers,
+    };
+    let compare = |servers| RpcCompareCodexMcpServersRequest {
+      profile_id: profile_id.clone(),
+      servers,
+    };
+
+    let mut desired = codex_mcp_fixture();
+    let saved = store
+      .set_codex_mcp_servers(set(legacy.revision, desired.clone()))
+      .unwrap();
+    assert_eq!(saved.revision, legacy.revision + 1);
+    let details = &saved.profiles[0].codex_mcp_servers;
+    assert_eq!(
+      details.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+      ["documents", "local"]
+    );
+    assert_ne!(details[0].native_name, details[1].native_name);
+    let public = serde_json::to_value(&saved.profiles[0]).unwrap();
+    assert_eq!(
+      public["codex_mcp_servers"][0],
+      json!({"name":"documents", "native_name":details[0].native_name})
+    );
+    assert!(!public.to_string().contains("private-endpoint"));
+    assert!(!public.to_string().contains("Authorization"));
+    assert!(!public.to_string().contains("fixture-secret"));
+
+    let reopened = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let resolved = reopened.resolve_at_revision(profile_id, saved.revision).unwrap();
+    assert_eq!(resolved.profile, saved.profiles[0]);
+    assert_eq!(
+      resolved.codex_mcp_servers,
+      BTreeMap::from([
+        (
+          details[0].native_name.clone(),
+          json!({"url":"http://localhost/private-endpoint", "env_http_headers":{"Authorization":"APP_TOKEN"}})
+        ),
+        (
+          details[1].native_name.clone(),
+          json!({"command":"fixture-tools", "args":["--fixture"], "env_vars":["LOCAL_OPTION"]})
+        ),
+      ])
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+      reopened.compare_codex_mcp_servers(compare(desired.clone())).unwrap(),
+      CodexMcpConfigurationMatch {
+        profile_id: profile_id.clone(),
+        revision: saved.revision,
+        matches_current: true,
+      }
+    );
+    desired.reverse();
+    assert!(
+      !reopened
+        .compare_codex_mcp_servers(compare(desired.clone()))
+        .unwrap()
+        .matches_current
+    );
+    assert!(
+      reopened
+        .set_codex_mcp_servers(set(legacy.revision, desired.clone()))
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let reversed = reopened
+      .set_codex_mcp_servers(set(saved.revision, desired.clone()))
+      .unwrap();
+    assert_eq!(
+      reversed.profiles[0].codex_mcp_servers,
+      [details[1].clone(), details[0].clone()]
+    );
+    let CodexMcpTransport::StreamableHttp { url, .. } = &mut desired[1].transport else {
+      panic!("expected HTTP MCP configuration");
+    };
+    *url = "http://localhost/updated-endpoint".into();
+    let edited = reopened.set_codex_mcp_servers(set(reversed.revision, desired)).unwrap();
+    assert_eq!(edited.profiles[0].codex_mcp_servers[0], details[1]);
+    assert_ne!(
+      edited.profiles[0].codex_mcp_servers[1].native_name,
+      details[0].native_name
+    );
+  }
+
+  #[test]
+  fn codex_mcp_servers_reject_missing_credentials_and_fence_environment_and_provider_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = RpcProfileStore::new(None).unwrap();
+    let mut input = managed(directory.path());
+    input.provider = Provider::Codex;
+    input.environment = Some(
+      [
+        ("APP_TOKEN".into(), "Bearer first".into()),
+        ("LOCAL_OPTION".into(), "one".into()),
+      ]
+      .into(),
+    );
+    let legacy = save(&store, input.clone());
+    let profile_id = legacy.profiles[0].profile_id.clone();
+    let set = |expected_revision, servers| RpcSetCodexMcpServersRequest {
+      expected_revision,
+      profile_id: profile_id.clone(),
+      servers,
+    };
+    let mut missing = codex_mcp_fixture();
+    let CodexMcpTransport::StreamableHttp { env_http_headers, .. } = &mut missing[0].transport else {
+      panic!("expected HTTP MCP configuration");
+    };
+    env_http_headers.insert("Authorization".into(), "UNSAVED_KEY".into());
+    assert!(store.set_codex_mcp_servers(set(legacy.revision, missing)).is_err());
+    assert_eq!(store.snapshot().unwrap(), legacy);
+    let saved = store
+      .set_codex_mcp_servers(set(legacy.revision, codex_mcp_fixture()))
+      .unwrap();
+    let names = &saved.profiles[0].codex_mcp_servers;
+
+    input.profile_id = Some(profile_id.clone());
+    input.name = "Renamed Codex".into();
+    input.environment = None;
+    let renamed = save(&store, input.clone());
+    assert_eq!(renamed.profiles[0].codex_mcp_servers, *names);
+    for environment in [
+      BTreeMap::from([("LOCAL_OPTION".into(), "one".into())]),
+      BTreeMap::from([
+        ("APP_TOKEN".into(), "Bearer broken\r\nvalue".into()),
+        ("LOCAL_OPTION".into(), "one".into()),
+      ]),
+    ] {
+      let mut edited = input.clone();
+      edited.environment = Some(environment);
+      assert!(
+        store
+          .save(RpcSaveProfileRequest {
+            expected_revision: renamed.revision,
+            profile: edited
+          })
+          .is_err()
+      );
+    }
+    let mut other_provider = input.clone();
+    other_provider.provider = Provider::Pi;
+    assert!(
+      store
+        .save(RpcSaveProfileRequest {
+          expected_revision: renamed.revision,
+          profile: other_provider.clone()
+        })
+        .is_err()
+    );
+    assert_eq!(store.snapshot().unwrap(), renamed);
+
+    input.environment = Some(
+      [
+        ("APP_TOKEN".into(), "Bearer second".into()),
+        ("LOCAL_OPTION".into(), "one".into()),
+      ]
+      .into(),
+    );
+    let updated = save(&store, input);
+    assert_ne!(
+      updated.profiles[0].codex_mcp_servers[0].native_name,
+      names[0].native_name
+    );
+    assert_eq!(updated.profiles[0].codex_mcp_servers[1], names[1]);
+    let cleared = store.set_codex_mcp_servers(set(updated.revision, Vec::new())).unwrap();
+    assert!(cleared.profiles[0].codex_mcp_servers.is_empty());
+    assert_eq!(
+      store.resolve(&profile_id).unwrap().environment["APP_TOKEN"],
+      "Bearer second"
+    );
+    assert_eq!(save(&store, other_provider).profiles[0].provider, Provider::Pi);
+  }
+
+  #[test]
+  fn codex_mcp_store_rejects_incompatible_profiles_and_invalid_or_duplicate_native_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    save(&store, attached());
+    let unsupported = save(&store, managed(directory.path()));
+    for profile in &unsupported.profiles {
+      let profile_id = profile.profile_id.clone();
+      assert!(
+        store
+          .set_codex_mcp_servers(RpcSetCodexMcpServersRequest {
+            expected_revision: unsupported.revision,
+            profile_id: profile_id.clone(),
+            servers: Vec::new(),
+          })
+          .is_err()
+      );
+      assert!(
+        store
+          .compare_codex_mcp_servers(RpcCompareCodexMcpServersRequest {
+            profile_id,
+            servers: Vec::new(),
+          })
+          .is_err()
+      );
+    }
+    assert_eq!(store.snapshot().unwrap(), unsupported);
+
+    let mut input = managed(directory.path());
+    input.provider = Provider::Codex;
+    input.environment = Some(
+      [
+        ("APP_TOKEN".into(), "Bearer fixture-value".into()),
+        ("LOCAL_OPTION".into(), "one".into()),
+      ]
+      .into(),
+    );
+    let added = save(&store, input);
+    let profile_id = added.profiles[2].profile_id.clone();
+    let saved = store
+      .set_codex_mcp_servers(RpcSetCodexMcpServersRequest {
+        expected_revision: added.revision,
+        profile_id: profile_id.clone(),
+        servers: codex_mcp_fixture(),
+      })
+      .unwrap();
+    let duplicate = &saved.profiles[2].codex_mcp_servers[0].native_name;
+    for tampered in ["tokn_00000000000000000000000000000000", duplicate] {
+      update_private_json(&path, MAX_BYTES, |current: Option<Value>| {
+        let mut current = current.unwrap();
+        current["profiles"][2]["codex_mcp_servers"][1]["native_name"] = json!(tampered);
+        Ok(current)
+      })
+      .unwrap();
+      assert!(store.snapshot().is_err());
+      assert!(store.resolve(&profile_id).is_err());
+    }
   }
 
   fn opencode_extension(name: &str) -> OpenCodeExtensions {

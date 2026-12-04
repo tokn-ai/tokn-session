@@ -74,6 +74,28 @@ impl ViewerService {
     self.sessions.runtimes.changed();
     Ok(snapshot)
   }
+  pub async fn set_codex_mcp_servers(
+    &self,
+    request: RpcSetCodexMcpServersRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_mcp_servers(request))
+      .await
+      .map_err(|_| "Could not save managed Codex MCP servers")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn compare_codex_mcp_servers(
+    &self,
+    request: RpcCompareCodexMcpServersRequest,
+  ) -> Result<CodexMcpConfigurationMatch, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    tokio::task::spawn_blocking(move || profiles.compare_codex_mcp_servers(request))
+      .await
+      .map_err(|_| "Could not compare saved Codex MCP servers")?
+  }
   pub async fn set_grok_web_policy(
     &self,
     request: RpcSetGrokWebPolicyRequest,

@@ -610,6 +610,184 @@ async fn managed_web_search_policy_applies_to_both_native_resume_paths() {
   }
 }
 
+const MANAGED_MCP_NAME: &str = "tokn_123456781234423482341234567890ab";
+
+fn managed_mcp_fixture() -> BTreeMap<String, Value> {
+  BTreeMap::from([(
+    MANAGED_MCP_NAME.into(),
+    json!({"url":"http://localhost/mcp", "env_http_headers":{"Authorization":"FIXTURE_AUTH"}}),
+  )])
+}
+
+fn managed_mcp_config(servers: &BTreeMap<String, Value>) -> ManagedThreadConfig<'_> {
+  ManagedThreadConfig {
+    web_search_policy: wire::CodexWebSearchPolicy::Disabled,
+    mcp_servers: Some(servers),
+  }
+}
+
+async fn request_managed_mcp_config(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::CONFIG_READ);
+  assert_eq!(request["params"], json!({"cwd":"/test/project","includeLayers":false}));
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+#[tokio::test]
+async fn managed_mcp_checks_exact_workspace_and_combines_native_start_overrides() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let creation = tokio::spawn(async move {
+    adapter
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          ephemeral: Some(false),
+          ..Default::default()
+        },
+        managed_mcp_config(&managed_mcp_fixture()),
+      )
+      .await
+  });
+  let request = request_managed_mcp_config(&mut peer).await;
+  peer
+    .answer(
+      &request,
+      json!({"config":{"mcp_servers":{"existing":{"http_headers":{"Authorization":"PRIVATE_FIXTURE"}}}}}),
+    )
+    .await;
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  assert_eq!(
+    request["params"],
+    json!({"cwd":"/test/project","ephemeral":false,"config":{"web_search":"disabled","mcp_servers":managed_mcp_fixture()}})
+  );
+  let mut created = thread("created-thread", "idle");
+  created["cwd"] = json!("/test/project");
+  created["path"] = json!("/native/history/session.jsonl");
+  created["ephemeral"] = json!(false);
+  peer
+    .answer(
+      &request,
+      json!({"thread":created,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  assert_eq!(
+    creation.await.unwrap().unwrap().target.session_id.as_deref(),
+    Some("created-thread")
+  );
+}
+
+#[tokio::test]
+async fn managed_mcp_checks_native_and_host_verified_resume_workspaces() {
+  for path in [None, Some("/fixture/verified rollout.jsonl")] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let resume = tokio::spawn(async move {
+      adapter
+        .resume_thread_with_managed_config(
+          "thread-one",
+          path.map(|_| Path::new("/test/project")),
+          path.map(Path::new),
+          managed_mcp_config(&managed_mcp_fixture()),
+        )
+        .await
+    });
+    let mut resumed = thread("thread-one", "idle");
+    resumed["cwd"] = json!("/test/project");
+    if path.is_none() {
+      let read = peer.next().await;
+      assert_eq!(read["method"], "thread/read");
+      assert_eq!(read["params"], json!({"threadId":"thread-one","includeTurns":false}));
+      peer.answer(&read, json!({"thread":resumed})).await;
+    }
+    let preflight = request_managed_mcp_config(&mut peer).await;
+    peer.answer(&preflight, json!({"config":{"mcp_servers":{}}})).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    let mut params = json!({"threadId":"thread-one","excludeTurns":true,"cwd":"/test/project",
+                           "config":{"web_search":"disabled","mcp_servers":managed_mcp_fixture()}});
+    if let Some(path) = path {
+      params["path"] = json!(path);
+      resumed["path"] = json!(path);
+    }
+    assert_eq!(request["params"], params);
+    peer.answer(&request, json!({"thread":resumed})).await;
+    assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
+  }
+}
+
+#[tokio::test]
+async fn managed_mcp_collision_and_malformed_config_never_reach_thread_resume() {
+  for (native, kind) in [
+    (
+      json!({"config":{"mcp_servers":{(MANAGED_MCP_NAME):{"command":"PRIVATE_FIXTURE"}}}}),
+      ErrorKind::InvalidRequest,
+    ),
+    (
+      json!({"config":{"mcp_servers":{"existing":"PRIVATE_FIXTURE"}}}),
+      ErrorKind::Unavailable,
+    ),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let copy = adapter.clone();
+    let resume = tokio::spawn(async move {
+      copy
+        .resume_thread_with_managed_config(
+          "thread-one",
+          Some(Path::new("/test/project")),
+          None,
+          managed_mcp_config(&managed_mcp_fixture()),
+        )
+        .await
+    });
+    let request = request_managed_mcp_config(&mut peer).await;
+    peer.answer(&request, native).await;
+    let ManagedThreadResumeError::NotActivated(error) = resume.await.unwrap().unwrap_err() else {
+      panic!("managed MCP failure must happen before native resume");
+    };
+    assert_eq!(error.kind, kind);
+    assert!(!error.message.contains("PRIVATE_FIXTURE"));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+    adapter.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn managed_mcp_does_not_read_config_on_attached_or_incompatible_servers() {
+  for (ownership, user_agent) in [
+    (Ownership::Attached, NAMED_MCP_USER_AGENT),
+    (Ownership::Managed, "codex/0.162.0 (Linux)"),
+    (Ownership::Managed, "unknown"),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(ownership, user_agent).await;
+    let servers = managed_mcp_fixture();
+    let managed = ManagedThreadConfig {
+      mcp_servers: Some(&servers),
+      ..Default::default()
+    };
+    let error = adapter
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          ..Default::default()
+        },
+        managed,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
 #[tokio::test]
 async fn disabled_web_search_requires_a_supported_managed_app_server() {
   for (ownership, user_agent) in [

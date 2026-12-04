@@ -1,12 +1,11 @@
-use super::{LOOKUP_TOOL, McpFixture, READY, configure, profile_input, wait_idle};
+use super::{
+  LOOKUP_TOOL, MODEL, McpFixture, READY, configure, has_mcp_tool, is_native_web_search, launch, model_tools,
+  only_runtime, profile_input, send_probe, wait_idle,
+};
 use std::{env, fs, path::PathBuf};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
-use tokn_session_sdk::{
-  AgentRuntime, Client, CreateSession, InputDeliveryStatus, Message, Project, Provider, Session, Uuid,
-  codex::CodexWebSearchPolicy,
-};
+use tokn_session_sdk::{Client, Uuid, codex::CodexWebSearchPolicy};
 
-const MODEL: &str = "gpt-5.4";
 const INHERITED_PROFILE: &str = "Offline Codex inherited web search";
 const DISABLED_PROFILE: &str = "Offline Codex disabled web search";
 const INHERITED_PROMPT: &str = "Reply briefly for the cached web search baseline.";
@@ -35,7 +34,7 @@ async fn sdk_controls_native_codex_web_search() -> TestResult {
   )
   .await?;
   let mcp = McpFixture::start().await?;
-  configure(&codex_home, &project_dir, &model, &mcp, MODEL, "cached")?;
+  configure(&codex_home, &project_dir, &model, &mcp.base_url, MODEL, "cached")?;
   let config_path = codex_home.join("config.toml");
   let config = fs::read(&config_path)?;
 
@@ -159,67 +158,11 @@ async fn sdk_controls_native_codex_web_search() -> TestResult {
   Ok(())
 }
 
-async fn launch(
-  client: &Client,
-  project: &Project,
-  profile: &str,
-  prompt: &str,
-) -> TestResult<(CreateSession, Session)> {
-  let draft = client
-    .prepare_session_using(project, Provider::Codex, Some(profile), Uuid::new_v4(), prompt)
-    .await?;
-  let session = client.create_session(&draft).await?;
-  Ok((draft, session))
-}
-
-async fn only_runtime(client: &Client, profile: &str, revision: u64) -> TestResult<AgentRuntime> {
-  let inventory = client.runtime_inventory().await?;
-  let [runtime] = inventory.runtimes.as_slice() else {
-    return Err(
-      format!(
-        "Expected one active Codex fixture runtime, got {:?}",
-        inventory.runtimes
-      )
-      .into(),
-    );
-  };
-  assert_eq!(runtime.provider, Provider::Codex);
-  assert_eq!(runtime.profile_id, profile);
-  assert_eq!(runtime.profile_revision, revision);
-  Ok(runtime.clone())
-}
-
-async fn send_probe(session: &Session, prompt: &str) -> TestResult {
-  let receipt = session.send(&Message::new(Uuid::new_v4(), prompt)).await?;
-  assert_eq!(receipt.status, InputDeliveryStatus::Accepted, "{}", receipt.message);
-  Ok(())
-}
-
 async fn assert_catalog(model: &ModelServer, count: usize, prompt: &str, expected: CodexWebSearchPolicy) -> TestResult {
-  model.wait_for_requests(count).await?;
-  let requests = model.requests();
-  assert_eq!(
-    requests.len(),
-    count,
-    "Unexpected extra Codex model request for {prompt:?}"
-  );
-  let request = &requests[count - 1];
-  assert_eq!(request["model"], MODEL);
-  let input = request["input"].as_array().ok_or("Missing native Codex model input")?;
-  let current = input
-    .iter()
-    .rev()
-    .find(|item| item["role"] == "user")
-    .and_then(|item| item["content"].as_array())
-    .ok_or("Missing current native Codex user input")?;
-  assert!(
-    current.iter().any(|part| part["text"] == prompt),
-    "Unexpected current Codex prompt at model request {count}: {current:?}"
-  );
-  let tools = request["tools"].as_array().ok_or("Missing native Codex model tools")?;
+  let tools = model_tools(model, count, prompt).await?;
   let native_search = tools
     .iter()
-    .filter(|tool| matches!(tool["type"].as_str(), Some("web_search" | "web_search_preview")))
+    .filter(|tool| is_native_web_search(tool))
     .collect::<Vec<_>>();
   match expected {
     CodexWebSearchPolicy::Inherit => {
@@ -236,15 +179,8 @@ async fn assert_catalog(model: &ModelServer, count: usize, prompt: &str, expecte
       );
     }
   }
-  let namespace = format!("mcp__{READY}");
   assert!(
-    tools.iter().any(|tool| {
-      tool["type"] == "namespace"
-        && tool["name"] == namespace
-        && tool["tools"]
-          .as_array()
-          .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == LOOKUP_TOOL))
-    }),
+    has_mcp_tool(&tools, READY, LOOKUP_TOOL),
     "Configured native MCP tool missing for {prompt:?}"
   );
   Ok(())

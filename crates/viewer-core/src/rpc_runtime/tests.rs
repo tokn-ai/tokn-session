@@ -378,9 +378,11 @@ fn runtime_errors_redact_explicit_credentials_and_environment_values() {
       credential_kind: Some("bearer".into()),
       grok_web_policy: GrokWebPolicy::Inherit,
       codex_web_search_policy: CodexWebSearchPolicy::Inherit,
+      codex_mcp_servers: Vec::new(),
       is_default: false,
     },
     environment: BTreeMap::from([("SECRET".into(), "private-env".into())]),
+    codex_mcp_servers: BTreeMap::new(),
     credentials: RpcCredentials::Bearer {
       token: "private-token".into(),
     },

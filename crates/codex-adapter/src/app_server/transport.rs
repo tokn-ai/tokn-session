@@ -25,6 +25,7 @@ use tokn_interaction_core::{ErrorKind, InteractionError};
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PENDING: usize = 128;
 const MAX_INCOMING: usize = 1024;
+const PRIVATE_RPC_ID_PREFIX: &str = "tokn:private:";
 type CleanupResult = Option<Result<(), InteractionError>>;
 
 pub(super) enum Incoming {
@@ -298,6 +299,26 @@ impl Transport {
     mutation: bool,
     context: Option<u64>,
   ) -> Result<Value, InteractionError> {
+    self
+      .rpc_with_id_prefix(method, params, mutation, context, "tokn:")
+      .await
+  }
+
+  /// Do not publish a sensitive reply once its original caller is gone.
+  pub(super) async fn rpc_private(&self, method: &str, params: Value) -> Result<Value, InteractionError> {
+    self
+      .rpc_with_id_prefix(method, params, false, None, PRIVATE_RPC_ID_PREFIX)
+      .await
+  }
+
+  async fn rpc_with_id_prefix(
+    &self,
+    method: &str,
+    params: Value,
+    mutation: bool,
+    context: Option<u64>,
+    id_prefix: &str,
+  ) -> Result<Value, InteractionError> {
     let mut number = self.sequence.load(Ordering::Relaxed);
     loop {
       let next = number
@@ -311,7 +332,7 @@ impl Transport {
         Err(current) => number = current,
       }
     }
-    let id = RpcId::String(format!("tokn:{number}"));
+    let id = RpcId::String(format!("{id_prefix}{number}"));
     let (reply, receive) = oneshot::channel();
     {
       let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
@@ -471,6 +492,8 @@ impl Transport {
             result: Ok(response.result),
             reply: pending.reply,
           })
+        } else if is_private_rpc_id(&response.id) {
+          Ok(())
         } else {
           self.deliver(Incoming::Native(native))
         }
@@ -497,6 +520,8 @@ impl Transport {
             )),
             reply: pending.reply,
           })
+        } else if is_private_rpc_id(&id) {
+          Ok(())
         } else {
           self.deliver(Incoming::Native(native))
         }
@@ -660,6 +685,10 @@ impl Drop for WriteGuard<'_> {
   }
 }
 
+fn is_private_rpc_id(id: &RpcId) -> bool {
+  matches!(id, RpcId::String(value) if value.starts_with(PRIVATE_RPC_ID_PREFIX))
+}
+
 fn transport_error(mutation: bool, message: impl Into<String>) -> InteractionError {
   if mutation {
     InteractionError::uncertain(message)
@@ -752,6 +781,31 @@ mod tests {
     send(&mut writer, json!({"id":second["id"],"result":null})).await;
     complete_response(&mut incoming).await;
     assert!(request.await.unwrap().unwrap().is_null());
+    assert!(!transport.is_closed());
+    transport.close().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn cancelled_private_request_drops_late_results_and_errors() {
+    let (transport, mut incoming, reader, mut writer) = connection();
+    let mut reader = RpcReader::new(reader);
+    let caller = transport.clone();
+    let request = tokio::spawn(async move { caller.rpc_private("config/read", json!({})).await });
+    let first = reader.read_frame().await.unwrap().unwrap();
+    assert!(first["id"].as_str().unwrap().starts_with(PRIVATE_RPC_ID_PREFIX));
+    request.abort();
+    let _ = request.await;
+    assert!(transport.pending.lock().unwrap().is_empty());
+    send(&mut writer, json!({"id":first["id"],"result":{"private":"fixture"}})).await;
+    send(
+      &mut writer,
+      json!({"id":first["id"],"error":{"code":-32603,"message":"private fixture"}}),
+    )
+    .await;
+    send(&mut writer, json!({"method":"fixture/barrier"})).await;
+    assert!(
+      matches!(incoming.recv().await, Some(Incoming::Notification { method, .. }) if method == "fixture/barrier")
+    );
     assert!(!transport.is_closed());
     transport.close().await.unwrap();
   }

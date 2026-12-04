@@ -52,6 +52,7 @@ pub enum ModelStep {
     gate: Option<ModelGate>,
   },
   ToolCall {
+    namespace: Option<String>,
     name: String,
     arguments: Value,
   },
@@ -70,6 +71,14 @@ impl ModelStep {
   }
   pub fn tool_call(name: &str, arguments: Value) -> Self {
     Self::ToolCall {
+      namespace: None,
+      name: name.into(),
+      arguments,
+    }
+  }
+  pub fn responses_tool_call(namespace: &str, name: &str, arguments: Value) -> Self {
+    Self::ToolCall {
+      namespace: Some(namespace.into()),
       name: name.into(),
       arguments,
     }
@@ -217,7 +226,7 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
         yield Ok(event(json!({"content":text}), Value::Null));
         yield Ok(event(json!({}), json!("stop")));
       }
-      ModelStep::ToolCall { name, arguments } => {
+      ModelStep::ToolCall { name, arguments, .. } => {
         yield Ok(event(json!({"tool_calls":[{"index":0,"id":format!("call_local_fixture_{request_number}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}), Value::Null));
         yield Ok(event(json!({}), json!("tool_calls")));
       }
@@ -264,8 +273,17 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
         yield Ok(event(json!({"type":"response.output_text.delta","item_id":item_id,"output_index":0,"content_index":0,"delta":text})));
         yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[{"type":"output_text","text":output}]}})));
       }
-      ModelStep::ToolCall { name, arguments } => {
-        yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":format!("call_local_fixture_{request_number}"),"name":name,"arguments":arguments.to_string()}})));
+      ModelStep::ToolCall { namespace, name, arguments } => {
+        let mut item = json!({
+          "type": "function_call",
+          "call_id": format!("call_local_fixture_{request_number}"),
+          "name": name,
+          "arguments": arguments.to_string(),
+        });
+        if let Some(namespace) = namespace {
+          item["namespace"] = json!(namespace);
+        }
+        yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":item})));
       }
       ModelStep::Stall => {
         yield Ok(event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[]}})));

@@ -1,7 +1,76 @@
-//! Inspect a single MCP server on an already bound Codex thread.
+//! Inspect an exact thread's MCP state and preflight managed MCP settings.
 use super::*;
 
 impl CodexAdapter {
+  pub(super) fn validate_managed_mcp(&self, servers: &BTreeMap<String, Value>) -> Result<(), InteractionError> {
+    if self.inner.descriptor.ownership != Ownership::Managed {
+      return Err(InteractionError::unsupported(
+        "Managed Codex MCP servers require a locally managed app-server",
+      ));
+    }
+    let verified = Version::parse("0.163.0-alpha.11").expect("valid Codex version");
+    if !self.inner.server_version().is_some_and(|version| version >= verified) {
+      return Err(unsupported_managed_mcp());
+    }
+    if servers
+      .iter()
+      .any(|(name, server)| !managed_mcp_name(name) || !managed_mcp_table(server))
+    {
+      return Err(InteractionError::invalid("Invalid managed Codex MCP configuration"));
+    }
+    Ok(())
+  }
+
+  pub(super) async fn preflight_managed_mcp(
+    &self,
+    cwd: &str,
+    servers: &BTreeMap<String, Value>,
+  ) -> Result<(), InteractionError> {
+    let params = json!(wire::EffectiveConfigReadParams {
+      cwd,
+      include_layers: false,
+    });
+    let response = self
+      .inner
+      .transport
+      .rpc_private(wire::CONFIG_READ, params)
+      .await
+      .map_err(|error| {
+        if error.kind == ErrorKind::Rejected && error.message.starts_with("Codex RPC -32601: ") {
+          return unsupported_managed_mcp();
+        }
+        InteractionError::unavailable("Could not verify Codex MCP configuration for the selected working directory")
+      })?;
+    let native = response["config"]["mcp_servers"]
+      .as_object()
+      .filter(|servers| servers.values().all(Value::is_object))
+      .ok_or_else(|| InteractionError::unavailable("Codex returned an incompatible MCP configuration"))?;
+    if servers.keys().any(|name| native.contains_key(name)) {
+      return Err(InteractionError::invalid(
+        "A managed Codex MCP server name collides with existing native configuration. Remove the conflicting native entry or clear and re-add the managed registration.",
+      ));
+    }
+    self.inner.ensure_open()
+  }
+
+  pub(super) async fn read_managed_mcp_thread_cwd(&self, id: &str) -> Result<PathBuf, InteractionError> {
+    let response = self
+      .inner
+      .transport
+      .rpc_private("thread/read", json!({"threadId":id,"includeTurns":false}))
+      .await
+      .map_err(|_| {
+        InteractionError::unavailable("Could not verify the working directory of the selected Codex thread")
+      })?;
+    let thread = &response["thread"];
+    if thread["id"].as_str() != Some(id) {
+      return Err(InteractionError::unavailable(
+        "Could not verify the working directory of the selected Codex thread",
+      ));
+    }
+    Ok(PathBuf::from(managed_mcp_cwd(thread["cwd"].as_str().map(Path::new))?))
+  }
+
   pub(super) async fn named_mcp_server_status(
     &self,
     target: &SessionTarget,
@@ -29,7 +98,7 @@ impl CodexAdapter {
     let response = self
       .inner
       .transport
-      .rpc(wire::MCP_SERVER_STATUS_LIST, params, false)
+      .rpc_private(wire::MCP_SERVER_STATUS_LIST, params)
       .await;
     self.check_mcp_status_thread(target, thread_id)?;
     let response = response.map_err(|error| {
@@ -67,6 +136,51 @@ impl CodexAdapter {
     }
     Ok(())
   }
+}
+
+pub(super) fn managed_mcp_cwd(path: Option<&Path>) -> Result<&str, InteractionError> {
+  path
+    .filter(|path| path.is_absolute())
+    .and_then(Path::to_str)
+    .filter(|cwd| !cwd.contains('\0'))
+    .ok_or_else(|| InteractionError::invalid("Managed Codex MCP requires a verified absolute working directory"))
+}
+
+fn managed_mcp_name(name: &str) -> bool {
+  name.strip_prefix("tokn_").is_some_and(|raw| {
+    uuid::Uuid::parse_str(raw).is_ok_and(|id| {
+      id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122 && id.simple().to_string() == raw
+    })
+  })
+}
+
+fn managed_mcp_table(server: &Value) -> bool {
+  let Some(table) = server.as_object() else {
+    return false;
+  };
+  let strings = |key| {
+    table
+      .get(key)
+      .and_then(Value::as_array)
+      .is_some_and(|values| values.iter().all(Value::is_string))
+  };
+  let string = |key| {
+    table
+      .get(key)
+      .and_then(Value::as_str)
+      .is_some_and(|value| !value.is_empty())
+  };
+  (table.len() == 3 && string("command") && strings("args") && strings("env_vars"))
+    || (table.len() == 2
+      && string("url")
+      && table
+        .get("env_http_headers")
+        .and_then(Value::as_object)
+        .is_some_and(|headers| headers.values().all(Value::is_string)))
+}
+
+fn unsupported_managed_mcp() -> InteractionError {
+  InteractionError::unsupported("This Codex app-server does not support managed MCP configuration")
 }
 
 fn unsupported_named_status() -> InteractionError {

@@ -311,6 +311,12 @@ profiles. A new runtime supplies the saved override to native thread start and
 cold resume, including the verified legacy rollout path. Existing runtimes
 retain their launch revision. Codex user and project configuration files stay
 under their existing owners.
+SDK protocol 18 saves an ordered managed Codex MCP overlay for native thread
+start and cold resume. The daemon assigns server names, checks the exact
+project's effective native configuration for collisions, and passes private
+profile environment references for stdio and streamable HTTP. Profile reads
+project only aliases and assigned names. Comparisons identify the saved
+revision without opening a thread or returning transport settings.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).
