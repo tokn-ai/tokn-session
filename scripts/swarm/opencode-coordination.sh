@@ -46,14 +46,79 @@ opencode_coordinator_lacks_task() {
   project "$observer" status | jq -e --arg task "$1" 'all(.tasks[]; .id != $task)' >/dev/null
 }
 
+opencode_peer_runtime() {
+  docker exec "${provider_env[@]}" "$1" /fixture/out/tokn-session runtime status "$2" 2>/dev/null
+}
+
+opencode_peer_permission_or_not_sent() {
+  jq -e '.status == "not_sent"' "$4" >/dev/null 2>&1 ||
+    opencode_coordinator_asks "$1" "$2" "$3"
+}
+
+record_opencode_peer_send() {
+  local client=$1 native=$2 record=$3 instance=$4 request=$5 before=$6 before_count=$7 outcome=$8
+  local after hint coordinator receipt send observed model_count
+  after=$(opencode_peer_runtime "$client" "$instance") || after='{}'
+  hint=$(project "$client" coordinator requests 2>/dev/null) || hint='{}'
+  coordinator=$(project "$client" coordinator status 2>/dev/null) || coordinator='{}'
+  receipt=$(project "$client" coordinator send-status "$request" 2>/dev/null) || receipt='{}'
+  send=$(jq -ce 'objects' "$record-send.json" 2>/dev/null) || send='{}'
+  observed=$(jq -ce 'objects' "$record-permission.json" 2>/dev/null) || observed=$hint
+  model_count=$(opencode_model_audit | jq -er '.peer_prompt_arrivals | numbers') || model_count=null
+  printf '%s\n' "$before" "$after" "$hint" "$coordinator" "$receipt" "$send" "$observed" |
+    jq -s --arg native "$native" --arg instance "$instance" --arg outcome "$outcome" \
+    --argjson start "$before_count" --argjson finish "$model_count" '
+    def send_state: select(IN("accepted","pending","not_sent","unknown"));
+    def runtime_state: select(IN("connected","disconnected","recovery_required","closing"));
+    def disconnect_state: if type == "object" then {
+      cause: (.cause | select(IN("event_stream_unavailable","event_stream_ended","event_stream_timed_out",
+        "event_stream_interrupted","invalid_event_stream","activity_read_rejected")) // "unknown"),
+      owned_process: (.owned_process | select(IN("running","exited","unknown")) // null)
+    } else null end;
+    . as [$before, $after, $hint, $coordinator, $receipt, $send, $observed] |
+    ($hint.runtime_recovery | select(.instance_id == $instance) // {}) as $recovery |
+    {
+      outcome: $outcome,
+      send_status: ($send.status | send_state // null),
+      receipt_status: ($receipt.status | send_state // null),
+      before_status: ($before.runtime.status | runtime_state // null),
+      after_status: ($after.runtime.status | runtime_state // null),
+      same_instance: ($after.runtime.instance_id == $instance),
+      same_native_session: ($coordinator.native_session_id == $native),
+      retained_sessions: ($recovery.retained_sessions | numbers // null),
+      disconnect: ((($after.runtime | select(.instance_id == $instance) | .disconnect) // $recovery.disconnect) | disconnect_state),
+      matching_permission_count: ([$observed | select(.instance_id == $instance) | .interactions[]? | select(
+        .kind == "permission" and (.title | test("^swarm_[0-9a-f]{32}_request_peer$")))] | length),
+      model_prompt_delta: (if $finish == null then null else $finish - $start end)
+    }' >"$record-diagnostic.json"
+}
+
 opencode_coordinator_turn() {
   local client=$1 native=$2 phase=$3 suffix=$4 decision=$5 message=$6
-  local send_pid response
+  local send_pid response peer_instance peer_request peer_before peer_model_count
+  local -a send_options=()
   local record="$evidence_dir/opencode-coordinator-$phase"
-  printf '%s\n' "$message" | project "$client" coordinator send >"$record-send.json" &
+  if [[ $phase == request ]]; then
+    peer_instance=$(jq -er .instance_id "$evidence_dir/opencode-coordinator-plan_allow-permission.json")
+    peer_request=$(new_id)
+    peer_before=$(opencode_peer_runtime "$client" "$peer_instance") || peer_before='{}'
+    peer_model_count=$(opencode_model_audit | jq -er '.peer_prompt_arrivals | numbers')
+    send_options=(--request-id "$peer_request")
+  fi
+  printf '%s\n' "$message" | project "$client" coordinator send "${send_options[@]}" >"$record-send.json" &
   send_pid=$!
-  wait_for "the native OpenCode $suffix permission" 140 0.25 \
-    opencode_coordinator_asks "$client" "$suffix" "$record-permission.json"
+  if [[ $phase == request ]]; then
+    if ! wait_for "the native OpenCode $suffix permission" 140 0.25 \
+      opencode_peer_permission_or_not_sent "$client" "$suffix" "$record-permission.json" "$record-send.json" ||
+      jq -e '.status == "not_sent"' "$record-send.json" >/dev/null 2>&1; then
+      record_opencode_peer_send "$client" "$native" "$record" "$peer_instance" "$peer_request" \
+        "$peer_before" "$peer_model_count" "permission_unavailable"
+      fail 'The native OpenCode peer permission was unavailable. The private diagnostic preserves the original send.'
+    fi
+  else
+    wait_for "the native OpenCode $suffix permission" 140 0.25 \
+      opencode_coordinator_asks "$client" "$suffix" "$record-permission.json"
+  fi
   response=$(jq -ce --arg id "$(new_id)" --arg action "^swarm_[0-9a-f]{32}_$suffix\$" --arg decision "$decision" '
     . as $attention | first(.interactions[] | select(.kind == "permission" and (.title | test($action)))) |
     {type:"rpc", request_id:$id, runtime_id:$attention.runtime_id, instance_id:$attention.instance_id,
@@ -79,6 +144,15 @@ opencode_coordinator_turn() {
       opencode_transcript_message "$client" "$native" assistant "OPENCODE_SWARM_RESULT_$phase"
   fi
   jq -e --arg native "$native" '.native_session_id == $native' "$record-after.json" >/dev/null
+  if [[ $phase == request ]]; then
+    record_opencode_peer_send "$client" "$native" "$record" "$peer_instance" "$peer_request" \
+      "$peer_before" "$peer_model_count" "accepted"
+    jq -e '.send_status == "accepted" and .receipt_status == "accepted" and
+      .before_status == "connected" and .after_status == "connected" and
+      .same_instance and .same_native_session and .disconnect == null and
+      .matching_permission_count == 1 and .model_prompt_delta > 0
+    ' "$record-diagnostic.json" >/dev/null
+  fi
 }
 
 opencode_coordinator_worker_receipt() {

@@ -297,7 +297,7 @@ pub(crate) fn spawn(
     }
     if !inner.closed.load(Ordering::Acquire) && !inner.disconnected.swap(true, Ordering::AcqRel) {
       let _ = inner.shutdown.send(true);
-      inner.emit(None, RuntimeEventKind::Disconnected { reason });
+      inner.emit(None, RuntimeEventKind::disconnected(reason));
     }
   })
 }

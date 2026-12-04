@@ -24,6 +24,7 @@ const audit = {
   cancel_turns: 0,
   cancel_disconnected: 0,
   coordinator_recovery_turns: 0,
+  peer_prompt_arrivals: 0,
 };
 let last_missing_question_tool: {
   request_number: number;
@@ -124,6 +125,10 @@ Bun.serve({
       !messages.some((message) => messageText(message).includes("OPENCODE_SWARM_PILOT_PRIVATE_INITIAL"));
     const intake_reply = body.stream && !title_call ? taskIntakeReply(input, reviewer) : undefined;
     const coordinator = coordinatorTool(input);
+    if (body.stream && coordinator?.turn === "request" &&
+      !messages.slice(latest + 1).some((message) => message.role === "tool")) {
+      audit.peer_prompt_arrivals++;
+    }
     const coordinator_call_id = coordinator ? "call_opencode_" + coordinator.turn : undefined;
     const coordinator_name = coordinator && tools.find((name) =>
       new RegExp("^swarm_[0-9a-f]{32}_" + coordinator.name + "$").test(name));

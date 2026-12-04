@@ -15,7 +15,7 @@ opencode_recovery_runtime() {
   local client=$1 instance=$2
   docker exec "${provider_env[@]}" "$client" /fixture/out/tokn-session runtime status "$instance" |
     jq -e '{
-      runtime: (.runtime | {instance_id, runtime_id, status, profile_revision, provider, ownership, session_count}),
+      runtime: (.runtime | {instance_id, runtime_id, status, profile_revision, provider, ownership, session_count, disconnect}),
       sessions: [.sessions[].session_id]
     }'
 }
@@ -105,7 +105,11 @@ opencode_recovery_is_disconnected() {
       .[0].runtime as $before | .[1] |
       .runtime.instance_id == $before.instance_id and .runtime.runtime_id == $before.runtime_id and
       .runtime.profile_revision == $before.profile_revision and .runtime.status == "disconnected" and
-      .runtime.session_count == 0 and .sessions == []
+      .runtime.session_count == 0 and .sessions == [] and
+      (.runtime.disconnect |
+        (.cause == "event_stream_ended" or .cause == "event_stream_interrupted") and
+        (.owned_process as $process | ["running", "exited", "unknown"] | index($process) != null) and
+        ((keys - ["cause", "owned_process"]) | length == 0))
     ' "$prefix-before.json" "$prefix-disconnected.json" >/dev/null
 }
 
@@ -113,12 +117,46 @@ opencode_recovery_has_hint() {
   local client=$1 kind=$2 job=$3 prefix=$4
   opencode_recovery_attention "$client" "$kind" "$job" >"$prefix-hint.json" &&
     jq -es '
-      .[0].runtime as $before | .[1] |
+      .[0].runtime as $before | .[1].runtime.disconnect as $disconnect | .[2] |
       .runtime_id == null and .instance_id == null and .interaction_count == 0 and
       (.runtime_recovery |
         .instance_id == $before.instance_id and .profile_revision == $before.profile_revision and
-        .ownership == $before.ownership and .reason == "disconnected" and .retained_sessions == 1)
-    ' "$prefix-before.json" "$prefix-hint.json" >/dev/null
+        .ownership == $before.ownership and .reason == "disconnected" and .retained_sessions == 1 and
+        .disconnect == $disconnect)
+    ' "$prefix-before.json" "$prefix-disconnected.json" "$prefix-hint.json" >/dev/null
+}
+
+opencode_recovery_verify_privacy() {
+  local kind=$1 job=$2 native=$3 request=$4 prefix=$5 instance runtime cause task
+  local -a views
+  instance=$(jq -er .runtime.instance_id "$prefix-before.json")
+  runtime=$(jq -er .runtime.runtime_id "$prefix-before.json")
+  cause=$(jq -er .runtime.disconnect.cause "$prefix-disconnected.json")
+  if [[ $kind == worker ]]; then
+    project "$reviewer" job "$job" >"$prefix-shared-job.json"
+    task=$(jq -er --arg job "$job" 'select(.id == $job) | .task' "$prefix-shared-job.json")
+    project "$reviewer" task "$task" >"$prefix-shared-task.json"
+    jq -e --arg job "$job" 'any(.jobs[]; .id == $job)' "$prefix-shared-task.json" >/dev/null
+    project "$reviewer" attention >"$prefix-shared-attention.json"
+    views=("$prefix-shared-job.json" "$prefix-shared-task.json" "$prefix-shared-attention.json")
+  else
+    project "$observer" status >"$prefix-shared-status.json"
+    project "$observer" attention >"$prefix-shared-attention.json"
+    if project "$observer" coordinator requests >"$prefix-outsider-requests.json" 2>"$prefix-outsider-requests.log"; then
+      fail 'The witness opened the reviewer’s private coordinator controls.'
+    fi
+    test ! -s "$prefix-outsider-requests.json"
+    grep -Fq 'Start a private coordinator conversation first' "$prefix-outsider-requests.log"
+    views=("$prefix-shared-status.json" "$prefix-shared-attention.json")
+    if grep -Fq -e "$instance" -e "$runtime" -e "$native" -e "$request" -e "$cause" "$prefix-outsider-requests.log"; then
+      fail 'The witness’s private coordinator denial disclosed the reviewer’s runtime details.'
+    fi
+  fi
+  jq -es --arg instance "$instance" --arg runtime "$runtime" --arg native "$native" --arg request "$request" --arg cause "$cause" '
+    all(.[];
+      all(.. | objects; (has("runtime_recovery") or has("disconnect")) | not) and
+      (tostring | (contains($instance) or contains($runtime) or contains($native) or contains($request) or contains($cause)) | not))
+  ' "${views[@]}" >/dev/null
 }
 
 opencode_recovery_not_sent() {
@@ -145,7 +183,7 @@ opencode_recovery_cut() {
   opencode_recovery_runtime "$client" "$old" >"$prefix-before.json"
   jq -e --arg old "$old" --arg native "$native" '
     .runtime.instance_id == $old and .runtime.provider == "open_code" and
-    .runtime.status == "connected" and .runtime.ownership == "managed" and
+    .runtime.status == "connected" and .runtime.ownership == "managed" and .runtime.disconnect == null and
     .runtime.session_count == 1 and .sessions == [$native]
   ' "$prefix-before.json" >/dev/null
   identity=$(opencode_recovery_process "$client" "$kind" "$checkout")
@@ -170,16 +208,16 @@ opencode_recovery_cut() {
   opencode_recovery_not_sent "$prefix-refused.json" "$request"
   wait_for "the private OpenCode $kind view identifies the exact recovery instance" 100 0.15 \
     opencode_recovery_has_hint "$client" "$kind" "$job" "$prefix"
+  jq -e --arg kind "$kind" '
+    {kind:$kind, status:.runtime.status, disconnect:.runtime.disconnect}
+  ' "$prefix-disconnected.json" >"$prefix-classification.json"
   if [[ $kind == worker ]]; then
     project "$client" job "$job" --local | jq -e '
       .live | select(.available == false and (.message | startswith("The RPC runtime disconnected"))) |
       {available, message}
     ' >"$prefix-readiness.json"
-    project "$reviewer" job "$job" >"$prefix-shared-job.json"
-    jq -e --arg instance "$old" --arg request "$request" '
-      tostring | (contains("runtime_recovery") or contains($instance) or contains($request)) | not
-    ' "$prefix-shared-job.json" >/dev/null
   fi
+  opencode_recovery_verify_privacy "$kind" "$job" "$native" "$request" "$prefix"
   opencode_recovery_replay "$client" "$kind" "$job" "$request" "$prompt" "$prefix-before-stop"
   fixture_reply_audit "$client" "$gate/recovery.json" "$prefix-forwarded.json" "$request" not_sent 1
   stop_fixture_reply_relay "$client" "$gate"
@@ -203,13 +241,13 @@ opencode_recovery_verify() {
   ' "$fresh_file" >/dev/null
   opencode_recovery_attention "$client" "$kind" "$job" >"$prefix-restored-attention.json"
   new=$(jq -er --arg old "$old" '
-    .instance_id | select(type == "string" and length > 0 and . != $old)
+    select(.runtime_recovery == null) | .instance_id | select(type == "string" and length > 0 and . != $old)
   ' "$prefix-restored-attention.json")
   opencode_recovery_runtime "$client" "$new" >"$prefix-restored.json"
   jq -es --arg native "$native" '
     .[0].runtime as $before | .[1] |
     .runtime.runtime_id == $before.runtime_id and .runtime.profile_revision == $before.profile_revision and
-    .runtime.status == "connected" and .runtime.session_count == 1 and .sessions == [$native]
+    .runtime.status == "connected" and .runtime.disconnect == null and .runtime.session_count == 1 and .sessions == [$native]
   ' "$prefix-before.json" "$prefix-restored.json" >/dev/null
   opencode_recovery_replay "$client" "$kind" "$job" "$request" "$prompt" "$prefix-after-stop"
   test "$(opencode_recovery_native_count "$client" "$native" user "$prompt")" -eq 1

@@ -685,7 +685,7 @@ impl Inner {
     for (interaction_id, session_id) in ids {
       self.publish_for_session(session_id, RuntimeEventKind::InteractionResolved { interaction_id });
     }
-    self.publish(RuntimeEventKind::Disconnected { reason });
+    self.publish(RuntimeEventKind::disconnected(reason));
   }
 
   pub(super) async fn close_input(&self) {

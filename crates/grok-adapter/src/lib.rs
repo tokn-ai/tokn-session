@@ -259,7 +259,7 @@ impl Inner {
     }
     drop(sessions);
     *self.permissions.lock().unwrap() = Default::default();
-    self.publish(None, RuntimeEventKind::Disconnected { reason: reason.into() });
+    self.publish(None, RuntimeEventKind::disconnected(reason));
   }
   async fn receive(&self, frame: Value) -> Result<(), InteractionError> {
     if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {

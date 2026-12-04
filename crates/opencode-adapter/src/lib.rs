@@ -77,7 +77,7 @@ struct Inner {
   valid_instance: Arc<AtomicBool>,
   stop: watch::Sender<bool>,
   event_task: Mutex<Option<JoinHandle<()>>>,
-  child: Mutex<Option<Child>>,
+  child: Arc<Mutex<Option<Child>>>,
   output_tasks: Mutex<Vec<JoinHandle<()>>>,
   coordinator: Option<CoordinatorRuntime>,
 }
@@ -196,6 +196,7 @@ impl OpenCodeAdapter {
     let (stop, receiver) = watch::channel(false);
     let valid_instance = Arc::new(AtomicBool::new(true));
     let live = Arc::new(live::LiveState::new(descriptor.clone(), events.clone()));
+    let child = Arc::new(Mutex::new(launch.as_mut().and_then(|launch| launch.child.take())));
     let event_task = start_events(
       transport.clone(),
       descriptor.clone(),
@@ -205,6 +206,7 @@ impl OpenCodeAdapter {
       receiver,
       valid_instance.clone(),
       coordinator.as_ref().map(|scope| scope.native_id.clone()),
+      child.clone(),
     );
     Ok(Self {
       inner: Arc::new(Inner {
@@ -220,7 +222,7 @@ impl OpenCodeAdapter {
         valid_instance,
         stop,
         event_task: Mutex::new(Some(event_task)),
-        child: Mutex::new(launch.as_mut().and_then(|launch| launch.child.take())),
+        child,
         output_tasks: Mutex::new(
           launch
             .as_mut()
@@ -968,7 +970,10 @@ fn start_events(
   mut stop: watch::Receiver<bool>,
   valid_instance: Arc<AtomicBool>,
   coordinator_id: Option<String>,
+  child: Arc<Mutex<Option<Child>>>,
 ) -> JoinHandle<()> {
+  use RuntimeDisconnectCause::*;
+
   tokio::spawn(async move {
     let emit = |session_id: Option<String>, kind| live.emit(session_id, kind);
     let mut activity = tokio::time::interval(Duration::from_millis(250));
@@ -979,7 +984,7 @@ fn start_events(
         break;
       }
       let connection = tokio::select! { _ = stop.changed() => break, result = transport.events() => result };
-      let result: Result<(), String> = match connection {
+      let (cause, reason) = match connection {
         Ok(mut response) => {
           delay = Duration::from_millis(250);
           let mut decoder = wire::SseDecoder::new(1024 * 1024);
@@ -1013,7 +1018,7 @@ fn start_events(
                   Err(error) if error.kind == ErrorKind::Unavailable => {
                     activity.reset_after(Duration::from_secs(1));
                   }
-                  Err(_) => break Err("OpenCode passive activity state became unavailable".into()),
+                  Err(_) => break (ActivityReadRejected, "OpenCode passive activity state became unavailable".into()),
                 }
                 continue;
               },
@@ -1022,11 +1027,14 @@ fn start_events(
             let (payloads, ended) = match chunk {
               Ok(Some(chunk)) => (decoder.push(&chunk), false),
               Ok(None) => (decoder.finish(), true),
-              Err(_) => break Err("OpenCode event stream disconnected".to_owned()),
+              Err(error) if error.is_timeout() => {
+                break (EventStreamTimedOut, "OpenCode event stream timed out".into());
+              }
+              Err(_) => break (EventStreamInterrupted, "OpenCode event stream disconnected".into()),
             };
             let payloads = match payloads {
               Ok(payloads) => payloads,
-              Err(error) => break Err(error.to_string()),
+              Err(error) => break (InvalidEventStream, error.to_string()),
             };
             for payload in payloads {
               let value: Value = match serde_json::from_str(&payload) {
@@ -1075,25 +1083,35 @@ fn start_events(
               emit(session_id, RuntimeEventKind::Native(value));
             }
             if ended {
-              break Err("OpenCode event stream ended".to_owned());
+              break (EventStreamEnded, "OpenCode event stream ended".into());
             }
           }
         }
-        Err(error) => Err(error.message),
+        Err(error) => (EventStreamUnavailable, error.message),
       };
-      if let Err(reason) = result {
-        if descriptor.ownership == Ownership::Attached {
-          valid_instance.store(false, Ordering::Release);
+      let attached = descriptor.ownership == Ownership::Attached;
+      if attached {
+        valid_instance.store(false, Ordering::Release);
+      }
+      let owned_process = (!attached).then(|| {
+        let Ok(mut child) = child.try_lock() else {
+          return RuntimeProcessState::Unknown;
+        };
+        match child.as_mut().map(Child::try_wait) {
+          Some(Ok(Some(_))) => RuntimeProcessState::Exited,
+          Some(Ok(None)) => RuntimeProcessState::Running,
+          _ => RuntimeProcessState::Unknown,
         }
-        emit(
-          None,
-          RuntimeEventKind::Disconnected {
-            reason: format!("{reason}; refresh state and pending interactions after reconnect"),
-          },
-        );
-        if descriptor.ownership == Ownership::Attached {
-          break;
-        }
+      });
+      emit(
+        None,
+        RuntimeEventKind::Disconnected {
+          reason: format!("{reason}; refresh state and pending interactions after reconnect"),
+          detail: Some(RuntimeDisconnect { cause, owned_process }),
+        },
+      );
+      if attached {
+        break;
       }
       tokio::select! { _ = stop.changed() => break, _ = tokio::time::sleep(delay) => {} }
       delay = delay.saturating_mul(2).min(Duration::from_secs(5));

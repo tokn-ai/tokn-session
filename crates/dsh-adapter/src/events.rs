@@ -256,7 +256,7 @@ pub(crate) fn spawn(
       // Both downlinks belong to one attachment. Once either loses continuity,
       // stop its peer so stale state can no longer arrive from a partial stream.
       let _ = inner.shutdown.send(true);
-      inner.emit(None, RuntimeEventKind::Disconnected { reason });
+      inner.emit(None, RuntimeEventKind::disconnected(reason));
     }
   })
 }

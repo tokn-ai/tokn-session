@@ -79,7 +79,7 @@ pub(super) async fn run_prompt(
       }
       event = events.recv() => {
         let event = event.map_err(|_| format!("{label} ACP event stream disconnected or lost updates"))?;
-        if let RuntimeEventKind::Disconnected { reason } = &event.kind {
+        if let RuntimeEventKind::Disconnected { reason, .. } = &event.kind {
           return Err(format!("{label} ACP disconnected: {reason}"));
         }
         if event.session_id != target.session_id {

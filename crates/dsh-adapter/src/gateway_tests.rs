@@ -424,7 +424,7 @@ async fn timed_question_expiry_sends_native_timeout_once_and_retires_without_dis
     loop {
       match events.recv().await.unwrap().kind {
         RuntimeEventKind::State(_) => break,
-        RuntimeEventKind::Disconnected { reason } => panic!("business stream invalidated Gateway: {reason}"),
+        RuntimeEventKind::Disconnected { reason, .. } => panic!("business stream invalidated Gateway: {reason}"),
         _ => {}
       }
     }

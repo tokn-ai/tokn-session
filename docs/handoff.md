@@ -260,10 +260,15 @@ sending again. `send-status` lists private request metadata or checks a single
 request without the message text. A missing native receipt stays unconfirmed.
 The private native watch now reports a disconnected runtime's exact retained
 instance and session lease count. Readiness asks the operator to inspect the
-instance on its host. After an explicit stop or detach, a fresh send can
+instance on its host. For OpenCode, private runtime status and recovery also
+retain the first disconnect category and the owned process state observed
+at that point. Shared task and hosted runtime views omit these diagnostics.
+After an explicit stop or detach, a fresh send can
 resume the same native session. `SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1`
 exercises that sequence with a worker and a scoped coordinator while keeping
-the original pre-admission receipt settled.
+the original pre-admission receipt settled. The ordinary OpenCode peer
+fixture records receipt status, same-instance and same-session checks, and
+model arrival counts without retaining identities in the diagnostic summary.
 Local managed jobs can also link a GitHub PR to the verified checkout and read
 its diff and CI evidence by exact commit.
 

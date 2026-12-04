@@ -968,7 +968,7 @@ async fn duplicate_server_requests_preserve_pending_identity_and_conflicting_reu
       .await
       .unwrap()
       .unwrap();
-    if let RuntimeEventKind::Disconnected { reason } = event.kind {
+    if let RuntimeEventKind::Disconnected { reason, .. } = event.kind {
       assert!(reason.contains("reused"));
       break;
     }

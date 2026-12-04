@@ -200,6 +200,8 @@ pub struct RuntimeInfo {
   pub capabilities: Capabilities,
   pub session_count: usize,
   pub last_error: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub disconnect: Option<RuntimeDisconnect>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct RuntimeInventory {
@@ -221,6 +223,8 @@ pub struct RuntimeRecovery {
   pub ownership: Ownership,
   pub reason: RuntimeRecoveryReason,
   pub retained_sessions: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub disconnect: Option<RuntimeDisconnect>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -679,19 +683,27 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           return;
         };
         match event {
+          Ok(event) if event.runtime_id != runtime || event.instance_id != instance => continue,
           Ok(RuntimeEvent {
             kind: RuntimeEventKind::Native(_),
             ..
           }) => continue,
           Ok(RuntimeEvent {
-            kind: RuntimeEventKind::Disconnected { .. },
+            kind: RuntimeEventKind::Disconnected { detail, .. },
             ..
           }) => {
+            if matches!(record.info.status.as_str(), "disconnected" | "closing") {
+              continue;
+            }
             record.info.status = "disconnected".into();
             record.info.last_error = Some("RPC connection ended; close this instance before reconnecting".into());
+            record.info.disconnect = detail;
             state.bindings.retain(|_, binding| binding.target.runtime_id != runtime);
           }
           Err(broadcast::error::RecvError::Lagged(_)) => {
+            if record.info.status != "connected" {
+              continue;
+            }
             record.info.status = "recovery_required".into();
             state.bindings.retain(|_, binding| binding.target.runtime_id != runtime);
           }
@@ -892,6 +904,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       profile_revision: info.profile_revision,
       ownership: info.ownership,
       reason,
+      disconnect: info.disconnect,
       retained_sessions: state
         .binding_owners
         .values()
@@ -1161,6 +1174,7 @@ fn runtime_info(
     capabilities: descriptor.capabilities,
     session_count: 0,
     last_error,
+    disconnect: None,
   }
 }
 fn validate_uuid(id: &str) -> Result<(), String> {
