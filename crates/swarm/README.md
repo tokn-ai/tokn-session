@@ -855,6 +855,21 @@ tied to the GitHub account used for the request. Swarm appends an HTML comment
 with the request ID to the GitHub review body. The note and comment together
 must fit the 64 KiB review body limit.
 
+To share a confirmed approval or change request with teammates, use the
+original project profile, state directory, and GitHub account.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river share-review-decision "$job_id" \
+  --request-id "$review_request_id"
+```
+
+Swarm shows who reported the decision, which decision they reported, and the
+exact epoch and commit pair it covered. `project task` shows reports for the
+current revision. `project review-history` shows reports for retained
+revisions, and `project timeline` records each publication once. The review
+note and private request ID stay on the reviewer client and GitHub. GitHub
+still governs current approvals and merge eligibility.
+
 Request the merge against the exact passing revision you inspected.
 
 ```sh

@@ -27,7 +27,7 @@ use super::prepare_cli::{self, PrepareArgs};
 use super::publisher;
 use super::review_history::ReviewHistoryJobs;
 use super::review_job::{Detail, FeedbackReceiptDelivery, FeedbackRequest, Reconciled, ReviewJobs};
-use super::reviews::{FeedbackDelivery, ReviewRevision, ReviewSummary, SharedReviewLink};
+use super::reviews::{FeedbackDelivery, ReportedReviewDecision, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
 use super::transport::{Client, retryable_project_read, serve};
 use super::worker_answers::WorkerAnswers;
@@ -303,6 +303,12 @@ enum ProjectCommand {
   },
   /// Inspect a private GitHub review receipt, or list this profile's saved reviews for the job.
   ReviewActionStatus { job: Uuid, request_id: Option<Uuid> },
+  /// Share your confirmed approval or change request for its exact review revision.
+  ShareReviewDecision {
+    job: Uuid,
+    #[arg(long)]
+    request_id: Uuid,
+  },
   /// Request a squash or verify the result of an earlier merge against the selected base and head.
   Merge {
     job: Uuid,
@@ -736,6 +742,9 @@ impl ProjectArgs {
           }
           display_review_history_link(&history.link)?;
           display_review_revision(&history.revision, history.current_epoch)?;
+          for report in &history.reported_decisions {
+            display_review_decision(report)?;
+          }
           if let Some(discussion) = &history.discussion {
             discussion.display_comparison_notice()?;
           }
@@ -757,6 +766,13 @@ impl ProjectArgs {
         }
         for revision in &history.revisions {
           display_review_revision(revision, history.current_epoch)?;
+          for report in history
+            .reported_decisions
+            .iter()
+            .filter(|report| report.epoch == revision.epoch)
+          {
+            display_review_decision(report)?;
+          }
         }
         return Ok(());
       }
@@ -943,6 +959,16 @@ impl ProjectArgs {
         return reviews
           .action_status(&local_state_dir(state_dir)?, job, request_id, json)
           .await;
+      }
+      ProjectCommand::ShareReviewDecision { job, request_id } => {
+        let report = reviews
+          .share_decision(&local_state_dir(state_dir)?, job, request_id)
+          .await?;
+        return if json {
+          print_json(&report)
+        } else {
+          display_review_decision(&report)
+        };
       }
       ProjectCommand::Merge {
         job,
@@ -1226,7 +1252,21 @@ pub(super) fn display_review_summary(review: &ReviewSummary) -> Result<()> {
       .evidence
       .as_ref()
       .and_then(|evidence| evidence.failure_diagnostics.as_ref()),
-  )
+  )?;
+  for report in &review.reported_decisions {
+    display_review_decision(report)?;
+  }
+  Ok(())
+}
+
+fn display_review_decision(report: &ReportedReviewDecision) -> Result<()> {
+  print_line(format_args!(
+    "  {} reported {} for epoch {}  HEAD {}",
+    crate::terminal_text(&report.reported_by_name),
+    report.decision.label(),
+    report.epoch,
+    report.head_sha,
+  ))
 }
 
 pub(super) fn display_failure_diagnostics(diagnostics: Option<&super::reviews::FailureDiagnostics>) -> Result<()> {
@@ -1655,5 +1695,10 @@ mod tests {
       project_command(&["review-action-status", JOB, REQUEST]).unwrap(),
       ProjectCommand::ReviewActionStatus { request_id: Some(id), .. } if id == request
     ));
+    assert!(matches!(
+      project_command(&["share-review-decision", JOB, "--request-id", REQUEST]).unwrap(),
+      ProjectCommand::ShareReviewDecision { request_id: id, .. } if id == request
+    ));
+    assert!(project_command(&["share-review-decision", JOB]).is_err());
   }
 }

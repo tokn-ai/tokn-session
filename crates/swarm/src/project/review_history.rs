@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::forge::{GitHub, Repository, ReviewAuth};
 
-use super::reviews::{ReviewHistory, ReviewRevision, SharedReviewLink};
+use super::reviews::{ReportedReviewDecision, ReviewHistory, ReviewRevision, SharedReviewLink};
 use super::transport::Client;
 use super::{Command, Credential, Reply};
 
@@ -37,6 +37,8 @@ pub(super) struct HistoricalReview {
   pub(super) link: SharedReviewLink,
   pub(super) current_epoch: u64,
   pub(super) revision: ReviewRevision,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub(super) reported_decisions: Vec<ReportedReviewDecision>,
   pub(super) diff: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub(super) discussion: Option<Discussion>,
@@ -164,10 +166,16 @@ fn detail(
   diff: Option<String>,
   discussion: Option<Discussion>,
 ) -> HistoricalReview {
+  let reported_decisions = history
+    .reported_decisions
+    .into_iter()
+    .filter(|report| report.epoch == revision.epoch)
+    .collect();
   HistoricalReview {
     link: history.link,
     current_epoch: history.current_epoch,
     revision,
+    reported_decisions,
     diff,
     discussion,
   }

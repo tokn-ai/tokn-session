@@ -7,10 +7,12 @@ use crate::forge::validate_repository;
 use super::{Access, ProjectError, ProjectResult, State, invalid};
 
 mod ci;
+mod decisions;
 pub(crate) use ci::FailureDiagnostics;
 pub(super) use ci::sample as sample_checks;
 #[cfg(test)]
 pub(crate) use ci::{CiFailure, CiFailureConclusion, CiFailureSource};
+pub(crate) use decisions::{ReportedReviewDecision, ReviewDecision, ReviewDecisionInput};
 
 const MAX_FEEDBACK_BYTES: usize = 1024;
 const MAX_REVIEW_FEEDBACK: usize = 32;
@@ -69,6 +71,8 @@ pub(super) struct ReviewHistory {
   pub(super) link: SharedReviewLink,
   pub(super) current_epoch: u64,
   pub(super) revisions: Vec<ReviewRevision>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub(super) reported_decisions: Vec<ReportedReviewDecision>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -89,6 +93,8 @@ pub(crate) struct ReviewSummary {
   pub(crate) pending_feedback: usize,
   #[serde(default, skip_serializing_if = "is_zero")]
   pub(crate) feedback_needs_confirmation: usize,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub(crate) reported_decisions: Vec<ReportedReviewDecision>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -146,6 +152,8 @@ pub(super) struct StoredReview {
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   prior_revisions: Vec<ReviewRevision>,
   feedback: Vec<StoredFeedback>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  reported_decisions: Vec<ReportedReviewDecision>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -192,6 +200,7 @@ impl State {
       evidence: None,
       prior_revisions: Vec::new(),
       feedback: Vec::new(),
+      reported_decisions: Vec::new(),
     };
     let view = review.view();
     self.reviews.insert(job, review);
@@ -207,17 +216,40 @@ impl State {
     Ok(self.reviews.get(&job).map(StoredReview::history))
   }
 
-  pub(super) fn compact_review_history(&mut self, mut excess: u64) -> Result<bool, String> {
+  pub(super) fn compact_review_history(
+    &mut self,
+    mut excess: u64,
+    retained_review: Option<(Uuid, u64)>,
+  ) -> Result<bool, String> {
     let mut changed = false;
-    while let Some(dropped) = self
+    while let Some((review, dropped)) = self
       .reviews
       .iter_mut()
+      // Keep the reported epoch available in the same transaction that acknowledges its report.
+      .filter(|(job, review)| {
+        review
+          .prior_revisions
+          .last()
+          .is_some_and(|revision| retained_review != Some((**job, revision.epoch)))
+      })
       .max_by_key(|(job, review)| (review.prior_revisions.len(), std::cmp::Reverse(**job)))
-      .and_then(|(_, review)| review.prior_revisions.pop())
+      .and_then(|(_, review)| {
+        let dropped = review.prior_revisions.pop()?;
+        Some((review, dropped))
+      })
     {
       changed = true;
       let bytes = serde_json::to_vec(&dropped).map_err(|error| error.to_string())?;
       excess = excess.saturating_sub(bytes.len() as u64);
+      for report in review
+        .reported_decisions
+        .iter()
+        .filter(|report| report.epoch == dropped.epoch)
+      {
+        let bytes = serde_json::to_vec(report).map_err(|error| error.to_string())?;
+        excess = excess.saturating_sub(bytes.len() as u64);
+      }
+      review.reported_decisions.retain(|report| report.epoch != dropped.epoch);
       if excess == 0 {
         break;
       }
@@ -256,7 +288,10 @@ impl State {
             evidence: previous,
           },
         );
-        review.prior_revisions.truncate(MAX_PRIOR_REVIEW_EPOCHS);
+        while review.prior_revisions.len() > MAX_PRIOR_REVIEW_EPOCHS {
+          let dropped = review.prior_revisions.pop().expect("retained review history");
+          review.reported_decisions.retain(|report| report.epoch != dropped.epoch);
+        }
       }
       review.epoch += 1;
     }
@@ -493,6 +528,12 @@ impl StoredReview {
         .iter()
         .filter(|item| matches!(item.view.delivery, FeedbackDelivery::Uncertain { .. }))
         .count(),
+      reported_decisions: self
+        .reported_decisions
+        .iter()
+        .filter(|report| report.epoch == self.epoch)
+        .cloned()
+        .collect(),
     }
   }
 
@@ -518,6 +559,7 @@ impl StoredReview {
         .into_iter()
         .chain(self.prior_revisions.iter().cloned())
         .collect(),
+      reported_decisions: self.reported_decisions.clone(),
     }
   }
 
@@ -665,6 +707,101 @@ mod tests {
       note: "Verify the reused review receipt.".into(),
       route_to_worker: false,
     }
+  }
+
+  #[test]
+  fn reported_decisions_remain_with_their_exact_epoch_and_leave_review_revisions_usable() -> Result<()> {
+    let (mut state, job, owner) = project()?;
+    state.link_review(job, owner, link()).unwrap();
+    let verified = evidence();
+    let first = state.publish_review(job, 1, verified.clone()).unwrap();
+    let input = ReviewDecisionInput {
+      id: Uuid::new_v4(),
+      epoch: first.epoch,
+      base_sha: verified.base_sha.clone(),
+      head_sha: verified.head_sha.clone(),
+      decision: ReviewDecision::ChangesRequested,
+    };
+    let before = state.revision;
+    let board = state.board_revision();
+    let report = state
+      .report_review_decision(job, owner, "owner".into(), input.clone())
+      .unwrap();
+    assert_eq!(state.revision, before + 1);
+    assert_eq!(state.board_revision(), board);
+    assert_eq!(
+      state.reviews[&job].summary(job).reported_decisions,
+      vec![report.clone()]
+    );
+    assert_eq!(
+      state
+        .report_review_decision(job, owner, "owner".into(), input.clone())
+        .unwrap(),
+      report
+    );
+    assert!(
+      state
+        .report_review_decision(job, Uuid::new_v4(), "other".into(), input.clone())
+        .is_err()
+    );
+    assert!(
+      state
+        .report_review_decision(
+          job,
+          owner,
+          "owner".into(),
+          ReviewDecisionInput {
+            decision: ReviewDecision::Approved,
+            ..input.clone()
+          }
+        )
+        .is_err()
+    );
+    assert_eq!(state.revision, before + 1);
+
+    let second = state
+      .publish_review(
+        job,
+        first.revision,
+        ReviewEvidence {
+          head_sha: "d".repeat(40),
+          ..verified.clone()
+        },
+      )
+      .unwrap();
+    let third = state.publish_review(job, second.revision, verified).unwrap();
+    assert!(state.reviews[&job].summary(job).reported_decisions.is_empty());
+    assert!(
+      state
+        .report_review_decision(
+          job,
+          owner,
+          "owner".into(),
+          ReviewDecisionInput {
+            id: Uuid::new_v4(),
+            epoch: second.epoch,
+            ..input.clone()
+          }
+        )
+        .is_err()
+    );
+    assert_eq!(
+      state.review_history(job).unwrap().unwrap().reported_decisions,
+      vec![report]
+    );
+
+    assert!(!state.compact_review_history(1, Some((job, first.epoch))).unwrap());
+    assert!(state.compact_review_history(1, Some((job, third.epoch))).unwrap());
+    assert!(
+      state
+        .review_history(job)
+        .unwrap()
+        .unwrap()
+        .reported_decisions
+        .is_empty()
+    );
+    assert!(state.report_review_decision(job, owner, "owner".into(), input).is_err());
+    Ok(())
   }
 
   #[test]

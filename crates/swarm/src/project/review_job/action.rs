@@ -15,7 +15,11 @@ use crate::forge::{
 };
 use crate::{print_json, print_line};
 
-use super::super::transport::retryable_project_read;
+use super::super::{
+  Command, Credential, Reply,
+  reviews::{ReportedReviewDecision, ReviewDecision, ReviewDecisionInput},
+  transport::retryable_project_read,
+};
 use super::{ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, selected, verify_selected};
 
 const VERSION: u32 = 1;
@@ -144,6 +148,48 @@ impl Intent {
     );
     let reviews = auth.reviews(&repository, link.number).await?;
     self.match_readback(reviews)
+  }
+
+  fn shared_decision(&self) -> Result<ReviewDecision> {
+    match self.event {
+      ReviewEvent::Approve => Ok(ReviewDecision::Approved),
+      ReviewEvent::RequestChanges => Ok(ReviewDecision::ChangesRequested),
+      ReviewEvent::Comment => anyhow::bail!("Only a submitted approval or request for changes can be shared"),
+    }
+  }
+
+  async fn confirm_decision_submission(
+    &mut self,
+    store: &Store,
+    author: u64,
+    readback: impl AsyncFnOnce(&Intent) -> Result<Option<Review>>,
+  ) -> Result<()> {
+    self.verify_author(author)?;
+    match self.phase {
+      Phase::Submitted { review_id } if review_id > 0 => Ok(()),
+      Phase::Submitted { .. } => anyhow::bail!("The saved GitHub review submission is invalid"),
+      Phase::NotSent => anyhow::bail!("The original GitHub review was not sent"),
+      Phase::Unknown => {
+        let review = readback(self)
+          .await?
+          .context("GitHub has no confirmed match for the original review request")?;
+        ensure!(
+          self.matches(&review),
+          "GitHub did not confirm the original review submission"
+        );
+        store.set_phase(self, Phase::Submitted { review_id: review.id })
+      }
+    }
+  }
+
+  fn decision_report(&self, credential: &Credential, decision: ReviewDecision) -> ReviewDecisionInput {
+    ReviewDecisionInput {
+      id: decision_report_id(credential, self.job, self.request_id),
+      epoch: self.epoch,
+      base_sha: self.base_sha.clone(),
+      head_sha: self.head_sha.clone(),
+      decision,
+    }
   }
 }
 
@@ -287,6 +333,63 @@ impl ReviewJobs<'_> {
     }
   }
 
+  pub(in crate::project) async fn share_decision(
+    &self,
+    root: &Path,
+    job: Uuid,
+    request_id: Uuid,
+  ) -> Result<ReportedReviewDecision> {
+    ensure!(!request_id.is_nil(), "A review request ID cannot be nil");
+    let store = self.review_action_store(root)?;
+    let input = {
+      store.find(job, request_id)?;
+      let _operation = store.lock(request_id)?;
+      let mut record = store.find(job, request_id)?;
+      let decision = record.shared_decision()?;
+      ensure!(
+        record.phase != Phase::NotSent,
+        "The original GitHub review was not sent"
+      );
+      let view = self.current(job).await?;
+      ensure!(
+        view.link == record.link,
+        "The saved review belongs to a different linked pull request"
+      );
+      let auth = ReviewAuth::connect().await?;
+      record
+        .confirm_decision_submission(&store, auth.author_id(), async |record| record.readback(&auth).await)
+        .await?;
+      record.decision_report(self.credential, decision)
+    };
+
+    // The original epoch is still meaningful after the live PR moves. The host checks it when it records the report.
+    let reply = self
+      .client
+      .command(
+        Some(self.credential),
+        Command::ReportReviewDecision {
+          job,
+          input: input.clone(),
+        },
+      )
+      .await;
+    let reply = match reply {
+      Err(error) if retryable_project_read(&error) => {
+        return Err(error)
+          .context("The GitHub submission is confirmed. Retry share-review-decision to check its project report");
+      }
+      result => result?,
+    };
+    let Reply::ReportedReviewDecision(report) = reply else {
+      anyhow::bail!("Unexpected review decision response from the Swarm project host");
+    };
+    ensure!(
+      matches_decision_report(&report, self.credential.member_id, job, &input),
+      "The project host returned a different review decision report"
+    );
+    Ok(report)
+  }
+
   async fn read_existing_review(&self, job: Uuid) -> Result<Option<ProjectReview>> {
     match self.linked(job).await {
       Err(error) if retryable_project_read(&error) => Ok(None),
@@ -301,6 +404,31 @@ impl ReviewJobs<'_> {
         .join(self.credential.member_id.to_string()),
     })
   }
+}
+
+fn decision_report_id(credential: &Credential, job: Uuid, request: Uuid) -> Uuid {
+  let mut key = blake3::Hasher::new_derive_key("tokn swarm public review decision alias v1");
+  key.update(credential.digest().as_bytes());
+  key.update(job.as_bytes());
+  key.update(request.as_bytes());
+  let mut id = [0; 16];
+  id.copy_from_slice(&key.finalize().as_bytes()[..16]);
+  uuid::Builder::from_custom_bytes(id).into_uuid()
+}
+
+fn matches_decision_report(
+  report: &ReportedReviewDecision,
+  reporter: Uuid,
+  job: Uuid,
+  input: &ReviewDecisionInput,
+) -> bool {
+  report.id == input.id
+    && report.job == job
+    && report.reported_by == reporter
+    && report.epoch == input.epoch
+    && report.base_sha == input.base_sha
+    && report.head_sha == input.head_sha
+    && report.decision == input.decision
 }
 
 fn print_action(summary: &Summary<'_>) -> Result<()> {
@@ -556,5 +684,126 @@ mod tests {
     assert_eq!(summary["historical"], true);
     assert!(summary.get("author").is_none());
     assert!(summary.get("body_digest").is_none());
+  }
+
+  #[tokio::test]
+  async fn decision_reports_require_the_original_account_and_confirm_a_lost_review_before_sharing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store {
+      directory: directory.path().into(),
+    };
+    let (mut record, _) = intent();
+    assert!(record.shared_decision().is_err());
+    record.event = ReviewEvent::RequestChanges;
+    assert_eq!(record.shared_decision()?, ReviewDecision::ChangesRequested);
+    record.event = ReviewEvent::Approve;
+    assert_eq!(record.shared_decision()?, ReviewDecision::Approved);
+    let body = marked_body(record.request_id, record.event, Some(BODY))?;
+    record.body_digest = body_digest(&body);
+    store.save(None, &record)?;
+    let exact = || review(5, HEAD, "APPROVED", 102, &body);
+
+    assert!(
+      record
+        .confirm_decision_submission(&store, 103, async |_| panic!(
+          "a different account must not look up the review"
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+      record
+        .confirm_decision_submission(&store, 102, async |_| Ok(None))
+        .await
+        .is_err()
+    );
+    assert!(
+      record
+        .confirm_decision_submission(&store, 102, async |original| {
+          original.match_readback(vec![exact(), review(6, HEAD, "APPROVED", 102, &body)])
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(store.find(record.job, record.request_id)?.phase, Phase::Unknown);
+
+    record
+      .confirm_decision_submission(&store, 102, async |original| original.match_readback(vec![exact()]))
+      .await?;
+    let mut saved = store.find(record.job, record.request_id)?;
+    assert_eq!(saved.phase, Phase::Submitted { review_id: 5 });
+    saved
+      .confirm_decision_submission(&store, 102, async |_| {
+        panic!("a saved submission does not need another review lookup")
+      })
+      .await?;
+    saved.phase = Phase::NotSent;
+    assert!(
+      saved
+        .confirm_decision_submission(&store, 102, async |_| panic!("a not-sent review must not be looked up"))
+        .await
+        .is_err()
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn report_identity_is_scoped_and_its_payload_contains_only_the_exact_public_pin() -> Result<()> {
+    let (mut record, _) = intent();
+    record.event = ReviewEvent::Approve;
+    record.phase = Phase::Submitted { review_id: 5 };
+    let credential = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    let other = Credential::generate(credential.project_id, Uuid::new_v4());
+    let decision = record.shared_decision()?;
+    let input = record.decision_report(&credential, decision);
+    assert_eq!(record.decision_report(&credential, decision).id, input.id);
+    assert_ne!(record.decision_report(&other, decision).id, input.id);
+    assert_ne!(
+      decision_report_id(&credential, Uuid::new_v4(), record.request_id),
+      input.id
+    );
+    assert_ne!(input.id, record.request_id);
+
+    let public = serde_json::to_value(&input)?;
+    assert_eq!(
+      public,
+      json!({
+        "id": input.id,
+        "epoch": record.epoch,
+        "base_sha": BASE,
+        "head_sha": HEAD,
+        "decision": "approved",
+      })
+    );
+    let mut confirmed = ReportedReviewDecision {
+      id: input.id,
+      job: record.job,
+      reported_by: credential.member_id,
+      reported_by_name: "fixture-reviewer".into(),
+      epoch: input.epoch,
+      base_sha: input.base_sha.clone(),
+      head_sha: input.head_sha.clone(),
+      decision,
+    };
+    assert!(matches_decision_report(
+      &confirmed,
+      credential.member_id,
+      record.job,
+      &input
+    ));
+    assert!(!matches_decision_report(
+      &confirmed,
+      other.member_id,
+      record.job,
+      &input
+    ));
+    confirmed.epoch += 1;
+    assert!(!matches_decision_report(
+      &confirmed,
+      credential.member_id,
+      record.job,
+      &input
+    ));
+    Ok(())
   }
 }
