@@ -3,6 +3,8 @@ use uuid::Uuid;
 
 use super::{ProjectError, ProjectResult, SharedTarget, State, invalid, unix_time, unknown_task, validate_slug};
 
+const MAX_PUBLICATION_HISTORY: usize = 1024;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PreparedWorktree {
@@ -84,8 +86,19 @@ impl State {
         "The worktree preparation changed. Read the current task before publishing again".into(),
       ));
     }
+    if self.prepared_worktree_publications.contains(&publication_id) {
+      return Err(ProjectError::Conflict(
+        "This worktree publication was already used and is no longer current for this task".into(),
+      ));
+    }
+    if self.prepared_worktree_publications.len() >= MAX_PUBLICATION_HISTORY {
+      return Err(ProjectError::Conflict(
+        "Project reached its worktree publication history limit".into(),
+      ));
+    }
     let verified_at = unix_time()?;
     self.advance_activity();
+    self.prepared_worktree_publications.insert(publication_id);
     let prepared = PreparedWorktree {
       task: task.clone(),
       owner,
@@ -336,10 +349,27 @@ mod tests {
     assert_ne!(second.publication_id, first.publication_id);
     assert_eq!(second.target, first.target);
     assert_eq!(second.revision, after_edit.revision + 1);
+    fixture.store = Store::new(fixture.store.path.clone());
     assert!(matches!(
       fixture.as_runner(publish_initial(target())),
       Err(ProjectError::Conflict(_))
     ));
+    let refreshed_old = publish(
+      "review",
+      first_id,
+      after_edit.board_revision,
+      Some(second.revision),
+      target(),
+    );
+    assert!(matches!(
+      fixture.as_runner(refreshed_old),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert!(matches!(
+      fixture.as_lead(publish("other", first_id, after_edit.board_revision, None, target())),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert_eq!(fixture.snapshot().revision, second.revision);
     assert_eq!(fixture.snapshot().prepared_worktrees, [second]);
     Ok(())
   }

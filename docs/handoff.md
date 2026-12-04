@@ -32,7 +32,8 @@ assignees can preview and confirm a new linked Git worktree at a chosen local
 base commit. Preparation returns a private receipt. `project
 share-prepared-worktree TASK --request-id RECEIPT` rechecks the original clean
 checkout, then shares its assignee, repository, branch and exact base in
-`project task TASK`. Readiness reflects the last verification. Handoff,
+`project task TASK`. Readiness reflects the last verification. Replaying a
+receipt preserves its publication and cannot replace a newer one. Handoff,
 completion and membership revocation clear it. Pass `--prepared RECEIPT` to
 both the dispatch preview and confirmation to link the resulting job to that
 publication. The private checkout and receipt stay with the runner. The

@@ -81,9 +81,6 @@ impl Target {
       repository == self.repository && Some(fingerprint) == self.remote_fingerprint,
       "The selected Git remote changed since worktree preparation"
     );
-    if let Some(repository) = &self.repository {
-      super::publication::discover(worktree, remote, repository)?;
-    }
     Ok(())
   }
 

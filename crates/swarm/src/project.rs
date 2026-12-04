@@ -352,6 +352,8 @@ struct State {
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   prepared_worktrees: BTreeMap<String, StoredPreparation>,
   #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  prepared_worktree_publications: BTreeSet<Uuid>,
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
   stale_job_reports: BTreeSet<Uuid>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   reviews: BTreeMap<Uuid, StoredReview>,
@@ -419,6 +421,7 @@ impl Store {
         tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
         jobs: BTreeMap::new(),
         prepared_worktrees: BTreeMap::new(),
+        prepared_worktree_publications: BTreeSet::new(),
         stale_job_reports: BTreeSet::new(),
         reviews: BTreeMap::new(),
         peer_exchange: PeerExchange::default(),

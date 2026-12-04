@@ -25,6 +25,8 @@ async fn pending_git_creation_and_completed_receipt_recover_without_the_host() -
     &source,
     &["remote", "add", "origin", "https://github.com/example/fixture.git"],
   )?;
+  let fork = "https://github.com/example-fork/fixture.git";
+  git(&source, &["remote", "set-url", "--push", "origin", fork])?;
   git(
     &source,
     &[
@@ -127,7 +129,7 @@ async fn pending_git_creation_and_completed_receipt_recover_without_the_host() -
     ],
   )?;
   assert!(verified_target(&state, &credential, "fixture", request_id).is_err());
-  git(&source, &["config", "--unset", "remote.origin.pushurl"])?;
+  git(&source, &["remote", "set-url", "--push", "origin", fork])?;
   git(&source, &["update-ref", "-d", "refs/heads/dev"])?;
   assert!(verified_target(&state, &credential, "fixture", request_id).is_err());
   git(&source, &["update-ref", "refs/heads/dev", &first.target.base_head])?;
