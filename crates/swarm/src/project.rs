@@ -46,6 +46,7 @@ use reviews::{
 use timeline::{Journal, TimelineBatch};
 use timeline_recording::ActivitySource;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -61,7 +62,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 11;
+const STATE_VERSION: u32 = 12;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -553,7 +554,7 @@ impl Store {
   }
 
   fn expire_job_reports(&self, now: u64) -> Result<()> {
-    if self.read()?.expired_job_reports(now).next().is_none() {
+    if !self.read()?.needs_job_report_sweep(now) {
       return Ok(());
     }
     let _guard = self
@@ -561,6 +562,7 @@ impl Store {
       .lock()
       .map_err(|_| anyhow!("Project mutation lock is poisoned"))?;
     let mut unchanged = false;
+    let watch_changed = Cell::new(false);
     let result = update_private_json_with_compaction(
       &self.path,
       MAX_PROJECT_BYTES,
@@ -572,23 +574,38 @@ impl Store {
         for job in state.expired_job_reports(now) {
           by_task.entry(job.task.clone()).or_default().push(job.id);
         }
-        if by_task.is_empty() {
+        // Legacy jobs start their grace period on the first committed sweep.
+        let backfilled = state.backfill_first_report_deadlines(now);
+        if by_task.is_empty() && !backfilled {
           unchanged = true;
-          return Err("No worker reports expired".into());
+          return Err("No worker report freshness changed".into());
         }
-        state.timeline.start(state.revision);
-        state.advance_activity();
-        for (task, jobs) in by_task {
-          state.stale_job_reports.extend(jobs.iter().copied());
-          state.timeline.record_stale_reports(state.revision, task, jobs);
+        if !by_task.is_empty() {
+          watch_changed.set(true);
+          state.timeline.start(state.revision);
+          state.advance_activity();
+          for (task, jobs) in by_task {
+            state.stale_job_reports.extend(jobs.iter().copied());
+            state.timeline.record_stale_reports(state.revision, task, jobs);
+          }
         }
         state.version = STATE_VERSION;
         Ok(state)
       },
-      State::compact_history,
+      |state, excess| {
+        let compacted = state.compact_history(excess)?;
+        if compacted && !watch_changed.replace(true) {
+          // Compaction can change what teammates see even on a private backfill.
+          state.timeline.start(state.revision);
+          state.advance_activity();
+        }
+        Ok(compacted)
+      },
     );
     if !unchanged {
       result.map_err(anyhow::Error::msg)?;
+    }
+    if watch_changed.get() {
       self.changes.send_modify(|_| {});
     }
     Ok(())
@@ -933,6 +950,12 @@ impl State {
       Access::Active { .. } => member.access = Access::Revoked,
     }
     self.prepared_worktrees.retain(|_, record| record.prepared.owner != *id);
+    self.stale_job_reports.retain(|job_id| {
+      self.jobs.get(job_id).is_some_and(|record| {
+        let job = &record.admission.job;
+        job.owner != *id || job.observation.is_some()
+      })
+    });
     self.advance();
     Ok(())
   }
@@ -971,10 +994,10 @@ impl State {
           self.jobs.get(id).is_some_and(|record| {
             let job = &record.admission.job;
             job.task != task.id
-              || !job
+              || job
                 .observation
                 .as_ref()
-                .is_some_and(|sample| sample.status == JobStatus::Idle)
+                .is_some_and(|sample| sample.status != JobStatus::Idle)
           })
         });
       }

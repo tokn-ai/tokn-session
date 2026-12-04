@@ -1172,6 +1172,7 @@ pub(super) fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -
     job.target.base_head,
   );
   let detail = match &job.observation {
+    None if report_stale => "admitted  first worker report overdue".into(),
     None => "admitted".into(),
     Some(observation) => {
       let status = match observation.status {

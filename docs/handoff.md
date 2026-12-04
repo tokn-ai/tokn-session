@@ -72,7 +72,11 @@ original project member and GitHub account can inspect the saved request with
 the original submission by ID and reports whether it covers an older revision
 when the current review can be verified.
 The project host marks overdue worker reports in the task and attention views
-without changing the last observation or job revision. Confirmed worker
+without changing the last observation or job revision. An open job can also
+become overdue while awaiting its first report. The host persists its private
+first-report deadline across restart and gives eligible legacy admissions a
+grace period on the first maintenance sweep after upgrade to state format 12.
+The job keeps an empty observation until a report arrives. Confirmed worker
 unavailability also appears in attention. A new report clears the stale flag.
 The squash command verifies the resulting Git commit's sole parent against
 the selected base. A private local receipt resumes the original GitHub

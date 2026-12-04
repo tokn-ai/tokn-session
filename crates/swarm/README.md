@@ -795,6 +795,13 @@ The report includes individual dispositions for terminal work, revoked access,
 changed bindings, and temporary failures. Recovery only reads existing native
 worker state and publishes progress and CI observations.
 
+If a job has been admitted and its first worker report is overdue, the task
+and attention views keep the job visible with its observation still empty.
+The host checks for expiry after the 45-second grace period. The original
+runner can restore reporting for one job with `project observe JOB` using
+its original profile and state directory. The first accepted observation
+clears the overdue flag on the same job.
+
 ### Inspect a local job's GitHub pull request
 
 Link the PR once the job's worktree is on the corresponding branch and

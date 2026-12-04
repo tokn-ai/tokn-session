@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::board::{Task, validate_slug};
 
-use super::{ProjectError, ProjectResult, State, invalid, unix_time, unknown_task};
+use super::{Access, Member, ProjectError, ProjectResult, State, invalid, unix_time, unknown_task};
 
 const MAX_JOBS: usize = 128;
 const MAX_REF_BYTES: usize = 1024;
@@ -86,6 +88,8 @@ pub(crate) enum WorktreeStatus {
 pub(super) struct StoredJob {
   pub(super) admission: JobAdmission,
   board_revision: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  first_report_deadline: Option<u64>,
 }
 
 pub(super) struct Admit {
@@ -144,21 +148,47 @@ fn valid_ref_tail(value: &str) -> bool {
 }
 
 impl State {
+  pub(super) fn needs_job_report_sweep(&self, now: u64) -> bool {
+    self.expired_job_reports(now).next().is_some()
+      || self
+        .jobs
+        .values()
+        .any(|record| record.needs_first_report_deadline(&self.tasks, &self.members))
+  }
+
+  pub(super) fn backfill_first_report_deadlines(&mut self, now: u64) -> bool {
+    let mut backfilled = false;
+    for record in self.jobs.values_mut() {
+      if record.needs_first_report_deadline(&self.tasks, &self.members) {
+        record.first_report_deadline = Some(first_report_deadline(now));
+        backfilled = true;
+      }
+    }
+    backfilled
+  }
+
   pub(super) fn expired_job_reports(&self, now: u64) -> impl Iterator<Item = &SharedJob> + '_ {
     self.jobs.values().filter_map(move |record| {
       let job = &record.admission.job;
-      let observation = job.observation.as_ref()?;
-      let observed_at = job.observed_at?;
-      // The publisher stops after a terminal sample, or when a completed task is idle.
-      let expects_report = match observation.status {
-        JobStatus::Stopped | JobStatus::Failed => false,
-        JobStatus::Idle => !self.tasks.get(&job.task).is_some_and(completed),
-        JobStatus::Starting | JobStatus::Running | JobStatus::Stopping | JobStatus::Unavailable => true,
+      if self.stale_job_reports.contains(&job.id) {
+        return None;
+      }
+      let expired = match &job.observation {
+        None => {
+          record.expects_first_report(&self.tasks, &self.members)
+            && record.first_report_deadline.is_some_and(|deadline| now >= deadline)
+        }
+        Some(observation) => {
+          // The publisher stops after a terminal sample, or when a completed task is idle.
+          let expects_report = match observation.status {
+            JobStatus::Stopped | JobStatus::Failed => false,
+            JobStatus::Idle => !self.tasks.get(&job.task).is_some_and(completed),
+            JobStatus::Starting | JobStatus::Running | JobStatus::Stopping | JobStatus::Unavailable => true,
+          };
+          expects_report && now.saturating_sub(job.observed_at?) >= REPORT_TIMEOUT_SECONDS
+        }
       };
-      (expects_report
-        && now.saturating_sub(observed_at) >= REPORT_TIMEOUT_SECONDS
-        && !self.stale_job_reports.contains(&job.id))
-      .then_some(job)
+      expired.then_some(job)
     })
   }
 
@@ -218,6 +248,7 @@ impl State {
     if self.jobs.len() >= MAX_JOBS {
       return Err(ProjectError::Conflict("Project reached its job limit".into()));
     }
+    let first_report_deadline = first_report_deadline(unix_time()?);
     let admission = JobAdmission {
       job: SharedJob {
         id,
@@ -243,6 +274,7 @@ impl State {
       StoredJob {
         admission: admission.clone(),
         board_revision: expected_revision,
+        first_report_deadline: Some(first_report_deadline),
       },
     );
     self.advance_activity();
@@ -275,6 +307,7 @@ impl State {
     }
     job.observed_at = Some(unix_time()?);
     job.observation = Some(observation);
+    record.first_report_deadline = None;
     job.revision += 1;
     let revision = job.revision;
     let task_closed = self.tasks.get(&job.task).is_some_and(completed);
@@ -294,7 +327,24 @@ fn completed(task: &Task) -> bool {
   task.completion.is_some()
 }
 
+fn first_report_deadline(now: u64) -> u64 {
+  now.saturating_add(REPORT_TIMEOUT_SECONDS)
+}
+
 impl StoredJob {
+  fn needs_first_report_deadline(&self, tasks: &BTreeMap<String, Task>, members: &BTreeMap<Uuid, Member>) -> bool {
+    self.first_report_deadline.is_none() && self.expects_first_report(tasks, members)
+  }
+
+  fn expects_first_report(&self, tasks: &BTreeMap<String, Task>, members: &BTreeMap<Uuid, Member>) -> bool {
+    let job = &self.admission.job;
+    job.observation.is_none()
+      && tasks.get(&job.task).is_some_and(|task| !completed(task))
+      && members
+        .get(&job.owner)
+        .is_some_and(|member| matches!(member.access, Access::Active { .. }))
+  }
+
   fn check_owner(&self, owner: Uuid) -> ProjectResult<()> {
     if self.admission.job.owner == owner {
       return Ok(());
@@ -365,6 +415,16 @@ mod tests {
       panic!("expected task timeline");
     };
     batch
+  }
+
+  fn running_observation() -> JobObservation {
+    JobObservation {
+      status: JobStatus::Running,
+      worktree: WorktreeStatus::Clean,
+      needs_input: false,
+      has_session: true,
+      head: None,
+    }
   }
 
   #[test]
@@ -478,6 +538,8 @@ mod tests {
     ));
     let recovered = admission(restarted.command(Some(&operator), Command::Job { id }).unwrap());
     assert_eq!(recovered.job, first.job);
+    restarted.expire_job_reports(u64::MAX)?;
+    assert_eq!(snapshot(&restarted, &owner).stale_job_reports, [id].into());
     restarted
       .command(
         Some(&owner),
@@ -486,10 +548,221 @@ mod tests {
         },
       )
       .unwrap();
+    restarted.expire_job_reports(u64::MAX)?;
+    assert!(snapshot(&restarted, &owner).stale_job_reports.is_empty());
     assert!(matches!(
       restarted.command(Some(&operator), Command::Job { id }),
       Err(ProjectError::Unauthorized)
     ));
+    Ok(())
+  }
+
+  #[test]
+  fn first_report_expires_at_45_seconds_without_changing_the_admission() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("state.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Review dev.".into(),
+      vec![Task::new("review", "owner", "Inspect changes.")?],
+    )?;
+    let id = Uuid::new_v4();
+    let runner = Uuid::new_v4();
+    let before_admission = unix_time().unwrap();
+    let first = admission(store.command(Some(&owner), admit(id, runner, 1)).unwrap());
+    let after_admission = unix_time().unwrap();
+    let deadline = store.read()?.jobs[&id].first_report_deadline.unwrap();
+    assert!((before_admission + 45..=after_admission + 45).contains(&deadline));
+    assert!(!serde_json::to_string(&first)?.contains("first_report_deadline"));
+
+    let restarted = Store::new(store.path.clone());
+    let mut changes = restarted.subscribe();
+    let before = snapshot(&restarted, &owner);
+    restarted.expire_job_reports(deadline - 1)?;
+    assert!(snapshot(&restarted, &owner).stale_job_reports.is_empty());
+    assert!(!changes.has_changed()?);
+    restarted.expire_job_reports(deadline)?;
+    assert!(changes.has_changed()?);
+    changes.borrow_and_update();
+
+    let stale = snapshot(&restarted, &owner);
+    assert_eq!(stale.stale_job_reports, [id].into());
+    assert_eq!(stale.jobs, [first.job.clone()]);
+    assert_eq!(stale.jobs[0].observed_at, None);
+    assert_eq!(stale.jobs[0].observation, None);
+    assert_eq!(stale.revision, before.revision + 1);
+    assert_eq!(stale.board_revision, before.board_revision);
+
+    let retry = admission(restarted.command(Some(&owner), admit(id, runner, 1)).unwrap());
+    assert_eq!(retry.job, first.job);
+    assert_eq!(restarted.read()?.jobs[&id].first_report_deadline, Some(deadline));
+    restarted.expire_job_reports(u64::MAX)?;
+    assert!(!changes.has_changed()?);
+    let observed = running_observation();
+    let report = |expected_revision| Command::ObserveJob {
+      id,
+      expected_revision,
+      observation: observed.clone(),
+    };
+    assert!(matches!(
+      restarted.command(Some(&owner), report(first.job.revision + 1)),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert_eq!(snapshot(&restarted, &owner).stale_job_reports, [id].into());
+    assert!(matches!(
+      restarted.command(Some(&owner), report(first.job.revision)),
+      Ok(Reply::Observed {
+        revision: 2,
+        task_closed: false
+      })
+    ));
+    let recovered = snapshot(&restarted, &owner);
+    assert!(recovered.stale_job_reports.is_empty());
+    assert_eq!(recovered.jobs[0].observation, Some(observed.clone()));
+    assert!(recovered.jobs[0].observed_at.is_some());
+    assert_eq!(restarted.read()?.jobs[&id].first_report_deadline, None);
+
+    let events = timeline(&restarted, &owner, "review", before.revision).events;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].reported_by, None);
+    assert_eq!(events[0].activity, Activity::JobReportsStale { jobs: vec![id] });
+    assert_eq!(events[1].reported_by, Some(owner.member_id));
+    assert_eq!(
+      events[1].activity,
+      Activity::JobReportRecovered {
+        job: id,
+        observation: Some(observed)
+      }
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn legacy_first_report_grace_survives_restart_and_yields_to_an_accepted_report() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("state.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Review dev.".into(),
+      vec![Task::new("review", "owner", "Inspect changes.")?],
+    )?;
+    let waiting = Uuid::new_v4();
+    let about_to_report = Uuid::new_v4();
+    let runner = Uuid::new_v4();
+    for id in [waiting, about_to_report] {
+      store.command(Some(&owner), admit(id, runner, 1)).unwrap();
+    }
+    tokn_session_storage::update_private_json(&store.path, MAX_PROJECT_BYTES, |previous: Option<State>| {
+      let mut state = previous.unwrap();
+      state.version = 11;
+      for record in state.jobs.values_mut() {
+        record.first_report_deadline = None;
+      }
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+    let before = snapshot(&store, &owner);
+    let changes = store.subscribe();
+    let upgrade_time = 100;
+    store.expire_job_reports(upgrade_time)?;
+    assert!(!changes.has_changed()?);
+    assert_eq!(snapshot(&store, &owner).revision, before.revision);
+    assert!(timeline(&store, &owner, "review", before.revision).events.is_empty());
+    let updated = store.read()?;
+    assert_eq!(updated.version, super::super::STATE_VERSION);
+    let deadline = upgrade_time + 45;
+    assert_eq!(updated.jobs[&waiting].first_report_deadline, Some(deadline));
+    assert_eq!(updated.jobs[&about_to_report].first_report_deadline, Some(deadline));
+
+    let restarted = Store::new(store.path.clone());
+    restarted.command(Some(&owner), admit(waiting, runner, 1)).unwrap();
+    restarted.expire_job_reports(deadline - 1)?;
+    assert!(snapshot(&restarted, &owner).stale_job_reports.is_empty());
+    assert!(restarted.read()?.needs_job_report_sweep(deadline));
+    restarted
+      .command(
+        Some(&owner),
+        Command::ObserveJob {
+          id: about_to_report,
+          expected_revision: 1,
+          observation: running_observation(),
+        },
+      )
+      .unwrap();
+    restarted.expire_job_reports(deadline)?;
+    let stale = snapshot(&restarted, &owner);
+    assert_eq!(stale.stale_job_reports, [waiting].into());
+    assert_eq!(restarted.read()?.jobs[&waiting].first_report_deadline, Some(deadline));
+    assert_eq!(restarted.read()?.jobs[&about_to_report].first_report_deadline, None);
+
+    restarted
+      .command(
+        Some(&owner),
+        Command::Update {
+          expected_revision: stale.board_revision,
+          change: Change::Complete {
+            task: "review".into(),
+            note: "Verified.".into(),
+          },
+        },
+      )
+      .unwrap();
+    restarted.expire_job_reports(deadline)?;
+    assert!(snapshot(&restarted, &owner).stale_job_reports.is_empty());
+    Ok(())
+  }
+
+  #[test]
+  fn legacy_first_report_backfill_publishes_a_retention_gap_when_storage_is_full() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("state.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Review dev.".into(),
+      vec![Task::new("review", "owner", "Inspect changes.")?],
+    )?;
+    let job = Uuid::new_v4();
+    store.command(Some(&owner), admit(job, Uuid::new_v4(), 1)).unwrap();
+    let before = snapshot(&store, &owner);
+    let cursor = before.revision - 1;
+    let retained = timeline(&store, &owner, "review", cursor);
+    assert_eq!(retained.events.len(), 1);
+    assert!(!retained.history_gap);
+    tokn_session_storage::update_private_json(&store.path, MAX_PROJECT_BYTES, |previous: Option<State>| {
+      let mut state = previous.unwrap();
+      state.version = 11;
+      state.jobs.get_mut(&job).unwrap().first_report_deadline = None;
+      let bytes = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
+      state
+        .brief
+        .push_str(&"x".repeat(MAX_PROJECT_BYTES as usize - bytes.len() - 1));
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    let mut changes = store.subscribe();
+    store.expire_job_reports(100)?;
+    assert!(changes.has_changed()?);
+    changes.borrow_and_update();
+    let after = snapshot(&store, &owner);
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.board_revision, before.board_revision);
+    assert_eq!(after.jobs, before.jobs);
+    assert!(after.stale_job_reports.is_empty());
+    let replay = timeline(&store, &owner, "review", cursor);
+    assert!(replay.history_gap);
+    assert_eq!(replay.available_after, before.revision);
+    assert_eq!(replay.through_revision, after.revision);
+    assert!(replay.events.is_empty());
+    store.expire_job_reports(144)?;
+    assert!(!changes.has_changed()?);
+    assert_eq!(store.read()?.jobs[&job].first_report_deadline, Some(145));
     Ok(())
   }
 
@@ -523,7 +796,8 @@ mod tests {
       )
     };
     let mut changes = store.subscribe();
-    store.expire_job_reports(u64::MAX)?;
+    let first_deadline = store.read()?.jobs[&id].first_report_deadline.unwrap();
+    store.expire_job_reports(first_deadline - 1)?;
     assert!(!changes.has_changed()?);
     publish(&store, 1, JobStatus::Running).unwrap();
     changes.borrow_and_update();

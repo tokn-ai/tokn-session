@@ -34,7 +34,7 @@ watcher_processes() {
 }
 
 watcher_count() {
-  watcher_processes "$1" "$2" | jq -e --argjson count "$3" 'length == $count' >/dev/null
+  watcher_processes "$1" "$2" list "${4:-$job}" | jq -e --argjson count "$3" 'length == $count' >/dev/null
 }
 
 watcher_ci_sampled() {
