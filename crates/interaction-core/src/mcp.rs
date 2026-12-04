@@ -134,6 +134,27 @@ pub fn validate_mcp_servers(servers: &[McpServer]) -> Result<(), InteractionErro
   Ok(())
 }
 
+/// Validate the file-backed MCP replacement supported by managed ZCode sessions.
+/// An empty list selects native inheritance.
+pub fn validate_zcode_mcp_servers(servers: &[McpServer]) -> Result<(), InteractionError> {
+  validate_mcp_servers(servers)?;
+  for server in servers {
+    // ZCode collapses underscore runs in the model-visible namespace. Keep
+    // names exact and leave native host-owned names out of the replacement.
+    if server.name.contains("__") || matches!(server.name.as_str(), "node_repl" | "constructor" | "prototype") {
+      return Err(InteractionError::invalid(
+        "ZCode MCP server names cannot use consecutive underscores or a reserved name",
+      ));
+    }
+    if !matches!(&server.transport, McpTransport::Stdio { command, .. } if command.is_absolute()) {
+      return Err(InteractionError::invalid(
+        "ZCode session MCP servers require stdio with an absolute executable path",
+      ));
+    }
+  }
+  Ok(())
+}
+
 fn validate_stdio(command: &Path, args: &[String], env: &BTreeMap<String, String>) -> Result<usize, InteractionError> {
   let command = command
     .to_str()
@@ -290,6 +311,25 @@ mod tests {
     };
     *args = vec!["a".repeat(4096); 18];
     assert!(validate_mcp_servers(&[oversized]).is_err());
+  }
+
+  #[test]
+  fn zcode_replacements_use_unambiguous_local_stdio_servers() {
+    let executable = std::env::current_exe().unwrap();
+    assert!(validate_zcode_mcp_servers(&[]).is_ok());
+    assert!(validate_zcode_mcp_servers(&[McpServer::stdio("local_reference", &executable)]).is_ok());
+    assert!(validate_zcode_mcp_servers(&[McpServer::stdio("reference", "relative-tool")]).is_err());
+    assert!(validate_zcode_mcp_servers(&[McpServer::http("reference", "https://fixture.example/mcp")]).is_err());
+    for ambiguous in [
+      "node_repl",
+      "node__repl",
+      "other__server",
+      "__proto__",
+      "constructor",
+      "prototype",
+    ] {
+      assert!(validate_zcode_mcp_servers(&[McpServer::stdio(ambiguous, &executable)]).is_err());
+    }
   }
 
   #[test]

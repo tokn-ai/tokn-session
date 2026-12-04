@@ -2,6 +2,7 @@
 mod delivery;
 mod images;
 mod interactions;
+mod mcp_replace;
 mod tool_visibility;
 mod transport;
 mod turns;
@@ -19,6 +20,7 @@ use std::{
   time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+pub use tokn_interaction_core::validate_zcode_mcp_servers as validate_mcp_replacement;
 use tokn_interaction_core::*;
 use tokn_zcode_protocol::rpc::{NativeSession, SessionDirectory, Snapshot, is_response};
 use transport::Transport;
@@ -60,10 +62,11 @@ struct Inner {
   sequence: Mutex<u64>,
   disconnected: AtomicBool,
   edit_supported: AtomicBool,
-  tool_visibility_supported: AtomicBool,
+  cli_018_verified: AtomicBool,
   // Serialize residency transitions while allowing independent controls.
   binding: AsyncMutex<()>,
   sessions: Mutex<HashSet<String>>,
+  mcp_activations: Mutex<BTreeMap<String, mcp_replace::Activation>>,
   model_catalog: Mutex<Option<wire::CapturedCatalog>>,
   active_prompts: Mutex<HashSet<String>>,
   state_observations: Mutex<BTreeMap<String, StateObservation>>,
@@ -94,7 +97,7 @@ impl ZCodeAdapter {
         "ZCode requires an existing absolute working directory and an absolute database path",
       ));
     }
-    let verified_tool_visibility = tool_visibility::probe(&options).await;
+    let verified_cli = tool_visibility::probe(&options).await;
     let (transport, stdout) = Transport::launch(&options)?;
     let (events, _) = broadcast::channel(128);
     let (storage, mut verified) = watch::channel(None);
@@ -126,9 +129,10 @@ impl ZCodeAdapter {
       sequence: Mutex::new(0),
       disconnected: AtomicBool::new(false),
       edit_supported: AtomicBool::new(false),
-      tool_visibility_supported: AtomicBool::new(false),
+      cli_018_verified: AtomicBool::new(false),
       binding: AsyncMutex::new(()),
       sessions: Mutex::new(HashSet::new()),
+      mcp_activations: Mutex::new(BTreeMap::new()),
       model_catalog: Mutex::new(None),
       active_prompts: Mutex::new(HashSet::new()),
       state_observations: Mutex::new(BTreeMap::new()),
@@ -174,10 +178,9 @@ impl ZCodeAdapter {
       }
       // With a Node launcher the script can be opened after spawn returns.
       // Check the probed entrypoints after this app-server is actually ready.
-      inner.tool_visibility_supported.store(
-        verified_tool_visibility.is_some_and(|files| files.matches()),
-        Ordering::Release,
-      );
+      inner
+        .cli_018_verified
+        .store(verified_cli.is_some_and(|files| files.matches()), Ordering::Release);
       Ok(())
     })
     .await
@@ -200,6 +203,15 @@ impl ZCodeAdapter {
     session_id: &str,
     model: Option<ModelIdentity>,
   ) -> Result<CreatedSession, InteractionError> {
+    self.create_session_native(session_id, model, None).await
+  }
+
+  async fn create_session_native(
+    &self,
+    session_id: &str,
+    model: Option<ModelIdentity>,
+    configuration: Option<mcp_replace::Configuration>,
+  ) -> Result<CreatedSession, InteractionError> {
     validate_id(session_id)?;
     let _guard = self.inner.binding.lock().await;
     self.inner.check_capacity(session_id)?;
@@ -210,8 +222,8 @@ impl ZCodeAdapter {
       // ledger; immediate creation is still lazy in native CLI 0.17.1.
       "persistence": "deferred",
     });
-    if let Some(model) = model {
-      let (selection, _) = self.inner.catalog_snapshot().await?.input_model(Some(&model), false)?;
+    let requested_selection = if let Some(model) = model.as_ref() {
+      let (selection, _) = self.inner.catalog_snapshot().await?.input_model(Some(model), false)?;
       if let Some(level) = selection
         .options
         .as_ref()
@@ -222,10 +234,45 @@ impl ZCodeAdapter {
         params["thoughtLevel"] = json!(level);
       }
       params["model"] =
-        serde_json::to_value(selection).map_err(|_| InteractionError::invalid("Invalid ZCode model selection"))?;
+        serde_json::to_value(&selection).map_err(|_| InteractionError::invalid("Invalid ZCode model selection"))?;
+      Some(selection)
+    } else {
+      None
+    };
+    if let Some(configuration) = &configuration {
+      params["mcpServers"] = configuration.servers.clone();
+      self.inner.reserve_mcp_activation(session_id)?;
+    } else {
+      self.inner.require_inherited_mcp(session_id)?;
     }
-    let snapshot: Snapshot = wire::decode(self.inner.transport.call("session/create", params, true).await?, true)?;
+    let result = self.inner.transport.call("session/create", params, true).await;
+    let snapshot: Snapshot = wire::decode(
+      result.map_err(|error| {
+        if configuration.is_some() {
+          mcp_replace::unconfirmed_activation()
+        } else {
+          error
+        }
+      })?,
+      true,
+    )?;
     self.inner.verify_snapshot(&snapshot, session_id, true)?;
+    if let Some(configuration) = &configuration {
+      if requested_selection.as_ref().is_some_and(|expected| {
+        snapshot
+          .settings
+          .model
+          .current
+          .as_ref()
+          .is_none_or(|current| current.provider_id != expected.provider_id || current.model_id != expected.model_id)
+      }) {
+        return Err(InteractionError::uncertain(
+          "ZCode returned a different model after managed session creation",
+        ));
+      }
+      // The native ID is reserved for new creation, so its first lifecycle generation is 1.
+      self.inner.confirm_mcp_activation(session_id, configuration, 1).await?;
+    }
     let created = self.inner.bind(session_id).await.map_err(|_| {
       InteractionError::uncertain("ZCode created a session but its live event subscription could not be verified")
     })?;
@@ -240,6 +287,7 @@ impl ZCodeAdapter {
     validate_id(session_id)?;
     let _guard = self.inner.binding.lock().await;
     self.inner.check_capacity(session_id)?;
+    self.inner.require_inherited_mcp(session_id)?;
     self.inner.lookup_session(session_id).await?;
     // This RPC avoids returning the entire restored transcript.
     let result = self
@@ -273,7 +321,9 @@ impl Inner {
 
   fn check_capacity(&self, id: &str) -> Result<(), InteractionError> {
     let sessions = self.sessions.lock().unwrap();
-    if !sessions.contains(id) && sessions.len() >= MAX_SESSIONS {
+    let activations = self.mcp_activations.lock().unwrap();
+    let unbound_activations = activations.keys().filter(|id| !sessions.contains(*id)).count();
+    if !sessions.contains(id) && !activations.contains_key(id) && sessions.len() + unbound_activations >= MAX_SESSIONS {
       return Err(InteractionError::unavailable(
         "ZCode app-server has reached its managed-session limit",
       ));
@@ -660,7 +710,7 @@ impl Inner {
     delivery: DeliveryMode,
   ) -> Result<Reply, InteractionError> {
     input.hidden_tools.validate_delivery(Some(delivery))?;
-    if !input.hidden_tools.is_empty() && !self.tool_visibility_supported.load(Ordering::Acquire) {
+    if !input.hidden_tools.is_empty() && !self.cli_018_verified.load(Ordering::Acquire) {
       return Err(InteractionError::unsupported(
         "This ZCode runtime does not expose verified per-input tool visibility",
       ));
@@ -689,7 +739,7 @@ impl InteractionAdapter for ZCodeAdapter {
     if self.inner.edit_supported.load(Ordering::Acquire) {
       descriptor.capabilities = descriptor.capabilities.with(Operation::EditLastMessage);
     }
-    descriptor.capabilities.per_input_tool_visibility = self.inner.tool_visibility_supported.load(Ordering::Acquire);
+    descriptor.capabilities.per_input_tool_visibility = self.inner.cli_018_verified.load(Ordering::Acquire);
     descriptor
   }
 
@@ -735,7 +785,7 @@ impl InteractionAdapter for ZCodeAdapter {
             .await
         }
         Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
-          "This adapter does not expose MCP configuration for a single session",
+          "ZCode does not expose live session MCP listing or replacement",
         )),
         Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
           "This adapter does not expose native child interactions",

@@ -265,11 +265,19 @@ TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \
   scripts/test-sdk-docker.sh
 ```
 
-The optional Linux ARM64 ZCode case holds one native model response open while
+The Linux ARM64 ZCode queue case holds one native model response open while
 the SDK queues an input hiding `Read` and `WebFetch`. It verifies exact receipt
 recovery and a same-request conflict with changed tool names. The queued model
 request omits only those two tools, and the next ordinary input sees both again
 on the same native session.
+
+A second ZCode case installs a local stdio MCP replacement when creating a
+session. Its same-runtime sibling retains both inherited servers. The fixture
+waits for real `tools/list` responses and checks each model's catalog without
+calling an MCP tool. The replacement survives a daemon restart on the same
+native session. Saving inheritance leaves the live catalog intact, then a cold
+attachment restores both configured servers. Native user and project settings
+remain byte-identical.
 
 Build the headless fixture from ZCode source revision
 `a4b4445141eb7d3b3e99eada9292775383bfc44e` (`vendor/zcode`) in a separate Linux

@@ -113,7 +113,7 @@ impl Session {
     })
   }
 
-  /// Read the saved configuration revision for a future Grok attachment.
+  /// Read the saved configuration revision for a future Grok or ZCode attachment.
   /// The daemon returns no commands, arguments, URLs, environment or headers.
   pub async fn mcp_configuration(&self) -> Result<SessionMcpConfiguration, Error> {
     let session_key = self.session_key().await?;
@@ -129,7 +129,7 @@ impl Session {
     checked_configuration(&session_key, result?)
   }
 
-  /// Check an exact Grok MCP configuration at the observed saved revision.
+  /// Check an exact Grok or ZCode MCP configuration at the observed saved revision.
   /// A candidate empty list matches only an explicit clear. This read never
   /// refreshes session history, starts a runtime, or saves configuration.
   pub async fn compare_mcp_configuration(&self, servers: &[McpServer]) -> Result<SessionMcpConfigurationMatch, Error> {
@@ -154,9 +154,9 @@ impl Session {
     Ok(comparison)
   }
 
-  /// Save the desired server list for the next new Grok runtime attachment.
-  /// An empty list durably clears the session override. Existing runtimes
-  /// retain their live configuration. Repeating the current value is safe.
+  /// Save the server list for the next cold Grok or ZCode attachment.
+  /// An empty list durably clears the session override. A resident runtime
+  /// continues on the settings read during its activation.
   pub async fn set_mcp_configuration(
     &self,
     expected: &SessionMcpConfiguration,

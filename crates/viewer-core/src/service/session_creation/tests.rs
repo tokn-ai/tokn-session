@@ -579,15 +579,29 @@ async fn rpc_creation_uuid_cannot_admit_pi_while_a_duplicate_rpc_call_observes_i
 
 #[tokio::test]
 async fn prepared_rpc_recovery_requires_the_original_prompt_runtime_and_initial_mcp() {
+  check_prepared_rpc_mcp_receipt(
+    ViewerProvider::Grok,
+    LiveProvider::Grok,
+    McpServer::http("fixture", "https://fixture.example/mcp"),
+  )
+  .await;
+  check_prepared_rpc_mcp_receipt(
+    ViewerProvider::ZCode,
+    LiveProvider::ZCode,
+    McpServer::stdio("fixture", std::env::current_exe().unwrap()),
+  )
+  .await;
+}
+
+async fn check_prepared_rpc_mcp_receipt(provider: ViewerProvider, live_provider: LiveProvider, server: McpServer) {
   let directory = tempfile::tempdir().unwrap();
-  let service = service(ViewerProvider::Grok, directory.path().join("history"));
+  let service = service(provider, directory.path().join("history"));
   let project = project(&service, &directory.path().join("project"));
   let mut creation = request(&project);
-  creation.provider = LiveProvider::Grok;
+  creation.provider = live_provider;
   // An unconfigured profile keeps this test independent of installed agents.
   creation.runtime_profile_id = Some(uuid::Uuid::new_v4().to_string());
   creation.runtime_revision = Some(1);
-  let server = McpServer::http("fixture", "https://fixture.example/mcp");
   let exact = || CreateSessionWithMcpRequest {
     creation: creation.clone(),
     initial_mcp_servers: vec![server.clone()],

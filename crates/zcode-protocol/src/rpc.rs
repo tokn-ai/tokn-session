@@ -49,6 +49,64 @@ pub struct SessionDirectory {
   pub sessions: Vec<NativeSession>,
 }
 
+/// A host-authorized stdio server scoped to one native session.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StdioMcpServer<'a> {
+  pub name: &'a str,
+  pub scope: McpConfigurationScope,
+  pub command: &'a str,
+  pub args: &'a [String],
+  pub env: Vec<McpEnvEntry<'a>>,
+  pub isolation: McpIsolation,
+  pub protocol_version: McpProtocolVersion,
+  pub always_load: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpConfigurationScope {
+  User,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpIsolation {
+  Session,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpProtocolVersion {
+  Legacy,
+}
+
+#[derive(Serialize)]
+pub struct McpEnvEntry<'a> {
+  pub name: &'a str,
+  pub value: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLifecycle {
+  pub session_id: String,
+  pub state: SessionLifecycleState,
+  pub generation: u64,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionLifecycleState {
+  Unloaded,
+  Starting,
+  Ready,
+  Stopping,
+  Faulted,
+  #[serde(other)]
+  Unknown,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {

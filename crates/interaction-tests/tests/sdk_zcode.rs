@@ -1,5 +1,8 @@
 //! Exercise the pinned ZCode app-server through the public SDK without egress.
 
+#[path = "sdk_zcode/mcp_isolation.rs"]
+mod mcp_isolation;
+
 use serde_json::{Value, json};
 use std::{
   collections::BTreeSet,

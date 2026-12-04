@@ -239,6 +239,38 @@ filters the tools advertised to the model for that turn. ZCode continues to
 apply its native execution permissions. A plain follow-up uses the runtime
 configuration again. The receipt fingerprint binds the exact hidden tool names.
 
+### ZCode MCP configuration
+
+For ZCode CLI 0.18.0, call `with_initial_mcp_servers` on a prepared
+session to supply the complete replacement for its native file-backed MCP
+servers. Use `McpServer::stdio` with an absolute executable path. The explicit
+list enables MCP for the session. Plugin and host servers follow ZCode's own
+precedence. A launch with an empty list inherits the native settings.
+
+```rust,no_run
+# use tokn_session_sdk::{Client, CreateSession, Error, McpServer};
+# async fn example(client: &Client, draft: CreateSession) -> Result<(), Error> {
+let launch = draft.with_initial_mcp_servers(vec![
+  McpServer::stdio("reference", "/path/to/reference-server"),
+])?;
+let session = client.create_session(&launch).await?;
+# Ok(()) }
+```
+
+Once the daemon-managed session publishes its verified key,
+`session.mcp_configuration()` reads the saved revision and server count. Pass the result to
+`session.set_mcp_configuration(&observed, servers)` to change the next cold
+attachment. An empty list restores inheritance at that attachment. Use
+`session.compare_mcp_configuration(&servers)` to confirm the exact saved
+list after an interrupted update. The saved snapshot describes configuration.
+Tool availability follows ZCode's native connection and discovery schedule.
+Standalone ZCode CLI edits use the agent's native configuration when they
+launch their own connection.
+
+Cold activation with a saved replacement uses ZCode's native resume response,
+which includes a legacy session snapshot. The daemon reports an activation
+error if that response exceeds its 16 MiB transport limit.
+
 ### Codex MCP status
 
 After an explicit `session.attach()`, pass the returned `SessionAttachment` to

@@ -104,10 +104,19 @@ impl SessionSupervisor {
       }
     }
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
-    let binding = self
-      .ensure_rpc_binding(target, &request.request_id)
-      .await
-      .map_err(|error| DeliveryError::not_sent(error.message))?;
+    let binding = {
+      // Order saved configuration edits with cold ZCode activation. Explicit
+      // attach already holds this gate, and input delivery can wait without it.
+      let _configuration_gate = if provider == Provider::ZCode {
+        Some(self.gate(target).await)
+      } else {
+        None
+      };
+      self
+        .ensure_rpc_binding(target, &request.request_id)
+        .await
+        .map_err(|error| DeliveryError::not_sent(error.message))?
+    };
     if !request.hidden_tools.is_empty() && !binding.capabilities.per_input_tool_visibility {
       return Err(DeliveryError::not_sent(
         "This runtime does not support per-input tool visibility",

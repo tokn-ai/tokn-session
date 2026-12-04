@@ -1,6 +1,6 @@
 use super::ViewerService;
 use crate::model::{ViewerProvider, decode_session_key};
-use crate::rpc_runtime::{RpcRuntimeManager, RpcSessionBinding, session_mcp};
+use crate::rpc_runtime::{RpcRuntimeManager, RpcSessionBinding, session_mcp, zcode_session_mcp};
 use crate::session_supervisor::{SessionControlRequest, SessionTransport, VerifiedSession};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,24 @@ use tokn_interaction_core::{
   MutationReceiptStatus, Operation, Reply, SessionTarget, Subagent, validate_codex_mcp_server_name,
 };
 use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+enum SavedConfigurationKind {
+  Mcp,
+  GrokSubagents,
+}
+
+enum SavedSessionConfiguration {
+  Grok {
+    storage: PathBuf,
+    native_id: String,
+    history: PathBuf,
+  },
+  ZCode {
+    storage: PathBuf,
+    identity: zcode_session_mcp::Identity,
+  },
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionAttachment {
@@ -270,15 +288,27 @@ impl ViewerService {
       .await
   }
 
-  /// Compare saved settings for the next Grok attachment without contacting the runtime.
+  /// Compare saved settings for the next cold attachment without contacting the runtime.
   pub async fn compare_session_mcp_configuration(
     &self,
     request: CompareSessionMcpConfigurationRequest,
   ) -> Result<SessionMcpConfigurationMatch, InteractionError> {
     let (revision, matches_current) = self
-      .access_grok_configuration(&request.session_key, false, move |directory, native_id, history| {
-        session_mcp::compare(directory, native_id, history, &request.servers)
-      })
+      .access_saved_session_configuration(
+        &request.session_key,
+        SavedConfigurationKind::Mcp,
+        false,
+        move |location| match location {
+          SavedSessionConfiguration::Grok {
+            storage,
+            native_id,
+            history,
+          } => session_mcp::compare(&storage, &native_id, &history, &request.servers),
+          SavedSessionConfiguration::ZCode { storage, identity } => {
+            zcode_session_mcp::compare(&storage, &identity, &request.servers)
+          }
+        },
+      )
       .await?;
     Ok(SessionMcpConfigurationMatch {
       session_key: request.session_key,
@@ -293,12 +323,23 @@ impl ViewerService {
     update: Option<(u64, Vec<McpServer>)>,
   ) -> Result<SessionMcpConfiguration, InteractionError> {
     let (revision, server_count) = self
-      .access_grok_configuration(
+      .access_saved_session_configuration(
         &session_key,
+        SavedConfigurationKind::Mcp,
         update.is_some(),
-        move |directory, native_id, history| match update {
-          Some((expected, servers)) => session_mcp::set(directory, native_id, history, expected, servers),
-          None => session_mcp::status(directory, native_id, history),
+        move |location| match location {
+          SavedSessionConfiguration::Grok {
+            storage,
+            native_id,
+            history,
+          } => match update {
+            Some((expected, servers)) => session_mcp::set(&storage, &native_id, &history, expected, servers),
+            None => session_mcp::status(&storage, &native_id, &history),
+          },
+          SavedSessionConfiguration::ZCode { storage, identity } => match update {
+            Some((expected, servers)) => zcode_session_mcp::set(&storage, identity, expected, servers),
+            None => zcode_session_mcp::status(&storage, &identity),
+          },
         },
       )
       .await?;
@@ -362,11 +403,49 @@ impl ViewerService {
     mutation: bool,
     access: impl FnOnce(&Path, &str, &Path) -> Result<T, InteractionError> + Send + 'static,
   ) -> Result<T, InteractionError> {
+    self
+      .access_saved_session_configuration(
+        session_key,
+        SavedConfigurationKind::GrokSubagents,
+        mutation,
+        move |location| match location {
+          SavedSessionConfiguration::Grok {
+            storage,
+            native_id,
+            history,
+          } => access(&storage, &native_id, &history),
+          SavedSessionConfiguration::ZCode { .. } => Err(InteractionError::unsupported(
+            "Saved subagent configuration requires a Grok session",
+          )),
+        },
+      )
+      .await
+  }
+
+  async fn access_saved_session_configuration<T: Send + 'static>(
+    &self,
+    session_key: &str,
+    kind: SavedConfigurationKind,
+    mutation: bool,
+    access: impl FnOnce(SavedSessionConfiguration) -> Result<T, InteractionError> + Send + 'static,
+  ) -> Result<T, InteractionError> {
     let locator = decode_session_key(session_key).map_err(InteractionError::invalid)?;
-    if locator.provider != ViewerProvider::Grok {
-      return Err(InteractionError::unsupported(
-        "Saved next-attachment configuration is available for Grok sessions",
-      ));
+    let zcode = match (kind, locator.provider) {
+      (_, ViewerProvider::Grok) => false,
+      (SavedConfigurationKind::Mcp, ViewerProvider::ZCode) => true,
+      (SavedConfigurationKind::Mcp, _) => {
+        return Err(InteractionError::unsupported(
+          "Saved next-attachment MCP configuration is available for Grok and ZCode sessions",
+        ));
+      }
+      (SavedConfigurationKind::GrokSubagents, _) => {
+        return Err(InteractionError::unsupported(
+          "Saved next-attachment configuration is available for Grok sessions",
+        ));
+      }
+    };
+    if zcode {
+      self.check_managed_workspace().map_err(InteractionError::unsupported)?;
     }
     let target = self
       .control_target(session_key.into())
@@ -377,27 +456,42 @@ impl ViewerService {
         "Use the exact session key reported by the daemon",
       ));
     }
-    let directory = self
+    let storage = self
       .sessions
       .creation_path
       .as_deref()
       .and_then(std::path::Path::parent)
-      .map(session_mcp::directory)
-      .ok_or_else(|| InteractionError::unavailable("The private Grok configuration directory is unavailable"))?;
+      .map(Path::to_path_buf)
+      .ok_or_else(|| InteractionError::unavailable("The private session configuration directory is unavailable"))?;
     let guard = self.sessions.gate(&target).await;
     tokio::task::spawn_blocking(move || {
       let _guard = guard;
-      let history = exact_grok_history(&target).map_err(InteractionError::unavailable)?;
-      access(&directory, &target.input.session_id, &history)
+      let location = if zcode {
+        let identity =
+          zcode_session_mcp::Identity::verified(&target.input.session_id, &target.input.session_file, &target.cwd)?;
+        let database = tokn_session_zcode::ZCodeSessionSource::new(None)
+          .database_path()
+          .map_err(|_| InteractionError::unavailable("Could not verify the local ZCode history database"))?;
+        identity.verify_database(&database)?;
+        SavedSessionConfiguration::ZCode { storage, identity }
+      } else {
+        let history = exact_grok_history(&target).map_err(InteractionError::unavailable)?;
+        SavedSessionConfiguration::Grok {
+          storage: session_mcp::directory(&storage),
+          native_id: target.input.session_id,
+          history,
+        }
+      };
+      access(location)
     })
     .await
     .map_err(|_| {
       if mutation {
         InteractionError::uncertain(
-          "The private Grok configuration update was interrupted. Recheck the saved revision.",
+          "The private session configuration update was interrupted. Recheck the saved revision.",
         )
       } else {
-        InteractionError::unavailable("Could not read the private Grok configuration")
+        InteractionError::unavailable("Could not read the private session configuration")
       }
     })?
   }

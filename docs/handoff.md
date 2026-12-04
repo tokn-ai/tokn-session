@@ -357,6 +357,11 @@ SDK protocol 24 lets ZCode follow-up inputs hide exact model-visible tool
 names through native V4 Queue delivery on a verified runtime. The bound
 runtime advertises support through input status. The tool set affects the
 exact receipt fingerprint. Inputs with an empty set keep the existing digest.
+SDK protocol 25 accepts absolute stdio MCP servers for a verified ZCode
+CLI 0.18.0 session. A nonempty set replaces native file-backed servers at
+creation and cold activation. Revision-checked saved edits apply on the
+next cold attach. An empty saved set restores native inheritance. Explicit
+replacement resumes through the bounded native legacy snapshot.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

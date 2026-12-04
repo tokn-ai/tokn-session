@@ -6,6 +6,7 @@ pub(crate) mod session_mcp;
 #[cfg(test)]
 pub(crate) mod tests;
 mod workflow;
+pub(crate) mod zcode_session_mcp;
 
 use crate::rpc_profiles::*;
 use serde::{Deserialize, Serialize};
@@ -114,7 +115,7 @@ struct Host {
   resolver: resolver::RuntimeResolver,
   creation_path: Option<PathBuf>,
   creations: Weak<crate::session_supervisor::CreationManagerSlot>,
-  grok_mcp_directory: Option<PathBuf>,
+  session_configuration_directory: Option<PathBuf>,
   codex_human_command_reviewer: Option<crate::CodexHumanCommandReviewer>,
   uncertain_tool_leases: Arc<Mutex<Vec<Arc<tokn_session_tools::ToolLease>>>>,
 }
@@ -281,7 +282,7 @@ impl RpcRuntimeManager {
     let parent = path.as_ref().and_then(|path| path.parent());
     let lease_directory = parent.map(|path| path.join("rpc-leases"));
     let creation_path = parent.map(|path| path.join("session-creations.json"));
-    let grok_mcp_directory = parent.map(session_mcp::directory);
+    let session_configuration_directory = parent.map(PathBuf::from);
     let ownership = crate::session_ownership::SessionOwnership::new(parent.map(|path| path.join("session-leases")));
     let profiles = Arc::new(RpcProfileStore::configured(path));
     let resolver = resolver::RuntimeResolver {
@@ -296,7 +297,7 @@ impl RpcRuntimeManager {
       creations,
       codex_human_command_reviewer: reviewer,
       uncertain_tool_leases: Arc::new(Mutex::new(Vec::new())),
-      grok_mcp_directory,
+      session_configuration_directory,
     };
     Self(Arc::new(Inner {
       resolver,

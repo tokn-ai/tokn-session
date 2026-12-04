@@ -172,10 +172,10 @@ impl CreateSession {
     Ok(self)
   }
 
-  /// Supply app-owned MCP servers before the first prompt of a Grok session.
-  /// An empty list clears the initial configuration. Finalize the launch before
-  /// sending it so retries with the same request ID carry the same settings.
-  /// A saved launch can contain MCP credentials. Keep it in private storage.
+  /// Supply app-owned MCP servers at creation for Grok or ZCode.
+  /// For ZCode, a nonempty list replaces the native file-backed server set and
+  /// an empty list inherits native settings. Keep a saved launch private and
+  /// carry the original settings on exact retries.
   pub fn with_initial_mcp_servers(mut self, servers: Vec<McpServer>) -> Result<Self, Error> {
     validate_initial_mcp_servers(self.provider(), &servers)?;
     self.initial_mcp_servers = servers;
@@ -432,10 +432,13 @@ fn prepare(
 }
 
 fn validate_initial_mcp_servers(provider: Provider, servers: &[McpServer]) -> Result<(), Error> {
-  if !servers.is_empty() && provider != Provider::Grok {
+  if !servers.is_empty() && !matches!(provider, Provider::Grok | Provider::ZCode) {
     return Err(Error::InvalidRequest(
-      "Initial MCP servers require a Grok session.".into(),
+      "Initial MCP servers require a Grok or ZCode session.".into(),
     ));
+  }
+  if provider == Provider::ZCode {
+    return Ok(tokn_interaction_core::validate_zcode_mcp_servers(servers)?);
   }
   Ok(validate_mcp_servers(servers)?)
 }
@@ -896,6 +899,13 @@ mod tests {
           "reason": "Install Grok",
           "supports_images": false,
           "runtimes": []
+        },
+        {
+          "provider": "zcode",
+          "available": true,
+          "supports_images": false,
+          "runtime_plan_id": "zcode-plan",
+          "runtimes": []
         }
       ]
     })).unwrap()
@@ -1118,6 +1128,25 @@ mod tests {
       opencode.with_initial_mcp_servers(vec![server]),
       Err(Error::InvalidRequest(_))
     ));
+  }
+
+  #[test]
+  fn saved_zcode_launch_preserves_the_exact_local_mcp_replacement() {
+    let request_id = Uuid::new_v4();
+    let launch = prepare(&launch_options(), Provider::ZCode, None, request_id, "prompt".into()).unwrap();
+    let stdio = McpServer::stdio("fixture-local", std::env::current_exe().unwrap());
+    assert!(
+      launch
+        .clone()
+        .with_initial_mcp_servers(vec![McpServer::http("fixture", "https://fixture.example/mcp")])
+        .is_err()
+    );
+    let launch = launch.with_initial_mcp_servers(vec![stdio.clone()]).unwrap();
+    let restored: CreateSession = serde_json::from_slice(&serde_json::to_vec(&launch).unwrap()).unwrap();
+    restored.validate_extensions().unwrap();
+    let prepared = restored.prepared_request();
+    assert_eq!(prepared.creation.request_id, request_id.to_string());
+    assert_eq!(prepared.initial_mcp_servers, vec![stdio]);
   }
 
   #[test]

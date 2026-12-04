@@ -9,16 +9,21 @@ use tokn_interaction_core::creation::ProviderCreationOptions;
 fn provider_creation_options(
   request: &CreateSessionWithExtensionsRequest,
 ) -> Result<Option<ProviderCreationOptions>, String> {
+  use tokn_interaction_core::Provider;
+
   let subagents = &request.initial_grok_subagents;
-  if request.creation.provider != tokn_interaction_core::Provider::Grok {
-    if !request.initial_mcp_servers.is_empty() {
-      return Err("Initial session MCP servers require a Grok launch".into());
+  match request.creation.provider {
+    Provider::Grok => tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers),
+    Provider::ZCode => tokn_interaction_core::validate_zcode_mcp_servers(&request.initial_mcp_servers),
+    _ if !request.initial_mcp_servers.is_empty() => {
+      return Err("Initial session MCP servers require a Grok or ZCode launch".into());
     }
-    if !subagents.is_empty() {
-      return Err("Initial Grok subagents require a Grok launch".into());
-    }
+    _ => Ok(()),
   }
-  tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers).map_err(|error| error.message)?;
+  .map_err(|error| error.message)?;
+  if request.creation.provider != Provider::Grok && !subagents.is_empty() {
+    return Err("Initial Grok subagents require a Grok launch".into());
+  }
   if !request.initial_opencode_tool_denials.is_empty() {
     if request.creation.provider != tokn_interaction_core::Provider::OpenCode {
       return Err("OpenCode tool denials require an OpenCode launch".into());
@@ -60,9 +65,9 @@ impl ViewerService {
     &self,
     request: CreateSessionWithMcpRequest,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
-    if request.creation.provider != tokn_interaction_core::Provider::Grok || request.initial_mcp_servers.is_empty() {
+    if request.initial_mcp_servers.is_empty() {
       return Err(SessionCreationError::not_started(
-        "Initial session MCP servers require a Grok launch and at least one server",
+        "Initial session MCP configuration requires at least one server",
       ));
     }
     self.create_session_with_extensions(request.into()).await

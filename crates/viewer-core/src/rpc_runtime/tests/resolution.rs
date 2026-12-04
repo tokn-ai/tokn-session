@@ -560,7 +560,7 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
   let host = Host {
     creation_path: None,
     creations: Weak::new(),
-    grok_mcp_directory: None,
+    session_configuration_directory: None,
     resolver: manager.0.resolver.clone(),
     codex_human_command_reviewer: None,
     uncertain_tool_leases: Default::default(),

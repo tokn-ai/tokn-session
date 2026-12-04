@@ -27,6 +27,8 @@ pub(super) enum Handle {
   ZCode {
     adapter: Arc<tokn_zcode_adapter::ZCodeAdapter>,
     history_path: PathBuf,
+    directory: PathBuf,
+    configuration_directory: Option<PathBuf>,
   },
   Qoder {
     adapter: Arc<tokn_qoder_adapter::QoderAdapter>,
@@ -273,16 +275,17 @@ async fn open(
   id: &str,
   profile: &RpcResolvedProfile,
   reviewer: Option<crate::CodexHumanCommandReviewer>,
-  grok_mcp_directory: Option<PathBuf>,
+  session_configuration_directory: Option<PathBuf>,
   grok_subagents: &[GrokSubagent],
 ) -> Result<Handle, RuntimeOpenError> {
   if profile.profile.provider == Provider::Grok {
+    let grok_mcp_directory = session_configuration_directory.as_deref().map(session_mcp::directory);
     return open_grok(id, profile, grok_mcp_directory, grok_subagents).await;
   }
   if profile.profile.provider == Provider::Codex {
     return open_codex(id, profile, reviewer).await;
   }
-  open_other_provider(id, profile)
+  open_other_provider(id, profile, session_configuration_directory)
     .await
     .map_err(RuntimeOpenError::unconfirmed)
 }
@@ -332,7 +335,11 @@ async fn open_codex(
   })
 }
 
-async fn open_other_provider(id: &str, profile: &RpcResolvedProfile) -> Result<Handle, String> {
+async fn open_other_provider(
+  id: &str,
+  profile: &RpcResolvedProfile,
+  session_configuration_directory: Option<PathBuf>,
+) -> Result<Handle, String> {
   let owned = profile.profile.mode == RpcRuntimeMode::Managed;
   let result = match profile.profile.provider {
     Provider::Codex => unreachable!("Codex startup preserves managed role cleanup evidence"),
@@ -381,11 +388,12 @@ async fn open_other_provider(id: &str, profile: &RpcResolvedProfile) -> Result<H
         return Err("ZCode requires a managed stdio runtime".into());
       }
       let history_path = tokn_session_zcode::ZCodeSessionSource::new(None).database_path()?;
+      let directory = cwd(profile)?;
       tokn_zcode_adapter::ZCodeAdapter::launch(tokn_zcode_adapter::LaunchOptions {
         runtime_id: id.into(),
         executable: path(profile)?,
         arguments: profile.profile.arguments.clone(),
-        directory: cwd(profile)?,
+        directory: directory.clone(),
         environment: profile.environment.clone(),
         history_path: history_path.clone(),
       })
@@ -393,6 +401,8 @@ async fn open_other_provider(id: &str, profile: &RpcResolvedProfile) -> Result<H
       .map(|adapter| Handle::ZCode {
         adapter: Arc::new(adapter),
         history_path,
+        directory,
+        configuration_directory: session_configuration_directory,
       })
     }
     Provider::Qoder => {
@@ -626,7 +636,7 @@ impl core_runtime::RuntimeHandle for Handle {
     request: &'a core_runtime::CreateNativeSessionRequest,
   ) -> AdapterFuture<'a, Result<core_runtime::NativeSessionDescriptor, InteractionError>> {
     Box::pin(async move {
-      if !request.initial_mcp_servers.is_empty() && !matches!(self, Self::Grok { .. }) {
+      if !request.initial_mcp_servers.is_empty() && !matches!(self, Self::Grok { .. } | Self::ZCode { .. }) {
         return Err(InteractionError::unsupported(
           "This provider does not accept initial session MCP servers",
         ));
@@ -688,12 +698,46 @@ impl core_runtime::RuntimeHandle for Handle {
             None,
           )
         }
-        Self::ZCode { adapter, .. } => {
+        Self::ZCode {
+          adapter,
+          history_path,
+          directory,
+          configuration_directory,
+        } => {
           let id = request
             .native_id
             .as_deref()
             .ok_or_else(|| InteractionError::invalid("ZCode creation requires a reserved ID"))?;
-          let created = adapter.create_session_with_id(id, request.model.clone()).await?;
+          let created = if request.initial_mcp_servers.is_empty() {
+            adapter.create_session_with_id(id, request.model.clone()).await?
+          } else {
+            validate_zcode_mcp_servers(&request.initial_mcp_servers)?;
+            if !adapter.supports_session_mcp_replacement() {
+              return Err(InteractionError::unsupported(
+                "This ZCode runtime does not support replacing session MCP servers",
+              ));
+            }
+            let storage = configuration_directory.clone().ok_or_else(|| {
+              InteractionError::unavailable("ZCode session MCP configuration requires private daemon storage")
+            })?;
+            let (native_id, database, cwd, runtime_cwd, servers) = (
+              id.to_owned(),
+              history_path.clone(),
+              request.working_directory.clone(),
+              directory.clone(),
+              request.initial_mcp_servers.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+              let identity = zcode_session_mcp::Identity::verified(&native_id, &database, &cwd)?;
+              identity.verify_directory(&runtime_cwd)?;
+              zcode_session_mcp::save_initial(&storage, identity, servers)
+            })
+            .await
+            .map_err(|_| InteractionError::unavailable("Could not save the initial ZCode MCP configuration"))??;
+            adapter
+              .create_session_with_id_and_mcp(id, request.model.clone(), &request.initial_mcp_servers)
+              .await?
+          };
           (
             created
               .target
@@ -866,7 +910,13 @@ impl core_runtime::RuntimeHandle for Handle {
           .map_err(|error| HistoryActivationError::Unconfirmed(error.message))?;
         return Ok(());
       }
-      let Self::ZCode { adapter, history_path } = self else {
+      let Self::ZCode {
+        adapter,
+        history_path,
+        directory,
+        configuration_directory,
+      } = self
+      else {
         return Handle::bind_native(self, id)
           .await
           .map_err(HistoryActivationError::Unconfirmed);
@@ -875,20 +925,30 @@ impl core_runtime::RuntimeHandle for Handle {
       if locator.provider != crate::model::ViewerProvider::ZCode || locator.session_id != id {
         return Err("The selected history does not match the ZCode session".into());
       }
-      let history_path = history_path.clone();
-      let same_source = tokio::task::spawn_blocking(move || {
-        locator.source_path.canonicalize().is_ok_and(|source| {
-          history_path
-            .canonicalize()
-            .is_ok_and(|runtime_source| source == runtime_source)
-        })
+      let (history_path, directory, configuration_directory) =
+        (history_path.clone(), directory.clone(), configuration_directory.clone());
+      let servers = tokio::task::spawn_blocking(move || {
+        let identity = zcode_session_mcp::Identity::verified(&locator.session_id, &locator.source_path, &directory)?;
+        identity.verify_database(&history_path)?;
+        match configuration_directory {
+          Some(storage) => zcode_session_mcp::load(&storage, &identity),
+          None => Ok(Vec::new()),
+        }
       })
       .await
-      .map_err(|_| "Could not verify the ZCode history source")?;
-      if !same_source {
-        return Err("The ZCode runtime uses a different history database".into());
+      .map_err(|_| HistoryActivationError::NotActivated("Could not verify the ZCode session configuration".into()))?
+      .map_err(|error| HistoryActivationError::NotActivated(error.message))?;
+      if servers.is_empty() {
+        adapter.resume_session(id).await.map_err(|error| error.message)?;
+      } else {
+        adapter.resume_session_with_mcp(id, &servers).await.map_err(|error| {
+          if error.kind == ErrorKind::Uncertain {
+            HistoryActivationError::Unconfirmed(error.message)
+          } else {
+            HistoryActivationError::NotActivated(error.message)
+          }
+        })?;
       }
-      adapter.resume_session(id).await.map_err(|error| error.message)?;
       Ok(())
     })
   }
@@ -919,7 +979,7 @@ impl Host {
         runtime_id,
         profile,
         reviewer,
-        self.grok_mcp_directory.clone(),
+        self.session_configuration_directory.clone(),
         &grok_subagents,
       )
       .await
@@ -928,7 +988,7 @@ impl Host {
 
     let id = runtime_id.to_owned();
     let profile = profile.clone();
-    let grok_mcp_directory = self.grok_mcp_directory.clone();
+    let session_configuration_directory = self.session_configuration_directory.clone();
     let reservations = self.uncertain_tool_leases.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
     let (accept, accepted) = tokio::sync::oneshot::channel();
@@ -941,7 +1001,15 @@ impl Host {
           .unwrap_or_else(|error| error.into_inner())
           .push(lease.clone());
       };
-      match open(&id, &profile, reviewer, grok_mcp_directory, &grok_subagents).await {
+      match open(
+        &id,
+        &profile,
+        reviewer,
+        session_configuration_directory,
+        &grok_subagents,
+      )
+      .await
+      {
         Ok(handle) => {
           let pinned = Arc::new(InstalledHandle {
             handle,
@@ -1033,7 +1101,7 @@ impl core_runtime::RuntimeHost for Host {
         "This provider does not accept session launch options",
       ));
     }
-    if request.provider_options.is_some() && self.grok_mcp_directory.is_none() {
+    if request.provider_options.is_some() && self.session_configuration_directory.is_none() {
       return Err(InteractionError::unavailable(
         "Grok session extensions require a private daemon configuration directory",
       ));
@@ -1105,8 +1173,11 @@ impl core_runtime::RuntimeHost for Host {
         return Ok(None);
       }
       let root = tokn_session_grok::GrokSessionSource::new(None).session_root()?;
-      let config =
-        grok_attachment_configuration(key, native_id, &root, cwd, self.grok_mcp_directory.as_deref()).await?;
+      let grok_mcp_directory = self
+        .session_configuration_directory
+        .as_deref()
+        .map(session_mcp::directory);
+      let config = grok_attachment_configuration(key, native_id, &root, cwd, grok_mcp_directory.as_deref()).await?;
       if config.subagents.is_empty() {
         return Ok(None);
       }
