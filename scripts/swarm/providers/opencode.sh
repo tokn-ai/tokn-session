@@ -237,3 +237,40 @@ provider_exercise_input() {
 opencode_question_answered() {
   opencode_model_audit >"$1" && jq -e '.native_questions == 1 and .answered_questions == 1' "$1" >/dev/null
 }
+
+opencode_prove_worker_creation() {
+  local job=$1 replayed=$2 first=$3 reply=$4 receipt native model="$evidence_dir/opencode-creation-model.json"
+  receipt=$(jq -ce '
+    .receipt | select(.provider == "opencode" and .status == "idle" and .creation_phase == "ready" and
+      .creation_input_state == "accepted") | {session_id,session_key,request_id}
+  ' <<<"$replayed")
+  native=$(jq -er '.session_id | select(startswith("ses_"))' <<<"$receipt")
+  jq -e --arg job "$job" --argjson exact "$receipt" '
+    .run.managed.request_id == $job and .run.managed.daemon_request_id == $exact.request_id and
+    (.receipt | .provider == "opencode" and {session_id,session_key,request_id} == $exact)
+  ' "$evidence_dir/opencode-permission.json" >/dev/null
+  provider_transcript "$native" | jq -es --arg first "$first" --arg reply "$reply" '
+    def count($role; $text): [ .[] | select(.type == "message" and .role == $role and
+      (.text // "" | contains($text))) ] | length;
+    count("user"; $first) == 1 and count("assistant"; $reply) == 1
+  ' >/dev/null
+  opencode_model_audit >"$model"
+  jq -e --arg job "$job" '
+    select(.user_turns == 1 and .native_questions == 1 and .answered_questions == 1) |
+    {provider:"opencode", job:$job, creation_phase:"ready", first_input:"accepted", first_model_requests:.user_turns,
+      native_questions, answered_questions, same_native_session:true, exact_dispatch_replay:true}
+  ' "$model" >"$evidence_dir/opencode-creation-proof.json"
+  printf '%s\n' 'OpenCode accepted the initial input once and replayed dispatch on the original native worker without another model turn.'
+}
+
+opencode_creation_diagnostics() {
+  local watch="$evidence_dir/direct-private-watch.jsonl"
+  [[ -s "$watch" ]] || return 0
+  tail -n 32 "$watch" | jq -Rn '
+    [inputs | fromjson? | .receipt | select(.provider == "opencode") |
+      {revision,status,creation_phase,creation_input_state,
+        native_session_bound:(.session_id != null and .session_key != null),
+        message:((.message // "")[:300]),last_turn_error:((.last_turn_error // "")[:300])}
+    ] | {recent_worker_receipts: (unique_by(.revision) | .[-8:])}
+  ' >"$evidence_dir/opencode-creation-at-failure.json"
+}

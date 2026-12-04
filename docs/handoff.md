@@ -228,6 +228,12 @@ on the launching runner or `project coordinator watch` on the coordinator
 client. The worker watch pauses while it cannot verify project access. The
 private coordinator watch also works while the project host is offline.
 Human requests, follow-ups, and Stop reuse the daemon's verified sessions.
+During native creation, a startup event can advance the live cache while a
+state or pending-request query is in flight. Swarm's first input waits for
+bounded recovery of those reads on the exact created session. The original
+message then uses its durable receipt and is admitted once. The isolated
+OpenCode fixture records the worker's creation and replay evidence before
+running its separate coordinator scenario.
 Worker answers reserve a private intent before delivery. On the original
 runner, `project answer-status JOB --request-id ID` checks its exact receipt
 even after the prompt clears. An identical retry reads the same outcome, and

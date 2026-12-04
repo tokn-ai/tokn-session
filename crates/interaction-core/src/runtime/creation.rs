@@ -1,5 +1,8 @@
 //! Explicit native creation and adoption without an implicit native resume.
 use super::*;
+use crate::service::ReadFailure;
+
+const CREATED_BASELINE_RETRIES: usize = 2;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RuntimeSelection {
@@ -279,17 +282,13 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     request_id: String,
     command: Command,
   ) -> Result<Reply, InteractionError> {
-    self.check_created(created)?;
     for command in [Command::State, Command::PendingInteractions] {
       self
-        .0
-        .interactions
-        .execute(InteractionRequest {
-          request_id: uuid::Uuid::new_v4().to_string(),
-          target: created.target.clone(),
-          command,
-        })
+        .read_created_baseline(created, uuid::Uuid::new_v4().to_string(), command)
         .await?;
+    }
+    if matches!(command, Command::State | Command::PendingInteractions) {
+      return self.read_created_baseline(created, request_id, command).await;
     }
     self.check_created(created)?;
     self
@@ -301,6 +300,47 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         command,
       })
       .await
+  }
+
+  async fn read_created_baseline(
+    &self,
+    created: &CreatedNativeSession,
+    request_id: String,
+    command: Command,
+  ) -> Result<Reply, InteractionError> {
+    let request = InteractionRequest {
+      request_id,
+      target: created.target.clone(),
+      command,
+    };
+    let mut retries = CREATED_BASELINE_RETRIES;
+    loop {
+      self.check_created(created)?;
+      let result = self.0.interactions.read_baseline(&request).await;
+      self.check_created(created)?;
+      match result {
+        Ok(reply) => return Ok(reply),
+        Err(ReadFailure::GenerationAdvanced) if retries > 0 => {
+          // Native startup can publish state while its baseline is in flight.
+          // Retry the read on the same live instance before admitting input.
+          if !self
+            .0
+            .interactions
+            .snapshot(&created.target.runtime_id)
+            .is_some_and(|snapshot| {
+              snapshot.descriptor.instance_id == created.target.instance_id
+                && snapshot.connected
+                && !snapshot.reattach_required
+            })
+          {
+            return Err(ReadFailure::GenerationAdvanced.into());
+          }
+          retries -= 1;
+          tokio::task::yield_now().await;
+        }
+        Err(error) => return Err(error.into()),
+      }
+    }
   }
 
   /// Publish an exact host-verified history key for an already created target.

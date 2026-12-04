@@ -17,6 +17,28 @@ type Outcome = Result<Reply, InteractionError>;
 type InteractionKey = (Option<String>, String);
 type ShutdownCompletion = watch::Receiver<Option<Vec<InteractionError>>>;
 
+pub(crate) enum ReadFailure {
+  GenerationAdvanced,
+  Interaction(InteractionError),
+}
+
+impl From<InteractionError> for ReadFailure {
+  fn from(error: InteractionError) -> Self {
+    Self::Interaction(error)
+  }
+}
+
+impl From<ReadFailure> for InteractionError {
+  fn from(error: ReadFailure) -> Self {
+    match error {
+      ReadFailure::GenerationAdvanced => {
+        Self::unavailable("Live state advanced during the query; refresh its baseline")
+      }
+      ReadFailure::Interaction(error) => error,
+    }
+  }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct RuntimeSnapshot {
   pub descriptor: RuntimeDescriptor,
@@ -282,7 +304,7 @@ impl InteractionService {
     .unwrap_or_else(|_| Err(InteractionError::uncertain("Runtime detach was interrupted")))
   }
 
-  pub async fn execute(&self, request: InteractionRequest) -> Outcome {
+  fn request_runtime(&self, request: &InteractionRequest) -> Result<Arc<RuntimeEntry>, InteractionError> {
     validate_id(&request.request_id)?;
     validate_id(&request.target.runtime_id)?;
     validate_id(&request.target.instance_id)?;
@@ -300,6 +322,41 @@ impl InteractionService {
     if entry.descriptor.instance_id != request.target.instance_id {
       return Err(stale());
     }
+    Ok(entry)
+  }
+
+  fn available_descriptor(
+    &self,
+    entry: &RuntimeEntry,
+    operation: Operation,
+  ) -> Result<RuntimeDescriptor, InteractionError> {
+    if self.0.stopping.load(Ordering::Acquire) || entry.closing.load(Ordering::Acquire) {
+      return Err(InteractionError::unavailable("Runtime is closing"));
+    }
+    let descriptor = current_descriptor(entry)?;
+    if !descriptor.capabilities.supports(operation) {
+      let reason = descriptor
+        .capabilities
+        .operations
+        .get(&operation)
+        .and_then(|capability| capability.reason.clone())
+        .unwrap_or_else(|| format!("{operation:?} is unavailable on this runtime"));
+      return Err(InteractionError::unsupported(reason));
+    }
+    Ok(descriptor)
+  }
+
+  pub(crate) async fn read_baseline(&self, request: &InteractionRequest) -> Result<Reply, ReadFailure> {
+    if !matches!(request.command, Command::State | Command::PendingInteractions) {
+      return Err(InteractionError::invalid("Expected a baseline query").into());
+    }
+    let entry = self.request_runtime(request)?;
+    self.available_descriptor(&entry, request.command.operation())?;
+    read_query(&entry, request).await
+  }
+
+  pub async fn execute(&self, request: InteractionRequest) -> Outcome {
+    let entry = self.request_runtime(&request)?;
     if request.command.is_mutation() {
       let scope =
         serde_json::to_string(&request.target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
@@ -318,20 +375,7 @@ impl InteractionService {
         return response;
       }
     }
-    if self.0.stopping.load(Ordering::Acquire) || entry.closing.load(Ordering::Acquire) {
-      return Err(InteractionError::unavailable("Runtime is closing"));
-    }
-    let descriptor = current_descriptor(&entry)?;
-    let operation = request.command.operation();
-    if !descriptor.capabilities.supports(operation) {
-      let reason = descriptor
-        .capabilities
-        .operations
-        .get(&operation)
-        .and_then(|capability| capability.reason.clone())
-        .unwrap_or_else(|| format!("{operation:?} is unavailable on this runtime"));
-      return Err(InteractionError::unsupported(reason));
-    }
+    let descriptor = self.available_descriptor(&entry, request.command.operation())?;
     if let Command::Message { input, .. } = &request.command {
       if input.text.trim().is_empty() && input.images.is_empty() {
         return Err(InteractionError::invalid("Message cannot be empty"));
@@ -353,17 +397,7 @@ impl InteractionService {
       validate_edit_last_message(text, expected_message_id)?;
     }
     if !request.command.is_mutation() {
-      let generation = entry.cache.lock().unwrap_or_else(|error| error.into_inner()).generation;
-      let reply = entry.adapter.execute(request.clone()).await?;
-      validate_reply(&request, &reply)?;
-      let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-      if matches!(reply, Reply::State(_) | Reply::Interactions(_)) && cache.generation != generation {
-        return Err(InteractionError::unavailable(
-          "Live state advanced during the query; refresh its baseline",
-        ));
-      }
-      apply_reply(&mut cache, &request, &reply);
-      return Ok(reply);
+      return read_query(&entry, &request).await.map_err(Into::into);
     }
     if request.target.session_id.is_none() {
       return Err(InteractionError::invalid(
@@ -561,6 +595,18 @@ impl InteractionService {
     }
     errors
   }
+}
+
+async fn read_query(entry: &RuntimeEntry, request: &InteractionRequest) -> Result<Reply, ReadFailure> {
+  let generation = entry.cache.lock().unwrap_or_else(|error| error.into_inner()).generation;
+  let reply = entry.adapter.execute(request.clone()).await?;
+  validate_reply(request, &reply)?;
+  let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+  if matches!(reply, Reply::State(_) | Reply::Interactions(_)) && cache.generation != generation {
+    return Err(ReadFailure::GenerationAdvanced);
+  }
+  apply_reply(&mut cache, request, &reply);
+  Ok(reply)
 }
 
 fn current_descriptor(entry: &RuntimeEntry) -> Result<RuntimeDescriptor, InteractionError> {
