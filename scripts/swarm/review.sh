@@ -173,10 +173,101 @@ run_swarm_review() (
     ' >/dev/null
   }
 
+  verify_task_view_redaction() {
+    local view=$1
+    local -a private_markers=(
+      -e /fixture/workspaces/ -e /fixture/reviewer-private/
+      -e "$worker" -e "$other_worker" -e "$recipient_worker" -e "$pilot_native" -e "$reviewer_native"
+      -e SWARM_CI_FORGE_ONLY_ -e SWARM_HANDOFF_ -e DOCKER_HANDOFF_ -e "$reply" -e "$note"
+    )
+    jq -e '
+      all(.. | objects;
+        (has("native_session_id") or has("session_id") or has("session_key") or has("daemon_request_id") or
+          has("runner_id") or has("git_common_dir") or has("body")) | not)
+    ' "$view" >/dev/null
+    if grep -Fq "${private_markers[@]}" -- "$view"; then
+      fail 'The task view exposed private runner, peer, or forge data.'
+    fi
+  }
+
+  verify_export_a_task_trace() {
+    local view=$1 member=$2
+    jq -e --arg member "$member" --arg job "$job" --arg pilot "$pilot_id" --arg artifact "$verification_artifact" \
+      --arg base "$base" --arg admitted "$old" '
+      . as $task |
+      .member_id == $member and .project_id != null and
+      (.revision | type == "number") and (.board_revision | type == "number") and
+      (.task | .id == "export-a" and .assignee == "pilot" and .prompt == "Create synthetic export A." and .handoffs == []) and
+      .job_owners == {($pilot):"pilot"} and
+      (.jobs | length == 1 and (.[0] | .id == $job and .task == "export-a" and .owner == $pilot and .provider == "grok" and
+        (.target | .repository == "fixture-owner/swarm-reviews" and .branch == "export-a" and
+          .head == $admitted and .base_ref == "refs/heads/dev" and .base_head == $base) and
+        (.observation | .has_session and .worktree == "clean"))) and
+      (.reviews | length == 1 and (.[0] | .job == $job and
+        (.link | .repository == "fixture-owner/swarm-reviews" and .number == 7 and .base_branch == "dev" and .head_branch == "export-a"))) and
+      (.artifacts | all(.[]; .task == "export-a") and any(.[]; .id == $artifact and .author == $pilot)) and
+      (.attention | .project_id == $task.project_id and .member_id == $member and .revision == $task.revision and
+        all(.items[]; .job.task == "export-a" and .job.job_id == $job))
+    ' "$view" >/dev/null
+    verify_task_view_redaction "$view"
+  }
+
+  verify_open_task_review() {
+    local view=$1 head=$2 state=$3 kind=$4 expected=$5
+    jq -e --arg job "$job" --arg base "$base" --arg head "$head" --arg state "$state" --arg kind "$kind" \
+      --argjson expected "$expected" '
+      def exact: .base_sha == $base and .head_sha == $head and .ci == $state and .failure_diagnostics == $expected;
+      .task.completion == null and (.reviews[0].evidence | .open and (.merged | not) and exact) and
+      any(.attention.items[]; .kind == $kind and (.pull_request | .number == 7 and exact) and
+        (.next_action | (.runner_only | not) and
+          .args == ["project","review",$job,"--expect-base",$base,"--expect-head",$head,"--diff"])) and
+      (if $state == "passing" then
+        all(.attention.items[]; .kind != "ci_failing" and .pull_request.failure_diagnostics == null)
+      else true end)
+    ' "$view" >/dev/null
+  }
+
+  verify_export_b_task_trace() {
+    local view=$1
+    jq -e --arg reviewer "$reviewer_id" --arg pilot "$pilot_id" --arg old_job "$other_job" --arg new_job "$verified_job" \
+      --arg artifact "$verification_report" --arg head "$old" '
+      .member_id == $reviewer and
+      (.task | .id == "export-b" and .assignee == "reviewer" and any(.handoffs[]; .from == "pilot" and .to == "reviewer" and
+        (.note | contains("DOCKER_VERIFY_EXPORT_A " + $head)))) and
+      .job_owners == {($pilot):"pilot",($reviewer):"reviewer"} and
+      (.jobs | length == 2 and all(.[]; .task == "export-b") and
+        any(.[]; .id == $old_job and .owner == $pilot and .target.branch == "export-b") and
+        any(.[]; .id == $new_job and .owner == $reviewer and .target.branch == "export-b-follow-up")) and
+      .reviews == [] and all(.attention.items[]; .job.task == "export-b") and
+      (.artifacts | all(.[]; .task == "export-b") and any(.[]; .id == $artifact and .author == $reviewer))
+    ' "$view" >/dev/null
+    verify_task_view_redaction "$view"
+  }
+
+  resume_task_view() {
+    local view=$1 head=$2 after watch_pid
+    local stream="$evidence_dir/task-watch-after-restart.jsonl"
+    after=$(jq -er '.revision | numbers' "$evidence_dir/task-before-restart.json")
+    SWARM_FIXTURE_PROJECT_TIMEOUT=30 as_shared_observer task export-a --watch --after "$after" </dev/null \
+      >"$stream" 2>"$evidence_dir/task-watch-after-restart.log" &
+    watch_pid=$!
+    wait_for 'the resumed task watch shows the passing revision' 80 0.25 private_watch_event "$stream" '
+      .task.id == "export-a" and .revision > $after and
+        any(.reviews[]; .job == $job and .evidence.head_sha == $head and .evidence.ci == "passing")
+    ' --arg job "$job" --arg head "$head" --argjson after "$after"
+    kill "$watch_pid" 2>/dev/null || true
+    wait "$watch_pid" 2>/dev/null || true
+    jq -ces --arg job "$job" --arg head "$head" --argjson after "$after" '
+      first(.[] | select(.task.id == "export-a" and .revision > $after and
+        any(.reviews[]; .job == $job and .evidence.head_sha == $head and .evidence.ci == "passing")))
+    ' "$stream" >"$view"
+  }
+
   record_shared_ci() {
     local phase=$1 head=$2 state=$3 kind=ci_failing expected=${4:-$ci_failures}
     local attention="$evidence_dir/attention-$phase.json" timeline="$evidence_dir/timeline-ci-$phase.json"
     local snapshot="$evidence_dir/ci-snapshot-$phase.json" before after label
+    local task_view="$evidence_dir/task-$phase.json"
     if [[ $state == passing ]]; then
       kind=open_review
       expected=null
@@ -187,20 +278,35 @@ run_swarm_review() (
     as_shared_observer attention >"$attention"
     as_shared_observer timeline export-a --after "$timeline_start" >"$timeline"
     as_shared_observer status >"$snapshot"
+    case $phase in
+      before-restart)
+        as_shared_observer task export-a >"$task_view"
+        ;;
+      passing-after-restart)
+        resume_task_view "$task_view" "$head"
+        ;;
+    esac
     if [[ $phase == after-restart ]]; then
       SWARM_FIXTURE_PROJECT_TEXT=1 as_shared_observer attention >"$evidence_dir/ci-attention.txt"
       SWARM_FIXTURE_PROJECT_TEXT=1 as_shared_observer timeline export-a --after "$timeline_start" >"$evidence_dir/ci-timeline.txt"
+      SWARM_FIXTURE_PROJECT_TEXT=1 as_shared_observer task export-a >"$evidence_dir/task-after-restart.txt"
+      grep -Fq -- "$job" "$evidence_dir/task-after-restart.txt"
       for label in 'Export fixture check' 'continuous-integration/export-fixture'; do
         grep -Fq -- "$label" "$evidence_dir/ci-attention.txt"
         grep -Fq -- "$label" "$evidence_dir/ci-timeline.txt"
+        grep -Fq -- "$label" "$evidence_dir/task-after-restart.txt"
       done
-      if grep -Fq 'SWARM_CI_FORGE_ONLY_' "$evidence_dir/ci-attention.txt" "$evidence_dir/ci-timeline.txt"; then
-        fail 'CI attention or timeline text exposed forge-only details.'
+      if grep -Fq 'SWARM_CI_FORGE_ONLY_' "$evidence_dir/ci-attention.txt" "$evidence_dir/ci-timeline.txt" "$evidence_dir/task-after-restart.txt"; then
+        fail 'Shared project text exposed forge-only CI details.'
       fi
     fi
     after=$(forge_json audit | jq -er .request_count)
     test "$before" = "$after"
     docker exec "$observer" test ! -e /tmp/swarm-forge-without-actor
+    if [[ -f "$task_view" ]]; then
+      verify_export_a_task_trace "$task_view" "$(jq -er .member_id "$attention")"
+      verify_open_task_review "$task_view" "$head" "$state" "$kind" "$expected"
+    fi
 
     jq -e --arg job "$job" --arg base "$base" --arg head "$head" --arg kind "$kind" --arg state "$state" \
       --argjson expected "$expected" '
@@ -227,6 +333,35 @@ run_swarm_review() (
     jq -n --arg head "$head" --argjson count "$after" '
       {head_sha:$head, forge_request_count:$count, observer_forge_requests:0}
     ' >"$evidence_dir/ci-observer-$phase.json"
+  }
+
+  record_merged_task_views() {
+    local before after actor client member view
+    before=$(forge_json audit | jq -er .request_count)
+    for actor in pilot reviewer; do
+      if [[ $actor == pilot ]]; then
+        client=$owner
+        member=$pilot_id
+      else
+        client=$reviewer
+        member=$reviewer_id
+      fi
+      view="$evidence_dir/task-merged-$actor.json"
+      SWARM_FIXTURE_FORGE_ACTOR= project "$client" task export-a >"$view"
+      docker exec "$client" test ! -e /tmp/swarm-forge-without-actor
+      verify_export_a_task_trace "$view" "$member"
+      jq -e --arg head "$revised" --arg merge "$merged" '
+        .task.completion.by == "pilot" and .jobs[0].observation.head == $head and
+        (.reviews[0].evidence | .merged and (.open | not) and .base_sha == $merge and .head_sha == $head and
+          .merge_commit == $merge and .failure_diagnostics == null) and
+        all(.attention.items[]; .kind != "ci_failing" and .kind != "open_review")
+      ' "$view" >/dev/null
+    done
+    SWARM_FIXTURE_FORGE_ACTOR= project "$reviewer" task export-b >"$evidence_dir/task-handoff-reviewer.json"
+    docker exec "$reviewer" test ! -e /tmp/swarm-forge-without-actor
+    verify_export_b_task_trace "$evidence_dir/task-handoff-reviewer.json"
+    after=$(forge_json audit | jq -er .request_count)
+    test "$before" = "$after"
   }
 
   blocked_merge_git_state() {
@@ -816,6 +951,7 @@ run_swarm_review() (
     .observation.has_session and .review.link.number == 7 and
     .review.evidence.head_sha == $revised and .review.evidence.merge_commit == $merged
   ' "$evidence_dir/merged-job.json" >/dev/null
+  record_merged_task_views
   as_reviewer artifact show "$verification_artifact" | jq -e --arg id "$verification_artifact" \
     --arg body "$verification_body" '
     .id == $id and .task == "export-a" and (.body | rtrimstr("\n")) == $body

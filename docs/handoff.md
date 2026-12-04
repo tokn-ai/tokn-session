@@ -53,6 +53,11 @@ failure names and outcomes share the review sample's base and head. Attention,
 task history, and the read-only Viewer render them without forge links or logs.
 Versioned project responses keep older readers compatible. Project and
 attention watches resume their last displayed revision after transient errors.
+`project task TASK` opens the current shared task, including its handoffs,
+worker checkout summaries, review and CI evidence, artifacts, and attention
+items. Its watch resumes from a project revision, which can advance when
+another task changes. Exact review uses the linked PR's displayed base and
+head, and native controls open on the original runner.
 `project recover-watchers` restores the original runner's job observers and
 the profile's enabled checks-only CI watches after a client restart. It checks
 the retained bindings and reports the local disposition of each watcher.

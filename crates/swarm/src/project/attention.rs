@@ -73,12 +73,25 @@ struct Action {
 }
 
 pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionView<'_> {
+  scoped(snapshot, member_id, None)
+}
+
+pub(super) fn task<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: &str) -> AttentionView<'a> {
+  scoped(snapshot, member_id, Some(task))
+}
+
+fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>) -> AttentionView<'a> {
   let owners: BTreeMap<_, _> = snapshot
     .members
     .iter()
     .map(|member| (member.id, member.name.as_str()))
     .collect();
-  let jobs: BTreeMap<_, _> = snapshot.jobs.iter().map(|job| (job.id, job)).collect();
+  let jobs: BTreeMap<_, _> = snapshot
+    .jobs
+    .iter()
+    .filter(|job| task.is_none_or(|task| job.task == task))
+    .map(|job| (job.id, job))
+    .collect();
   let closed_tasks: BTreeSet<_> = snapshot
     .tasks
     .iter()
@@ -88,7 +101,7 @@ pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionV
   let reference = |job: &SharedJob| owners.get(&job.owner).copied();
   let mut items = Vec::new();
 
-  if snapshot.peer_pending.incoming > 0 {
+  if task.is_none() && snapshot.peer_pending.incoming > 0 {
     items.push(Item {
       kind: Kind::PeerRequests,
       job: None,
@@ -101,7 +114,7 @@ pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionV
     });
   }
 
-  for job in &snapshot.jobs {
+  for &job in jobs.values() {
     let Some(observation) = &job.observation else { continue };
     let job_reference = JobReference::new(job, reference(job));
     let runner_only = job.owner == member_id;
@@ -129,6 +142,9 @@ pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionV
   for review in &snapshot.reviews {
     let Some(evidence) = &review.evidence else { continue };
     let job = jobs.get(&review.job).map(|job| JobReference::new(job, reference(job)));
+    if task.is_some() && job.is_none() {
+      continue;
+    }
     let is_owner = job.is_some_and(|job| job.owner_id == member_id);
     if review.feedback_needs_confirmation > 0 && is_owner {
       items.push(Item::review(
@@ -302,10 +318,16 @@ pub(super) fn display(view: &AttentionView<'_>, json: bool) -> Result<()> {
   if json {
     return print_json(view);
   }
+  if !view.items.is_empty() {
+    print_line(format_args!("Project attention at revision {}", view.revision))?;
+  }
+  display_items(view)
+}
+
+pub(super) fn display_items(view: &AttentionView<'_>) -> Result<()> {
   if view.items.is_empty() {
     return print_line(format_args!("Nothing needs attention"));
   }
-  print_line(format_args!("Project attention at revision {}", view.revision))?;
   for item in &view.items {
     let label = item.label();
     if let Some(pull) = item.pull_request {
@@ -410,6 +432,33 @@ mod tests {
     }
   }
 
+  fn failing_review(job: Uuid) -> ReviewSummary {
+    ReviewSummary {
+      job,
+      link: SharedReviewLink {
+        repository_id: 1,
+        repository: "example/repo".into(),
+        number: 42,
+        base_branch: "dev".into(),
+        head_branch: "export".into(),
+      },
+      revision: 1,
+      epoch: 1,
+      pending_feedback: 0,
+      feedback_needs_confirmation: 0,
+      evidence: Some(ReviewEvidence {
+        base_sha: "b".repeat(40),
+        head_sha: "c".repeat(40),
+        ci: CiState::Failing,
+        failure_diagnostics: None,
+        open: true,
+        draft: false,
+        merged: false,
+        merge_commit: None,
+      }),
+    }
+  }
+
   #[test]
   fn superseded_failure_stays_hidden_but_the_current_worker_and_other_missing_checkout_are_actionable() -> Result<()> {
     let older = job(1, JobStatus::Failed, WorktreeStatus::Clean, 3);
@@ -439,30 +488,8 @@ mod tests {
     let stopped = job(1, JobStatus::Stopped, WorktreeStatus::Missing, 3);
     let mut task = Task::new("export", "river", "Fixture task prompt")?;
     task.complete("river", "Fixture completed")?;
-    let review = ReviewSummary {
-      job: stopped.id,
-      link: SharedReviewLink {
-        repository_id: 1,
-        repository: "example/repo".into(),
-        number: 42,
-        base_branch: "dev".into(),
-        head_branch: "export".into(),
-      },
-      revision: 1,
-      epoch: 1,
-      pending_feedback: 2,
-      feedback_needs_confirmation: 0,
-      evidence: Some(ReviewEvidence {
-        base_sha: "b".repeat(40),
-        head_sha: "c".repeat(40),
-        ci: CiState::Failing,
-        failure_diagnostics: None,
-        open: true,
-        draft: false,
-        merged: false,
-        merge_commit: None,
-      }),
-    };
+    let mut review = failing_review(stopped.id);
+    review.pending_feedback = 2;
     let mut snapshot = snapshot(task, vec![stopped.clone()], vec![review]);
     snapshot.peer_pending = PeerPending {
       incoming: 1,
@@ -504,30 +531,7 @@ mod tests {
   fn duplicate_failure_uses_the_evidence_with_named_checks() -> Result<()> {
     let first = job(1, JobStatus::Idle, WorktreeStatus::Clean, 3);
     let second = job(2, JobStatus::Idle, WorktreeStatus::Clean, 4);
-    let legacy = ReviewSummary {
-      job: first.id,
-      link: SharedReviewLink {
-        repository_id: 1,
-        repository: "example/repo".into(),
-        number: 42,
-        base_branch: "dev".into(),
-        head_branch: "export".into(),
-      },
-      revision: 1,
-      epoch: 1,
-      pending_feedback: 0,
-      feedback_needs_confirmation: 0,
-      evidence: Some(ReviewEvidence {
-        base_sha: "b".repeat(40),
-        head_sha: "c".repeat(40),
-        ci: CiState::Failing,
-        failure_diagnostics: None,
-        open: true,
-        draft: false,
-        merged: false,
-        merge_commit: None,
-      }),
-    };
+    let legacy = failing_review(first.id);
     let mut enriched = legacy.clone();
     enriched.job = second.id;
     enriched.evidence.as_mut().unwrap().failure_diagnostics = Some(FailureDiagnostics {
@@ -552,6 +556,53 @@ mod tests {
       items[0]["pull_request"]["failure_diagnostics"]["checks"][0]["label"],
       "Export checks"
     );
+    Ok(())
+  }
+
+  #[test]
+  fn task_attention_filters_before_deduplicating_reviews() -> Result<()> {
+    let mut unrelated = job(1, JobStatus::Stopped, WorktreeStatus::Missing, 3);
+    unrelated.task = "audit".into();
+    let selected = job(2, JobStatus::Running, WorktreeStatus::Dirty, 4);
+    let mut review = failing_review(selected.id);
+    review.pending_feedback = 1;
+    let mut snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![unrelated.clone(), selected.clone()],
+      vec![failing_review(unrelated.id), review],
+    );
+    snapshot.tasks.push(Task::new("audit", "river", "Check older exports")?);
+    snapshot.peer_pending.incoming = 1;
+
+    let project = project(&snapshot, selected.owner);
+    assert!(project.items.iter().any(|item| item.kind == Kind::PeerRequests));
+    assert!(project.items.iter().any(|item| item.kind == Kind::WorktreeMissing));
+    assert_eq!(
+      project
+        .items
+        .iter()
+        .find(|item| item.kind == Kind::CiFailing)
+        .and_then(|item| item.job)
+        .unwrap()
+        .job_id,
+      unrelated.id
+    );
+
+    let scoped = serde_json::to_value(task(&snapshot, selected.owner, "export"))?;
+    let items = scoped["items"].as_array().unwrap();
+    assert_eq!(
+      items
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect::<Vec<_>>(),
+      ["worker_needs_input", "ci_failing", "pending_feedback"]
+    );
+    assert!(
+      items
+        .iter()
+        .all(|item| { item["job"]["task"] == "export" && item["job"]["job_id"] == json!(selected.id) })
+    );
+    assert_eq!(items[1]["next_action"]["args"][2], json!(selected.id));
     Ok(())
   }
 }
