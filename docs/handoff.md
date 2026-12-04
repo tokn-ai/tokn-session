@@ -90,7 +90,10 @@ and launch workers using a teammate's exact local checkout approvals. They can
 read the contents of a selected shared artifact by ID. Native tool permissions
 use the existing local controls. `scripts/test-swarm-docker.sh` runs the
 dispatch-to-squash scenario with real Grok processes, separate client state,
-loopback model and forge fixtures, and a real bare Git remote. The same runner
+loopback model and forge fixtures, and a real bare Git remote. The reviewer
+picks up a handed-off task, launches a worker from their own approved
+worktree, and returns verification of the exact revision that goes to PR
+review. The same runner
 accepts `--provider pi` and `--provider opencode` for isolated direct dispatch,
 exact replay, owner input, follow-up, Stop, and teammate privacy checks.
 OpenCode adds the two-coordinator planning, peer and approved-worker scenario. The

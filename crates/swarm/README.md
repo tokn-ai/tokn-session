@@ -43,10 +43,13 @@ Docker mounts the cache read-only and builds with networking disabled.
 Three disposable containers run the owner, reviewer and observer over isolated
 loopback, with distinct profiles and daemons. A scripted model drives real
 Grok processes. A synthetic GitHub API gets its diffs and CI results from a
-real bare Git remote in the fixture. The run exercises exact worktree preparation
-and retry, parallel workers, private peer replies, host and daemon recovery,
-worker PR creation and retry, routed reviewer feedback, exact Git publication,
-simulated squash merge, and worktree cleanup eligibility.
+real bare Git remote in the fixture. The run exercises exact worktree
+preparation and retry, parallel workers, private peer replies, and host and
+daemon recovery. After a handoff, the reviewer launches an approved worker
+in a separate checkout. That worker verifies the exact failing revision
+that the pilot later opens for review. The run also covers PR creation and
+retry, routed reviewer feedback, exact Git publication, simulated squash
+merge, and worktree cleanup eligibility.
 Evidence is written to the reported directory under `target/swarm-docker`.
 
 To exercise direct workers with Pi or OpenCode, use the same runner with
