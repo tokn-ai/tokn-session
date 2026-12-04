@@ -117,6 +117,11 @@ the original job and checkout. After restarting the runner, it replays
 the original dispatch and sends a fresh prompt to the same native session.
 The shared timeline records the unavailable worker and its recovery, and
 the synthetic model verifies the interrupted prompt reached it once.
+Over SSH, the witness starts a timeline watch at a saved cursor and loses
+its project forward while the runner is interrupted. The same watch resumes
+after reconnecting. A separate read from the saved cursor verifies the
+running, unavailable, and recovered states for that same job. The held
+input and native receipt stay on the runner.
 
 Set `SWARM_FIXTURE_OBSERVER_OUTAGE=1` to also exercise loss of the job's
 progress observer while the native session stays available. The reviewer

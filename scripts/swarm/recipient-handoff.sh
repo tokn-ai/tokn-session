@@ -28,7 +28,7 @@ recipient_pilot_receipts() {
 }
 
 recipient_interruption_audit() {
-  docker exec "$owner" /fixture/out/bun -e '
+  docker exec "${2:-$owner}" /fixture/out/bun -e '
     const response = await fetch("http://127.0.0.1:7670/worker-interruption/" + process.argv[1],
       { signal: AbortSignal.timeout(2000) });
     if (!response.ok) process.exit(1);
@@ -37,7 +37,7 @@ recipient_interruption_audit() {
 }
 
 recipient_interruption_once() {
-  recipient_interruption_audit "$1" >"$2" && jq -e '.requests == 1' "$2" >/dev/null
+  recipient_interruption_audit "$1" "${3:-$owner}" >"$2" && jq -e '.requests == 1' "$2" >/dev/null
 }
 
 recipient_interruption_observed() {
@@ -50,6 +50,45 @@ recipient_interruption_observed() {
     ' "$output" >/dev/null
 }
 
+recipient_interruption_active_receipt() {
+  local job=$1 original=$2 output=$3
+  project "$reviewer" job "$job" --local >"$output" && jq -es '
+    (.[0].receipt | {request_id,session_id,session_key}) as $receipt | .[1] |
+    (.receipt | {request_id,session_id,session_key}) == $receipt and
+    .live.session_key == $receipt.session_key and (.receipt.status == "running" or .live.is_running == true)
+  ' "$original" "$output" >/dev/null
+}
+
+recipient_interruption_timeline() {
+  local output=$1 job=$2 head=$3 interruption=$4
+  jq -es --arg job "$job" --arg reviewer "$reviewer_id" --arg head "$head" --arg id "$interruption" '
+    all(.[]; .history_gap == false and (tostring | contains($id) | not)) and
+    ([.[].events[] | select((.kind == "job_observed" or .kind == "job_report_recovered") and
+      .job == $job and .reported_by == $reviewer and
+      (.observation | .has_session and .worktree == "clean" and .head == $head)) | .observation.status] as $phases |
+      ($phases | index("running")) as $active |
+      $active != null and
+      ($phases[$active + 1:] | index("unavailable")) as $missing |
+      $missing != null and ($phases[$active + $missing + 2:] | index("idle")) != null)
+  ' "$output" >/dev/null
+}
+
+recipient_witness_watch_process() {
+  local pid_file=$1 task=$2 cursor=$3 operation=$4 expected=${5:-}
+  docker exec "$observer" sh -eu -c '
+    read -r pid <"$1"
+    case "$pid" in ""|*[!0-9]*|0|1) exit 1 ;; esac
+    test "$(readlink "/proc/$pid/exe")" = /fixture/out/tokn-swarm
+    test "$(tr "\000" "\n" <"/proc/$pid/cmdline" | tail -n 5)" = "$(printf "%s\n" timeline "$2" --after "$3" --watch)"
+    start_ticks=$(sed "s/^.*) //" "/proc/$pid/stat" | cut -d " " -f 20)
+    case "$start_ticks" in ""|*[!0-9]*) exit 1 ;; esac
+    identity="$pid:$start_ticks"
+    test -z "$5" || test "$identity" = "$5"
+    if [ "$4" = terminate ]; then kill "$pid"; fi
+    printf "%s\n" "$identity"
+  ' sh "$pid_file" "$task" "$cursor" "$operation" "$expected"
+}
+
 run_recipient_handoff() {
   local task=export-b branch=export-b-follow-up repository=fixture-owner/swarm-reviews
   local primary=/fixture/reviewer-private/source checkout=/fixture/reviewer-private/export-b-follow-up
@@ -58,6 +97,7 @@ run_recipient_handoff() {
   local base target_head checkpoint request fingerprint worker_job worker_native interaction
   local peer peer_revision worker_reply artifact reply_marker command actor client original restored
   local interruption= interruption_request= interruption_prompt= send_pid cursor
+  local witness_watch_pid= witness_watch_status=0 witness_pid_file witness_prefix witness_process unavailable_task
   local -a interruption_send
   local worker_message='Create synthetic export B.'
 
@@ -172,7 +212,18 @@ COMMAND
       interruption_request=$(new_id)
       interruption_send+=(--request-id "$interruption_request")
     fi
-    cursor=$(project "$owner" timeline "$task" | jq -er '.through_revision | numbers')
+    if [[ ${transport_mode:-loopback} == ssh && $interrupt_active_worker == 1 ]]; then
+      source "$scenario_dir/timeline-replay.sh"
+      witness_prefix="$prefix-interrupt-witness"
+      witness_pid_file="/tmp/swarm-handoff-witness-$interruption.pid"
+      cursor=$(capture_observer_timeline_cursor "$witness_prefix" "$task")
+      SWARM_FIXTURE_FORGE_ACTOR= SWARM_FIXTURE_PROJECT_TIMEOUT=180 SWARM_FIXTURE_PROJECT_PID_FILE="$witness_pid_file" \
+        project "$observer" timeline "$task" --after "$cursor" --watch </dev/null \
+        >"$witness_prefix-watch.jsonl" 2>"$witness_prefix-watch.log" &
+      witness_watch_pid=$!
+    else
+      cursor=$(project "$owner" timeline "$task" | jq -er '.through_revision | numbers')
+    fi
     SWARM_FIXTURE_PROJECT_TIMEOUT=55 project "$reviewer" "${interruption_send[@]}" </dev/null \
       >"$prefix-interrupt-send.json" 2>"$prefix-interrupt-send.log" &
     send_pid=$!
@@ -180,14 +231,34 @@ COMMAND
       recipient_interruption_once "$interruption" "$prefix-interrupt-model-running.json"
     wait_for 'the pilot sees the reviewer worker active' 60 0.25 \
       recipient_interruption_observed "$worker_job" running "$base" "$prefix-interrupt-running.json"
+    if [[ -n $witness_watch_pid ]]; then
+      wait_for 'the SSH witness sees the original worker running' 40 0.25 private_watch_event "$witness_prefix-watch.jsonl" '
+        any(.events[]; (.kind == "job_observed" or .kind == "job_report_recovered") and
+          .job == $job and .reported_by == $reviewer and .observation.status == "running")
+      ' --arg job "$worker_job" --arg reviewer "$reviewer_id"
+      wait_for 'the owner reads the active worker’s original native receipt' 40 0.25 \
+        recipient_interruption_active_receipt "$worker_job" "$prefix-worker.json" "$prefix-interrupt-native-active.json"
+      witness_process=$(recipient_witness_watch_process "$witness_pid_file" "$task" "$cursor" inspect)
+      printf '%s\n' "$witness_process" >"$witness_prefix-process.txt"
+      disconnect_observer_timeline "$witness_prefix" "$task" "$cursor"
+      wait_for 'the witness still reaches the held turn’s model audit over its fixture forward' 12 0.25 \
+        recipient_interruption_once "$interruption" "$witness_prefix-offline-model.json" "$observer"
+      recipient_witness_watch_process "$witness_pid_file" "$task" "$cursor" inspect "$witness_process" >/dev/null
+    fi
     docker exec --env HOME=/tmp/native-home --env USERPROFILE=/tmp/native-home \
       "$reviewer" timeout 25 /fixture/out/tokn-session daemon stop >"$prefix-interrupt-stop.log"
     wait_for 'the pilot sees the same reviewer worker unavailable' 80 0.25 \
       recipient_interruption_observed "$worker_job" unavailable "$base" "$prefix-interrupt-unavailable.json"
     project "$reviewer" attention >"$prefix-interrupt-owner-attention.json"
-    project "$observer" task "$task" >"$prefix-interrupt-observer-task.json"
+    if [[ -n $witness_watch_pid ]]; then
+      unavailable_task="$prefix-interrupt-pilot-task.json"
+      project "$owner" task "$task" >"$unavailable_task"
+    else
+      unavailable_task="$prefix-interrupt-observer-task.json"
+      project "$observer" task "$task" >"$unavailable_task"
+    fi
     verify_outage_attention "$prefix-interrupt-owner-attention.json" "$worker_job" "$task" "$reviewer_id" job_unavailable true
-    verify_outage_attention "$prefix-interrupt-observer-task.json" "$worker_job" "$task" "$reviewer_id" job_unavailable false
+    verify_outage_attention "$unavailable_task" "$worker_job" "$task" "$reviewer_id" job_unavailable false
     wait "$send_pid" || true
     jq -e '.status == "unknown"' "$prefix-interrupt-send.json" >/dev/null
   else
@@ -224,7 +295,6 @@ COMMAND
     peer_fixture_reject recipient-handoff-interrupt-teammate-status.log 'No private follow-up matches this request and target' \
       project "$owner" send-status "$worker_job" "$interruption_request"
     recipient_interruption_once "$interruption" "$prefix-interrupt-model-replayed.json"
-    manual_follow_up_hidden "$observer" "$task" "$prefix-interrupt" "$interruption_request" "$interruption" "$worker_native"
   fi
   if [[ -n $interruption ]]; then
     SWARM_FIXTURE_PROJECT_TIMEOUT=45 project "$reviewer" send "$worker_job" \
@@ -235,21 +305,61 @@ COMMAND
     check_once "$reviewer" "$worker_native" "SWARM_HANDOFF_RESUMED $interruption"
     wait_for 'the pilot sees the original reviewer worker idle after the new turn' 80 0.25 \
       recipient_interruption_observed "$worker_job" idle "$base" "$prefix-interrupt-recovered.json"
+    if [[ -n $witness_watch_pid ]]; then
+      if private_watch_event "$witness_prefix-watch.jsonl" '
+        any(.events[]; (.kind == "job_observed" or .kind == "job_report_recovered") and
+          .job == $job and .observation.status == "unavailable")
+      ' --arg job "$worker_job"; then
+        fail 'The SSH witness learned about the unavailable worker while its project forward was down.'
+      fi
+      recipient_witness_watch_process "$witness_pid_file" "$task" "$cursor" inspect "$witness_process" >/dev/null
+      start_swarm_ssh_tunnel "$observer" project
+      wait_for 'the same SSH witness watch recovers the original worker’s full transition' 80 0.25 \
+        recipient_interruption_timeline "$witness_prefix-watch.jsonl" "$worker_job" "$base" "$interruption"
+      recipient_witness_watch_process "$witness_pid_file" "$task" "$cursor" terminate "$witness_process" >/dev/null
+      wait "$witness_watch_pid" || witness_watch_status=$?
+      test "$witness_watch_status" -eq 0 || test "$witness_watch_status" -eq 143
+      docker exec "$observer" rm -- "$witness_pid_file"
+    fi
     project "$reviewer" attention >"$prefix-interrupt-cleared-attention.json"
     project "$observer" task "$task" >"$prefix-interrupt-cleared-task.json"
     verify_outage_attention "$prefix-interrupt-cleared-attention.json" "$worker_job" "$task" "$reviewer_id" '' true
     verify_outage_attention "$prefix-interrupt-cleared-task.json" "$worker_job" "$task" "$reviewer_id" '' false
-    project "$observer" timeline "$task" --after "$cursor" >"$prefix-interrupt-timeline.json"
-    jq -e --arg job "$worker_job" --arg reviewer "$reviewer_id" --arg id "$interruption" '
-      (.history_gap | not) and (. | tostring | contains($id) | not) and
-      ([.events[] | select(.kind == "job_observed" and .job == $job and .reported_by == $reviewer) |
-        .observation.status] as $phases |
-        ($phases | index("running")) as $active |
-        $active != null and
-        ($phases[$active + 1:] | index("unavailable")) as $missing |
-        $missing != null and ($phases[$active + $missing + 2:] | index("idle")) != null)
-    ' "$prefix-interrupt-timeline.json" >/dev/null
+    if [[ -n $witness_watch_pid ]]; then
+      wait_for 'the reconnected witness reads from its saved cursor' 20 0.25 \
+        read_observer_timeline "$prefix-interrupt-timeline.json" "$task" --after "$cursor"
+      verify_observer_timeline_window "$prefix-interrupt-timeline.json" "$witness_prefix-before.json" "$task" "$cursor"
+      jq -es --arg job "$worker_job" --arg reviewer "$reviewer_id" --arg task "$task" --argjson cursor "$cursor" \
+        --slurpfile before "$witness_prefix-before.json" --slurpfile replay "$prefix-interrupt-timeline.json" '
+        .[-1].through_revision as $through | [.[].events[]] as $watched |
+        all(.[]; .task == $task and .project_id == $before[0].project_id and (.history_gap | not)) and
+        ([$watched[].revision] | . == (unique | sort) and all(.[]; . > $cursor)) and
+        ($watched == ($replay[0].events | map(select(.revision <= $through)))) and
+        ($before[0].events + $replay[0].events |
+          map(select(.reported_by == $reviewer and .kind == "job_admitted") | .job)) == [$job]
+      ' "$witness_prefix-watch.jsonl" >/dev/null
+      jq -e --arg job "$worker_job" --arg reviewer "$reviewer_id" --arg base "$base" '
+        any(.jobs[]; .id == $job and .owner == $reviewer and
+          (.observation | .has_session and .status == "idle" and .head == $base and .worktree == "clean"))
+      ' "$prefix-interrupt-cleared-task.json" >/dev/null
+      verify_shared_timeline_redaction "$witness_prefix-before.json" "$witness_prefix-watch.jsonl" \
+        "$prefix-interrupt-timeline.json" "$prefix-interrupt-cleared-task.json"
+      if grep -Fq -e "$peer" -e "$interaction" -e "$worker_native" -e "$interruption" \
+        -e "$(jq -er .receipt.session_key "$prefix-worker.json")" \
+        -e "$(jq -er .receipt.request_id "$prefix-worker.json")" -- \
+        "$witness_prefix-before.json" "$witness_prefix-watch.jsonl" "$prefix-interrupt-timeline.json" \
+        "$prefix-interrupt-cleared-task.json"; then
+        fail 'The reconnected witness saw private worker or handoff data.'
+      fi
+      printf '%s\n' 'The same SSH witness watch recovered the running, unavailable, and idle reports from its saved cursor.'
+    else
+      project "$observer" timeline "$task" --after "$cursor" >"$prefix-interrupt-timeline.json"
+    fi
+    recipient_interruption_timeline "$prefix-interrupt-timeline.json" "$worker_job" "$base" "$interruption"
     recipient_interruption_once "$interruption" "$prefix-interrupt-model-recovered.json"
+    if [[ -n $interruption_request ]]; then
+      manual_follow_up_hidden "$observer" "$task" "$prefix-interrupt" "$interruption_request" "$interruption" "$worker_native"
+    fi
     printf '%s\n' 'The pilot observed the reviewer worker become unavailable. After the daemon restarted, the same Grok session answered a fresh prompt.'
   fi
   transcript "$reviewer" "$worker_native" >"$prefix-native.jsonl"
