@@ -75,8 +75,8 @@ command -v docker >/dev/null || fail 'Install Docker before running acceptance.'
 command -v jq >/dev/null || fail 'Install jq on the Docker host before running acceptance.'
 
 if [[ $provider == grok ]]; then
-  [[ -r "$scenario_dir/coordination.sh" && -r "$scenario_dir/review.sh" ]] ||
-    fail 'The checkout is missing its Swarm coordination or review scenario.'
+  [[ -r "$scenario_dir/coordination.sh" && -r "$scenario_dir/recipient-handoff.sh" && -r "$scenario_dir/review.sh" ]] ||
+    fail 'The checkout is missing its Swarm coordination, handoff, or review scenario.'
 else
   [[ -r "$scenario_dir/direct-dispatch.sh" && -r "$scenario_dir/providers/$provider.sh" ]] ||
     fail 'The checkout is missing its Swarm provider scenario.'
@@ -395,6 +395,8 @@ if [[ $provider == grok ]]; then
     fail 'The synthetic model did not start. Verify that Bun matches the runtime architecture.'
 
   source "$scenario_dir/coordination.sh"
+  source "$scenario_dir/recipient-handoff.sh"
+  run_recipient_handoff
   source "$scenario_dir/review.sh"
   run_swarm_review
 else

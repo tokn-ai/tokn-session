@@ -56,6 +56,10 @@ coordinator_tool_expected() {
     DOCKER_TOOL_DISPATCH:swarm__worker_targets|DOCKER_TOOL_DISPATCH:swarm__start_worker|DOCKER_TOOL_DISPATCH:swarm__request_peer) ;;
     DOCKER_TOOL_ANSWER:swarm__peer_inbox|DOCKER_TOOL_ANSWER:swarm__answer_peer) ;;
     DOCKER_TOOL_REQUEST_ROUTED_PEER:swarm__request_peer|DOCKER_TOOL_ROUTE_PEER:swarm__route_peer) ;;
+    DOCKER_HANDOFF_REQUEST:swarm__request_peer) ;;
+    DOCKER_HANDOFF_EXECUTE:swarm__peer_inbox|DOCKER_HANDOFF_EXECUTE:swarm__read_task|DOCKER_HANDOFF_EXECUTE:swarm__worker_targets|DOCKER_HANDOFF_EXECUTE:swarm__start_worker) ;;
+    DOCKER_HANDOFF_REPORT:swarm__peer_inbox|DOCKER_HANDOFF_REPORT:swarm__read_task|DOCKER_HANDOFF_REPORT:swarm__read_artifact|DOCKER_HANDOFF_REPORT:swarm__answer_peer) ;;
+    DOCKER_HANDOFF_ACK:swarm__peer_inbox|DOCKER_HANDOFF_ACK:swarm__read_task) ;;
     DOCKER_READ_REVIEW_ARTIFACT:swarm__read_task|DOCKER_READ_REVIEW_ARTIFACT:swarm__read_artifact) ;;
     DOCKER_READ_REVIEW_ARTIFACT_DECISION:swarm__read_task|DOCKER_READ_REVIEW_ARTIFACT_DECISION:swarm__read_artifact) ;;
     *) return 1 ;;
@@ -439,7 +443,8 @@ printf '%s\n' 'Both approved workers overlapped. Dispatch replay preserved their
 
 coord_before_handoff=$(project "$owner" status)
 coord_handoff_revision=$(printf '%s\n' "$coord_before_handoff" | jq -er .board_revision)
-coord_handoff_note='Reviewer takes the follow-up for export B.'
+coord_review_head=$(docker exec "$owner" git -C /fixture/workspaces/export-a rev-parse HEAD)
+coord_handoff_note="DOCKER_VERIFY_EXPORT_A $coord_review_head. Verify the original export A failure from your own worktree."
 project "$owner" handoff export-b --to reviewer --note "$coord_handoff_note" --at "$coord_handoff_revision" >/dev/null
 project "$reviewer" status >"$evidence_dir/coordination-handoff.json"
 jq -e --argjson before "$coord_before_handoff" --arg a "$coord_job_a" --arg b "$coord_job_b" \

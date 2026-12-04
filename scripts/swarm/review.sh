@@ -278,11 +278,33 @@ run_swarm_review() (
     .ready == true and .original == {base:$base,head:$old}
   ' >/dev/null
   job=$(as_observer status | jq -er '[.jobs[] | select(.task == "export-a")] | select(length == 1) | .[0].id')
-  other_job=$(as_observer status | jq -er '.jobs[] | select(.task == "export-b") | .id')
+  other_job=$coord_job_b
+  verification_proof=$(jq -ce --arg head "$old" 'select(.target_head == $head and .observed_value == "FAIL")' \
+    "$evidence_dir/recipient-handoff-verification.json")
+  verified_job=$(jq -er .job <<<"$verification_proof")
+  verification_report=$(jq -er .artifact <<<"$verification_proof")
+  test "$verified_job" != "$other_job"
+  as_observer job "$verified_job" | jq -e --arg job "$verified_job" --arg reviewer "$reviewer_id" --arg base "$base" '
+    .id == $job and .task == "export-b" and .owner == $reviewer and
+      .target.branch == "export-b-follow-up" and .target.base_head == $base and
+      .observation.has_session and .observation.status == "idle"
+  ' >/dev/null
+  as_reviewer artifact show "$verification_report" | jq -e --arg id "$verification_report" \
+    --arg reviewer "$reviewer_id" --arg report "DOCKER_HANDOFF_WORKER_VERIFIED $old FAIL" '
+    .id == $id and .task == "export-b" and .author == $reviewer and (.body | rtrimstr("\n")) == $report
+  ' >/dev/null
+  verification_body="Reviewer worker $verified_job observed FAIL at export A commit $old. See shared artifact $verification_report."
+  verification_artifact=$(printf '%s\n' "$verification_body" |
+    as_pilot artifact publish export-a --title 'Recipient worktree verification' | jq -er .id)
+  as_reviewer artifact show "$verification_artifact" >"$evidence_dir/recipient-handoff-review-artifact.json"
+  jq -e --arg id "$verification_artifact" --arg body "$verification_body" '
+    .id == $id and .task == "export-a" and (.body | rtrimstr("\n")) == $body
+  ' "$evidence_dir/recipient-handoff-review-artifact.json" >/dev/null
   worker=$(as_pilot job "$job" --local | jq -er '
     .receipt | select(.provider == "grok" and .status == "idle" and .creation_input_state == "accepted") | .session_id
   ')
   other_worker=$(as_pilot job "$other_job" --local | jq -er .receipt.session_id)
+  recipient_worker=$(jq -er .receipt.session_id "$evidence_dir/recipient-handoff-worker.json")
   test "$worker" != "$pilot_native"
   test "$worker" != "$reviewer_native"
   wait_transcript "$owner" "$worker" DOCKER_WORKER_A_DONE
@@ -379,6 +401,7 @@ run_swarm_review() (
   done
   for excluded in "$note" "$plain_note" "$wrong_note" "$stale_note"; do
     no_native_input "$excluded" "$owner" "$other_worker"
+    no_native_input "$excluded" "$reviewer" "$recipient_worker"
     no_native_input "$excluded" "$owner" "$pilot_native"
     no_native_input "$excluded" "$reviewer" "$reviewer_native"
   done
@@ -475,15 +498,21 @@ run_swarm_review() (
   as_reviewer timeline export-a --after "$timeline_latest" >"$evidence_dir/timeline-current.json"
   jq -e '.task == "export-a" and .history_gap == false and .events == []' "$evidence_dir/timeline-current.json" >/dev/null
   as_reviewer timeline export-b >"$evidence_dir/timeline-sibling.json"
-  jq -e --arg job "$job" --arg other "$other_job" '
+  jq -e --arg job "$job" --arg other "$other_job" --arg verified "$verified_job" '
     .task == "export-b" and all(.events[]; .task == "export-b" and .job != $job) and
-      any(.events[]; .kind == "job_admitted" and .job == $other)
+      any(.events[]; .kind == "job_admitted" and .job == $other) and
+      any(.events[]; .kind == "job_admitted" and .job == $verified)
   ' "$evidence_dir/timeline-sibling.json" >/dev/null
-  for excluded in /fixture/workspaces/ "$worker" "$other_worker" "$pilot_native" "$reviewer_native" \
+  for excluded in /fixture/workspaces/ /fixture/reviewer-private/ "$worker" "$other_worker" "$recipient_worker" \
+    "$pilot_native" "$reviewer_native" SWARM_HANDOFF_ DOCKER_HANDOFF_ \
     "$previous_permission" "$reply" "$note" "$plain_note" "$wrong_note" "$stale_note" \
     DOCKER_WORKER_A_DONE DOCKER_WORKER_B_DONE SWARM_REVIEW_ARTIFACT_EXPECTED_BODY SWARM_REVIEW_ARTIFACT_DECISION_REASON \
     "$(jq -r '.receipt.session_key // empty' "$evidence_dir/native-attention.json")" \
     "$(jq -r '.receipt.request_id // empty' "$evidence_dir/native-attention.json")" \
+    "$(jq -er .receipt.session_key "$evidence_dir/recipient-handoff-worker.json")" \
+    "$(jq -er .receipt.request_id "$evidence_dir/recipient-handoff-worker.json")" \
+    "$(jq -er .interaction_id "$evidence_dir/recipient-handoff-permission.json")" \
+    "$(jq -er .peer <<<"$verification_proof")" \
     "$(jq -r '.attention.instance_id // empty' "$evidence_dir/native-attention.json")"; do
     if [[ -n "$excluded" ]] && grep -Fq -- "$excluded" "$evidence_dir"/timeline-*.json; then
       printf '%s\n' 'Shared task timeline exposed private native information.' >&2
@@ -635,6 +664,10 @@ run_swarm_review() (
     .observation.has_session and .review.link.number == 7 and
     .review.evidence.head_sha == $revised and .review.evidence.merge_commit == $merged
   ' "$evidence_dir/merged-job.json" >/dev/null
+  as_reviewer artifact show "$verification_artifact" | jq -e --arg id "$verification_artifact" \
+    --arg body "$verification_body" '
+    .id == $id and .task == "export-a" and (.body | rtrimstr("\n")) == $body
+  ' >/dev/null
   verify_watcher_recovery_lifecycle
   wait_for 'the revoked member peer route to end' 80 0.25 peer_route_revocation_seen
   forge_json audit >"$evidence_dir/forge-audit.json"

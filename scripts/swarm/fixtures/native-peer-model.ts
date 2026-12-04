@@ -18,6 +18,17 @@ const peerImportNote = new RegExp(`^SWARM_PEER_ROUTE_(HELD|PLAIN|WRONG_SENDER|ST
 const peerAuditPath = new RegExp(`^/peer-import-audit/${uuid}$`);
 const peerReleasePath = new RegExp(`^/peer-import-audit/${uuid}/release$`);
 const peerImports = new Map<string, { turns: number; prompt: string; release?: () => void }>();
+const commitSha = "([0-9a-f]{40})";
+const handoffRequest = new RegExp(`^DOCKER_HANDOFF_REQUEST ${uuid} ${uuid} ${commitSha}$`);
+const handoffExecute = new RegExp(`^DOCKER_HANDOFF_EXECUTE ${uuid} (\\d+)$`);
+const handoffReport = new RegExp(`^DOCKER_HANDOFF_REPORT ${uuid} ${uuid}$`);
+const handoffAcknowledge = new RegExp(`^DOCKER_HANDOFF_ACK ${uuid}$`);
+const handoffCapability = "DOCKER_VERIFY_EXPORT_A";
+const handoffBranch = "export-b-follow-up";
+const handoffToolId = "handoff-read-immutable-fixture";
+const handoffCommand = `test "$(git branch --show-current)" = ${handoffBranch} && test -z "$(git status --porcelain)" && target=$(git rev-parse --verify refs/swarm/export-a-for-review) && test "$(git show "$target:fixture.txt")" = FAIL && printf 'SWARM_HANDOFF_REVIEWED_EXPORT_A %s FAIL\\n' "$target"`;
+const handoffProof = new RegExp(`SWARM_HANDOFF_REVIEWED_EXPORT_A ${commitSha} FAIL\\b`);
+const handoffRuns = new Map<string, HandoffRun>();
 const writeId = "composed-review-write";
 const commitId = "composed-review-commit";
 const checkout = "/fixture/workspaces/export-a";
@@ -29,8 +40,16 @@ function nativeCall(name: string, id: string, args: Record<string, string>) {
   return { tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] };
 }
 
+function terminalCall(definitions: ToolDefinition[], id: string, command: string, description: string) {
+  const tool = definitions.find(({ name }) => name === "run_terminal_command");
+  const field = Object.keys(tool?.parameters?.properties ?? {}).find((key) => /^(command|cmd)$/i.test(key));
+  assert(tool && field, "Grok did not offer its native terminal tool: " + definitions.map(({ name }) => name).join(", "));
+  return nativeCall(tool.name, id, { [field]: command, description });
+}
+
 type Step = { name: string; args: Record<string, unknown> };
 type ExpectedDecision = { id: string; actor: string };
+type HandoffRun = { recipient: string; export_head: string; approved_job?: string; job?: string; verified?: boolean };
 
 function decodedToolObject(value: unknown, matches: (candidate: Record<string, any>) => boolean, depth = 0): Record<string, any> | undefined {
   if (depth >= 8) return;
@@ -51,6 +70,150 @@ function decodedToolObject(value: unknown, matches: (candidate: Record<string, a
       if (found) return found;
     }
   }
+}
+
+function handoffNote(head: string) {
+  return `SWARM_HANDOFF_VERIFY_EXPORT_A ${head}`;
+}
+
+function handoffSummary(head: string) {
+  return `SWARM_HANDOFF_VERIFIED_EXPORT_A ${head} FAIL`;
+}
+
+function checkHandoffPeer(entry: Record<string, any>, id: string, run: HandoffRun, status: "pending" | "answered") {
+  assert.equal(entry.id, id);
+  assert.equal(entry.recipient, run.recipient);
+  assert.notEqual(entry.sender, run.recipient);
+  assert.equal(entry.task, "export-b");
+  assert.equal(entry.kind, "verify");
+  assert.equal(entry.note, handoffNote(run.export_head));
+  assert.equal(entry.state?.status, status);
+  if (status === "answered") {
+    assert.equal(entry.state.result?.shared_job, run.job);
+    assert.equal(entry.state.result?.summary, handoffSummary(run.export_head));
+  }
+}
+
+function handoffInbox(result: unknown, id: string, run: HandoffRun, status: "pending" | "answered") {
+  const inbox = decodedToolObject(result, (value) => Array.isArray(value.requests) && !!value.pending);
+  assert(inbox, "Recipient handoff expected a scoped peer inbox");
+  const selected = inbox.requests.find((entry: any) => entry.id === id);
+  assert(selected, "Peer inbox omitted the exact handoff request");
+  checkHandoffPeer(selected, id, run, status);
+  return selected;
+}
+
+function handoffTask(result: unknown) {
+  const task = decodedToolObject(result, (value) => value.task?.id === "export-b" && Array.isArray(value.jobs));
+  assert(task && task.task.assignee === "reviewer", "The task was not handed off to the reviewer");
+  assert(task.task.handoffs.some((entry: any) =>
+    entry.from === "pilot" && entry.to === "reviewer" && entry.note.includes(handoffCapability)),
+    "The verification requirement was omitted from the shared task");
+  return task;
+}
+
+function handoffJob(result: unknown, run: HandoffRun, id: string) {
+  const job = decodedToolObject(result, (value) => value.task === "export-b" && value.id === id);
+  assert(job && job.owner === run.recipient && job.provider === "grok", "The shared job did not belong to the reviewer");
+  assert.equal(job.target?.branch, handoffBranch);
+  assert.equal(job.target?.repository, "fixture-owner/swarm-reviews");
+  return job;
+}
+
+function handoffPlan(query: string, results: unknown[], pilot: boolean, reviewer: boolean) {
+  const request = handoffRequest.exec(query);
+  if (request) {
+    assert(pilot && !reviewer, "Only the pilot can request fixture verification");
+    const [, recipient, id, export_head] = request;
+    const run = handoffRuns.get(id) ?? { recipient, export_head };
+    assert.equal(run.recipient, recipient);
+    assert.equal(run.export_head, export_head);
+    handoffRuns.set(id, run);
+    if (results.length >= 2) {
+      const selected = decodedToolObject(results[1], (value) => value.id === id);
+      assert(selected, "The request receipt omitted the exact handoff request");
+      checkHandoffPeer(selected, id, run, "pending");
+    }
+    return {
+      steps: [{ name: "request_peer", args: { task: "export-b", recipient, kind: "verify", request_id: id, note: handoffNote(export_head) } }],
+      output: "DOCKER_HANDOFF_REQUESTED",
+    };
+  }
+
+  const execute = handoffExecute.exec(query);
+  const report = handoffReport.exec(query);
+  const acknowledge = handoffAcknowledge.exec(query);
+  const id = (execute ?? report ?? acknowledge)?.[1];
+  if (!id) return;
+  const run = handoffRuns.get(id);
+  assert(run, "No pilot request for this handoff");
+  assert(acknowledge ? pilot && !reviewer : reviewer && !pilot, "Handoff turn ran in the wrong private conversation");
+  const steps: Step[] = [
+    { name: "peer_inbox", args: {} },
+    { name: "read_task", args: { task: "export-b" } },
+  ];
+  const peer = results.length >= 2
+    ? handoffInbox(results[1], id, run, acknowledge ? "answered" : "pending")
+    : undefined;
+  const task = results.length >= 4 ? handoffTask(results[3]) : undefined;
+  if (task) {
+    const original = task.jobs.filter((job: any) => job.owner !== run.recipient);
+    assert(original.length === 1 && original[0].task === "export-b" && original[0].target?.branch === "export-b",
+      "The project lost its original export-b worker");
+    const followUps = task.jobs.filter((job: any) => job.owner === run.recipient);
+    assert(followUps.length <= 1, "Handoff created duplicate reviewer jobs");
+    if (run.job) assert.equal(followUps[0]?.id, run.job, "Handoff lost the original reviewer job");
+  }
+
+  if (execute) {
+    if (peer) assert.equal(peer.revision, Number(execute[2]));
+    steps.push({ name: "worker_targets", args: {} });
+    steps.push({ name: "start_worker", args: { task: "export-b" } });
+    if (results.length >= 6) {
+      const grant = decodedToolObject(results[5], (value) => value.task === "export-b" &&
+        value.branch === handoffBranch && value.provider === "grok" && typeof value.job_id === "string");
+      assert(grant, "No exact reviewer worker approval");
+      if (run.approved_job) assert.equal(grant.job_id, run.approved_job);
+      run.approved_job = grant.job_id;
+      if (results.length >= 8) {
+        const job = handoffJob(results[7], run, grant.job_id);
+        assert.equal(job.target.head, grant.head);
+        assert.equal(job.target.base_head, grant.base_head);
+        if (run.job) assert.equal(run.job, job.id);
+        run.job = job.id;
+      }
+    }
+    return { steps, output: `DOCKER_HANDOFF_STARTED ${run.job ?? ""}` };
+  }
+
+  assert(run.job && run.verified, "The native worker has not verified the requested commit");
+  if (task) {
+    const job = handoffJob(task, run, run.job);
+    assert(job.observation?.status === "idle" && job.observation?.worktree === "clean" && job.observation?.has_session,
+      "Task progress did not confirm the exact recipient worker finished verification");
+  }
+  if (acknowledge) return { steps, output: `DOCKER_HANDOFF_ACCEPTED ${run.job} ${run.export_head}` };
+
+  assert(report, "Expected a handoff report");
+  const artifactId = report[2];
+  steps.push({ name: "read_artifact", args: { id: artifactId } });
+  if (results.length >= 6) {
+    const artifact = decodedToolObject(results[5], (value) => value.id === artifactId && typeof value.body === "string");
+    assert(artifact?.task === "export-b" && artifact.author === run.recipient, "Could not read the reviewer's verification artifact");
+    assert.equal(artifact.title, "Export A verification");
+    assert.equal(artifact.body.trim(), `DOCKER_HANDOFF_WORKER_VERIFIED ${run.export_head} FAIL`);
+  }
+  if (peer) {
+    const step = steps.length;
+    steps.push({ name: "answer_peer", args: { id, revision: peer.revision, outcome: "answered",
+      summary: handoffSummary(run.export_head), shared_job: run.job } });
+    if (results.length >= (step + 1) * 2) {
+      const selected = decodedToolObject(results[step * 2 + 1], (value) => value.id === id);
+      assert(selected, "The answer receipt omitted the exact handoff request");
+      checkHandoffPeer(selected, id, run, "answered");
+    }
+  }
+  return { steps, output: `DOCKER_HANDOFF_REPORTED ${run.job}` };
 }
 
 function assertTaskArtifacts(result: unknown, id: string, accepted?: ExpectedDecision) {
@@ -142,6 +305,9 @@ Bun.serve({
     const query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input)?.[1] ?? input;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const results = messages.slice(lastUser + 1).filter((entry: any) => entry.role === "tool");
+    const handoff = payload.stream ? handoffPlan(query.trim(), results, pilot, reviewer) : undefined;
+    const recipientWorker = payload.stream && query.includes("Task export-b for reviewer") && query.includes(handoffCapability);
+    if (recipientWorker) assert(!pilot && !reviewer && !observer, "Recipient worker inherited a private coordinator context");
     const steps: Step[] = [];
     let output = "Fixture auxiliary response.";
 
@@ -154,7 +320,10 @@ Bun.serve({
     const artifactRead = decisionRead ?? new RegExp(`\\bDOCKER_READ_REVIEW_ARTIFACT ${uuid}\\b`).exec(input);
     const artifactId = artifactRead?.[1];
     const accepted = decisionRead ? { id: decisionRead[2], actor: decisionRead[3] } : undefined;
-    if (pilot && plan) {
+    if (handoff) {
+      steps.push(...handoff.steps);
+      output = handoff.output;
+    } else if (pilot && plan) {
       steps.push({ name: "project_overview", args: {} });
       steps.push({ name: "add_task", args: {task: "export-a", assignee: "pilot", prompt: "Create synthetic export A.", board_revision: Number(plan[1])} });
       steps.push({ name: "add_task", args: {task: "export-b", assignee: "pilot", prompt: "Create synthetic export B.", board_revision: Number(plan[1]) + 1} });
@@ -204,7 +373,7 @@ Bun.serve({
       output = "DOCKER_REVIEWER_NATIVE_READY";
     } else if (input.includes("DOCKER_OBSERVER_LOCAL_INITIAL")) {
       output = "DOCKER_OBSERVER_NATIVE_READY";
-    } else if (payload.stream && /Create synthetic export [AB]\./.test(input)) {
+    } else if (payload.stream && !recipientWorker && /Create synthetic export [AB]\./.test(input)) {
       const letter = /Create synthetic export ([AB])\./.exec(input)![1];
       workers.add(letter);
       if (workers.size === 2) releaseWorkers();
@@ -249,11 +418,8 @@ Bun.serve({
         review.replies++;
         delta = { content: revised };
       } else if (hasResult(writeId)) {
-        const shell = definitions.find(({ name }) => name === "run_terminal_command");
-        const command = Object.keys(shell?.parameters?.properties ?? {}).find((key) => /^(command|cmd)$/i.test(key));
-        assert(shell && command, "Grok did not offer its native terminal tool: " + names.join(", "));
         review.commit_calls++;
-        delta = nativeCall(shell.name, commitId, { [command]: commitCommand, description: "Commit the corrected disposable review fixture" });
+        delta = terminalCall(definitions, commitId, commitCommand, "Commit the corrected disposable review fixture");
         finish = "tool_calls";
       } else {
         const write = definitions.find(({ name }) => /^(write|write_file)$/i.test(name));
@@ -263,6 +429,20 @@ Bun.serve({
         assert(write && path && contents, "Grok did not offer its native file tool: " + names.join(", "));
         review.write_calls++;
         delta = nativeCall(write.name, writeId, { [path]: `${checkout}/fixture.txt`, [contents]: "PASS\n" });
+        finish = "tool_calls";
+      }
+    } else if (recipientWorker) {
+      const result = results.find((entry: any) => entry.tool_call_id === handoffToolId);
+      if (result) {
+        const proof = handoffProof.exec(content(result));
+        assert(proof, "The native terminal omitted verification of the pinned failing export");
+        const verified = [...handoffRuns.values()].filter((run) => run.approved_job && run.export_head === proof[1]);
+        assert.equal(verified.length, 1, "The recipient did not verify the selected export commit");
+        verified[0].verified = true;
+        delta = { content: `DOCKER_HANDOFF_WORKER_VERIFIED ${proof[1]} FAIL` };
+      } else {
+        assert.equal(results.length, 0, "Unexpected native tool in recipient worker verification");
+        delta = terminalCall(definitions, handoffToolId, handoffCommand, "Verify the handed-off export fixture");
         finish = "tool_calls";
       }
     } else if (step) {
