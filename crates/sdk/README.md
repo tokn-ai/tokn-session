@@ -9,7 +9,8 @@ Call `Client::connect_or_start()` with a CLI executable or a name on the local
 PATH for cold startup. If another daemon is already running, the SDK connects
 to it only after checking its protocol version. Dropping a client leaves the
 daemon and its managed runtimes alive. An explicit `client.shutdown()` stops
-that daemon instance and its owned runtimes.
+that daemon instance and its owned runtimes. It waits for that instance's
+registration to retire before returning.
 
 Use `runtime_profiles` to read the configuration revision and
 `save_runtime_profile` to record a managed executable or an attached endpoint.

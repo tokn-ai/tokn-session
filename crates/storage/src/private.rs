@@ -15,6 +15,10 @@ pub(crate) fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
 
 pub(crate) fn validate_file(file: &File) -> Result<(), String> {
   let metadata = file.metadata().map_err(|error| error.to_string())?;
+  validate_file_metadata(&metadata)
+}
+
+fn validate_file_metadata(metadata: &fs::Metadata) -> Result<(), String> {
   if !metadata.is_file() {
     return Err("Private storage must be a regular file".into());
   }
@@ -35,7 +39,7 @@ pub(crate) fn open_private(path: &Path, create: bool) -> Result<Option<File>, St
 
 const MAX_READ_REOPENS: usize = 2;
 
-// The boundary callback makes atomic replacement deterministic in unit tests;
+// The boundary callback makes concurrent unlink deterministic in unit tests;
 // production always uses the no-op above and still validates every opened file.
 fn open_private_with_validation(
   path: &Path,
@@ -59,11 +63,12 @@ fn open_private_with_validation(
       Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
     };
     before_validation(&file)?;
-    if let Err(error) = validate_file(&file) {
-      // An atomic JSON replacement can unlink the old inode after open but
-      // before fstat. Discard that descriptor; never relax its link check.
+    let opened = file.metadata().map_err(|error| error.to_string())?;
+    if let Err(error) = validate_file_metadata(&opened) {
+      // Removal or atomic replacement can unlink the inode between open and
+      // fstat. Retry from the path and validate any replacement from scratch.
       // Lock creation must not reopen an unlinked lock file.
-      if !create && attempt < MAX_READ_REOPENS && replaced_unlinked_file(path, &file)? {
+      if !create && attempt < MAX_READ_REOPENS && reopen_after_unlink(path, &opened)? {
         continue;
       }
       return Err(error);
@@ -73,11 +78,10 @@ fn open_private_with_validation(
   unreachable!("the final open either validates or returns its error")
 }
 
-fn replaced_unlinked_file(path: &Path, file: &File) -> Result<bool, String> {
+fn reopen_after_unlink(path: &Path, opened: &fs::Metadata) -> Result<bool, String> {
   #[cfg(unix)]
   {
     use std::os::unix::fs::MetadataExt;
-    let opened = file.metadata().map_err(|error| error.to_string())?;
     // Qualify only the unlink race, never unsafe modes, owners or hard links.
     if !opened.is_file()
       || opened.nlink() != 0
@@ -86,14 +90,11 @@ fn replaced_unlinked_file(path: &Path, file: &File) -> Result<bool, String> {
     {
       return Ok(false);
     }
-    let Some(current) = metadata(path)? else {
-      return Ok(false);
-    };
-    Ok(current.dev() != opened.dev() || current.ino() != opened.ino())
+    Ok(metadata(path)?.is_none_or(|current| current.dev() != opened.dev() || current.ino() != opened.ino()))
   }
   #[cfg(not(unix))]
   {
-    let _ = (path, file);
+    let _ = (path, opened);
     Ok(false)
   }
 }
@@ -268,6 +269,44 @@ mod tests {
     assert_eq!(opens, 2);
     validate_file(&file).unwrap();
     assert_eq!(serde_json::from_reader::<_, Vec<u32>>(file).unwrap(), vec![2]);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn removal_between_open_and_validation_reports_missing_private_file() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("registration.json");
+    replace_private(&path, b"[1]");
+
+    let file = open_private_with_validation(&path, false, |opened| {
+      fs::remove_file(&path).unwrap();
+      assert_eq!(opened.metadata().unwrap().nlink(), 0);
+      assert!(validate_file(opened).is_err());
+      Ok(())
+    })
+    .unwrap();
+    assert!(file.is_none());
+    assert!(!path.exists());
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn removal_cannot_hide_unsafe_modes_or_create_a_replacement_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("registration.json");
+    for (create, mode) in [(false, 0o644), (true, 0o600)] {
+      replace_private(&path, b"[1]");
+      fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+      let error = open_private_with_validation(&path, create, |_| {
+        fs::remove_file(&path).unwrap();
+        Ok(())
+      })
+      .unwrap_err();
+      assert!(error.contains("mode 0600, and have no hard links"));
+      assert!(!path.exists());
+    }
   }
 
   #[cfg(unix)]
