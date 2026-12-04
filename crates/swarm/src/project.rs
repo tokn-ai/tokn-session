@@ -15,6 +15,7 @@ mod peer_cli;
 mod peer_exchange;
 mod prepare;
 mod prepare_cli;
+mod prepared_worktree;
 mod publisher;
 mod review_job;
 mod reviews;
@@ -36,6 +37,7 @@ pub(crate) use cli::ProjectArgs;
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
 use peer_exchange::{PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput};
+use prepared_worktree::{PreparedWorktree, StoredPreparation};
 use reviews::{
   DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence, ReviewSummary, SharedReviewLink,
   StoredReview,
@@ -58,7 +60,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 9;
+const STATE_VERSION: u32 = 10;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -136,6 +138,13 @@ enum Command {
     expected_revision: u64,
     change: Change,
   },
+  PublishPreparedWorktree {
+    task: String,
+    publication_id: Uuid,
+    expected_board_revision: u64,
+    expected_preparation_revision: Option<u64>,
+    target: SharedTarget,
+  },
   AdmitJob {
     id: Uuid,
     runner_id: Uuid,
@@ -143,6 +152,8 @@ enum Command {
     expected_revision: u64,
     provider: String,
     target: SharedTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation_revision: Option<u64>,
   },
   ObserveJob {
     id: Uuid,
@@ -264,6 +275,7 @@ enum Reply {
   RoutedPeers(Vec<PeerRequest>),
   Artifact(Option<Artifact>),
   Blocker(Blocker),
+  PreparedWorktree(PreparedWorktree),
   Observed { revision: u64, task_closed: bool },
   Updated,
 }
@@ -277,6 +289,8 @@ struct ProjectSnapshot {
   members: Vec<MemberView>,
   tasks: Vec<Task>,
   jobs: Vec<SharedJob>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  prepared_worktrees: Vec<PreparedWorktree>,
   #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
   stale_job_reports: BTreeSet<Uuid>,
   #[serde(default)]
@@ -335,6 +349,8 @@ struct State {
   tasks: BTreeMap<String, Task>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   jobs: BTreeMap<Uuid, StoredJob>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  prepared_worktrees: BTreeMap<String, StoredPreparation>,
   #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
   stale_job_reports: BTreeSet<Uuid>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -402,6 +418,7 @@ impl Store {
         )]),
         tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
         jobs: BTreeMap::new(),
+        prepared_worktrees: BTreeMap::new(),
         stale_job_reports: BTreeSet::new(),
         reviews: BTreeMap::new(),
         peer_exchange: PeerExchange::default(),
@@ -605,6 +622,11 @@ impl State {
         .collect(),
       tasks: self.tasks.into_values().collect(),
       jobs: self.jobs.into_values().map(|job| job.admission.job).collect(),
+      prepared_worktrees: self
+        .prepared_worktrees
+        .into_values()
+        .map(|record| record.prepared)
+        .collect(),
       stale_job_reports: self.stale_job_reports,
       reviews: self
         .reviews
@@ -637,6 +659,27 @@ impl State {
         expected_revision,
         change,
       } => self.change(expected_revision, &actor, owner, change),
+      Command::PublishPreparedWorktree {
+        task,
+        publication_id,
+        expected_board_revision,
+        expected_preparation_revision,
+        target,
+      } => {
+        return self
+          .publish_prepared_worktree(
+            member,
+            &actor,
+            prepared_worktree::Publication {
+              task,
+              publication_id,
+              expected_board_revision,
+              expected_preparation_revision,
+              target,
+            },
+          )
+          .map(Reply::PreparedWorktree);
+      }
       Command::AdmitJob {
         id,
         runner_id,
@@ -644,6 +687,7 @@ impl State {
         expected_revision,
         provider,
         target,
+        preparation_revision,
       } => {
         return self
           .admit_job(
@@ -656,6 +700,7 @@ impl State {
               expected_revision,
               provider,
               target,
+              preparation_revision,
             },
           )
           .map(|admission| Reply::Job(Some(admission)));
@@ -866,6 +911,7 @@ impl State {
       }
       Access::Active { .. } => member.access = Access::Revoked,
     }
+    self.prepared_worktrees.retain(|_, record| record.prepared.owner != *id);
     self.advance();
     Ok(())
   }
@@ -891,6 +937,7 @@ impl State {
           return Err(ProjectError::Forbidden);
         }
         task.handoff(actor, &to, &note).map_err(invalid)?;
+        self.prepared_worktrees.remove(&task.id);
       }
       Change::Complete { task, note } => {
         let task = self.tasks.get_mut(&task).ok_or_else(unknown_task)?;
@@ -898,6 +945,7 @@ impl State {
           return Err(ProjectError::Forbidden);
         }
         task.complete(actor, &note).map_err(invalid)?;
+        self.prepared_worktrees.remove(&task.id);
         self.stale_job_reports.retain(|id| {
           self.jobs.get(id).is_some_and(|record| {
             let job = &record.admission.job;

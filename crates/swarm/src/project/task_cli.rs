@@ -13,7 +13,9 @@ use super::attention::{self, AttentionView};
 use super::blockers::Blocker;
 use super::cli::{self, display_job, display_review_summary};
 use super::transport::Client;
-use super::{Credential, ProjectSnapshot, ReviewSummary, SharedJob, artifact_cli, blocker_cli};
+use super::{
+  Credential, PreparedWorktree, ProjectSnapshot, ReviewSummary, SharedJob, artifact_cli, blocker_cli, prepare_cli,
+};
 
 #[derive(Args)]
 pub(super) struct TaskArgs {
@@ -33,6 +35,8 @@ struct TaskView<'a> {
   revision: u64,
   board_revision: u64,
   task: &'a Task,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  prepared_worktrees: Vec<&'a PreparedWorktree>,
   jobs: Vec<&'a SharedJob>,
   #[serde(skip_serializing_if = "BTreeSet::is_empty")]
   stale_job_reports: BTreeSet<Uuid>,
@@ -102,6 +106,11 @@ impl<'a> TaskView<'a> {
       revision: snapshot.revision,
       board_revision: snapshot.board_revision,
       task,
+      prepared_worktrees: snapshot
+        .prepared_worktrees
+        .iter()
+        .filter(|prepared| prepared.task == task.id)
+        .collect(),
       jobs,
       stale_job_reports: snapshot.stale_job_reports.intersection(&job_ids).copied().collect(),
       job_owners: snapshot
@@ -137,6 +146,9 @@ impl<'a> TaskView<'a> {
     crate::print_task(self.task, false)?;
     for blocker in &self.blockers {
       blocker_cli::display(blocker)?;
+    }
+    for prepared in &self.prepared_worktrees {
+      prepare_cli::display(prepared, snapshot)?;
     }
     if self.jobs.is_empty() {
       print_line(format_args!("No workers dispatched for this task"))?;

@@ -446,6 +446,7 @@ mod tests {
       task: "export".into(),
       owner: Uuid::from_u128(100),
       provider: "grok".into(),
+      preparation_revision: None,
       target: SharedTarget {
         repository: Some("example/repo".into()),
         branch: Some("export".into()),
@@ -475,6 +476,7 @@ mod tests {
       members: Vec::new(),
       tasks: vec![task],
       jobs,
+      prepared_worktrees: Vec::new(),
       stale_job_reports: Default::default(),
       reviews,
       peer_pending: PeerPending::default(),

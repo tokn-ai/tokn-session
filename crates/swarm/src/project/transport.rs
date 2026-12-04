@@ -33,9 +33,11 @@ const COMMAND_PATH: &str = "/v1/command";
 const WATCH_PATH: &str = "/v1/watch";
 const TIMELINE_WATCH_PATH: &str = "/v1/watch/timeline";
 const TIMELINE_ATTENTION_HEADER: &str = "x-tokn-swarm-timeline-attention";
-const TIMELINE_ATTENTION_VERSION: &str = "1";
+const PREPARED_WORKTREES_HEADER: &str = "x-tokn-swarm-prepared-worktrees";
+const FEATURE_VERSION: &str = "1";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
 const TASK_BLOCKERS_PATH: &str = "/v2/features/task-blockers";
+const PREPARED_WORKTREES_PATH: &str = "/v2/features/prepared-worktrees";
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -49,6 +51,25 @@ const MAX_HANDSHAKES: usize = 16;
 enum WireVersion {
   V1,
   V2,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WireFeatures {
+  timeline_attention: bool,
+  prepared_worktrees: bool,
+}
+
+impl WireFeatures {
+  fn requested(headers: &HeaderMap) -> Self {
+    let requested = |name: &'static str| {
+      let mut values = headers.get_all(name).iter();
+      values.next().is_some_and(|value| value == FEATURE_VERSION) && values.next().is_none()
+    };
+    Self {
+      timeline_attention: requested(TIMELINE_ATTENTION_HEADER),
+      prepared_worktrees: requested(PREPARED_WORKTREES_HEADER),
+    }
+  }
 }
 
 impl WireVersion {
@@ -81,11 +102,23 @@ impl WireVersion {
     }
   }
 
-  fn reply(self, mut reply: Reply, timeline_attention: bool) -> Reply {
+  fn reply(self, mut reply: Reply, features: WireFeatures) -> Reply {
     if let Reply::Timeline(batch) = &mut reply
-      && (self == Self::V1 || !timeline_attention)
+      && (self == Self::V1 || !features.timeline_attention)
     {
       batch.project_legacy();
+    }
+    if self == Self::V1 || !features.prepared_worktrees {
+      match &mut reply {
+        Reply::Snapshot(snapshot) => {
+          snapshot.prepared_worktrees.clear();
+          for job in &mut snapshot.jobs {
+            job.preparation_revision = None;
+          }
+        }
+        Reply::Job(Some(admission)) => admission.job.preparation_revision = None,
+        _ => {}
+      }
     }
     if self == Self::V1 {
       match &mut reply {
@@ -110,11 +143,6 @@ impl WireVersion {
     }
     reply
   }
-}
-
-fn requests_timeline_attention(headers: &HeaderMap) -> bool {
-  let mut values = headers.get_all(TIMELINE_ATTENTION_HEADER).iter();
-  values.next().is_some_and(|value| value == TIMELINE_ATTENTION_VERSION) && values.next().is_none()
 }
 
 fn omit_failure_diagnostics(evidence: &mut Option<super::ReviewEvidence>) {
@@ -315,7 +343,11 @@ pub(super) fn router(store: Store, port: u16) -> Router {
     .routes()
     .merge(WireVersion::V2.routes())
     .route(CAPABILITIES_PATH, get(|| async { Json(Capabilities { version: 2 }) }))
-    .route(TASK_BLOCKERS_PATH, get(|| async { Json(Capabilities { version: 1 }) }));
+    .route(TASK_BLOCKERS_PATH, get(|| async { Json(Capabilities { version: 1 }) }))
+    .route(
+      PREPARED_WORKTREES_PATH,
+      get(|| async { Json(Capabilities { version: 1 }) }),
+    );
   project_router(routes, store, port)
 }
 
@@ -404,12 +436,12 @@ async fn read_command(version: WireVersion, request: Request) -> Result<Command,
   let mut json = Request::new(Body::from(bytes.clone()));
   *json.headers_mut() = headers;
   let command = body(json.extract().await)?;
-  if is_blocker_command(&command) {
+  if is_blocker_command(&command) || is_prepared_worktree_write(&command) {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
   }
-  if matches!(&command, Command::PublishReview { .. }) {
+  if matches!(&command, Command::PublishReview { .. } | Command::AdmitJob { .. }) {
     let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid_body(StatusCode::BAD_REQUEST))?;
-    if raw["evidence"].get("failure_diagnostics").is_some() {
+    if raw["evidence"].get("failure_diagnostics").is_some() || raw.get("preparation_revision").is_some() {
       return Err(invalid_body(StatusCode::BAD_REQUEST));
     }
   }
@@ -420,14 +452,28 @@ fn is_blocker_command(command: &Command) -> bool {
   matches!(command, Command::ReportBlocker { .. } | Command::ResolveBlocker { .. })
 }
 
+fn is_prepared_worktree_write(command: &Command) -> bool {
+  matches!(
+    command,
+    Command::PublishPreparedWorktree { .. }
+      | Command::AdmitJob {
+        preparation_revision: Some(_),
+        ..
+      }
+  )
+}
+
 async fn project_command(
   State(state): State<Service>,
   Extension(version): Extension<WireVersion>,
   request: Request,
 ) -> Result<Json<Reply>, ApiError> {
   let credential = credential(request.headers())?;
-  let timeline_attention = requests_timeline_attention(request.headers());
+  let features = WireFeatures::requested(request.headers());
   let command = read_command(version, request).await?;
+  if is_prepared_worktree_write(&command) && !features.prepared_worktrees {
+    return Err(invalid_body(StatusCode::BAD_REQUEST));
+  }
   let permit = state.commands.try_acquire_owned().map_err(|_| ApiError::busy())?;
   // Keep both the permit and the operation alive if the HTTP client disconnects.
   tokio::task::spawn_blocking(move || {
@@ -435,7 +481,7 @@ async fn project_command(
     state
       .store
       .command(credential.as_ref(), command)
-      .map(|reply| Json(version.reply(reply, timeline_attention)))
+      .map(|reply| Json(version.reply(reply, features)))
       .map_err(ApiError::from)
   })
   .await
@@ -449,13 +495,14 @@ async fn project_watch(
   request: Result<Json<WatchRequest>, JsonRejection>,
 ) -> Result<Json<Option<ProjectSnapshot>>, ApiError> {
   let credential = credential(&headers)?.ok_or(ProjectError::Unauthorized)?;
+  let features = WireFeatures::requested(&headers);
   let WatchRequest { after } = body(request)?;
   watch_revision(
     state,
     credential,
     after,
     || Command::Snapshot,
-    |reply| match version.reply(reply, false) {
+    |reply| match version.reply(reply, features) {
       Reply::Snapshot(snapshot) => Ok((snapshot.revision, snapshot)),
       _ => Err(ApiError::internal()),
     },
@@ -471,7 +518,7 @@ async fn timeline_watch(
   request: Result<Json<TimelineWatchRequest<String>>, JsonRejection>,
 ) -> Result<Json<Option<TimelineBatch>>, ApiError> {
   let credential = credential(&headers)?.ok_or(ProjectError::Unauthorized)?;
-  let timeline_attention = requests_timeline_attention(&headers);
+  let features = WireFeatures::requested(&headers);
   let TimelineWatchRequest { task, after } = body(request)?;
   watch_revision(
     state,
@@ -481,7 +528,7 @@ async fn timeline_watch(
       task: task.clone(),
       after: Some(after),
     },
-    |reply| match version.reply(reply, timeline_attention) {
+    |reply| match version.reply(reply, features) {
       Reply::Timeline(batch) => Ok((batch.through_revision, batch)),
       _ => Err(ApiError::internal()),
     },
@@ -593,6 +640,7 @@ mod tests {
           task: "build".into(),
           provider: "grok".into(),
           expected_revision: initial.board_revision + 1,
+          preparation_revision: None,
           target: SharedTarget {
             repository: Some("example/export".into()),
             branch: Some("export".into()),
@@ -818,7 +866,122 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn blocker_client_checks_v2_feature_support_before_posting() {
+  async fn prepared_worktree_fields_require_an_upgraded_wire_reader() {
+    let (_directory, store, owner) = project();
+    let (_old_job, _) = ci_publication(&store, &owner);
+    let state = store.read().unwrap();
+    let target = super::super::SharedTarget {
+      repository: Some("example/export".into()),
+      branch: Some("prepared".into()),
+      head: "a".repeat(40),
+      base_ref: "refs/heads/dev".into(),
+      base_head: "a".repeat(40),
+      dirty: false,
+    };
+    let publication = Command::PublishPreparedWorktree {
+      task: "build".into(),
+      publication_id: Uuid::new_v4(),
+      expected_board_revision: state.board_revision(),
+      expected_preparation_revision: None,
+      target: target.clone(),
+    };
+    let app = router(store, PORT);
+    for (version, advertise, visible) in [
+      (WireVersion::V1, false, false),
+      (WireVersion::V1, true, false),
+      (WireVersion::V2, false, false),
+      (WireVersion::V2, true, true),
+    ] {
+      let mut request = post(version.command(), &publication, Some(&owner));
+      if advertise {
+        request
+          .headers_mut()
+          .insert(PREPARED_WORKTREES_HEADER, HeaderValue::from_static(FEATURE_VERSION));
+      }
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(
+        response.status(),
+        if visible {
+          StatusCode::OK
+        } else {
+          StatusCode::BAD_REQUEST
+        }
+      );
+    }
+    let job = Uuid::new_v4();
+    let revision = state.revision + 1;
+    let mut request = post(
+      WireVersion::V2.command(),
+      &Command::AdmitJob {
+        id: job,
+        runner_id: Uuid::new_v4(),
+        task: "build".into(),
+        expected_revision: state.board_revision(),
+        provider: "grok".into(),
+        target,
+        preparation_revision: Some(revision),
+      },
+      Some(&owner),
+    );
+    request
+      .headers_mut()
+      .insert(PREPARED_WORKTREES_HEADER, HeaderValue::from_static(FEATURE_VERSION));
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for (version, feature, visible) in [
+      (WireVersion::V1, Some(FEATURE_VERSION), false),
+      (WireVersion::V2, None, false),
+      (WireVersion::V2, Some("2"), false),
+      (WireVersion::V2, Some(FEATURE_VERSION), true),
+    ] {
+      for (mut request, envelope, snapshot) in [
+        (post(version.command(), &Command::Snapshot, Some(&owner)), true, true),
+        (
+          post(version.watch(), &WatchRequest { after: 0 }, Some(&owner)),
+          false,
+          true,
+        ),
+        (
+          post(version.command(), &Command::Job { id: job }, Some(&owner)),
+          true,
+          false,
+        ),
+      ] {
+        if let Some(value) = feature {
+          request
+            .headers_mut()
+            .insert(PREPARED_WORKTREES_HEADER, HeaderValue::from_static(value));
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+          .await
+          .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let data = if envelope { &reply["data"] } else { &reply };
+        if snapshot {
+          assert_eq!(
+            data["prepared_worktrees"][0]["revision"].as_u64(),
+            visible.then_some(revision)
+          );
+        }
+        let row = if snapshot {
+          data["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == job.to_string())
+            .unwrap()
+        } else {
+          &data["job"]
+        };
+        assert_eq!(row["preparation_revision"].as_u64(), visible.then_some(revision));
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn client_checks_v2_feature_support_before_mutating() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (_directory, store, owner) = project();
@@ -839,23 +1002,36 @@ mod tests {
         }),
       );
     let server = tokio::spawn(async move { axum::serve(listener, project_router(routes, store, port)).await });
-    let result = client
-      .command(
-        Some(&owner),
-        Command::ReportBlocker {
-          task: "build".into(),
-          id: Uuid::new_v4(),
-          note: "Choose a release date".into(),
+    for command in [
+      Command::ReportBlocker {
+        task: "build".into(),
+        id: Uuid::new_v4(),
+        note: "Choose a release date".into(),
+      },
+      Command::PublishPreparedWorktree {
+        task: "build".into(),
+        publication_id: Uuid::new_v4(),
+        expected_board_revision: 1,
+        expected_preparation_revision: None,
+        target: super::super::SharedTarget {
+          repository: None,
+          branch: Some("prepared".into()),
+          head: "a".repeat(40),
+          base_ref: "refs/heads/dev".into(),
+          base_head: "a".repeat(40),
+          dirty: false,
         },
-      )
-      .await;
-    assert!(
-      result
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("Update the Swarm project host")
-    );
+      },
+    ] {
+      let result = client.command(Some(&owner), command).await;
+      assert!(
+        result
+          .err()
+          .unwrap()
+          .to_string()
+          .contains("Update the Swarm project host")
+      );
+    }
     assert_eq!(posts.load(Ordering::Relaxed), 0);
     server.abort();
   }
@@ -1162,15 +1338,11 @@ mod tests {
     let app = router(store.clone(), PORT);
     for (version, header_values, rich) in [
       (WireVersion::V1, &[][..], false),
-      (WireVersion::V1, &[TIMELINE_ATTENTION_VERSION][..], false),
+      (WireVersion::V1, &[FEATURE_VERSION][..], false),
       (WireVersion::V2, &[][..], false),
       (WireVersion::V2, &["2"][..], false),
-      (
-        WireVersion::V2,
-        &[TIMELINE_ATTENTION_VERSION, TIMELINE_ATTENTION_VERSION][..],
-        false,
-      ),
-      (WireVersion::V2, &[TIMELINE_ATTENTION_VERSION][..], true),
+      (WireVersion::V2, &[FEATURE_VERSION, FEATURE_VERSION][..], false),
+      (WireVersion::V2, &[FEATURE_VERSION][..], true),
     ] {
       let read = post(
         version.command(),
@@ -1731,31 +1903,45 @@ impl Client {
   pub(crate) async fn command(&self, credential: Option<&Credential>, mut command: Command) -> Result<Reply> {
     let version = self.wire_version().await?;
     if is_blocker_command(&command) {
-      self.require_task_blockers(version).await?;
+      self
+        .require_feature(
+          version,
+          TASK_BLOCKERS_PATH,
+          "Update the Swarm project host before reporting or resolving task blockers",
+        )
+        .await?;
+    }
+    if is_prepared_worktree_write(&command) {
+      self
+        .require_feature(
+          version,
+          PREPARED_WORKTREES_PATH,
+          "Update the Swarm project host before sharing or dispatching a prepared worktree",
+        )
+        .await?;
     }
     if version == WireVersion::V1
       && let Command::PublishReview { evidence, .. } = &mut command
     {
       evidence.failure_diagnostics = None;
     }
-    let timeline_attention = matches!(&command, Command::Timeline { .. });
+    let features = WireFeatures {
+      timeline_attention: matches!(&command, Command::Timeline { .. }),
+      prepared_worktrees: true,
+    };
     self
-      .post(version, version.command(), credential, &command, timeline_attention)
+      .post(version, version.command(), credential, &command, features)
       .await
   }
 
-  async fn require_task_blockers(&self, version: WireVersion) -> Result<()> {
-    const UPGRADE: &str = "Update the Swarm project host before reporting or resolving task blockers";
-    ensure!(version == WireVersion::V2, UPGRADE);
+  async fn require_feature(&self, version: WireVersion, path: &str, upgrade: &str) -> Result<()> {
+    ensure!(version == WireVersion::V2, "{upgrade}");
     // Older v2 replicas accept ordinary reads but lack this command. Probe
     // the pinned host before submitting, and never retry a mutation here.
-    let response = receive(self.http.get(format!("{}{TASK_BLOCKERS_PATH}", self.base))).await?;
-    ensure!(!response.route_absent(), UPGRADE);
+    let response = receive(self.http.get(format!("{}{path}", self.base))).await?;
+    ensure!(!response.route_absent(), "{upgrade}");
     let capability: Capabilities = response.json()?;
-    ensure!(
-      capability.version == 1,
-      "Unrecognized Swarm task blocker protocol version"
-    );
+    ensure!(capability.version == 1, "Unrecognized Swarm feature version for {path}");
     Ok(())
   }
 
@@ -1767,7 +1953,10 @@ impl Client {
         version.watch(),
         Some(credential),
         &WatchRequest { after },
-        false,
+        WireFeatures {
+          prepared_worktrees: true,
+          ..WireFeatures::default()
+        },
       )
       .await
   }
@@ -1785,7 +1974,10 @@ impl Client {
         version.timeline(),
         Some(credential),
         &TimelineWatchRequest { task, after },
-        true,
+        WireFeatures {
+          timeline_attention: true,
+          ..WireFeatures::default()
+        },
       )
       .await
   }
@@ -1796,7 +1988,7 @@ impl Client {
     path: &str,
     credential: Option<&Credential>,
     payload: &T,
-    timeline_attention: bool,
+    features: WireFeatures,
   ) -> Result<R> {
     let body = serde_json::to_vec(payload).map_err(|_| anyhow::anyhow!("Could not encode the project request"))?;
     ensure!(
@@ -1808,9 +2000,14 @@ impl Client {
       .post(format!("{}{path}", self.base))
       .header(reqwest::header::CONTENT_TYPE, "application/json")
       .body(body);
-    // Older v2 hosts ignore the header and return the original event types.
-    if version == WireVersion::V2 && timeline_attention {
-      request = request.header(TIMELINE_ATTENTION_HEADER, TIMELINE_ATTENTION_VERSION);
+    // Older v2 hosts ignore feature headers and return their original shape.
+    if version == WireVersion::V2 {
+      if features.timeline_attention {
+        request = request.header(TIMELINE_ATTENTION_HEADER, FEATURE_VERSION);
+      }
+      if features.prepared_worktrees {
+        request = request.header(PREPARED_WORKTREES_HEADER, FEATURE_VERSION);
+      }
     }
     if let Some(credential) = credential {
       request = request.bearer_auth(credential.bearer());

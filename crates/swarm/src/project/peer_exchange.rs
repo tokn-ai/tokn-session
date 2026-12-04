@@ -609,6 +609,7 @@ mod tests {
           task: task.into(),
           expected_revision: state.board_revision(),
           provider: "pi".into(),
+          preparation_revision: None,
           target: SharedTarget {
             repository: None,
             branch: Some("feature/project".into()),

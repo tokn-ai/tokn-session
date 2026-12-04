@@ -158,6 +158,7 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
         task: TASK.into(),
         expected_revision: initial.board_revision,
         provider: "pi".into(),
+        preparation_revision: None,
         target: SharedTarget {
           repository: Some("example/export".into()),
           branch: Some("review-export".into()),

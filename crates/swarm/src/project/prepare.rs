@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use tokn_session_storage::{acquire_private_lock, read_private_json, update_private_json};
 use uuid::Uuid;
 
-use crate::worktree::{WorktreeTarget, provision};
+use crate::board::validate_slug;
+use crate::worktree::{self, Registration, WorktreeTarget, provision};
 
 use super::cli::snapshot;
 use super::local_job::assigned_task;
@@ -52,6 +53,21 @@ pub(super) struct Receipt {
   pub(super) request_id: Uuid,
   pub(super) remote: Option<String>,
   pub(super) target: WorktreeTarget,
+  #[serde(skip)]
+  pub(super) repository: Option<String>,
+}
+
+impl Receipt {
+  pub(super) fn shared_target(&self) -> SharedTarget {
+    SharedTarget {
+      repository: self.repository.clone(),
+      branch: self.target.branch.clone(),
+      head: self.target.head.clone(),
+      base_ref: self.target.base_ref.clone(),
+      base_head: self.target.base_head.clone(),
+      dirty: self.target.dirty,
+    }
+  }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,6 +144,73 @@ pub(super) async fn preview(client: &Client, credential: &Credential, selection:
   })
 }
 
+pub(super) fn publication_id(credential: &Credential, request_id: Uuid) -> Uuid {
+  let mut key = blake3::Hasher::new_derive_key("tokn swarm public worktree preparation alias v1");
+  key.update(credential.digest().as_bytes());
+  key.update(request_id.as_bytes());
+  let mut id = [0; 16];
+  id.copy_from_slice(&key.finalize().as_bytes()[..16]);
+  uuid::Builder::from_custom_bytes(id).into_uuid()
+}
+
+pub(super) fn verified_target(
+  state_root: &Path,
+  credential: &Credential,
+  task: &str,
+  request_id: Uuid,
+) -> Result<Receipt> {
+  validate_slug(task).context("Invalid task ID")?;
+  ensure!(!request_id.is_nil(), "A worktree preparation request ID cannot be nil");
+  let path = preparation_path(state_root, credential, request_id);
+  let saved: Option<Preparation> = read_private_json(&path, MAX_PREPARATION_BYTES).map_err(anyhow::Error::msg)?;
+  let saved = saved
+    .filter(|saved| saved.selection.task == task && saved.confirmation.request_id == request_id)
+    .context("No finalized worktree preparation matches this task and request ID for this profile")?;
+  let prepared = saved
+    .prepared
+    .as_ref()
+    .context("Confirm the private worktree preparation before using its receipt")?;
+  let plan = &saved.target;
+  ensure!(
+    saved.confirmation.board_revision > 0
+      && saved
+        .selection
+        .fingerprint(credential, saved.confirmation.board_revision, request_id, plan)?
+        == saved.confirmation.target_fingerprint
+      && prepared.worktree == plan.destination
+      && prepared.git_common_dir == plan.git_common_dir
+      && prepared.branch.as_deref() == Some(plan.branch.as_str())
+      && prepared.head == plan.base_head
+      && prepared.base_ref == plan.base_ref
+      && prepared.base_head == plan.base_head
+      && !prepared.dirty,
+    "The finalized worktree receipt does not match its saved preview"
+  );
+  let current =
+    worktree::inspect(&prepared.worktree, &prepared.base_ref).context("Could not verify the prepared Git worktree")?;
+  ensure!(
+    current == *prepared,
+    "The prepared worktree no longer matches its saved clean Git checkout"
+  );
+  ensure!(
+    matches!(
+      worktree::registration(&current)?,
+      Registration::Linked | Registration::Locked
+    ),
+    "The prepared checkout must still be a linked Git worktree"
+  );
+  plan.verify_remote(&current.worktree)?;
+  Ok(saved.binding(current))
+}
+
+fn preparation_path(state_root: &Path, credential: &Credential, request_id: Uuid) -> PathBuf {
+  state_root
+    .join("worktree-preparations")
+    .join(credential.project_id.to_string())
+    .join(credential.member_id.to_string())
+    .join(format!("{request_id}.json"))
+}
+
 pub(super) async fn confirm(
   client: &Client,
   credential: &Credential,
@@ -143,10 +226,7 @@ pub(super) async fn confirm(
   );
   let selection = selection.absolute()?;
   let records = state_root.join("worktree-preparations");
-  let path = records
-    .join(credential.project_id.to_string())
-    .join(credential.member_id.to_string())
-    .join(format!("{}.json", confirmation.request_id));
+  let path = preparation_path(state_root, credential, confirmation.request_id);
   // Serialize confirmations using this runner state across all profiles.
   // The private Git marker settles an interruption after Git created the checkout.
   let _operation = acquire_private_lock(&records.join("prepare.lock")).map_err(anyhow::Error::msg)?;
@@ -221,13 +301,17 @@ impl Preparation {
   }
 
   fn receipt(&self, prepared: WorktreeTarget) -> Result<Receipt> {
-    let request_id = self.confirmation.request_id;
-    self.target.release(request_id)?;
-    Ok(Receipt {
+    self.target.release(self.confirmation.request_id)?;
+    Ok(self.binding(prepared))
+  }
+
+  fn binding(&self, prepared: WorktreeTarget) -> Receipt {
+    Receipt {
       task: self.selection.task.clone(),
-      request_id,
+      request_id: self.confirmation.request_id,
       remote: self.target.remote.clone(),
       target: prepared,
-    })
+      repository: self.target.repository.clone(),
+    }
   }
 }

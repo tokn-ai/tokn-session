@@ -807,6 +807,7 @@ mod tests {
           task: "demo".into(),
           provider: "pi".into(),
           expected_revision: 1,
+          preparation_revision: None,
           target: SharedTarget {
             repository: Some(saved_link.repository.clone()),
             branch: Some(saved_link.head_branch.clone()),

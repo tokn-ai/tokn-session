@@ -18,7 +18,7 @@ use crate::worktree::{self, WorktreeTarget};
 use crate::{print_json, print_json_line, print_line, target_text};
 
 use super::transport::{Client, retryable_project_read};
-use super::{Command, Credential, JobAdmission, ProjectSnapshot, Reply, SharedJob, SharedTarget};
+use super::{Command, Credential, JobAdmission, ProjectSnapshot, Reply, SharedJob, SharedTarget, prepare};
 
 #[cfg(test)]
 mod preview_tests;
@@ -53,6 +53,9 @@ pub(super) struct DispatchArgs {
   /// Require the target fingerprint from --preview with its --at and --request-id.
   #[arg(long, requires_all = ["at", "request_id"], conflicts_with = "preview")]
   expect_target: Option<String>,
+  /// Use this private worktree preparation receipt when previewing and confirming dispatch.
+  #[arg(long)]
+  prepared: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -64,11 +67,19 @@ struct DispatchPreview<'a> {
   repository: Option<&'a str>,
   target: &'a WorktreeTarget,
   request_id: Uuid,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  preparation_revision: Option<u64>,
   target_fingerprint: String,
 }
 
 impl DispatchArgs {
-  pub(super) async fn show_preview(&self, client: &Client, credential: &Credential, json: bool) -> Result<()> {
+  pub(super) async fn show_preview(
+    &self,
+    client: &Client,
+    credential: &Credential,
+    state_dir: Option<&Path>,
+    json: bool,
+  ) -> Result<()> {
     let snapshot = super::cli::snapshot(client, credential).await?;
     let task = assigned_task(&snapshot, credential, &self.task)?;
     let board_revision = snapshot.board_revision;
@@ -79,6 +90,8 @@ impl DispatchArgs {
     let target = worktree::inspect(&self.cwd, &self.base)?;
     self.verify_expected_head(&target)?;
     let repository = repository(&target, self.remote.as_deref())?;
+    let preparation_revision =
+      self.preparation_revision(state_dir, credential, &target, repository.as_deref(), &snapshot)?;
     let request_id = self.request_id.unwrap_or_else(Uuid::new_v4);
     ensure!(!request_id.is_nil(), "A dispatch request ID cannot be nil");
     let preview = DispatchPreview {
@@ -89,7 +102,15 @@ impl DispatchArgs {
       repository: repository.as_deref(),
       target: &target,
       request_id,
-      target_fingerprint: self.fingerprint(credential, board_revision, request_id, &target, repository.as_deref())?,
+      preparation_revision,
+      target_fingerprint: self.fingerprint(
+        credential,
+        board_revision,
+        request_id,
+        &target,
+        repository.as_deref(),
+        preparation_revision,
+      )?,
     };
     if json {
       return print_json(&preview);
@@ -100,6 +121,9 @@ impl DispatchArgs {
     ))?;
     if let Some(repository) = preview.repository {
       print_line(format_args!("Shared repository  {repository}"))?;
+    }
+    if let Some(revision) = preview.preparation_revision {
+      print_line(format_args!("Verified worktree publication  {revision}"))?;
     }
     print_line(format_args!("{}", target_text(&target)))?;
     print_line(format_args!(
@@ -126,6 +150,7 @@ impl DispatchArgs {
     request_id: Uuid,
     target: &WorktreeTarget,
     repository: Option<&str>,
+    preparation_revision: Option<u64>,
   ) -> Result<String> {
     let intent = serde_json::to_vec(&(
       credential.project_id,
@@ -140,7 +165,57 @@ impl DispatchArgs {
     ))?;
     let mut hasher = blake3::Hasher::new_derive_key("tokn swarm project dispatch preview v1");
     hasher.update(&intent);
+    if let Some((receipt, revision)) = self.prepared.zip(preparation_revision) {
+      hasher.update(&serde_json::to_vec(&(receipt, revision))?);
+    }
     Ok(hasher.finalize().to_hex().to_string())
+  }
+
+  fn preparation_revision(
+    &self,
+    state_dir: Option<&Path>,
+    credential: &Credential,
+    target: &WorktreeTarget,
+    repository: Option<&str>,
+    snapshot: &ProjectSnapshot,
+  ) -> Result<Option<u64>> {
+    let Some(request_id) = self.prepared else {
+      return Ok(None);
+    };
+    self.verify_preparation(state_dir, credential, target, repository, request_id)?;
+    let publication_id = prepare::publication_id(credential, request_id);
+    let published = snapshot
+      .prepared_worktrees
+      .iter()
+      .find(|item| {
+        item.task == self.task && item.owner == credential.member_id && item.publication_id == publication_id
+      })
+      .context("Share this verified worktree with the project before dispatch")?;
+    ensure!(
+      published.linked_job.is_none() && published.target == shared_target(target, repository.map(str::to_owned)),
+      "The current worktree publication is already linked or describes another checkout"
+    );
+    Ok(Some(published.revision))
+  }
+
+  fn verify_preparation(
+    &self,
+    state_dir: Option<&Path>,
+    credential: &Credential,
+    target: &WorktreeTarget,
+    repository: Option<&str>,
+    request_id: Uuid,
+  ) -> Result<()> {
+    let root = super::cli::private_path(&super::cli::local_state_dir(state_dir)?)?;
+    let receipt = prepare::verified_target(&root, credential, &self.task, request_id)?;
+    let expected_remote = self.remote.as_deref().or(repository.map(|_| "origin"));
+    ensure!(
+      &receipt.target == target
+        && receipt.repository.as_deref() == repository
+        && expected_remote.is_none_or(|remote| receipt.remote.as_deref() == Some(remote)),
+      "The selected checkout does not match this private worktree preparation"
+    );
+    Ok(())
   }
 }
 
@@ -175,10 +250,13 @@ impl<'a> LocalJobs<'a> {
   pub(super) async fn dispatch(
     &self,
     args: DispatchArgs,
+    state_dir: Option<&Path>,
     json: bool,
     start_observer: impl FnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
-    self.dispatch_with_grant(args, None, json, start_observer).await
+    self
+      .dispatch_with_grant(args, None, state_dir, json, start_observer)
+      .await
   }
 
   pub(super) fn profile_ids(&self) -> (Uuid, Uuid) {
@@ -201,17 +279,25 @@ impl<'a> LocalJobs<'a> {
       request_id: Some(grant.id),
       preview: false,
       expect_target: None,
+      prepared: None,
     };
-    self.dispatch_with_grant(args, Some(grant), true, start_observer).await
+    self
+      .dispatch_with_grant(args, Some(grant), None, true, start_observer)
+      .await
   }
 
   async fn dispatch_with_grant(
     &self,
     args: DispatchArgs,
     grant: Option<DispatchGrant<'_>>,
+    state_dir: Option<&Path>,
     json: bool,
     start_observer: impl FnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
+    ensure!(
+      args.prepared.is_none() || args.expect_target.is_some(),
+      "Preview the prepared worktree dispatch and confirm it with --expect-target"
+    );
     let runner = self.runs.runner_id()?;
     let id = args.request_id.unwrap_or_else(|| first_job_id(runner, &args.task));
     let history = self.runs.lock(&args.task)?;
@@ -246,11 +332,40 @@ impl<'a> LocalJobs<'a> {
       (Some(admission), None) => shared_target(&target, admission.job.target.repository.clone()),
       (None, None) => shared_target(&target, repository(&target, args.remote.as_deref())?),
     };
+    let snapshot = if known.is_none() {
+      Some(super::cli::snapshot(self.client, self.credential).await?)
+    } else {
+      None
+    };
+    let preparation_revision = if let Some(admission) = &known {
+      ensure!(
+        args.prepared.is_some() == admission.job.preparation_revision.is_some(),
+        "This job ID is bound to a different worktree preparation"
+      );
+      admission.job.preparation_revision
+    } else if let Some(snapshot) = &snapshot {
+      args.preparation_revision(
+        state_dir,
+        self.credential,
+        &target,
+        shared.repository.as_deref(),
+        snapshot,
+      )?
+    } else {
+      None
+    };
     let pinned_revision = if let Some(expected) = &args.expect_target {
       let revision = args.at.context("A pinned dispatch needs its preview board revision")?;
       ensure!(
         args.request_id == Some(id)
-          && args.fingerprint(self.credential, revision, id, &target, shared.repository.as_deref())? == *expected,
+          && args.fingerprint(
+            self.credential,
+            revision,
+            id,
+            &target,
+            shared.repository.as_deref(),
+            preparation_revision,
+          )? == *expected,
         "The dispatch target no longer matches this preview; inspect the current target again"
       );
       Some(revision)
@@ -286,7 +401,7 @@ impl<'a> LocalJobs<'a> {
     let admission = match known {
       Some(admission) => admission,
       None => {
-        let snapshot = super::cli::snapshot(self.client, self.credential).await?;
+        let snapshot = snapshot.context("Missing project state for dispatch admission")?;
         let task = assigned_task(&snapshot, self.credential, &args.task)?;
         let revision = args.at.unwrap_or(snapshot.board_revision);
         ensure!(
@@ -326,6 +441,7 @@ impl<'a> LocalJobs<'a> {
             expected_revision: revision,
             provider: args.source.clone(),
             target: shared.clone(),
+            preparation_revision,
           })
           .await?
           .context("The project host did not confirm the shared job admission")?
@@ -336,7 +452,8 @@ impl<'a> LocalJobs<'a> {
         && admission.job.task == args.task
         && admission.task.id == args.task
         && admission.job.provider == args.source
-        && admission.job.target == shared,
+        && admission.job.target == shared
+        && admission.job.preparation_revision == preparation_revision,
       "The project host returned a different dispatch intent"
     );
     self.verify_runner(&admission, runner)?;
@@ -381,7 +498,17 @@ impl<'a> LocalJobs<'a> {
     if pinned_revision.is_some() {
       let dirty = submission.target.dirty;
       dispatch::submit_checked(self.executable, &history, submission, |current| {
-        verify_preview_checkout(current, dirty, args.remote.as_deref(), shared.repository.as_deref())
+        verify_preview_checkout(current, dirty, args.remote.as_deref(), shared.repository.as_deref())?;
+        if let Some(request_id) = args.prepared {
+          args.verify_preparation(
+            state_dir,
+            self.credential,
+            current,
+            shared.repository.as_deref(),
+            request_id,
+          )?;
+        }
+        Ok(())
       })
       .await?;
     } else {
