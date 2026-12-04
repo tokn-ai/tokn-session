@@ -127,6 +127,7 @@ fn validate_note(note: &str) -> ProjectResult<()> {
 mod tests {
   use super::*;
   use crate::board::Task;
+  use crate::project::timeline::Activity;
   use crate::project::{Change, Command, Credential, MAX_PROJECT_BYTES, ProjectSnapshot, Reply, STATE_VERSION, Store};
   use tokn_session_storage::update_private_json;
 
@@ -321,6 +322,7 @@ mod tests {
       note: "Continue the review.".into(),
     };
     fixture.change(&fixture.owner, handoff("reviewer"));
+    let replay_after = fixture.snapshot().revision;
     let id = Uuid::new_v4();
     let before = record(
       fixture
@@ -364,6 +366,32 @@ mod tests {
       fixture.store.command(Some(&author), resolve(id, "Overwrite it.")),
       Err(ProjectError::Conflict(_))
     ));
+
+    let reopened = Store::new(fixture.store.path.clone());
+    let Reply::Timeline(replay) = reopened
+      .command(
+        Some(&witness),
+        Command::Timeline {
+          task: "review".into(),
+          after: Some(replay_after),
+        },
+      )
+      .unwrap()
+    else {
+      panic!("expected task timeline");
+    };
+    assert!(!replay.history_gap);
+    assert_eq!(replay.through_revision, cursor);
+    assert_eq!(replay.events.len(), 3);
+    assert_eq!(replay.events[0].revision, replay_after + 1);
+    assert_eq!(replay.events[0].reported_by, Some(author.member_id));
+    assert_eq!(replay.events[0].activity, Activity::BlockerReported { blocker: id });
+    assert_eq!(replay.events[1].revision, replay_after + 2);
+    assert_eq!(replay.events[1].reported_by, Some(reviewer.member_id));
+    assert_eq!(replay.events[1].activity, Activity::BlockerResolved { blocker: id });
+    let serialized = serde_json::to_string(&replay)?;
+    assert!(!serialized.contains("A check stalled."));
+    assert!(!serialized.contains("It completed."));
 
     let author_blocker = Uuid::new_v4();
     fixture

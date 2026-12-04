@@ -35,7 +35,8 @@ pub(super) struct TimelineBatch {
 pub(super) struct TimelineEvent {
   pub(super) revision: u64,
   pub(super) task: String,
-  pub(super) reported_by: Uuid,
+  /// Host-detected expiry has no teammate actor.
+  pub(super) reported_by: Option<Uuid>,
   #[serde(flatten)]
   pub(super) activity: Activity,
 }
@@ -55,6 +56,20 @@ pub(super) enum Activity {
   JobObserved {
     job: Uuid,
     observation: JobObservation,
+  },
+  JobReportsStale {
+    jobs: Vec<Uuid>,
+  },
+  JobReportRecovered {
+    job: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation: Option<JobObservation>,
+  },
+  BlockerReported {
+    blocker: Uuid,
+  },
+  BlockerResolved {
+    blocker: Uuid,
   },
   ReviewUpdated {
     job: Uuid,
@@ -78,6 +93,22 @@ pub(super) enum Activity {
   },
 }
 
+impl TimelineBatch {
+  pub(super) fn project_legacy(&mut self) {
+    self.events.retain_mut(|event| match &mut event.activity {
+      Activity::JobReportsStale { .. } | Activity::BlockerReported { .. } | Activity::BlockerResolved { .. } => false,
+      Activity::JobReportRecovered { job, observation } => {
+        let Some(observation) = observation.take() else {
+          return false;
+        };
+        event.activity = Activity::JobObserved { job: *job, observation };
+        true
+      }
+      _ => true,
+    });
+  }
+}
+
 impl Journal {
   pub(super) fn new(started_after: u64) -> Self {
     Self {
@@ -91,13 +122,26 @@ impl Journal {
   }
 
   pub(super) fn record(&mut self, revision: u64, task: String, reported_by: Uuid, activity: Activity) {
-    self.start(revision.saturating_sub(1));
-    self.events.push_back(TimelineEvent {
+    self.append(TimelineEvent {
       revision,
       task,
-      reported_by,
+      reported_by: Some(reported_by),
       activity,
     });
+  }
+
+  pub(super) fn record_stale_reports(&mut self, revision: u64, task: String, jobs: Vec<Uuid>) {
+    self.append(TimelineEvent {
+      revision,
+      task,
+      reported_by: None,
+      activity: Activity::JobReportsStale { jobs },
+    });
+  }
+
+  fn append(&mut self, event: TimelineEvent) {
+    self.start(event.revision.saturating_sub(1));
+    self.events.push_back(event);
     while self.events.len() > MAX_EVENTS {
       self.evict_oldest();
     }

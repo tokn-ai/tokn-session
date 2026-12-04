@@ -18,6 +18,53 @@ verify_blocker_attention() {
   ' "$view" >/dev/null
 }
 
+replay_blockers_after_observer_outage() {
+  local task=$1 prefix="$evidence_dir/ssh-blocker-timeline" cursor id after
+  local report_note='The fixture schema is temporarily unavailable again.'
+  local resolution_note='The fixture schema is available to the reviewer.'
+  source "$scenario_dir/timeline-replay.sh"
+  cursor=$(capture_observer_timeline_cursor "$prefix" "$task")
+  id=$(new_id)
+  local -a report=(blocker report "$task" --id "$id" --note "$report_note")
+  local -a resolve=(blocker resolve "$id" --note "$resolution_note")
+
+  disconnect_observer_timeline "$prefix" "$task" "$cursor"
+  project "$owner" "${report[@]}" >"$prefix-report.json"
+  stop_project
+  serve
+  project "$reviewer" "${resolve[@]}" >"$prefix-resolution.json"
+  project "$owner" "${report[@]}" >"$prefix-report-replay.json"
+  project "$reviewer" "${resolve[@]}" >"$prefix-resolution-replay.json"
+  cmp "$prefix-resolution.json" "$prefix-report-replay.json"
+  cmp "$prefix-resolution.json" "$prefix-resolution-replay.json"
+  start_swarm_ssh_tunnel "$observer" project
+
+  wait_for 'the observer replays the blocker timeline' 20 0.25 \
+    read_observer_timeline "$prefix-replay.json" "$task" --after "$cursor"
+  verify_observer_timeline_window "$prefix-replay.json" "$prefix-before.json" "$task" "$cursor"
+  jq -e --slurpfile report "$prefix-report.json" --slurpfile resolution "$prefix-resolution.json" \
+    --arg id "$id" --arg pilot "$pilot_id" --arg reviewer "$reviewer_id" '
+    $report[0].id == $id and $report[0].reported_by == $pilot and $report[0].resolution == null and
+    $resolution[0].id == $id and $resolution[0].resolution.by == $reviewer and
+    ([.events[] | {kind, reported_by, blocker}] == [
+      {kind:"blocker_reported", reported_by:$pilot, blocker:$id},
+      {kind:"blocker_resolved", reported_by:$reviewer, blocker:$id}])
+  ' "$prefix-replay.json" >/dev/null
+  after=$(jq -er '.through_revision' "$prefix-replay.json")
+  wait_for 'the observer continues from the replayed blocker cursor' 20 0.25 \
+    read_observer_timeline "$prefix-current.json" "$task" --after "$after"
+  verify_observer_timeline_window "$prefix-current.json" "$prefix-before.json" "$task" "$after"
+  wait_for 'the observer reads the sibling task timeline' 20 0.25 \
+    read_observer_timeline "$prefix-sibling.json" export-b --after "$cursor"
+  verify_observer_timeline_window "$prefix-sibling.json" "$prefix-before.json" export-b "$cursor"
+  jq -es 'all(.[]; .events == [])' "$prefix-current.json" "$prefix-sibling.json" >/dev/null
+  verify_shared_timeline_redaction "$prefix-replay.json" "$prefix-current.json" "$prefix-sibling.json"
+  if grep -Fq -e "$report_note" -e "$resolution_note" -- "$prefix-replay.json"; then
+    fail 'The blocker timeline exposed the full report or resolution note.'
+  fi
+  printf '%s\n' 'The SSH observer replayed the exact blocker report and resolution across a host restart.'
+}
+
 run_task_blockers() {
   local task=fixture-blocker id phase
   local report_note='Waiting for the fixture export schema.'
@@ -97,4 +144,7 @@ run_task_blockers() {
   jq -e --slurpfile blocker "$prefix-resolved.json" '.jobs == [] and .blockers == $blocker' "$prefix-after.json" >/dev/null
   jq -e --arg id "$id" 'all(.items[]; .blocker.id != $id)' "$prefix-cleared-attention.json" >/dev/null
   printf '%s\n' 'Teammates saw a blocker with no worker. It survived handoff and host restart, and the new assignee resolved it.'
+  if [[ $transport_mode == ssh ]]; then
+    replay_blockers_after_observer_outage "$task"
+  fi
 }

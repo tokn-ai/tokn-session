@@ -65,7 +65,7 @@ watcher_race() {
 }
 
 verify_observer_outage() {
-  local prefix=$1 original_job=$2
+  local prefix=$1 original_job=$2 read_status=$3
   wait_for 'the reviewer task watch starts with a fresh report' 80 0.25 \
     private_watch_event "$prefix-task-watch.jsonl" '
       .task.id == "export-a" and ((.stale_job_reports // []) | index($job)) == null
@@ -75,7 +75,7 @@ verify_observer_outage() {
       .task.id == "export-a" and ((.stale_job_reports // []) | index($job)) != null and
       any(.attention.items[]; .kind == "job_report_stale" and .job.job_id == $job)
     ' --arg job "$job"
-  as_shared_observer status >"$prefix-stale-project.json"
+  "$read_status" status >"$prefix-stale-project.json"
   as_reviewer task export-a >"$prefix-stale-task.json"
   as_reviewer job "$job" >"$prefix-stale-job.json"
   as_pilot attention >"$prefix-stale-owner-attention.json"
@@ -95,6 +95,48 @@ verify_observer_outage() {
   ' "$original_job" "$prefix-stale-job.json" >/dev/null
   verify_outage_attention "$prefix-stale-owner-attention.json" "$job" export-a "$pilot_id" job_report_stale true
   verify_outage_attention "$prefix-stale-task.json" "$job" export-a "$pilot_id" job_report_stale false
+}
+
+recovered_worker_report() {
+  local output=$1 stale_job=$2
+  as_reviewer job "$job" >"$output" && jq -e --slurpfile stale "$stale_job" --arg job "$job" '
+    $stale[0] as $before |
+    .id == $job and $before.id == $job and $before.report_stale == true and (.report_stale | not) and
+    .revision > $before.revision and .observed_at > $before.observed_at and .observation == $before.observation
+  ' "$output" >/dev/null
+}
+
+verify_observer_outage_timeline() {
+  local prefix=$1 cursor=$2 stale_task=$3 fresh_job=$4 after output
+  wait_for 'the SSH observer replays both worker report transitions' 20 0.25 \
+    read_observer_timeline "$prefix-replay.json" export-a --after "$cursor"
+  verify_observer_timeline_window "$prefix-replay.json" "$prefix-before.json" export-a "$cursor"
+  jq -e --slurpfile stale "$stale_task" --slurpfile fresh "$fresh_job" --arg job "$job" --arg pilot "$pilot_id" '
+    [.events[] | select(.kind == "job_reports_stale" or .kind == "job_report_recovered")] as $transitions |
+    $stale[0].stale_job_reports == [$job] and $fresh[0].id == $job and ($fresh[0].report_stale | not) and
+    ($transitions |
+      length == 2 and (.[0] | .kind == "job_reports_stale" and .jobs == [$job] and
+        has("reported_by") and .reported_by == null and .revision <= $stale[0].revision) and
+      (.[1] | .kind == "job_report_recovered" and .job == $job and .reported_by == $pilot and
+        .revision > $stale[0].revision and .observation == null)) and
+    any(.events[]; .kind == "job_observed" and .job == $job and
+      .revision > $transitions[1].revision and .observation.worktree == "dirty")
+  ' "$prefix-replay.json" >/dev/null
+  after=$(jq -er '.through_revision' "$prefix-replay.json")
+  wait_for 'the SSH observer continues from the worker report cursor' 20 0.25 \
+    read_observer_timeline "$prefix-current.json" export-a --after "$after"
+  verify_observer_timeline_window "$prefix-current.json" "$prefix-before.json" export-a "$after"
+  wait_for 'the SSH observer reads the sibling worker timeline' 20 0.25 \
+    read_observer_timeline "$prefix-sibling.json" export-b --after "$cursor"
+  verify_observer_timeline_window "$prefix-sibling.json" "$prefix-before.json" export-b "$cursor"
+  jq -e 'all(.events[]; .kind != "job_reports_stale" and .kind != "job_report_recovered")' "$prefix-current.json" >/dev/null
+  jq -e --arg job "$job" 'all(.events[]; .job != $job and ((.jobs // []) | index($job)) == null)' \
+    "$prefix-sibling.json" >/dev/null
+  verify_shared_timeline_redaction "$prefix-replay.json" "$prefix-current.json" "$prefix-sibling.json"
+  for output in "$prefix-replay.json" "$prefix-current.json" "$prefix-sibling.json"; do
+    verify_task_view_redaction "$output"
+  done
+  printf '%s\n' 'The SSH observer replayed host expiry, recovery on an unchanged heartbeat, and the later dirty worktree report.'
 }
 
 verify_observer_report_resumed() {
@@ -136,6 +178,7 @@ exercise_watcher_recovery() {
   local model_before="$evidence_dir/recover-model-before.json" model_after="$evidence_dir/recover-model-after.json"
   local shared_before="$evidence_dir/recover-shared-before.json" shared_after="$evidence_dir/recover-shared-after.json"
   local task_watch_pid prefix="$evidence_dir/observer-outage"
+  local timeline="$evidence_dir/ssh-worker-report-timeline" cursor= stale_status_reader=as_shared_observer
 
   as_reviewer ci start "$job" >"$evidence_dir/recover-stopped-start.json"
   wait_for 'the reviewer CI watcher samples' 80 0.25 watcher_ci_sampled as_reviewer
@@ -149,18 +192,24 @@ exercise_watcher_recovery() {
     .session_id == $worker and ([.session_key, .request_id] | all(type == "string" and length > 0))
   ' <<<"$original_receipt" >/dev/null
 
-  watcher_processes "$owner" worker kill >"$evidence_dir/recover-worker-dead.json"
   watcher_processes "$observer" ci kill >"$evidence_dir/recover-ci-dead.json"
-  wait_for 'the original job observer exits' 80 0.25 watcher_count "$owner" worker 0
   wait_for 'the original CI watcher exits' 80 0.25 watcher_count "$observer" ci 0
   as_observer ci status "$job" >"$evidence_dir/recover-ci-inactive.json"
   jq -e '.status == "inactive"' "$evidence_dir/recover-ci-inactive.json" >/dev/null
+  if [[ $observer_outage == 1 && $transport_mode == ssh ]]; then
+    source "$scenario_dir/timeline-replay.sh"
+    cursor=$(capture_observer_timeline_cursor "$timeline" export-a)
+    disconnect_observer_timeline "$timeline" export-a "$cursor"
+    stale_status_reader=as_reviewer
+  fi
+  watcher_processes "$owner" worker kill >"$evidence_dir/recover-worker-dead.json"
+  wait_for 'the original job observer exits' 80 0.25 watcher_count "$owner" worker 0
 
   docker exec "$owner" sh -eu -c '
     test ! -e "$1"
-    : >"$1"
+    if [ -z "$3" ]; then : >"$1"; fi
     printf "%s\n" "$2" >/tmp/swarm-recovery-failing-sha
-  ' sh "$marker" "$revised"
+  ' sh "$marker" "$revised" "$cursor"
   watcher_worktree_is clean
   review_attention as_reviewer open_review "$revised" passing
   as_reviewer job "$job" >"$shared_before"
@@ -175,10 +224,16 @@ exercise_watcher_recovery() {
     SWARM_FIXTURE_PROJECT_TIMEOUT=120 as_reviewer task export-a --watch </dev/null \
       >"$prefix-task-watch.jsonl" 2>"$prefix-task-watch.log" &
     task_watch_pid=$!
-    verify_observer_outage "$prefix" "$shared_before"
+    verify_observer_outage "$prefix" "$shared_before" "$stale_status_reader"
   fi
 
   watcher_race as_pilot job_observers
+  if [[ -n $cursor ]]; then
+    wait_for 'the original runner sends an unchanged heartbeat while the SSH observer is disconnected' 80 0.25 \
+      recovered_worker_report "$timeline-fresh-job.json" "$prefix-stale-job.json"
+    docker exec "$owner" sh -eu -c 'test ! -e "$1"; : >"$1"' sh "$marker"
+    start_swarm_ssh_tunnel "$observer" project
+  fi
   watcher_race as_observer ci_watchers
   as_reviewer recover-watchers >"$evidence_dir/recover-stopped.json"
   jq -e --arg job "$job" '
@@ -191,6 +246,9 @@ exercise_watcher_recovery() {
   as_reviewer job "$job" >"$shared_after"
   if [[ $observer_outage == 1 ]]; then
     verify_observer_report_resumed "$prefix" "$shared_after" "$task_watch_pid"
+  fi
+  if [[ -n $cursor ]]; then
+    verify_observer_outage_timeline "$timeline" "$cursor" "$prefix-stale-task.json" "$timeline-fresh-job.json"
   fi
   jq -es --arg head "$revised" --argjson failure "$ci_failures" '
     .[0] as $before | .[1] as $after |

@@ -141,7 +141,7 @@ fn valid_ref_tail(value: &str) -> bool {
 }
 
 impl State {
-  pub(super) fn expired_job_reports(&self, now: u64) -> impl Iterator<Item = Uuid> + '_ {
+  pub(super) fn expired_job_reports(&self, now: u64) -> impl Iterator<Item = &SharedJob> + '_ {
     self.jobs.values().filter_map(move |record| {
       let job = &record.admission.job;
       let observation = job.observation.as_ref()?;
@@ -155,7 +155,7 @@ impl State {
       (expects_report
         && now.saturating_sub(observed_at) >= REPORT_TIMEOUT_SECONDS
         && !self.stale_job_reports.contains(&job.id))
-      .then_some(job.id)
+      .then_some(job)
     })
   }
 
@@ -301,6 +301,7 @@ fn unknown_job() -> ProjectError {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::project::timeline::{Activity, TimelineBatch};
   use crate::project::{Change, Command, Credential, MAX_PROJECT_BYTES, ProjectSnapshot, Reply, Store};
   use serde_json::{Value, json};
 
@@ -338,6 +339,22 @@ mod tests {
       panic!("expected job admission")
     };
     admission
+  }
+
+  fn timeline(store: &Store, credential: &Credential, task: &str, after: u64) -> TimelineBatch {
+    let Reply::Timeline(batch) = store
+      .command(
+        Some(credential),
+        Command::Timeline {
+          task: task.into(),
+          after: Some(after),
+        },
+      )
+      .unwrap()
+    else {
+      panic!("expected task timeline");
+    };
+    batch
   }
 
   #[test]
@@ -556,6 +573,102 @@ mod tests {
     publish(&restarted, 5, JobStatus::Stopped).unwrap();
     restarted.expire_job_reports(u64::MAX)?;
     assert!(snapshot(&restarted, &owner).stale_job_reports.is_empty());
+    let batch = timeline(&restarted, &owner, "review", before.revision);
+    assert!(!batch.history_gap);
+    assert_eq!(batch.events.len(), 8);
+    assert_eq!(batch.events[0].reported_by, None);
+    assert_eq!(batch.events[0].activity, Activity::JobReportsStale { jobs: vec![id] });
+    assert_eq!(batch.events[1].reported_by, Some(owner.member_id));
+    assert_eq!(
+      batch.events[1].activity,
+      Activity::JobReportRecovered {
+        job: id,
+        observation: None
+      }
+    );
+    assert_eq!(batch.events[4].activity, Activity::TaskCompleted);
+    assert_eq!(
+      batch.events[7].activity,
+      Activity::JobReportRecovered {
+        job: id,
+        observation: snapshot(&restarted, &owner).jobs[0].observation.clone(),
+      }
+    );
+    assert!(
+      timeline(&restarted, &owner, "review", batch.through_revision)
+        .events
+        .is_empty()
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn expiry_groups_one_committed_event_per_affected_task() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("state.json");
+    let store = Store::new(path.clone());
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Grouped expiry.".into(),
+      vec![
+        Task::new("review", "owner", "Review dev.")?,
+        Task::new("other", "owner", "Review feature.")?,
+        Task::new("quiet", "owner", "Waiting.")?,
+      ],
+    )?;
+    let first = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    let sibling = Uuid::from_u128(3);
+    for (task, id) in [("review", second), ("other", sibling), ("review", first)] {
+      store
+        .command(
+          Some(&owner),
+          Command::AdmitJob {
+            id,
+            runner_id: Uuid::new_v4(),
+            task: task.into(),
+            expected_revision: 1,
+            provider: "grok".into(),
+            target: target(),
+          },
+        )
+        .unwrap();
+      store
+        .command(
+          Some(&owner),
+          Command::ObserveJob {
+            id,
+            expected_revision: 1,
+            observation: JobObservation {
+              status: JobStatus::Running,
+              worktree: WorktreeStatus::Clean,
+              has_session: true,
+              needs_input: false,
+              head: None,
+            },
+          },
+        )
+        .unwrap();
+    }
+    let before = snapshot(&store, &owner);
+    store.expire_job_reports(u64::MAX)?;
+    let restarted = Store::new(path);
+    restarted.expire_job_reports(u64::MAX)?;
+    let after = snapshot(&restarted, &owner);
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.board_revision, before.board_revision);
+    assert_eq!(after.jobs, before.jobs);
+    assert_eq!(after.stale_job_reports, [first, second, sibling].into());
+    for (task, jobs) in [("review", vec![first, second]), ("other", vec![sibling])] {
+      let batch = timeline(&restarted, &owner, task, before.revision);
+      assert_eq!(batch.events.len(), 1);
+      assert_eq!(batch.events[0].revision, after.revision);
+      assert_eq!(batch.events[0].reported_by, None);
+      assert_eq!(batch.events[0].activity, Activity::JobReportsStale { jobs });
+    }
+    assert!(timeline(&restarted, &owner, "quiet", before.revision).events.is_empty());
     Ok(())
   }
 
