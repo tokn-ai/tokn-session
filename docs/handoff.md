@@ -89,8 +89,10 @@ attention watches resume their last displayed revision after transient errors.
 `project task TASK` opens the current shared task, including its handoffs,
 worker checkout summaries, review and CI evidence, artifacts, and attention
 items. Its watch resumes from a project revision, which can advance when
-another task changes. Exact review uses the linked PR's displayed base and
-head, and native controls open on the original runner.
+another task changes. Attention shows confirmed PR links before the first CI
+sample. After a sample, exact review uses the displayed base and head. An
+in-flight diff survives a concurrent CI update for its exact revision and
+shows the latest shared result. Native controls open on the original runner.
 Teammates can report task blockers with a stable ID and resolve the exact
 report with an attributed note. Open reports appear in attention and the task
 view retains resolutions. Blocker changes advance activity while task
