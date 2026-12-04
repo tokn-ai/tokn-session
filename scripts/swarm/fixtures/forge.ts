@@ -52,6 +52,7 @@ type Review = {
 };
 type MergeCase = "exact" | "base_moved" | "readback_failure" | "poll_failure" | "blocked_ci";
 type MergeAttempt = { uuid: string; actor: string; base: string; head: string; status: 202 };
+type PinnedCompare = { base_sha: string; head_sha: string; state: "armed" | "waiting" | "released" };
 
 function git(path: string, ...args: string[]): string {
   const output = Bun.spawnSync([
@@ -103,6 +104,8 @@ function serve(checkout: string, merge_case: MergeCase) {
   let rejected_admission: string | undefined;
   let merge: { sha: string; base: string; head: string; actor: string } | undefined;
   let moved_base: string | undefined;
+  let pinnedCompare: PinnedCompare | undefined;
+  let releasePinnedCompare: (() => void) | undefined;
 
   function describePull() {
     assert(opened);
@@ -304,7 +307,7 @@ function serve(checkout: string, merge_case: MergeCase) {
 
   Bun.serve({
     hostname: "127.0.0.1", port: 7671, maxRequestBodySize: 64 * 1024,
-    async fetch(request) {
+    async fetch(request, server) {
       const path = new URL(request.url).pathname;
       if (request.method === "GET" && path === "/ready") return Response.json({ ready: true, original });
       if (request.method === "GET" && path === "/audit") {
@@ -315,7 +318,22 @@ function serve(checkout: string, merge_case: MergeCase) {
           approval, reviews: [...reviews.values()], held_reviews: [...heldReviews], lost_review_responses: lostReviewResponses,
           merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
           merge_attempts, merge_polls, merge_admission: merge_attempts.at(-1)?.uuid ?? null,
+          pinned_compare: pinnedCompare ?? null,
           writes: requests.filter(({ method }) => method !== "GET") });
+      }
+      if (request.method === "POST" && path === "/pinned-compare/arm") {
+        if (merge_case !== "blocked_ci" || !opened || merge || pinnedCompare) return new Response(null, { status: 409 });
+        const head_sha = ref(remote, "refs/heads/export-a");
+        if (head_sha === original.head || conclusion(head_sha) !== "failure") return new Response(null, { status: 409 });
+        pinnedCompare = { base_sha: ref(remote, "refs/heads/dev"), head_sha, state: "armed" };
+        return Response.json(pinnedCompare);
+      }
+      if (request.method === "POST" && path === "/pinned-compare/release") {
+        if (pinnedCompare?.state !== "waiting" || !releasePinnedCompare) return new Response(null, { status: 409 });
+        pinnedCompare.state = "released";
+        releasePinnedCompare();
+        releasePinnedCompare = undefined;
+        return Response.json(pinnedCompare);
       }
       const release = reviewRelease.exec(path);
       if (request.method === "POST" && release) {
@@ -324,7 +342,15 @@ function serve(checkout: string, merge_case: MergeCase) {
       }
       if (request.method !== "POST" || path !== "/gh") return new Response(null, { status: 404 });
       try {
-        return Response.json(verifyRequest(await request.json()));
+        const call = await request.json() as ApiRequest;
+        const reply = verifyRequest(call);
+        if (pinnedCompare?.state === "armed" && call.actor === "reviewer" && call.method === "GET" &&
+            call.endpoint === `${repoRoute}/compare/${pinnedCompare.base_sha}...${pinnedCompare.head_sha}`) {
+          server.timeout(request, 45);
+          pinnedCompare.state = "waiting";
+          await new Promise<void>(resolve => { releasePinnedCompare = resolve; });
+        }
+        return Response.json(reply);
       } catch (error) {
         console.error(error);
         return Response.json({ error: String(error) }, { status: 422 });

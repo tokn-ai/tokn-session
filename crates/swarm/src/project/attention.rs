@@ -33,6 +33,7 @@ enum Kind {
   FeedbackNeedsConfirmation,
   PendingFeedback,
   OpenReview,
+  ReviewUnobserved,
 }
 
 #[derive(Serialize)]
@@ -66,6 +67,12 @@ struct JobReference<'a> {
 struct PullReference<'a> {
   repository: &'a str,
   number: u64,
+  #[serde(flatten)]
+  evidence: Option<PullEvidence<'a>>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct PullEvidence<'a> {
   base_sha: &'a str,
   head_sha: &'a str,
   ci: CiState,
@@ -160,21 +167,28 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
   }
 
   let mut reviews_by_revision = BTreeMap::new();
+  let mut unobserved_by_pull = BTreeMap::new();
+  let mut observed_pulls = BTreeSet::new();
   for review in &snapshot.reviews {
-    let Some(evidence) = &review.evidence else { continue };
     let job = jobs
       .get(&review.job)
       .map(|job| JobReference::new(job, reference(job), snapshot.stale_job_reports.contains(&job.id)));
     if task.is_some() && job.is_none() {
       continue;
     }
+    let pull = (review.link.repository_id, review.link.number);
+    let Some(evidence) = &review.evidence else {
+      unobserved_by_pull.entry(pull).or_insert((job, review));
+      continue;
+    };
+    observed_pulls.insert(pull);
     let is_owner = job.is_some_and(|job| job.owner_id == member_id);
     if review.feedback_needs_confirmation > 0 && is_owner {
       items.push(Item::review(
         Kind::FeedbackNeedsConfirmation,
         job,
         review,
-        evidence,
+        Some(evidence),
         Some(review.feedback_needs_confirmation),
       ));
     }
@@ -186,7 +200,7 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
         Kind::PendingFeedback,
         job,
         review,
-        evidence,
+        Some(evidence),
         Some(review.pending_feedback),
       ));
     }
@@ -198,8 +212,7 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
       Kind::OpenReview
     };
     let key = (
-      review.link.repository_id,
-      review.link.number,
+      pull,
       evidence.base_sha.as_str(),
       evidence.head_sha.as_str(),
       evidence.draft,
@@ -213,7 +226,13 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
   items.extend(
     reviews_by_revision
       .into_values()
-      .map(|(kind, job, review, evidence)| Item::review(kind, job, review, evidence, None)),
+      .map(|(kind, job, review, evidence)| Item::review(kind, job, review, Some(evidence), None)),
+  );
+  items.extend(
+    unobserved_by_pull
+      .into_iter()
+      .filter(|(pull, _)| !observed_pulls.contains(pull))
+      .map(|(_, (job, review))| Item::review(Kind::ReviewUnobserved, job, review, None, None)),
   );
 
   items.sort_by_key(|item| {
@@ -301,20 +320,20 @@ impl<'a> Item<'a> {
     kind: Kind,
     job: Option<JobReference<'a>>,
     review: &'a ReviewSummary,
-    evidence: &'a ReviewEvidence,
+    evidence: Option<&'a ReviewEvidence>,
     count: Option<usize>,
   ) -> Self {
-    let mut args = vec![
-      "project".into(),
-      "review".into(),
-      review.job.to_string(),
-      "--expect-base".into(),
-      evidence.base_sha.clone(),
-      "--expect-head".into(),
-      evidence.head_sha.clone(),
-    ];
-    if !matches!(kind, Kind::PendingFeedback | Kind::FeedbackNeedsConfirmation) {
-      args.push("--diff".into());
+    let mut args = vec!["project".into(), "review".into(), review.job.to_string()];
+    if let Some(evidence) = evidence {
+      args.extend([
+        "--expect-base".into(),
+        evidence.base_sha.clone(),
+        "--expect-head".into(),
+        evidence.head_sha.clone(),
+      ]);
+      if !matches!(kind, Kind::PendingFeedback | Kind::FeedbackNeedsConfirmation) {
+        args.push("--diff".into());
+      }
     }
     Self {
       kind,
@@ -322,11 +341,13 @@ impl<'a> Item<'a> {
       pull_request: Some(PullReference {
         repository: &review.link.repository,
         number: review.link.number,
-        base_sha: &evidence.base_sha,
-        head_sha: &evidence.head_sha,
-        ci: evidence.ci,
-        failure_diagnostics: evidence.failure_diagnostics.as_ref(),
-        draft: evidence.draft,
+        evidence: evidence.map(|evidence| PullEvidence {
+          base_sha: &evidence.base_sha,
+          head_sha: &evidence.head_sha,
+          ci: evidence.ci,
+          failure_diagnostics: evidence.failure_diagnostics.as_ref(),
+          draft: evidence.draft,
+        }),
       }),
       blocker: None,
       count,
@@ -357,6 +378,7 @@ impl<'a> Item<'a> {
       ),
       Kind::PendingFeedback => format!("Feedback ready to deliver ({})", self.count.unwrap_or_default()),
       Kind::OpenReview => "Open pull request".into(),
+      Kind::ReviewUnobserved => "Pull request awaiting review evidence".into(),
     }
   }
 }
@@ -380,23 +402,31 @@ pub(super) fn display_items(view: &AttentionView<'_>, show_blockers: bool) -> Re
     if let Some(blocker) = item.blocker {
       super::blocker_cli::display(blocker)?;
     } else if let Some(pull) = item.pull_request {
-      let draft = if pull.draft { "  draft" } else { "" };
-      let status = if item.kind == Kind::CiFailing {
-        ""
+      if let Some(evidence) = pull.evidence {
+        let draft = if evidence.draft { "  draft" } else { "" };
+        let status = if item.kind == Kind::CiFailing {
+          ""
+        } else {
+          ci_label(evidence.ci)
+        };
+        print_line(format_args!(
+          "{label}  {} #{}  base {}  HEAD {}{draft}{}{}",
+          terminal_text(pull.repository),
+          pull.number,
+          terminal_text(evidence.base_sha),
+          terminal_text(evidence.head_sha),
+          if status.is_empty() { "" } else { "  " },
+          status,
+        ))?;
+        if item.kind == Kind::CiFailing {
+          super::cli::display_failure_diagnostics(evidence.failure_diagnostics)?;
+        }
       } else {
-        ci_label(pull.ci)
-      };
-      print_line(format_args!(
-        "{label}  {} #{}  base {}  HEAD {}{draft}{}{}",
-        terminal_text(pull.repository),
-        pull.number,
-        terminal_text(pull.base_sha),
-        terminal_text(pull.head_sha),
-        if status.is_empty() { "" } else { "  " },
-        status,
-      ))?;
-      if item.kind == Kind::CiFailing {
-        super::cli::display_failure_diagnostics(pull.failure_diagnostics)?;
+        print_line(format_args!(
+          "{label}  {} #{}  CI unobserved",
+          terminal_text(pull.repository),
+          pull.number,
+        ))?;
       }
     } else if let Some(job) = item.job {
       let owner = job.owner.map(terminal_text).unwrap_or_else(|| job.owner_id.to_string());
@@ -677,6 +707,98 @@ mod tests {
       items[0]["pull_request"]["failure_diagnostics"]["checks"][0]["label"],
       "Export checks"
     );
+    Ok(())
+  }
+
+  #[test]
+  fn linked_review_enters_attention_before_sampling_and_then_uses_exact_commits() -> Result<()> {
+    let worker = job(1, JobStatus::Idle, WorktreeStatus::Clean, 3);
+    let sample = failing_review(worker.id);
+    let linked = ReviewSummary {
+      epoch: 0,
+      evidence: None,
+      ..sample.clone()
+    };
+    let mut snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![worker.clone()],
+      vec![linked],
+    );
+
+    let awaiting = serde_json::to_value(project(&snapshot, worker.owner))?;
+    let items = awaiting["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "review_unobserved");
+    assert_eq!(items[0]["job"]["job_id"], json!(worker.id));
+    assert_eq!(
+      items[0]["pull_request"],
+      json!({"repository": "example/repo", "number": 42})
+    );
+    assert_eq!(
+      items[0]["next_action"],
+      json!({"args": ["project", "review", worker.id.to_string()], "runner_only": false})
+    );
+    let task_view = serde_json::to_value(task(&snapshot, worker.owner, "export"))?;
+    assert_eq!(task_view["items"], awaiting["items"]);
+
+    snapshot.reviews[0] = sample;
+    let sampled = serde_json::to_value(project(&snapshot, worker.owner))?;
+    let items = sampled["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "ci_failing");
+    assert_eq!(
+      items[0]["pull_request"],
+      json!({"repository": "example/repo", "number": 42, "base_sha": "b".repeat(40),
+        "head_sha": "c".repeat(40), "ci": "failing", "draft": false})
+    );
+    assert_eq!(
+      items[0]["next_action"]["args"],
+      json!([
+        "project",
+        "review",
+        worker.id.to_string(),
+        "--expect-base",
+        "b".repeat(40),
+        "--expect-head",
+        "c".repeat(40),
+        "--diff"
+      ])
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn unobserved_links_deduplicate_by_pull_after_scoping_and_yield_to_sampled_evidence() -> Result<()> {
+    let first = job(1, JobStatus::Idle, WorktreeStatus::Clean, 3);
+    let second = job(2, JobStatus::Idle, WorktreeStatus::Clean, 4);
+    let mut other_task = job(3, JobStatus::Idle, WorktreeStatus::Clean, 5);
+    other_task.task = "audit".into();
+    let linked = |job| ReviewSummary {
+      epoch: 0,
+      evidence: None,
+      ..failing_review(job)
+    };
+    let mut snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![first.clone(), second.clone(), other_task.clone()],
+      vec![linked(first.id), failing_review(other_task.id), linked(second.id)],
+    );
+    snapshot.tasks.push(Task::new("audit", "river", "Check older exports")?);
+
+    let scoped = task(&snapshot, first.owner, "export");
+    assert_eq!(scoped.items.len(), 1);
+    assert!(scoped.items[0].kind == Kind::ReviewUnobserved);
+    assert_eq!(scoped.items[0].job.unwrap().job_id, first.id);
+    let shared = project(&snapshot, first.owner);
+    assert_eq!(shared.items.len(), 1);
+    assert!(shared.items[0].kind == Kind::CiFailing);
+    assert_eq!(shared.items[0].job.unwrap().job_id, other_task.id);
+
+    snapshot.reviews[1].evidence.as_mut().unwrap().open = false;
+    assert!(project(&snapshot, first.owner).items.is_empty());
+    let scoped = task(&snapshot, first.owner, "export");
+    assert_eq!(scoped.items.len(), 1);
+    assert!(scoped.items[0].kind == Kind::ReviewUnobserved);
     Ok(())
   }
 

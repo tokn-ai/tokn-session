@@ -1127,7 +1127,21 @@ fn display_review(review: &Detail, json: bool) -> Result<()> {
   if json {
     return print_json(review);
   }
-  crate::print_review(&review.snapshot)?;
+  crate::print_review(&review.snapshot, |checks| {
+    if !review.checks_superseded {
+      return crate::print_review_checks(checks);
+    }
+    let evidence = review
+      .shared
+      .evidence
+      .as_ref()
+      .context("Missing refreshed shared CI evidence")?;
+    print_line(format_args!(
+      "Shared CI {:?} at {}. Project CI changed while opening this review.",
+      evidence.ci, evidence.head_sha
+    ))?;
+    display_failure_diagnostics(evidence.failure_diagnostics.as_ref())
+  })?;
   for item in &review.shared.feedback {
     let historical = if item.epoch == review.shared.epoch {
       ""

@@ -398,7 +398,7 @@ pub async fn run_cli() -> Result<()> {
       if json {
         print_json(&snapshot)
       } else {
-        print_review(&snapshot)
+        print_review(&snapshot, print_review_checks)
       }
     }
     Command::Run { actor, jobs } => {
@@ -711,42 +711,39 @@ fn print_pull(pull: &forge::Pull) -> Result<()> {
   ))
 }
 
-fn print_review(snapshot: &review::Snapshot) -> Result<()> {
-  print_pull(&snapshot.pull)?;
+fn print_review_checks(checks: &forge::Checks) -> Result<()> {
   // Render any errors and conclusions at the pinned head selected by the PR snapshot.
-  print_line(format_args!("Checks for {}", snapshot.checks.head_sha))?;
-  if snapshot.checks.runs.is_empty() && snapshot.checks.statuses.is_empty() {
+  print_line(format_args!("Checks for {}", checks.head_sha))?;
+  if checks.runs.is_empty() && checks.statuses.is_empty() {
     print_line(format_args!("No checks reported"))?;
   }
-  for check in &snapshot.checks.runs {
+  for check in &checks.runs {
     print_line(format_args!(
       "  {}  {}",
       terminal_text(&check.name),
       terminal_text(check.conclusion.as_deref().unwrap_or(&check.status))
     ))?;
   }
-  for status in &snapshot.checks.statuses {
+  for status in &checks.statuses {
     print_line(format_args!(
       "  {}  {}",
       terminal_text(&status.context),
       terminal_text(&status.state)
     ))?;
   }
+  Ok(())
+}
+
+fn print_review(snapshot: &review::Snapshot, checks: impl FnOnce(&forge::Checks) -> Result<()>) -> Result<()> {
+  print_pull(&snapshot.pull)?;
+  checks(&snapshot.checks)?;
   for review in &snapshot.reviews {
-    let commit = review
-      .commit_id
-      .as_deref()
-      .map(terminal_text)
-      .unwrap_or_else(|| "unknown commit".into());
-    let revision = if review.commit_id.as_deref() == Some(&snapshot.pull.head.sha) {
-      "current"
-    } else {
-      "other"
+    let head = match review.commit_id.as_deref() {
+      Some(commit) if commit == snapshot.pull.head.sha => format!("matches head  {}", terminal_text(commit)),
+      Some(commit) => format!("other head  {}", terminal_text(commit)),
+      None => "head unknown".into(),
     };
-    print_line(format_args!(
-      "Review  {}  {revision}  {commit}",
-      terminal_text(&review.state)
-    ))?;
+    print_line(format_args!("Review  {}  {head}", terminal_text(&review.state)))?;
     if let Some(body) = review.body() {
       let preview: String = terminal_text(body).chars().take(240).collect();
       if !preview.is_empty() {

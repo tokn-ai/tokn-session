@@ -621,6 +621,15 @@ tokn-swarm project --profile ~/.tokn/swarm/profiles/river feedback "$job_id" \
 tokn-swarm project --profile ~/.tokn/swarm/profiles/alex deliver-feedback "$job_id" "$feedback_id"
 ```
 
+A confirmed PR link appears in project and task attention while CI is still
+unobserved. Open the live review to sample it. When exact evidence is shared,
+attention can open the diff pinned to that base and head.
+
+If another client refreshes CI for the same review epoch while an exact diff
+is loading, Swarm returns the patch with the latest shared CI summary. In
+JSON, `checks_superseded: true` means the local sample in `snapshot.checks`
+differs from the shared result in `shared.evidence`.
+
 Feedback belongs to the inspected commit pair. A base or head change starts
 a new review epoch and keeps earlier notes on their original epoch. The worker
 client checks the PR and its local checkout before delivering a note to the

@@ -23,6 +23,8 @@ mod merge;
 pub(super) struct Detail {
   pub(super) shared: ProjectReview,
   pub(super) snapshot: Snapshot,
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  pub(super) checks_superseded: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -130,8 +132,20 @@ impl<'a> ReviewJobs<'a> {
     let current = self.current(job).await?;
     let snapshot = review::snapshot_pinned(&forge_link(&current.link), expected_base, expected_head, diff).await?;
     let evidence = sampled_pull_evidence(&snapshot.pull, &snapshot.checks)?;
-    let shared = self.publish(job, &current, evidence).await?;
-    Ok(Detail { shared, snapshot })
+    let (shared, checks_superseded) = if snapshot.diff.is_some() {
+      self
+        .publish_reconciling(job, &current, evidence, |latest, sampled| {
+          matching_diff_readback(&current, latest, sampled)
+        })
+        .await?
+    } else {
+      (self.publish(job, &current, evidence).await?, false)
+    };
+    Ok(Detail {
+      shared,
+      snapshot,
+      checks_superseded,
+    })
   }
 
   pub(super) async fn observe_ci(
@@ -212,6 +226,21 @@ impl<'a> ReviewJobs<'a> {
     evidence: ReviewEvidence,
     matches: impl FnOnce(&ReviewEvidence, &ReviewEvidence) -> bool,
   ) -> Result<ProjectReview> {
+    let (view, _) = self
+      .publish_reconciling(job, current, evidence, |view, sampled| {
+        view.evidence.as_ref().is_some_and(|actual| matches(actual, sampled))
+      })
+      .await?;
+    Ok(view)
+  }
+
+  async fn publish_reconciling(
+    &self,
+    job: Uuid,
+    current: &ProjectReview,
+    evidence: ReviewEvidence,
+    matches: impl FnOnce(&ProjectReview, &ReviewEvidence) -> bool,
+  ) -> Result<(ProjectReview, bool)> {
     let evidence = self.wire_evidence(evidence).await?;
     let publication = self
       .command_review(Command::PublishReview {
@@ -221,7 +250,7 @@ impl<'a> ReviewJobs<'a> {
       })
       .await;
     match publication {
-      Ok(view) => Ok(view),
+      Ok(view) => Ok((view, false)),
       Err(error)
         if error
           .downcast_ref::<ProjectHttpError>()
@@ -230,10 +259,11 @@ impl<'a> ReviewJobs<'a> {
         let view = self.current(job).await?;
         let evidence = self.wire_evidence(evidence).await?;
         ensure!(
-          view.link == current.link && view.evidence.as_ref().is_some_and(|actual| matches(actual, &evidence)),
+          view.link == current.link && matches(&view, &evidence),
           "The shared review changed while reading this PR. Refresh the review"
         );
-        Ok(view)
+        let checks_superseded = view.evidence.as_ref() != Some(&evidence);
+        Ok((view, checks_superseded))
       }
       Err(error) => Err(error),
     }
@@ -908,6 +938,24 @@ fn same_commit_pair(left: &ReviewEvidence, right: &ReviewEvidence) -> bool {
   left.base_sha == right.base_sha && left.head_sha == right.head_sha
 }
 
+fn matching_diff_readback(before: &ProjectReview, latest: &ProjectReview, sampled: &ReviewEvidence) -> bool {
+  let pair_changed = before
+    .evidence
+    .as_ref()
+    .is_none_or(|previous| !same_commit_pair(previous, sampled));
+  // Only the epoch our own successful publication would have recorded is eligible.
+  let expected_epoch = before.epoch.checked_add(u64::from(pair_changed));
+  latest.revision > before.revision
+    && Some(latest.epoch) == expected_epoch
+    && latest.evidence.as_ref().is_some_and(|actual| {
+      same_commit_pair(actual, sampled)
+        && actual.open == sampled.open
+        && actual.draft == sampled.draft
+        && actual.merged == sampled.merged
+        && actual.merge_commit == sampled.merge_commit
+    })
+}
+
 fn verify_published_pull(pull: &Pull, base: &str, commit: &str) -> Result<()> {
   ensure!(
     pull.base.sha == base && pull.head.sha == commit,
@@ -1013,6 +1061,121 @@ mod tests {
       merged: false,
       merge_commit: None,
     }
+  }
+
+  fn review_for_diff(epoch: u64, evidence: Option<ReviewEvidence>) -> ProjectReview {
+    ProjectReview {
+      link: SharedReviewLink {
+        repository_id: 1,
+        repository: "example/repo".into(),
+        number: 42,
+        base_branch: "dev".into(),
+        head_branch: "work".into(),
+      },
+      revision: 10,
+      epoch,
+      evidence,
+      feedback: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn pinned_diff_accepts_a_concurrent_ci_sample_on_the_same_review_epoch() {
+    let sampled = ReviewEvidence {
+      ci: CiState::Pending,
+      ..evidence()
+    };
+    let before = review_for_diff(3, Some(sampled.clone()));
+    let mut latest = before.clone();
+    latest.revision += 1;
+    latest.evidence = Some(evidence());
+    assert_ne!(latest.evidence.as_ref(), Some(&sampled));
+    assert!(matching_diff_readback(&before, &latest, &sampled));
+
+    latest.epoch += 2; // An A -> B -> A transition changed the review epoch.
+    assert!(!matching_diff_readback(&before, &latest, &sampled));
+    latest.epoch = before.epoch;
+    latest.revision = before.revision;
+    assert!(!matching_diff_readback(&before, &latest, &sampled));
+  }
+
+  #[test]
+  fn pinned_diff_accepts_only_the_first_epoch_for_a_new_commit_pair() {
+    let sampled = ReviewEvidence {
+      ci: CiState::Pending,
+      ..evidence()
+    };
+    for before in [
+      review_for_diff(0, None),
+      review_for_diff(
+        3,
+        Some(ReviewEvidence {
+          base_sha: "c".repeat(40),
+          ..evidence()
+        }),
+      ),
+    ] {
+      let mut latest = before.clone();
+      latest.revision += 1;
+      latest.epoch += 1;
+      latest.evidence = Some(evidence());
+      assert!(matching_diff_readback(&before, &latest, &sampled));
+
+      latest.epoch += 1;
+      assert!(!matching_diff_readback(&before, &latest, &sampled));
+      latest.epoch -= 1;
+      for changed in [
+        ReviewEvidence {
+          base_sha: "d".repeat(40),
+          ..evidence()
+        },
+        ReviewEvidence {
+          head_sha: "d".repeat(40),
+          ..evidence()
+        },
+        ReviewEvidence {
+          open: false,
+          ..evidence()
+        },
+        ReviewEvidence {
+          draft: true,
+          ..evidence()
+        },
+      ] {
+        latest.evidence = Some(changed);
+        assert!(!matching_diff_readback(&before, &latest, &sampled));
+      }
+    }
+  }
+
+  #[test]
+  fn pinned_diff_requires_the_same_merge_lifecycle() {
+    let sampled = ReviewEvidence {
+      open: false,
+      merged: true,
+      merge_commit: Some("c".repeat(40)),
+      ..evidence()
+    };
+    let before = review_for_diff(3, Some(sampled.clone()));
+    let mut latest = before.clone();
+    latest.revision += 1;
+    latest.evidence = Some(ReviewEvidence {
+      ci: CiState::Unknown,
+      ..sampled.clone()
+    });
+    assert!(matching_diff_readback(&before, &latest, &sampled));
+
+    latest.evidence = Some(ReviewEvidence {
+      merge_commit: Some("d".repeat(40)),
+      ..sampled.clone()
+    });
+    assert!(!matching_diff_readback(&before, &latest, &sampled));
+    latest.evidence = Some(ReviewEvidence {
+      merged: false,
+      merge_commit: None,
+      ..sampled.clone()
+    });
+    assert!(!matching_diff_readback(&before, &latest, &sampled));
   }
 
   #[test]

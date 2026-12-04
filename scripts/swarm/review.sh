@@ -177,6 +177,43 @@ run_swarm_review() (
     ' >/dev/null
   }
 
+  record_first_review_attention() {
+    local stage=$1 before
+    local prefix="$evidence_dir/first-review-$stage"
+    before=$(forge_json audit | jq -er .request_count)
+    as_shared_observer attention >"$prefix-attention.json"
+    as_shared_observer task export-a >"$prefix-task.json"
+    if [[ $stage == unobserved ]]; then
+      SWARM_FIXTURE_PROJECT_TEXT=1 as_shared_observer attention >"$prefix-attention.txt"
+      grep -Fq 'fixture-owner/swarm-reviews #7' "$prefix-attention.txt"
+      grep -Fq 'CI unobserved' "$prefix-attention.txt"
+    fi
+    test "$(forge_json audit | jq -er .request_count)" = "$before"
+    docker exec "$observer" test ! -e /tmp/swarm-forge-without-actor
+
+    jq -es --arg stage "$stage" --arg job "$job" --arg base "$base" --arg head "$old" '
+      def pull: {repository:"fixture-owner/swarm-reviews", number:7};
+      def review_item:
+        [(.attention // .).items[] | select(.job.job_id == $job and .pull_request != null)] |
+        length == 1 and (.[0] |
+          .next_action.runner_only == false and
+          (if $stage == "unobserved" then
+            .kind == "review_unobserved" and .pull_request == pull and
+            .next_action.args == ["project","review",$job]
+          else
+            .kind == "ci_failing" and
+            (.pull_request | {repository,number} == pull and .base_sha == $base and .head_sha == $head and .ci == "failing") and
+            .next_action.args == ["project","review",$job,"--expect-base",$base,"--expect-head",$head,"--diff"]
+          end));
+      all(.[]; review_item) and (.[1].reviews | length == 1 and (.[0] |
+        .job == $job and (.link | {repository,number}) == pull and
+        (if $stage == "unobserved" then .epoch == 0 and .evidence == null
+         else .epoch == 1 and (.evidence | .base_sha == $base and .head_sha == $head and .ci == "failing") end)))
+    ' "$prefix-attention.json" "$prefix-task.json" >/dev/null
+    verify_task_view_redaction "$prefix-attention.json"
+    verify_task_view_redaction "$prefix-task.json"
+  }
+
   verify_task_view_redaction() {
     local view=$1
     local -a private_markers=(
@@ -416,6 +453,62 @@ run_swarm_review() (
     worker_git status --porcelain
   }
 
+  pinned_compare_waiting() {
+    local before=$1 parked=$2
+    forge_json audit >"$parked" || return 1
+    jq -es --arg base "$base" --arg head "$revised" '
+      .[0] as $before | .[1] |
+      .pinned_compare == {base_sha:$base,head_sha:$head,state:"waiting"} and
+      .checks[($before.checks | length):] == [{head_sha:$head,conclusion:"failure"}] and
+      ([.reads[($before.reads | length):][] | select(.actor == "reviewer") | .endpoint] |
+        any(.[]; contains("/commits/" + $head + "/check-runs?")) and
+        any(.[]; contains("/commits/" + $head + "/status?")))
+    ' "$before" "$parked" >/dev/null
+  }
+
+  exercise_pinned_compare() {
+    local override=$1 prefix="$evidence_dir/pinned-compare" reviewer_pid
+    local -a selected=(review "$job" --expect-base "$base" --expect-head "$revised")
+    forge_json audit >"$prefix-before.json"
+    forge_json pinned-compare/arm POST >"$prefix-arm.json"
+    as_reviewer "${selected[@]}" --diff </dev/null >"$prefix-review.json" 2>"$prefix-review.log" &
+    reviewer_pid=$!
+    wait_for 'the pinned reviewer sampled failing CI and is waiting on the exact diff' 80 0.25 \
+      pinned_compare_waiting "$prefix-before.json" "$prefix-parked.json"
+    test ! -s "$prefix-review.json"
+
+    docker exec "$owner" rm -- "$override"
+    as_pilot "${selected[@]}" >"$evidence_dir/merge-required-check-green.json"
+    as_shared_observer job "$job" >"$prefix-winning-job.json"
+    jq -es '
+      .[0].shared as $before | .[1].review as $winner |
+      $before.evidence.ci == "failing" and $winner.evidence.ci == "passing" and
+      $winner.link == $before.link and $winner.epoch == $before.epoch and
+      $winner.evidence.base_sha == $before.evidence.base_sha and $winner.evidence.head_sha == $before.evidence.head_sha and
+      $winner.revision == ($before.revision + 1)
+    ' "$evidence_dir/merge-required-check-red.json" "$prefix-winning-job.json" >/dev/null
+
+    forge_json pinned-compare/release POST >"$prefix-release.json"
+    wait "$reviewer_pid" || fail 'The pinned review could not recover after a same-epoch CI update.'
+    as_shared_observer job "$job" >"$prefix-final-job.json"
+    jq -es --arg head "$revised" '
+      .[0].review as $winner | .[2] as $view | .[4].shared as $published |
+      .[1].review == $winner and $view.shared == $published and $view.checks_superseded == true and
+      ([$winner,$published] | map({link,revision,epoch,evidence}) | .[0] == .[1]) and
+      $view.snapshot.diff == .[3].snapshot.diff and
+      ($view.snapshot.checks | .head_sha == $head and any(.runs[]; .name == "Export fixture check" and .conclusion == "failure"))
+    ' "$prefix-winning-job.json" "$prefix-final-job.json" "$prefix-review.json" \
+      "$evidence_dir/passing-review.json" "$evidence_dir/merge-required-check-green.json" >/dev/null
+    forge_json audit >"$prefix-after.json"
+    jq -es --arg base "$base" --arg head "$revised" '
+      .[0] as $before | .[1] |
+      .pinned_compare == {base_sha:$base,head_sha:$head,state:"released"} and .writes == $before.writes and
+      ([.reads[($before.reads | length):][] | select(.endpoint | contains("/compare/"))] ==
+        [{actor:"reviewer",endpoint:("repos/fixture-owner/swarm-reviews/compare/" + $base + "..." + $head)}])
+    ' "$prefix-before.json" "$prefix-after.json" >/dev/null
+    printf '%s\n' 'The pinned diff remained readable after the other teammate published newer CI for the same revision.'
+  }
+
   exercise_required_check() {
     local override=/tmp/swarm-recovery-failing-sha
     local denied_audit="$evidence_dir/merge-required-check-audit.json"
@@ -455,10 +548,9 @@ run_swarm_review() (
     ' "$evidence_dir/merge-required-check-red.json" >/dev/null
     record_shared_ci merge-required-check-red "$revised" failing "$check_failure"
 
-    docker exec "$owner" rm -- "$override"
-    as_reviewer review "$job" --expect-base "$base" --expect-head "$revised" >"$evidence_dir/merge-required-check-green.json"
+    exercise_pinned_compare "$override"
     jq -e --arg base "$base" --arg head "$revised" --argjson epoch "$expected_epoch" '
-      .shared.epoch == $epoch and
+      .shared.epoch == $epoch and (has("checks_superseded") | not) and
       (.shared.evidence | .open and (.merged | not) and .base_sha == $base and .head_sha == $head and
         .ci == "passing" and .failure_diagnostics == null) and
       any(.snapshot.reviews[]; .state == "APPROVED" and .commit_id == $head)
@@ -621,6 +713,7 @@ run_swarm_review() (
   ' "$evidence_dir/timeline-before-review.json")
 
   open_worker_pull
+  record_first_review_attention unobserved
   initial_pushes=$(receive_count)
   as_reviewer review "$job" --expect-base "$base" --expect-head "$old" --diff >"$evidence_dir/failed-review.json"
   jq -e --arg base "$base" --arg old "$old" --argjson failure "$ci_failures" '
@@ -635,6 +728,7 @@ run_swarm_review() (
       (.target_url | contains("SWARM_CI_FORGE_ONLY_STATUS_URL")))
   ' "$evidence_dir/failed-review.json" >/dev/null
   epoch=$(jq -er .shared.epoch "$evidence_dir/failed-review.json")
+  record_first_review_attention sampled
   review_attention as_reviewer ci_failing "$old" failing
   comment_review="$evidence_dir/review-action-comment"
   begin_lost_review_action "$comment_review" "$old" comment "$historical_review_note"
@@ -880,7 +974,7 @@ run_swarm_review() (
   bare_git update-ref -m 'fixture restored reviewed tip' "$feature_ref" "$revised" "$competing"
   worker_git reset --hard "$revised" >/dev/null
 
-  reject stale-review.log 'head changed' as_reviewer review "$job" --expect-base "$base" --expect-head "$old"
+  reject stale-review.log 'head changed' as_reviewer review "$job" --expect-base "$base" --expect-head "$old" --diff
   as_reviewer review "$job" --expect-base "$base" --expect-head "$revised" --diff >"$evidence_dir/passing-review.json"
   jq -e --arg old "$old" --arg revised "$revised" --arg feedback "$feedback" --arg action "$action" \
     --arg plain "$plain" --arg wrong "$wrong" --argjson epoch "$epoch" '
