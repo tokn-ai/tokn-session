@@ -219,6 +219,7 @@ if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
       export GROK_MANAGED_MCPS_ENABLED=false GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED=false GROK_TELEMETRY_ENABLED=false
       run_case sdk_replaces_mcp_tools_in_one_grok_session || result=1
       run_case builtin_subagents::sdk_preserves_grok_builtin_subagent_tools || result=1
+      run_case queue::sdk_queues_grok_input_during_a_native_turn || result=1
     fi
     exit "$result"
   ' sh "$opencode_test" "$grok_test" 2>&1 | tee "$evidence_dir/acceptance.log"

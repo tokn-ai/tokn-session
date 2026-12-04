@@ -166,7 +166,7 @@ impl Inner {
       .lock()
       .unwrap()
       .get(session_id)
-      .is_some_and(|session| session.prompt.is_none() && session.state.status == ExecutionState::Idle);
+      .is_some_and(|session| session.prompts.is_empty() && session.state.status == ExecutionState::Idle);
     if !idle {
       return Err(InteractionError::new(
         ErrorKind::Conflict,

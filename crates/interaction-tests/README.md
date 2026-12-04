@@ -125,7 +125,11 @@ To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its
 session-scoped MCP catalog against a disposable stdio tool. A separate scenario
 compares the tools Grok actually sends to child models for stock and SDK-rendered
-Explore and Plan agents.
+Explore and Plan agents. The queue scenario holds a native model response open,
+checks two exact queued input receipts before releasing that response, and
+verifies each follow-up reaches the model in order. The fixture pins Grok's
+queue behavior and leaves prompt combination disabled. After closing the
+runtime, it checks that another queue request leaves the session inactive.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

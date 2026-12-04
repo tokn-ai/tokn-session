@@ -62,6 +62,140 @@ fn message(target: &SessionTarget, delivery: DeliveryMode) -> InteractionRequest
   )
 }
 
+#[tokio::test]
+async fn queue_admission_is_early_and_permissions_follow_native_generations() {
+  let (adapter, _) = launch("queue").await;
+  let mut events = adapter.subscribe();
+  let target = adapter.create_session(None).await.unwrap().target;
+  assert!(adapter.descriptor().capabilities.supports(Operation::Queue));
+  let idle_queue = adapter
+    .execute(message(&target, DeliveryMode::Queue))
+    .await
+    .unwrap_err();
+  assert_eq!(idle_queue.kind, ErrorKind::Conflict);
+  let active = {
+    let adapter = adapter.clone();
+    let request = message(&target, DeliveryMode::Prompt);
+    tokio::spawn(async move { adapter.execute(request).await })
+  };
+  let before = event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::InteractionRequested(_))
+  })
+  .await;
+  let RuntimeEventKind::InteractionRequested(first) = before.kind else {
+    unreachable!()
+  };
+  let mut queued_ids = Vec::new();
+  for count in 1..=2 {
+    let queued = message(&target, DeliveryMode::Queue);
+    let Reply::Admission(receipt) = tokio::time::timeout(Duration::from_secs(3), adapter.execute(queued.clone()))
+      .await
+      .unwrap()
+      .unwrap()
+    else {
+      panic!("Missing queue admission")
+    };
+    assert_eq!(receipt.disposition, InputDisposition::Queued);
+    assert_eq!(receipt.native_id.as_deref(), Some(queued.request_id.as_str()));
+    queued_ids.push(queued.request_id);
+    let Reply::State(state) = adapter.execute(request(&target, Command::State)).await.unwrap() else {
+      panic!("Missing Grok queue state")
+    };
+    assert_eq!(state.pending_inputs, Some(count));
+  }
+  assert!(!active.is_finished(), "Ordinary Prompt must await its terminal result");
+  let overlapping = adapter
+    .execute(message(&target, DeliveryMode::Prompt))
+    .await
+    .unwrap_err();
+  assert_eq!(overlapping.kind, ErrorKind::Conflict);
+  while let Ok(event) = events.try_recv() {
+    let description = format!("{event:?}");
+    assert!(!description.contains("private queue"));
+  }
+  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  let next = event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::InteractionRequested(_))
+  })
+  .await;
+  let RuntimeEventKind::InteractionRequested(second) = next.kind else {
+    unreachable!()
+  };
+  assert_ne!(first.interaction_id, second.interaction_id);
+  assert!(matches!(
+    active.await.unwrap().unwrap(),
+    Reply::Admission(InputReceipt {
+      disposition: InputDisposition::Accepted,
+      ..
+    })
+  ));
+  let approve = |interaction_id| {
+    request(
+      &target,
+      Command::Respond {
+        interaction_id,
+        response: InteractionResponse::Permission {
+          decision: PermissionDecision::AllowOnce,
+        },
+      },
+    )
+  };
+  let stale = adapter.execute(approve(first.interaction_id)).await.unwrap_err();
+  assert_eq!(stale.kind, ErrorKind::StaleTarget);
+
+  // The ordinary prompt is settled. B remains active awaiting permission,
+  // and C waits in the native queue across the ordinary turn timeout.
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(60 * 60 + 1)).await;
+  tokio::task::yield_now().await;
+  tokio::time::resume();
+  adapter.execute(approve(second.interaction_id.clone())).await.unwrap();
+  let third = event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::InteractionRequested(_))
+  })
+  .await;
+  let RuntimeEventKind::InteractionRequested(third) = third.kind else {
+    unreachable!()
+  };
+  assert_ne!(second.interaction_id, third.interaction_id);
+  adapter.execute(approve(third.interaction_id)).await.unwrap();
+  event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::Native(value) if value["type"] == "grok.prompt_result" && value["prompt_id"] == queued_ids[1])
+  })
+  .await;
+  event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::State(state) if state.status == ExecutionState::Running && state.pending_inputs == Some(1))
+  }).await;
+  let unowned = adapter
+    .execute(request(&target, Command::CancelTurn))
+    .await
+    .unwrap_err();
+  assert_eq!(unowned.kind, ErrorKind::Conflict);
+}
+
+#[tokio::test]
+async fn foreign_queue_event_and_removed_terminal_do_not_confirm_admission() {
+  let (adapter, _) = launch("queue-no-admission").await;
+  let mut events = adapter.subscribe();
+  let target = adapter.create_session(None).await.unwrap().target;
+  let active = {
+    let adapter = adapter.clone();
+    let request = message(&target, DeliveryMode::Prompt);
+    tokio::spawn(async move { adapter.execute(request).await })
+  };
+  event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::InteractionRequested(_))
+  })
+  .await;
+  let missing = adapter
+    .execute(message(&target, DeliveryMode::Queue))
+    .await
+    .unwrap_err();
+  assert_eq!(missing.kind, ErrorKind::Uncertain);
+  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  assert!(active.await.unwrap().is_ok());
+}
+
 fn mcp_server() -> McpServer {
   McpServer {
     name: "docs".into(),

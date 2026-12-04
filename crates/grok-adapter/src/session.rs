@@ -3,7 +3,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::time::Duration;
 
 const MAX_SESSIONS: usize = 128;
+const MAX_PROMPTS: usize = 24;
+const MAX_SESSION_PROMPTS: usize = 8;
 const TURN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const QUEUE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl Inner {
   pub(super) fn observe_model_update(&self, id: &str, update: &Value) -> Result<(), InteractionError> {
@@ -107,7 +110,22 @@ impl Inner {
       })?
       .unwrap_or_default();
     let mut session = make_session(&id, catalog, baseline);
-    if metadata.running_prompt_id.is_some_and(|id| !id.is_null()) {
+    if self.descriptor.lock().unwrap().capabilities.supports(Operation::Queue) {
+      let running = metadata
+        .running_prompt_id
+        .and_then(Value::as_str)
+        .filter(|id| validate_id(id).is_ok())
+        .map(str::to_owned);
+      if running.is_some() {
+        session.state.status = ExecutionState::Running;
+      } else if metadata.running_prompt_id.is_some_and(|id| !id.is_null()) {
+        session.state.status = ExecutionState::Unknown;
+      }
+      session.queue = Some(queue::NativeQueue { running });
+      if native_id.is_some() {
+        session.state.pending_inputs = None;
+      }
+    } else if metadata.running_prompt_id.is_some_and(|id| !id.is_null()) {
       session.state.status = ExecutionState::Unknown;
     }
     if let Some(model) = model {
@@ -168,10 +186,13 @@ impl Inner {
     delivery: DeliveryMode,
     request_id: String,
   ) -> Result<Reply, InteractionError> {
-    if delivery != DeliveryMode::Prompt {
+    if !matches!(delivery, DeliveryMode::Prompt | DeliveryMode::Queue) {
       return Err(InteractionError::unsupported(
-        "Grok ACP supports normal Prompt only; strict Start, steering and queues are unavailable",
+        "Grok ACP supports ordinary prompts and native queue delivery on verified versions",
       ));
+    }
+    if delivery == DeliveryMode::Queue {
+      self.check_extension_operation(Operation::Queue)?;
     }
     if input.model.is_some() || input.expected_revision.is_some() {
       return Err(InteractionError::unsupported(
@@ -191,13 +212,41 @@ impl Inner {
     let dispatch = self.dispatch.clone().lock_owned().await;
     let (admission, mut receiver) = watch::channel(None);
     let token = request_id;
-    {
+    let native_id = (delivery == DeliveryMode::Queue).then(|| token.clone());
+    let native_queue = {
       let mut sessions = self.sessions.lock().unwrap();
+      if sessions.values().map(|session| session.prompts.len()).sum::<usize>() >= MAX_PROMPTS {
+        return Err(InteractionError::unavailable(
+          "Grok runtime has too many pending prompts",
+        ));
+      }
       let session = sessions.get_mut(id).expect("validated bound session");
-      if session.prompt.is_some() || session.state.status != ExecutionState::Idle {
+      if delivery == DeliveryMode::Prompt
+        && (!session.prompts.is_empty() || session.state.status != ExecutionState::Idle)
+      {
         return Err(InteractionError::new(
           ErrorKind::Conflict,
           "Grok session is busy or its prior prompt outcome is unknown",
+        ));
+      }
+      // A reserved SDK input may not have reached Grok yet. Follow only a
+      // native running identity so this queue request cannot overtake it.
+      if delivery == DeliveryMode::Queue
+        && session
+          .queue
+          .as_ref()
+          .and_then(|queue| queue.running.as_ref())
+          .is_none()
+      {
+        return Err(InteractionError::new(
+          ErrorKind::Conflict,
+          "Grok must report an active turn before queuing a follow-up; send a normal prompt while idle",
+        ));
+      }
+      if session.prompts.len() >= MAX_SESSION_PROMPTS || session.prompts.contains_key(&token) {
+        return Err(InteractionError::new(
+          ErrorKind::Conflict,
+          "Grok session has too many pending prompts or already tracks this prompt",
         ));
       }
       if let Some(baseline) = &mut session.initial_mcp {
@@ -208,48 +257,75 @@ impl Inner {
         }
         baseline.pending.clear();
       }
-      session.prompt = Some(Prompt {
-        token: token.clone(),
-        admission,
-      });
-      session.state.status = ExecutionState::Running;
-    }
+      session.prompts.insert(
+        token.clone(),
+        Prompt {
+          delivery,
+          observed: false,
+          admission,
+        },
+      );
+      if session.state.status != ExecutionState::Stopping {
+        session.state.status = ExecutionState::Running;
+      }
+      session.queue.is_some()
+    };
     self.publish_state(id);
     let inner = self.clone();
     let id = id.to_owned();
     tokio::spawn(async move {
+      let mut params = json!({"sessionId":id,"prompt":prompt});
+      if native_queue {
+        params["_meta"] = json!({"promptId":token});
+      }
+      // The native request spans both time spent waiting and the eventual
+      // turn. Keep its bounded tracking slot until the provider responds or
+      // disconnects. The separate queue admission wait below still expires.
+      let deadline = if delivery == DeliveryMode::Queue {
+        Duration::MAX
+      } else {
+        TURN_TIMEOUT
+      };
       let result = inner
         .transport
-        .call_with_dispatch(
-          "session/prompt",
-          json!({"sessionId":id,"prompt":prompt}),
-          true,
-          TURN_TIMEOUT,
-          Some(dispatch),
-        )
-        .await
-        .and_then(|value| decode::<acp::PromptResult>(value, true));
+        .call_with_dispatch("session/prompt", params, true, deadline, Some(dispatch))
+        .await;
       inner.finish_prompt(&id, &token, result);
     });
-    let native_id = loop {
-      if let Some(result) = receiver.borrow_and_update().clone() {
-        break result?;
+    let admission = async {
+      loop {
+        if let Some(result) = receiver.borrow_and_update().clone() {
+          return result;
+        }
+        receiver
+          .changed()
+          .await
+          .map_err(|_| InteractionError::uncertain("Grok prompt result became unavailable"))?;
       }
-      receiver
-        .changed()
+    };
+    let disposition = if delivery == DeliveryMode::Queue {
+      tokio::time::timeout(QUEUE_ADMISSION_TIMEOUT, admission)
         .await
-        .map_err(|_| InteractionError::uncertain("Grok prompt result became unavailable"))?;
+        .map_err(|_| InteractionError::uncertain("Grok did not confirm queue admission"))??
+    } else {
+      admission.await?
     };
     Ok(Reply::Admission(InputReceipt {
-      disposition: InputDisposition::Accepted,
+      disposition,
       model: None,
       model_ignored: false,
       native_id,
     }))
   }
 
-  fn finish_prompt(&self, id: &str, token: &str, result: Result<acp::PromptResult, InteractionError>) {
-    let result = result.and_then(|result| {
+  fn finish_prompt(&self, id: &str, token: &str, result: Result<Value, InteractionError>) {
+    let mut metadata = None;
+    let result = result.and_then(|value| {
+      metadata = value
+        .get("_meta")
+        .cloned()
+        .and_then(|metadata| serde_json::from_value::<grok_acp::PromptCompletionMetadata>(metadata).ok());
+      let result: acp::PromptResult = decode(value, true)?;
       if matches!(
         result.stop_reason.as_str(),
         "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled"
@@ -265,39 +341,60 @@ impl Inner {
     let Some(session) = sessions.get_mut(id) else {
       return;
     };
-    if session.prompt.as_ref().is_none_or(|prompt| prompt.token != token) {
+    let Some(prompt) = session.prompts.remove(token) else {
       return;
-    }
-    let prompt = session.prompt.take().unwrap();
-    session.state.status = match &result {
-      Ok(_) => ExecutionState::Idle,
-      Err(error)
-        if matches!(
-          error.kind,
-          ErrorKind::InvalidRequest | ErrorKind::Rejected | ErrorKind::Unsupported
-        ) =>
-      {
-        ExecutionState::Idle
-      }
-      Err(_) => ExecutionState::Unknown,
     };
-    prompt.admission.send_if_modified(|admitted| {
-      if admitted.is_some() {
-        false
-      } else {
-        *admitted = Some(result.as_ref().map(|_| None).map_err(Clone::clone));
-        true
-      }
+    let removed = metadata.as_ref().is_some_and(|metadata| {
+      metadata.session_id == id
+        && metadata.prompt_id == token
+        && metadata.completion_kind.as_deref() == Some(grok_acp::REMOVED_FROM_QUEUE)
     });
+    let admission = match &result {
+      Ok(result) if prompt.delivery == DeliveryMode::Queue => {
+        queue::terminal_admission(id, token, result, metadata.as_ref())
+      }
+      Ok(_) => Ok(InputDisposition::Accepted),
+      Err(error) => Err(error.clone()),
+    };
+    prompt.admit(admission);
+    // A late terminal for A must not mark a newer B idle. Retain Running
+    // through an empty handoff snapshot while a local prompt awaits delivery
+    // or completion.
+    if session.queue.is_none()
+      || (!prompt.observed
+        && session.prompts.is_empty()
+        && session.queue.as_ref().is_some_and(|queue| queue.running.is_none())
+        && session.state.pending_inputs.is_none_or(|count| count == 0))
+    {
+      session.state.status = match &result {
+        Ok(_) if prompt.delivery == DeliveryMode::Prompt || removed => ExecutionState::Idle,
+        Ok(_) => ExecutionState::Unknown,
+        Err(error)
+          if matches!(
+            error.kind,
+            ErrorKind::InvalidRequest | ErrorKind::Rejected | ErrorKind::Unsupported
+          ) =>
+        {
+          ExecutionState::Idle
+        }
+        Err(_) => ExecutionState::Unknown,
+      };
+    } else {
+      session.project_queue_status(session.state.status == ExecutionState::Stopping);
+    }
     drop(sessions);
-    self.retire_permissions(id, None);
-    self.publish(
-      Some(id.into()),
-      RuntimeEventKind::Native(match result {
-        Ok(result) => json!({"type":"grok.prompt_result","prompt_id":token,"stop_reason":result.stop_reason}),
-        Err(error) => json!({"type":"grok.prompt_result","prompt_id":token,"error_kind":error.kind}),
-      }),
-    );
+    self.retire_permissions(id, token, None);
+    // Grok reports merged queue followers as removed too, even when their
+    // text runs in another turn. They have no separate output to finalize.
+    if !removed {
+      self.publish(
+        Some(id.into()),
+        RuntimeEventKind::Native(match result {
+          Ok(result) => json!({"type":"grok.prompt_result","prompt_id":token,"stop_reason":result.stop_reason}),
+          Err(error) => json!({"type":"grok.prompt_result","prompt_id":token,"error_kind":error.kind}),
+        }),
+      );
+    }
     self.publish_state(id);
   }
 
@@ -306,7 +403,7 @@ impl Inner {
     let token = {
       let mut sessions = self.sessions.lock().unwrap();
       let session = sessions.get_mut(id).expect("validated bound session");
-      let token = session.prompt.as_ref().map(|prompt| prompt.token.clone());
+      let token = session.active_managed_prompt().map(str::to_owned);
       if token.is_some() {
         session.state.status = ExecutionState::Stopping;
       }
@@ -330,7 +427,7 @@ impl Inner {
       {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(id) {
-          if session.prompt.as_ref().is_some_and(|prompt| prompt.token == token) {
+          if session.active_managed_prompt() == Some(token.as_str()) {
             session.state.status = if error.kind == ErrorKind::Uncertain {
               ExecutionState::Unknown
             } else {
@@ -342,7 +439,7 @@ impl Inner {
       self.publish_state(id);
       return Err(error);
     }
-    self.cancel_permissions(id).await.map_err(|_| {
+    self.cancel_permissions(id, &token).await.map_err(|_| {
       InteractionError::uncertain(
         "Grok cancellation was dispatched but pending permission cancellation was not confirmed",
       )
@@ -362,7 +459,8 @@ fn make_session(id: &str, catalog: models::Catalog, initial_mcp: Option<mcp::Mcp
     },
     models: catalog.choices,
     model_route: catalog.route,
-    prompt: None,
+    prompts: BTreeMap::new(),
+    queue: None,
     initial_mcp,
   }
 }

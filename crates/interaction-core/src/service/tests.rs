@@ -69,14 +69,18 @@ impl InteractionAdapter for FakeAdapter {
           name: Some("fake".into()),
           ..Default::default()
         })),
-        Command::Message { .. } => {
+        Command::Message { delivery, .. } => {
           let wait = self.waiting.lock().unwrap().take();
           self.started.notify_one();
           if let Some(wait) = wait {
             let _ = wait.await;
           }
           Ok(Reply::Admission(InputReceipt {
-            disposition: InputDisposition::Steered,
+            disposition: if delivery == DeliveryMode::Queue {
+              InputDisposition::Queued
+            } else {
+              InputDisposition::Steered
+            },
             model: None,
             model_ignored: false,
             native_id: None,
@@ -114,6 +118,9 @@ fn request(id: &str, command: Command) -> InteractionRequest {
   }
 }
 fn message(id: &str, text: &str) -> InteractionRequest {
+  message_with_delivery(id, text, DeliveryMode::StartOrSteer)
+}
+fn message_with_delivery(id: &str, text: &str, delivery: DeliveryMode) -> InteractionRequest {
   request(
     id,
     Command::Message {
@@ -121,7 +128,7 @@ fn message(id: &str, text: &str) -> InteractionRequest {
         text: text.into(),
         ..Default::default()
       },
-      delivery: DeliveryMode::StartOrSteer,
+      delivery,
     },
   )
 }
@@ -371,6 +378,129 @@ async fn caller_cancellation_keeps_admission_and_identity_bound_receipts_alive()
     2,
     "one input and one cancellation"
   );
+}
+
+#[tokio::test]
+async fn grok_queue_admission_can_overlap_one_prompt_and_retains_exact_receipts() {
+  let service = InteractionService::default();
+  let mut adapter = FakeAdapter::new();
+  let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+  descriptor.provider = Provider::Grok;
+  descriptor.capabilities = descriptor.capabilities.clone().with(Operation::Queue);
+  service.register(adapter.clone()).unwrap();
+
+  let (finish_prompt, wait) = oneshot::channel();
+  *adapter.waiting.lock().unwrap() = Some(wait);
+  let prompt = message("prompt", "ordinary input");
+  let prompting = tokio::spawn({
+    let service = service.clone();
+    let prompt = prompt.clone();
+    async move { service.execute(prompt).await }
+  });
+  tokio::time::timeout(std::time::Duration::from_secs(5), adapter.started.notified())
+    .await
+    .unwrap();
+
+  let queue = message_with_delivery("first-queue", "follow-up", DeliveryMode::Queue);
+  let (finish_queue, wait) = oneshot::channel();
+  *adapter.waiting.lock().unwrap() = Some(wait);
+  let queuing = tokio::spawn({
+    let service = service.clone();
+    let queue = queue.clone();
+    async move { service.execute(queue).await }
+  });
+  tokio::time::timeout(std::time::Duration::from_secs(5), adapter.started.notified())
+    .await
+    .unwrap();
+
+  assert!(matches!(service.execute(queue.clone()).await.unwrap(), Reply::Pending));
+  assert_eq!(
+    service
+      .execute(message("first-queue", "follow-up"))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Conflict
+  );
+  let second_queue = message_with_delivery("second-queue", "next follow-up", DeliveryMode::Queue);
+  assert_eq!(
+    service.execute(second_queue.clone()).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  assert!(matches!(
+    service.execute(request("stop", Command::CancelTurn)).await.unwrap(),
+    Reply::Acknowledged
+  ));
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);
+
+  finish_queue.send(()).unwrap();
+  for outcome in [queuing.await.unwrap(), service.execute(queue).await] {
+    assert!(matches!(
+      outcome.unwrap(),
+      Reply::Admission(InputReceipt {
+        disposition: InputDisposition::Queued,
+        ..
+      })
+    ));
+  }
+  assert!(matches!(service.execute(prompt).await.unwrap(), Reply::Pending));
+
+  let (finish_second, wait) = oneshot::channel();
+  *adapter.waiting.lock().unwrap() = Some(wait);
+  let second = tokio::spawn({
+    let service = service.clone();
+    async move { service.execute(second_queue).await }
+  });
+  tokio::time::timeout(std::time::Duration::from_secs(5), adapter.started.notified())
+    .await
+    .unwrap();
+  finish_prompt.send(()).unwrap();
+  assert!(matches!(prompting.await.unwrap().unwrap(), Reply::Admission(_)));
+  let next_prompt = message("next-prompt", "next ordinary input");
+  assert_eq!(
+    service.execute(next_prompt.clone()).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  finish_second.send(()).unwrap();
+  assert!(matches!(second.await.unwrap().unwrap(), Reply::Admission(_)));
+  assert!(matches!(
+    service.execute(next_prompt).await.unwrap(),
+    Reply::Admission(_)
+  ));
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn concurrent_native_queue_requires_the_grok_provider_and_queue_capability() {
+  for (provider, advertises_queue, rejection) in [
+    (Provider::Grok, false, ErrorKind::Unsupported),
+    (Provider::OpenCode, true, ErrorKind::Conflict),
+  ] {
+    let service = InteractionService::default();
+    let mut adapter = FakeAdapter::new();
+    let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+    descriptor.provider = provider;
+    if advertises_queue {
+      descriptor.capabilities = descriptor.capabilities.clone().with(Operation::Queue);
+    }
+    service.register(adapter.clone()).unwrap();
+    let (finish_prompt, wait) = oneshot::channel();
+    *adapter.waiting.lock().unwrap() = Some(wait);
+    let prompting = tokio::spawn({
+      let service = service.clone();
+      async move { service.execute(message("prompt", "ordinary input")).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), adapter.started.notified())
+      .await
+      .unwrap();
+
+    let queue = message_with_delivery("queue", "follow-up", DeliveryMode::Queue);
+    assert_eq!(service.execute(queue).await.unwrap_err().kind, rejection);
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+
+    finish_prompt.send(()).unwrap();
+    assert!(matches!(prompting.await.unwrap().unwrap(), Reply::Admission(_)));
+  }
 }
 
 #[tokio::test]

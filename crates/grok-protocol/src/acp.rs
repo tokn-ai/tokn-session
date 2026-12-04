@@ -10,6 +10,33 @@ pub const LIST_MCP_METHOD: &str = "_x.ai/mcp/list";
 pub const REPLACE_MCP_METHOD: &str = "_x.ai/session/update_mcp_servers";
 pub const LIST_SUBAGENTS_METHOD: &str = "_x.ai/subagent/list_running";
 pub const CANCEL_SUBAGENT_METHOD: &str = "_x.ai/subagent/cancel";
+pub const QUEUE_CHANGED_METHOD: &str = "_x.ai/queue/changed";
+pub const TESTED_QUEUE_VERSION: &str = "1.0.96";
+
+/// Queue snapshots also carry prompt text and client attribution. Decode
+/// only the session and prompt identities needed by the adapter.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueChanged {
+  pub session_id: String,
+  pub entries: Vec<QueueEntry>,
+  pub running_prompt_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct QueueEntry {
+  pub id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCompletionMetadata {
+  pub session_id: String,
+  pub prompt_id: String,
+  pub completion_kind: Option<String>,
+}
+
+pub const REMOVED_FROM_QUEUE: &str = "removedFromQueue";
 
 /// Grok wraps extension values one level inside ACP's JSON-RPC result.
 #[derive(Deserialize)]

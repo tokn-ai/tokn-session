@@ -1,6 +1,8 @@
-//! Exercise native Grok MCP and project subagents with the SDK.
+//! Exercise native Grok MCP, project subagents, and queued input with the SDK.
 #[path = "sdk_grok_mcp/builtin_subagents.rs"]
 mod builtin_subagents;
+#[path = "sdk_grok_mcp/queue.rs"]
+mod queue;
 
 use serde_json::{Value, json};
 use std::{
@@ -10,8 +12,8 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, InputDeliveryStatus, ManagedSessionStatus, McpServer, McpServerState, McpServers, McpTransport, Message,
-  Provider, Session, Uuid,
+  Client, InputDeliveryStatus, InputReceipt, ManagedSessionStatus, McpServer, McpServerState, McpServers, McpTransport,
+  Message, Provider, Session, Uuid,
 };
 
 const SERVER: &str = "sdk_fixture";
@@ -268,6 +270,21 @@ async fn wait_for_idle_instance(session: &Session) -> TestResult<String> {
     })
     .await??,
   )
+}
+
+async fn wait_for_input_admission(session: &Session, message: &Message) -> TestResult<InputReceipt> {
+  tokio::time::timeout(Duration::from_secs(25), async {
+    loop {
+      let receipt = session.input_receipt(message).await?;
+      match receipt.status {
+        InputDeliveryStatus::Accepted => return Ok(receipt),
+        InputDeliveryStatus::Pending => tokio::time::sleep(Duration::from_millis(80)).await,
+        status => return Err(format!("Grok fixture input {status:?}: {}", receipt.message).into()),
+      }
+    }
+  })
+  .await
+  .map_err(|_| format!("Grok did not confirm fixture input {}", message.request_id))?
 }
 
 fn is_title_request(request: &Value) -> bool {

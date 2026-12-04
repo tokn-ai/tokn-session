@@ -244,10 +244,16 @@ saved overlay field.
 SDK protocol 6 can start message delivery and return the daemon's pending
 receipt. The same caller can then respond to native interactions before the
 provider confirms admission. This uses the existing input ledger and delivery
-fences. Grok ACP still supplies definitive admission through its terminal reply.
+fences. Ordinary Grok ACP prompts still supply definitive admission through
+their terminal replies.
 SDK protocol 7 adds an exact read-only comparison for a saved OpenCode overlay.
 After an uncertain write, callers can check the current overlay and its revision
 without receiving stored configuration values or resubmitting the update.
+On an attached Grok Build 1.0.96 runtime with a verified running prompt, the SDK
+can send a native `Queue` input alongside the ordinary prompt. Exact queue or
+running identity proves admission before terminal completion. Grok's settings
+can combine inputs or promote them into active work. Tokn publishes queue
+counts for ownership checks and keeps raw queue text private.
 Grok uses a session's saved MCP configuration before its first prompt and when
 a new instance attaches. Live replacement applies to the current instance.
 Apps can separately save or clear the configuration for future attachments.

@@ -26,8 +26,106 @@ fn config(current: &str, grouped: bool) -> String {
   format!("[{{\"id\":\"opaque-engine-selector\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"{current}\",\"options\":{options}}},{{\"id\":\"future-option\",\"name\":\"Future option\",\"type\":\"future\"}}]")
 }
 
+fn queue_snapshot(session: &str, running: Option<&str>, queued: &[&str]) {
+  let entries = queued
+    .iter()
+    .map(|id| format!(r#"{{"id":"{id}","text":"private queue entry text","owner":"private queue owner"}}"#))
+    .collect::<Vec<_>>()
+    .join(",");
+  let running = running.map_or_else(|| String::from("null"), |id| format!(r#""{id}""#));
+  send(&format!(
+    r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{session}","runningPromptId":{running},"runningText":"private queue running text","entries":[{entries}]}}}}"#
+  ));
+}
+
+fn prompt_update(prompt: &str, update: &str) {
+  send(&format!(
+    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"fixture-session","_meta":{{"promptId":"{prompt}"}},"update":{update}}}}}"#
+  ));
+}
+
+fn prompt_terminal((rpc, prompt): &(String, String), stop: &str, removed: bool) {
+  let completion = if removed { r#","completionKind":"removedFromQueue""# } else { "" };
+  reply(rpc, &format!(
+    r#"{{"stopReason":"{stop}","_meta":{{"sessionId":"fixture-session","promptId":"{prompt}"{completion}}}}}"#
+  ));
+}
+
+fn queue_peer(observe_admission: bool) {
+  let mut prompts: Vec<(String, String)> = Vec::new();
+  let mut stopped = false;
+  for line in io::stdin().lock().lines() {
+    let line = line.unwrap();
+    if !line.contains(r#""method""#) {
+      match field(&line, "id") {
+        "71" => assert!(line.contains(r#""cancelled""#)),
+        "81" => {
+          assert!(line.contains(r#""optionId":"native-once""#));
+          let (_, second) = &prompts[1];
+          prompt_update(second, r#"{"sessionUpdate":"tool_call_update","toolCallId":"fixture-tool","status":"completed"}"#);
+          let (_, third) = &prompts[2];
+          queue_snapshot("fixture-session", Some(third), &[]);
+          prompt_update(third, r#"{"sessionUpdate":"tool_call","toolCallId":"fixture-tool","status":"pending"}"#);
+          permission(91);
+          prompt_terminal(&prompts[1], "end_turn", false);
+        }
+        "91" => {
+          assert!(line.contains(r#""optionId":"native-once""#));
+          prompt_terminal(&prompts[2], "end_turn", false);
+          queue_snapshot("fixture-session", Some("subagent-completed-fixture"), &["outside-fixture-prompt"]);
+        }
+        other => panic!("Unexpected fixture permission response: {other}"),
+      }
+      continue;
+    }
+    match field(&line, "method") {
+      "initialize" => reply(
+        field(&line, "id"),
+        r#"{"protocolVersion":1,"_meta":{"grokShell":true,"agentVersion":"1.0.96"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}"#,
+      ),
+      "session/new" => reply(field(&line, "id"), r#"{"sessionId":"fixture-session"}"#),
+      "session/prompt" => {
+        prompts.push((field(&line, "id").into(), field(&line, "promptId").into()));
+        let (_, first) = &prompts[0];
+        match prompts.len() {
+          1 => {
+            queue_snapshot("fixture-session", Some(first), &[]);
+            prompt_update(first, r#"{"sessionUpdate":"tool_call","toolCallId":"fixture-tool","status":"pending"}"#);
+            permission(71);
+          }
+          2 if !observe_admission => {
+            let (_, second) = &prompts[1];
+            queue_snapshot("foreign-session", Some(second), &[]);
+            prompt_terminal(&prompts[1], "cancelled", true);
+          }
+          2 => queue_snapshot("fixture-session", Some(first), &[&prompts[1].1]),
+          3 => queue_snapshot("fixture-session", Some(first), &[&prompts[1].1, &prompts[2].1]),
+          _ => panic!("Unexpected extra native prompt"),
+        }
+      }
+      "session/cancel" => {
+        assert!(!stopped, "Unexpected duplicate cancellation");
+        stopped = true;
+        if observe_admission {
+          let (_, second) = &prompts[1];
+          queue_snapshot("fixture-session", Some(second), &[&prompts[2].1]);
+          prompt_update(second, r#"{"sessionUpdate":"tool_call","toolCallId":"fixture-tool","status":"pending"}"#);
+          permission(81);
+        } else {
+          queue_snapshot("fixture-session", None, &[]);
+        }
+        prompt_terminal(&prompts[0], "cancelled", false);
+      }
+      other => panic!("Unexpected method {other}"),
+    }
+  }
+}
+
 fn main() {
   let scenario = std::env::var("ACP_FIXTURE_SCENARIO").unwrap_or_default();
+  if matches!(scenario.as_str(), "queue" | "queue-no-admission") {
+    return queue_peer(scenario == "queue");
+  }
   let mut prompt = String::new();
   let mut prompt_count = 0;
   let mut mcp_replacements = 0;

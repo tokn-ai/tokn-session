@@ -1,8 +1,9 @@
 use super::*;
 use crate::models::{ListSessionModelsResponse, ModelInputMode, SessionModelState, SessionModelStatus};
+use crate::rpc_runtime::RpcSessionBinding;
 use tokn_interaction_core::{
-  Command, ErrorKind, ImageInput, InputDisposition, InteractionError, MessageInput, Operation, PendingInteraction,
-  Reply,
+  Command, ErrorKind, ImageInput, InputDisposition, InteractionError, MessageInput, ModelIdentity, Operation,
+  PendingInteraction, Reply,
 };
 
 impl SessionSupervisor {
@@ -48,6 +49,8 @@ impl SessionSupervisor {
       return Ok(input::InputCapability {
         message: if provider == Provider::Qoder {
           "Connected through Qoder ACP. Send submits a prompt; Qoder controls how it is scheduled."
+        } else if provider == Provider::Grok && binding.capabilities.supports(Operation::Queue) {
+          "Connected through Grok Build ACP. Queue adds input during a running turn, using Grok's follow-up settings."
         } else if provider == Provider::Grok {
           "Connected through Grok Build ACP. Send submits a prompt to the bound session."
         } else if provider == Provider::ZCode {
@@ -106,11 +109,6 @@ impl SessionSupervisor {
       .ensure_rpc_binding(target, &request.request_id)
       .await
       .map_err(|error| DeliveryError::not_sent(error.message))?;
-    if matches!(provider, Provider::Qoder | Provider::Grok) && !images.is_empty() && !binding.capabilities.image_input {
-      return Err(DeliveryError::not_sent(
-        "This ACP runtime did not advertise image input",
-      ));
-    }
     let model = if let Some(selection) = &request.model_selection {
       if !binding.capabilities.per_input_model {
         return Err(DeliveryError::not_sent(
@@ -127,6 +125,77 @@ impl SessionSupervisor {
     } else {
       None
     };
+    self
+      .dispatch_rpc_message(&binding, request, images, model, provider)
+      .await
+  }
+
+  /// Capture the exact active attachment before the broker reserves native
+  /// queue admission. Queue never connects or reattaches a session on demand.
+  pub(crate) fn grok_queue_binding(&self, target: &VerifiedSession) -> Result<RpcSessionBinding, DeliveryError> {
+    if target.input.provider != ViewerProvider::Grok {
+      return Err(DeliveryError::not_sent("This session does not use Grok"));
+    }
+    let binding = self
+      .runtimes
+      .binding(&target.session_key)
+      .filter(|binding| binding.target.session_id.as_deref() == Some(target.input.session_id.as_str()))
+      .ok_or_else(|| DeliveryError::not_sent("Connect this Grok session before queuing input"))?;
+    let healthy = self
+      .runtimes
+      .binding_snapshot(&target.session_key)
+      .is_some_and(|snapshot| {
+        snapshot.descriptor.provider == Provider::Grok
+          && snapshot.descriptor.runtime_id == binding.target.runtime_id
+          && snapshot.descriptor.instance_id == binding.target.instance_id
+          && snapshot.connected
+          && !snapshot.recovery_required
+          && !snapshot.reattach_required
+      });
+    if !healthy {
+      return Err(DeliveryError::not_sent(
+        "Reconnect this Grok session before queuing input",
+      ));
+    }
+    if !binding.capabilities.supports(Operation::Queue) {
+      return Err(DeliveryError::not_sent(
+        "This Grok runtime does not support native queuing",
+      ));
+    }
+    Ok(binding)
+  }
+
+  pub(crate) async fn submit_grok_queue(
+    &self,
+    binding: RpcSessionBinding,
+    request: SubmitSessionInputRequest,
+    images: Vec<ResolvedImage>,
+  ) -> Result<Admission, DeliveryError> {
+    if request.model_selection.is_some() {
+      return Err(DeliveryError::not_sent(
+        "Grok cannot atomically apply a model override to queued input",
+      ));
+    }
+    // execute_binding rechecks this captured attachment and rejects a change
+    // in the runtime instance instead of activating any replacement.
+    self
+      .dispatch_rpc_message(&binding, request, images, None, Provider::Grok)
+      .await
+  }
+
+  async fn dispatch_rpc_message(
+    &self,
+    binding: &RpcSessionBinding,
+    request: SubmitSessionInputRequest,
+    images: Vec<ResolvedImage>,
+    model: Option<ModelIdentity>,
+    provider: Provider,
+  ) -> Result<Admission, DeliveryError> {
+    if matches!(provider, Provider::Qoder | Provider::Grok) && !images.is_empty() && !binding.capabilities.image_input {
+      return Err(DeliveryError::not_sent(
+        "This ACP runtime did not advertise image input",
+      ));
+    }
     use base64::Engine;
     let images = images
       .into_iter()
@@ -138,7 +207,7 @@ impl SessionSupervisor {
     let reply = self
       .runtimes
       .execute_binding(
-        &binding,
+        binding,
         request.request_id,
         Command::Message {
           input: MessageInput {

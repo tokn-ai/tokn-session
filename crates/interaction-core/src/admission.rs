@@ -104,6 +104,7 @@ const MAX_RECENT_REQUESTS: usize = 1024;
 struct RequestState {
   receipts: ReceiptLedger<SubmitSessionInputResponse>,
   in_flight: HashSet<String>,
+  pending_native_queues: HashSet<String>,
   pending_controls: std::collections::HashMap<String, usize>,
   uncertain_sessions: HashSet<String>,
   transitions: HashSet<String>,
@@ -114,6 +115,7 @@ impl Default for RequestState {
     Self {
       receipts: ReceiptLedger::new(MAX_RECENT_REQUESTS),
       in_flight: HashSet::new(),
+      pending_native_queues: HashSet::new(),
       pending_controls: std::collections::HashMap::new(),
       uncertain_sessions: HashSet::new(),
       transitions: HashSet::new(),
@@ -127,6 +129,8 @@ pub struct InputBroker(Arc<Mutex<RequestState>>);
 enum Submission {
   Message,
   BeginMessage,
+  NativeQueue,
+  BeginNativeQueue,
   Control,
 }
 
@@ -154,6 +158,7 @@ impl InputBroker {
     let identity = target.to_owned();
     let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
     if state.in_flight.contains(&identity)
+      || state.pending_native_queues.contains(&identity)
       || state.pending_controls.contains_key(&identity)
       || state.uncertain_sessions.contains(&identity)
       || state.transitions.contains(&identity)
@@ -171,9 +176,10 @@ impl InputBroker {
 
   pub fn has_unresolved(&self, target: &str) -> bool {
     let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-    state.in_flight.contains(&target.to_owned())
-      || state.pending_controls.contains_key(&target.to_owned())
-      || state.uncertain_sessions.contains(&target.to_owned())
+    state.in_flight.contains(target)
+      || state.pending_native_queues.contains(target)
+      || state.pending_controls.contains_key(target)
+      || state.uncertain_sessions.contains(target)
   }
 
   pub fn receipt(&self, target: &str, request: &SubmitSessionInputRequest) -> Option<SubmitSessionInputResponse> {
@@ -283,6 +289,37 @@ impl InputBroker {
     self.submit_with_mode(request, delivery, Submission::BeginMessage).await
   }
 
+  /// Dispatch an explicit queue input after the host has verified native
+  /// queue support for this exact live binding.
+  pub async fn submit_native_queue<F>(
+    &self,
+    target: &str,
+    mut request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    request.session_key = target.to_owned();
+    self.submit_with_mode(request, delivery, Submission::NativeQueue).await
+  }
+
+  /// Reserve the same native queue input and return the broker's pending receipt.
+  pub async fn begin_native_queue<F>(
+    &self,
+    target: &str,
+    mut request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    request.session_key = target.to_owned();
+    self
+      .submit_with_mode(request, delivery, Submission::BeginNativeQueue)
+      .await
+  }
+
   /// Answers and cancellation can unblock a message whose native admission is
   /// pending. They share receipts/uncertainty, but never wait on message admission.
   pub async fn submit_control<F>(
@@ -315,6 +352,7 @@ impl InputBroker {
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
     let control = matches!(submission, Submission::Control);
+    let native_queue = matches!(submission, Submission::NativeQueue | Submission::BeginNativeQueue);
     let text_hash = request_fingerprint(&request, control);
     let request_id = request.request_id.clone();
     let response = |status, message: &str| SubmitSessionInputResponse {
@@ -323,6 +361,12 @@ impl InputBroker {
       status,
       message: message.into(),
     };
+    if native_queue && request.delivery != Some(crate::DeliveryMode::Queue) {
+      return response(
+        InputDeliveryStatus::NotSent,
+        "Native queue admission requires explicit Queue delivery",
+      );
+    }
     let pending_receipt = {
       let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
       match state
@@ -345,7 +389,9 @@ impl InputBroker {
         );
       }
       if !control
-        && (state.in_flight.contains(&request.session_key) || state.pending_controls.contains_key(&request.session_key))
+        && (state.pending_native_queues.contains(&request.session_key)
+          || state.pending_controls.contains_key(&request.session_key)
+          || (!native_queue && state.in_flight.contains(&request.session_key)))
       {
         return response(
           InputDeliveryStatus::NotSent,
@@ -366,6 +412,8 @@ impl InputBroker {
         Ok(ReceiptAdmission::New) => {
           if control {
             *state.pending_controls.entry(request.session_key.clone()).or_default() += 1;
+          } else if native_queue {
+            state.pending_native_queues.insert(request.session_key.clone());
           } else {
             state.in_flight.insert(request.session_key.clone());
           }
@@ -447,6 +495,8 @@ impl InputBroker {
             state.pending_controls.remove(&request.session_key);
           }
         }
+      } else if native_queue {
+        state.pending_native_queues.remove(&request.session_key);
       } else {
         state.in_flight.remove(&request.session_key);
       }
@@ -458,7 +508,7 @@ impl InputBroker {
       }
       result
     });
-    if matches!(submission, Submission::BeginMessage) {
+    if matches!(submission, Submission::BeginMessage | Submission::BeginNativeQueue) {
       // Dropping its handle detaches delivery. The task still settles the receipt.
       return pending_receipt;
     }

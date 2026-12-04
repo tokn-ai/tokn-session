@@ -150,6 +150,28 @@ impl InputBroker {
   {
     self.0.begin_custom(&target.identity(), request, delivery).await
   }
+  pub(crate) async fn submit_native_queue<F>(
+    &self,
+    target: &InputTarget,
+    request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self.0.submit_native_queue(&target.identity(), request, delivery).await
+  }
+  pub(crate) async fn begin_native_queue<F>(
+    &self,
+    target: &InputTarget,
+    request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self.0.begin_native_queue(&target.identity(), request, delivery).await
+  }
   pub(crate) async fn submit_control<F>(
     &self,
     target: &InputTarget,

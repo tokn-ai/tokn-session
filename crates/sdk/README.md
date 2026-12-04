@@ -112,6 +112,26 @@ UUID, bytes, MIME type, and name. Preserve the resulting prepared launch or
 message and its original request ID to inspect the prompt receipt after an
 interruption. Unused uploads expire or can be discarded with `upload.release()`.
 
+## Grok follow-ups
+
+On Grok Build 1.0.96, `session.input_status()` lists `Queue` for a supported
+attached session. Submit the follow-up while Grok is running a turn.
+
+```rust,ignore
+let follow_up = Message::new(Uuid::new_v4(), "Check the failing test next.")
+  .with_delivery(DeliveryMode::Queue);
+let receipt = session.send(&follow_up).await?;
+```
+
+An accepted receipt confirms that exact input. It can arrive before the
+previous prompt finishes. Use `session.control_status()` to monitor execution
+and `session.pending_interactions()` to read any approvals the follow-up needs.
+
+Queue uses Grok's native follow-up settings. Grok can combine consecutive
+queued inputs or apply them as guidance during active work. To start an idle
+session, send an ordinary prompt. Stop applies to the turn running when Grok
+handles the command.
+
 ## Human interactions
 
 Call `Session::pending_interactions` and present each `PendingRequest` to the

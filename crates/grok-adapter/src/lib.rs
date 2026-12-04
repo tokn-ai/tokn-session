@@ -3,6 +3,7 @@ mod grok;
 mod mcp;
 mod models;
 mod permissions;
+mod queue;
 mod session;
 mod subagents;
 mod transport;
@@ -51,14 +52,16 @@ impl Drop for Lease {
 }
 
 struct Prompt {
-  token: String,
-  admission: watch::Sender<Option<Result<Option<String>, InteractionError>>>,
+  delivery: DeliveryMode,
+  observed: bool,
+  admission: watch::Sender<Option<Result<InputDisposition, InteractionError>>>,
 }
 struct Session {
   state: SessionState,
   models: Vec<ModelChoice>,
   model_route: models::Route,
-  prompt: Option<Prompt>,
+  prompts: BTreeMap<String, Prompt>,
+  queue: Option<queue::NativeQueue>,
   initial_mcp: Option<mcp::McpBaseline>,
 }
 struct Inner {
@@ -128,10 +131,14 @@ impl GrokAdapter {
       if result.agent_info.is_none() {
         result.agent_info = grok::agent_info(metadata);
       }
-      Ok((result, value["_meta"]["grokShell"] == true))
+      let grok_shell = value["_meta"]["grokShell"] == true;
+      let native_queue = queue::supported(grok_shell, metadata.agent_version);
+      Ok((result, grok_shell, native_queue))
     });
-    let (initialization, grok_shell) = match initialization {
-      Ok((result, grok_shell)) if result.protocol_version == acp::PROTOCOL_VERSION => (result, grok_shell),
+    let (initialization, grok_shell, native_queue) = match initialization {
+      Ok((result, grok_shell, native_queue)) if result.protocol_version == acp::PROTOCOL_VERSION => {
+        (result, grok_shell, native_queue)
+      }
       Ok(_) => {
         inner.transport.close().await?;
         return Err(InteractionError::unsupported(
@@ -157,6 +164,9 @@ impl GrokAdapter {
         .with(Operation::ReplaceMcpServers)
         .with(Operation::ListSubagents)
         .with(Operation::CancelSubagent);
+    }
+    if native_queue {
+      capabilities = capabilities.with(Operation::Queue);
     }
     capabilities.image_input = initialization.agent_capabilities.prompt_capabilities.image;
     inner.descriptor.lock().unwrap().capabilities = capabilities;
@@ -298,17 +308,17 @@ impl Inner {
     let mut sessions = self.sessions.lock().unwrap();
     for session in sessions.values_mut() {
       session.state.status = ExecutionState::Stopped;
-      if let Some(prompt) = session.prompt.take() {
-        prompt.admission.send_replace(Some(Err(InteractionError::uncertain(
-          "Grok disconnected before prompt completion",
-        ))));
+      for prompt in std::mem::take(&mut session.prompts).into_values() {
+        prompt.admit(Err(InteractionError::uncertain(
+          "Grok disconnected before confirming the prompt",
+        )));
       }
     }
     drop(sessions);
     *self.permissions.lock().unwrap() = Default::default();
     self.publish(None, RuntimeEventKind::Disconnected { reason: reason.into() });
   }
-  async fn receive(&self, frame: Value) -> Result<(), InteractionError> {
+  async fn receive(&self, mut frame: Value) -> Result<(), InteractionError> {
     if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
       return Err(InteractionError::unavailable("Grok sent an invalid ACP envelope"));
     }
@@ -333,19 +343,32 @@ impl Inner {
           .await;
       }
     }
-    if frame.get("method").and_then(Value::as_str) != Some("session/update") {
+    let method = frame.get("method").and_then(Value::as_str);
+    if method == Some(grok_acp::QUEUE_CHANGED_METHOD) {
+      self.observe_queue(frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null))?;
       return Ok(());
     }
-    let update: acp::SessionUpdate = decode(frame.get("params").cloned().unwrap_or(Value::Null), false)?;
+    if method != Some("session/update") {
+      return Ok(());
+    }
+    let params = frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null);
+    let generation = params["_meta"]["promptId"].as_str().map(str::to_owned);
+    let update: acp::SessionUpdate = decode(params, false)?;
     self.observe_model_update(&update.session_id, &update.update)?;
     let token = self
       .sessions
       .lock()
       .unwrap()
       .get(&update.session_id)
-      .and_then(|session| session.prompt.as_ref().map(|prompt| prompt.token.clone()));
+      .and_then(|session| {
+        let active = session.active_managed_prompt()?;
+        if session.queue.is_some() && generation.as_deref() != Some(active) {
+          return None;
+        }
+        Some(active.to_owned())
+      });
     let kind = update.update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
-    if token.is_none() {
+    let Some(token) = token else {
       // An owned process may start autonomous work. Do not keep claiming idle.
       if matches!(
         kind,
@@ -353,7 +376,7 @@ impl Inner {
       ) {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(&update.session_id) {
-          if session.state.status == ExecutionState::Idle {
+          if session.queue.is_none() && session.state.status == ExecutionState::Idle {
             session.state.status = ExecutionState::Unknown;
           }
         }
@@ -361,8 +384,8 @@ impl Inner {
         self.publish_state(&update.session_id);
       }
       return Ok(());
-    }
-    self.observe_permission_update(&update.session_id, &update.update);
+    };
+    self.observe_permission_update(&update.session_id, &token, &update.update);
     // Host-only live data includes a generation fence; public consumers must project safe fields.
     self.publish(
       Some(update.session_id),

@@ -5,6 +5,7 @@ use crate::model::{
   SubmitSessionInputResponse,
 };
 use tokn_interaction_core::admission::{SessionInputReceiptLookup, input_fingerprint};
+use tokn_interaction_core::{DeliveryMode, Operation};
 
 enum InputReply {
   Delivery,
@@ -99,20 +100,31 @@ impl ViewerService {
         && self.sessions.transport(&target).await? == crate::session_supervisor::SessionTransport::Rpc
         && self.sessions.runtimes.binding(&target.session_key).is_none());
     let mut response = input_status_response(self.sessions.input_status(&target).await, resume_required, true);
-    if response.available && target.input.provider == ViewerProvider::ZCode {
-      use tokn_interaction_core::{DeliveryMode, Operation};
-      let mut modes = Vec::new();
-      if let Some(binding) = self.sessions.runtimes.binding(&target.session_key) {
-        for (operation, delivery) in [
-          (Operation::Guide, DeliveryMode::Guide),
-          (Operation::Queue, DeliveryMode::Queue),
-        ] {
-          if binding.capabilities.supports(operation) {
-            modes.push(delivery);
+    if response.available {
+      match target.input.provider {
+        ViewerProvider::ZCode => {
+          let mut modes = Vec::new();
+          if let Some(binding) = self.sessions.runtimes.binding(&target.session_key) {
+            for (operation, delivery) in [
+              (Operation::Guide, DeliveryMode::Guide),
+              (Operation::Queue, DeliveryMode::Queue),
+            ] {
+              if binding.capabilities.supports(operation) {
+                modes.push(delivery);
+              }
+            }
           }
+          response.delivery_modes = Some(modes);
         }
+        ViewerProvider::Grok => {
+          response.delivery_modes = Some(if self.sessions.grok_queue_binding(&target).is_ok() {
+            vec![DeliveryMode::Queue]
+          } else {
+            Vec::new()
+          });
+        }
+        _ => {}
       }
-      response.delivery_modes = Some(modes);
     }
     Ok(response)
   }
@@ -175,6 +187,21 @@ impl ViewerService {
     if let Some(receipt) = self.input_broker.receipt(&target.input, &request) {
       return Ok(receipt);
     }
+    let grok_queue = if target.input.provider == ViewerProvider::Grok && request.delivery == Some(DeliveryMode::Queue) {
+      match self.sessions.grok_queue_binding(&target) {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+          return Ok(SubmitSessionInputResponse {
+            model_result: None,
+            request_id: request.request_id,
+            status: InputDeliveryStatus::NotSent,
+            message: error.message,
+          });
+        }
+      }
+    } else {
+      None
+    };
     let images = match self
       .resolve_message_images(&target.session_key, &request.image_ids, target.input.provider)
       .await
@@ -197,14 +224,32 @@ impl ViewerService {
     };
     let sessions = self.sessions.clone();
     let delivery_request = request.clone();
+    let native_queue = grok_queue.is_some();
     let delivery = async move {
-      sessions
-        .submit(target, delivery_request, images, expected_transport)
-        .await
+      match grok_queue {
+        Some(binding) => sessions.submit_grok_queue(binding, delivery_request, images).await,
+        None => {
+          sessions
+            .submit(target, delivery_request, images, expected_transport)
+            .await
+        }
+      }
     };
-    Ok(match reply {
-      InputReply::Delivery => self.input_broker.submit_custom(&broker_target, request, delivery).await,
-      InputReply::Reservation => self.input_broker.begin_custom(&broker_target, request, delivery).await,
+    Ok(match (reply, native_queue) {
+      (InputReply::Delivery, true) => {
+        self
+          .input_broker
+          .submit_native_queue(&broker_target, request, delivery)
+          .await
+      }
+      (InputReply::Reservation, true) => {
+        self
+          .input_broker
+          .begin_native_queue(&broker_target, request, delivery)
+          .await
+      }
+      (InputReply::Delivery, false) => self.input_broker.submit_custom(&broker_target, request, delivery).await,
+      (InputReply::Reservation, false) => self.input_broker.begin_custom(&broker_target, request, delivery).await,
     })
   }
 

@@ -192,7 +192,9 @@ pub enum DeliveryMode {
   StartOrSteer,
   /// Advisory current-turn guidance; native admission may start idle or queue a follow-up.
   Guide,
-  /// Native follow-up delivery; execution may begin immediately if already idle.
+  /// Admit input to the provider's native follow-up handling. Execution may
+  /// begin immediately when idle. Grok settings can combine queued prompts or
+  /// promote them into an active turn.
   Queue,
 }
 

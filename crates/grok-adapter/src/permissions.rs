@@ -3,16 +3,19 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
 
 const MAX_PENDING: usize = 64;
+const MAX_TOOL_GENERATIONS: usize = 1024;
 const MAX_RETIRED: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Permissions {
   records: BTreeMap<String, Record>,
+  tool_generations: BTreeMap<(String, String), String>,
   retired: BTreeSet<String>,
   retirement_order: VecDeque<String>,
 }
 struct Record {
   session: String,
+  generation: String,
   tool: String,
   envelope: Value,
   fingerprint: String,
@@ -34,10 +37,10 @@ impl Permissions {
     }
   }
 }
-fn business_id(session: &str, tool: &str) -> String {
+fn business_id(session: &str, generation: &str, tool: &str) -> String {
   format!(
     "grok-permission-{:x}",
-    Sha256::digest(format!("{session}\0{tool}").as_bytes())
+    Sha256::digest(format!("{session}\0{generation}\0{tool}").as_bytes())
   )
 }
 
@@ -65,15 +68,10 @@ impl Inner {
       Ok(request) => request,
       Err(_) => return self.transport.send(cancelled, false).await,
     };
-    let active = self
-      .sessions
-      .lock()
-      .unwrap()
-      .get(&request.session_id)
-      .is_some_and(|session| session.prompt.is_some() && session.state.status == ExecutionState::Running);
-    let valid = active
-      && !request.tool_call.tool_call_id.is_empty()
-      && request.tool_call.tool_call_id.len() <= 1024
+    let Some((generation, require_correlation)) = self.permission_generation(&request.session_id) else {
+      return self.transport.send(cancelled, false).await;
+    };
+    let valid = validate_id(&request.tool_call.tool_call_id).is_ok()
       && request.options.len() <= 16
       && serde_json::to_vec(&params).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
       && request
@@ -113,7 +111,7 @@ impl Inner {
     if allow.is_none() && deny.is_none() {
       return self.transport.send(cancelled, false).await;
     }
-    let key = business_id(&request.session_id, &request.tool_call.tool_call_id);
+    let key = business_id(&request.session_id, &generation, &request.tool_call.tool_call_id);
     let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&params).unwrap()));
     let title = bounded(
       request.tool_call.title.as_deref().unwrap_or("Grok tool permission"),
@@ -142,7 +140,10 @@ impl Inner {
     };
     let outcome = {
       let mut permissions = self.permissions.lock().unwrap();
-      if permissions.retired.contains(&key) {
+      let tool_key = (request.session_id.clone(), request.tool_call.tool_call_id.clone());
+      if permissions.retired.contains(&key)
+        || (require_correlation && permissions.tool_generations.get(&tool_key) != Some(&generation))
+      {
         0
       } else if let Some(record) = permissions.records.get_mut(&key) {
         if record.fingerprint == fingerprint && record.envelope == envelope {
@@ -157,6 +158,7 @@ impl Inner {
           key,
           Record {
             session: request.session_id.clone(),
+            generation,
             tool: request.tool_call.tool_call_id,
             envelope,
             fingerprint,
@@ -180,13 +182,16 @@ impl Inner {
   }
 
   pub(super) fn pending_permissions(&self, session: &str) -> Vec<PendingInteraction> {
+    let Some((generation, _)) = self.permission_generation(session) else {
+      return Vec::new();
+    };
     self
       .permissions
       .lock()
       .unwrap()
       .records
       .values()
-      .filter(|record| record.session == session)
+      .filter(|record| record.session == session && record.generation == generation)
       .map(|record| {
         let mut public = record.public.clone();
         public.native["response_pending"] = json!(record.dispatched);
@@ -200,13 +205,17 @@ impl Inner {
     id: &str,
     response: InteractionResponse,
   ) -> Result<Reply, InteractionError> {
+    let generation = self
+      .permission_generation(session)
+      .map(|(generation, _)| generation)
+      .ok_or_else(stale_permission)?;
     let frame = {
       let mut permissions = self.permissions.lock().unwrap();
       let record = permissions
         .records
         .get_mut(id)
-        .filter(|record| record.session == session)
-        .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "Grok permission is no longer pending"))?;
+        .filter(|record| record.session == session && record.generation == generation)
+        .ok_or_else(stale_permission)?;
       if record.dispatched {
         return Err(InteractionError::new(
           ErrorKind::Conflict,
@@ -249,22 +258,50 @@ impl Inner {
     // A pipe write is not native resolution. Retain disabled pending until a tool/turn terminal event.
     Ok(Reply::Acknowledged)
   }
-  pub(super) fn observe_permission_update(&self, session: &str, update: &Value) {
+  fn permission_generation(&self, session: &str) -> Option<(String, bool)> {
+    let sessions = self.sessions.lock().unwrap();
+    let session = sessions.get(session)?;
+    if session.state.status != ExecutionState::Running {
+      return None;
+    }
+    Some((session.active_managed_prompt()?.to_owned(), session.queue.is_some()))
+  }
+
+  pub(super) fn observe_permission_update(&self, session: &str, generation: &str, update: &Value) {
+    let Some(tool) = update
+      .get("toolCallId")
+      .and_then(Value::as_str)
+      .filter(|id| validate_id(id).is_ok())
+    else {
+      return;
+    };
     if matches!(
       update.get("status").and_then(Value::as_str),
       Some("completed" | "failed" | "cancelled")
     ) {
-      if let Some(tool) = update.get("toolCallId").and_then(Value::as_str) {
-        self.retire_permissions(session, Some(tool));
+      self.retire_permissions(session, generation, Some(tool));
+    } else if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+      // The verified native tool update supplies the generation missing
+      // from the reverse ACP permission request.
+      let mut permissions = self.permissions.lock().unwrap();
+      if permissions.tool_generations.len() < MAX_TOOL_GENERATIONS {
+        permissions
+          .tool_generations
+          .insert((session.into(), tool.into()), generation.into());
       }
     }
   }
-  pub(super) fn retire_permissions(&self, session: &str, tool: Option<&str>) {
+  pub(super) fn retire_permissions(&self, session: &str, generation: &str, tool: Option<&str>) {
     let mut permissions = self.permissions.lock().unwrap();
+    permissions.tool_generations.retain(|(owner, tool_id), observed| {
+      owner != session || observed != generation || tool.is_some_and(|tool| tool_id != tool)
+    });
     let ids: Vec<_> = permissions
       .records
       .iter()
-      .filter(|(_, record)| record.session == session && tool.is_none_or(|tool| record.tool == tool))
+      .filter(|(_, record)| {
+        record.session == session && record.generation == generation && tool.is_none_or(|tool| record.tool == tool)
+      })
       .map(|(id, _)| id.clone())
       .collect();
     for id in &ids {
@@ -278,13 +315,13 @@ impl Inner {
       );
     }
   }
-  pub(super) async fn cancel_permissions(&self, session: &str) -> Result<(), InteractionError> {
+  pub(super) async fn cancel_permissions(&self, session: &str, generation: &str) -> Result<(), InteractionError> {
     let frames: Vec<_> = {
       let mut permissions = self.permissions.lock().unwrap();
       permissions
         .records
         .values_mut()
-        .filter(|record| record.session == session && !record.dispatched)
+        .filter(|record| record.session == session && record.generation == generation && !record.dispatched)
         .map(|record| {
           record.dispatched = true;
           json!({"jsonrpc":"2.0","id":record.envelope,"result":{"outcome":{"outcome":"cancelled"}}})
@@ -294,9 +331,15 @@ impl Inner {
     for frame in frames {
       self.transport.send(frame, true).await?;
     }
-    self.retire_permissions(session, None);
+    self.retire_permissions(session, generation, None);
     Ok(())
   }
+}
+fn stale_permission() -> InteractionError {
+  InteractionError::new(
+    ErrorKind::StaleTarget,
+    "Grok permission is no longer pending for this turn",
+  )
 }
 fn bounded(value: &str, maximum: usize) -> String {
   let mut end = value.len().min(maximum);

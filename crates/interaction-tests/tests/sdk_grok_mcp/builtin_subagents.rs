@@ -1,4 +1,4 @@
-use super::{configure_model, is_title_request, wait_for_ready_session};
+use super::{configure_model, is_title_request, wait_for_input_admission, wait_for_ready_session};
 use serde_json::{Value, json};
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -63,7 +63,7 @@ async fn sdk_preserves_grok_builtin_subagent_tools() -> TestResult {
       assert_eq!(retry.status, InputDeliveryStatus::Pending, "{profile} {name}");
       wait_for_spawn_attention(&mut events, &session_key).await?;
       let request = wait_for_child(&session, &model, profile, builtin).await?;
-      wait_for_parent_admission(&session, &message).await?;
+      wait_for_input_admission(&session, &message).await?;
       assert_eq!(
         model
           .requests()
@@ -144,21 +144,6 @@ async fn wait_for_spawn_attention(events: &mut Events, session_key: &str) -> Tes
   })
   .await
   .map_err(|_| "Grok did not publish the keyed permission event")?
-}
-
-async fn wait_for_parent_admission(session: &Session, message: &Message) -> TestResult {
-  tokio::time::timeout(Duration::from_secs(25), async {
-    loop {
-      let receipt = session.input_receipt(message).await?;
-      match receipt.status {
-        InputDeliveryStatus::Accepted => return Ok(()),
-        InputDeliveryStatus::Pending => tokio::time::sleep(Duration::from_millis(80)).await,
-        status => return Err(format!("Grok fixture parent input {status:?}: {}", receipt.message).into()),
-      }
-    }
-  })
-  .await
-  .map_err(|_| "Grok did not confirm the parent input after permission approval")?
 }
 
 async fn wait_for_child(

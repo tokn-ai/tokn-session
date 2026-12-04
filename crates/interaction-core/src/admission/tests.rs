@@ -298,6 +298,147 @@ async fn begin_returns_the_pending_receipt_and_controls_can_complete_the_deliver
 }
 
 #[tokio::test]
+async fn native_queue_admission_releases_each_pending_input_independently() {
+  use std::time::Duration;
+  use tokio::sync::oneshot;
+
+  let broker = InputBroker::default();
+  let prompt = request("active");
+  let target = &prompt.session_key;
+  let queue = |text| SubmitSessionInputRequest {
+    delivery: Some(crate::DeliveryMode::Queue),
+    ..request(text)
+  };
+  let wait_until_accepted = |message: SubmitSessionInputRequest| {
+    let broker = broker.clone();
+    async move {
+      tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+          let receipt = broker.retained_message_receipt(&message.session_key, &message).unwrap();
+          if receipt.status != InputDeliveryStatus::Pending {
+            assert_eq!(receipt.status, InputDeliveryStatus::Accepted);
+            return receipt;
+          }
+          tokio::task::yield_now().await;
+        }
+      })
+      .await
+      .unwrap()
+    }
+  };
+
+  let (finish_prompt, prompt_result) = oneshot::channel();
+  assert_eq!(
+    broker
+      .begin_custom(target, prompt.clone(), async move {
+        prompt_result.await.unwrap();
+        Ok(Admission::Accepted)
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .begin_custom(target, queue("ordinary path"), async {
+        panic!("host verification is required")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  assert_eq!(
+    broker
+      .begin_native_queue(target, request("ordinary prompt"), async {
+        panic!("Queue delivery must be explicit")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+
+  let first = queue("first follow-up");
+  let (finish_first, queue_result) = oneshot::channel();
+  let pending = broker
+    .begin_native_queue(target, first.clone(), async move {
+      queue_result.await.unwrap();
+      Ok(Admission::Queued)
+    })
+    .await;
+  assert_eq!(pending.request_id, first.request_id);
+  assert_eq!(pending.status, InputDeliveryStatus::Pending);
+  assert_eq!(
+    broker
+      .submit_native_queue(target, first.clone(), async {
+        panic!("a pending queue input must not replay")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .begin_native_queue(target, queue("another while awaiting confirmation"), async {
+        panic!("only one native queue submission may await confirmation")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  assert_eq!(
+    broker
+      .submit_control(target, request("respond"), async { Ok(Admission::Accepted) })
+      .await
+      .status,
+    InputDeliveryStatus::Accepted
+  );
+
+  finish_first.send(()).unwrap();
+  let queued = wait_until_accepted(first.clone()).await;
+  assert!(queued.message.contains("queued"));
+  assert_eq!(
+    broker
+      .begin_native_queue(target, first, async {
+        panic!("an accepted queue input must not replay")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Accepted
+  );
+  assert!(broker.begin_transition(target).is_err());
+  let second = queue("second follow-up");
+  let (finish_second, queue_result) = oneshot::channel();
+  assert_eq!(
+    broker
+      .begin_native_queue(target, second.clone(), async move {
+        queue_result.await.unwrap();
+        Ok(Admission::Queued)
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  finish_prompt.send(()).unwrap();
+  wait_until_accepted(prompt.clone()).await;
+  assert!(broker.has_unresolved(target));
+  assert!(broker.begin_transition(target).is_err());
+  assert_eq!(
+    broker
+      .begin_custom(target, request("another prompt"), async {
+        panic!("queue admission is still pending")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+
+  finish_second.send(()).unwrap();
+  wait_until_accepted(second).await;
+  assert!(!broker.has_unresolved(target));
+  assert!(broker.begin_transition(target).is_ok());
+}
+
+#[tokio::test]
 async fn uncertain_failures_and_panics_are_cached_without_retry() {
   let broker = InputBroker::default();
   let request = request("hello");

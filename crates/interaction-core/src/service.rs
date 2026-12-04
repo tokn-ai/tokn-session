@@ -118,6 +118,7 @@ impl Drop for RuntimeEntry {
 struct Admission {
   receipts: ReceiptLedger<Outcome>,
   messages: HashSet<String>,
+  native_queues: HashSet<String>,
 }
 struct Inner {
   stopping: AtomicBool,
@@ -140,6 +141,7 @@ impl Default for InteractionService {
       admission: Mutex::new(Admission {
         receipts: ReceiptLedger::new(1024),
         messages: HashSet::new(),
+        native_queues: HashSet::new(),
       }),
       events: broadcast::channel(256).0,
       shutdown: Mutex::new(None),
@@ -390,6 +392,15 @@ impl InteractionService {
       request.command,
       Command::Message { .. } | Command::EditLastMessage { .. }
     );
+    // Queue support alone does not establish concurrent native admission.
+    let native_queue = descriptor.provider == Provider::Grok
+      && matches!(
+        request.command,
+        Command::Message {
+          delivery: DeliveryMode::Queue,
+          ..
+        }
+      );
     {
       let mut admission = self.0.admission.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(response) = admission
@@ -409,7 +420,8 @@ impl InteractionService {
           "Runtime recovery exceeded its session bound; detach and attach again before writing",
         ));
       }
-      if message && admission.messages.contains(&scope) {
+      if message && (admission.native_queues.contains(&scope) || (!native_queue && admission.messages.contains(&scope)))
+      {
         return Err(InteractionError::new(
           ErrorKind::Conflict,
           "A message or edit is already awaiting native admission",
@@ -459,7 +471,9 @@ impl InteractionService {
         }
         cache.claims.insert(key, request.request_id.clone());
       }
-      if message {
+      if native_queue {
+        admission.native_queues.insert(scope.clone());
+      } else if message {
         admission.messages.insert(scope.clone());
       }
     }
@@ -498,7 +512,9 @@ impl InteractionService {
         _ => {}
       }
       let mut admission = service.0.admission.lock().unwrap_or_else(|error| error.into_inner());
-      if message {
+      if native_queue {
+        admission.native_queues.remove(&scope);
+      } else if message {
         admission.messages.remove(&scope);
       }
       if result.as_ref().is_err_and(|error| error.kind == ErrorKind::Uncertain) {
