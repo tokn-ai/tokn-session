@@ -16,7 +16,10 @@ use uuid::Uuid;
 
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"TKIR");
 const SCHEMA_VERSION: u32 = 1;
-const LOCK_WAIT: Duration = Duration::from_millis(250);
+// A first writer may hold the sidecar across database initialization and
+// several durable writes, including full disk flushes on macOS.
+const SIDECAR_LOCK_WAIT: Duration = Duration::from_secs(2);
+const SQLITE_BUSY_WAIT: Duration = Duration::from_millis(250);
 const SCHEMA: &str = "CREATE TABLE input_receipts (
   request_id BLOB PRIMARY KEY CHECK(length(request_id) = 16),
   scope BLOB NOT NULL CHECK(length(scope) = 32),
@@ -356,7 +359,7 @@ impl Drop for JournalLock {
 }
 
 fn lock_database(path: &Path) -> Result<JournalLock, JournalError> {
-  let deadline = Instant::now() + LOCK_WAIT;
+  let deadline = Instant::now() + SIDECAR_LOCK_WAIT;
   loop {
     match tokn_session_storage::try_acquire_private_lock(path).map_err(|_| JournalError::Unavailable)? {
       Some(file) => {
@@ -402,7 +405,7 @@ fn open_sqlite(path: &Path) -> Result<Connection, JournalError> {
     path,
     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX,
   )?;
-  connection.busy_timeout(LOCK_WAIT)?;
+  connection.busy_timeout(SQLITE_BUSY_WAIT)?;
   connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, 8192)?;
   connection.pragma_update(None, "trusted_schema", false)?;
   connection.pragma_update(None, "synchronous", "FULL")?;

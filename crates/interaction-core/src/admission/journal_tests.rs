@@ -76,12 +76,14 @@ fn concurrent_reservations_return_one_new_and_one_unknown() {
     let barrier = barrier.clone();
     std::thread::spawn(move || {
       barrier.wait();
-      store.reserve(&id, SCOPE, &FINGERPRINT).unwrap()
+      store.reserve(&id, SCOPE, &FINGERPRINT)
     })
   };
   let first = submit();
   let second = submit();
-  let results = [first.join().unwrap(), second.join().unwrap()];
+  let first = first.join();
+  let second = second.join();
+  let results = [first.unwrap().unwrap(), second.unwrap().unwrap()];
   assert_eq!(
     results
       .iter()
@@ -95,6 +97,24 @@ fn concurrent_reservations_return_one_new_and_one_unknown() {
       .any(|receipt| matches!(receipt, ReceiptAdmission::Replay(previous)
     if previous.status == InputDeliveryStatus::Unknown))
   );
+}
+
+#[test]
+fn a_reservation_waits_for_a_held_sidecar_past_the_sqlite_busy_timeout() {
+  let home = tempfile::tempdir().unwrap();
+  let store = journal(home.path());
+  let path = store.path.parent().unwrap().join(".receipt-journal.lock");
+  let holder = lock_database(&path).unwrap();
+  let (contended, wait_for_contention) = std::sync::mpsc::channel();
+  let writer = std::thread::spawn(move || {
+    assert!(tokn_session_storage::try_acquire_private_lock(&path).unwrap().is_none());
+    contended.send(()).unwrap();
+    store.reserve(&Uuid::new_v4().to_string(), SCOPE, &FINGERPRINT)
+  });
+  wait_for_contention.recv().unwrap();
+  std::thread::sleep(SQLITE_BUSY_WAIT + Duration::from_millis(100));
+  drop(holder);
+  assert!(matches!(writer.join().unwrap().unwrap(), ReceiptAdmission::New));
 }
 
 #[test]
