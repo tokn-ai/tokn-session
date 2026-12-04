@@ -52,7 +52,7 @@ run_direct_dispatch() {
   local watch_log="$evidence_dir/direct-watch.jsonl" launch="$evidence_dir/direct-launch.json"
   local local_watch="$evidence_dir/direct-private-watch.jsonl"
   local base new_base tree request revision fingerprint job_id watch_pid local_watch_pid send_pid checkpoint
-  local receipt verified_receipt native session_key daemon_request turns history private_value shared_state
+  local receipt verified_receipt replayed_worker native session_key daemon_request turns history private_value shared_state
   local follow_up_request= send_status=0
   local -a provider_private_values=("$checkout" "$first_reply" "$follow_up" "$follow_reply" "$cancel" "$cancelled_reply")
   local -a dispatch=(dispatch "$task" --source "$provider" --cwd "$checkout" --base dev)
@@ -152,8 +152,12 @@ run_direct_dispatch() {
   project "$owner" "${confirmed[@]}" >"$evidence_dir/direct-replay.json"
   jq -e --arg job "$job_id" --arg base "$base" '.id == $job and .target.head == $base' \
     "$evidence_dir/direct-replay.json" >/dev/null
-  test "$(project "$owner" job "$job_id" --local | jq -e '.receipt | {session_id, session_key, request_id}')" = "$receipt"
+  replayed_worker=$(project "$owner" job "$job_id" --local)
+  test "$(jq -e '.receipt | {session_id, session_key, request_id}' <<<"$replayed_worker")" = "$receipt"
   test "$(provider_turn_count)" -eq "$turns"
+  if [[ $provider == opencode ]]; then
+    opencode_prove_worker_creation "$job_id" "$replayed_worker" "$first" "$first_reply"
+  fi
   direct_reject direct-handoff-private-worker 'not available|not authorized|forbidden' \
     project "$reviewer" job "$job_id" --local
   private_watch_denied direct-handoff-private-watch 'not available|not authorized|forbidden' \

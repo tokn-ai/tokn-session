@@ -203,6 +203,10 @@ cleanup() {
     collect_log "$owner" /tmp/model.log model.log
     if [[ $provider == opencode && -n $owner ]] && declare -F opencode_model_audit >/dev/null; then
       opencode_model_audit >"$evidence_dir/opencode-model-at-failure.json"
+      opencode_creation_diagnostics
+      if [[ -s "$evidence_dir/opencode-creation-proof.json" ]]; then
+        printf '%s\n' 'Original OpenCode worker creation and exact replay passed before the later failure.' >&2
+      fi
     fi
     collect_log "$owner" /tmp/synthetic-project-server.log project.log
     collect_log "$owner" /tmp/swarm-forge.log forge.log

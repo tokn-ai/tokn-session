@@ -2,6 +2,8 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::oneshot;
 
+const BASELINE_ADVANCED_MESSAGE: &str = "Live state advanced during the query; refresh its baseline";
+
 fn test_model() -> ModelIdentity {
   ModelIdentity {
     model_provider: Some("provider".into()),
@@ -463,6 +465,7 @@ impl RuntimeHost for FakeHost {
         baseline_wait: Mutex::new(None),
         resumes: AtomicUsize::new(0),
         sends: AtomicUsize::new(0),
+        sent_messages: Mutex::new(Vec::new()),
         closes: AtomicUsize::new(0),
       });
       *self.shared.adapter.lock().unwrap() = Some(adapter.clone());
@@ -524,6 +527,7 @@ struct FakeAdapter {
   baseline_wait: Mutex<Option<(Operation, oneshot::Receiver<()>)>>,
   resumes: AtomicUsize,
   sends: AtomicUsize,
+  sent_messages: Mutex<Vec<InteractionRequest>>,
   closes: AtomicUsize,
 }
 
@@ -552,7 +556,10 @@ impl InteractionAdapter for FakeAdapter {
         }
       }
       if matches!(request.command, Command::State) && self.unavailable_state.load(Ordering::SeqCst) {
-        return Err(InteractionError::unavailable("Native state recovery failed"));
+        return Err(InteractionError::unavailable(BASELINE_ADVANCED_MESSAGE));
+      }
+      if matches!(request.command, Command::Message { .. }) {
+        self.sent_messages.lock().unwrap().push(request.clone());
       }
       Ok(match request.command {
         Command::Metadata => Reply::Metadata(Metadata::default()),
@@ -639,6 +646,279 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
   })
   .await
   .unwrap();
+}
+
+async fn create_baseline_fixture(runtime: &RuntimeCoordinator<FakeHost>, native_id: &str) -> CreatedNativeSession {
+  runtime
+    .create_native(
+      Provider::Codex,
+      std::env::temp_dir(),
+      None,
+      Some(native_id.into()),
+      None,
+    )
+    .await
+    .unwrap()
+}
+
+fn hold_baseline_read(adapter: &FakeAdapter, operation: Operation) -> oneshot::Sender<()> {
+  let (release, wait) = oneshot::channel();
+  assert!(
+    adapter
+      .baseline_wait
+      .lock()
+      .unwrap()
+      .replace((operation, wait))
+      .is_none()
+  );
+  release
+}
+
+async fn observe_baseline_race(
+  runtime: &RuntimeCoordinator<FakeHost>,
+  adapter: &FakeAdapter,
+  target: &SessionTarget,
+  operation: Operation,
+  read_count: usize,
+  sequence: u64,
+) {
+  wait_until(|| {
+    adapter
+      .baseline_reads
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|request| request.command.operation() == operation)
+      .count()
+      >= read_count
+  })
+  .await;
+  publish_created_state(runtime, adapter, target, sequence).await;
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+}
+
+async fn publish_created_state(
+  runtime: &RuntimeCoordinator<FakeHost>,
+  adapter: &FakeAdapter,
+  target: &SessionTarget,
+  sequence: u64,
+) {
+  adapter
+    .events
+    .send(RuntimeEvent {
+      runtime_id: target.runtime_id.clone(),
+      instance_id: target.instance_id.clone(),
+      session_id: target.session_id.clone(),
+      sequence,
+      kind: RuntimeEventKind::State(SessionState {
+        session_id: target.session_id.clone(),
+        status: ExecutionState::Idle,
+        model: None,
+        pending_inputs: Some(0),
+        revision: None,
+      }),
+    })
+    .unwrap();
+  wait_until(|| {
+    runtime
+      .0
+      .interactions
+      .snapshot(&target.runtime_id)
+      .is_some_and(|snapshot| snapshot.connected && snapshot.last_sequence == Some(sequence))
+  })
+  .await;
+}
+
+fn created_first_message() -> Command {
+  Command::Message {
+    input: MessageInput {
+      text: "first prompt for this created session".into(),
+      ..Default::default()
+    },
+    delivery: DeliveryMode::StartOrSteer,
+  }
+}
+
+#[tokio::test]
+async fn created_session_recovers_both_racing_baselines_and_sends_first_input_once() {
+  let (runtime, shared) = fixture();
+  let created = create_baseline_fixture(&runtime, "created-race").await;
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let release_state = hold_baseline_read(&adapter, Operation::State);
+  let request_id = uuid::Uuid::new_v4().to_string();
+  let execute = tokio::spawn({
+    let (runtime, created, request_id) = (runtime.clone(), created.clone(), request_id.clone());
+    async move {
+      runtime
+        .execute_created(&created, request_id, created_first_message())
+        .await
+    }
+  });
+
+  observe_baseline_race(&runtime, &adapter, &created.target, Operation::State, 1, 1).await;
+  let release_pending = hold_baseline_read(&adapter, Operation::PendingInteractions);
+  release_state.send(()).unwrap();
+  observe_baseline_race(
+    &runtime,
+    &adapter,
+    &created.target,
+    Operation::PendingInteractions,
+    1,
+    2,
+  )
+  .await;
+  release_pending.send(()).unwrap();
+  assert!(matches!(execute.await.unwrap().unwrap(), Reply::Admission(_)));
+
+  let reads = adapter.baseline_reads.lock().unwrap().clone();
+  assert_eq!(reads.len(), 4);
+  for operation in [Operation::State, Operation::PendingInteractions] {
+    let matching: Vec<_> = reads
+      .iter()
+      .filter(|request| request.command.operation() == operation)
+      .collect();
+    assert_eq!(matching.len(), 2);
+    assert!(
+      matching
+        .iter()
+        .all(|request| request.target == created.target && request.request_id != request_id)
+    );
+  }
+  let sent = adapter.sent_messages.lock().unwrap().clone();
+  assert_eq!(sent.len(), 1);
+  assert_eq!(sent[0].request_id, request_id);
+  assert_eq!(sent[0].target, created.target);
+  assert!(matches!(
+    &sent[0].command,
+    Command::Message { input, delivery: DeliveryMode::StartOrSteer } if input.text == "first prompt for this created session"
+  ));
+  assert!(
+    !runtime
+      .0
+      .interactions
+      .snapshot(&created.target.runtime_id)
+      .unwrap()
+      .recovery_required
+  );
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 1);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn created_session_baseline_churn_exhausts_its_retry_budget_without_sending() {
+  let (runtime, shared) = fixture();
+  let created = create_baseline_fixture(&runtime, "created-churn").await;
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let mut release = hold_baseline_read(&adapter, Operation::State);
+  let execute = tokio::spawn({
+    let (runtime, created) = (runtime.clone(), created.clone());
+    async move {
+      runtime
+        .execute_created(&created, uuid::Uuid::new_v4().to_string(), created_first_message())
+        .await
+    }
+  });
+
+  for sequence in 1..3 {
+    observe_baseline_race(
+      &runtime,
+      &adapter,
+      &created.target,
+      Operation::State,
+      sequence as usize,
+      sequence,
+    )
+    .await;
+    let next = hold_baseline_read(&adapter, Operation::State);
+    release.send(()).unwrap();
+    release = next;
+  }
+  observe_baseline_race(&runtime, &adapter, &created.target, Operation::State, 3, 3).await;
+  release.send(()).unwrap();
+  let exhausted = execute.await.unwrap().unwrap_err();
+  assert_eq!(exhausted.kind, ErrorKind::Unavailable);
+  assert_eq!(exhausted.message, BASELINE_ADVANCED_MESSAGE);
+  let reads = adapter.baseline_reads.lock().unwrap().clone();
+  assert_eq!(reads.len(), 3);
+  assert!(
+    reads
+      .iter()
+      .all(|request| request.command.operation() == Operation::State && request.target == created.target)
+  );
+  assert!(adapter.sent_messages.lock().unwrap().is_empty());
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn created_session_cannot_retry_a_baseline_on_a_replacement_runtime() {
+  let (runtime, shared) = fixture();
+  let created = create_baseline_fixture(&runtime, "created-replaced").await;
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let release = hold_baseline_read(&adapter, Operation::State);
+  let execute = tokio::spawn({
+    let (runtime, created) = (runtime.clone(), created.clone());
+    async move {
+      runtime
+        .execute_created(&created, uuid::Uuid::new_v4().to_string(), created_first_message())
+        .await
+    }
+  });
+
+  observe_baseline_race(&runtime, &adapter, &created.target, Operation::State, 1, 1).await;
+  tokio::time::timeout(
+    std::time::Duration::from_secs(2),
+    runtime.close(CloseRuntimeRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      runtime_id: created.target.runtime_id.clone(),
+      expected_instance_id: created.target.instance_id.clone(),
+    }),
+  )
+  .await
+  .unwrap()
+  .unwrap();
+  let replacement = create_baseline_fixture(&runtime, &created.native.native_id).await;
+  let replacement_adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  assert_eq!(replacement.target.runtime_id, created.target.runtime_id);
+  assert_eq!(replacement.target.session_id, created.target.session_id);
+  assert_ne!(replacement.target.instance_id, created.target.instance_id);
+  release.send(()).unwrap();
+
+  assert_eq!(execute.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 1);
+  assert!(replacement_adapter.baseline_reads.lock().unwrap().is_empty());
+  for instance in [&adapter, &replacement_adapter] {
+    assert_eq!(instance.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(instance.resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(instance.sends.load(Ordering::SeqCst), 0);
+  }
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 2);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn created_session_does_not_retry_a_failed_native_baseline_read() {
+  let (runtime, shared) = fixture();
+  let created = create_baseline_fixture(&runtime, "created-unavailable").await;
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  publish_created_state(&runtime, &adapter, &created.target, 1).await;
+  adapter.unavailable_state.store(true, Ordering::SeqCst);
+  let error = runtime
+    .execute_created(&created, uuid::Uuid::new_v4().to_string(), created_first_message())
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unavailable);
+  assert_eq!(error.message, BASELINE_ADVANCED_MESSAGE);
+  assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 1);
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
 }
 
 #[tokio::test]
