@@ -127,6 +127,7 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     };
   }
   Some(match command {
+    "list_session_interactions" => call!(list_local_session_interactions),
     "get_session_creation_options" => call!(get_session_creation_options),
     "submit_bound_input" => call!(submit_bound_input),
     "get_session_input_receipt" => state

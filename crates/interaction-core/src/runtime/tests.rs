@@ -909,6 +909,7 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
     runtime.native_bindings(Provider::Codex, "native-id").unwrap()[0].target,
     binding.target
   );
+  assert!(runtime.native_recovery(Provider::Codex, "native-id").is_none());
   adapter
     .events
     .send(RuntimeEvent {
@@ -924,6 +925,19 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
   wait_until(|| runtime.inventory().runtimes[0].status == "disconnected").await;
   assert!(runtime.binding("opaque-key").is_none());
   assert!(runtime.native_bindings(Provider::Codex, "native-id").is_err());
+  let instance = &runtime.inventory().runtimes[0];
+  assert_eq!(
+    runtime.native_recovery(Provider::Codex, "native-id"),
+    Some(RuntimeRecovery {
+      instance_id: binding.target.instance_id.clone(),
+      profile_revision: instance.profile_revision,
+      ownership: instance.ownership,
+      reason: RuntimeRecoveryReason::Disconnected,
+      retained_sessions: 1,
+    })
+  );
+  assert!(runtime.native_recovery(Provider::OpenCode, "native-id").is_none());
+  assert!(runtime.native_recovery(Provider::Codex, "other-native-id").is_none());
   assert!(
     runtime
       .0
@@ -957,6 +971,7 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
       .unwrap()
       .is_empty()
   );
+  assert!(runtime.native_recovery(Provider::Codex, "native-id").is_none());
   assert!(
     runtime
       .0

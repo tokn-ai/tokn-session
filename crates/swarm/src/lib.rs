@@ -803,6 +803,21 @@ pub(crate) fn print_watch(update: watch::WatchUpdate, json: bool) -> Result<()> 
 }
 
 fn print_attention(attention: &Attention) -> Result<()> {
+  if let Some(recovery) = &attention.runtime_recovery {
+    let close = match recovery.ownership {
+      tokn_interaction_core::Ownership::Managed => "stop",
+      tokn_interaction_core::Ownership::Attached => "detach",
+    };
+    let instance = terminal_text(&recovery.instance_id);
+    print_line(format_args!("{}", recovery.reason.message()))?;
+    print_line(format_args!(
+      "Instance {instance} retains {} session leases. Inspect it with `tokn-session runtime status {instance}`.",
+      recovery.retained_sessions
+    ))?;
+    print_line(format_args!(
+      "To release the instance, run `tokn-session runtime {close} {instance}` on the runner."
+    ))?;
+  }
   if !attention.interactions.is_empty() {
     if let (Some(runtime), Some(instance)) = (&attention.runtime_id, &attention.instance_id) {
       print_line(format_args!(

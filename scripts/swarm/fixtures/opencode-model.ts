@@ -11,7 +11,27 @@ const cancelled_reply = "SWARM_PROVIDER_UNEXPECTED_CANCELLED_REPLY";
 const question = "OPENCODE_PRIVATE_QUESTION_MARKER";
 const selected = "OPENCODE_PRIVATE_SELECTED_OPTION";
 const call_id = "call_swarm_fixture_question";
-const audit = { user_turns: 0, native_questions: 0, answered_questions: 0, follow_ups: 0, cancel_turns: 0, cancel_disconnected: 0 };
+const title_instruction = "You name conversations so the user can find them later in a list of past sessions.";
+const coordinator_recovery = "OPENCODE_SWARM_RECOVERY_COORDINATOR";
+const audit = {
+  completion_requests: 0,
+  title_calls: 0,
+  missing_question_tool: 0,
+  user_turns: 0,
+  native_questions: 0,
+  answered_questions: 0,
+  follow_ups: 0,
+  cancel_turns: 0,
+  cancel_disconnected: 0,
+  coordinator_recovery_turns: 0,
+};
+let last_missing_question_tool: {
+  request_number: number;
+  elapsed_ms: number;
+  title_system: boolean;
+  title_wrapper: boolean;
+  tool_count: number;
+} | null = null;
 const coordinator_tools: { turn: string; requested: string; advertised: string[] }[] = [];
 const held = new Map<number, () => void>();
 const encoder = new TextEncoder();
@@ -67,7 +87,9 @@ Bun.serve({
     const { pathname } = new URL(request.url);
     const intake_audit = request.method === "GET" ? taskIntakeAudit(pathname) : undefined;
     if (intake_audit) return intake_audit;
-    if (request.method === "GET" && pathname === "/audit") return Response.json({ ...audit, coordinator_tools });
+    if (request.method === "GET" && pathname === "/audit") {
+      return Response.json({ ...audit, coordinator_tools, last_missing_question_tool });
+    }
     const release = /^\/release\/(\d+)$/.exec(pathname);
     if (request.method === "POST" && release) {
       const finish = held.get(Number(release[1]));
@@ -83,13 +105,24 @@ Bun.serve({
     }
 
     const body = await request.json() as CompletionRequest;
+    const request_number = ++audit.completion_requests;
     const messages = body.messages ?? [];
     const latest = messages.findLastIndex((message) => message.role === "user" && !messageText(message).startsWith("<system-reminder>"));
     const input = messageText(messages[latest]);
-    const intake_reply = body.stream ? taskIntakeReply(input,
-      messages.some((message) => messageText(message).includes("OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL")) &&
-      !messages.some((message) => messageText(message).includes("OPENCODE_SWARM_PILOT_PRIVATE_INITIAL"))) : undefined;
     const tools = (body.tools ?? []).map((tool) => tool.function?.name ?? tool.name ?? "");
+    // OpenCode streams a separate title request containing the original user
+    // prompt. Recognize its non-user instruction and matching wrapper together.
+    const title_system = messages.some((message) =>
+      message.role === "system" && messageText(message).split("\n", 1)[0] === title_instruction);
+    const title_wrapper =
+      (input.startsWith("Here is the first message of the conversation:\n\n<message>\n") &&
+        input.endsWith("\n</message>\n\nReply with only the title.")) ||
+      (input.startsWith("Here is the conversation so far:\n\n<conversation>\n") &&
+        input.endsWith("\n</conversation>\n\nReply with only the title."));
+    const title_call = body.stream && tools.length === 0 && title_system && title_wrapper;
+    const reviewer = messages.some((message) => messageText(message).includes("OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL")) &&
+      !messages.some((message) => messageText(message).includes("OPENCODE_SWARM_PILOT_PRIVATE_INITIAL"));
+    const intake_reply = body.stream && !title_call ? taskIntakeReply(input, reviewer) : undefined;
     const coordinator = coordinatorTool(input);
     const coordinator_call_id = coordinator ? "call_opencode_" + coordinator.turn : undefined;
     const coordinator_name = coordinator && tools.find((name) =>
@@ -100,8 +133,15 @@ Bun.serve({
     let held_index: number | null = null;
     let stopping = false;
 
-    if (intake_reply) {
+    if (title_call) {
+      audit.title_calls++;
+      content = "Swarm fixture conversation";
+    } else if (intake_reply) {
       content = intake_reply;
+    } else if (body.stream && input === coordinator_recovery) {
+      audit.coordinator_recovery_turns++;
+      assert(reviewer, "OpenCode recovery missed the original reviewer coordinator");
+      content = "OPENCODE_SWARM_RECOVERY_COORDINATOR_ACK";
     } else if (body.stream && input.includes(first)) {
       const result = messages.slice(latest + 1).find((message) => message.role === "tool" && message.tool_call_id === call_id);
       if (result) {
@@ -109,6 +149,16 @@ Bun.serve({
         audit.answered_questions++;
         content = initial_reply;
       } else {
+        if (!tools.includes("question")) {
+          audit.missing_question_tool++;
+          last_missing_question_tool = {
+            request_number,
+            elapsed_ms: Math.floor(performance.now()),
+            title_system,
+            title_wrapper,
+            tool_count: tools.length,
+          };
+        }
         assert(tools.includes("question"), "OpenCode did not expose its native question tool");
         audit.user_turns++;
         audit.native_questions++;

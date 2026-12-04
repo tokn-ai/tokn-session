@@ -2,7 +2,7 @@
 
 opencode_model_audit() {
   docker exec "$owner" /fixture/out/bun -e '
-    const reply = await fetch("http://127.0.0.1:7670/audit");
+    const reply = await fetch("http://127.0.0.1:7670/audit", { signal: AbortSignal.timeout(2000) });
     if (!reply.ok) process.exit(1);
     console.log(await reply.text());
   '

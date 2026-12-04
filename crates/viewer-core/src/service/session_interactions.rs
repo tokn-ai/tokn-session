@@ -17,12 +17,29 @@ impl ViewerService {
     &self,
     request: SessionInteractionsRequest,
   ) -> Result<SessionInteractions, String> {
+    self.session_interactions(request, false).await
+  }
+
+  /// The authenticated native daemon can show the exact fenced runtime to its owner.
+  pub async fn list_local_session_interactions(
+    &self,
+    request: SessionInteractionsRequest,
+  ) -> Result<SessionInteractions, String> {
+    self.session_interactions(request, true).await
+  }
+
+  async fn session_interactions(
+    &self,
+    request: SessionInteractionsRequest,
+    show_runtime_recovery: bool,
+  ) -> Result<SessionInteractions, String> {
     let target = self.control_target(request.session_key).await?;
     let mut result = SessionInteractions {
       session_key: target.session_key.clone(),
       runtime_id: None,
       instance_id: None,
       interactions: Vec::new(),
+      runtime_recovery: None,
     };
     // Recorded Codex questions and managed Pi dialogs retain their existing UI.
     if !matches!(
@@ -36,6 +53,9 @@ impl ViewerService {
       return Ok(result);
     }
     let Some(binding) = self.sessions.runtimes.binding(&target.session_key) else {
+      if show_runtime_recovery {
+        result.runtime_recovery = self.sessions.runtime_recovery(&target);
+      }
       return Ok(result);
     };
     if !binding.capabilities.supports(Operation::Respond)
