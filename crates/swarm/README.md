@@ -291,6 +291,36 @@ the worker client with `project job JOB_ID --local`.
 
 ### Follow a task through review
 
+`project task` shows the current assignment and handoffs, workers and their
+checkout summaries, linked PRs and observed CI, artifact summaries, and
+attention items for one task.
+
+```sh
+tokn-swarm project task examples
+tokn-swarm project task examples --watch
+tokn-swarm --json project task examples --watch --after "$project_revision"
+```
+
+Save the revision printed by the task watch to resume after a disconnect.
+JSON watch prints one scoped snapshot per line. The cursor follows the
+project's activity revision, so updates to other tasks can advance it.
+
+Use a job ID from the task view to inspect the worker. The launching runner
+can add `--local --watch` to follow the worker's private output and input
+requests. Read an artifact by its displayed ID with `project artifact show`.
+Use the linked PR's displayed base and head for an exact review with your
+local GitHub CLI account. On a client running the CI watcher, `ci status`
+shows when it last sampled the PR.
+
+```sh
+tokn-swarm project job "$job_id"
+tokn-swarm project ci status "$job_id"
+tokn-swarm project review "$job_id" --expect-base "$reviewed_base" \
+  --expect-head "$reviewed_head" --diff
+```
+
+### Replay task history
+
 ```sh
 tokn-swarm project timeline examples --watch
 tokn-swarm --json project timeline examples --after "$last_revision"
@@ -359,11 +389,11 @@ and `target_fingerprint`. If the board or target changes before the worker
 launches, inspect the current target again. A dirty preview records the dirty
 status of the checkout. Review any uncommitted changes separately.
 
-Copy the job ID from dispatch or project status. A teammate can inspect it
-with `project job JOB_ID` or follow updates with `project watch`. The worker
-client publishes its native status, checkout commit and dirty state, and an
-indicator when the agent needs input. The observer keeps running after the
-dispatch command exits and resumes publication when the project host
+Copy the job ID from dispatch or `project task`. A teammate can inspect it
+with `project job JOB_ID` or follow the task with `project task TASK --watch`.
+The worker client publishes its native status, checkout commit and dirty
+state, and an indicator when the agent needs input. The observer keeps
+running after dispatch exits and resumes publication when the project host
 reconnects. Use `project observe JOB_ID` on the worker client if its observer
 needs to be restarted.
 

@@ -96,6 +96,8 @@ enum ProjectCommand {
     #[arg(long)]
     after: Option<u64>,
   },
+  /// Inspect one shared task, its jobs, worktrees, PRs and attention.
+  Task(super::task_cli::TaskArgs),
   /// Show a task's retained activity. Follow it or resume from a previous revision.
   Timeline {
     task: String,
@@ -387,6 +389,7 @@ impl ProjectArgs {
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
       }
+      ProjectCommand::Task(args) => return args.run(&client, &credential, json).await,
       ProjectCommand::Timeline {
         task,
         watch: false,
@@ -857,7 +860,7 @@ pub(super) async fn snapshot(client: &Client, credential: &Credential) -> Result
   }
 }
 
-async fn watch(
+pub(super) async fn watch(
   client: &Client,
   credential: &Credential,
   after: Option<u64>,
@@ -916,16 +919,25 @@ fn display(snapshot: &ProjectSnapshot) -> Result<()> {
   Ok(())
 }
 
-fn display_review_summary(review: &ReviewSummary) -> Result<()> {
+pub(super) fn display_review_summary(review: &ReviewSummary) -> Result<()> {
   let status = match &review.evidence {
     Some(evidence) if evidence.merged => match &evidence.merge_commit {
       Some(commit) => format!("head {}  merged as {commit}", evidence.head_sha),
       None => format!("head {}  merged", evidence.head_sha),
     },
-    Some(evidence) => format!(
-      "base {}  HEAD {}  CI {:?}",
-      evidence.base_sha, evidence.head_sha, evidence.ci
-    ),
+    Some(evidence) => {
+      let state = if !evidence.open {
+        "closed"
+      } else if evidence.draft {
+        "draft"
+      } else {
+        "open"
+      };
+      format!(
+        "{state}  base {}  HEAD {}  CI {:?}",
+        evidence.base_sha, evidence.head_sha, evidence.ci
+      )
+    }
     None => "awaiting review evidence".into(),
   };
   print_line(format_args!(
@@ -983,7 +995,7 @@ fn display_review(review: &Detail, json: bool) -> Result<()> {
   Ok(())
 }
 
-fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -> Result<()> {
+pub(super) fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -> Result<()> {
   let owner = snapshot.and_then(|snapshot| snapshot.members.iter().find(|member| member.id == job.owner));
   let owner = owner.map_or_else(|| job.owner.to_string(), |member| member.name.clone());
   let location = format!(

@@ -16,6 +16,7 @@ mod publisher;
 mod review_job;
 mod reviews;
 mod revision;
+mod task_cli;
 mod timeline;
 mod timeline_cli;
 mod timeline_recording;
