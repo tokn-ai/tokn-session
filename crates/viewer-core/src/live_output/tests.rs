@@ -80,9 +80,7 @@ fn transient_projection_bounds_text_parts_sessions_and_clears_on_loss() {
     projection.apply(&state);
   }
   assert!(projection.entries.len() <= MAX_SESSIONS);
-  projection.apply(&event(RuntimeEventKind::Disconnected {
-    reason: "closed".into(),
-  }));
+  projection.apply(&event(RuntimeEventKind::disconnected("closed")));
   assert!(projection.entries.is_empty());
   projection.apply(&state(ExecutionState::Running));
   projection.apply(&text("one", "Visible"));

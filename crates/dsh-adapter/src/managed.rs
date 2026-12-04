@@ -138,12 +138,7 @@ impl Launch {
       }
       if !inner.closed.load(Ordering::Acquire) && !inner.disconnected.swap(true, Ordering::AcqRel) {
         let _ = inner.shutdown.send(true);
-        inner.emit(
-          None,
-          RuntimeEventKind::Disconnected {
-            reason: "The owned DSH runtime exited".into(),
-          },
-        );
+        inner.emit(None, RuntimeEventKind::disconnected("The owned DSH runtime exited"));
       }
       result
     });

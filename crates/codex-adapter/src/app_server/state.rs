@@ -115,7 +115,7 @@ impl Inner {
         RuntimeEventKind::InteractionResolved { interaction_id },
       );
     }
-    self.publish(None, RuntimeEventKind::Disconnected { reason });
+    self.publish(None, RuntimeEventKind::disconnected(reason));
   }
   pub(super) async fn receive(self: &Arc<Self>, message: Incoming) {
     if self.disconnected.load(Ordering::Acquire) {

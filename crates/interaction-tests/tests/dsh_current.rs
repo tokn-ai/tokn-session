@@ -177,7 +177,7 @@ async fn event_matching(
   tokio::time::timeout(Duration::from_secs(30), async {
     loop {
       let event = events.recv().await?;
-      if let RuntimeEventKind::Disconnected { reason } = &event.kind {
+      if let RuntimeEventKind::Disconnected { reason, .. } = &event.kind {
         return Err(format!("Native DSH event continuity lost: {reason}").into());
       }
       if predicate(&event) {

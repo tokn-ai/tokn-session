@@ -1078,15 +1078,22 @@ async fn attached_disconnect_invalidates_instance_before_future_mutations() {
   let adapter = server.adapter().await;
   let mut events = adapter.subscribe();
   server.state.disconnect.store(true, Ordering::Relaxed);
-  tokio::time::timeout(Duration::from_secs(3), async {
+  let detail = tokio::time::timeout(Duration::from_secs(3), async {
     loop {
-      if matches!(events.recv().await.unwrap().kind, RuntimeEventKind::Disconnected { .. }) {
-        break;
+      if let RuntimeEventKind::Disconnected { detail, .. } = events.recv().await.unwrap().kind {
+        break detail;
       }
     }
   })
   .await
   .unwrap();
+  assert_eq!(
+    detail,
+    Some(RuntimeDisconnect {
+      cause: RuntimeDisconnectCause::EventStreamInterrupted,
+      owned_process: None,
+    })
+  );
   assert_eq!(
     adapter
       .execute(request(&adapter, "lost", message("hello", DeliveryMode::StartOrSteer)))

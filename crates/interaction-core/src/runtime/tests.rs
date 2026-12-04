@@ -1190,19 +1190,57 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
     binding.target
   );
   assert!(runtime.native_recovery(Provider::Codex, "native-id").is_none());
-  adapter
-    .events
-    .send(RuntimeEvent {
-      runtime_id: binding.target.runtime_id.clone(),
-      instance_id: binding.target.instance_id.clone(),
-      session_id: None,
-      sequence: 1,
-      kind: RuntimeEventKind::Disconnected {
-        reason: "scripted".into(),
-      },
-    })
-    .unwrap();
+  let detail = RuntimeDisconnect {
+    cause: RuntimeDisconnectCause::EventStreamTimedOut,
+    owned_process: Some(RuntimeProcessState::Running),
+  };
+  let later_detail = RuntimeDisconnect {
+    cause: RuntimeDisconnectCause::EventStreamUnavailable,
+    owned_process: Some(RuntimeProcessState::Exited),
+  };
+  let emit = |runtime_id: &str, instance_id: &str, sequence, kind| {
+    adapter
+      .events
+      .send(RuntimeEvent {
+        runtime_id: runtime_id.into(),
+        instance_id: instance_id.into(),
+        session_id: None,
+        sequence,
+        kind,
+      })
+      .unwrap();
+  };
+  let disconnected = |detail| RuntimeEventKind::Disconnected {
+    reason: "private provider diagnostic fixture".into(),
+    detail: Some(detail),
+  };
+  let target = &binding.target;
+  emit(&target.runtime_id, "wrong-instance", 1, disconnected(later_detail));
+  emit("wrong-runtime", &target.instance_id, 2, disconnected(later_detail));
+  emit(&target.runtime_id, &target.instance_id, 3, disconnected(detail));
   wait_until(|| runtime.inventory().runtimes[0].status == "disconnected").await;
+  let mut changes = runtime.subscribe();
+  emit(&target.runtime_id, &target.instance_id, 4, disconnected(later_detail));
+  emit(
+    &target.runtime_id,
+    &target.instance_id,
+    5,
+    RuntimeEventKind::InteractionResolved {
+      interaction_id: "fixture".into(),
+    },
+  );
+  tokio::time::timeout(std::time::Duration::from_secs(1), changes.recv())
+    .await
+    .unwrap()
+    .unwrap();
+
+  let (current, _, _) = runtime.instance_state(&target.instance_id).unwrap();
+  assert_eq!(current.disconnect, Some(detail));
+  assert!(
+    !serde_json::to_string(&current)
+      .unwrap()
+      .contains("private provider diagnostic fixture")
+  );
   assert!(runtime.binding("opaque-key").is_none());
   assert!(runtime.native_bindings(Provider::Codex, "native-id").is_err());
   let instance = &runtime.inventory().runtimes[0];
@@ -1213,6 +1251,7 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
       profile_revision: instance.profile_revision,
       ownership: instance.ownership,
       reason: RuntimeRecoveryReason::Disconnected,
+      disconnect: Some(detail),
       retained_sessions: 1,
     })
   );
@@ -1262,6 +1301,25 @@ async fn disconnected_native_owner_requires_its_exact_runtime_close() {
       .is_ok()
   );
   runtime.shutdown().await;
+}
+
+#[test]
+fn older_disconnect_and_recovery_payloads_keep_their_previous_shape() {
+  let event = serde_json::json!({"type":"disconnected","data":{"reason":"fixture"}});
+  let decoded: RuntimeEventKind = serde_json::from_value(event.clone()).unwrap();
+  assert!(matches!(&decoded, RuntimeEventKind::Disconnected { detail: None, .. }));
+  assert_eq!(serde_json::to_value(decoded).unwrap(), event);
+
+  let recovery = serde_json::json!({
+    "instance_id": "fixture",
+    "profile_revision": 1,
+    "ownership": "managed",
+    "reason": "disconnected",
+    "retained_sessions": 1
+  });
+  let decoded: RuntimeRecovery = serde_json::from_value(recovery.clone()).unwrap();
+  assert_eq!(decoded.disconnect, None);
+  assert_eq!(serde_json::to_value(decoded).unwrap(), recovery);
 }
 
 #[tokio::test]

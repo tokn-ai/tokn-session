@@ -483,7 +483,7 @@ impl Inner {
       }
     });
     if !self.disconnected.swap(true, Ordering::AcqRel) {
-      self.publish(None, RuntimeEventKind::Disconnected { reason: reason.into() });
+      self.publish(None, RuntimeEventKind::disconnected(reason));
     }
   }
 

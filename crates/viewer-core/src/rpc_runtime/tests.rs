@@ -14,6 +14,35 @@ mod human_review;
 mod resolution;
 mod workflow_tests;
 
+#[test]
+fn shared_runtime_inventory_omits_private_disconnect_details() {
+  let runtime = core_runtime::RuntimeInfo {
+    runtime_id: "fixture-runtime".into(),
+    instance_id: "fixture-instance".into(),
+    profile_id: "fixture-profile".into(),
+    profile_revision: 1,
+    name: "OpenCode fixture".into(),
+    provider: Provider::OpenCode,
+    ownership: Ownership::Managed,
+    status: "disconnected".into(),
+    capabilities: Capabilities::default(),
+    session_count: 0,
+    last_error: None,
+    disconnect: Some(RuntimeDisconnect {
+      cause: RuntimeDisconnectCause::EventStreamTimedOut,
+      owned_process: Some(RuntimeProcessState::Running),
+    }),
+  };
+  let private = serde_json::to_value(&runtime).unwrap();
+  assert_eq!(
+    private["disconnect"],
+    json!({"cause":"event_stream_timed_out","owned_process":"running"})
+  );
+  let shared = serde_json::to_value(RpcRuntimeInfo::from(runtime)).unwrap();
+  assert_eq!(shared["status"], "disconnected");
+  assert!(shared.get("disconnect").is_none());
+}
+
 pub(crate) struct CodexPeer {
   pub(crate) endpoint: String,
   requests: Arc<Mutex<Vec<Value>>>,

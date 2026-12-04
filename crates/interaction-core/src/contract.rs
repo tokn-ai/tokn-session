@@ -409,9 +409,80 @@ pub struct RuntimeEvent {
 pub enum RuntimeEventKind {
   State(SessionState),
   InteractionRequested(PendingInteraction),
-  InteractionResolved { interaction_id: String },
+  InteractionResolved {
+    interaction_id: String,
+  },
   Native(Value),
-  Disconnected { reason: String },
+  Disconnected {
+    reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<RuntimeDisconnect>,
+  },
+}
+
+impl RuntimeEventKind {
+  pub fn disconnected(reason: impl Into<String>) -> Self {
+    Self::Disconnected {
+      reason: reason.into(),
+      detail: None,
+    }
+  }
+}
+
+/// Bounded evidence for an exact runtime disconnect. Freeform provider errors
+/// stay out of retained runtime diagnostics.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeDisconnect {
+  pub cause: RuntimeDisconnectCause,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub owned_process: Option<RuntimeProcessState>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeDisconnectCause {
+  EventStreamUnavailable,
+  EventStreamEnded,
+  EventStreamTimedOut,
+  EventStreamInterrupted,
+  InvalidEventStream,
+  ActivityReadRejected,
+  #[serde(other)]
+  Unknown,
+}
+
+impl RuntimeDisconnectCause {
+  pub fn message(self) -> &'static str {
+    match self {
+      Self::EventStreamUnavailable => "The native event stream could not be opened.",
+      Self::EventStreamEnded => "The native event stream closed.",
+      Self::EventStreamTimedOut => "The native event stream stopped sending data.",
+      Self::EventStreamInterrupted => "The native event stream was interrupted.",
+      Self::InvalidEventStream => "The native event stream returned invalid data.",
+      Self::ActivityReadRejected => "The native runtime rejected its activity read.",
+      Self::Unknown => "The disconnect cause is unavailable.",
+    }
+  }
+}
+
+/// The owned child state observed at the disconnect boundary.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeProcessState {
+  Running,
+  Exited,
+  #[serde(other)]
+  Unknown,
+}
+
+impl RuntimeProcessState {
+  pub fn message(self) -> &'static str {
+    match self {
+      Self::Running => "The owned process was still running when the connection failed.",
+      Self::Exited => "The owned process had exited when the connection failed.",
+      Self::Unknown => "The owned process state could not be verified when the connection failed.",
+    }
+  }
 }
 
 /// Native admission remains authoritative. A host lock alone cannot fence

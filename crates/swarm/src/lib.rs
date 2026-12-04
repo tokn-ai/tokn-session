@@ -810,6 +810,12 @@ fn print_attention(attention: &Attention) -> Result<()> {
     };
     let instance = terminal_text(&recovery.instance_id);
     print_line(format_args!("{}", recovery.reason.message()))?;
+    if let Some(detail) = recovery.disconnect {
+      print_line(format_args!("{}", detail.cause.message()))?;
+      if let Some(process) = detail.owned_process {
+        print_line(format_args!("{}", process.message()))?;
+      }
+    }
     print_line(format_args!(
       "Instance {instance} retains {} session leases. Inspect it with `tokn-session runtime status {instance}`.",
       recovery.retained_sessions
