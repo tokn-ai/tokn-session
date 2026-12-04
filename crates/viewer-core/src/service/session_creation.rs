@@ -8,10 +8,10 @@ use crate::workspace::{
 use tokn_interaction_core::creation::{
   CreationHost, CreationManager, CreationPhase, CreationRequest, CreationSnapshot,
 };
-use tokn_interaction_core::runtime::{CreatedNativeSession, RuntimeSelection};
+use tokn_interaction_core::runtime::{CreateNativeSessionRequest, CreatedNativeSession, RuntimeSelection};
 use tokn_interaction_core::runtime_plan::RuntimePlan;
 use tokn_interaction_core::{
-  AdapterFuture, Command, ErrorKind, InteractionError, MessageInput, Provider as LiveProvider, Reply,
+  AdapterFuture, Command, ErrorKind, InteractionError, McpServer, MessageInput, Provider as LiveProvider, Reply,
 };
 
 #[derive(Clone)]
@@ -250,6 +250,7 @@ impl ViewerService {
   pub(super) async fn existing_rpc_creation(
     &self,
     request: &crate::workspace::CreateProjectSessionRequest,
+    initial_mcp_servers: &[McpServer],
   ) -> Result<Option<crate::workspace::ManagedSessionSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -295,6 +296,7 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
+      initial_mcp_servers: initial_mcp_servers.to_vec(),
     };
     manager
       .receipt(&intent)
@@ -337,6 +339,7 @@ impl ViewerService {
     project: crate::workspace::RegisteredProject,
     images: Vec<crate::images::ResolvedImage>,
     runtime_plan: RuntimePlan,
+    initial_mcp_servers: Vec<McpServer>,
   ) -> Result<crate::workspace::ManagedSessionSnapshot, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -367,6 +370,7 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
+      initial_mcp_servers,
     };
     let snapshot = manager.create(intent).await.map_err(|error| {
       if error.kind == ErrorKind::Uncertain {
@@ -503,12 +507,15 @@ impl CreationHost for Host {
           .map_err(InteractionError::unavailable)?;
       self
         .runtimes
-        .create_native_session(
+        .create_native_session_with_options(
           request.provider,
-          request.working_directory.clone(),
           selection,
-          planned_id.map(str::to_owned),
-          request.model.clone(),
+          CreateNativeSessionRequest {
+            working_directory: request.working_directory.clone(),
+            native_id: planned_id.map(str::to_owned),
+            model: request.model.clone(),
+            initial_mcp_servers: request.initial_mcp_servers.clone(),
+          },
         )
         .await
     })

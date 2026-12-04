@@ -232,6 +232,7 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
   }
   install_environment(&manager, bin.path());
   let host = Host {
+    grok_mcp_directory: None,
     resolver: manager.0.resolver.clone(),
     codex_human_command_reviewer: None,
     uncertain_tool_leases: Default::default(),

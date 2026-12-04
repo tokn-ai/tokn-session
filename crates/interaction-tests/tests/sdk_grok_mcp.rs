@@ -1,0 +1,280 @@
+//! Exercise native Grok MCP from the first prompt through daemon recovery.
+use serde_json::{Value, json};
+use std::{env, path::PathBuf, time::Duration};
+use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
+use tokn_session_sdk::{
+  Client, InputDeliveryStatus, ManagedSessionStatus, McpServer, McpServerState, McpServers, McpTransport, Message,
+  Provider, Session, Uuid,
+};
+
+const SERVER: &str = "sdk_fixture";
+const ORIGINAL: &str = "fixture_original";
+const REPLACEMENT: &str = "fixture_replacement";
+const INITIAL_PROMPT: &str = "Discover the original fixture tool on this first turn.";
+const FOLLOW_UP_PROMPT: &str = "Discover the tool after the daemon restart.";
+
+#[tokio::test]
+#[ignore = "requires a native Grok executable in an isolated, network-disabled container"]
+async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
+  let root = PathBuf::from(env::var_os("TOKN_SDK_TEST_ROOT").ok_or("Missing fixture home")?);
+  let cli = PathBuf::from(env::var_os("TOKN_SDK_TEST_CLI").ok_or("Missing fixture CLI")?);
+  let grok_home = PathBuf::from(env::var_os("GROK_HOME").ok_or("Missing isolated Grok home")?);
+  let bun = PathBuf::from(env::var_os("TOKN_SDK_TEST_BUN").ok_or("Missing Bun fixture executable")?);
+  let project_dir = root.join("project");
+  std::fs::create_dir(&project_dir)?;
+  std::fs::create_dir(&grok_home)?;
+  let discover_tool = || ModelStep::tool_call("search_tool", json!({"query":"sdk_fixture fixture original"}));
+  let model = ModelServer::start_with_request_override(
+    vec![
+      discover_tool(),
+      ModelStep::text("The original fixture tool is ready"),
+      discover_tool(),
+      ModelStep::text("The original fixture tool is restored"),
+    ],
+    |request| {
+      is_title_request(request)
+        .then(|| ModelStep::tool_call("session_title", json!({"session_title":"Grok MCP SDK fixture"})))
+    },
+  )
+  .await?;
+  let config = format!(
+    "[models]\ndefault = \"rpc-test-model\"\n[model.rpc-test-model]\nmodel = \"rpc-test-model\"\napi_key = \"loopback-fixture-key\"\nbase_url = {:?}\napi_backend = \"chat_completions\"\ncontext_window = 32768\n\n[features]\nturn_summary = false\n\n[marketplace]\ndefault_skills_installs_purged = true\n",
+    model.url(),
+  );
+  std::fs::write(grok_home.join("config.toml"), &config)?;
+  let mcp_fixture = root.join("fixture.ts");
+  std::fs::write(&mcp_fixture, MCP_FIXTURE)?;
+  let fixture_server = |tool: &str| McpServer {
+    name: SERVER.into(),
+    transport: McpTransport::Stdio {
+      command: bun.clone(),
+      args: vec![mcp_fixture.to_string_lossy().into_owned(), tool.into()],
+      env: Default::default(),
+    },
+  };
+
+  assert!(Client::connect().await?.is_none());
+  let client = Client::connect_or_start(&cli).await?;
+  let project = client.register_project(&project_dir).await?;
+  let draft = client
+    .prepare_session(&project, Provider::Grok, INITIAL_PROMPT)
+    .await?
+    .with_initial_mcp_servers(vec![fixture_server(ORIGINAL)])?;
+  let session = client.create_session(&draft).await?;
+  tokio::time::timeout(Duration::from_secs(45), async {
+    loop {
+      if let Some(snapshot) = session.snapshot().await? {
+        if snapshot.status == ManagedSessionStatus::Failed || snapshot.last_turn_error.is_some() {
+          return Err(
+            format!(
+              "Grok fixture failed: {:?} {:?}",
+              snapshot.message, snapshot.last_turn_error
+            )
+            .into(),
+          );
+        }
+        if snapshot.status == ManagedSessionStatus::Idle && snapshot.session_key.is_some() {
+          return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+  })
+  .await??;
+  let first_turn = wait_for_foreground(&model, 2).await?;
+  assert!(contains_search_result(&first_turn[1]));
+  let key = session.session_key().await?;
+  let initial = wait_for_catalog(&session, Some(ORIGINAL)).await?;
+  let original_instance = wait_for_idle_instance(&session).await?;
+  let request_id = Uuid::new_v4();
+  session
+    .replace_mcp_servers(&initial, request_id, vec![fixture_server(REPLACEMENT)])
+    .await?;
+  session
+    .replace_mcp_servers(&initial, request_id, vec![fixture_server(REPLACEMENT)])
+    .await?;
+  let replaced = wait_for_catalog(&session, Some(REPLACEMENT)).await?;
+  session
+    .replace_mcp_servers(&replaced, Uuid::new_v4(), Vec::new())
+    .await?;
+  wait_for_catalog(&session, None).await?;
+  assert_eq!(std::fs::read_to_string(grok_home.join("config.toml"))?, config);
+  assert_eq!(
+    foreground_requests(&model).len(),
+    2,
+    "Unexpected model traffic before shutdown: {:?}",
+    describe_requests(&model)
+  );
+  client.shutdown().await?;
+  assert!(Client::connect().await?.is_none());
+
+  let client = Client::connect_or_start(&cli).await?;
+  let session = client
+    .recover_session(&draft, Some(&key))
+    .await?
+    .ok_or("Missing original session")?;
+  assert_eq!(session.session_key().await?, key);
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(
+    foreground_requests(&model).len(),
+    2,
+    "Recovery must leave foreground traffic unchanged: {:?}",
+    describe_requests(&model)
+  );
+  let follow_up = Message::new(Uuid::new_v4(), FOLLOW_UP_PROMPT);
+  let receipt = session.send(&follow_up).await?;
+  assert!(
+    matches!(
+      receipt.status,
+      InputDeliveryStatus::Accepted | InputDeliveryStatus::Pending
+    ),
+    "{}",
+    receipt.message
+  );
+  let requests = wait_for_foreground(&model, 4).await?;
+  assert!(contains_search_result(&requests[3]));
+  assert_eq!(requests.len(), 4);
+  assert!(requests[2].to_string().contains(FOLLOW_UP_PROMPT));
+  let restored_instance = wait_for_idle_instance(&session).await?;
+  assert_ne!(restored_instance, original_instance);
+  assert_eq!(
+    session.input_receipt(&follow_up).await?.status,
+    InputDeliveryStatus::Accepted
+  );
+  wait_for_catalog(&session, Some(ORIGINAL)).await?;
+  assert_eq!(std::fs::read_to_string(grok_home.join("config.toml"))?, config);
+  client.shutdown().await?;
+  Ok(())
+}
+
+async fn wait_for_idle_instance(session: &Session) -> TestResult<String> {
+  Ok(
+    tokio::time::timeout(Duration::from_secs(25), async {
+      loop {
+        let status = session.control_status().await?;
+        if let Some(instance) = status.instance_id
+          && status.is_running == Some(false)
+        {
+          return Ok::<_, tokn_session_sdk::Error>(instance);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+      }
+    })
+    .await??,
+  )
+}
+
+fn is_title_request(request: &Value) -> bool {
+  request["tools"]
+    .as_array()
+    .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "session_title")
+}
+
+fn foreground_requests(model: &ModelServer) -> Vec<Value> {
+  model
+    .requests()
+    .into_iter()
+    .filter(|request| !is_title_request(request))
+    .collect()
+}
+
+fn describe_requests(model: &ModelServer) -> Vec<Value> {
+  model
+    .requests()
+    .iter()
+    .map(|request| {
+      let messages = request["messages"].to_string();
+      json!({
+        "initial_prompt": messages.contains(INITIAL_PROMPT),
+        "follow_up_prompt": messages.contains(FOLLOW_UP_PROMPT),
+        "title_request": is_title_request(request),
+        "tool_count": request["tools"].as_array().map(Vec::len),
+        "search_result": contains_search_result(request),
+      })
+    })
+    .collect()
+}
+
+async fn wait_for_foreground(model: &ModelServer, count: usize) -> TestResult<Vec<Value>> {
+  Ok(
+    tokio::time::timeout(Duration::from_secs(25), async {
+      loop {
+        let requests = foreground_requests(model);
+        if requests.len() >= count {
+          break requests;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+      }
+    })
+    .await?,
+  )
+}
+
+fn contains_search_result(request: &Value) -> bool {
+  let expected = format!("{SERVER}__{ORIGINAL}");
+  request["messages"]
+    .as_array()
+    .and_then(|messages| messages.iter().rev().find(|message| message["role"] == "tool"))
+    .is_some_and(|message| message["content"].to_string().contains(&expected))
+}
+
+async fn wait_for_catalog(session: &Session, tool: Option<&str>) -> TestResult<McpServers> {
+  Ok(
+    tokio::time::timeout(Duration::from_secs(25), async {
+      loop {
+        let observed = session.mcp_servers().await?;
+        let server = observed.catalog.servers.iter().find(|entry| entry.name == SERVER);
+        if match (server, tool) {
+          (None, None) => observed.catalog.resolved,
+          (Some(server), Some(tool)) => {
+            server.state == McpServerState::Ready && server.tools.len() == 1 && server.tools[0].name == tool
+          }
+          _ => false,
+        } {
+          return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(observed);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+      }
+    })
+    .await??,
+  )
+}
+
+const MCP_FIXTURE: &str = r#"
+import { createInterface } from "node:readline";
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  const { id, method, params } = request;
+  if (!Object.hasOwn(request, "id")) continue;
+  let result;
+  switch (method) {
+    case "initialize":
+      result = {
+        protocolVersion: params.protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: "sdk-fixture", version: "1.0.0" },
+      };
+      break;
+    case "tools/list":
+      result = {
+        tools: [{
+          name: Bun.argv[2],
+          description: "Isolated SDK tool.",
+          inputSchema: { type: "object", properties: {} },
+        }],
+      };
+      break;
+    case "tools/call":
+      result = { content: [{ type: "text", text: "Isolated fixture" }] };
+      break;
+    case "ping":
+      result = {};
+      break;
+    default:
+      Bun.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unsupported method" } }) + "\n");
+      continue;
+  }
+  Bun.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+}
+"#;

@@ -2,6 +2,7 @@
 pub(crate) mod discovery;
 mod factory;
 mod resolver;
+mod session_mcp;
 #[cfg(test)]
 pub(crate) mod tests;
 mod workflow;
@@ -35,13 +36,13 @@ pub struct RpcCloseRuntimeRequest {
   pub runtime_id: String,
   pub expected_instance_id: String,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcCloseRuntimeResponse {
   pub runtime_id: String,
   pub instance_id: String,
   pub closed: bool,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcRuntimeInfo {
   pub runtime_id: String,
   pub instance_id: String,
@@ -55,7 +56,7 @@ pub struct RpcRuntimeInfo {
   pub session_count: usize,
   pub last_error: Option<String>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcRuntimeInventory {
   pub version: u32,
   pub runtimes: Vec<RpcRuntimeInfo>,
@@ -95,6 +96,7 @@ struct Inner {
 #[derive(Clone)]
 struct Host {
   resolver: resolver::RuntimeResolver,
+  grok_mcp_directory: Option<PathBuf>,
   codex_human_command_reviewer: Option<crate::CodexHumanCommandReviewer>,
   uncertain_tool_leases: Arc<Mutex<Vec<Arc<tokn_session_tools::ToolLease>>>>,
 }
@@ -142,6 +144,7 @@ impl RpcRuntimeManager {
       .unwrap_or_else(|error| error.into_inner()) = Some(environment);
   }
 
+  #[cfg(test)]
   pub(crate) async fn create_native_session(
     &self,
     provider: Provider,
@@ -154,6 +157,18 @@ impl RpcRuntimeManager {
       .0
       .runtimes
       .create_native(provider, cwd, selection, native_id, model)
+      .await
+  }
+  pub(crate) async fn create_native_session_with_options(
+    &self,
+    provider: Provider,
+    selection: Option<core_runtime::RuntimeSelection>,
+    request: core_runtime::CreateNativeSessionRequest,
+  ) -> Result<core_runtime::CreatedNativeSession, InteractionError> {
+    self
+      .0
+      .runtimes
+      .create_native_with_options(provider, selection, request)
       .await
   }
   pub(crate) async fn creation_models(
@@ -224,6 +239,7 @@ impl RpcRuntimeManager {
   ) -> Self {
     let parent = path.as_ref().and_then(|path| path.parent());
     let lease_directory = parent.map(|path| path.join("rpc-leases"));
+    let grok_mcp_directory = parent.map(|path| path.join("grok-session-mcp"));
     let ownership = crate::session_ownership::SessionOwnership::new(parent.map(|path| path.join("session-leases")));
     let profiles = Arc::new(RpcProfileStore::configured(path));
     let resolver = resolver::RuntimeResolver {
@@ -236,6 +252,7 @@ impl RpcRuntimeManager {
       resolver: resolver.clone(),
       codex_human_command_reviewer: reviewer,
       uncertain_tool_leases: Arc::new(Mutex::new(Vec::new())),
+      grok_mcp_directory,
     };
     Self(Arc::new(Inner {
       resolver,

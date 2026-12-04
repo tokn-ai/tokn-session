@@ -14,6 +14,7 @@ pub struct CreateNativeSessionRequest {
   /// different identity returned by the native server.
   pub native_id: Option<String>,
   pub model: Option<ModelIdentity>,
+  pub initial_mcp_servers: Vec<crate::McpServer>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -43,13 +44,34 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     native_id: Option<String>,
     model: Option<ModelIdentity>,
   ) -> Result<CreatedNativeSession, InteractionError> {
-    if !working_directory.is_absolute() || native_id.as_deref().is_some_and(|id| !valid_native_id(id)) {
+    self
+      .create_native_with_options(
+        provider,
+        selection,
+        CreateNativeSessionRequest {
+          working_directory,
+          native_id,
+          model,
+          initial_mcp_servers: Vec::new(),
+        },
+      )
+      .await
+  }
+
+  pub async fn create_native_with_options(
+    &self,
+    provider: Provider,
+    selection: Option<RuntimeSelection>,
+    mut request: CreateNativeSessionRequest,
+  ) -> Result<CreatedNativeSession, InteractionError> {
+    if !request.working_directory.is_absolute() || request.native_id.as_deref().is_some_and(|id| !valid_native_id(id)) {
       return Err(InteractionError::invalid("Invalid native creation target"));
     }
-    if let Some(model) = &model {
+    if let Some(model) = &request.model {
       validate_creation_model(model)?;
     }
-    let model = model.as_ref().map(creation_model_identity);
+    request.model = request.model.as_ref().map(creation_model_identity);
+    crate::validate_mcp_servers(&request.initial_mcp_servers)?;
     {
       let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       self.ensure_open().map_err(InteractionError::unavailable)?;
@@ -62,9 +84,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         id: String::new(),
         complete: true,
       };
-      manager
-        .create_native_inner(provider, working_directory, selection, native_id, model)
-        .await
+      manager.create_native_inner(provider, selection, request).await
     })
     .await
     .map_err(|_| InteractionError::uncertain("Native creation was interrupted; inspect its receipt before retrying"))?
@@ -73,11 +93,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
   async fn create_native_inner(
     &self,
     provider: Provider,
-    working_directory: PathBuf,
     selection: Option<RuntimeSelection>,
-    native_id: Option<String>,
-    model: Option<ModelIdentity>,
+    request: CreateNativeSessionRequest,
   ) -> Result<CreatedNativeSession, InteractionError> {
+    let working_directory = &request.working_directory;
+    let native_id = &request.native_id;
+    let model = &request.model;
     let (profile_id, revision) = match selection {
       Some(selection) => {
         validate_uuid(&selection.profile_id).map_err(InteractionError::invalid)?;
@@ -86,7 +107,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       None => self
         .0
         .host
-        .select_profile(provider, &working_directory)
+        .select_profile(provider, working_directory)
         .await
         .map_err(InteractionError::unavailable)?,
     };
@@ -126,7 +147,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       })
       .await
       .map_err(InteractionError::unavailable)?;
-    if let Some(id) = &native_id {
+    if let Some(id) = native_id {
       self.reserve_created_owner(provider, id, &info).await?;
     }
     let gate = self.gate(&profile_id);
@@ -142,7 +163,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .ok_or_else(|| InteractionError::unavailable("The creation runtime disconnected"))?
     };
     let native = handle.adapter();
-    if let Some(model) = &model {
+    if let Some(model) = model {
       let choices = models::query_models(native.as_ref()).await?;
       if !choices
         .iter()
@@ -153,13 +174,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         ));
       }
     }
-    let native = handle
-      .create_native(&CreateNativeSessionRequest {
-        working_directory: working_directory.clone(),
-        native_id: native_id.clone(),
-        model,
-      })
-      .await?;
+    let native = handle.create_native(&request).await?;
     drop(guard);
     if !valid_native_id(&native.native_id) {
       return Err(InteractionError::uncertain(
@@ -170,7 +185,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .reserve_created_owner(provider, &native.native_id, &info)
       .await
       .map_err(|_| InteractionError::uncertain("Native session was created but its ownership could not be reserved"))?;
-    if native.working_directory != working_directory
+    if native.working_directory != *working_directory
       || native_id.as_ref().is_some_and(|id| id != &native.native_id)
       || native.history_path.as_ref().is_some_and(|path| !path.is_absolute())
     {

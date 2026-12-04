@@ -58,7 +58,11 @@ pub use bound_input::BoundInputRequest;
 mod rpc_runtimes;
 mod runtimes;
 mod session_control;
+mod session_extensions;
 mod session_interactions;
+pub use session_extensions::{
+  CancelSessionSubagentRequest, ReplaceSessionMcpServersRequest, SessionMcpCatalog, SessionSubagents,
+};
 mod session_models;
 mod trajectory_state;
 mod windows;

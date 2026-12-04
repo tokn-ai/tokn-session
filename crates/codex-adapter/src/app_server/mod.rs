@@ -784,6 +784,12 @@ impl CodexAdapter {
       Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
         "Codex adapter does not support editing the last user message",
       )),
+      Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose MCP configuration for a single session",
+      )),
+      Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose live subagent management",
+      )),
       Command::CancelTurn => {
         let id =
           session.ok_or_else(|| InteractionError::invalid("Codex cancellation requires an explicit thread ID"))?;

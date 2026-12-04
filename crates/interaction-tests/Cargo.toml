@@ -27,3 +27,6 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+
+[dev-dependencies]
+tokn-session-sdk.workspace = true

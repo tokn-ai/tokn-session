@@ -5,6 +5,14 @@ use axum::body::Body;
 use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
+/// Version of the typed SDK contract served by the private listener.
+pub const SDK_PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, serde::Deserialize, Serialize)]
+pub struct SdkInfo {
+  pub protocol_version: u32,
+}
+
 #[derive(Clone, serde::Deserialize, Serialize)]
 pub struct HostedEndpoint {
   pub port: u16,
@@ -28,6 +36,14 @@ pub fn router(
   };
   Router::new()
     .route("/api/v1/events", get(desktop_events))
+    .route(
+      "/api/v1/sdk_info",
+      post(|| async {
+        Json(SdkInfo {
+          protocol_version: SDK_PROTOCOL_VERSION,
+        })
+      }),
+    )
     .route("/api/v1/get_hosted_endpoint", post(move || async move { Json(hosted) }))
     .route(
       "/api/v1/stop_daemon",
@@ -129,12 +145,22 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
   Some(match command {
     "get_session_creation_options" => call!(get_session_creation_options),
     "submit_bound_input" => call!(submit_bound_input),
+    "get_session_input_receipt" => state
+      .service
+      .get_session_input_receipt(request!("request"))
+      .map_err(invalid)
+      .and_then(encode),
+    "list_session_mcp_servers" => encode(state.service.list_session_mcp_servers(request!("request")).await),
+    "replace_session_mcp_servers" => encode(state.service.replace_session_mcp_servers(request!("request")).await),
+    "list_session_subagents" => encode(state.service.list_session_subagents(request!("request")).await),
+    "cancel_session_subagent" => encode(state.service.cancel_session_subagent(request!("request")).await),
     "list_session_creation_models" => call!(list_session_creation_models),
     "get_managed_session" => call!(get_managed_session),
     "stop_managed_session" => call!(stop_managed_session),
     "resume_managed_session" => call!(resume_managed_session),
     "respond_managed_session_dialog" => call!(respond_managed_session_dialog),
     "create_project_session" => encode(state.service.create_project_session(request!("request")).await),
+    "create_session_with_mcp" => encode(state.service.create_session_with_mcp(request!("request")).await),
     "get_runtime_instance_status" => {
       let instance: String = request!("instance_id");
       state.service.runtime_instance_status(&instance).map_err(invalid)

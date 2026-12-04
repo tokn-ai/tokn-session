@@ -28,6 +28,7 @@ pub(super) enum Handle {
     adapter: Arc<tokn_grok_adapter::GrokAdapter>,
     history_root: PathBuf,
     directory: PathBuf,
+    mcp_directory: Option<PathBuf>,
   },
   Dsh(Arc<tokn_dsh_adapter::DshAdapter>),
 }
@@ -201,6 +202,7 @@ pub(super) async fn open(
   id: &str,
   profile: &RpcResolvedProfile,
   reviewer: Option<crate::CodexHumanCommandReviewer>,
+  grok_mcp_directory: Option<PathBuf>,
 ) -> Result<Handle, String> {
   let owned = profile.profile.mode == RpcRuntimeMode::Managed;
   let result = match profile.profile.provider {
@@ -344,6 +346,7 @@ pub(super) async fn open(
         adapter: Arc::new(adapter),
         history_root,
         directory,
+        mcp_directory: grok_mcp_directory,
       })
     }
     Provider::Dsh => {
@@ -446,6 +449,11 @@ impl core_runtime::RuntimeHandle for Handle {
     request: &'a core_runtime::CreateNativeSessionRequest,
   ) -> AdapterFuture<'a, Result<core_runtime::NativeSessionDescriptor, InteractionError>> {
     Box::pin(async move {
+      if !request.initial_mcp_servers.is_empty() && !matches!(self, Self::Grok { .. }) {
+        return Err(InteractionError::unsupported(
+          "This provider does not accept initial session MCP servers",
+        ));
+      }
       let (native_id, working_directory, history_path) = match self {
         Self::Codex(adapter) => {
           let created = adapter
@@ -508,9 +516,23 @@ impl core_runtime::RuntimeHandle for Handle {
           (native_id, created.working_directory, Some(history_path))
         }
         Self::Grok {
-          adapter, history_root, ..
+          adapter,
+          history_root,
+          mcp_directory,
+          ..
         } => {
-          let created = adapter.create_session(request.model.clone()).await?;
+          let config_directory = if request.initial_mcp_servers.is_empty() {
+            None
+          } else {
+            Some(mcp_directory.clone().ok_or_else(|| {
+              InteractionError::unavailable(
+                "Initial session MCP servers require a private daemon configuration directory",
+              )
+            })?)
+          };
+          let created = adapter
+            .create_session_with_mcp(request.model.clone(), &request.initial_mcp_servers)
+            .await?;
           let native_id = created
             .target
             .session_id
@@ -519,6 +541,23 @@ impl core_runtime::RuntimeHandle for Handle {
             .map_err(|_| {
               InteractionError::uncertain("Grok Build returned a session outside the expected history layout")
             })?;
+          if created.working_directory != request.working_directory {
+            return Err(InteractionError::uncertain(
+              "Grok Build returned a session for a different project",
+            ));
+          }
+          if let Some(configuration) = config_directory {
+            let id = native_id.clone();
+            let path = history_path.clone();
+            let servers = request.initial_mcp_servers.clone();
+            let saved =
+              tokio::task::spawn_blocking(move || session_mcp::save(&configuration, &id, &path, servers)).await;
+            if !matches!(saved, Ok(Ok(()))) {
+              return Err(InteractionError::uncertain(
+                "Grok created a session but its private MCP configuration could not be saved. Its first message was not sent.",
+              ));
+            }
+          }
           (native_id, created.working_directory, Some(history_path))
         }
         Self::Dsh(adapter) => {
@@ -593,6 +632,7 @@ impl core_runtime::RuntimeHandle for Handle {
         adapter,
         history_root,
         directory,
+        mcp_directory,
       } = self
       {
         let locator = crate::model::decode_session_key(key).map_err(HistoryActivationError::NotActivated)?;
@@ -604,16 +644,23 @@ impl core_runtime::RuntimeHandle for Handle {
         let root = history_root.clone();
         let directory = directory.clone();
         let native_id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-          tokn_session_grok::verify_session_path(&root, &directory, &native_id, &locator.source_path)
+        let configuration = mcp_directory.clone();
+        let servers = tokio::task::spawn_blocking(move || {
+          tokn_session_grok::verify_session_path(&root, &directory, &native_id, &locator.source_path)?;
+          let Some(configuration) = configuration else {
+            return Ok(None);
+          };
+          let expected = tokn_session_grok::session_path(&root, &directory, &native_id)?;
+          session_mcp::load(&configuration, &native_id, &expected)
         })
         .await
         .map_err(|_| HistoryActivationError::NotActivated("Could not verify Grok Build history".into()))?
         .map_err(HistoryActivationError::NotActivated)?;
-        adapter
-          .resume_session(id)
-          .await
-          .map_err(|error| HistoryActivationError::Unconfirmed(error.message))?;
+        match servers {
+          Some(servers) => adapter.resume_session_with_mcp(id, &servers).await,
+          None => adapter.resume_session(id).await,
+        }
+        .map_err(|error| HistoryActivationError::Unconfirmed(error.message))?;
         return Ok(());
       }
       let Self::ZCode { adapter, history_path } = self else {
@@ -664,7 +711,7 @@ impl Host {
       _ => None,
     };
     let Some(lease) = lease.map(Arc::new) else {
-      return open(runtime_id, profile, reviewer)
+      return open(runtime_id, profile, reviewer, self.grok_mcp_directory.clone())
         .await
         .map(|handle| Arc::new(handle) as Arc<dyn RuntimeHandle>)
         .map_err(RuntimeOpenError::unconfirmed);
@@ -672,6 +719,7 @@ impl Host {
 
     let id = runtime_id.to_owned();
     let profile = profile.clone();
+    let grok_mcp_directory = self.grok_mcp_directory.clone();
     let reservations = self.uncertain_tool_leases.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
     let (accept, accepted) = tokio::sync::oneshot::channel();
@@ -684,7 +732,7 @@ impl Host {
           .unwrap_or_else(|error| error.into_inner())
           .push(lease.clone());
       };
-      match open(&id, &profile, reviewer).await {
+      match open(&id, &profile, reviewer, grok_mcp_directory).await {
         Ok(handle) => {
           let pinned = Arc::new(InstalledHandle {
             handle,

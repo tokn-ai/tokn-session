@@ -20,6 +20,7 @@ tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokn-session-storage.workspace = true
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

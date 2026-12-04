@@ -3,10 +3,12 @@
 pub mod acp_stdio;
 mod contract;
 pub mod managed_sessions;
+mod mcp;
 mod receipts;
 mod service;
 
 pub use contract::*;
+pub use mcp::*;
 pub use receipts::*;
 pub use service::*;
 

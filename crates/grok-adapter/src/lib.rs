@@ -1,8 +1,10 @@
 //! Managed Grok CLI interaction through ACP v1.
 mod grok;
+mod mcp;
 mod models;
 mod permissions;
 mod session;
+mod subagents;
 mod transport;
 
 use serde::de::DeserializeOwned;
@@ -57,6 +59,7 @@ struct Session {
   models: Vec<ModelChoice>,
   model_route: models::Route,
   prompt: Option<Prompt>,
+  initial_mcp: Option<mcp::McpBaseline>,
 }
 struct Inner {
   descriptor: Mutex<RuntimeDescriptor>,
@@ -125,10 +128,10 @@ impl GrokAdapter {
       if result.agent_info.is_none() {
         result.agent_info = grok::agent_info(metadata);
       }
-      Ok(result)
+      Ok((result, value["_meta"]["grokShell"] == true))
     });
-    let initialization = match initialization {
-      Ok(result) if result.protocol_version == acp::PROTOCOL_VERSION => result,
+    let (initialization, grok_shell) = match initialization {
+      Ok((result, grok_shell)) if result.protocol_version == acp::PROTOCOL_VERSION => (result, grok_shell),
       Ok(_) => {
         inner.transport.close().await?;
         return Err(InteractionError::unsupported(
@@ -148,6 +151,13 @@ impl GrokAdapter {
       .with(Operation::CancelTurn)
       .with(Operation::PendingInteractions)
       .with(Operation::Respond);
+    if grok_shell {
+      capabilities = capabilities
+        .with(Operation::ListMcpServers)
+        .with(Operation::ReplaceMcpServers)
+        .with(Operation::ListSubagents)
+        .with(Operation::CancelSubagent);
+    }
     capabilities.image_input = initialization.agent_capabilities.prompt_capabilities.image;
     inner.descriptor.lock().unwrap().capabilities = capabilities;
     *inner.native.lock().unwrap() = initialization.agent_capabilities;
@@ -157,11 +167,30 @@ impl GrokAdapter {
   }
 
   pub async fn create_session(&self, model: Option<ModelIdentity>) -> Result<CreatedSession, InteractionError> {
-    self.inner.bind(None, model).await
+    self.inner.bind(None, model, None).await
+  }
+  /// Configure client MCP servers on the native session creation request.
+  /// The first prompt waits for these endpoints to become ready.
+  pub async fn create_session_with_mcp(
+    &self,
+    model: Option<ModelIdentity>,
+    servers: &[McpServer],
+  ) -> Result<CreatedSession, InteractionError> {
+    self.inner.bind(None, model, Some(servers)).await
   }
   pub async fn resume_session(&self, native_id: &str) -> Result<CreatedSession, InteractionError> {
     validate_id(native_id)?;
-    self.inner.bind(Some(native_id), None).await
+    self.inner.bind(Some(native_id), None, None).await
+  }
+  /// Restore the client MCP servers for an exact native identity.
+  /// Reusing a resident binding requires its original authorized baseline.
+  pub async fn resume_session_with_mcp(
+    &self,
+    native_id: &str,
+    servers: &[McpServer],
+  ) -> Result<CreatedSession, InteractionError> {
+    validate_id(native_id)?;
+    self.inner.bind(Some(native_id), None, Some(servers)).await
   }
   pub async fn close(&self) -> Result<(), InteractionError> {
     self.inner.disconnect("Grok runtime was closed");
@@ -170,6 +199,45 @@ impl GrokAdapter {
 }
 
 impl Inner {
+  fn check_extension_operation(&self, operation: Operation) -> Result<(), InteractionError> {
+    if self.descriptor.lock().unwrap().capabilities.supports(operation) {
+      Ok(())
+    } else {
+      Err(InteractionError::unsupported(
+        "This Grok runtime does not expose the requested operation",
+      ))
+    }
+  }
+
+  async fn extension_call(
+    &self,
+    operation: Operation,
+    method: &str,
+    params: Value,
+    mutation: bool,
+  ) -> Result<Value, InteractionError> {
+    self.check_extension_operation(operation)?;
+    let result = self.transport.call(method, params, mutation).await;
+    if let Err(error) = &result
+      && error.kind == ErrorKind::Unsupported
+    {
+      self.descriptor.lock().unwrap().capabilities.operations.insert(
+        operation,
+        Capability::unavailable("This Grok version does not support the requested operation"),
+      );
+    }
+    let reply: grok_acp::ExtensionResult<Value> = decode(result?, mutation)?;
+    match (reply.result, reply.error) {
+      (Some(value), None) => Ok(value),
+      _ if mutation => Err(InteractionError::uncertain(
+        "Grok did not confirm the update; inspect current state before retrying",
+      )),
+      _ => Err(InteractionError::unavailable(
+        "Grok could not complete the requested operation",
+      )),
+    }
+  }
+
   fn check_target(&self, target: &SessionTarget) -> Result<(), InteractionError> {
     let descriptor = self.descriptor.lock().unwrap();
     if descriptor.runtime_id != target.runtime_id || descriptor.instance_id != target.instance_id {
@@ -375,6 +443,30 @@ impl InteractionAdapter for GrokAdapter {
           "Grok Build adapter does not support editing the last user message",
         )),
         Command::CancelTurn => self.inner.cancel(required_session(id)?).await,
+        Command::ListMcpServers => self
+          .inner
+          .list_mcp_servers(required_session(id)?)
+          .await
+          .map(Reply::McpServers),
+        Command::ReplaceMcpServers { servers } => {
+          self.inner.replace_mcp_servers(required_session(id)?, &servers).await?;
+          Ok(Reply::Acknowledged)
+        }
+        Command::ListSubagents => self
+          .inner
+          .list_subagents(required_session(id)?)
+          .await
+          .map(Reply::Subagents),
+        Command::CancelSubagent {
+          subagent_id,
+          child_session_id,
+        } => {
+          self
+            .inner
+            .cancel_subagent(required_session(id)?, &subagent_id, &child_session_id)
+            .await?;
+          Ok(Reply::Acknowledged)
+        }
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),
         )),

@@ -46,6 +46,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/dsh`: read-only DSH JSONL/Zstandard session discovery and normalization.
 - `crates/tools`: host executable inventory and private tool installations.
 - `crates/client`: source dispatch and public client API.
+- `crates/sdk`: typed downstream client for daemon-owned sessions and human interactions.
 - `crates/cli`: argument parsing and terminal rendering.
 - `crates/pi`: Pi JSONL session source and normalization.
 - `crates/codex`: Codex JSONL session source and normalization.

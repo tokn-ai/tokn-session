@@ -28,7 +28,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 pulldown-cmark = { version = "0.13.4", default-features = false }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokn-session-relay.workspace = true

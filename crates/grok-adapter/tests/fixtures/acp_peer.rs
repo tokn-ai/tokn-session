@@ -30,6 +30,9 @@ fn main() {
   let scenario = std::env::var("ACP_FIXTURE_SCENARIO").unwrap_or_default();
   let mut prompt = String::new();
   let mut prompt_count = 0;
+  let mut mcp_replacements = 0;
+  let mut initial_mcp_lists = 0;
+  let mut subagent_cancelled = false;
   for line in io::stdin().lock().lines() {
     let line = line.unwrap();
     if !line.contains("\"method\"") {
@@ -74,11 +77,67 @@ fn main() {
         assert!(line.contains("\"readTextFile\":false"));
         assert!(!line.contains("elicitation"));
         if scenario=="no-resume" { reply(id,"{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}"); continue; }
+        if scenario.starts_with("mcp") || scenario.starts_with("subagents") {
+          reply(id, "{\"protocolVersion\":1,\"_meta\":{\"grokShell\":true},\"agentCapabilities\":{\"mcpCapabilities\":{\"http\":true},\"sessionCapabilities\":{\"resume\":{}}}}");
+          continue;
+        }
         reply(id, "{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"fixture\",\"version\":\"1\"},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}},\"promptCapabilities\":{\"image\":true}}}");
+      }
+      "_x.ai/mcp/list" => {
+        assert!(line.contains("\"sessionId\":\"fixture-session\""));
+        if scenario=="mcp-unsupported" {
+          send(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"Unknown command\"}}}}"));
+        } else if scenario == "mcp-initial" {
+          initial_mcp_lists += 1;
+          let endpoint = match initial_mcp_lists {
+            1 => r#""command":"fixture-mcp","args":["--test"],"env":[{"name":"TEST","value":"fixture"}],"session":{"enabled":true,"status":"initializing"}"#,
+            2 => r#""command":"another-configured-mcp","session":{"enabled":true,"status":"ready"}"#,
+            _ => r#""command":"","session":{"enabled":true,"status":"ready"}"#,
+          };
+          reply(id, &format!(r#"{{"result":{{"sessionMcpResolved":true,"servers":[{{"type":"stdio","name":"docs",{endpoint}}}]}}}}"#));
+        } else if scenario == "mcp-initial-http" {
+          reply(id, r#"{"result":{"sessionMcpResolved":true,"servers":[{"type":"http","name":"docs","url":"https://localhost/mcp","session":{"enabled":true,"status":"ready"}}]}}"#);
+        } else if mcp_replacements == 1 {
+          reply(id, "{\"result\":{\"sessionMcpResolved\":true,\"servers\":[{\"type\":\"stdio\",\"name\":\"docs\",\"command\":\"private-marker\",\"env\":[{\"name\":\"TEST\",\"value\":\"private-marker\"}],\"session\":{\"enabled\":true,\"status\":\"ready\",\"tools\":[{\"name\":\"echo\",\"enabled\":true}]}}]}}");
+        } else {
+          reply(id, "{\"result\":{\"sessionMcpResolved\":true,\"servers\":[]}}");
+        }
+      }
+      "_x.ai/session/update_mcp_servers" => {
+        assert!(line.contains("\"sessionId\":\"fixture-session\""));
+        mcp_replacements += 1;
+        if mcp_replacements == 1 {
+          assert!(line.contains("\"mcpServers\":[{\"args\":[\"--test\"],\"command\":"));
+          assert!(line.contains("\"env\":[{\"name\":\"TEST\",\"value\":\"fixture\"}],\"name\":\"docs\"}"));
+        } else {
+          assert!(line.contains("\"mcpServers\":[]"));
+        }
+        if scenario == "mcp-ambiguous" { reply(id, "{\"result\":{\"ok\":false}}"); }
+        else { reply(id, "{\"result\":{\"ok\":true}}"); }
+      }
+      "_x.ai/subagent/list_running" => {
+        assert!(line.contains("\"sessionId\":\"fixture-session\""));
+        let parent = if scenario == "subagents-foreign" { "foreign-session" } else { "fixture-session" };
+        if subagent_cancelled {
+          reply(id, "{\"result\":{\"subagents\":[]}}");
+        } else {
+          reply(id, &format!("{{\"result\":{{\"subagents\":[{{\"subagentId\":\"fixture-agent\",\"parentSessionId\":\"{parent}\",\"childSessionId\":\"fixture-child\",\"subagentType\":\"explore\",\"description\":\"Read the fixture\"}}]}}}}"));
+        }
+      }
+      "_x.ai/subagent/cancel" => {
+        assert!(line.contains("\"subagentId\":\"fixture-agent\""));
+        assert!(!subagent_cancelled);
+        subagent_cancelled = true;
+        reply(id, "{\"result\":{\"subagentId\":\"fixture-agent\",\"cancelled\":true,\"outcome\":{\"kind\":\"cancelled\"}}}");
       }
       "session/new" | "session/resume" => {
         assert!(line.contains("\"yoloMode\":false"));
         assert!(line.contains("\"autoMode\":false"));
+        if scenario == "mcp-initial" {
+          assert!(line.contains(r#""mcpServers":[{"args":["--test"],"command":"fixture-mcp","env":[{"name":"TEST","value":"fixture"}],"name":"docs"}]"#));
+        } else if scenario == "mcp-initial-http" {
+          assert!(line.contains(r#""mcpServers":[{"headers":[{"name":"Authorization","value":"Bearer fixture"}],"name":"docs","type":"http","url":"https://localhost/mcp"}]"#));
+        }
         if method == "session/resume" { assert!(line.contains("\"sessionId\":\"fixture-session\"")); }
         let identity = if method == "session/new" { "\"sessionId\":\"fixture-session\"," } else { "" };
         let extra = if scenario == "prefer-standard" { ",\"models\":{\"ignoredVendorLegacyShape\":true}" }
@@ -113,7 +172,7 @@ fn main() {
           "permission" => { permission(71); permission(72); }
           "cancel" => permission(71),
           "unknown" => send("{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"fs/read_text_file\",\"params\":{}}"),
-          "stop-order" => {},
+          "stop-order" | "mcp-running" => {},
           _ => reply(id, "{\"stopReason\":\"end_turn\"}"),
         }
       }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::workspace::{
-  CreateProjectSessionRequest, ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionSnapshot,
-  SessionCreationError,
+  CreateProjectSessionRequest, CreateSessionWithMcpRequest, ManagedSessionDialogResponse, ManagedSessionRequest,
+  ManagedSessionSnapshot, SessionCreationError,
 };
 
 impl ViewerService {
@@ -18,6 +18,30 @@ impl ViewerService {
   pub async fn create_project_session(
     &self,
     request: CreateProjectSessionRequest,
+  ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    self.admit_project_session(request, Vec::new()).await
+  }
+
+  pub async fn create_session_with_mcp(
+    &self,
+    request: CreateSessionWithMcpRequest,
+  ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    if request.creation.provider != tokn_interaction_core::Provider::Grok || request.initial_mcp_servers.is_empty() {
+      return Err(SessionCreationError::not_started(
+        "Initial session MCP servers require a Grok launch and at least one server",
+      ));
+    }
+    tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers)
+      .map_err(|error| SessionCreationError::not_started(error.message))?;
+    self
+      .admit_project_session(request.creation, request.initial_mcp_servers)
+      .await
+  }
+
+  async fn admit_project_session(
+    &self,
+    request: CreateProjectSessionRequest,
+    initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
     self
       .check_managed_workspace()
@@ -61,7 +85,7 @@ impl ViewerService {
       ));
     }
     if request.provider != tokn_interaction_core::Provider::Pi {
-      if let Some(snapshot) = self.existing_rpc_creation(&request).await? {
+      if let Some(snapshot) = self.existing_rpc_creation(&request, &initial_mcp_servers).await? {
         return Ok(snapshot);
       }
     } else {
@@ -138,7 +162,9 @@ impl ViewerService {
       .await
       .map_err(SessionCreationError::not_started)?;
     if request.provider != tokn_interaction_core::Provider::Pi {
-      return self.start_rpc_creation(request, project, images, runtime_plan).await;
+      return self
+        .start_rpc_creation(request, project, images, runtime_plan, initial_mcp_servers)
+        .await;
     }
     let snapshot = self
       .sessions

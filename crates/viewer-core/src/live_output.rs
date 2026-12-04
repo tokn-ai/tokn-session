@@ -1,7 +1,7 @@
 //! Bounded session previews during a managed prompt's observation window.
 //! Native activity can include background work; it never proves input admission
 //! or supplies identities for persisted transcript records.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tokn_interaction_core::{ExecutionState, RuntimeEvent, RuntimeEventKind, SessionTarget};
 
@@ -9,7 +9,7 @@ const MAX_SESSIONS: usize = 32;
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_PARTS: usize = 64;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionLiveOutput {
   /// Host request identity for this observation window, not native causality.
   pub prompt_id: String,
@@ -17,7 +17,7 @@ pub struct SessionLiveOutput {
   pub truncated: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionLiveOutputPart {
   pub kind: SessionLiveOutputKind,
   pub text: String,
@@ -25,7 +25,7 @@ pub struct SessionLiveOutputPart {
   pub status: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionLiveOutputKind {
   Text,

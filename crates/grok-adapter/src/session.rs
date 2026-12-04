@@ -25,13 +25,27 @@ impl Inner {
     &self,
     native_id: Option<&str>,
     model: Option<ModelIdentity>,
+    initial_mcp: Option<&[McpServer]>,
   ) -> Result<CreatedSession, InteractionError> {
+    let baseline = initial_mcp.map(mcp::McpBaseline::new).transpose()?;
     let _binding = self.binding.lock().await;
     if !self.transport.is_live() {
       return Err(InteractionError::unavailable("Grok runtime is disconnected"));
     }
     if let Some(id) = native_id {
-      if self.sessions.lock().unwrap().contains_key(id) {
+      let sessions = self.sessions.lock().unwrap();
+      if let Some(session) = sessions.get(id) {
+        if let Some(expected) = &baseline
+          && !session
+            .initial_mcp
+            .as_ref()
+            .is_some_and(|actual| actual.fingerprint == expected.fingerprint)
+        {
+          return Err(InteractionError::new(
+            ErrorKind::Conflict,
+            "The resident Grok session was bound with different initial MCP settings",
+          ));
+        }
         return Ok(CreatedSession {
           target: self.target(id),
           working_directory: self.directory.clone(),
@@ -53,9 +67,13 @@ impl Inner {
         ));
       }
     };
+    if initial_mcp.is_some_and(|servers| !servers.is_empty()) {
+      self.check_extension_operation(Operation::ListMcpServers)?;
+    }
+    let wire_servers = self.wire_mcp_servers(initial_mcp.unwrap_or_default())?;
     let params = grok_acp::SessionParams {
       cwd: &self.directory,
-      mcp_servers: &[],
+      mcp_servers: &wire_servers,
       session_id: native_id,
       // Grok otherwise inherits the configured always-approve and auto modes.
       options: grok_acp::SessionOptions {
@@ -76,6 +94,11 @@ impl Inner {
       }
     };
     validate_id(&id).map_err(|_| InteractionError::uncertain("Grok returned an invalid session identity"))?;
+    if native_id.is_none() && self.sessions.lock().unwrap().contains_key(&id) {
+      return Err(InteractionError::uncertain(
+        "Grok returned an already bound session identity for a new session",
+      ));
+    }
     let metadata = grok_acp::ResponseMetadata::from_response(&value);
     grok::verify_session(metadata, &id, &self.directory)?;
     let catalog = models::from_config(result.config_options.as_deref(), None)
@@ -83,7 +106,7 @@ impl Inner {
         InteractionError::uncertain("Grok created or resumed a session but returned an invalid model catalog")
       })?
       .unwrap_or_default();
-    let mut session = make_session(&id, catalog);
+    let mut session = make_session(&id, catalog, baseline);
     if metadata.running_prompt_id.is_some_and(|id| !id.is_null()) {
       session.state.status = ExecutionState::Unknown;
     }
@@ -156,6 +179,15 @@ impl Inner {
       ));
     }
     let prompt = prompt_content(input, self.descriptor.lock().unwrap().capabilities.image_input)?;
+    let pending = self
+      .sessions
+      .lock()
+      .unwrap()
+      .get(id)
+      .and_then(|session| session.initial_mcp.as_ref())
+      .map(|baseline| baseline.pending.clone())
+      .unwrap_or_default();
+    let readiness = self.wait_for_initial_mcp(id, &pending).await;
     let dispatch = self.dispatch.clone().lock_owned().await;
     let (admission, mut receiver) = watch::channel(None);
     let token = request_id;
@@ -167,6 +199,14 @@ impl Inner {
           ErrorKind::Conflict,
           "Grok session is busy or its prior prompt outcome is unknown",
         ));
+      }
+      if let Some(baseline) = &mut session.initial_mcp {
+        if !baseline.pending.is_empty() {
+          // An explicitly accepted live replacement may have superseded
+          // this check while the original endpoints were initializing.
+          readiness?;
+        }
+        baseline.pending.clear();
       }
       session.prompt = Some(Prompt {
         token: token.clone(),
@@ -311,7 +351,7 @@ impl Inner {
   }
 }
 
-fn make_session(id: &str, catalog: models::Catalog) -> Session {
+fn make_session(id: &str, catalog: models::Catalog, initial_mcp: Option<mcp::McpBaseline>) -> Session {
   Session {
     state: SessionState {
       session_id: Some(id.into()),
@@ -323,6 +363,7 @@ fn make_session(id: &str, catalog: models::Catalog) -> Session {
     models: catalog.choices,
     model_route: catalog.route,
     prompt: None,
+    initial_mcp,
   }
 }
 fn apply_catalog(session: &mut Session, catalog: models::Catalog) {

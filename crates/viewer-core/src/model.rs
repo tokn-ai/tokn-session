@@ -402,19 +402,19 @@ pub struct SessionViewRequest {
   pub candidate_session_keys: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionInputStatusRequest {
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInputStatus {
   pub available: bool,
   pub message: String,
   pub max_length: usize,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub delivery_modes: Option<Vec<tokn_interaction_core::DeliveryMode>>,
-  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub resume_required: bool,
   pub images_available: bool,
   pub images_stageable: bool,
@@ -998,16 +998,16 @@ mod tests {
   }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionQuestionStatusRequest {
   pub session_key: String,
   pub question_request_id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SessionQuestionStatus {
-  #[serde(skip_serializing_if = "Vec::is_empty")]
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub secret_question_ids: Vec<String>,
   pub available: bool,
   pub message: String,
@@ -1015,7 +1015,7 @@ pub struct SessionQuestionStatus {
   pub max_length: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionQuestionAnswer {
   pub question_id: String,
@@ -1023,7 +1023,7 @@ pub struct SessionQuestionAnswer {
   pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitSessionQuestionAnswersRequest {
   pub session_key: String,

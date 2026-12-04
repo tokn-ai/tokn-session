@@ -16,7 +16,7 @@ pub fn validate_request(request: &mut SubmitSessionInputRequest) -> Result<(), S
   validate_image_ids(&request.image_ids)
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SubmitSessionInputRequest {
   pub session_key: String,
   pub request_id: String,
@@ -29,7 +29,7 @@ pub struct SubmitSessionInputRequest {
   pub delivery: Option<crate::DeliveryMode>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDeliveryStatus {
   Accepted,
@@ -38,7 +38,7 @@ pub enum InputDeliveryStatus {
   Pending,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SubmitSessionInputResponse {
   pub request_id: String,
   pub status: InputDeliveryStatus,
@@ -154,6 +154,27 @@ impl InputBroker {
 
   pub fn receipt(&self, target: &str, request: &SubmitSessionInputRequest) -> Option<SubmitSessionInputResponse> {
     self.lookup_receipt(target, request, false)
+  }
+
+  /// Read an exact retained message receipt without admitting a request or
+  /// treating an ID/fingerprint conflict as a delivery result.
+  pub fn retained_message_receipt(
+    &self,
+    target: &str,
+    request: &SubmitSessionInputRequest,
+  ) -> Option<SubmitSessionInputResponse> {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .receipts
+      .lookup(
+        &request.request_id,
+        &target.to_owned(),
+        &request_fingerprint(request, false),
+      )
+      .ok()
+      .flatten()
   }
 
   pub fn control_receipt(

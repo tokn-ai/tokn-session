@@ -92,6 +92,7 @@ impl ModelStep {
 
 struct Inner {
   steps: Mutex<VecDeque<ModelStep>>,
+  override_step: Box<dyn Fn(&Value) -> Option<ModelStep> + Send + Sync>,
   requests: Mutex<Vec<Value>>,
   notify: Notify,
 }
@@ -103,8 +104,18 @@ pub struct ModelServer {
 }
 impl ModelServer {
   pub async fn start(steps: Vec<ModelStep>) -> TestResult<Self> {
+    Self::start_with_request_override(steps, |_| None).await
+  }
+
+  /// Reply to explicitly matched auxiliary requests using their own script.
+  /// These requests remain visible and leave the main scripted steps intact.
+  pub async fn start_with_request_override(
+    steps: Vec<ModelStep>,
+    override_step: impl Fn(&Value) -> Option<ModelStep> + Send + Sync + 'static,
+  ) -> TestResult<Self> {
     let inner = Arc::new(Inner {
       steps: Mutex::new(steps.into()),
+      override_step: Box::new(override_step),
       requests: Mutex::new(Vec::new()),
       notify: Notify::new(),
     });
@@ -139,7 +150,12 @@ impl ModelServer {
     self.inner.requests.lock().unwrap().clone()
   }
   pub async fn wait_for_requests(&self, count: usize) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    self
+      .wait_for_requests_with_timeout(count, Duration::from_secs(20))
+      .await
+  }
+  pub async fn wait_for_requests_with_timeout(&self, count: usize, timeout: Duration) -> TestResult {
+    tokio::time::timeout(timeout, async {
       loop {
         let notified = self.inner.notify.notified();
         tokio::pin!(notified);
@@ -171,14 +187,19 @@ impl Drop for ModelServer {
   }
 }
 
-async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) -> axum::response::Response {
-  let request_number = {
-    let mut requests = inner.requests.lock().unwrap();
+impl Inner {
+  fn record_and_answer(&self, request: &Value) -> (usize, Option<ModelStep>) {
+    let mut requests = self.requests.lock().unwrap();
     requests.push(request.clone());
-    requests.len()
-  };
-  inner.notify.notify_waiters();
-  let Some(step) = inner.steps.lock().unwrap().pop_front() else {
+    let step = (self.override_step)(request).or_else(|| self.steps.lock().unwrap().pop_front());
+    self.notify.notify_waiters();
+    (requests.len(), step)
+  }
+}
+
+async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) -> axum::response::Response {
+  let (request_number, step) = inner.record_and_answer(&request);
+  let Some(step) = step else {
     return (
       axum::http::StatusCode::INTERNAL_SERVER_ERROR,
       Json(json!({"error":{"message":"Local model script exhausted","type":"test_script_error"}})),
@@ -214,13 +235,8 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
 /// Codex uses the Responses wire API. Only inference is scripted: the real
 /// app-server still constructs prompts, executes tools and handles RPC input.
 async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) -> axum::response::Response {
-  let request_number = {
-    let mut requests = inner.requests.lock().unwrap();
-    requests.push(request);
-    requests.len()
-  };
-  inner.notify.notify_waiters();
-  let Some(step) = inner.steps.lock().unwrap().pop_front() else {
+  let (request_number, step) = inner.record_and_answer(&request);
+  let Some(step) = step else {
     return (
       axum::http::StatusCode::INTERNAL_SERVER_ERROR,
       Json(json!({"error":{"message":"Local model script exhausted","type":"test_script_error"}})),

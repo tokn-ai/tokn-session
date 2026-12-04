@@ -13,6 +13,7 @@ pub(crate) const PROFILE_FILE: &str = "rpc-runtimes.json";
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_PROFILES: usize = 32;
+pub const MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -710,7 +711,7 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
           .bytes()
           .enumerate()
           .all(|(index, byte)| byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit()))
-        && value.len() <= 16 * 1024
+        && value.len() <= MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES
         && !value.contains('\0')
     })
     && profile

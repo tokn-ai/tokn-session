@@ -1,17 +1,117 @@
 //! Grok Build fields and identifiers on top of standard ACP.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
 pub const UPDATE_METHOD: &str = "_x.ai/session/update";
 pub const ENABLE_ALWAYS_APPROVE_OPTION: &str = "enable-always-approve";
+pub const LIST_MCP_METHOD: &str = "_x.ai/mcp/list";
+pub const REPLACE_MCP_METHOD: &str = "_x.ai/session/update_mcp_servers";
+pub const LIST_SUBAGENTS_METHOD: &str = "_x.ai/subagent/list_running";
+pub const CANCEL_SUBAGENT_METHOD: &str = "_x.ai/subagent/cancel";
 
+/// Grok wraps extension values one level inside ACP's JSON-RPC result.
+#[derive(Deserialize)]
+pub struct ExtensionResult<T> {
+  pub result: Option<T>,
+  pub error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCatalog {
+  pub session_mcp_resolved: Option<bool>,
+  pub servers: Vec<McpCatalogEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct McpCatalogEntry {
+  pub name: String,
+  pub session: Option<McpEntryState>,
+  #[serde(flatten)]
+  pub endpoint: Option<McpCatalogEndpoint>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum McpCatalogEndpoint {
+  Stdio {
+    command: std::path::PathBuf,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: Vec<McpEnvironmentEntry>,
+  },
+  Http {
+    url: String,
+  },
+  #[serde(other)]
+  Other,
+}
+
+#[derive(Deserialize)]
+pub struct McpEnvironmentEntry {
+  pub name: String,
+  pub value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpEntryState {
+  pub enabled: bool,
+  pub status: Option<String>,
+  #[serde(default)]
+  pub auth_required: bool,
+  #[serde(default)]
+  pub setup_required: bool,
+  #[serde(default)]
+  pub tools: Vec<McpTool>,
+}
+
+#[derive(Deserialize)]
+pub struct McpTool {
+  pub name: String,
+  pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SubagentRoster {
+  pub subagents: Vec<SubagentSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSummary {
+  pub subagent_id: String,
+  pub parent_session_id: String,
+  pub child_session_id: String,
+  pub subagent_type: String,
+  pub description: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentCancelResult {
+  pub subagent_id: String,
+  pub cancelled: bool,
+  pub outcome: Option<SubagentCancelOutcome>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum SubagentCancelOutcome {
+  Cancelled,
+  AlreadyFinished,
+  NotFound,
+  #[serde(other)]
+  Unknown,
+}
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionParams<'a> {
+pub struct SessionParams<'a, T = Value> {
   pub cwd: &'a Path,
-  pub mcp_servers: &'a [Value],
+  pub mcp_servers: &'a [T],
   #[serde(skip_serializing_if = "Option::is_none")]
   pub session_id: Option<&'a str>,
   #[serde(rename = "_meta")]

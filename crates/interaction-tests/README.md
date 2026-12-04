@@ -92,6 +92,40 @@ model. It verifies creation, streaming, timed questions, steering, queueing, and
 cancellation. Its published package version and inspected Git revision are
 identified separately; it does not relabel or overwrite a recorded fixture.
 
+## Run the managed SDK acceptance in Docker
+
+Run the SDK through the Tokn Session daemon and OpenCode 2.3.2 on Linux. Supply
+an OpenCode executable for the cached Docker image's architecture. The runtime
+container has networking disabled. A scripted model and the daemon's
+authenticated endpoints communicate over loopback inside the container.
+
+```sh
+TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode scripts/test-sdk-docker.sh
+```
+
+The first scenario creates a session through the public Rust SDK, reconnects while a
+native question is pending, and checks delivery receipts and the original
+session identity. It answers an exact question, allows one harmless file
+write, denies a separate write, and cancels a held turn. The model records
+request counts and the test checks that the denied file stays absent.
+
+The extension scenario saves a managed OpenCode profile through the SDK. The
+model sees the replacement MCP document tool and the overridden `explore`
+subagent. The replacement reads a fixture document over loopback, and the
+profile disables the stock webfetch tool.
+
+To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
+same architecture. The runner gives Grok a separate home and validates its
+session-scoped MCP catalog against a disposable stdio tool.
+
+```sh
+TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
+TOKN_SDK_GROK_BIN=/path/to/linux/grok TOKN_SDK_BUN_BIN=/path/to/linux/bun \
+  scripts/test-sdk-docker.sh
+```
+
+See `scripts/test-sdk-docker.sh --help` for offline builds and Podman support.
+
 ## Capture and replay
 
 ```sh

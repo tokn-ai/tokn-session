@@ -49,7 +49,7 @@ pub enum ManagedSessionStatus {
   Failed,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManagedSessionDialog {
   pub dialog_id: String,
   /// Provider dialog method: confirm, select, input, or editor.
@@ -80,13 +80,13 @@ pub struct ManagedSessionSnapshot {
 
 /// Exactly one identity must be supplied. Session keys are accepted only for
 /// persisted sessions that this host explicitly created.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ManagedSessionRequest {
   pub request_id: Option<String>,
   pub session_key: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ManagedSessionDialogResponse {
   pub request_id: String,
   pub dialog_id: String,

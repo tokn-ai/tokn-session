@@ -289,6 +289,17 @@ impl InteractionService {
     if let Some(id) = &request.target.session_id {
       validate_id(id)?;
     }
+    if let Command::ReplaceMcpServers { servers } = &request.command {
+      validate_mcp_servers(servers)?;
+    }
+    if let Command::CancelSubagent {
+      subagent_id,
+      child_session_id,
+    } = &request.command
+    {
+      validate_id(subagent_id)?;
+      validate_id(child_session_id)?;
+    }
     let entry = self
       .0
       .runtimes
@@ -577,7 +588,12 @@ fn current_descriptor(entry: &RuntimeEntry) -> Result<RuntimeDescriptor, Interac
 
 fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), InteractionError> {
   let matches = match (&request.command, reply) {
-    (Command::Metadata, Reply::Metadata(_)) | (Command::Models, Reply::Models(_)) => true,
+    (Command::Metadata, Reply::Metadata(_))
+    | (Command::Models, Reply::Models(_))
+    | (Command::ListMcpServers, Reply::McpServers(_)) => true,
+    (Command::ListSubagents, Reply::Subagents(children)) => children
+      .iter()
+      .all(|child| validate_id(&child.id).is_ok() && validate_id(&child.session_id).is_ok()),
     (Command::State, Reply::State(state)) => {
       request.target.session_id.is_none() || state.session_id == request.target.session_id
     }
@@ -586,7 +602,14 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
         && (request.target.session_id.is_none() || item.session_id == request.target.session_id)
     }),
     (Command::Message { .. }, Reply::Admission(_))
-    | (Command::EditLastMessage { .. } | Command::Respond { .. } | Command::CancelTurn, Reply::Acknowledged) => true,
+    | (
+      Command::EditLastMessage { .. }
+      | Command::Respond { .. }
+      | Command::ReplaceMcpServers { .. }
+      | Command::CancelSubagent { .. }
+      | Command::CancelTurn,
+      Reply::Acknowledged,
+    ) => true,
     _ => false,
   };
   if matches {

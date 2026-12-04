@@ -6683,6 +6683,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tokn-session-storage",
+ "url",
  "uuid",
 ]
 
@@ -6708,6 +6709,7 @@ dependencies = [
  "tokn-opencode-protocol",
  "tokn-pi-adapter",
  "tokn-pi-protocol",
+ "tokn-session-sdk",
  "uuid",
 ]
 
@@ -7048,6 +7050,18 @@ version = "0.1.1"
 dependencies = [
  "serde_json",
  "tokn-session-core",
+]
+
+[[package]]
+name = "tokn-session-sdk"
+version = "0.1.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokn-interaction-core",
+ "tokn-session-daemon",
+ "tokn-viewer-core",
+ "uuid",
 ]
 
 [[package]]

@@ -33,6 +33,49 @@ pub struct AgentCapabilities {
   pub prompt_capabilities: PromptCapabilities,
   #[serde(default)]
   pub session_capabilities: SessionCapabilities,
+  #[serde(default)]
+  pub mcp_capabilities: McpCapabilities,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct McpCapabilities {
+  #[serde(default)]
+  pub http: bool,
+  #[serde(default)]
+  pub sse: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum McpServer<'a> {
+  Remote(McpRemoteServer<'a>),
+  Stdio {
+    name: &'a str,
+    command: &'a std::path::Path,
+    args: &'a [String],
+    env: Vec<McpNameValue<'a>>,
+  },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum McpRemoteServer<'a> {
+  Http {
+    name: &'a str,
+    url: &'a str,
+    headers: Vec<McpNameValue<'a>>,
+  },
+  Sse {
+    name: &'a str,
+    url: &'a str,
+    headers: Vec<McpNameValue<'a>>,
+  },
+}
+
+#[derive(Serialize)]
+pub struct McpNameValue<'a> {
+  pub name: &'a str,
+  pub value: &'a str,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

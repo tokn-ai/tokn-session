@@ -61,6 +61,364 @@ fn message(target: &SessionTarget, delivery: DeliveryMode) -> InteractionRequest
     },
   )
 }
+
+fn mcp_server() -> McpServer {
+  McpServer {
+    name: "docs".into(),
+    transport: McpTransport::Stdio {
+      command: "fixture-mcp".into(),
+      args: vec!["--test".into()],
+      env: BTreeMap::from([("TEST".into(), "fixture".into())]),
+    },
+  }
+}
+
+#[tokio::test]
+async fn initial_mcp_is_configured_on_create_and_waits_before_the_first_prompt() {
+  let (adapter, directory) = launch("mcp-initial").await;
+  let created = adapter.create_session_with_mcp(None, &[mcp_server()]).await.unwrap();
+  adapter
+    .execute(message(&created.target, DeliveryMode::Prompt))
+    .await
+    .unwrap();
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert_eq!(
+    trace.lines().collect::<Vec<_>>(),
+    [
+      "initialize",
+      "session/new",
+      "_x.ai/mcp/list",
+      "_x.ai/mcp/list",
+      "_x.ai/mcp/list",
+      "session/prompt",
+    ]
+  );
+}
+
+#[tokio::test]
+async fn explicit_mcp_resume_reuses_the_authorized_resident_baseline() {
+  let (adapter, directory) = launch("mcp-initial").await;
+  let servers = [mcp_server()];
+  let restored = adapter
+    .resume_session_with_mcp("fixture-session", &servers)
+    .await
+    .unwrap();
+  assert_eq!(
+    adapter
+      .resume_session_with_mcp("fixture-session", &servers)
+      .await
+      .unwrap()
+      .target,
+    restored.target,
+  );
+  assert_eq!(
+    adapter
+      .resume_session_with_mcp("fixture-session", &[])
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Conflict,
+  );
+  adapter
+    .execute(request(
+      &restored.target,
+      Command::ReplaceMcpServers {
+        servers: servers.to_vec(),
+      },
+    ))
+    .await
+    .unwrap();
+  assert_eq!(
+    adapter
+      .resume_session_with_mcp("fixture-session", &servers)
+      .await
+      .unwrap()
+      .target,
+    restored.target,
+  );
+  adapter
+    .execute(message(&restored.target, DeliveryMode::Prompt))
+    .await
+    .unwrap();
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert_eq!(
+    trace.lines().collect::<Vec<_>>(),
+    [
+      "initialize",
+      "session/resume",
+      "_x.ai/session/update_mcp_servers",
+      "session/prompt"
+    ]
+  );
+}
+
+#[tokio::test]
+async fn initial_mcp_validates_transport_and_sends_remote_auth_only_on_native_create() {
+  let (adapter, directory) = launch("mcp-initial-http").await;
+  let mut server = McpServer {
+    name: "docs".into(),
+    transport: McpTransport::Sse {
+      url: "https://localhost/mcp".into(),
+      headers: BTreeMap::new(),
+    },
+  };
+  assert_eq!(
+    adapter
+      .create_session_with_mcp(None, std::slice::from_ref(&server))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Unsupported,
+  );
+  server.transport = McpTransport::Http {
+    url: "https://localhost/mcp".into(),
+    headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
+  };
+  let created = adapter.create_session_with_mcp(None, &[server]).await.unwrap();
+  adapter
+    .execute(message(&created.target, DeliveryMode::Prompt))
+    .await
+    .unwrap();
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert_eq!(
+    trace.lines().collect::<Vec<_>>(),
+    ["initialize", "session/new", "_x.ai/mcp/list", "session/prompt"]
+  );
+}
+
+#[tokio::test]
+async fn cancels_only_the_current_child_from_the_exact_parent_roster() {
+  let (adapter, directory) = launch("subagents").await;
+  let created = adapter.create_session(None).await.unwrap();
+  let target = &created.target;
+  let interactions = InteractionService::default();
+  interactions.register(std::sync::Arc::new(adapter.clone())).unwrap();
+  let reply = interactions
+    .execute(request(target, Command::ListSubagents))
+    .await
+    .unwrap();
+  let Reply::Subagents(children) = reply else {
+    panic!("Expected child roster")
+  };
+  assert_eq!(
+    children,
+    vec![Subagent {
+      id: "fixture-agent".into(),
+      session_id: "fixture-child".into(),
+      kind: "explore".into(),
+      description: "Read the fixture".into(),
+    }]
+  );
+  let cancel = |child_session_id: &str| {
+    request(
+      target,
+      Command::CancelSubagent {
+        subagent_id: children[0].id.clone(),
+        child_session_id: child_session_id.into(),
+      },
+    )
+  };
+  assert_eq!(
+    interactions
+      .execute(cancel("previous-fixture-child"))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::StaleTarget
+  );
+  let cancel = cancel(&children[0].session_id);
+  for _ in 0..2 {
+    assert!(matches!(
+      interactions.execute(cancel.clone()).await.unwrap(),
+      Reply::Acknowledged
+    ));
+  }
+  assert!(
+    matches!(interactions.execute(request(target, Command::ListSubagents)).await.unwrap(),
+    Reply::Subagents(children) if children.is_empty())
+  );
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert_eq!(
+    trace
+      .lines()
+      .filter(|method| *method == "_x.ai/subagent/cancel")
+      .count(),
+    1
+  );
+}
+
+#[tokio::test]
+async fn refuses_to_cancel_a_child_reported_under_a_different_parent() {
+  let (adapter, directory) = launch("subagents-foreign").await;
+  let created = adapter.create_session(None).await.unwrap();
+  let cancel = request(
+    &created.target,
+    Command::CancelSubagent {
+      subagent_id: "fixture-agent".into(),
+      child_session_id: "fixture-child".into(),
+    },
+  );
+  assert_eq!(adapter.execute(cancel).await.unwrap_err().kind, ErrorKind::Unavailable);
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert!(!trace.lines().any(|method| method == "_x.ai/subagent/cancel"));
+}
+
+#[tokio::test]
+async fn updates_one_mcp_set_once_and_projects_catalog_without_native_configuration() {
+  let (adapter, directory) = launch("mcp").await;
+  let descriptor = adapter.descriptor();
+  assert!(descriptor.capabilities.supports(Operation::ListMcpServers));
+  assert!(descriptor.capabilities.supports(Operation::ReplaceMcpServers));
+  let created = adapter.create_session(None).await.unwrap();
+  let target = &created.target;
+  let interactions = InteractionService::default();
+  interactions.register(std::sync::Arc::new(adapter.clone())).unwrap();
+  let replace = request(
+    target,
+    Command::ReplaceMcpServers {
+      servers: vec![mcp_server()],
+    },
+  );
+  for _ in 0..2 {
+    assert!(matches!(
+      interactions.execute(replace.clone()).await.unwrap(),
+      Reply::Acknowledged
+    ));
+  }
+  let reply = interactions
+    .execute(request(target, Command::ListMcpServers))
+    .await
+    .unwrap();
+  assert!(!serde_json::to_string(&reply).unwrap().contains("private-marker"));
+  let Reply::McpServers(catalog) = reply else {
+    panic!("Expected MCP catalog")
+  };
+  assert!(catalog.resolved);
+  assert_eq!(
+    catalog.servers,
+    vec![McpServerStatus {
+      name: "docs".into(),
+      state: McpServerState::Ready,
+      tools: vec![McpToolStatus {
+        name: "echo".into(),
+        enabled: true
+      }],
+    }]
+  );
+  interactions
+    .execute(request(target, Command::ReplaceMcpServers { servers: Vec::new() }))
+    .await
+    .unwrap();
+  assert!(
+    matches!(interactions.execute(request(target, Command::ListMcpServers)).await.unwrap(),
+    Reply::McpServers(catalog) if catalog.servers.is_empty())
+  );
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert_eq!(
+    trace
+      .lines()
+      .filter(|method| *method == "_x.ai/session/update_mcp_servers")
+      .count(),
+    2
+  );
+}
+
+#[tokio::test]
+async fn rejects_stale_and_unnegotiated_mcp_targets_and_keeps_uncertain_mutations() {
+  let (adapter, _directory) = launch("mcp-ambiguous").await;
+  let created = adapter.create_session(None).await.unwrap();
+  let mut stale = created.target.clone();
+  stale.instance_id = uuid::Uuid::new_v4().to_string();
+  assert_eq!(
+    adapter
+      .execute(request(&stale, Command::ListMcpServers))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::StaleTarget
+  );
+  let target = &created.target;
+  let sse = McpServer {
+    name: "docs".into(),
+    transport: McpTransport::Sse {
+      url: "http://localhost/mcp".into(),
+      headers: BTreeMap::new(),
+    },
+  };
+  assert_eq!(
+    adapter
+      .execute(request(target, Command::ReplaceMcpServers { servers: vec![sse] }))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Unsupported
+  );
+  assert_eq!(
+    adapter
+      .execute(request(
+        target,
+        Command::ReplaceMcpServers {
+          servers: vec![mcp_server()]
+        }
+      ))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Uncertain
+  );
+}
+
+#[tokio::test]
+async fn native_method_not_found_retires_the_mcp_capability() {
+  let (adapter, directory) = launch("mcp-unsupported").await;
+  let created = adapter.create_session(None).await.unwrap();
+  for _ in 0..2 {
+    assert_eq!(
+      adapter
+        .execute(request(&created.target, Command::ListMcpServers))
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+  }
+  assert!(!adapter.descriptor().capabilities.supports(Operation::ListMcpServers));
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert_eq!(trace.lines().filter(|method| *method == "_x.ai/mcp/list").count(), 1);
+}
+
+#[tokio::test]
+async fn refuses_to_change_mcp_servers_during_a_running_turn() {
+  let (adapter, directory) = launch("mcp-running").await;
+  let created = adapter.create_session(None).await.unwrap();
+  let target = &created.target;
+  let mut events = adapter.subscribe();
+  let running = adapter.clone();
+  let prompt = message(target, DeliveryMode::Prompt);
+  let task = tokio::spawn(async move { running.execute(prompt).await });
+  event(
+    &mut events,
+    |kind| matches!(kind, RuntimeEventKind::State(state) if state.status == ExecutionState::Running),
+  )
+  .await;
+  assert_eq!(
+    adapter
+      .execute(request(
+        target,
+        Command::ReplaceMcpServers {
+          servers: vec![mcp_server()]
+        }
+      ))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Conflict,
+  );
+  adapter.execute(request(target, Command::CancelTurn)).await.unwrap();
+  let _ = task.await.unwrap();
+  let trace = std::fs::read_to_string(directory.path().join("methods.txt")).unwrap();
+  assert!(!trace.lines().any(|method| method == "_x.ai/session/update_mcp_servers"));
+}
 async fn event(
   events: &mut broadcast::Receiver<RuntimeEvent>,
   predicate: impl Fn(&RuntimeEventKind) -> bool,

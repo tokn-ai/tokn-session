@@ -717,6 +717,12 @@ impl InteractionAdapter for ZCodeAdapter {
             .edit_last_message(id, &request.request_id, &expected_message_id, &text)
             .await
         }
+        Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose MCP configuration for a single session",
+        )),
+        Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose live subagent management",
+        )),
         Command::CancelTurn => self.inner.stop_turn(id, &request.request_id).await,
         Command::PendingInteractions => self.inner.pending_interactions(id).await,
         Command::Respond {

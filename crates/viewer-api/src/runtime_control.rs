@@ -108,6 +108,13 @@ mod tests {
       StatusCode::FORBIDDEN
     );
     for command in [
+      "sdk_info",
+      "get_session_input_receipt",
+      "create_session_with_mcp",
+      "list_session_mcp_servers",
+      "replace_session_mcp_servers",
+      "list_session_subagents",
+      "cancel_session_subagent",
       "get_hosted_endpoint",
       "get_tool_inventory",
       "stop_daemon",
@@ -123,12 +130,35 @@ mod tests {
       ask("unknown", "Bearer test-token", false).await.unwrap().status(),
       StatusCode::NOT_FOUND
     );
+    let info = ask("sdk_info", "Bearer test-token", false).await.unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    let body: crate::daemon::SdkInfo =
+      serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
     let response = ask("list_rpc_runtimes", "Bearer test-token", false).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
       body,
       serde_json::to_value(service.list_rpc_runtimes().await.unwrap()).unwrap()
+    );
+    let unsupported_launch = Request::post("/api/v1/create_project_session")
+      .header(header::CONTENT_TYPE, "application/json")
+      .header(header::AUTHORIZATION, "Bearer test-token")
+      .body(Body::from(
+        serde_json::json!({"request": {
+          "request_id": "759b28b2-9f61-4bd2-9b40-99cbf365706d",
+          "project_id": "fixture",
+          "provider": "grok",
+          "prompt": "Test admission",
+          "initial_mcp_servers": [],
+        }})
+        .to_string(),
+      ))
+      .unwrap();
+    assert_eq!(
+      app.clone().oneshot(unsupported_launch).await.unwrap().status(),
+      StatusCode::BAD_REQUEST
     );
     let hosted = crate::router(
       service.clone(),
@@ -138,6 +168,13 @@ mod tests {
       shutdown.clone(),
     );
     for command in [
+      "sdk_info",
+      "get_session_input_receipt",
+      "create_session_with_mcp",
+      "list_session_mcp_servers",
+      "replace_session_mcp_servers",
+      "list_session_subagents",
+      "cancel_session_subagent",
       "get_hosted_endpoint",
       "get_tool_inventory",
       "register_project",

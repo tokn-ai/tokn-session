@@ -66,6 +66,10 @@ agents keep running when a client exits. Use `tokn-session runtime list` to find
 an instance, `tokn-session runtime status <instance-id>` to inspect its sessions,
 and `tokn-session daemon stop` to shut down the local host.
 
+Rust applications can use the [Tokn Session SDK](crates/sdk/README.md) to
+connect to that daemon, create and recover sessions, and respond to native
+questions and permission requests.
+
 Steer and Edit reuse a daemon-bound session. For standalone control, specify
 the owning Codex App Server endpoint or edit the verified saved ZCode session.
 

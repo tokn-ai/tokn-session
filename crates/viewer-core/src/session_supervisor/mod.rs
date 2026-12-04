@@ -28,7 +28,7 @@ pub(crate) fn rpc_message_delivery(provider: Provider) -> DeliveryMode {
   }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionControlRequest {
   pub session_key: String,
@@ -42,14 +42,14 @@ pub struct SetSessionControlRequest {
   pub transport: SessionTransport,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelSessionTurnRequest {
   pub request_id: String,
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionControlStatus {
   pub session_key: String,
   pub provider: ViewerProvider,

@@ -138,6 +138,7 @@ fn request() -> CreationRequest {
     runtime_plan: None,
     runtime_plan_id: None,
     model: None,
+    initial_mcp_servers: Vec::new(),
   }
 }
 
@@ -231,6 +232,37 @@ async fn model_is_part_of_durable_creation_intent_without_changing_message_input
   assert!(manager.receipt(&request).unwrap().is_some());
   request.model = None;
   assert_eq!(manager.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  assert_eq!(host.creates.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn initial_mcp_is_exact_in_the_creation_receipt_without_storing_credentials() {
+  let temporary = tempfile::tempdir().unwrap();
+  let path = temporary.path().join("receipts.json");
+  let host = Arc::new(Host::default());
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let mut request = request();
+  request.provider = Provider::Grok;
+  request.initial_mcp_servers = vec![crate::McpServer::http("fixtures", "https://localhost/test")];
+  let crate::McpTransport::Http { headers, .. } = &mut request.initial_mcp_servers[0].transport else {
+    unreachable!();
+  };
+  headers.insert("Authorization".into(), "Bearer fixture-secret".into());
+  manager.create(request.clone()).await.unwrap();
+  manager.shutdown().await;
+  drop(manager);
+  assert!(!std::fs::read_to_string(&path).unwrap().contains("fixture-secret"));
+
+  let restored = CreationManager::new(Some(path), host.clone()).unwrap();
+  assert!(restored.receipt(&request).unwrap().is_some());
+  restored.create(request.clone()).await.unwrap();
+  let crate::McpTransport::Http { headers, .. } = &mut request.initial_mcp_servers[0].transport else {
+    unreachable!();
+  };
+  headers.insert("Authorization".into(), "Bearer changed-fixture-secret".into());
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  request.initial_mcp_servers.clear();
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
   assert_eq!(host.creates.load(Ordering::SeqCst), 1);
 }
 

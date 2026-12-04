@@ -1,3 +1,4 @@
+use crate::{McpServer, McpServerCatalog};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin};
@@ -39,6 +40,10 @@ pub enum Operation {
   CancelTurn,
   Respond,
   PendingInteractions,
+  ListMcpServers,
+  ReplaceMcpServers,
+  ListSubagents,
+  CancelSubagent,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -103,6 +108,15 @@ pub struct SessionTarget {
   pub runtime_id: String,
   pub instance_id: String,
   pub session_id: Option<String>,
+}
+
+/// An observed running child, scoped to the selected parent session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Subagent {
+  pub id: String,
+  pub session_id: String,
+  pub kind: String,
+  pub description: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -278,6 +292,19 @@ pub enum Command {
     interaction_id: String,
     response: InteractionResponse,
   },
+  /// Observe the credential-free catalog of one bound session.
+  ListMcpServers,
+  /// Replace the caller-supplied set for one bound session. Provider-managed
+  /// policy still applies; fetch the catalog to check tool readiness.
+  ReplaceMcpServers {
+    servers: Vec<McpServer>,
+  },
+  ListSubagents,
+  /// Cancel the specific native child seen in the parent session's roster.
+  CancelSubagent {
+    subagent_id: String,
+    child_session_id: String,
+  },
   CancelTurn,
 }
 impl Command {
@@ -302,13 +329,22 @@ impl Command {
       Self::EditLastMessage { .. } => Operation::EditLastMessage,
       Self::PendingInteractions => Operation::PendingInteractions,
       Self::Respond { .. } => Operation::Respond,
+      Self::ListMcpServers => Operation::ListMcpServers,
+      Self::ReplaceMcpServers { .. } => Operation::ReplaceMcpServers,
+      Self::ListSubagents => Operation::ListSubagents,
+      Self::CancelSubagent { .. } => Operation::CancelSubagent,
       Self::CancelTurn => Operation::CancelTurn,
     }
   }
   pub fn is_mutation(&self) -> bool {
     matches!(
       self,
-      Self::Message { .. } | Self::EditLastMessage { .. } | Self::Respond { .. } | Self::CancelTurn
+      Self::Message { .. }
+        | Self::EditLastMessage { .. }
+        | Self::Respond { .. }
+        | Self::ReplaceMcpServers { .. }
+        | Self::CancelSubagent { .. }
+        | Self::CancelTurn
     )
   }
 }
@@ -344,6 +380,8 @@ pub enum Reply {
   State(SessionState),
   Models(Vec<ModelChoice>),
   Interactions(Vec<PendingInteraction>),
+  McpServers(McpServerCatalog),
+  Subagents(Vec<Subagent>),
   Admission(InputReceipt),
   Acknowledged,
   Pending,

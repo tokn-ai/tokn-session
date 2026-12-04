@@ -5,7 +5,8 @@ pub use tokn_interaction_core::managed_sessions::{
 };
 
 /// An omitted provider preserves the original Pi creation command.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateProjectSessionRequest {
   pub request_id: String,
   pub project_id: String,
@@ -20,8 +21,16 @@ pub struct CreateProjectSessionRequest {
   pub model: Option<SessionCreationModelSelection>,
 }
 
+/// Authenticated native launch with session-specific MCP configuration.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionWithMcpRequest {
+  pub creation: CreateProjectSessionRequest,
+  pub initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
+}
+
 /// A draft choice is scoped to a verified catalog, not a live session revision.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionCreationModelSelection {
   pub model_provider: Option<String>,
   pub model_id: String,
@@ -77,12 +86,12 @@ impl CreateProjectSessionRequest {
   }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionCreationOptionsRequest {
   pub project_id: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCreationRuntime {
   pub profile_id: String,
   pub revision: u64,
@@ -92,7 +101,7 @@ pub struct SessionCreationRuntime {
   pub runtime_plan_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCreationProvider {
   pub provider: tokn_interaction_core::Provider,
   pub available: bool,
@@ -103,20 +112,20 @@ pub struct SessionCreationProvider {
   pub runtime_plan_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCreationOptions {
   pub project_id: String,
   pub providers: Vec<SessionCreationProvider>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectOrigin {
   Manual,
   Discovered,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectDiscoveryState {
   Present,
@@ -124,7 +133,7 @@ pub enum ProjectDiscoveryState {
   Unknown,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RegisteredProject {
   pub project_id: String,
   pub group_key: String,
@@ -144,7 +153,7 @@ pub struct ProjectWorkspaceSnapshot {
   pub projects: Vec<RegisteredProject>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RegisterProjectRequest {
   pub folder_path: String,
   pub name: Option<String>,

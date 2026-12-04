@@ -32,6 +32,8 @@ pub struct CreationRequest {
   pub runtime_plan_id: Option<String>,
   /// Creation-time intent, separate from generic model-on-message support.
   pub model: Option<ModelIdentity>,
+  /// Session-scoped servers supplied before the first provider turn.
+  pub initial_mcp_servers: Vec<crate::McpServer>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -731,6 +733,7 @@ fn validate_request(request: &CreationRequest) -> Result<(), InteractionError> {
 fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
   validate_request_id(&request.request_id).map_err(InteractionError::invalid)?;
   crate::managed_sessions::validate_image_ids(&request.image_ids).map_err(InteractionError::invalid)?;
+  crate::validate_mcp_servers(&request.initial_mcp_servers)?;
   if request.project_id.is_empty()
     || request.project_id.len() > 128
     || request.project_id.chars().any(char::is_control)
@@ -787,7 +790,16 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
     )),
   }
   .map_err(|_| InteractionError::invalid("Invalid creation intent"))?;
-  Ok(format!("{:x}", Sha256::digest(payload)))
+  let mut hash = Sha256::new();
+  hash.update(payload);
+  if !request.initial_mcp_servers.is_empty() {
+    hash.update(b"\0session-mcp-v1\0");
+    hash.update(
+      serde_json::to_vec(&request.initial_mcp_servers)
+        .map_err(|_| InteractionError::invalid("Invalid initial MCP configuration"))?,
+    );
+  }
+  Ok(format!("{:x}", hash.finalize()))
 }
 fn check_fingerprint(receipt: &CreationSnapshot, fingerprint: &str) -> Result<(), InteractionError> {
   if receipt.fingerprint == fingerprint {

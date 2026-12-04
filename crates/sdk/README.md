@@ -1,0 +1,135 @@
+# Tokn Session SDK
+
+Use `tokn-session-sdk` for daemon lifecycle, managed sessions, native input, and
+interactions. Use `tokn-session-client::AgentClient` for direct history discovery
+and normalized history reads.
+
+The SDK and the installed `tokn-session` executable must support the same SDK
+protocol. Call `Client::connect()` to discover a daemon without starting it.
+Call `Client::connect_or_start()` with a CLI executable or a name on the local
+PATH for cold startup. If another daemon is already running, the SDK connects
+to it only after checking its protocol version. Dropping a client leaves the
+daemon and its managed runtimes alive. An explicit `client.shutdown()` stops
+that daemon instance and its owned runtimes.
+
+Use `runtime_profiles` to read the configuration revision and
+`save_runtime_profile` to record a managed executable or an attached endpoint.
+`runtime_inventory` shows the live instances and their capabilities.
+`start_runtime` uses the chosen profile revision. Pass an observed runtime to
+`close_runtime` to stop precisely that instance or detach its connection.
+
+## Create and reconnect
+
+```rust,no_run
+use std::path::Path;
+use tokn_session_sdk::{Client, Provider};
+
+# async fn example() -> Result<(), tokn_session_sdk::Error> {
+let client = Client::connect_or_start(Path::new("tokn-session")).await?;
+let project = client.register_project(Path::new("/path/to/project")).await?;
+let launch = client.prepare_session(&project, Provider::OpenCode, "Summarize this project").await?;
+let session = client.create_session(&launch).await?;
+let snapshot = session.snapshot().await?;
+
+// Retain the prepared launch and any verified key for a later client.
+let verified_key = snapshot.as_ref().and_then(|snapshot| snapshot.session_key.as_deref());
+let recovered = client.recover_session(&launch, verified_key).await?;
+# Ok(())
+# }
+```
+
+Creation may return while the native session or initial prompt is still
+starting. Read `snapshot` for the known native ID, verified session key, and
+first-input state. Persist `CreateSession` in private state if the app needs
+to retry the exact launch. The prepared launch includes the runtime plan
+selected by the daemon. Use `launch_options` and `prepare_session_using` to
+select an explicit profile and choose your own request UUID. If native dispatch
+may have started, recover by its original UUID first.
+
+Use `client.events()` to follow managed snapshots and runtime changes. Take
+a fresh baseline after reconnecting. `Event::SessionNotification` carries the
+opaque session key and latest indexed message preview. Use
+`Session::control_status` for the current runtime, cancellation availability,
+and bounded live output. `Session::input_status` reports live input
+availability. `Session::send` accepts a `Message` with a caller-generated
+UUID and optional provider delivery mode. `Session::input_receipt` reads the
+exact message admission using the original message, including that UUID. An
+unknown receipt can mean the daemon lost or evicted the evidence. An accepted
+receipt confirms admission. The current session state reports turn completion.
+`cancel_turn` requests cancellation through a verified native session key.
+`stop` uses the managed session identity and can cancel a pending creation.
+
+## Human interactions
+
+Call `Session::pending_interactions` and present each `PendingRequest` to the
+operator. `PendingRequest::Native` exposes questions with option labels and
+allowed permission decisions. `PendingRequest::ManagedDialog` carries the
+provider's dialog kind and available controls. Call `Session::respond` with an
+explicit `InteractionResponse`, the interaction selected by the operator, and
+a new request UUID. Keep the UUID and the exact native request when resuming an
+uncertain native reply. The SDK sends its original session, instance and request
+identity so a provider can decline responses for a retired interaction.
+For a managed dialog, inspect the latest snapshot before replying again.
+
+Providers that surface a question in history expose its normalized request ID.
+Use `recorded_question` to check the current answer availability for that
+exact ID and `answer_recorded_question` to submit it. Codex `humanCommand`
+decisions require the focused native Desktop reviewer. Keep prompts,
+credentials, question replies and serialized handles in private application
+state.
+
+## Session extensions
+
+For a new Grok session, prepare the launch with `Provider::Grok` and call
+`launch.with_initial_mcp_servers(servers)?` before `client.create_session(&launch)`.
+Tokn applies these servers before dispatching the first prompt. Store the prepared
+launch privately because it can contain credentials in command arguments,
+environment variables, URLs, or headers. After an ambiguous outcome, recover
+the original launch by its request ID before attempting any retry. A retry
+must use the same server configuration.
+
+The daemon stores the initial set in its private configuration for that native
+session. An explicit send after a restart restores that set when it opens the
+same session. The creation receipt carries a fingerprint of the settings.
+
+Use `session.mcp_servers()` to inspect an already bound runtime. Its
+catalog describes server readiness and exposed tools. Pass the observed
+catalog to `session.replace_mcp_servers` with a fresh request UUID and the
+full desired session override. Supplying an empty list clears the override.
+The runtime instance check prevents applying a mutation to a replacement
+process. Replacements apply to the current instance. A new instance uses the
+session's initial set. Native and administrator configuration can add or
+take precedence over those entries. Provider policies determine which
+registered tools a session can use.
+
+### Grok subagents
+
+Use `session.subagents()` to inspect the active children of a live native
+session. Pass the observed list and the selected child ID to
+`session.cancel_subagent()`. It verifies the runtime instance, parent, and
+child session before cancelling.
+
+`grok::GrokSubagent::new` prepares a custom named project subagent.
+`GrokSubagent::override_builtin` selects `general-purpose`, `explore`, or `plan`
+as the project definition's name. Use the artifact's relative path and Markdown
+to preview the change in the intended checkout. Grok discovers the file under
+`.grok/agents/` and gives a same-name project definition priority.
+
+The definition can configure tool allow and deny selectors, prompt mode, and
+which connected MCP servers are inherited. Grok can keep its native toolset
+when an allow selector is unmapped. Native trust and permissions still govern
+execution. Rendering leaves project files untouched so the app can apply the
+preview alongside its own editing and conflict handling.
+
+### OpenCode tools and subagents
+
+`opencode::Extensions` configures a managed OpenCode profile before launch.
+Supply MCP servers to add tools or override a named server, and supply named
+subagent definitions to add or override a subagent. To use an application
+fetch tool, set `deny_native_web_fetch` and supply the replacement server.
+The model sees the MCP tool under its own name, and OpenCode applies its
+configured permission rules and administrator policy.
+
+Call `extensions.apply_to(&mut profile)` before saving the profile. The SDK
+preserves other supplied environment overrides. Use `to_inline_config` when
+composing an application-owned OpenCode configuration.

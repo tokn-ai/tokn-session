@@ -747,6 +747,12 @@ impl InteractionAdapter for OpenCodeAdapter {
         Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
           "OpenCode adapter does not support editing the last user message",
         )),
+        Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose MCP configuration for a single session",
+        )),
+        Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose live subagent management",
+        )),
         Command::CancelTurn => {
           self.require_v2_session(session).await?;
           self.ensure_open()?;
