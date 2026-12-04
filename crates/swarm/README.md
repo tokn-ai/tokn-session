@@ -142,6 +142,10 @@ the second result without another delivery. Other profiles cannot read it.
 The Pi fixture checks that a confirmed dialog answer remains readable and that
 replaying the request leaves the native turn untouched.
 
+Set `SWARM_FIXTURE_TASK_INTAKE=1` with Grok or OpenCode to test selected task
+context sent to an existing coordinator. The fixture advances the board after
+a native send and checks that the original result remains recoverable.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.
@@ -258,6 +262,33 @@ requests, and reconnects to the same coordinator when the local daemon returns.
 Use the native ID from `coordinator status` to open the full transcript with
 the local `tokn-session show` or Viewer. Share selected findings through the
 project task and handoff commands.
+
+### Send selected task context to a coordinator
+
+Read a shared task with `project task TASK`. Use the board revision from that
+task view to send its context with your private outcome to your existing
+coordinator.
+
+```sh
+request_id=$(uuidgen)
+tokn-swarm project task "$task_id"
+# Use the displayed board revision for this selection.
+printf '%s\n' 'Tell me which acceptance check to run first.' |
+  tokn-swarm project coordinator send --task "$task_id" --at "$board_revision" --request-id "$request_id"
+tokn-swarm project coordinator send-status "$request_id"
+```
+
+The first send requires current project access and the selected board
+revision. Worker and CI activity use a separate revision. The existing
+coordinator receives the task ID, assignment, prompt, and completion state as
+reference material, followed by your private message. The combined message
+must fit the coordinator's message limit.
+
+After a disconnect, look up the request with `send-status`. An exact replay
+uses the same task, board revision, message and request ID to recover the
+original receipt even if the board has moved. A new request needs a current
+selection. Ordinary private sends remain available while the project is
+offline.
 
 ### Recover a worker or coordinator follow-up
 

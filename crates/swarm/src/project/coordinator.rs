@@ -17,6 +17,7 @@ use crate::{print_json, print_line, terminal_text};
 
 mod peer_import;
 mod peer_route;
+mod task_intake;
 mod tool_broker;
 mod tool_calls;
 pub(super) use peer_import::{ImportResolution, import};
@@ -46,6 +47,12 @@ pub(super) enum CoordinatorCommand {
   Watch,
   /// Read a message from stdin and send it to this conversation.
   Send {
+    /// Include one selected shared task as reference material.
+    #[arg(long, requires = "at")]
+    task: Option<String>,
+    /// Use the board revision from the selected task view.
+    #[arg(long, requires = "task")]
+    at: Option<u64>,
     /// Give this send a known ID so its result can be recovered later.
     #[arg(long)]
     request_id: Option<Uuid>,
@@ -221,35 +228,53 @@ pub(super) async fn run(
         result = tokio::signal::ctrl_c() => result.context("cannot listen for interrupt"),
       }
     }
-    CoordinatorCommand::Send { request_id } => {
+    CoordinatorCommand::Send { task, at, request_id } => {
       let message = read_message(io::stdin().lock())?;
       let coordinator = load(&path)?.request_id;
       // Keep the conversation lock across native submission, but leave readback passive.
       let mut operation = None;
-      let operation_slot = &mut operation;
       let path = path.as_path();
-      let result = FollowUps::new(context.state_root, context.credential)
-        .send(
-          Target::Coordinator { coordinator },
-          request_id,
-          &message,
-          None,
-          move |access| async move {
-            match access {
-              Access::Submit => {
-                *operation_slot = Some(Operation::acquire(path)?);
-                let binding = follow_up_binding(path, coordinator)?;
-                tool_broker::ensure(path, &binding, context).await?;
-                let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
-                let receipt = ready_for_follow_up(&managed, &binding).await?;
-                remember_receipt(path, &receipt)?;
-                Ok((managed, receipt))
+      let follow_ups = FollowUps::new(context.state_root, context.credential);
+      let result = if let Some(task) = &task {
+        let selection = task_intake::TaskSelection::new(task, at.context("Use the selected task's board revision")?)?;
+        let operation_slot = &mut operation;
+        let selected = &selection;
+        let outcome = message.as_str();
+        follow_ups
+          .send_task(
+            coordinator,
+            request_id,
+            selected,
+            outcome,
+            move || async move {
+              let (daemon, receipt) = prepare_follow_up(path, coordinator, context, operation_slot)
+                .await
+                .map_err(|_| anyhow::anyhow!("Could not verify the existing coordinator. Check coordinator status"))?;
+              let prompt = selected
+                .read_prompt(context.client, context.credential, outcome)
+                .await?;
+              Ok((prompt, daemon, receipt))
+            },
+            || follow_up_session(path, coordinator),
+          )
+          .await?
+      } else {
+        let operation_slot = &mut operation;
+        follow_ups
+          .send(
+            Target::Coordinator { coordinator },
+            request_id,
+            &message,
+            None,
+            move |access| async move {
+              match access {
+                Access::Submit => prepare_follow_up(path, coordinator, context, operation_slot).await,
+                Access::Recover => follow_up_session(path, coordinator).await,
               }
-              Access::Recover => follow_up_session(path, coordinator).await,
-            }
-          },
-        )
-        .await?;
+            },
+          )
+          .await?
+      };
       if json {
         print_json(&serde_json::json!({"request_id": result.request_id, "status": result.status}))?;
       } else {
@@ -445,6 +470,21 @@ async fn follow_up_session(path: &Path, coordinator: Uuid) -> Result<(Managed, R
   let binding = follow_up_binding(path, coordinator)?;
   let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
   let receipt = existing_receipt(&managed, &binding).await?;
+  Ok((managed, receipt))
+}
+
+async fn prepare_follow_up(
+  path: &Path,
+  coordinator: Uuid,
+  context: &BrokerContext<'_>,
+  operation: &mut Option<Operation>,
+) -> Result<(Managed, Receipt)> {
+  *operation = Some(Operation::acquire(path)?);
+  let binding = follow_up_binding(path, coordinator)?;
+  tool_broker::ensure(path, &binding, context).await?;
+  let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+  let receipt = ready_for_follow_up(&managed, &binding).await?;
+  remember_receipt(path, &receipt)?;
   Ok((managed, receipt))
 }
 

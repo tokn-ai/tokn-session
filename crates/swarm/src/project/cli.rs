@@ -1398,11 +1398,15 @@ mod tests {
     ));
     assert!(matches!(
       project_command(&["coordinator", "send"]).unwrap(),
-      ProjectCommand::Coordinator(CoordinatorCommand::Send { request_id: None })
+      ProjectCommand::Coordinator(CoordinatorCommand::Send {
+        task: None,
+        at: None,
+        request_id: None
+      })
     ));
     assert!(matches!(
       project_command(&["coordinator", "send", "--request-id", REQUEST]).unwrap(),
-      ProjectCommand::Coordinator(CoordinatorCommand::Send { request_id: Some(id) }) if id == request
+      ProjectCommand::Coordinator(CoordinatorCommand::Send { task: None, at: None, request_id: Some(id) }) if id == request
     ));
     assert!(matches!(
       project_command(&["coordinator", "send-status", REQUEST]).unwrap(),
@@ -1412,6 +1416,18 @@ mod tests {
       project_command(&["coordinator", "send-status"]).unwrap(),
       ProjectCommand::Coordinator(CoordinatorCommand::SendStatus { request_id: None })
     ));
+  }
+
+  #[test]
+  fn coordinator_task_and_board_revision_are_selected_together() {
+    let request = Uuid::parse_str(REQUEST).unwrap();
+    assert!(matches!(
+      project_command(&["coordinator", "send", "--task", "selected", "--at", "17", "--request-id", REQUEST]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::Send { task: Some(task), at: Some(17), request_id: Some(id) })
+        if task == "selected" && id == request
+    ));
+    assert!(project_command(&["coordinator", "send", "--task", "selected"]).is_err());
+    assert!(project_command(&["coordinator", "send", "--at", "17"]).is_err());
   }
 
   #[test]

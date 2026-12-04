@@ -198,5 +198,8 @@ run_opencode_coordination() {
     .coordinator_tools | map(.turn) | sort ==
       ["answer","launch_approved","launch_replay","launch_ungranted","plan_allow","plan_deny","request"]
   ' "$evidence_dir/opencode-coordinator-model-audit.json" >/dev/null
+  if [[ ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ]]; then
+    run_task_intake "$reviewer" "$reviewer_native"
+  fi
   printf '%s\n' 'Two private native OpenCode coordinators used scoped Swarm tools, exchanged a peer result, and replayed one human-granted worker after restart.'
 }
