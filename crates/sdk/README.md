@@ -62,6 +62,15 @@ may have started, recover by its original UUID first.
 receipt without resending it. Pass a previously verified session key when
 one is available.
 
+For a session with a verified creation receipt, `session.attach()` and a
+follow-up sent while disconnected use the runtime profile recorded at
+creation. A fresh connection resolves the current revision of that saved
+profile. If it was removed or is incompatible with the session, attachment
+and input report the problem. Sessions created with automatic executable
+discovery keep using discovery for the same provider and folder, including
+after an executable upgrade. Indexed sessions without a creation receipt
+use the host's usual runtime selection.
+
 Call `client.creation_models(&launch)` to present the available first-prompt
 models for the prepared project and runtime. Pass the catalog and the selected
 choice to `launch.with_model(&catalog, choice)` before saving and submitting
@@ -216,7 +225,7 @@ native MCP name and follows Grok's ordinary tool permission flow.
 Use `client.set_grok_web_policy(revision, profile_id, policy)` to update an
 existing profile. `GrokWebPolicy::Inherit` restores Grok's own configuration for
 the next process. A running instance keeps the policy it started with. Close
-that exact instance and start at the new revision to apply the change. After
+that exact instance and reattach the session to apply the new revision. After
 an interrupted write, `runtime_profiles()` reports each saved profile's
 `grok_web_policy` and the catalog revision.
 

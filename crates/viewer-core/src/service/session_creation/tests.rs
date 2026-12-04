@@ -460,6 +460,76 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
 }
 
 #[tokio::test]
+async fn cold_rpc_session_with_removed_profile_does_not_activate_the_default() {
+  use crate::rpc_profiles::RpcRemoveProfileRequest;
+  use crate::rpc_runtime::RpcCloseRuntimeRequest;
+
+  let directory = tempfile::tempdir().unwrap();
+  let history_root = directory.path().canonicalize().unwrap().join("codex");
+  std::fs::create_dir(&history_root).unwrap();
+  let service = service(ViewerProvider::Codex, history_root.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let cwd = PathBuf::from(&project.folder_path);
+  let default = CodexPeer::start(history_root.join("default.jsonl"), cwd.clone(), true).await;
+  let selected = CodexPeer::start(history_root.join("selected.jsonl"), cwd, true).await;
+  save_profile(&service, LiveProvider::Codex, default.endpoint.clone(), None, true).await;
+  let profile_id = save_profile(&service, LiveProvider::Codex, selected.endpoint.clone(), None, false).await;
+  let revision = service.get_rpc_runtime_profiles().await.unwrap().revision;
+  let mut creation = request(&project);
+  creation.runtime_profile_id = Some(profile_id.clone());
+  creation.runtime_revision = Some(revision);
+  service.create_project_session(creation.clone()).await.unwrap();
+  let receipt = settled(&service, &creation.request_id).await;
+  let key = receipt.session_key.unwrap();
+  let target = receipt.created.unwrap().target;
+  assert!(
+    service
+      .close_rpc_runtime(RpcCloseRuntimeRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        runtime_id: target.runtime_id,
+        expected_instance_id: target.instance_id,
+      })
+      .await
+      .unwrap()
+      .closed
+  );
+  service
+    .delete_rpc_runtime_profile(RpcRemoveProfileRequest {
+      expected_revision: revision,
+      profile_id,
+    })
+    .await
+    .unwrap();
+
+  let control = || SessionControlRequest {
+    session_key: key.clone(),
+  };
+  let status = service.get_session_control(control()).await.unwrap();
+  assert!(!status.available);
+  assert!(status.message.contains("runtime profile"), "{}", status.message);
+  let attach = service.attach_session(control()).await.unwrap_err();
+  assert_eq!(attach.kind, ErrorKind::Unavailable);
+  assert_eq!(attach.message, status.message);
+  let send = service
+    .submit_session_input(SubmitSessionInputRequest {
+      delivery: None,
+      request_id: uuid::Uuid::new_v4().to_string(),
+      session_key: key,
+      text: "follow up".into(),
+      image_ids: Vec::new(),
+      model_selection: None,
+    })
+    .await
+    .unwrap();
+  assert_eq!(send.status, InputDeliveryStatus::NotSent);
+  assert_eq!(send.message, status.message);
+  assert_eq!(default.count("initialize"), 0);
+  assert_eq!(selected.count("turn/start"), 1);
+  assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
 async fn rpc_creation_uuid_cannot_admit_pi_while_a_duplicate_rpc_call_observes_it() {
   let directory = tempfile::tempdir().unwrap();
   let history_root = directory.path().join("codex");

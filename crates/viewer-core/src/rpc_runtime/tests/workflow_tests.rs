@@ -243,31 +243,31 @@ async fn activation_readiness_reports_profile_constraints_without_connecting() {
   let manager = manager();
   assert!(
     manager
-      .activation_ready(Provider::Dsh, Path::new("/tmp"))
-      .await
+      .resolve_resume_plan(Provider::Dsh, Path::new("/tmp"), None)
       .is_err()
   );
   assert!(
     manager
-      .activation_ready(Provider::Codex, Path::new("relative"))
-      .await
+      .resolve_resume_plan(Provider::Codex, Path::new("relative"), None)
       .is_err()
   );
-  assert!(manager.activation_ready(Provider::Pi, Path::new("/tmp")).await.is_err());
+  assert!(
+    manager
+      .resolve_resume_plan(Provider::Pi, Path::new("/tmp"), None)
+      .is_err()
+  );
   let mut profile = attached_profile(peer.endpoint.clone());
   profile.is_default = false;
   save_profile(&manager, profile.clone());
   assert!(
     manager
-      .activation_ready(Provider::Codex, Path::new("/tmp"))
-      .await
+      .resolve_resume_plan(Provider::Codex, Path::new("/tmp"), None)
       .is_ok()
   );
   save_profile(&manager, profile);
   assert!(
     manager
-      .activation_ready(Provider::Codex, Path::new("/tmp"))
-      .await
+      .resolve_resume_plan(Provider::Codex, Path::new("/tmp"), None)
       .unwrap_err()
       .contains("default")
   );

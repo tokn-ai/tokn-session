@@ -111,6 +111,26 @@ impl RpcRuntimeManager {
     self.0.resolver.resolve_plan(provider, cwd, selected)
   }
 
+  /// Resolve a runtime plan for verified history without starting a process.
+  pub(crate) fn resolve_resume_plan(
+    &self,
+    provider: Provider,
+    cwd: &std::path::Path,
+    recorded_profile_id: Option<&str>,
+  ) -> Result<tokn_interaction_core::runtime_plan::RuntimePlan, String> {
+    self.ensure_open()?;
+    if provider == Provider::Pi {
+      return Err("Pi continuation requires its verified owned-session runtime".into());
+    }
+    if !cwd.is_absolute() {
+      return Err("This session has no verified working directory for RPC activation".into());
+    }
+    match recorded_profile_id {
+      Some(profile_id) => self.0.resolver.resolve_recorded_plan(provider, cwd, profile_id),
+      None => self.0.resolver.resolve_plan(provider, cwd, None),
+    }
+  }
+
   pub(crate) fn creation_selection(
     &self,
     provider: Provider,

@@ -1,5 +1,5 @@
 use super::{
-  MCP_FIXTURE, configure_model, foreground_requests, is_title_request, wait_for_idle_instance,
+  MCP_FIXTURE, configure_model, foreground_requests, is_title_request, native_id, wait_for_idle_instance,
   wait_for_input_admission, wait_for_ready_session,
 };
 use axum::{Router, routing::get};
@@ -16,9 +16,9 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, InputDeliveryStatus, InteractionKind, InteractionResponse, McpServer, McpTransport, Message, PendingRequest,
-  PermissionDecision, Project, Provider, ResponseReceipt, RuntimeMode, RuntimeProfileInput, Session, Uuid,
-  grok::GrokWebPolicy,
+  AgentRuntime, Client, CreateSession, InputDeliveryStatus, InteractionKind, InteractionResponse, McpServer,
+  McpTransport, Message, PendingRequest, PermissionDecision, Project, Provider, ResponseReceipt, RuntimeMode,
+  RuntimeProfileInput, Session, Uuid, grok::GrokWebPolicy,
 };
 
 const INHERITED_PROFILE: &str = "Grok inherited web tools fixture";
@@ -30,6 +30,7 @@ const DOCUMENT_ID: &str = "fixture-document";
 const DOCUMENT: &str = "The local replacement fixture document.";
 const INHERITED_PROMPT: &str = "List the native tools in the inherited web policy fixture.";
 const DISABLED_PROMPT: &str = "List the native tools in the disabled web policy fixture.";
+const COLD_PROMPT: &str = "List the native tools after attaching the restricted session.";
 const FETCH_PROMPT: &str = "Fetch the known document through the app replacement tool.";
 const LIVE_PROMPT: &str = "Inspect the web tool policy in the original running fixture.";
 const RESTORED_PROMPT: &str = "Inspect the web tool policy after restarting the fixture.";
@@ -99,16 +100,15 @@ async fn sdk_controls_native_grok_web_tools() -> TestResult {
       ("XAI_API_KEY".into(), "offline-web-policy-fixture-key".into()),
     ])),
     credentials: None,
-    is_default: false,
+    is_default: true,
   };
   let initial_revision = client.runtime_profiles().await?.revision;
   let inherited = client
     .save_grok_runtime_profile(initial_revision, input.clone(), GrokWebPolicy::Inherit)
     .await?;
-  // Make the disabled profile the default for later attachment to its native session.
   let input = RuntimeProfileInput {
     name: DISABLED_PROFILE.into(),
-    is_default: true,
+    is_default: false,
     ..input
   };
   let saved = client
@@ -128,11 +128,13 @@ async fn sdk_controls_native_grok_web_tools() -> TestResult {
     .ok_or("Missing disabled profile")?;
   assert_eq!(inherited.grok_web_policy, GrokWebPolicy::Inherit);
   assert_eq!(disabled.grok_web_policy, GrokWebPolicy::DisableSearchAndFetch);
+  assert!(inherited.is_default);
+  assert!(!disabled.is_default);
 
   let runtime = client
     .start_runtime(Uuid::new_v4(), &inherited.profile_id, saved.revision)
     .await?;
-  let baseline = launch(&client, &project, &inherited.profile_id, &replacement, INHERITED_PROMPT).await?;
+  let (_, baseline) = launch(&client, &project, &inherited.profile_id, &replacement, INHERITED_PROMPT).await?;
   assert_eq!(wait_for_idle_instance(&baseline).await?, runtime.instance_id);
   let stock = stock_tools(&model, INHERITED_PROMPT)?;
   assert!(
@@ -144,7 +146,7 @@ async fn sdk_controls_native_grok_web_tools() -> TestResult {
   let runtime = client
     .start_runtime(Uuid::new_v4(), &disabled.profile_id, saved.revision)
     .await?;
-  let session = launch(&client, &project, &disabled.profile_id, &replacement, DISABLED_PROMPT).await?;
+  let (draft, session) = launch(&client, &project, &disabled.profile_id, &replacement, DISABLED_PROMPT).await?;
   assert_eq!(wait_for_idle_instance(&session).await?, runtime.instance_id);
   let disabled_tools = stock_tools(&model, DISABLED_PROMPT)?;
   let removed: Vec<_> = stock.difference(&disabled_tools).map(String::as_str).collect();
@@ -157,6 +159,52 @@ async fn sdk_controls_native_grok_web_tools() -> TestResult {
   assert!(
     added.is_empty(),
     "The native policy added unexpected model tools: {added:?}"
+  );
+
+  let original_key = session.session_key().await?;
+  let original_native = native_id(&session).await?;
+  let prepared_launch = serde_json::to_vec(&draft)?;
+  assert!(client.close_runtime(Uuid::new_v4(), &runtime).await?);
+  client.shutdown().await?;
+  assert!(Client::connect().await?.is_none());
+
+  let calls = model.requests().len();
+  let client = Client::connect_or_start(&cli).await?;
+  let recovered_launch: CreateSession = serde_json::from_slice(&prepared_launch)?;
+  let session = client
+    .recover_session(&recovered_launch, Some(&original_key))
+    .await?
+    .ok_or("Missing prepared Grok session receipt")?;
+  assert_eq!(session.session_key().await?, original_key);
+  assert_eq!(native_id(&session).await?, original_native);
+  let cold = session.input_status().await?;
+  assert!(
+    cold.available && cold.resume_required,
+    "The verified cold session was not ready to resume: {cold:?}"
+  );
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(
+    model.requests().len(),
+    calls,
+    "Recovery and input status sent an implicit model prompt"
+  );
+
+  let attached = session.attach().await?;
+  assert_eq!(attached.session_key, original_key);
+  assert_ne!(attached.instance_id, runtime.instance_id);
+  assert_eq!(
+    model.requests().len(),
+    calls,
+    "Cold attach sent an implicit model prompt"
+  );
+  let runtime = only_runtime(&client, &disabled.profile_id, saved.revision).await?;
+  assert_eq!(attached.instance_id, runtime.instance_id);
+  assert_eq!(native_id(&session).await?, original_native);
+  send_probe(&session, COLD_PROMPT).await?;
+  assert_eq!(
+    stock_tools(&model, COLD_PROMPT)?,
+    disabled_tools,
+    "Cold attachment changed the restrictive native tool policy"
   );
   exercise_replacement(&session, &model, &reads).await?;
 
@@ -171,6 +219,7 @@ async fn sdk_controls_native_grok_web_tools() -> TestResult {
     .ok_or("Missing updated profile")?;
   assert_eq!(restored.grok_web_policy, GrokWebPolicy::Inherit);
   assert_eq!(restored.environment_keys, disabled.environment_keys);
+  assert!(!restored.is_default);
   assert_eq!(client.runtime_profiles().await?, updated);
   assert!(
     client
@@ -187,24 +236,14 @@ async fn sdk_controls_native_grok_web_tools() -> TestResult {
     "Saving the policy changed the existing runtime's tools"
   );
 
-  let original_key = session.session_key().await?;
-  let original_native = native_id(&session).await?;
   assert!(client.close_runtime(Uuid::new_v4(), &runtime).await?);
-  let calls = model.requests().len();
-  let restarted = client
-    .start_runtime(Uuid::new_v4(), &disabled.profile_id, updated.revision)
-    .await?;
-  assert_ne!(restarted.instance_id, runtime.instance_id);
-  let attached = session.attach().await?;
-  assert_eq!(attached.instance_id, restarted.instance_id);
-  assert_eq!(attached.session_key, original_key);
-  assert_eq!(native_id(&session).await?, original_native);
-  assert_eq!(
-    model.requests().len(),
-    calls,
-    "Attaching the restarted runtime sent an implicit model prompt"
-  );
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
   send_probe(&session, RESTORED_PROMPT).await?;
+  let resumed = only_runtime(&client, &disabled.profile_id, updated.revision).await?;
+  assert_ne!(resumed.instance_id, runtime.instance_id);
+  assert_eq!(wait_for_idle_instance(&session).await?, resumed.instance_id);
+  assert_eq!(session.session_key().await?, original_key);
+  assert_eq!(native_id(&session).await?, original_native);
   assert_eq!(stock_tools(&model, RESTORED_PROMPT)?, stock);
 
   assert_eq!(reads.load(Ordering::SeqCst), 1);
@@ -239,14 +278,25 @@ async fn launch(
   profile: &str,
   replacement: &McpServer,
   prompt: &str,
-) -> TestResult<Session> {
+) -> TestResult<(CreateSession, Session)> {
   let draft = client
     .prepare_session_using(project, Provider::Grok, Some(profile), Uuid::new_v4(), prompt)
     .await?
     .with_initial_mcp_servers(vec![replacement.clone()])?;
   let session = client.create_session(&draft).await?;
   wait_for_ready_session(&session).await?;
-  Ok(session)
+  Ok((draft, session))
+}
+
+async fn only_runtime(client: &Client, profile: &str, revision: u64) -> TestResult<AgentRuntime> {
+  let inventory = client.runtime_inventory().await?;
+  let [runtime] = inventory.runtimes.as_slice() else {
+    return Err(format!("Expected one active Grok fixture runtime, got {:?}", inventory.runtimes).into());
+  };
+  assert_eq!(runtime.provider, Provider::Grok);
+  assert_eq!(runtime.profile_id, profile);
+  assert_eq!(runtime.profile_revision, revision);
+  Ok(runtime.clone())
 }
 
 async fn exercise_replacement(session: &Session, model: &ModelServer, reads: &AtomicUsize) -> TestResult {
@@ -322,14 +372,6 @@ async fn send_probe(session: &Session, prompt: &str) -> TestResult {
   let receipt = session.send(&message).await?;
   assert_eq!(receipt.status, InputDeliveryStatus::Accepted, "{}", receipt.message);
   Ok(())
-}
-
-async fn native_id(session: &Session) -> TestResult<String> {
-  session
-    .snapshot()
-    .await?
-    .and_then(|snapshot| snapshot.session_id)
-    .ok_or_else(|| "Missing native Grok session ID".into())
 }
 
 fn stock_tools(model: &ModelServer, prompt: &str) -> TestResult<BTreeSet<String>> {

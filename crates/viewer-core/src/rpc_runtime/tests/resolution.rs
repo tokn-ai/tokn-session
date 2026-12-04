@@ -195,6 +195,151 @@ fn saved_grok_web_policy_is_part_of_the_revision_fenced_launch_plan() {
   assert!(manager.inventory().runtimes.is_empty());
 }
 
+#[test]
+fn recorded_saved_resume_uses_the_same_profile_at_its_current_revision() {
+  let manager = manager();
+  let project = tempfile::tempdir().unwrap();
+  let other = tempfile::tempdir().unwrap();
+  let grok = executable(project.path(), "grok");
+  let input = RpcRuntimeProfileInput {
+    name: "Restricted Grok".into(),
+    provider: Provider::Grok,
+    mode: RpcRuntimeMode::Managed,
+    executable: Some(grok.to_string_lossy().into_owned()),
+    working_directory: Some(project.path().to_string_lossy().into_owned()),
+    endpoint: None,
+    is_default: false,
+    ..attached_profile("unused".into())
+  };
+  let store = manager.profiles().unwrap();
+  let original = store
+    .save_grok_profile(RpcSaveGrokProfileRequest {
+      expected_revision: 0,
+      profile: input.clone(),
+      web_policy: GrokWebPolicy::DisableSearchAndFetch,
+    })
+    .unwrap();
+  let profile_id = &original.profiles[0].profile_id;
+  let default = save_profile(
+    &manager,
+    RpcRuntimeProfileInput {
+      name: "Default Grok".into(),
+      is_default: true,
+      ..input
+    },
+  );
+  assert_eq!(
+    manager
+      .resolve_resume_plan(Provider::Grok, project.path(), None)
+      .unwrap()
+      .configuration
+      .id,
+    default.profile_id,
+  );
+  let recorded = manager
+    .resolve_resume_plan(Provider::Grok, project.path(), Some(profile_id))
+    .unwrap();
+  assert_eq!(&recorded.configuration.id, profile_id);
+  assert_eq!(recorded.configuration.revision, default.expected_revision);
+  assert!(
+    manager
+      .resolve_resume_plan(Provider::Codex, project.path(), Some(profile_id))
+      .is_err()
+  );
+  assert!(
+    manager
+      .resolve_resume_plan(Provider::Grok, other.path(), Some(profile_id))
+      .is_err()
+  );
+  let edited = store
+    .set_grok_web_policy(RpcSetGrokWebPolicyRequest {
+      expected_revision: default.expected_revision,
+      profile_id: profile_id.clone(),
+      web_policy: GrokWebPolicy::Inherit,
+    })
+    .unwrap();
+  let latest = manager
+    .resolve_resume_plan(Provider::Grok, project.path(), Some(profile_id))
+    .unwrap();
+  assert_eq!(&latest.configuration.id, profile_id);
+  assert_eq!(latest.configuration.revision, edited.revision);
+
+  store
+    .remove(RpcRemoveProfileRequest {
+      expected_revision: edited.revision,
+      profile_id: profile_id.clone(),
+    })
+    .unwrap();
+  assert!(
+    manager
+      .resolve_resume_plan(Provider::Grok, project.path(), Some(profile_id))
+      .unwrap_err()
+      .contains("no longer exists")
+  );
+  assert!(manager.inventory().runtimes.is_empty());
+}
+
+#[test]
+fn recorded_discovery_resumes_with_the_updated_executable() {
+  let first_manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  let project = tempfile::tempdir().unwrap();
+  let discovered_executable = executable(bin.path(), "grok");
+  install_environment(&first_manager, bin.path());
+  let old = first_manager
+    .resolve_resume_plan(Provider::Grok, project.path(), None)
+    .unwrap();
+  assert_eq!(
+    uuid::Uuid::parse_str(&old.configuration.id).unwrap().get_version(),
+    Some(uuid::Version::Custom)
+  );
+
+  std::fs::write(&discovered_executable, b"replaced auto-discovered executable").unwrap();
+  let restarted = manager();
+  install_environment(&restarted, bin.path());
+  let saved_executable = executable(bin.path(), "saved-grok");
+  let default = save_profile(
+    &restarted,
+    RpcRuntimeProfileInput {
+      name: "Saved Grok runtime".into(),
+      provider: Provider::Grok,
+      mode: RpcRuntimeMode::Managed,
+      executable: Some(saved_executable.to_string_lossy().into_owned()),
+      working_directory: Some(project.path().to_string_lossy().into_owned()),
+      endpoint: None,
+      ..attached_profile("unused".into())
+    },
+  );
+  assert_eq!(
+    restarted
+      .resolve_resume_plan(Provider::Grok, project.path(), None)
+      .unwrap()
+      .configuration
+      .id,
+    default.profile_id,
+  );
+  let plan = restarted
+    .resolve_resume_plan(Provider::Grok, project.path(), Some(&old.configuration.id))
+    .unwrap();
+  assert_ne!(plan.configuration.id, old.configuration.id);
+  assert_ne!(plan.configuration.id, default.profile_id);
+  let selection = plan.shared_runtime_selection().unwrap();
+  let resolved = restarted
+    .0
+    .resolver
+    .resolve_profile(&selection.profile_id, selection.expected_revision)
+    .unwrap();
+  assert_eq!(resolved.profile.executable.as_deref(), discovered_executable.to_str());
+  assert_eq!(selection.expected_revision, 0);
+  std::fs::write(&discovered_executable, b"second executable replacement").unwrap();
+  assert!(
+    restarted
+      .resolve_plan(Provider::Grok, project.path(), Some(&selection))
+      .is_err()
+  );
+  assert!(restarted.inventory().runtimes.is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn reaped_grok_policy_refusal_allows_a_fresh_profile_revision() {
@@ -416,7 +561,7 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
       manager.creation_selection(provider, &cwd, None).unwrap().is_none(),
       "legacy default receipts remain unpinned"
     );
-    manager.activation_ready(provider, &cwd).await.unwrap();
+    assert_eq!(manager.resolve_resume_plan(provider, &cwd, None).unwrap(), plan);
     assert_eq!(
       core_runtime::RuntimeHost::select_profile(&host, provider, &cwd)
         .await

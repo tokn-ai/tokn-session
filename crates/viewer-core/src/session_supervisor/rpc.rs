@@ -63,10 +63,9 @@ impl SessionSupervisor {
       });
     }
     self
-      .runtimes
-      .activation_ready(provider, &target.cwd)
+      .resolve_session_resume(target)
       .await
-      .map_err(DeliveryError::not_sent)?;
+      .map_err(|error| DeliveryError::not_sent(error.message))?;
     Ok(input::InputCapability {
       message: "Send will connect the configured RPC runtime and resume this session.".into(),
       images_available: matches!(
@@ -243,13 +242,7 @@ impl SessionSupervisor {
         )
         .await
     } else {
-      let descriptor = target.runtime_descriptor().map_err(InteractionError::invalid)?;
-      let supervisor = self.clone();
-      let cwd = target.cwd.clone();
-      let plan = tokio::task::spawn_blocking(move || supervisor.resolve_runtime_plan(provider, &cwd, None))
-        .await
-        .map_err(|_| InteractionError::unavailable("Could not resolve the session runtime"))?
-        .map_err(InteractionError::unavailable)?;
+      let (plan, descriptor) = self.resolve_session_resume(target).await?;
       self
         .runtimes
         .ensure_verified_session(request_id, &target.session_key, plan, descriptor)

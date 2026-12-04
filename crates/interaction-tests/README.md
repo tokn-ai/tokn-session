@@ -138,9 +138,11 @@ the replacement child after reattaching the original session and checks the
 catalog after clearing its definitions. It also checks saved revisions and
 the project's existing Markdown bytes.
 The Grok web policy scenario compares native model tool catalogs with the web
-tools inherited and disabled, approves one app MCP replacement call to a
-loopback document, and restores inherited tools by reattaching the same session
-after a runtime restart.
+tools inherited and disabled. It recovers the original launch after a daemon
+restart, attaches the same native session on its non-default restrictive
+profile, and approves one app MCP replacement call to a loopback document.
+After that profile's policy changes, a cold Send resumes the same session
+on the current saved revision with inherited tools.
 The managed Explore scenario installs, updates, clears, and reapplies a
 same-name project override. Each fresh attachment executes the native child
 with exact approval and checks its instructions and returned result. The case

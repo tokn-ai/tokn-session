@@ -7,13 +7,14 @@ pub use routes::CreationRouteLedger;
 mod tests;
 
 use crate::runtime::{CreatedNativeSession, RuntimeSelection};
+use crate::runtime_plan::VerifiedSessionDescriptor;
 use crate::{AdapterFuture, ErrorKind, InteractionError, MessageInput, ModelIdentity, Provider};
 use persistence::{RequestLease, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
   collections::{BTreeMap, BTreeSet},
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
@@ -119,6 +120,26 @@ pub struct CreationSnapshot {
   pub message: Option<String>,
   #[serde(default)]
   pub cancel_requested: bool,
+}
+
+/// Read the base runtime profile recorded for an exact, verified native history.
+///
+/// The host must supply the same source-bound session key it verified with the
+/// descriptor. The published key supplies source identity for older receipts
+/// whose native acknowledgement omitted its history path. Any path separately
+/// recorded in the acknowledgement must also match. The profile can come
+/// from a confirmed native creation or a verified published planned identity
+/// whose create acknowledgement is uncertain. First-input status is separate.
+///
+/// This bounded, blocking read works before initializing a creation manager.
+/// It starts no process, creates no files, and does not replay work. The host
+/// must still resolve and validate the profile's current configuration.
+pub fn retained_session_profile(
+  state_path: &Path,
+  session_key: &str,
+  history: &VerifiedSessionDescriptor,
+) -> Result<Option<String>, String> {
+  persistence::retained_session_profile(state_path, session_key, history)
 }
 
 /// Implementations supply host policy and exact-source verification. Only
@@ -252,6 +273,16 @@ impl CreationManager {
       .values()
       .cloned()
       .collect()
+  }
+
+  /// Read a verified session's profile from this manager's authoritative store.
+  /// A manager without a configured state path uses its temporary receipt store.
+  pub fn retained_session_profile(
+    &self,
+    session_key: &str,
+    history: &VerifiedSessionDescriptor,
+  ) -> Result<Option<String>, String> {
+    self.0.store.retained_session_profile(session_key, history)
   }
 
   /// Checks immutable intent before reading mutable project/configuration state.

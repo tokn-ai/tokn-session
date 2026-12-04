@@ -40,9 +40,7 @@ impl Store {
   }
 
   fn read(&self) -> Result<Saved, String> {
-    let saved = tokn_session_storage::read_private_json::<Saved>(&self.path, MAX_STATE_BYTES)?.unwrap_or_default();
-    validate(&saved)?;
-    Ok(saved)
+    read_saved(&self.path)
   }
 
   pub fn latest(&self, request_id: &str) -> Result<Option<CreationSnapshot>, String> {
@@ -53,6 +51,14 @@ impl Store {
         .into_iter()
         .find(|receipt| receipt.request_id == request_id),
     )
+  }
+
+  pub fn retained_session_profile(
+    &self,
+    session_key: &str,
+    history: &VerifiedSessionDescriptor,
+  ) -> Result<Option<String>, String> {
+    retained_session_profile(&self.path, session_key, history)
   }
 
   pub fn lease(&self, request_id: &str) -> Result<RequestLease, String> {
@@ -135,6 +141,74 @@ impl Store {
     })
     .map(|_| ())
   }
+}
+
+fn read_saved(path: &Path) -> Result<Saved, String> {
+  let saved = tokn_session_storage::read_private_json::<Saved>(path, MAX_STATE_BYTES)?.unwrap_or_default();
+  validate(&saved)?;
+  Ok(saved)
+}
+
+pub(super) fn retained_session_profile(
+  state_path: &Path,
+  session_key: &str,
+  history: &VerifiedSessionDescriptor,
+) -> Result<Option<String>, String> {
+  if session_key.is_empty() || session_key.len() > 8192 || session_key.chars().any(char::is_control) {
+    return Err("Invalid verified session key".into());
+  }
+  let source = history.history_path().ok_or("Verified history source is missing")?;
+  let native = history.native();
+  let saved = read_saved(state_path).map_err(
+    |_| "Could not read the session creation receipts. Check the daemon's private state before reconnecting.",
+  )?;
+  let mut profile = None;
+  for receipt in &saved.receipts {
+    if receipt.session_key.as_deref() != Some(session_key) {
+      continue;
+    }
+    let (profile_id, native_id, recorded_source) = match (&receipt.created, receipt.phase) {
+      (Some(_), CreationPhase::Admitted | CreationPhase::NativeCreateUncertain) => continue,
+      (Some(created), _) => (
+        created.profile_id.as_str(),
+        created.native.native_id.as_str(),
+        created.native.history_path.as_deref(),
+      ),
+      (None, CreationPhase::NativeCreateUncertain) => {
+        let Some(native_id) = receipt.planned_native_id.as_deref() else {
+          continue;
+        };
+        let Some(profile_id) = receipt
+          .runtime_plan
+          .as_ref()
+          .map(|plan| plan.configuration.id.as_str())
+          .or_else(|| receipt.runtime.as_ref().map(|selection| selection.profile_id.as_str()))
+        else {
+          continue;
+        };
+        (profile_id, native_id, None)
+      }
+      (None, _) => continue,
+    };
+    if receipt.provider != history.provider()
+      || native_id != native.native_id
+      || !same_path(&receipt.working_directory, &native.working_directory)
+      || recorded_source.is_some_and(|path| !same_path(path, source))
+    {
+      return Err("The creation receipt does not match the verified session history".into());
+    }
+    if profile.replace(profile_id).is_some() {
+      return Err("More than one creation receipt matches the verified session history".into());
+    }
+  }
+  Ok(profile.map(str::to_owned))
+}
+
+fn same_path(saved: &Path, verified: &Path) -> bool {
+  if saved == verified {
+    return true;
+  }
+  matches!((saved.canonicalize(), verified.canonicalize()), (Ok(saved), Ok(verified)) if saved == verified)
 }
 
 fn update_saved(path: &Path, mut update: impl FnMut(Option<Saved>) -> Result<Saved, String>) -> Result<Saved, String> {

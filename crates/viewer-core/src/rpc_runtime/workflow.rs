@@ -4,23 +4,6 @@ use super::*;
 use std::path::Path;
 
 impl RpcRuntimeManager {
-  /// Host configuration and executable metadata only: no process, network, or
-  /// native session is activated by checking whether Send can connect.
-  pub(crate) async fn activation_ready(&self, provider: Provider, cwd: &Path) -> Result<(), String> {
-    self.ensure_open()?;
-    if provider == Provider::Pi {
-      return Err("Pi continuation requires its verified owned-session runtime".into());
-    }
-    if !cwd.is_absolute() {
-      return Err("This session has no verified working directory for RPC activation".into());
-    }
-    let manager = self.clone();
-    let cwd = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || manager.resolve_plan(provider, &cwd, None).map(|_| ()))
-      .await
-      .map_err(|_| "Could not check runtime readiness on this machine")?
-  }
-
   pub(crate) async fn ensure_session(
     &self,
     request_id: &str,

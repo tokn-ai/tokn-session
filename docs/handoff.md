@@ -234,8 +234,11 @@ project or bound session. Exact native answers have read-only receipts. SDK
 protocol 4 introduced retained input receipt lookup by session, UUID and
 exact fingerprint without keeping a copy of the prompt. Recovery checks the
 original launch fingerprint, and the private stream signals changes to a
-bound session's pending requests. RPC
-sessions can attach to the exact recorded session without sending a prompt.
+bound session's pending requests. RPC sessions can attach to the exact
+recorded session without sending a prompt. On cold attach or Send, a verified
+creation receipt selects the original saved profile at its current revision,
+or fresh automatic executable discovery if the launch used discovery. Missing
+or incompatible saved profiles surface an error before native activation.
 SDK protocol 5 adds a revision-fenced OpenCode profile extension overlay. It
 preserves private inline JSON and JSONC, replaces same-name MCP and subagents,
 and restores the saved profile base when cleared. Saved changes apply at the
