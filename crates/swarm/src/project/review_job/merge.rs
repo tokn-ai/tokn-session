@@ -130,18 +130,16 @@ impl ReviewJobs<'_> {
 
     // Shared evidence describes the forge's observed PR. The exact-parent
     // confirmation belongs to this receipt and is independent of the moving ref.
-    let ci = view
-      .evidence
-      .as_ref()
-      .filter(|evidence| {
-        parent.is_ok()
-          && evidence.base_sha == expected_base
-          && evidence.base_sha == pull.base.sha
-          && evidence.head_sha == pull.head.sha
-      })
-      .map_or(CiState::Unknown, |evidence| evidence.ci);
+    let previous = view.evidence.as_ref().filter(|evidence| {
+      parent.is_ok()
+        && evidence.base_sha == expected_base
+        && evidence.base_sha == pull.base.sha
+        && evidence.head_sha == pull.head.sha
+    });
+    let mut evidence = pull_evidence(&pull, previous.map_or(CiState::Unknown, |evidence| evidence.ci));
+    evidence.failure_diagnostics = previous.and_then(|evidence| evidence.failure_diagnostics.clone());
     let publication = self
-      .publish_with_readback(job, &view, pull_evidence(&pull, ci), |actual, observed| {
+      .publish_with_readback(job, &view, evidence, |actual, observed| {
         actual.merged && actual.head_sha == observed.head_sha && actual.merge_commit == observed.merge_commit
       })
       .await;

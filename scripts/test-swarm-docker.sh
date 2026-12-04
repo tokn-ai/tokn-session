@@ -308,7 +308,9 @@ wait_for() {
 project() {
   local container=$1
   shift
-  local -a command=(/fixture/out/tokn-swarm --json --workspace /tmp/swarm-board --state-dir /tmp/swarm-service
+  local -a command=(/fixture/out/tokn-swarm)
+  [[ ${SWARM_FIXTURE_PROJECT_TEXT:-} == 1 ]] || command+=(--json)
+  command+=(--workspace /tmp/swarm-board --state-dir /tmp/swarm-service
     --tokn-session /fixture/out/tokn-session project --profile /tmp/swarm-profile)
   if [[ -n ${SWARM_FIXTURE_PROJECT_TIMEOUT:-} ]]; then
     command=(timeout "$SWARM_FIXTURE_PROJECT_TIMEOUT" "${command[@]}")

@@ -188,6 +188,20 @@
 .swarm-workspace__facts dd { margin: 2px 0 0; overflow-wrap: anywhere; font-size: 13px; }
 .swarm-workspace__facts dd > code, .swarm-workspace__facts dd > .swarm-workspace__muted { display: block; font-size: 11px; }
 
+.swarm-workspace__ci-failures { grid-column: 1 / -1; }
+.swarm-workspace__ci-failures ul {
+  display: grid;
+  gap: 4px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.swarm-workspace__ci-failures li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
 .swarm-workspace__review {
   display: grid;
   gap: 8px;

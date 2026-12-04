@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { providerLabel } from "../lib/state";
 import { closeSwarmWorkspace, openSwarmWorkspace, watchSwarmWorkspace } from "../lib/tauri";
 import {
-  PROVIDERS, type SwarmWorkspaceError, type SwarmWorkspaceJob, type SwarmWorkspaceReview,
+  PROVIDERS, type SwarmWorkspaceCiFailure, type SwarmWorkspaceError, type SwarmWorkspaceJob, type SwarmWorkspaceReview,
   type SwarmWorkspaceSnapshot, type SwarmWorkspaceTask,
 } from "../lib/types";
 import { PanelIcon } from "./Icons";
@@ -35,6 +35,10 @@ const WORKTREE_STATUS = {
 const CI_STATUS = {
   pending: "Pending", failing: "Failing", passing: "Passing", none: "No checks", unknown: "Unknown",
 };
+const CI_FAILURE_STATUS = {
+  failure: "Failed", error: "Error", cancelled: "Cancelled", action_required: "Action required",
+  startup_failure: "Startup failed", stale: "Stale", timed_out: "Timed out",
+} satisfies Record<SwarmWorkspaceCiFailure["conclusion"], string>;
 
 function problemCode(error: unknown): SwarmWorkspaceError {
   const message = typeof error === "string" ? error : error instanceof Error ? error.message
@@ -98,6 +102,7 @@ function releaseConnection(connection_id: string) {
 
 function ReviewDetails({ review, checkout_head }: { review: SwarmWorkspaceReview; checkout_head: string | null }) {
   const { link, evidence } = review;
+  const failures = evidence?.failure_diagnostics;
   const state = !evidence ? "Linked" : evidence.merged ? "Merged" : !evidence.open ? "Closed" : evidence.draft ? "Draft" : "Open";
   return <section className="swarm-workspace__review" aria-label="Pull request">
     <h5>{link.repository}#{link.number}</h5>
@@ -109,6 +114,20 @@ function ReviewDetails({ review, checkout_head }: { review: SwarmWorkspaceReview
       </dd></div>
       <div><dt>Review base</dt><dd>{link.base_branch}{evidence && <code>{evidence.base_sha}</code>}</dd></div>
       <div><dt>Review head</dt><dd>{link.head_branch}{evidence && <code>{evidence.head_sha}</code>}</dd></div>
+      {failures && <div className="swarm-workspace__ci-failures">
+        <dt>Failed checks</dt>
+        <dd>
+          {failures.checks.length > 0 && <ul aria-label="Failed checks">
+            {failures.checks.map((check) => <li key={JSON.stringify([check.source, check.label, check.conclusion])}>
+              <span>{check.label}</span>{" "}
+              <span className="swarm-workspace__muted">{CI_FAILURE_STATUS[check.conclusion]}</span>
+            </li>)}
+          </ul>}
+          {failures.omitted_count > 0 && <span className="swarm-workspace__muted">
+            {failures.omitted_count} additional failing {failures.omitted_count === 1 ? "check" : "checks"}
+          </span>}
+        </dd>
+      </div>}
       {evidence?.merge_commit && <div><dt>Merge commit</dt><dd><code>{evidence.merge_commit}</code></dd></div>}
       {review.pending_feedback > 0 && <div><dt>Pending feedback</dt><dd>{review.pending_feedback}</dd></div>}
     </dl>

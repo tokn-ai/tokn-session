@@ -12,10 +12,12 @@ run_swarm_review() (
   stale_note=SWARM_ROUTE_IGNORES_STALE_CHECKOUT
   commit_title='test: Grok corrects the fixture'
   commit_command="git -C '$checkout' -c user.name='Swarm Fixture' -c user.email=swarm-fixture@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --only -m '$commit_title' -- fixture.txt"
+  ci_failures='{"checks":[{"source":"check_run","label":"Export fixture check","conclusion":"failure"},{"source":"commit_status","label":"continuous-integration/export-fixture","conclusion":"error"}],"omitted_count":0}'
 
   as_pilot() { SWARM_FIXTURE_FORGE_ACTOR=pilot project "$owner" "$@"; }
   as_reviewer() { SWARM_FIXTURE_FORGE_ACTOR=reviewer project "$reviewer" "$@"; }
   as_observer() { SWARM_FIXTURE_FORGE_ACTOR=observer project "$observer" "$@"; }
+  as_shared_observer() { SWARM_FIXTURE_FORGE_ACTOR= project "$observer" "$@"; }
   as_pilot_with_read_only_forge() { SWARM_FIXTURE_FORGE_ACTOR=observer project "$owner" "$@"; }
   worker_git() { docker exec "$owner" git -C "$checkout" "$@"; }
   bare_git() { docker exec "$owner" git --git-dir="$bare_path" "$@"; }
@@ -171,6 +173,62 @@ run_swarm_review() (
     ' >/dev/null
   }
 
+  record_shared_ci() {
+    local phase=$1 head=$2 state=$3 kind=ci_failing expected="$ci_failures"
+    local attention="$evidence_dir/attention-$phase.json" timeline="$evidence_dir/timeline-ci-$phase.json"
+    local snapshot="$evidence_dir/ci-snapshot-$phase.json" before after label
+    if [[ $state == passing ]]; then
+      kind=open_review
+      expected=null
+    fi
+
+    docker exec "$observer" test ! -e /tmp/swarm-forge-without-actor
+    before=$(forge_json audit | jq -er .request_count)
+    as_shared_observer attention >"$attention"
+    as_shared_observer timeline export-a --after "$timeline_start" >"$timeline"
+    as_shared_observer status >"$snapshot"
+    if [[ $phase == after-restart ]]; then
+      SWARM_FIXTURE_PROJECT_TEXT=1 as_shared_observer attention >"$evidence_dir/ci-attention.txt"
+      SWARM_FIXTURE_PROJECT_TEXT=1 as_shared_observer timeline export-a --after "$timeline_start" >"$evidence_dir/ci-timeline.txt"
+      for label in 'Export fixture check' 'continuous-integration/export-fixture'; do
+        grep -Fq -- "$label" "$evidence_dir/ci-attention.txt"
+        grep -Fq -- "$label" "$evidence_dir/ci-timeline.txt"
+      done
+      if grep -Fq 'SWARM_CI_FORGE_ONLY_' "$evidence_dir/ci-attention.txt" "$evidence_dir/ci-timeline.txt"; then
+        fail 'CI attention or timeline text exposed forge-only details.'
+      fi
+    fi
+    after=$(forge_json audit | jq -er .request_count)
+    test "$before" = "$after"
+    docker exec "$observer" test ! -e /tmp/swarm-forge-without-actor
+
+    jq -e --arg job "$job" --arg base "$base" --arg head "$head" --arg kind "$kind" --arg state "$state" \
+      --argjson expected "$expected" '
+      any(.items[]; .kind == $kind and .job.job_id == $job and
+        (.pull_request | .base_sha == $base and .head_sha == $head and .ci == $state and .failure_diagnostics == $expected)) and
+      (if $state == "passing" then all(.items[]; .job.job_id != $job or
+        (.kind != "ci_failing" and .pull_request.failure_diagnostics == null)) else true end)
+    ' "$attention" >/dev/null
+    jq -e --arg job "$job" --arg base "$base" --arg head "$head" --arg state "$state" --argjson expected "$expected" '
+      any(.reviews[]; .job == $job and
+        (.evidence | .base_sha == $base and .head_sha == $head and .ci == $state and .failure_diagnostics == $expected))
+    ' "$snapshot" >/dev/null
+    jq -e --arg job "$job" --arg base "$base" --arg old "$old" --arg head "$head" --arg state "$state" \
+      --argjson failure "$ci_failures" --argjson expected "$expected" '
+      def diagnostics($sha; $ci; $details):
+        .kind == "review_updated" and .job == $job and
+          (.evidence | .base_sha == $base and .head_sha == $sha and .ci == $ci and .failure_diagnostics == $details);
+      .history_gap == false and any(.events[]; diagnostics($old; "failing"; $failure)) and
+        any(.events[]; diagnostics($head; $state; $expected))
+    ' "$timeline" >/dev/null
+    if grep -Fq 'SWARM_CI_FORGE_ONLY_' "$attention" "$timeline" "$snapshot"; then
+      fail 'Shared CI diagnostics exposed forge-only details.'
+    fi
+    jq -n --arg head "$head" --argjson count "$after" '
+      {head_sha:$head, forge_request_count:$count, observer_forge_requests:0}
+    ' >"$evidence_dir/ci-observer-$phase.json"
+  }
+
   publish_revision() {
     as_pilot publish-revision "$job" --expect-base "$base" --remote origin "$@"
   }
@@ -319,25 +377,30 @@ run_swarm_review() (
   open_worker_pull
   initial_pushes=$(receive_count)
   as_reviewer review "$job" --expect-base "$base" --expect-head "$old" --diff >"$evidence_dir/failed-review.json"
-  jq -e --arg base "$base" --arg old "$old" '
+  jq -e --arg base "$base" --arg old "$old" --argjson failure "$ci_failures" '
     .shared.link.repository == "fixture-owner/swarm-reviews" and .shared.link.number == 7 and
     .shared.link.base_branch == "dev" and .shared.link.head_branch == "export-a" and
     .shared.evidence.base_sha == $base and .shared.evidence.head_sha == $old and .shared.evidence.ci == "failing" and
-    .snapshot.checks.head_sha == $old and (.snapshot.diff | contains("+FAIL"))
+    .shared.evidence.failure_diagnostics == $failure and
+    .snapshot.checks.head_sha == $old and (.snapshot.diff | contains("+FAIL")) and
+    any(.snapshot.checks.runs[]; .name == "Export fixture check" and
+      (.details_url | contains("SWARM_CI_FORGE_ONLY_CHECK_URL"))) and
+    any(.snapshot.checks.statuses[]; .context == "continuous-integration/export-fixture" and .state == "error" and
+      (.target_url | contains("SWARM_CI_FORGE_ONLY_STATUS_URL")))
   ' "$evidence_dir/failed-review.json" >/dev/null
   epoch=$(jq -er .shared.epoch "$evidence_dir/failed-review.json")
   review_attention as_reviewer ci_failing "$old" failing
 
-  as_reviewer attention >"$evidence_dir/attention-before-restart.json"
+  record_shared_ci before-restart "$old" failing
   stop_project
   serve
-  as_reviewer attention >"$evidence_dir/attention-after-restart.json"
+  record_shared_ci after-restart "$old" failing
   jq -es '.[0] as $before | .[1] | .project_id == $before.project_id and
     .member_id == $before.member_id and .revision >= $before.revision' "$evidence_dir/attention-before-restart.json" \
     "$evidence_dir/attention-after-restart.json" >/dev/null
   review_attention as_reviewer ci_failing "$old" failing
   test "$(as_pilot job "$job" --local | jq -er .receipt.session_id)" = "$worker"
-  printf '%s\n' 'The reviewer recovered the failed check after the project host restarted.'
+  printf '%s\n' 'The observer read both named CI failures from the project before and after restart with no forge requests.'
 
   stale=$(new_id)
   wrong=$(new_id)
@@ -466,6 +529,7 @@ run_swarm_review() (
 
   stop_project
   serve
+  record_shared_ci passing-after-restart "$revised" passing
   as_reviewer timeline export-a --after "$timeline_checkpoint" >"$evidence_dir/timeline-resumed.json"
   jq -e --arg job "$job" --arg base "$base" --arg head "$revised" --argjson epoch "$epoch" \
     --argjson checkpoint "$timeline_checkpoint" '

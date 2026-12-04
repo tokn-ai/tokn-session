@@ -922,7 +922,10 @@ fn display_review_summary(review: &ReviewSummary) -> Result<()> {
       Some(commit) => format!("head {}  merged as {commit}", evidence.head_sha),
       None => format!("head {}  merged", evidence.head_sha),
     },
-    Some(evidence) => format!("HEAD {}  CI {:?}", evidence.head_sha, evidence.ci),
+    Some(evidence) => format!(
+      "base {}  HEAD {}  CI {:?}",
+      evidence.base_sha, evidence.head_sha, evidence.ci
+    ),
     None => "awaiting review evidence".into(),
   };
   print_line(format_args!(
@@ -931,7 +934,31 @@ fn display_review_summary(review: &ReviewSummary) -> Result<()> {
     review.link.number,
     review.job,
     review.pending_feedback
-  ))
+  ))?;
+  display_failure_diagnostics(
+    review
+      .evidence
+      .as_ref()
+      .and_then(|evidence| evidence.failure_diagnostics.as_ref()),
+  )
+}
+
+pub(super) fn display_failure_diagnostics(diagnostics: Option<&super::reviews::FailureDiagnostics>) -> Result<()> {
+  let Some(diagnostics) = diagnostics else { return Ok(()) };
+  for check in &diagnostics.checks {
+    print_line(format_args!(
+      "  {}  {}",
+      crate::terminal_text(&check.label),
+      check.conclusion.as_str().replace('_', " "),
+    ))?;
+  }
+  if diagnostics.omitted_count > 0 {
+    print_line(format_args!(
+      "  Additional failing checks {}",
+      diagnostics.omitted_count
+    ))?;
+  }
+  Ok(())
 }
 
 fn display_review(review: &Detail, json: bool) -> Result<()> {

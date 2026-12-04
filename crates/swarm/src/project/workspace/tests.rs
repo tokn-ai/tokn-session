@@ -8,7 +8,7 @@ use crate::board::Task;
 use crate::project::artifacts::{ArtifactInput, DecisionInput};
 use crate::project::cli::Profile;
 use crate::project::peer_exchange::{PeerRequestInput, PeerRequestKind};
-use crate::project::reviews::FeedbackInput;
+use crate::project::reviews::{CiFailure, CiFailureConclusion, CiFailureSource, FailureDiagnostics, FeedbackInput};
 use crate::project::transport::{TlsListener, router};
 use crate::project::{Change, Command, JobObservation, ReviewEvidence, SharedReviewLink, SharedTarget, Store};
 
@@ -215,6 +215,14 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
           base_sha: base.clone(),
           head_sha: head.clone(),
           ci: CiState::Failing,
+          failure_diagnostics: Some(FailureDiagnostics {
+            checks: vec![CiFailure {
+              source: CiFailureSource::CheckRun,
+              label: "Export checks".into(),
+              conclusion: CiFailureConclusion::Failure,
+            }],
+            omitted_count: 0,
+          }),
           open: true,
           draft: false,
           merged: false,
@@ -328,7 +336,13 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
       view["reviews"][0],
       json!({
         "job": job, "link": { "repository": "example/export", "number": 42, "base_branch": "dev", "head_branch": "review-export" },
-        "epoch": 1, "evidence": { "base_sha": base, "head_sha": head, "ci": "failing", "open": true, "draft": false, "merged": false },
+        "epoch": 1, "evidence": {
+          "base_sha": base, "head_sha": head, "ci": "failing", "open": true, "draft": false, "merged": false,
+          "failure_diagnostics": {
+            "checks": [{ "source": "check_run", "label": "Export checks", "conclusion": "failure" }],
+            "omitted_count": 0
+          }
+        },
         "pending_feedback": 1
       })
     );

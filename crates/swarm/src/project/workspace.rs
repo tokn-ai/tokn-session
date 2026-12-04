@@ -241,11 +241,26 @@ pub struct WorkspaceReviewEvidence {
   pub base_sha: String,
   pub head_sha: String,
   pub ci: WorkspaceCiState,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub failure_diagnostics: Option<WorkspaceFailureDiagnostics>,
   pub open: bool,
   pub draft: bool,
   pub merged: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub merge_commit: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceFailureDiagnostics {
+  pub checks: Vec<WorkspaceCiFailure>,
+  pub omitted_count: usize,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceCiFailure {
+  pub source: &'static str,
+  pub label: String,
+  pub conclusion: &'static str,
 }
 
 #[derive(Serialize)]
@@ -369,6 +384,20 @@ impl WorkspaceSnapshot {
             base_sha: evidence.base_sha,
             head_sha: evidence.head_sha,
             ci: evidence.ci.into(),
+            failure_diagnostics: evidence
+              .failure_diagnostics
+              .map(|diagnostics| WorkspaceFailureDiagnostics {
+                checks: diagnostics
+                  .checks
+                  .into_iter()
+                  .map(|check| WorkspaceCiFailure {
+                    source: check.source.as_str(),
+                    label: check.label,
+                    conclusion: check.conclusion.as_str(),
+                  })
+                  .collect(),
+                omitted_count: diagnostics.omitted_count,
+              }),
             open: evidence.open,
             draft: evidence.draft,
             merged: evidence.merged,
