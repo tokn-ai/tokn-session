@@ -230,8 +230,10 @@ durable session IDs, typed input receipts, events, and explicit replies to
 native questions and permissions. It also lists launch folders and indexed
 sessions, reads history through opaque session keys, selects a first-prompt
 model, reads live model catalogs, and stages native image input against a
-project or bound session. SDK protocol 3 adds read-only receipts for exact native
-answers. Recovery checks the original launch fingerprint, and the private
+project or bound session. Exact native answers have read-only receipts. SDK
+protocol 4 lets apps inspect a retained input receipt by session, UUID and
+exact fingerprint without keeping a copy of the prompt. Recovery checks the
+original launch fingerprint, and the private
 stream signals changes to a bound session's pending requests. RPC
 sessions can attach to the exact recorded session without sending a prompt.
 Grok uses a session's saved MCP configuration before its first prompt and when

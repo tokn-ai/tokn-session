@@ -29,6 +29,15 @@ pub struct SubmitSessionInputRequest {
   pub delivery: Option<crate::DeliveryMode>,
 }
 
+/// Read a retained message receipt by exact identity without the original input.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInputReceiptLookup {
+  pub session_key: String,
+  pub request_id: String,
+  pub fingerprint: [u8; 32],
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDeliveryStatus {
@@ -47,8 +56,8 @@ pub struct SubmitSessionInputResponse {
   pub model_result: Option<crate::managed_sessions::MessageModelResult>,
 }
 
-/// Preserve text-only fingerprints while binding image messages to their ordered
-/// immutable upload identities. Clients can never substitute host paths.
+/// Preserve legacy text and attachment fingerprints.
+/// Use the typed input fingerprint for receipt identity.
 pub fn message_fingerprint(text: &str, image_ids: &[String]) -> [u8; 32] {
   if image_ids.is_empty() {
     return Sha256::digest(text.as_bytes()).into();
@@ -56,29 +65,38 @@ pub fn message_fingerprint(text: &str, image_ids: &[String]) -> [u8; 32] {
   Sha256::digest(serde_json::to_vec(&(text, image_ids)).expect("string message fingerprint")).into()
 }
 
-fn input_fingerprint(request: &SubmitSessionInputRequest) -> [u8; 32] {
-  let legacy: [u8; 32] = match &request.model_selection {
-    None => message_fingerprint(&request.text, &request.image_ids),
-    Some(selection) => {
-      Sha256::digest(serde_json::to_vec(&(&request.text, &request.image_ids, selection)).expect("message fingerprint"))
-        .into()
-    }
-  };
-  match request.delivery {
-    None => legacy,
-    Some(delivery) => {
-      Sha256::digest(serde_json::to_vec(&("input-delivery-v1", legacy, delivery)).expect("delivery fingerprint")).into()
-    }
-  }
+/// Fingerprint a validated message payload for the input receipt ledger.
+/// The ledger separately checks the exact request ID and session identity.
+pub fn input_fingerprint(request: &SubmitSessionInputRequest) -> [u8; 32] {
+  // Encode every shape as the same typed tuple. Arbitrary text could equal
+  // a serialized structured input if the text-only case hashed raw bytes.
+  Sha256::digest(
+    serde_json::to_vec(&(
+      "session-input-v2",
+      &request.text,
+      &request.image_ids,
+      &request.model_selection,
+      request.delivery,
+    ))
+    .expect("typed session input fingerprint"),
+  )
+  .into()
 }
 
 fn request_fingerprint(request: &SubmitSessionInputRequest, control: bool) -> [u8; 32] {
-  let message = input_fingerprint(request);
-  if control {
-    Sha256::digest([b"session-control:".as_slice(), message.as_slice()].concat()).into()
+  receipt_fingerprint(&input_fingerprint(request), control)
+}
+
+fn receipt_fingerprint(fingerprint: &[u8; 32], control: bool) -> [u8; 32] {
+  let namespace = if control {
+    b"session-control:"
   } else {
-    message
-  }
+    b"session-message:"
+  };
+  let mut hash = Sha256::new();
+  hash.update(namespace);
+  hash.update(fingerprint);
+  hash.finalize().into()
 }
 
 const MAX_RECENT_REQUESTS: usize = 1024;
@@ -163,7 +181,17 @@ impl InputBroker {
     target: &str,
     request: &SubmitSessionInputRequest,
   ) -> Option<SubmitSessionInputResponse> {
-    self.retained_receipt(target, request, false)
+    self.retained_message_receipt_by_fingerprint(target, &request.request_id, &input_fingerprint(request))
+  }
+
+  /// Read a message receipt without the original message payload.
+  pub fn retained_message_receipt_by_fingerprint(
+    &self,
+    target: &str,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
+    self.retained_receipt(target, request_id, &receipt_fingerprint(fingerprint, false))
   }
 
   /// Read only the receipt for an exact admitted control.
@@ -172,25 +200,21 @@ impl InputBroker {
     target: &str,
     request: &SubmitSessionInputRequest,
   ) -> Option<SubmitSessionInputResponse> {
-    self.retained_receipt(target, request, true)
+    self.retained_receipt(target, &request.request_id, &request_fingerprint(request, true))
   }
 
   fn retained_receipt(
     &self,
     target: &str,
-    request: &SubmitSessionInputRequest,
-    control: bool,
+    request_id: &str,
+    fingerprint: &[u8; 32],
   ) -> Option<SubmitSessionInputResponse> {
     self
       .0
       .lock()
       .unwrap_or_else(|error| error.into_inner())
       .receipts
-      .lookup(
-        &request.request_id,
-        &target.to_owned(),
-        &request_fingerprint(request, control),
-      )
+      .lookup(request_id, target, fingerprint)
       .ok()
       .flatten()
   }

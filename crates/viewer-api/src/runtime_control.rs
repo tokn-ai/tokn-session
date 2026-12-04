@@ -110,6 +110,7 @@ mod tests {
     for command in [
       "sdk_info",
       "get_session_input_receipt",
+      "lookup_session_input_receipt",
       "get_prepared_session_receipt",
       "list_sdk_session_interactions",
       "respond_sdk_session_interaction",
@@ -185,6 +186,7 @@ mod tests {
     for command in [
       "sdk_info",
       "get_session_input_receipt",
+      "lookup_session_input_receipt",
       "get_prepared_session_receipt",
       "list_sdk_session_interactions",
       "respond_sdk_session_interaction",

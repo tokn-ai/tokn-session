@@ -48,38 +48,54 @@ async fn repeated_requests_deliver_once_and_reject_conflicting_payloads() {
   );
 }
 
-#[test]
-fn omitted_delivery_preserves_legacy_fingerprints() {
-  let mut request = request("hello");
-  assert_eq!(input_fingerprint(&request), Sha256::digest(b"hello").as_slice());
-  request.image_ids = vec!["upload-a".into()];
+#[tokio::test]
+async fn serialized_attachment_payload_cannot_alias_plain_text() {
+  let broker = InputBroker::default();
+  let mut image = request("hello");
+  image.image_ids.push(uuid::Uuid::new_v4().to_string());
+  let mut text = image.clone();
+  text.text = serde_json::to_string(&(&image.text, &image.image_ids)).unwrap();
+  text.image_ids.clear();
+  validate_request(&mut image).unwrap();
+  validate_request(&mut text).unwrap();
+
+  // The former text-only encoding and attachment encoding hashed the same bytes.
   assert_eq!(
-    input_fingerprint(&request),
-    message_fingerprint(&request.text, &request.image_ids)
+    message_fingerprint(&image.text, &image.image_ids),
+    message_fingerprint(&text.text, &text.image_ids),
   );
-  request.model_selection = Some(crate::managed_sessions::MessageModelSelection {
-    model_input_mode: None,
-    model_provider: Some("provider".into()),
-    model_id: "model".into(),
-    expected_revision: "revision".into(),
-    runtime_generation: None,
-  });
-  assert!(
-    serde_json::to_value(request.model_selection.as_ref().unwrap())
+  assert_ne!(input_fingerprint(&image), input_fingerprint(&text));
+  let admitted = broker.submit_with(image, async { Ok(Admission::Accepted) }).await;
+  assert_eq!(admitted.status, InputDeliveryStatus::Accepted);
+  assert!(broker.retained_message_receipt(&text.session_key, &text).is_none());
+  let rejected = broker
+    .submit_with(text, async { panic!("a different input must not dispatch") })
+    .await;
+  assert_eq!(rejected.status, InputDeliveryStatus::NotSent);
+}
+
+#[tokio::test]
+async fn message_lookup_cannot_return_a_control_receipt() {
+  let broker = InputBroker::default();
+  let command = request("control payload");
+  let adopted = broker
+    .submit_control(&command.session_key, command.clone(), async { Ok(Admission::Accepted) })
+    .await;
+  assert_eq!(adopted.status, InputDeliveryStatus::Accepted);
+  for fingerprint in [input_fingerprint(&command), request_fingerprint(&command, true)] {
+    assert!(
+      broker
+        .retained_message_receipt_by_fingerprint(&command.session_key, &command.request_id, &fingerprint)
+        .is_none()
+    );
+  }
+  assert_eq!(
+    broker
+      .retained_control_receipt(&command.session_key, &command)
       .unwrap()
-      .get("model_input_mode")
-      .is_none()
+      .status,
+    InputDeliveryStatus::Accepted
   );
-  let legacy: [u8; 32] = Sha256::digest(
-    serde_json::to_vec(&(
-      &request.text,
-      &request.image_ids,
-      request.model_selection.as_ref().unwrap(),
-    ))
-    .unwrap(),
-  )
-  .into();
-  assert_eq!(input_fingerprint(&request), legacy);
 }
 
 #[tokio::test]

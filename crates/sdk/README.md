@@ -83,9 +83,17 @@ opaque session key and latest indexed message preview. Use
 and bounded live output. `Session::input_status` reports live input
 availability. `Session::send` accepts a `Message` with a caller-generated
 UUID and optional provider delivery mode. `Session::input_receipt` reads the
-exact message admission using the original message, including that UUID. An
-unknown receipt can mean the daemon lost or evicted the evidence. An accepted
-receipt confirms admission. The current session state reports turn completion.
+exact message admission using the original message, including that UUID.
+To avoid saving the prompt, prepare `session.prepare_input_receipt(&message)`
+before sending. Persist the returned handle privately and call
+`session.lookup_input_receipt(&handle)` after reconnecting. The SHA-256
+fingerprint identifies the exact input, including attachment order, model
+intent, and delivery mode. A known or guessed message can be checked against
+the fingerprint, so the handle still needs private storage.
+
+An unknown receipt can mean the daemon lost or evicted the evidence. An
+accepted receipt confirms admission. The current session state reports turn
+completion.
 `cancel_turn` requests cancellation through a verified native session key.
 `stop` uses the managed session identity and can cancel a pending creation.
 

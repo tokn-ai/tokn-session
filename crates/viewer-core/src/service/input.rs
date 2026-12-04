@@ -4,6 +4,7 @@ use crate::model::{
   InputDeliveryStatus, SessionInputStatus, SessionInputStatusRequest, SubmitSessionInputRequest,
   SubmitSessionInputResponse,
 };
+use tokn_interaction_core::admission::{SessionInputReceiptLookup, input_fingerprint};
 
 pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
   match header.agent_role.as_deref() {
@@ -25,22 +26,46 @@ impl ViewerService {
     mut request: SubmitSessionInputRequest,
   ) -> Result<SubmitSessionInputResponse, String> {
     self.check_managed_workspace()?;
-    if input::validate_request(&mut request).is_ok()
-      && let Ok(locator) = decode_session_key(&request.session_key)
-      && let Some(receipt) = self.input_broker.retained_message_receipt(
+    let fingerprint = input::validate_request(&mut request)
+      .is_ok()
+      .then(|| input_fingerprint(&request));
+    Ok(self.retained_input_receipt(&request.session_key, request.request_id, fingerprint))
+  }
+
+  /// Check the exact retained receipt without supplying or resending a prompt.
+  /// For the authenticated native daemon only.
+  pub fn lookup_session_input_receipt(
+    &self,
+    request: SessionInputReceiptLookup,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.check_managed_workspace()?;
+    let fingerprint = uuid::Uuid::parse_str(&request.request_id)
+      .is_ok()
+      .then_some(request.fingerprint);
+    Ok(self.retained_input_receipt(&request.session_key, request.request_id, fingerprint))
+  }
+
+  fn retained_input_receipt(
+    &self,
+    session_key: &str,
+    request_id: String,
+    fingerprint: Option<[u8; 32]>,
+  ) -> SubmitSessionInputResponse {
+    let receipt = fingerprint.and_then(|fingerprint| {
+      let locator = decode_session_key(session_key).ok()?;
+      self.input_broker.retained_message_receipt_by_fingerprint(
         &InputTarget {
           provider: locator.provider,
           session_id: locator.session_id,
           session_file: locator.source_path,
         },
-        &request,
+        &request_id,
+        &fingerprint,
       )
-    {
-      return Ok(receipt);
-    }
-    Ok(SubmitSessionInputResponse {
+    });
+    receipt.unwrap_or_else(|| SubmitSessionInputResponse {
       model_result: None,
-      request_id: request.request_id,
+      request_id,
       status: InputDeliveryStatus::Unknown,
       message: "The daemon has no retained receipt for this exact input".into(),
     })
@@ -609,6 +634,7 @@ mod tests {
   #[tokio::test]
   async fn session_input_receipt_requires_the_exact_retained_message_without_a_history_file() {
     use crate::model::SessionLocator;
+    use sha2::{Digest, Sha256};
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("index.sqlite");
@@ -624,11 +650,31 @@ mod tests {
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "Review this change.".into(),
       delivery: Some(tokn_interaction_core::DeliveryMode::Prompt),
-      image_ids: Vec::new(),
-      model_selection: None,
+      image_ids: vec![uuid::Uuid::new_v4().to_string()],
+      model_selection: Some(tokn_interaction_core::managed_sessions::MessageModelSelection {
+        model_input_mode: None,
+        model_provider: Some("example-provider".into()),
+        model_id: "example-model".into(),
+        expected_revision: "observed-revision".into(),
+        runtime_generation: Some("observed-instance".into()),
+      }),
     };
+    let lookup = SessionInputReceiptLookup {
+      session_key: request.session_key.clone(),
+      request_id: request.request_id.clone(),
+      fingerprint: input_fingerprint(&request),
+    };
+    let wrong_session = crate::model::encode_session_key(&SessionLocator {
+      session_id: "other-worker".into(),
+      ..locator.clone()
+    })
+    .unwrap();
     assert_eq!(
       service.get_session_input_receipt(request.clone()).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
+    assert_eq!(
+      service.lookup_session_input_receipt(lookup.clone()).unwrap().status,
       InputDeliveryStatus::Unknown
     );
     let target = InputTarget {
@@ -645,21 +691,96 @@ mod tests {
       service.get_session_input_receipt(request.clone()).unwrap().status,
       InputDeliveryStatus::Accepted
     );
-    let mut different = request.clone();
-    different.text.push_str(" Different message.");
+    let found = service.lookup_session_input_receipt(lookup.clone()).unwrap();
+    assert_eq!(found.request_id, lookup.request_id);
+    assert_eq!(found.status, InputDeliveryStatus::Accepted);
+
+    // A supplied final control digest must still pass through the message namespace.
+    let command = SubmitSessionInputRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      ..request.clone()
+    };
     assert_eq!(
-      service.get_session_input_receipt(different).unwrap().status,
-      InputDeliveryStatus::Unknown
+      service
+        .input_broker
+        .submit_control(&target, command.clone(), async { Ok(input::Admission::Accepted) })
+        .await
+        .status,
+      InputDeliveryStatus::Accepted,
     );
-    let mut different = request.clone();
-    different.delivery = None;
+    let control_fingerprint =
+      Sha256::digest([b"session-control:".as_slice(), &input_fingerprint(&command)].concat()).into();
     assert_eq!(
-      service.get_session_input_receipt(different).unwrap().status,
-      InputDeliveryStatus::Unknown
+      service
+        .lookup_session_input_receipt(SessionInputReceiptLookup {
+          request_id: command.request_id,
+          fingerprint: control_fingerprint,
+          ..lookup.clone()
+        })
+        .unwrap()
+        .status,
+      InputDeliveryStatus::Unknown,
     );
+
+    for mismatch in [
+      SessionInputReceiptLookup {
+        session_key: wrong_session,
+        ..lookup.clone()
+      },
+      SessionInputReceiptLookup {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        ..lookup.clone()
+      },
+      SessionInputReceiptLookup {
+        request_id: "not-a-uuid".into(),
+        ..lookup.clone()
+      },
+    ] {
+      assert_eq!(
+        service.lookup_session_input_receipt(mismatch).unwrap().status,
+        InputDeliveryStatus::Unknown
+      );
+    }
+    for mismatch in [
+      SubmitSessionInputRequest {
+        text: "Different text.".into(),
+        ..request.clone()
+      },
+      SubmitSessionInputRequest {
+        delivery: None,
+        ..request.clone()
+      },
+      SubmitSessionInputRequest {
+        image_ids: Vec::new(),
+        ..request.clone()
+      },
+      SubmitSessionInputRequest {
+        model_selection: None,
+        ..request.clone()
+      },
+    ] {
+      assert_eq!(
+        service
+          .lookup_session_input_receipt(SessionInputReceiptLookup {
+            fingerprint: input_fingerprint(&mismatch),
+            ..lookup.clone()
+          })
+          .unwrap()
+          .status,
+        InputDeliveryStatus::Unknown
+      );
+      assert_eq!(
+        service.get_session_input_receipt(mismatch).unwrap().status,
+        InputDeliveryStatus::Unknown
+      );
+    }
     let restarted = ViewerService::native_daemon(&path, None).unwrap();
     assert_eq!(
       restarted.get_session_input_receipt(request).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
+    assert_eq!(
+      restarted.lookup_session_input_receipt(lookup).unwrap().status,
       InputDeliveryStatus::Unknown
     );
   }

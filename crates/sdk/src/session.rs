@@ -413,8 +413,8 @@ where
   Provider::deserialize(Value::String(name)).map_err(serde::de::Error::custom)
 }
 
-/// One message admission. Keep the original request and ID for receipt
-/// lookup after a disconnect.
+/// One message admission. Prepare an `InputReceiptLookup` to recover the
+/// receipt without retaining the message after a disconnect.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Message {
   pub request_id: Uuid,
@@ -440,7 +440,7 @@ impl Message {
     self
   }
 
-  fn wire_request(&self, session_key: String) -> SubmitSessionInputRequest {
+  pub(crate) fn wire_request(&self, session_key: String) -> SubmitSessionInputRequest {
     SubmitSessionInputRequest {
       request_id: self.request_id.to_string(),
       session_key,

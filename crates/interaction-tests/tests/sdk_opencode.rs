@@ -256,7 +256,14 @@ async fn exercise_interactions(
     session.input_receipt(&question_message).await?.status,
     InputDeliveryStatus::Unknown
   );
+  let lookup = session.prepare_input_receipt(&question_message).await?;
+  assert_eq!(
+    session.lookup_input_receipt(&lookup).await?.status,
+    InputDeliveryStatus::Unknown
+  );
+  let saved_lookup = serde_json::to_vec(&lookup)?;
   assert_admitted(session.send(&question_message).await?.status);
+  drop(question_message);
   wait_for_attention(&mut attention, session_key).await?;
   let first_pending = wait_for_interaction(&session, InteractionKind::Question).await?;
   let requests = model.requests();
@@ -286,7 +293,8 @@ async fn exercise_interactions(
   );
   let question = wait_for_interaction(&session, InteractionKind::Question).await?;
   assert_eq!(native(&question).interaction_id, first_native.interaction_id);
-  assert_admitted(session.input_receipt(&question_message).await?.status);
+  let restored: tokn_session_sdk::InputReceiptLookup = serde_json::from_slice(&saved_lookup)?;
+  assert_admitted(session.lookup_input_receipt(&restored).await?.status);
   let selected = InteractionResponse::Answers {
     answers: vec![QuestionAnswer {
       question_id: native(&question).questions[0].question_id.clone(),
@@ -296,6 +304,10 @@ async fn exercise_interactions(
   };
   let answer_id = Uuid::new_v4();
   let wrong_session = client.session_by_key("another-session");
+  assert!(matches!(
+    wrong_session.lookup_input_receipt(&restored).await,
+    Err(tokn_session_sdk::Error::InvalidRequest(_)),
+  ));
   assert!(
     wrong_session
       .respond(&question, answer_id, selected.clone())
