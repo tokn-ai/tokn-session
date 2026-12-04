@@ -45,6 +45,8 @@ Set SWARM_FIXTURE_VERIFIED_INTEGRATION_CLOSE=1 to close the exact reviewed
 squash in the Grok SSH scenario. Combine with base_moved to reject wrong ancestry.
 Set SWARM_FIXTURE_PINNED_REVIEW_HANDOFF=1 to hand off exact PR revisions between
 teammates in the Grok SSH scenario.
+Set SWARM_FIXTURE_MERGE_STATUS=1 to inspect the exact PR merge status without
+changing the forge, shared project, or local merge attempt in the Grok scenario.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -146,6 +148,12 @@ case $pinned_review_handoff in
   0) ;;
   1) [[ $provider == grok && $transport_mode == ssh ]] || fail 'Pinned review handoff requires the Grok SSH review scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_PINNED_REVIEW_HANDOFF.' ;;
+esac
+merge_status_check=${SWARM_FIXTURE_MERGE_STATUS:-0}
+case $merge_status_check in
+  0) ;;
+  1) [[ $provider == grok ]] || fail 'Merge status requires the Grok review scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_MERGE_STATUS.' ;;
 esac
 
 case "${1:-}" in
@@ -388,6 +396,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
       printf 'reported_review_decisions=%s\n' "$reported_review_decisions"
       printf 'verified_integration_close=%s\n' "$verified_integration_close"
       printf 'pinned_review_handoff=%s\n' "$pinned_review_handoff"
+      printf 'merge_status=%s\n' "$merge_status_check"
       printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
       printf 'observer_outage=%s\n' "$observer_outage"
       docker exec "$owner" sha256sum /fixture/out/grok

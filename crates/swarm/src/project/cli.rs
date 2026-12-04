@@ -324,6 +324,14 @@ enum ProjectCommand {
     #[arg(long)]
     expect_base: String,
   },
+  /// Read the saved merge attempt and GitHub evidence for the selected base and head.
+  MergeStatus {
+    job: Uuid,
+    #[arg(long)]
+    expect_head: String,
+    #[arg(long)]
+    expect_base: String,
+  },
   /// Start or continue this teammate's private local conversation.
   #[command(subcommand)]
   Coordinator(CoordinatorCommand),
@@ -995,6 +1003,16 @@ impl ProjectArgs {
             receipt.merge_parent,
           ))
         };
+      }
+      ProjectCommand::MergeStatus {
+        job,
+        expect_head,
+        expect_base,
+      } => {
+        let status = reviews
+          .merge_status(&local_state_dir(state_dir)?, job, &expect_base, &expect_head)
+          .await?;
+        return if json { print_json(&status) } else { status.display() };
       }
       ProjectCommand::Coordinator(command) => {
         let state_root = private_path(&local_state_dir(state_dir)?)?;
@@ -1729,5 +1747,19 @@ mod tests {
       ProjectCommand::ShareReviewDecision { request_id: id, .. } if id == request
     ));
     assert!(project_command(&["share-review-decision", JOB]).is_err());
+  }
+
+  #[test]
+  fn merge_status_requires_the_job_and_reviewed_commit_pair() {
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert!(matches!(
+      project_command(&["merge-status", JOB, "--expect-base", base, "--expect-head", head, "--json"]).unwrap(),
+      ProjectCommand::MergeStatus { job, expect_base, expect_head }
+        if job == Uuid::parse_str(JOB).unwrap() && expect_base == base && expect_head == head
+    ));
+    assert!(project_command(&["merge-status", "--expect-base", base, "--expect-head", head]).is_err());
+    assert!(project_command(&["merge-status", JOB, "--expect-base", base]).is_err());
+    assert!(project_command(&["merge-status", JOB, "--expect-head", head]).is_err());
   }
 }

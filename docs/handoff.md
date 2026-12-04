@@ -117,6 +117,11 @@ the selected base. A private local receipt resumes the original GitHub
 request after interruption. A merge onto a different parent is reported as
 a completed remote merge with different ancestry. Shared review evidence
 tracks the PR that GitHub reports.
+`project merge-status JOB --expect-base BASE --expect-head HEAD` reads the
+saved local attempt, any available GitHub request result, and current PR
+evidence for the selected pair. The original profile and state directory
+can show a saved attempt. A teammate can read the linked PR with their own
+GitHub authorization even when their client has no local receipt.
 The current assignee can use `project complete-integrated` with the exact
 job, retained review epoch, base, head, merge commit, and board revision.
 The assignee's client verifies the linked GitHub PR and immutable merge parent.

@@ -507,6 +507,17 @@ impl ReviewAuth {
     read_git_commit(self.gh(), repository, sha).await
   }
 
+  pub(crate) async fn merge_status(
+    &self,
+    repository: &Repository,
+    number: u64,
+    head: Option<&str>,
+    uuid: Uuid,
+  ) -> Result<Option<MergeOutcome>> {
+    let endpoint = merge_status_endpoint(repository, number, head, uuid)?;
+    read_merge_status(self.gh(), &endpoint, head, uuid).await
+  }
+
   pub(crate) async fn pull_diff(&self, repository: &Repository, number: u64) -> Result<String> {
     read_patch(self.gh(), &pull_endpoint(repository, number)?).await
   }
@@ -728,24 +739,12 @@ async fn wait_squash(
   head: Option<&str>,
   uuid: Uuid,
 ) -> Result<MergeOutcome> {
-  if let Some(head) = head {
-    validate_commit(head)?;
-  }
-  ensure!(!uuid.is_nil(), "Expected a GitHub merge admission UUID");
-  let endpoint = pull_write_endpoint(repository, number, "merge-async")?;
-  let status_endpoint = format!("{endpoint}/{uuid}");
+  let endpoint = merge_status_endpoint(repository, number, head, uuid)?;
+  let gh = Gh::new(gh);
   let poll = async {
     loop {
-      let response: AsyncMerge = versioned_json(Gh::new(gh), "GET", &status_endpoint, None, 200).await?;
-      match response {
-        AsyncMerge::Pending(current) => current.verify(head, Some(uuid))?,
-        AsyncMerge::Merged { sha } => {
-          validate_commit(&sha)?;
-          return Ok(MergeOutcome::Merged(sha.to_ascii_lowercase()));
-        }
-        AsyncMerge::Failed(result) if !result.message.trim().is_empty() => return Ok(MergeOutcome::Failed),
-        AsyncMerge::Enqueued(result) if !result.message.trim().is_empty() => return Ok(MergeOutcome::Enqueued),
-        _ => bail!("GitHub returned an invalid merge result"),
+      if let Some(outcome) = read_merge_status(gh, &endpoint, head, uuid).await? {
+        return Ok(outcome);
       }
       sleep(MERGE_POLL).await;
     }
@@ -755,6 +754,33 @@ async fn wait_squash(
     .context("Timed out waiting for the GitHub merge result")
     .and_then(|result| result)
     .with_context(|| format!("Inspect GitHub merge request {uuid} before retrying"))
+}
+
+fn merge_status_endpoint(repository: &Repository, number: u64, head: Option<&str>, uuid: Uuid) -> Result<String> {
+  if let Some(head) = head {
+    validate_commit(head)?;
+  }
+  ensure!(!uuid.is_nil(), "Expected a GitHub merge admission UUID");
+  let endpoint = pull_write_endpoint(repository, number, "merge-async")?;
+  Ok(format!("{endpoint}/{uuid}"))
+}
+
+async fn read_merge_status(gh: Gh<'_>, endpoint: &str, head: Option<&str>, uuid: Uuid) -> Result<Option<MergeOutcome>> {
+  let response: AsyncMerge = versioned_json(gh, "GET", endpoint, None, 200).await?;
+  let outcome = match response {
+    AsyncMerge::Pending(current) => {
+      current.verify(head, Some(uuid))?;
+      return Ok(None);
+    }
+    AsyncMerge::Merged { sha } => {
+      validate_commit(&sha)?;
+      MergeOutcome::Merged(sha.to_ascii_lowercase())
+    }
+    AsyncMerge::Failed(result) if !result.message.trim().is_empty() => MergeOutcome::Failed,
+    AsyncMerge::Enqueued(result) if !result.message.trim().is_empty() => MergeOutcome::Enqueued,
+    _ => bail!("GitHub returned an invalid merge result"),
+  };
+  Ok(Some(outcome))
 }
 
 fn checks_at(head: &str, run_pages: Vec<CheckPage>, status_pages: Vec<StatusPage>) -> Result<Checks> {
@@ -1460,6 +1486,7 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
 
     let head = "1".repeat(40);
     let merge = "3".repeat(40);
+    let admission = Uuid::new_v4();
     let receipt = json!({
       "id": 8, "commit_id": head, "state": "APPROVED", "body": "Approval", "user": {"id": 71},
       "html_url": "https://github.com/example/repo/pull/42#pullrequestreview-8"
@@ -1483,6 +1510,7 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
       (200, json!(null)),
       (200, json!(null)),
       (200, json!({"sha": merge, "parents": [{"sha": "2".repeat(40)}]})),
+      (200, json!({"status": "merged", "details": {"sha": merge}})),
     ])?;
     fs::write(fixture.path().join("7.body"), "current review diff\n")?;
     fs::write(fixture.path().join("8.body"), "retained commit diff\n")?;
@@ -1539,6 +1567,10 @@ exec "$dir/gh" "$@"
         parents: vec![pull.base.sha.clone()]
       }
     );
+    assert_eq!(
+      auth.merge_status(&repository, 42, Some(&head), admission).await?,
+      Some(MergeOutcome::Merged(merge.clone()))
+    );
     let commit = fs::read_to_string(fixture.path().join("9.args"))?;
     assert!(commit.contains("--method\nGET\n"));
     assert!(commit.ends_with(&format!("repos/example/repo/git/commits/{merge}\n")));
@@ -1549,7 +1581,7 @@ exec "$dir/gh" "$@"
       "Accept: application/vnd.github.diff\nrepos/example/repo/compare/{}...{head}\n",
       pull.base.sha
     )));
-    for call in 1..=9 {
+    for call in 1..=10 {
       let args = fs::read_to_string(fixture.path().join(format!("{call}.args")))?;
       assert!(!args.contains("synthetic-reviewer-token"));
     }
@@ -1672,6 +1704,65 @@ exec "$dir/gh" "$@"
     let poll = fs::read_to_string(fixture.path().join("1.args"))?;
     assert!(poll.ends_with(&format!("repos/example/repo/pulls/42/merge-async/{replacement}\n")));
     assert!(!fixture.path().join("2.args").exists());
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn reads_merge_status_once_without_submitting_or_accepting_a_different_pending_admission() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+
+    let repository = Repository {
+      id: 1,
+      full_name: "example/repo".into(),
+    };
+    let head = "a".repeat(40);
+    let other_head = "b".repeat(40);
+    let id = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let pending = json!({"status": "pending", "details": {
+      "uuid": id, "merge_method": "squash", "merge_action": "direct_merge",
+      "expected_head_sha": head, "bypass_rules": false
+    }});
+    let (fixture, gh) = fake_gh(&[(200, pending.clone()), (200, pending.clone()), (200, pending)])?;
+    let auth = ReviewAuth {
+      executable: gh.into_os_string(),
+      token: "synthetic-reviewer-token".into(),
+      author_id: 71,
+    };
+
+    assert!(
+      auth
+        .merge_status(&repository, 42, Some(&head), Uuid::nil())
+        .await
+        .is_err()
+    );
+    assert!(!fixture.path().join("1.args").exists());
+    assert_eq!(auth.merge_status(&repository, 42, Some(&head), id).await?, None);
+    assert!(!fixture.path().join("2.args").exists());
+    let stale = auth
+      .merge_status(&repository, 42, Some(&other_head), id)
+      .await
+      .unwrap_err();
+    assert!(stale.to_string().contains("different merge options"));
+    let wrong_admission = auth
+      .merge_status(&repository, 42, Some(&head), other)
+      .await
+      .unwrap_err();
+    assert!(
+      wrong_admission
+        .to_string()
+        .contains("unexpected pending merge request ID")
+    );
+
+    for (call, expected) in [(1, id), (2, id), (3, other)] {
+      let args = fs::read_to_string(fixture.path().join(format!("{call}.args")))?;
+      assert!(args.contains("--method\nGET\n"));
+      assert!(args.ends_with(&format!("repos/example/repo/pulls/42/merge-async/{expected}\n")));
+      assert!(fs::read(fixture.path().join(format!("{call}.input")))?.is_empty());
+    }
+    assert!(!fixture.path().join("4.args").exists());
     Ok(())
   }
 
