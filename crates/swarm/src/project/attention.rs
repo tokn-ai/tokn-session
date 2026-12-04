@@ -61,6 +61,8 @@ struct JobReference<'a> {
   observed_at: Option<u64>,
   #[serde(skip_serializing_if = "std::ops::Not::not")]
   report_stale: bool,
+  #[serde(skip)]
+  has_observation: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -139,10 +141,15 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
   );
 
   for &job in jobs.values() {
-    let Some(observation) = &job.observation else { continue };
     let report_stale = snapshot.stale_job_reports.contains(&job.id);
     let job_reference = JobReference::new(job, reference(job), report_stale);
     let runner_only = job.owner == member_id;
+    let Some(observation) = &job.observation else {
+      if report_stale && !closed_tasks.contains(job.task.as_str()) {
+        items.push(Item::job(Kind::JobReportStale, job_reference, runner_only));
+      }
+      continue;
+    };
     if !report_stale
       && observation.needs_input
       && matches!(
@@ -282,6 +289,7 @@ impl<'a> JobReference<'a> {
       owner,
       observed_at: job.observed_at,
       report_stale,
+      has_observation: job.observation.is_some(),
     }
   }
 }
@@ -302,8 +310,10 @@ impl<'a> Item<'a> {
   }
 
   fn job(kind: Kind, job: JobReference<'a>, runner_only: bool) -> Self {
-    let mut args = vec!["project".into(), "job".into(), job.job_id.to_string()];
-    if runner_only {
+    let reconnect = runner_only && kind == Kind::JobReportStale && !job.has_observation;
+    let command = if reconnect { "observe" } else { "job" };
+    let mut args = vec!["project".into(), command.into(), job.job_id.to_string()];
+    if runner_only && !reconnect {
       args.push("--local".into());
     }
     Self {
@@ -370,6 +380,7 @@ impl<'a> Item<'a> {
       Kind::JobFailed => "Job failed".into(),
       Kind::JobStopped => "Job stopped".into(),
       Kind::JobUnavailable => "Worker reported unavailable".into(),
+      Kind::JobReportStale if self.job.is_some_and(|job| !job.has_observation) => "First worker report overdue".into(),
       Kind::JobReportStale => "Worker report stale".into(),
       Kind::CiFailing => "CI failing".into(),
       Kind::FeedbackNeedsConfirmation => format!(
@@ -606,6 +617,59 @@ mod tests {
     observation.needs_input = false;
     let recovered = project(&snapshot, other);
     assert_eq!(recovered.items.len(), 2);
+    Ok(())
+  }
+
+  #[test]
+  fn overdue_first_report_guides_the_original_runner_without_inventing_an_observation() -> Result<()> {
+    let reported = job(1, JobStatus::Idle, WorktreeStatus::Clean, 3);
+    let admitted = SharedJob {
+      observation: None,
+      observed_at: None,
+      ..reported.clone()
+    };
+    let fresh = SharedJob {
+      id: Uuid::from_u128(2),
+      ..admitted.clone()
+    };
+    let mut snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![admitted.clone(), fresh],
+      Vec::new(),
+    );
+    assert!(project(&snapshot, admitted.owner).items.is_empty());
+
+    snapshot.stale_job_reports.insert(admitted.id);
+    let owner = task(&snapshot, admitted.owner, "export");
+    assert_eq!(owner.items.len(), 1);
+    assert_eq!(owner.items[0].label(), "First worker report overdue");
+    let owner = serde_json::to_value(owner)?;
+    let item = &owner["items"][0];
+    assert_eq!(item["kind"], "job_report_stale");
+    assert_eq!(item["job"]["job_id"], json!(admitted.id));
+    assert_eq!(item["job"]["report_stale"], true);
+    assert!(item["job"].get("observed_at").is_none());
+    assert!(item["job"].get("observation").is_none());
+    assert!(item["job"].get("worktree").is_none());
+    assert_eq!(
+      item["next_action"],
+      json!({"args": ["project", "observe", admitted.id], "runner_only": true})
+    );
+
+    let teammate = serde_json::to_value(project(&snapshot, Uuid::from_u128(101)))?;
+    assert_eq!(
+      teammate["items"][0]["next_action"],
+      json!({"args": ["project", "job", admitted.id], "runner_only": false})
+    );
+
+    snapshot.jobs[0] = reported;
+    snapshot.stale_job_reports.remove(&admitted.id);
+    assert!(project(&snapshot, admitted.owner).items.is_empty());
+
+    snapshot.jobs[0] = admitted.clone();
+    snapshot.stale_job_reports.insert(admitted.id);
+    snapshot.tasks[0].complete("river", "Fixture completed")?;
+    assert!(project(&snapshot, admitted.owner).items.is_empty());
     Ok(())
   }
 

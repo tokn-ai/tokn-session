@@ -104,7 +104,13 @@ run_prepared_worktree_readiness() {
   jq -e --arg job "$dispatch_request" '.publication_id != $job' "$prefix-published.json" >/dev/null
   board=$(jq -er '.board_revision | numbers' "$prefix-dispatch-preview-private.json")
   fingerprint=$(jq -er .target_fingerprint "$prefix-dispatch-preview-private.json")
-  as_observer "${dispatch[@]}" --request-id "$dispatch_request" --at "$board" --expect-target "$fingerprint" >"$prefix-dispatched.json"
+  dispatch+=(--request-id "$dispatch_request" --at "$board" --expect-target "$fingerprint")
+  if [[ $observer_outage == 1 ]]; then
+    source "$scenario_dir/first-worker-report.sh"
+    exercise_first_worker_report "$task" "$dispatch_request" "$member" "$prefix-dispatched.json" "${dispatch[@]}"
+  else
+    as_observer "${dispatch[@]}" >"$prefix-dispatched.json"
+  fi
   jq -e --slurpfile published "$prefix-published.json" --arg job "$dispatch_request" '
     .id == $job and .task == $published[0].task and .owner == $published[0].owner and .provider == "grok" and
     .preparation_revision == $published[0].revision and .target == $published[0].target
