@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokn-grok-protocol.workspace = true
 tokn-interaction-core.workspace = true
+tokn-opencode-protocol.workspace = true
 tokn-session-core.workspace = true
 tokn-session-daemon.workspace = true
 tokn-viewer-core.workspace = true

@@ -41,6 +41,16 @@ impl CreationHost for Host {
   fn plan_native_id(&self, _provider: Provider, id: &str) -> Result<Option<String>, String> {
     Ok(Some(format!("native-{id}")))
   }
+  fn native_input_guard(&self, request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    if request.provider != Provider::OpenCode {
+      return Ok(None);
+    }
+    request
+      .provider_options
+      .as_ref()
+      .map(|options| options.decode())
+      .transpose()
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,
@@ -160,6 +170,7 @@ fn published_receipt(path: &Path) -> CreationSnapshot {
     revision: 1,
     phase: CreationPhase::Ready,
     planned_native_id: Some(native_id.clone()),
+    native_input_guard: None,
     created: Some(CreatedNativeSession {
       provider: Provider::OpenCode,
       profile_id,
@@ -192,6 +203,69 @@ fn verified(receipt: &CreationSnapshot) -> VerifiedSessionDescriptor {
     },
   )
   .unwrap()
+}
+
+#[tokio::test]
+async fn native_input_guard_survives_lost_creation_acknowledgement_before_history_publication() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("private").join("creations.json");
+  let host = Arc::new(Host::default());
+  host.uncertain_create.store(true, Ordering::SeqCst);
+  let (release, wait) = oneshot::channel();
+  *host.create_wait.lock().unwrap() = Some(wait);
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let mut request = request();
+  let request_id = request.request_id.clone();
+  let digest = [37_u8; 32];
+  let profile_id = "00000000-0000-8000-8000-000000000001";
+  let renewed_discovery = "00000000-0000-8000-8000-000000000002";
+  request.provider = Provider::OpenCode;
+  request.runtime = Some(RuntimeSelection {
+    profile_id: profile_id.into(),
+    expected_revision: 1,
+  });
+  request.provider_options = Some(ProviderCreationOptions::encode(&digest).unwrap());
+  let admitted = manager.create(request).await.unwrap();
+  let id = admitted.planned_native_id.as_deref().unwrap();
+  host.started.notified().await;
+  assert_eq!(
+    retained_native_input_guard(&path, Provider::OpenCode, id, None, profile_id).unwrap(),
+    Some(digest)
+  );
+  assert_eq!(
+    retained_native_input_guard(&path, Provider::OpenCode, id, None, renewed_discovery).unwrap(),
+    Some(digest)
+  );
+  assert!(retained_native_input_guard(&path, Provider::OpenCode, id, None, &uuid::Uuid::new_v4().to_string()).is_err());
+  assert_eq!(
+    retained_native_input_guard(&path, Provider::Grok, id, None, profile_id).unwrap(),
+    None
+  );
+  release.send(()).unwrap();
+  let uncertain = settled(&manager, &request_id).await;
+  assert_eq!(uncertain.phase, CreationPhase::NativeCreateUncertain);
+  assert!(uncertain.created.is_none() && uncertain.session_key.is_none());
+  assert_eq!(host.sends.load(Ordering::SeqCst), 0);
+  let restarted = CreationManager::new(Some(path.clone()), host).unwrap();
+  assert_eq!(
+    restarted
+      .retained_native_input_guard(Provider::OpenCode, id, None, profile_id)
+      .unwrap(),
+    Some(digest)
+  );
+  assert_eq!(
+    restarted
+      .retained_session_profile("verified-key", &verified(&uncertain))
+      .unwrap()
+      .as_deref(),
+    Some(profile_id)
+  );
+
+  let (store, _) = Store::new(Some(path)).unwrap();
+  let mut changed = uncertain;
+  changed.revision += 1;
+  changed.native_input_guard = None;
+  assert!(store.save(changed).is_err());
 }
 
 #[test]

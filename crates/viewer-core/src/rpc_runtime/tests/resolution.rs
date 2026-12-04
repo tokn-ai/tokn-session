@@ -65,7 +65,13 @@ async fn installed_agent_keeps_its_lease_until_close_and_prelaunch_refusal_can_r
     return;
   }
   let (launcher, generation) = managed_codex_fixture(root.path());
-  let manager = RpcRuntimeManager::new_with_tool_store(None, InteractionService::default(), None, Some(store.clone()));
+  let manager = RpcRuntimeManager::new_with_tool_store(
+    None,
+    InteractionService::default(),
+    None,
+    Some(store.clone()),
+    Weak::new(),
+  );
   let bin = tempfile::tempdir().unwrap();
   executable(bin.path(), "codex");
   install_environment(&manager, bin.path());
@@ -533,6 +539,8 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
   }
   install_environment(&manager, bin.path());
   let host = Host {
+    creation_path: None,
+    creations: Weak::new(),
     grok_mcp_directory: None,
     resolver: manager.0.resolver.clone(),
     codex_human_command_reviewer: None,

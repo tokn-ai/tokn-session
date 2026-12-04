@@ -306,6 +306,10 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .await?;
     }
     self.check_created(created)?;
+    if requires_native_input_guard(&command) {
+      self.verify_guarded_input(&created.target, None).await?;
+      self.check_created(created)?;
+    }
     self
       .0
       .interactions
@@ -333,6 +337,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     self
       .execute_created(created, uuid::Uuid::new_v4().to_string(), Command::State)
       .await?;
+    self.verify_guarded_input(&created.target, Some(&key)).await?;
     let binding = SessionBinding {
       session_key: key.clone(),
       profile_id: created.profile_id.clone(),

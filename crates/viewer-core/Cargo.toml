@@ -14,6 +14,7 @@ tokn-grok-protocol.workspace = true
 tokn-pi-adapter.workspace = true
 tokn-codex-adapter = { workspace = true, features = ["app-server"] }
 tokn-opencode-adapter.workspace = true
+tokn-opencode-protocol.workspace = true
 tokn-zcode-adapter.workspace = true
 tokn-qoder-adapter.workspace = true
 tokn-grok-adapter.workspace = true

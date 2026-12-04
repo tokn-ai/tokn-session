@@ -8,6 +8,7 @@ use tokn_interaction_core::{
   managed_sessions::{ListSessionModelsRequest, ManagedSessionRequest, SessionModelStatusRequest},
   validate_mcp_servers,
 };
+use tokn_opencode_protocol::rpc::SessionToolDenials;
 use tokn_session_daemon::{DaemonEvent, DaemonEvents};
 use tokn_viewer_core::{
   images::ImageTarget,
@@ -41,6 +42,8 @@ pub struct CreateSession {
   initial_mcp_servers: Vec<McpServer>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   initial_grok_subagents: Vec<NativeDefinition>,
+  #[serde(default, skip_serializing_if = "SessionToolDenials::is_empty")]
+  initial_opencode_tool_denials: SessionToolDenials,
   #[serde(flatten)]
   request: Launch,
 }
@@ -191,6 +194,27 @@ impl CreateSession {
     Ok(self)
   }
 
+  /// Deny exact native OpenCode tool actions for this new session. The policy
+  /// is part of the prepared launch and is verified before the first prompt.
+  pub fn with_opencode_tool_denials(
+    mut self,
+    actions: impl IntoIterator<Item = impl Into<String>>,
+  ) -> Result<Self, Error> {
+    self.initial_opencode_tool_denials =
+      SessionToolDenials::new(actions).map_err(|error| Error::InvalidRequest(error.to_string()))?;
+    self.validate_opencode_tool_denials()?;
+    Ok(self)
+  }
+
+  fn validate_opencode_tool_denials(&self) -> Result<(), Error> {
+    if !self.initial_opencode_tool_denials.is_empty() && self.provider() != Provider::OpenCode {
+      return Err(Error::InvalidRequest(
+        "OpenCode tool denials require an OpenCode session.".into(),
+      ));
+    }
+    Ok(())
+  }
+
   fn wire_request(&self) -> CreateProjectSessionRequest {
     CreateProjectSessionRequest {
       request_id: self.request_id.to_string(),
@@ -220,12 +244,14 @@ impl CreateSession {
       creation: self.wire_request(),
       initial_mcp_servers: self.initial_mcp_servers.clone(),
       initial_grok_subagents: self.initial_grok_subagents.clone(),
+      initial_opencode_tool_denials: self.initial_opencode_tool_denials.clone(),
     }
   }
 
   fn validate_extensions(&self) -> Result<(), Error> {
     validate_initial_mcp_servers(self.provider(), &self.initial_mcp_servers)?;
-    validate_initial_grok_subagents(self.provider(), &self.initial_grok_subagents)
+    validate_initial_grok_subagents(self.provider(), &self.initial_grok_subagents)?;
+    self.validate_opencode_tool_denials()
   }
 
   fn handle(&self, client: &Client, session_key: Option<String>) -> Session {
@@ -281,14 +307,16 @@ impl Client {
   /// settle later. Reopen the same request ID after an ambiguous outcome.
   pub async fn create_session(&self, launch: &CreateSession) -> Result<Session, Error> {
     launch.validate_extensions()?;
-    let response: Result<SessionSnapshot, SessionCreationError> =
-      if launch.initial_mcp_servers.is_empty() && launch.initial_grok_subagents.is_empty() {
-        self.request("create_project_session", launch.wire_request()).await?
-      } else {
-        self
-          .request("create_session_with_extensions", launch.prepared_request())
-          .await?
-      };
+    let response: Result<SessionSnapshot, SessionCreationError> = if launch.initial_mcp_servers.is_empty()
+      && launch.initial_grok_subagents.is_empty()
+      && launch.initial_opencode_tool_denials.is_empty()
+    {
+      self.request("create_project_session", launch.wire_request()).await?
+    } else {
+      self
+        .request("create_session_with_extensions", launch.prepared_request())
+        .await?
+    };
     let snapshot = response.map_err(|error| Error::Creation {
       request_id: launch.request_id,
       message: error.message,
@@ -389,6 +417,7 @@ fn prepare(
     request_id,
     initial_mcp_servers: Vec::new(),
     initial_grok_subagents: Vec::new(),
+    initial_opencode_tool_denials: SessionToolDenials::default(),
     request: Launch {
       project_id: options.project_id.clone(),
       provider,
@@ -1060,6 +1089,42 @@ mod tests {
       opencode.with_initial_mcp_servers(vec![server]),
       Err(Error::InvalidRequest(_))
     ));
+  }
+
+  #[test]
+  fn preserves_opencode_tool_denials_in_the_native_launch() {
+    let options = launch_options();
+    let request_id = Uuid::new_v4();
+    let draft = prepare(&options, Provider::OpenCode, None, request_id, "prompt".into()).unwrap();
+    let ordinary = serde_json::to_value(&draft).unwrap();
+    assert!(ordinary.get("initial_opencode_tool_denials").is_none());
+    assert!(
+      serde_json::from_value::<CreateSession>(ordinary)
+        .unwrap()
+        .validate_extensions()
+        .is_ok()
+    );
+    assert!(draft.clone().with_opencode_tool_denials(["fetch_*"]).is_err());
+    let launch = draft
+      .with_opencode_tool_denials(["webfetch", "docs_fetch", "webfetch"])
+      .unwrap();
+    let stored = serde_json::to_vec(&launch).unwrap();
+    let restored: CreateSession = serde_json::from_slice(&stored).unwrap();
+    restored.validate_extensions().unwrap();
+    let prepared = restored.prepared_request();
+    assert_eq!(prepared.creation.request_id, request_id.to_string());
+    assert_eq!(
+      prepared.initial_opencode_tool_denials.actions(),
+      ["docs_fetch", "webfetch"]
+    );
+    let mut foreign = serde_json::to_value(&restored).unwrap();
+    foreign["provider"] = json!("grok");
+    assert!(
+      serde_json::from_value::<CreateSession>(foreign)
+        .unwrap()
+        .validate_extensions()
+        .is_err()
+    );
   }
 
   #[test]

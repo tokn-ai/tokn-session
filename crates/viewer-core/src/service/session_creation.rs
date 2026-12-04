@@ -502,6 +502,19 @@ impl CreationHost for Host {
       LiveProvider::Pi => Err("Pi creation uses its managed-session driver".into()),
     }
   }
+  fn native_input_guard(&self, request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    if request.provider != LiveProvider::OpenCode {
+      return Ok(None);
+    }
+    request
+      .provider_options
+      .as_ref()
+      .map(|options| {
+        let denials: tokn_opencode_protocol::rpc::SessionToolDenials = options.decode()?;
+        Ok(denials.fingerprint())
+      })
+      .transpose()
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,

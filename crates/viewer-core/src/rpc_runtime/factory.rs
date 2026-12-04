@@ -4,7 +4,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 use tokn_codex_adapter::{CodexAdapter, ThreadResumeFailure, classify_thread_resume_failure};
 use tokn_grok_protocol::subagents::GrokSubagent;
-use tokn_interaction_core::creation::ProviderCreationOptions;
+use tokn_interaction_core::creation::{ProviderCreationOptions, retained_native_input_guard};
+use tokn_opencode_protocol::rpc::SessionToolDenials;
 use tokn_session_tools::ToolLease;
 
 const CODEX_ARCHIVED: &str = "This Codex thread is archived. Unarchive it in Codex, then try again.";
@@ -43,6 +44,14 @@ struct InstalledHandle {
 impl RuntimeHandle for InstalledHandle {
   fn adapter(&self) -> Arc<dyn InteractionAdapter> {
     self.handle.adapter()
+  }
+
+  fn verify_native_input_guard<'a>(
+    &'a self,
+    native_id: &'a str,
+    expected: &'a [u8; 32],
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    self.handle.verify_native_input_guard(native_id, expected)
   }
 
   fn bind_native<'a>(&'a self, id: &'a str) -> AdapterFuture<'a, Result<(), String>> {
@@ -512,6 +521,21 @@ impl core_runtime::RuntimeHandle for Handle {
     Handle::adapter(self)
   }
 
+  fn verify_native_input_guard<'a>(
+    &'a self,
+    native_id: &'a str,
+    expected: &'a [u8; 32],
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async move {
+      let Self::OpenCode(adapter) = self else {
+        return Err(InteractionError::unsupported(
+          "This runtime cannot verify the saved OpenCode tool denials",
+        ));
+      };
+      adapter.verify_session_tool_denials(native_id, expected).await
+    })
+  }
+
   fn create_native<'a>(
     &'a self,
     request: &'a core_runtime::CreateNativeSessionRequest,
@@ -522,7 +546,7 @@ impl core_runtime::RuntimeHandle for Handle {
           "This provider does not accept initial session MCP servers",
         ));
       }
-      if request.provider_options.is_some() && !matches!(self, Self::Grok { .. }) {
+      if request.provider_options.is_some() && !matches!(self, Self::OpenCode(_) | Self::Grok { .. }) {
         return Err(InteractionError::unsupported(
           "This provider does not accept session creation extensions",
         ));
@@ -552,7 +576,14 @@ impl core_runtime::RuntimeHandle for Handle {
             .native_id
             .as_deref()
             .ok_or_else(|| InteractionError::invalid("OpenCode creation requires a reserved ID"))?;
-          let created = adapter.create_session_with_id(id, None, request.model.clone()).await?;
+          let created = if let Some(options) = &request.provider_options {
+            let denials: SessionToolDenials = options.decode()?;
+            adapter
+              .create_session_with_id_and_tool_denials(id, None, request.model.clone(), &denials)
+              .await?
+          } else {
+            adapter.create_session_with_id(id, None, request.model.clone()).await?
+          };
           (
             created
               .target
@@ -884,6 +915,10 @@ impl core_runtime::RuntimeHost for Host {
     provider: Provider,
     request: &CreateNativeSessionRequest,
   ) -> Result<Option<ProviderCreationOptions>, InteractionError> {
+    if provider == Provider::OpenCode {
+      // Native tool denials belong to the session in the shared server.
+      return Ok(None);
+    }
     if request.provider_options.is_some() && provider != Provider::Grok {
       return Err(InteractionError::unsupported(
         "This provider does not accept session launch options",
@@ -895,6 +930,58 @@ impl core_runtime::RuntimeHost for Host {
       ));
     }
     Ok(request.provider_options.clone())
+  }
+
+  fn verify_session_input<'a>(
+    &'a self,
+    runtime: &'a core_runtime::RuntimeInfo,
+    handle: &'a dyn RuntimeHandle,
+    target: &'a SessionTarget,
+    session_key: Option<&'a str>,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async move {
+      if runtime.provider != Provider::OpenCode {
+        return Ok(());
+      }
+      let native_id = target
+        .session_id
+        .as_deref()
+        .ok_or_else(|| InteractionError::invalid("OpenCode input requires an exact native session"))?;
+      let guard = {
+        let native_id = native_id.to_owned();
+        let session_key = session_key.map(str::to_owned);
+        let profile_id = runtime.profile_id.clone();
+        let path = self.creation_path.clone();
+        let creations = self.creations.upgrade();
+        tokio::task::spawn_blocking(move || {
+          if let Some(path) = path {
+            retained_native_input_guard(
+              &path,
+              Provider::OpenCode,
+              &native_id,
+              session_key.as_deref(),
+              &profile_id,
+            )
+          } else if let Some(manager) = creations.as_ref().and_then(|slot| slot.get()) {
+            manager.as_ref().map_err(Clone::clone)?.retained_native_input_guard(
+              Provider::OpenCode,
+              &native_id,
+              session_key.as_deref(),
+              &profile_id,
+            )
+          } else {
+            Ok(None)
+          }
+        })
+        .await
+        .map_err(|_| InteractionError::unavailable("Could not check the saved OpenCode tool denials"))?
+        .map_err(InteractionError::unavailable)?
+      };
+      if let Some(expected) = guard {
+        handle.verify_native_input_guard(native_id, &expected).await?;
+      }
+      Ok(())
+    })
   }
 
   fn history_launch_partition<'a>(

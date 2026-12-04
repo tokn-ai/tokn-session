@@ -289,6 +289,11 @@ SDK protocol 12 reads OpenCode MCP server names and connection states from an
 observed runtime before session creation. The daemon fences the read to that
 instance and its native directory. It returns no provider diagnostics or
 connection credentials. MCP readiness is separate from session tool visibility.
+SDK protocol 13 adds exact OpenCode session tool denials on shared runtimes.
+The launch receipt retains a fingerprint before native creation, and the
+daemon checks the session's saved rules before attachment and input. New
+OpenCode children inherit the native rules. An external permission edit can
+race the native check because OpenCode accepts input through a separate call.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

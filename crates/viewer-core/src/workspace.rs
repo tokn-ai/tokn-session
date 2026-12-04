@@ -38,6 +38,11 @@ pub struct CreateSessionWithExtensionsRequest {
   pub initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
   #[serde(default)]
   pub initial_grok_subagents: Vec<tokn_grok_protocol::subagents::GrokSubagent>,
+  #[serde(
+    default,
+    skip_serializing_if = "tokn_opencode_protocol::rpc::SessionToolDenials::is_empty"
+  )]
+  pub initial_opencode_tool_denials: tokn_opencode_protocol::rpc::SessionToolDenials,
 }
 
 impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
@@ -46,6 +51,7 @@ impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
       creation: request.creation,
       initial_mcp_servers: request.initial_mcp_servers,
       initial_grok_subagents: Vec::new(),
+      initial_opencode_tool_denials: Default::default(),
     }
   }
 }

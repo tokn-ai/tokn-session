@@ -651,6 +651,7 @@ async fn prepared_grok_recovery_matches_canonical_definitions_without_launching(
     creation: creation.clone(),
     initial_mcp_servers: Vec::new(),
     initial_grok_subagents,
+    initial_opencode_tool_denials: Default::default(),
   };
   let manager = service.creation_manager().unwrap();
   manager
@@ -943,6 +944,7 @@ fn receipt(project: &crate::workspace::RegisteredProject, provider: LiveProvider
     runtime_plan_id: None,
     model: None,
     fingerprint: "a".repeat(64),
+    native_input_guard: None,
     revision: 1,
     phase: CreationPhase::HistoryPending,
     planned_native_id: Some(id.into()),

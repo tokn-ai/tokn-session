@@ -424,6 +424,80 @@ async fn created_sessions_share_a_runtime_and_adoption_never_resumes_or_stops_it
 }
 
 #[tokio::test]
+async fn native_input_guard_blocks_first_input_followups_and_cold_binding() {
+  let (mut runtime, shared) = fixture();
+  Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;
+  let cwd = std::env::temp_dir();
+  let native_id = "guarded-native-session";
+  let session_key = "verified-guarded-session";
+  let created = runtime
+    .create_native(Provider::OpenCode, cwd.clone(), None, Some(native_id.into()), None)
+    .await
+    .unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let send = Command::Message {
+    input: MessageInput {
+      text: "Inspect local documentation".into(),
+      ..Default::default()
+    },
+    delivery: DeliveryMode::Prompt,
+  };
+  let request_id = || uuid::Uuid::new_v4().to_string();
+  shared.reject_session_input.store(true, Ordering::SeqCst);
+  assert_eq!(
+    runtime
+      .execute_created(&created, request_id(), send.clone())
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Rejected
+  );
+  assert!(runtime.adopt_created(&created, session_key.into()).await.is_err());
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+
+  shared.reject_session_input.store(false, Ordering::SeqCst);
+  let binding = runtime.adopt_created(&created, session_key.into()).await.unwrap();
+  runtime
+    .execute_binding(&binding, request_id(), send.clone())
+    .await
+    .unwrap();
+  shared.reject_session_input.store(true, Ordering::SeqCst);
+  assert_eq!(
+    runtime
+      .execute_binding(&binding, request_id(), send)
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Rejected
+  );
+  assert!(matches!(
+    runtime
+      .execute_binding(&binding, request_id(), Command::CancelTurn)
+      .await
+      .unwrap(),
+    Reply::Acknowledged
+  ));
+  assert!(
+    runtime
+      .ensure_session(&request_id(), session_key, Provider::OpenCode, native_id, &cwd)
+      .await
+      .unwrap_err()
+      .contains("input guard")
+  );
+  runtime.release_binding(session_key).await.unwrap();
+  assert!(
+    runtime
+      .ensure_session(&request_id(), session_key, Provider::OpenCode, native_id, &cwd)
+      .await
+      .unwrap_err()
+      .contains("input guard")
+  );
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn creation_reserves_native_identity_across_hosts_until_exact_runtime_cleanup() {
   let directory = tempfile::tempdir().unwrap();
   let (mut first, _) = fixture();
@@ -498,10 +572,29 @@ struct FakeHostState {
   session_partitions: Mutex<BTreeMap<String, String>>,
   fail_partition_start: AtomicBool,
   wrong_partition_descriptor: AtomicBool,
+  reject_session_input: AtomicBool,
 }
 
 impl RuntimeHost for FakeHost {
   type Profile = ProfileDescriptor;
+
+  fn verify_session_input<'a>(
+    &'a self,
+    _runtime: &'a RuntimeInfo,
+    _handle: &'a dyn RuntimeHandle,
+    _target: &'a SessionTarget,
+    _session_key: Option<&'a str>,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async {
+      if self.shared.reject_session_input.load(Ordering::SeqCst) {
+        return Err(InteractionError::new(
+          ErrorKind::Rejected,
+          "Saved native input guard changed",
+        ));
+      }
+      Ok(())
+    })
+  }
 
   fn resolve_profile(&self, id: &str, revision: u64) -> Result<Self::Profile, String> {
     let profile = self
@@ -641,6 +734,7 @@ impl FakeHost {
           .with(Operation::Models)
           .with(Operation::State)
           .with(Operation::PendingInteractions)
+          .with(Operation::CancelTurn)
           .with(Operation::Message),
       },
       events: broadcast::channel(8).0,
@@ -856,6 +950,7 @@ fn fixture() -> (RuntimeCoordinator<FakeHost>, Arc<FakeHostState>) {
     session_partitions: Mutex::new(BTreeMap::new()),
     fail_partition_start: AtomicBool::new(false),
     wrong_partition_descriptor: AtomicBool::new(false),
+    reject_session_input: AtomicBool::new(false),
   });
   let host = FakeHost {
     profile: ProfileDescriptor {

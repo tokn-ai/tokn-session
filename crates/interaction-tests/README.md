@@ -127,6 +127,13 @@ catalog, and attempted calls fail in the primary session and the overridden
 existing per-agent permission rules. Clearing the extensions and restarting
 restores the original MCP tool and subagent and allows native webfetch again.
 
+The session denial scenario runs two sessions on one OpenCode instance. One
+launch denies a named MCP action and native webfetch on its first prompt.
+Both attempted calls are blocked in that session and its Explore child. A
+sibling MCP action stays available, and the ordinary session still invokes
+both allowed tools. After a cold attach on one new runtime, the fixture
+recovers both exact native IDs and verifies that their permissions still differ.
+
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its
 session-scoped MCP catalog against a disposable stdio tool. A separate scenario

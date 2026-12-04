@@ -89,6 +89,19 @@ impl RuntimeOpenError {
 /// Generic state inspection must never invoke `bind_native` implicitly.
 pub trait RuntimeHandle: Send + Sync + 'static {
   fn adapter(&self) -> Arc<dyn InteractionAdapter>;
+  /// Verify a durable host-owned guard against the exact native session.
+  /// Implementations must not reset or repair mismatching native settings.
+  fn verify_native_input_guard<'a>(
+    &'a self,
+    _native_id: &'a str,
+    _expected: &'a [u8; 32],
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot verify the saved session input guard",
+      ))
+    })
+  }
   fn bind_native<'a>(&'a self, native_id: &'a str) -> AdapterFuture<'a, Result<(), String>>;
   /// Activate an exact host-verified history. Hosts can use their opaque key
   /// to verify that the selected runtime owns the same history source.
@@ -153,6 +166,17 @@ pub trait RuntimeHost: Send + Sync + 'static {
     _cwd: &'a Path,
   ) -> AdapterFuture<'a, Result<Option<ProviderCreationOptions>, String>> {
     Box::pin(async { Ok(None) })
+  }
+  /// Before a binding or input, resolve any durable host guard and verify it
+  /// against the selected native session without activating it.
+  fn verify_session_input<'a>(
+    &'a self,
+    _runtime: &'a RuntimeInfo,
+    _handle: &'a dyn RuntimeHandle,
+    _target: &'a SessionTarget,
+    _session_key: Option<&'a str>,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async { Ok(()) })
   }
   fn select_profile<'a>(
     &'a self,
@@ -1112,8 +1136,17 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       instance_id: instance,
       session_id: Some(native_id.clone()),
     };
+    self
+      .0
+      .host
+      .verify_session_input(&info, handle.as_ref(), &target, Some(&key))
+      .await
+      .map_err(|error| error.message)?;
     if let Some(binding) = self.binding(&key) {
       if binding.target == target {
+        self
+          .check_binding(&binding, Some(provider))
+          .map_err(|error| error.message)?;
         return Ok(binding);
       }
     }
@@ -1261,6 +1294,13 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     state.bindings.clear();
     state.binding_owners.clear();
   }
+}
+
+fn requires_native_input_guard(command: &Command) -> bool {
+  matches!(
+    command,
+    Command::Message { .. } | Command::EditLastMessage { .. } | Command::Respond { .. }
+  )
 }
 fn profile_runtime_id(profile_id: &str, revision: u64, partition: Option<&ProviderCreationOptions>) -> String {
   let Some(partition) = partition else {

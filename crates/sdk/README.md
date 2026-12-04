@@ -362,3 +362,18 @@ closes or is replaced, refresh `runtime_inventory` before checking again.
 The daemon shares server names and states and keeps provider diagnostics and
 endpoint configuration private. `Ready` describes the MCP connection.
 OpenCode evaluates each tool's availability and permissions in its session.
+
+To restrict one new OpenCode session on a shared runtime, use
+`launch.with_opencode_tool_denials(["documents_fetch_document", "webfetch"])?`
+before `client.create_session(&launch)`. Use exact native action names as
+OpenCode presents them. OpenCode stores the rules with that session and passes
+them to new child sessions. Other sessions can continue using the same MCP
+connections under their own rules. Persist the prepared launch to recover
+the exact request after an interruption.
+
+Tokn records a fingerprint of the rules before native creation and verifies
+them before the first prompt, reattachment, and later input. A missing or
+changed rule set stops those operations. OpenCode exposes permission changes
+and input as separate native operations, so another native client can race
+the check. The rules cover OpenCode's named session actions and follow the
+provider's own tool execution paths.

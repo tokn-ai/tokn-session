@@ -24,7 +24,7 @@ use tokio::{
   task::JoinHandle,
 };
 use tokn_interaction_core::*;
-use tokn_opencode_protocol::rpc::{self as wire, Envelope};
+use tokn_opencode_protocol::rpc::{self as wire, Envelope, SessionToolDenials};
 pub use transport::Credentials;
 use transport::Transport;
 
@@ -66,6 +66,7 @@ struct Inner {
   version: Option<String>,
   dialect: api::Dialect,
   has_runtime_mcp_status: bool,
+  has_session_tool_denials: bool,
   events: broadcast::Sender<RuntimeEvent>,
   live: Arc<live::LiveState>,
   closed: AtomicBool,
@@ -136,6 +137,7 @@ impl OpenCodeAdapter {
     }
     let capabilities = capabilities(&document, dialect)?;
     let has_runtime_mcp_status = dialect == api::Dialect::Current && document["paths"]["/api/mcp"]["get"].is_object();
+    let has_session_tool_denials = dialect == api::Dialect::Current && api::has_session_tool_denials(&document);
     let descriptor = RuntimeDescriptor {
       runtime_id: options.runtime_id,
       instance_id: uuid::Uuid::new_v4().to_string(),
@@ -169,6 +171,7 @@ impl OpenCodeAdapter {
         version,
         dialect,
         has_runtime_mcp_status,
+        has_session_tool_denials,
         events,
         live,
         closed: AtomicBool::new(false),
@@ -193,7 +196,7 @@ impl OpenCodeAdapter {
     model: Option<ModelIdentity>,
   ) -> Result<SessionTarget, InteractionError> {
     self
-      .create_session_inner(None, agent, model)
+      .create_session_inner(None, agent, model, None)
       .await
       .map(|created| created.target)
   }
@@ -206,6 +209,31 @@ impl OpenCodeAdapter {
     agent: Option<String>,
     model: Option<ModelIdentity>,
   ) -> Result<CreatedSession, InteractionError> {
+    Self::check_preallocated_id(session_id)?;
+    self.create_session_inner(Some(session_id), agent, model, None).await
+  }
+
+  /// Create with native persisted tool denials, and confirm them by reading back
+  /// the exact session before handing it to the host. A read-back failure after
+  /// POST leaves creation uncertain and never retries or repairs the mutation.
+  pub async fn create_session_with_id_and_tool_denials(
+    &self,
+    session_id: &str,
+    agent: Option<String>,
+    model: Option<ModelIdentity>,
+    denials: &SessionToolDenials,
+  ) -> Result<CreatedSession, InteractionError> {
+    Self::check_preallocated_id(session_id)?;
+    if denials.is_empty() {
+      return self.create_session_inner(Some(session_id), agent, model, None).await;
+    }
+    self.require_session_tool_denials()?;
+    self
+      .create_session_inner(Some(session_id), agent, model, Some(denials))
+      .await
+  }
+
+  fn check_preallocated_id(session_id: &str) -> Result<(), InteractionError> {
     if !session_id.starts_with("ses")
       || session_id.len() > 512
       || session_id.trim() != session_id
@@ -213,7 +241,17 @@ impl OpenCodeAdapter {
     {
       return Err(InteractionError::invalid("Invalid preallocated OpenCode session ID"));
     }
-    self.create_session_inner(Some(session_id), agent, model).await
+    Ok(())
+  }
+
+  fn require_session_tool_denials(&self) -> Result<(), InteractionError> {
+    if self.inner.has_session_tool_denials {
+      Ok(())
+    } else {
+      Err(InteractionError::unsupported(
+        "OpenCode native Current V2 creation and read-back of session tool permissions are required",
+      ))
+    }
   }
 
   async fn create_session_inner(
@@ -221,6 +259,7 @@ impl OpenCodeAdapter {
     session_id: Option<&str>,
     agent: Option<String>,
     model: Option<ModelIdentity>,
+    tool_denials: Option<&SessionToolDenials>,
   ) -> Result<CreatedSession, InteractionError> {
     self.ensure_open()?;
     self.check_child().await?;
@@ -236,7 +275,7 @@ impl OpenCodeAdapter {
           .ok_or_else(|| InteractionError::invalid("OpenCode models require a provider ID"))
       })
       .transpose()?;
-    let body = serde_json::to_value(wire::SessionCreateRequest {
+    let request = wire::SessionCreateRequest {
       id: session_id.map(str::to_owned),
       location: wire::Location {
         directory: self.inner.directory.clone(),
@@ -245,7 +284,11 @@ impl OpenCodeAdapter {
       },
       agent,
       model,
-    })
+    };
+    let body = match tool_denials {
+      Some(denials) => serde_json::to_value(wire::SessionCreateWithToolDenialsRequest::new(request, denials)),
+      None => serde_json::to_value(request),
+    }
     .map_err(|_| InteractionError::invalid("Invalid OpenCode creation request"))?;
     self.ensure_open()?;
     let value = self.inner.transport.post(&["api", "session"], body).await?;
@@ -273,7 +316,16 @@ impl OpenCodeAdapter {
         "OpenCode may have created a session, but returned an unexpected envelope location",
       ));
     }
-    self.inner.live.remember_info(&session.data);
+    if let Some(denials) = tool_denials {
+      self
+        .verify_session_tool_denials(&session.data.id, &denials.fingerprint())
+        .await
+        .map_err(|_| {
+          InteractionError::uncertain("OpenCode may have created a session without confirmed tool denials")
+        })?;
+    } else {
+      self.inner.live.remember_info(&session.data);
+    }
     Ok(CreatedSession {
       target: SessionTarget {
         runtime_id: self.inner.descriptor.runtime_id.clone(),
@@ -334,7 +386,7 @@ impl OpenCodeAdapter {
     self.check_location(location)
   }
 
-  async fn session(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
+  async fn fetch_session(&self, id: &str) -> Result<Envelope<wire::SessionInfo>, InteractionError> {
     let envelope: Envelope<wire::SessionInfo> = self.inner.transport.json(&["api", "session", id]).await?;
     if envelope.data.id != id {
       return Err(InteractionError::new(
@@ -343,8 +395,45 @@ impl OpenCodeAdapter {
       ));
     }
     self.check_location(&envelope.data.location)?;
+    Ok(envelope)
+  }
+
+  async fn session(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
+    let envelope = self.fetch_session(id).await?;
     self.inner.live.remember_info(&envelope.data);
     Ok(envelope.data)
+  }
+
+  /// Compare fresh native state against a durable witness before opening or
+  /// sending input to a restricted session. Current V2 has no atomic witness
+  /// check on prompt admission, so the read and any later write are separate.
+  pub async fn verify_session_tool_denials(
+    &self,
+    id: &str,
+    expected_fingerprint: &[u8; 32],
+  ) -> Result<(), InteractionError> {
+    self.require_session_tool_denials()?;
+    Self::check_preallocated_id(id)?;
+    self.ensure_open()?;
+    self.check_child().await?;
+    let envelope = self.fetch_session(id).await?;
+    if let Some(location) = &envelope.location {
+      self.check_location(location)?;
+    }
+    let observed = envelope
+      .data
+      .extra
+      .get("permissions")
+      .and_then(|permissions| SessionToolDenials::from_native_permissions(permissions).ok());
+    if !observed.is_some_and(|denials| &denials.fingerprint() == expected_fingerprint) {
+      return Err(InteractionError::new(
+        ErrorKind::Conflict,
+        "OpenCode session does not retain the expected tool denials",
+      ));
+    }
+    self.ensure_open()?;
+    self.inner.live.remember_info(&envelope.data);
+    Ok(())
   }
 
   async fn require_v2_session(&self, id: &str) -> Result<(), InteractionError> {

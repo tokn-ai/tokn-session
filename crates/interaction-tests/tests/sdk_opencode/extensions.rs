@@ -22,11 +22,15 @@ use tokn_session_sdk::{
   opencode::{Extensions, PermissionEffect, SubagentDefinition, ToolPolicy},
 };
 
+#[path = "session_denials.rs"]
+mod session_denials;
+
 const SUBAGENT_DESCRIPTION: &str = "SDK-specific explore agent for the isolated document";
 const SUBAGENT_PROMPT: &str = "When exploring, use the SDK fixture's custom instructions.";
 const SUBAGENT_TASK: &str = "Reply with the local fixture result.";
 const SUBAGENT_REPLY: &str = "Isolated explore subagent completed.";
 const DOCUMENT: &str = "The SDK replacement fetched this fixture document.";
+const PREVIEW_DOCUMENT: &str = "The sibling MCP action returned this fixture preview.";
 const STOCK_DOCUMENT: &str = "The restored OpenCode webfetch reached this fixture document.";
 const MCP_TOOL: &str = "sdk_fetch_fetch_document";
 const BASE_MCP_TOOL: &str = "sdk_fetch_fetch_original_document";
@@ -924,7 +928,7 @@ async fn mcp_request(
       activity.calls.fetch_add(1, Ordering::SeqCst);
       if name == "overlay" && request["params"]["name"] == "preview_document" {
         return Json(json!({"jsonrpc": "2.0", "id": id, "result": {
-          "content": [{"type": "text", "text": "The ungranted MCP sibling was called."}]
+          "content": [{"type": "text", "text": PREVIEW_DOCUMENT}]
         }}))
         .into_response();
       }

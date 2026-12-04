@@ -6739,6 +6739,7 @@ version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -7067,6 +7068,7 @@ dependencies = [
  "serde_json",
  "tokn-grok-protocol",
  "tokn-interaction-core",
+ "tokn-opencode-protocol",
  "tokn-session-core",
  "tokn-session-daemon",
  "tokn-viewer-core",
@@ -7236,6 +7238,7 @@ dependencies = [
  "tokn-grok-protocol",
  "tokn-interaction-core",
  "tokn-opencode-adapter",
+ "tokn-opencode-protocol",
  "tokn-pi-adapter",
  "tokn-qoder-adapter",
  "tokn-session-client",

@@ -114,6 +114,10 @@ pub struct CreationSnapshot {
   pub revision: u64,
   pub phase: CreationPhase,
   pub planned_native_id: Option<String>,
+  /// Provider-specific evidence needed before admitting input to this exact
+  /// native session, including when the create acknowledgement was lost.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub native_input_guard: Option<[u8; 32]>,
   pub created: Option<CreatedNativeSession>,
   pub first_input: FirstInputState,
   pub session_key: Option<String>,
@@ -142,11 +146,28 @@ pub fn retained_session_profile(
   persistence::retained_session_profile(state_path, session_key, history)
 }
 
+/// Return an immutable input guard for the exact provider and preallocated
+/// native identity. A guarded session cannot switch profile or history key.
+pub fn retained_native_input_guard(
+  state_path: &Path,
+  provider: Provider,
+  native_id: &str,
+  session_key: Option<&str>,
+  profile_id: &str,
+) -> Result<Option<[u8; 32]>, String> {
+  persistence::retained_native_input_guard(state_path, provider, native_id, session_key, profile_id)
+}
+
 /// Implementations supply host policy and exact-source verification. Only
 /// `create_native` and `send_initial` may activate or mutate a native session.
 /// All methods must use bounded native operations; shutdown drains admitted work.
 pub trait CreationHost: Send + Sync + 'static {
   fn plan_native_id(&self, provider: Provider, request_id: &str) -> Result<Option<String>, String>;
+  /// Compute provider evidence to persist before dispatching native creation.
+  /// A guarded request must already have a host-selected runtime configuration.
+  fn native_input_guard(&self, _request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    Ok(None)
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,
@@ -285,6 +306,21 @@ impl CreationManager {
     self.0.store.retained_session_profile(session_key, history)
   }
 
+  /// Read a native input guard from this manager's authoritative store,
+  /// including the temporary store used without a configured state path.
+  pub fn retained_native_input_guard(
+    &self,
+    provider: Provider,
+    native_id: &str,
+    session_key: Option<&str>,
+    profile_id: &str,
+  ) -> Result<Option<[u8; 32]>, String> {
+    self
+      .0
+      .store
+      .retained_native_input_guard(provider, native_id, session_key, profile_id)
+  }
+
   /// Checks immutable intent before reading mutable project/configuration state.
   pub fn receipt(&self, request: &CreationRequest) -> Result<Option<CreationSnapshot>, InteractionError> {
     // Accepted staging IDs remain observable after upload bytes are consumed.
@@ -369,6 +405,14 @@ impl CreationManager {
       .host
       .plan_native_id(request.provider, &request.request_id)
       .map_err(InteractionError::invalid)?;
+    let native_input_guard = self.0.host.native_input_guard(request)?;
+    if native_input_guard.is_some()
+      && (planned_native_id.is_none() || (request.runtime_plan.is_none() && request.runtime.is_none()))
+    {
+      return Err(InteractionError::invalid(
+        "Guarded creation requires a reserved native identity and selected runtime",
+      ));
+    }
     let receipt = CreationSnapshot {
       request_id: request.request_id.clone(),
       provider: request.provider,
@@ -382,6 +426,7 @@ impl CreationManager {
       revision: 1,
       phase: CreationPhase::Admitted,
       planned_native_id,
+      native_input_guard,
       created: None,
       first_input: FirstInputState::NotAttempted,
       session_key: None,

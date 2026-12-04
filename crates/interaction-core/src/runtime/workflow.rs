@@ -186,6 +186,13 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           return Err("The session is bound to a different runtime configuration; refresh before sending".into());
         }
       }
+      self
+        .verify_guarded_input(&binding.target, Some(&binding.session_key))
+        .await
+        .map_err(|error| error.message)?;
+      self
+        .check_binding(&binding, Some(provider))
+        .map_err(|error| error.message)?;
       return Ok(binding);
     }
     let (profile_id, revision) = match selection {
@@ -221,7 +228,11 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .await
   }
 
-  fn check_binding(&self, binding: &SessionBinding, provider: Option<Provider>) -> Result<(), InteractionError> {
+  pub(super) fn check_binding(
+    &self,
+    binding: &SessionBinding,
+    provider: Option<Provider>,
+  ) -> Result<(), InteractionError> {
     self.ensure_open().map_err(InteractionError::unavailable)?;
     let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
     let current = state.bindings.get(&binding.session_key);
@@ -248,6 +259,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     command: Command,
   ) -> Result<Reply, InteractionError> {
     self.check_binding(binding, None)?;
+    if requires_native_input_guard(&command) {
+      self
+        .verify_guarded_input(&binding.target, Some(&binding.session_key))
+        .await?;
+      self.check_binding(binding, None)?;
+    }
     self
       .0
       .interactions
@@ -258,6 +275,28 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       })
       .await
       .map_err(public_command_error)
+  }
+
+  pub(super) async fn verify_guarded_input(
+    &self,
+    target: &SessionTarget,
+    session_key: Option<&str>,
+  ) -> Result<(), InteractionError> {
+    self.ensure_open().map_err(InteractionError::unavailable)?;
+    let (info, handle) = {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      state
+        .runtimes
+        .get(&target.runtime_id)
+        .filter(|record| record.info.instance_id == target.instance_id && record.info.status == "connected")
+        .map(|record| (record.info.clone(), record.handle.clone()))
+        .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "The native runtime changed before input"))?
+    };
+    self
+      .0
+      .host
+      .verify_session_input(&info, handle.as_ref(), target, session_key)
+      .await
   }
 
   /// Cached runtime state only. A missing binding never creates or resumes work.

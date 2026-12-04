@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use std::{
   collections::BTreeMap,
   path::PathBuf,
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::broadcast;
 use tokn_interaction_core::runtime as core_runtime;
@@ -112,6 +112,8 @@ struct Inner {
 #[derive(Clone)]
 struct Host {
   resolver: resolver::RuntimeResolver,
+  creation_path: Option<PathBuf>,
+  creations: Weak<crate::session_supervisor::CreationManagerSlot>,
   grok_mcp_directory: Option<PathBuf>,
   codex_human_command_reviewer: Option<crate::CodexHumanCommandReviewer>,
   uncertain_tool_leases: Arc<Mutex<Vec<Arc<tokn_session_tools::ToolLease>>>>,
@@ -251,19 +253,21 @@ impl RpcRuntimeManager {
 
   #[cfg(test)]
   pub(crate) fn new(path: Option<PathBuf>, interactions: InteractionService) -> Self {
-    Self::new_with_tool_store(path, interactions, None, None)
+    Self::new_with_tool_store(path, interactions, None, None, Weak::new())
   }
 
   pub(crate) fn new_with_codex_human_command_reviewer(
     path: Option<PathBuf>,
     interactions: InteractionService,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
+    creations: Weak<crate::session_supervisor::CreationManagerSlot>,
   ) -> Self {
     Self::new_with_tool_store(
       path,
       interactions,
       reviewer,
       tokn_session_tools::ToolStore::for_host().ok(),
+      creations,
     )
   }
 
@@ -272,9 +276,11 @@ impl RpcRuntimeManager {
     interactions: InteractionService,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
     tool_store: Option<tokn_session_tools::ToolStore>,
+    creations: Weak<crate::session_supervisor::CreationManagerSlot>,
   ) -> Self {
     let parent = path.as_ref().and_then(|path| path.parent());
     let lease_directory = parent.map(|path| path.join("rpc-leases"));
+    let creation_path = parent.map(|path| path.join("session-creations.json"));
     let grok_mcp_directory = parent.map(session_mcp::directory);
     let ownership = crate::session_ownership::SessionOwnership::new(parent.map(|path| path.join("session-leases")));
     let profiles = Arc::new(RpcProfileStore::configured(path));
@@ -286,6 +292,8 @@ impl RpcRuntimeManager {
     };
     let host = Host {
       resolver: resolver.clone(),
+      creation_path,
+      creations,
       codex_human_command_reviewer: reviewer,
       uncertain_tool_leases: Arc::new(Mutex::new(Vec::new())),
       grok_mcp_directory,

@@ -10,6 +10,8 @@ struct ServerState {
   current: AtomicBool,
   runtime_mcp_route: AtomicBool,
   runtime_mcp_response: StdMutex<Value>,
+  session_tool_denials_route: AtomicBool,
+  restricted_session_response: StdMutex<Value>,
   legacy: AtomicBool,
   corrupt_admission: AtomicBool,
   fail_mutation: AtomicBool,
@@ -245,9 +247,15 @@ impl Server {
 
 fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16, Value) {
   let envelope = |data| json!({"location":location(),"data":data});
-  let with_mcp_route = |mut document: Value| {
+  let with_optional_routes = |mut document: Value| {
     if state.runtime_mcp_route.load(Ordering::Relaxed) {
       document["paths"]["/api/mcp"] = json!({"get":{}});
+    }
+    if state.session_tool_denials_route.load(Ordering::Relaxed) {
+      document["paths"]["/api/session/{sessionID}"] = json!({"get":{}});
+      document["paths"]["/api/session"] = json!({"post":{"requestBody":{"content":{"application/json":{"schema":{
+        "properties":{"permissions":{"anyOf":[{"$ref":"#/components/schemas/Permission.Ruleset"},{"type":"null"}]}}
+      }}}}}});
     }
     document
   };
@@ -257,9 +265,9 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
     ("GET", "/api/health") if state.current.load(Ordering::Relaxed) => return (404, json!({"message":"not found"})),
     ("GET", "/api/health") => json!({"healthy":true}),
     ("GET", "/api/info") => json!({"version":"2.3.0","pid":1,"urls":[],"paths":{"tmp":"/fixture/tmp"}}),
-    ("GET", "/openapi.json") => with_mcp_route(current_document()),
+    ("GET", "/openapi.json") => with_optional_routes(current_document()),
     ("GET", "/global/health") => json!({"healthy":true,"version":"1.18.8"}),
-    ("GET", "/doc") => with_mcp_route(document()),
+    ("GET", "/doc") => with_optional_routes(document()),
     ("GET", "/api/mcp") => state.runtime_mcp_response.lock().unwrap().clone(),
     ("GET", "/api/model") => envelope(
       json!([{"id":"model-1","providerID":"provider-1","name":"Model One", "enabled":true,"capabilities":{"input":["text","image"],"output":["text"],"tools":true}}]),
@@ -268,6 +276,7 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
     ("GET", "/api/provider") => envelope(json!([{"id":"provider-1"}])),
     ("GET", "/api/command") => envelope(json!([{"id":"review"}])),
     ("GET", "/api/session/ses_1") => json!({"data":session()}),
+    ("GET", "/api/session/ses_restricted") => state.restricted_session_response.lock().unwrap().clone(),
     ("GET", "/api/session/active") => {
       if state.idle.load(Ordering::Acquire) {
         json!({"data":{}})
@@ -404,6 +413,109 @@ async fn uncertain_creation_is_never_retried_or_published_with_a_different_ident
     assert_eq!(error.kind, ErrorKind::Uncertain);
     assert_eq!(server.mutations().len(), before + 1);
     fault.store(false, Ordering::Relaxed);
+  }
+  adapter.close().await.unwrap();
+}
+
+fn restricted_session(permissions: Value) -> Value {
+  json!({"data":{"id":"ses_restricted","location":location(),"permissions":permissions}})
+}
+
+fn tool_denial(action: &str) -> Value {
+  json!({"action":action,"resource":"*","effect":"deny"})
+}
+
+#[tokio::test]
+async fn current_creation_confirms_exact_persisted_tool_denials_and_checks_again_after_reconnect() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.session_tool_denials_route.store(true, Ordering::Relaxed);
+  *server.state.restricted_session_response.lock().unwrap() =
+    restricted_session(json!([tool_denial("webfetch"), tool_denial("sdk_docs_read")]));
+  let denials = SessionToolDenials::new(["webfetch", "sdk_docs_read"]).unwrap();
+  let adapter = server.adapter().await;
+  let created = adapter
+    .create_session_with_id_and_tool_denials("ses_restricted", None, None, &denials)
+    .await
+    .unwrap();
+  assert_eq!(created.target.session_id.as_deref(), Some("ses_restricted"));
+  assert_eq!(
+    server.mutations()[0].2,
+    json!({"id":"ses_restricted","location":location(),"permissions":[
+      tool_denial("sdk_docs_read"), tool_denial("webfetch")
+    ]})
+  );
+  adapter.close().await.unwrap();
+  let adapter = server.adapter().await;
+  adapter
+    .verify_session_tool_denials("ses_restricted", &denials.fingerprint())
+    .await
+    .unwrap();
+  *server.state.restricted_session_response.lock().unwrap() = restricted_session(json!([tool_denial("sdk_docs_read")]));
+  let error = adapter
+    .verify_session_tool_denials("ses_restricted", &denials.fingerprint())
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Conflict);
+  assert_eq!(server.mutations().len(), 1);
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_denials_require_current_creation_and_readback_capabilities_before_posting() {
+  let server = Server::start().await;
+  let denials = SessionToolDenials::new(["webfetch"]).unwrap();
+  for (current, advertised) in [(false, true), (true, false)] {
+    server.state.current.store(current, Ordering::Relaxed);
+    server
+      .state
+      .session_tool_denials_route
+      .store(advertised, Ordering::Relaxed);
+    let adapter = server.adapter().await;
+    let error = adapter
+      .create_session_with_id_and_tool_denials("ses_restricted", None, None, &denials)
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    adapter.close().await.unwrap();
+  }
+  assert!(server.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn unconfirmed_tool_denials_after_creation_never_replay_or_patch_the_session() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.session_tool_denials_route.store(true, Ordering::Relaxed);
+  let denials = SessionToolDenials::new(["webfetch"]).unwrap();
+  let adapter = server.adapter().await;
+  for reply in [
+    json!({"data":{"id":"ses_restricted","location":location()}}),
+    restricted_session(json!([])),
+    restricted_session(json!([tool_denial("webfetch"), tool_denial("websearch")])),
+    restricted_session(json!([{"action":"webfetch","resource":"https://example.invalid/","effect":"deny"}])),
+    restricted_session(json!([tool_denial("webfetch"), {"action":"webfetch","resource":"*","effect":"allow"}])),
+    json!({"data":{"id":"ses_other","location":location(),"permissions":[tool_denial("webfetch")]}}),
+    json!({"data":{"id":"ses_restricted","location":{"directory":"/other"},"permissions":[tool_denial("webfetch")]}}),
+    json!({"location":{"directory":"/other"},"data":{"id":"ses_restricted","location":location(),"permissions":[tool_denial("webfetch")]}}),
+  ] {
+    *server.state.restricted_session_response.lock().unwrap() = reply;
+    let before = server.state.requests.lock().unwrap().len();
+    let error = adapter
+      .create_session_with_id_and_tool_denials("ses_restricted", None, None, &denials)
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Uncertain);
+    let requests = server.state.requests.lock().unwrap();
+    let observed = requests[before..]
+      .iter()
+      .filter(|(_, target, _)| target.starts_with("/api/session"))
+      .map(|(method, target, _)| (method.as_str(), target.split('?').next().unwrap()))
+      .collect::<Vec<_>>();
+    assert_eq!(
+      observed,
+      [("POST", "/api/session"), ("GET", "/api/session/ses_restricted")]
+    );
   }
   adapter.close().await.unwrap();
 }

@@ -19,6 +19,14 @@ fn provider_creation_options(
     }
   }
   tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers).map_err(|error| error.message)?;
+  if !request.initial_opencode_tool_denials.is_empty() {
+    if request.creation.provider != tokn_interaction_core::Provider::OpenCode {
+      return Err("OpenCode tool denials require an OpenCode launch".into());
+    }
+    return ProviderCreationOptions::encode(&request.initial_opencode_tool_denials)
+      .map(Some)
+      .map_err(|error| error.message);
+  }
   if subagents.is_empty() {
     return Ok(None);
   }

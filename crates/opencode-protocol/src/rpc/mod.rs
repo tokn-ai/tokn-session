@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub mod current;
+mod session_permissions;
 mod sse;
+pub use session_permissions::{SessionCreateWithToolDenialsRequest, SessionToolDenials, SessionToolDenialsError};
 pub use sse::{SseDecoder, SseError};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
