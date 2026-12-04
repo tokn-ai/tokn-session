@@ -82,6 +82,32 @@ and a Linux Node version supported by that package. The OpenCode executable
 can also be named `opencode` inside the artifacts directory. Both scenarios
 accept `--build` with `SWARM_BUN_BIN` to build the Tokn executables first.
 
+### Verify a separate reviewer connection over SSH
+
+The default Docker run uses isolated loopback. To opt into SSH for the Grok
+scenario, run the following from the repository root. The host still needs
+Docker, Bash and `jq`. Building the local fixture image installs the OpenSSH
+client and server. The runner generates SSH keys for each test run.
+
+```sh
+docker build -f scripts/swarm/fixtures/ssh.Dockerfile \
+  -t tokn-swarm-ssh-fixture:local scripts/swarm/fixtures
+scripts/test-swarm-docker.sh --transport ssh --artifacts /path/to/linux/tokn-artifacts
+```
+
+To build the Tokn executables for this scenario, use the same `--build` setup
+shown above and add `--transport ssh` before `--build`.
+
+The three clients use separate network namespaces on an internal Docker
+bridge with no ports published to the host. The reviewer’s task watch sees
+the named failed checks for the original PR head. The fixture interrupts
+only the reviewer’s project SSH forward while the worker publishes its
+revision, then restores the forward. The same watch resumes from its last
+project revision and reports passing checks for the new head. In the
+default merge case, the reviewer approves that head and asks the local
+forge to squash it into the disposable `dev` branch. The two-person run
+with real GitHub CI is still upcoming.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.

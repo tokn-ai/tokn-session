@@ -1,5 +1,8 @@
 # Sourced by test-swarm-docker.sh after the coordination scenario.
 run_swarm_review() (
+  if [[ ${transport_mode:-loopback} == ssh ]]; then
+    source "$scenario_dir/ssh-review-watch.sh"
+  fi
   checkout=/fixture/workspaces/export-a
   primary=/fixture/workspaces/swarm-git
   bare_path=/fixture/workspaces/swarm-remote.git
@@ -180,8 +183,8 @@ run_swarm_review() (
       -e "$worker" -e "$other_worker" -e "$recipient_worker" -e "$pilot_native" -e "$reviewer_native"
       -e SWARM_CI_FORGE_ONLY_ -e SWARM_HANDOFF_ -e DOCKER_HANDOFF_ -e "$reply" -e "$note"
     )
-    jq -e '
-      all(.. | objects;
+    jq -es '
+      all(.[] | .. | objects;
         (has("native_session_id") or has("session_id") or has("session_key") or has("daemon_request_id") or
           has("runner_id") or has("git_common_dir") or has("body")) | not)
     ' "$view" >/dev/null
@@ -672,7 +675,7 @@ run_swarm_review() (
   test "$(as_pilot job "$job" --local | jq -er .receipt.session_id)" = "$worker"
   printf '%s\n' 'The routed note reached one native worker once. Recovery kept the same delivery identity.'
 
-  # The reviewer's next project request is after publication and the host restart.
+  # Retain the reviewer's task history cursor across publication and host restart.
   as_reviewer timeline export-a --after "$timeline_start" >"$evidence_dir/timeline-before-disconnect.json"
   timeline_checkpoint=$(jq -er --arg job "$job" --arg base "$base" --arg old "$old" --argjson epoch "$epoch" '
     [.events[] | select(.kind == "review_updated" and .evidence.ci == "failing")] as $failed |
@@ -681,6 +684,9 @@ run_swarm_review() (
         .evidence.base_sha == $base and .evidence.head_sha == $old)) |
     .through_revision | numbers
   ' "$evidence_dir/timeline-before-disconnect.json")
+  if [[ ${transport_mode:-loopback} == ssh ]]; then
+    disconnect_ssh_review_watch
+  fi
 
   revised=$(worker_git rev-parse HEAD)
   test "$(worker_git rev-list --parents -n 1 "$revised")" = "$revised $old"
@@ -730,6 +736,9 @@ run_swarm_review() (
 
   stop_project
   serve
+  if [[ ${transport_mode:-loopback} == ssh ]]; then
+    resume_ssh_review_watch
+  fi
   record_shared_ci passing-after-restart "$revised" passing
   as_reviewer timeline export-a --after "$timeline_checkpoint" >"$evidence_dir/timeline-resumed.json"
   jq -e --arg job "$job" --arg base "$base" --arg head "$revised" --argjson epoch "$epoch" \
@@ -898,6 +907,9 @@ run_swarm_review() (
     .merge_commit | select(test("^[a-f0-9]{40}$"))
   ' "$evidence_dir/merge.json")
   verify_squash "$base" "$merged"
+  if [[ ${transport_mode:-loopback} == ssh ]]; then
+    verify_ssh_review_squash
+  fi
   forge_json audit >"$evidence_dir/merge-verification-audit.json"
   verify_merge_requests "$evidence_dir/merge-verification-audit.json" "$base" "$merged" "$merge_read_statuses" "$merge_puts"
   as_reviewer job "$job" >"$evidence_dir/merge-verified-shared.json"

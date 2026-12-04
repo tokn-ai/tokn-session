@@ -108,11 +108,16 @@ worktree, and returns verification of the exact revision that goes to PR
 review. The `blocked_ci` variant exercises an approved head whose required
 check fails after review. The asynchronous merge fails without changing the
 Git refs. The same reviewer can squash after teammates see CI pass on that
-head. The same runner
-accepts `--provider pi` and `--provider opencode` for isolated direct dispatch,
-exact replay, owner input, follow-up, Stop, and teammate privacy checks.
-OpenCode adds the two-coordinator planning, peer and approved-worker scenario. The
-two-person acceptance run with real GitHub CI remains a subsequent milestone.
+head. The opt-in Grok `--transport ssh` run uses a local OpenSSH fixture
+image and separate client network namespaces on an internal Docker bridge.
+With no host ports published, the reviewer sees named CI failures, loses
+the project forward, and resumes the same task watch to see the passing
+head before the local forge squashes it. Default runs share isolated
+loopback. The runner also accepts `--provider pi` and `--provider opencode`
+for isolated direct dispatch, exact replay, owner input, follow-up, Stop,
+and teammate privacy checks. OpenCode adds the two-coordinator planning,
+peer and approved-worker scenario. The two-person acceptance run with
+real GitHub CI remains a subsequent milestone.
 Swarm's local operator watches follow daemon events for an exact job or private
 coordinator and refresh on reconnect. Use `project job JOB --local --watch`
 on the launching runner or `project coordinator watch` on the coordinator

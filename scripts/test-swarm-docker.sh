@@ -5,8 +5,8 @@ umask 077
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/test-swarm-docker.sh [--provider grok|pi|opencode] --artifacts DIRECTORY
-       scripts/test-swarm-docker.sh [--provider grok|pi|opencode] --build
+Usage: scripts/test-swarm-docker.sh [--provider grok|pi|opencode] [--transport loopback|ssh] --artifacts DIRECTORY
+       scripts/test-swarm-docker.sh [--provider grok|pi|opencode] [--transport loopback|ssh] --build
 
 Artifact mode expects Linux bun, tokn-session, and tokn-swarm executables in
 DIRECTORY. Build mode takes a Linux SWARM_BUN_BIN and builds Tokn from the
@@ -24,9 +24,12 @@ Set SWARM_FIXTURE_MERGE_CASE to base_moved, readback_failure, poll_failure, or
 blocked_ci to exercise an intervening base push, a one-time read outage, or
 a required-check rejection and retry in the Grok scenario.
 
-The Docker host needs jq and a cached rust:1.99.0-trixie image. The image can be
-overridden with SWARM_RUNTIME_IMAGE or SWARM_BUILDER_IMAGE. Runtime containers
-share only an isolated loopback network. Evidence stays under target/swarm-docker.
+The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
+--transport ssh with Grok to run on distinct networks connected by pinned SSH
+forwards. Build the tokn-swarm-ssh-fixture:local runtime from
+scripts/swarm/fixtures/ssh.Dockerfile. Loopback is the default transport.
+Set SWARM_RUNTIME_IMAGE or SWARM_BUILDER_IMAGE to select a cached image.
+Evidence stays under target/swarm-docker.
 USAGE
 }
 
@@ -36,14 +39,23 @@ fail() {
 }
 
 provider=grok
-if [[ ${1:-} == --provider ]]; then
-  [[ $# -ge 2 ]] || fail 'Choose grok, pi, or opencode after --provider.'
-  provider=$2
+transport_mode=loopback
+while [[ ${1:-} == --provider || ${1:-} == --transport ]]; do
+  [[ $# -ge 2 ]] || fail "$1 requires a value."
+  case $1 in
+    --provider) provider=$2 ;;
+    --transport) transport_mode=$2 ;;
+  esac
   shift 2
-fi
+done
 case $provider in
   grok|pi|opencode) ;;
   *) fail 'Choose grok, pi, or opencode after --provider.' ;;
+esac
+case $transport_mode in
+  loopback) ;;
+  ssh) [[ $provider == grok ]] || fail 'SSH transport requires the Grok review scenario.' ;;
+  *) fail 'Choose loopback or ssh after --transport.' ;;
 esac
 merge_case=${SWARM_FIXTURE_MERGE_CASE:-exact}
 case $merge_case in
@@ -71,6 +83,12 @@ repository_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 scenario_dir=$repository_root/scripts/swarm
 runtime_image=${SWARM_RUNTIME_IMAGE:-docker.io/library/rust:1.99.0-trixie}
 builder_image=${SWARM_BUILDER_IMAGE:-$runtime_image}
+if [[ $transport_mode == ssh ]]; then
+  runtime_image=${SWARM_RUNTIME_IMAGE:-tokn-swarm-ssh-fixture:local}
+  [[ -r "$scenario_dir/ssh-network.sh" && -r "$scenario_dir/ssh-review-watch.sh" ]] ||
+    fail 'The checkout is missing its Swarm SSH test scripts.'
+  source "$scenario_dir/ssh-network.sh"
+fi
 command -v docker >/dev/null || fail 'Install Docker before running acceptance.'
 command -v jq >/dev/null || fail 'Install jq on the Docker host before running acceptance.'
 
@@ -85,8 +103,12 @@ else
       fail 'The checkout is missing its OpenCode coordination scenario.'
   fi
 fi
-docker image inspect "$runtime_image" >/dev/null 2>&1 ||
+if ! docker image inspect "$runtime_image" >/dev/null 2>&1; then
+  if [[ $transport_mode == ssh ]]; then
+    fail "SSH runtime $runtime_image is not cached. Build it from scripts/swarm/fixtures/ssh.Dockerfile."
+  fi
   fail "Runtime image is not cached. Pull $runtime_image before running acceptance."
+fi
 mkdir -p "$repository_root/target/swarm-docker"
 evidence_dir=$(mktemp -d "$repository_root/target/swarm-docker/acceptance.XXXXXX")
 stage=$(mktemp -d "${TMPDIR:-/tmp}/tokn-swarm-docker.XXXXXX")
@@ -97,6 +119,7 @@ owner=
 reviewer=
 observer=
 builder=
+network=
 
 collect_log() {
   local container=$1 input=$2 output=$3
@@ -115,6 +138,13 @@ cleanup() {
     collect_log "$owner" /tmp/synthetic-project-server.log project.log
     collect_log "$owner" /tmp/swarm-forge.log forge.log
     collect_log "$owner" /tmp/swarm-publish-transport.log git-transport.log
+    if [[ $transport_mode == ssh ]]; then
+      collect_log "$owner" /tmp/swarm-sshd.log sshd.log
+      collect_log "$reviewer" /tmp/swarm-ssh/project.log reviewer-ssh.log
+      collect_log "$reviewer" /tmp/swarm-ssh/fixture.log reviewer-fixture-ssh.log
+      collect_log "$observer" /tmp/swarm-ssh/project.log observer-ssh.log
+      collect_log "$observer" /tmp/swarm-ssh/fixture.log observer-fixture-ssh.log
+    fi
     if [[ -f "$stage/build.log" ]]; then tail -c 32768 "$stage/build.log" >"$evidence_dir/build.log"; fi
     if [[ -f "$stage/assertions.log" ]]; then tail -n 10 "$stage/assertions.log" >&2; fi
     printf 'Swarm Docker acceptance failed. Evidence is in %s\n' "$evidence_dir" >&2
@@ -122,6 +152,7 @@ cleanup() {
   for container in "$observer" "$reviewer" "$owner" "$builder"; do
     [[ -z $container ]] || docker rm -f "$container" >/dev/null 2>&1
   done
+  [[ -z $network ]] || docker network rm "$network" >/dev/null 2>&1
   rm -rf -- "$stage"
   exit "$status"
 }
@@ -221,23 +252,29 @@ esac
 if [[ $1 == --build ]]; then build_tokn; fi
 
 start_runtime() {
-  local network=$1
+  local network_mode=$1
   shift
-  docker run -d --pull never --network "$network" --cap-drop all --security-opt=no-new-privileges \
+  docker run -d --pull never --network "$network_mode" --security-opt=no-new-privileges \
     "$@" \
     --volume "$stage/out:/fixture/out:ro" "$runtime_image" sleep infinity
 }
 
-if [[ $provider == pi ]]; then
-  owner=$(start_runtime none --volume "$pi_runtime:/fixture/pi:ro")
+if [[ $transport_mode == ssh ]]; then
+  start_swarm_ssh_network
+  owner=$(start_runtime "$network" --network-alias "$swarm_ssh_alias")
+  client_network=$network
 else
-  owner=$(start_runtime none)
+  owner_args=(--cap-drop all)
+  if [[ $provider == pi ]]; then owner_args+=(--volume "$pi_runtime:/fixture/pi:ro"); fi
+  owner=$(start_runtime none "${owner_args[@]}")
+  client_network=container:$owner
 fi
-reviewer=$(start_runtime "container:$owner")
-if [[ $provider == grok ]]; then observer=$(start_runtime "container:$owner"); fi
+reviewer=$(start_runtime "$client_network" --cap-drop all)
+if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --cap-drop all); fi
 
 {
   printf 'mode=%s\nprovider=%s\ncheckout=%s\n' "${1#--}" "$provider" "$(git -C "$repository_root" rev-parse HEAD)"
+  printf 'transport=%s\n' "$transport_mode"
   if git -C "$repository_root" diff --quiet HEAD; then
     printf 'tracked_changes=false\n'
   else
@@ -305,6 +342,10 @@ wait_for() {
   done
 }
 
+if [[ $transport_mode == ssh ]]; then
+  configure_swarm_ssh_network
+fi
+
 project() {
   local container=$1
   shift
@@ -312,6 +353,9 @@ project() {
   [[ ${SWARM_FIXTURE_PROJECT_TEXT:-} == 1 ]] || command+=(--json)
   command+=(--workspace /tmp/swarm-board --state-dir /tmp/swarm-service
     --tokn-session /fixture/out/tokn-session project --profile /tmp/swarm-profile)
+  if [[ -n ${SWARM_FIXTURE_PROJECT_PID_FILE:-} ]]; then
+    command=(sh -eu -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' sh "$SWARM_FIXTURE_PROJECT_PID_FILE" "${command[@]}")
+  fi
   if [[ -n ${SWARM_FIXTURE_PROJECT_TIMEOUT:-} ]]; then
     command=(timeout "$SWARM_FIXTURE_PROJECT_TIMEOUT" "${command[@]}")
   fi
@@ -397,6 +441,9 @@ if [[ $provider == grok ]]; then
     fail 'The synthetic model did not start. Verify that Bun matches the runtime architecture.'
 
   source "$scenario_dir/coordination.sh"
+  if [[ $transport_mode == ssh ]]; then
+    record_swarm_ssh_participants export-a
+  fi
   source "$scenario_dir/recipient-handoff.sh"
   run_recipient_handoff
   source "$scenario_dir/review.sh"
