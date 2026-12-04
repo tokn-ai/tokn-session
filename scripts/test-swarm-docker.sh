@@ -35,6 +35,8 @@ Set SWARM_FIXTURE_TASK_INTAKE=1 to verify private selected-task input and
 receipt recovery with native Grok or OpenCode coordinators.
 Set SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1 to interrupt a disposable OpenCode
 runtime before native admission and verify exact worker and coordinator recovery.
+Set SWARM_FIXTURE_MANUAL_FEEDBACK_RECOVERY=1 to interrupt a manual Grok feedback
+delivery and recover its original native result after the revised head passes CI.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -107,6 +109,12 @@ case ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} in
   0) ;;
   1) [[ $provider == opencode ]] || fail 'OpenCode send recovery requires the OpenCode scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_OPENCODE_SEND_RECOVERY.' ;;
+esac
+manual_feedback_recovery=${SWARM_FIXTURE_MANUAL_FEEDBACK_RECOVERY:-0}
+case $manual_feedback_recovery in
+  0) ;;
+  1) [[ $provider == grok ]] || fail 'Manual feedback recovery requires the Grok review scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_MANUAL_FEEDBACK_RECOVERY.' ;;
 esac
 
 case "${1:-}" in
@@ -329,6 +337,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   printf 'answer_receipts=%s\n' "${SWARM_FIXTURE_ANSWER_RECEIPTS:-0}"
   printf 'task_intake=%s\n' "${SWARM_FIXTURE_TASK_INTAKE:-0}"
   printf 'opencode_send_recovery=%s\n' "${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0}"
+  printf 'manual_feedback_recovery=%s\n' "$manual_feedback_recovery"
   if git -C "$repository_root" diff --quiet HEAD; then
     printf 'tracked_changes=false\n'
   else
@@ -492,7 +501,7 @@ model_counts() {
 }
 
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
-  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
+  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 ]]; then
   source "$scenario_dir/daemon-reply-relay.sh"
 fi
 if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then

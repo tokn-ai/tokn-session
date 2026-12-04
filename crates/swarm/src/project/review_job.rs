@@ -18,6 +18,7 @@ use super::{Command, Credential, JobAdmission, Reply, cli};
 
 mod action;
 mod feedback;
+mod manual_delivery;
 mod merge;
 
 #[derive(Serialize)]
@@ -299,69 +300,6 @@ impl<'a> ReviewJobs<'a> {
       }
       Err(error) => Err(error),
     }
-  }
-
-  pub(super) async fn deliver(&self, local: &LocalJobs<'_>, job: Uuid, id: Uuid, remote: &str) -> Result<FeedbackView> {
-    let _lease = local.runs.feedback_lock(job)?;
-    let view = self.current(job).await?;
-    let feedback = find_feedback(&view, id)?;
-    ensure!(
-      matches!(
-        feedback.delivery,
-        FeedbackDelivery::Pending | FeedbackDelivery::NotSent { .. }
-      ),
-      "Inspect the current delivery before retrying this feedback"
-    );
-    let (_, run) = local.load(job).await?;
-    let (daemon, receipt) = local.active(job).await?;
-    ensure!(
-      receipt.session_key.is_some(),
-      "The daemon has not verified the native session yet"
-    );
-    verify_delivery(&view, feedback, &run, remote).await?;
-    let action_id = Uuid::new_v4();
-    let claimed = self
-      .command_feedback(Command::ClaimFeedback {
-        job,
-        id,
-        expected_revision: feedback.revision,
-        action_id,
-        automatic_reviewer: None,
-      })
-      .await?;
-    ensure!(
-      claimed.delivery == (FeedbackDelivery::Claimed { action_id })
-        && claimed.id == feedback.id
-        && claimed.epoch == feedback.epoch
-        && claimed.head_sha == feedback.head_sha
-        && claimed.base_sha == feedback.base_sha
-        && claimed.note == feedback.note,
-      "The project host returned a different feedback claim"
-    );
-
-    let verified = async {
-      let latest = self.current(job).await?;
-      ensure!(
-        latest.link == view.link && find_feedback(&latest, id)? == &claimed,
-        "The review or feedback claim changed before delivery"
-      );
-      verify_delivery(&latest, &claimed, &run, remote).await
-    }
-    .await;
-    if let Err(error) = verified {
-      self.finish(job, &claimed, action_id, DeliveryOutcome::NotSent).await?;
-      return Err(error);
-    }
-    let prompt = feedback_prompt(&view.link, &claimed);
-    let outcome = match daemon.send(&receipt, action_id, &prompt, None).await {
-      Ok(result) if result.status == ActionStatus::Accepted => DeliveryOutcome::Delivered,
-      Ok(result) if result.status == ActionStatus::NotSent => DeliveryOutcome::NotSent,
-      _ => DeliveryOutcome::Uncertain,
-    };
-    self
-      .finish(job, &claimed, action_id, outcome)
-      .await
-      .context("Inspect the feedback claim and native session before attempting delivery again")
   }
 
   pub(super) async fn pin_feedback_route(

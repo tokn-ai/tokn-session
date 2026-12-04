@@ -491,7 +491,7 @@ impl StoredReview {
       feedback_needs_confirmation: self
         .feedback
         .iter()
-        .filter(|item| item.view.route_to_worker && matches!(item.view.delivery, FeedbackDelivery::Uncertain { .. }))
+        .filter(|item| matches!(item.view.delivery, FeedbackDelivery::Uncertain { .. }))
         .count(),
     }
   }
@@ -1246,6 +1246,7 @@ mod tests {
       .claim_feedback(job, owner, first.id, first.revision, action, None)
       .unwrap();
     assert_eq!(claimed.delivery, FeedbackDelivery::Claimed { action_id: action });
+    assert_eq!(state.reviews[&job].summary(job).feedback_needs_confirmation, 0);
     assert!(matches!(
       state.claim_feedback(job, owner, first.id, first.revision, Uuid::new_v4(), None),
       Err(ProjectError::Conflict(_))
@@ -1265,6 +1266,8 @@ mod tests {
       )
       .unwrap();
     assert_eq!(uncertain.delivery, FeedbackDelivery::Uncertain { action_id: action });
+    assert!(!uncertain.route_to_worker);
+    assert_eq!(state.reviews[&job].summary(job).feedback_needs_confirmation, 1);
     let second_action = Uuid::new_v4();
     let second_claim = state
       .claim_feedback(job, owner, second.id, second.revision, second_action, None)
@@ -1310,6 +1313,7 @@ mod tests {
         },
       )
       .unwrap();
+    assert_eq!(restarted.reviews[&job].summary(job).feedback_needs_confirmation, 1);
     let settled = restarted
       .finish_feedback(
         job,
@@ -1322,6 +1326,7 @@ mod tests {
       .unwrap();
     assert_eq!(settled.delivery, FeedbackDelivery::Delivered { action_id: action });
     assert_eq!(settled.epoch, first.epoch);
+    assert_eq!(restarted.reviews[&job].summary(job).feedback_needs_confirmation, 0);
     assert!(matches!(
       restarted.claim_feedback(job, owner, second.id, not_sent.revision, Uuid::new_v4(), None),
       Err(ProjectError::Conflict(_))
