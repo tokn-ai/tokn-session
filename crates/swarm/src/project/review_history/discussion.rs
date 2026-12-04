@@ -54,6 +54,7 @@ pub(super) async fn read(
   link: &SharedReviewLink,
   revision: &ReviewRevision,
   current_epoch: u64,
+  verify_patch: bool,
 ) -> Result<(String, Sample)> {
   let evidence = &revision.evidence;
   let mut forge = forge_link(link);
@@ -67,24 +68,28 @@ pub(super) async fn read(
     .await
     .context(ReviewReadError::ForgeUnavailable)?;
   forge.verify(&before).context(ReviewReadError::Changed)?;
-  let diff_source = if revision.epoch == current_epoch
-    && before.base.sha == evidence.base_sha
-    && before.head.sha == evidence.head_sha
-  {
-    DiffSource::PullRequest
-  } else {
-    DiffSource::Compare
-  };
+  let current =
+    revision.epoch == current_epoch && before.base.sha == evidence.base_sha && before.head.sha == evidence.head_sha;
   let read_diff = async {
-    match diff_source {
-      DiffSource::PullRequest => auth.pull_diff(&forge.repository, forge.number).await,
-      DiffSource::Compare => {
-        auth
-          .diff(&forge.repository, &evidence.base_sha, &evidence.head_sha)
-          .await
-      }
+    let compare = || auth.diff(&forge.repository, &evidence.base_sha, &evidence.head_sha);
+    if !current {
+      return Ok((compare().await?, DiffSource::Compare));
     }
-    .context("Could not read the GitHub diff for the selected review")
+    let pull_diff = auth.pull_diff(&forge.repository, forge.number);
+    if !verify_patch {
+      return Ok((pull_diff.await?, DiffSource::PullRequest));
+    }
+    // Before and after PR metadata can match even if the mutable PR patch
+    // endpoint observed an intervening push. Return the immutable patch and
+    // use mapped GitHub anchors only when both patches agree byte for byte.
+    let (comparison, live) = tokio::join!(compare(), pull_diff);
+    let comparison = comparison?;
+    let source = if live.is_ok_and(|patch| patch == comparison) {
+      DiffSource::PullRequest
+    } else {
+      DiffSource::Compare
+    };
+    Ok::<_, anyhow::Error>((comparison, source))
   };
   let read_comments = async {
     auth
@@ -92,7 +97,15 @@ pub(super) async fn read(
       .await
       .context("Could not read GitHub inline discussion for the linked pull request")
   };
-  let (diff, comments) = tokio::try_join!(read_diff, read_comments).context(ReviewReadError::ForgeUnavailable)?;
+  let ((diff, diff_source), comments) = tokio::try_join!(
+    async {
+      read_diff
+        .await
+        .context("Could not read the GitHub diff for the selected review")
+    },
+    read_comments,
+  )
+  .context(ReviewReadError::ForgeUnavailable)?;
   let after = auth
     .pull(&forge.repository, forge.number)
     .await

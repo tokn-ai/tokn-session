@@ -109,7 +109,11 @@ case "$route" in
   repos/example/export) printf '%s\n' '{"id":9,"full_name":"example/export"}' ;;
   repos/example/export/pulls/42)
     if [ "$media" = application/vnd.github.diff ]; then
-      printf '%s\n' 'current pull request patch'
+      if [ -f "$fixture/pull_patch_moved" ]; then
+        printf '%s\n' 'transient other pull request patch'
+      else
+        printf '%s\n' 'current pull request patch'
+      fi
     elif [ -f "$fixture/comments_seen" ] && [ -f "$fixture/pull_moved.json" ]; then
       cat "$fixture/pull_moved.json"
     else
@@ -121,8 +125,12 @@ case "$route" in
     cat "$fixture/comments.json"
     ;;
   repos/example/export/compare/*)
-    test "$route" = "$(cat "$fixture/compare_route")"
-    printf '%s\n' 'retained commit comparison patch'
+    if [ "$route" = "$(cat "$fixture/compare_route")" ]; then
+      printf '%s\n' 'retained commit comparison patch'
+    else
+      test "$route" = "$(cat "$fixture/current_compare_route")"
+      printf '%s\n' 'current pull request patch'
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -153,12 +161,17 @@ esac
         "id":9_007_199_254_740_995_u64, "in_reply_to_id":9_007_199_254_740_993_u64,
         "path":"export.rs", "body":"Please handle the failure.", "user":null,
         "commit_id":CURRENT, "original_commit_id":CURRENT, "side":"LEFT", "line":4, "start_side":"LEFT", "start_line":2,
+        "original_line":4, "original_start_line":2,
       },
     ]]))?,
   )?;
   fs::write(
     directory.join("compare_route"),
     format!("repos/example/export/compare/{BASE}...{PREVIOUS}"),
+  )?;
+  fs::write(
+    directory.join("current_compare_route"),
+    format!("repos/example/export/compare/{BASE}...{CURRENT}"),
   )?;
   Ok(gh)
 }
@@ -249,6 +262,21 @@ async fn review_history_and_documents_preserve_the_selected_revision_without_sha
   }
 
   let fixture = project.directory.path();
+  let patch_switch = fixture.join("pull_patch_moved");
+  fs::write(&patch_switch, "")?;
+  let transient_patch = reviewer
+    .inspect_review_with_auth(job, pin(2, CURRENT), ReviewAuth::connect_using(gh.as_os_str()))
+    .await?;
+  let transient_patch = serde_json::to_value(transient_patch)?;
+  assert_eq!(transient_patch["diff"], "current pull request patch\n");
+  assert_eq!(transient_patch["discussion"]["diff_source"], "compare");
+  assert_eq!(transient_patch["discussion"]["observed_base_sha"], BASE);
+  assert_eq!(transient_patch["discussion"]["observed_head_sha"], CURRENT);
+  assert_eq!(
+    transient_patch["discussion"]["comments"][1]["anchor"],
+    json!({"kind":"historical", "line":4, "start_line":2})
+  );
+  fs::remove_file(patch_switch)?;
   fs::remove_file(fixture.join("comments_seen"))?;
   let mut moved: serde_json::Value = serde_json::from_slice(&fs::read(fixture.join("pull.json"))?)?;
   moved["head"]["sha"] = json!(PREVIOUS);

@@ -515,6 +515,37 @@ it("opens exact current and retained review revisions with escaped text and reta
   expect(within(panel).getByText("Reply to comment 103")).toBeVisible();
 });
 
+it("accepts an exact current commit comparison and rejects current line anchors on compare results", async () => {
+  const { selected, history, document } = reviewFixture();
+  const current = document(0);
+  const comparison = { ...current, diff: "+immutable current comparison", discussion: document(1).discussion };
+  const invalid: SwarmReviewDocument = { ...comparison, diff: "+unverified patch",
+    discussion: { ...comparison.discussion, comments: current.discussion.comments } };
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: selected });
+  review_history.mockResolvedValue(history);
+  review_document.mockResolvedValueOnce(comparison).mockResolvedValueOnce(invalid);
+  render(<SwarmWorkspace />);
+  connect();
+
+  const panel = await openReview();
+  const diff = await within(panel).findByRole("region", { name: "Pinned diff" });
+  expect(within(diff).getByText("Commit comparison")).toBeVisible();
+  expect(diff).toHaveTextContent("+immutable current comparison");
+  expect(within(panel).getByText("Historical · Lines 2–4")).toBeVisible();
+  expect(within(panel).getByText("No line anchor available")).toBeVisible();
+  expect(within(panel).queryByText("Current · Right line 8")).not.toBeInTheDocument();
+  expect(review_document).toHaveBeenCalledExactlyOnceWith({
+    connection_id: "reviewer-connection", job: "worker", request_id: expect.any(String),
+    pin: { epoch: 2, base_sha, head_sha: review_head },
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Close PR review" }));
+  const reopened = await openReview();
+  expect(await within(reopened).findByRole("alert")).toHaveTextContent("could not verify the selected review");
+  expect(within(reopened).queryByRole("region", { name: "Inline comments" })).not.toBeInTheDocument();
+  expect(within(reopened).queryByText("+unverified patch")).not.toBeInTheDocument();
+});
+
 it("cancels the exact pending document on selection and ignores its late error", async () => {
   const { selected, history, document } = reviewFixture();
   const pending = deferred<SwarmReviewDocument>();

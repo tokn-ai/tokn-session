@@ -1,5 +1,5 @@
 use std::{
-  collections::HashMap,
+  collections::{HashMap, VecDeque},
   future::Future,
   path::{Path, PathBuf},
   sync::{Arc, Mutex},
@@ -15,6 +15,7 @@ use tokn_swarm::workspace::{
 use uuid::Uuid;
 
 type CommandResult<T> = Result<T, &'static str>;
+const MAX_PENDING_REVIEW_CANCELLATIONS: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct SwarmConnections {
@@ -41,7 +42,7 @@ struct ReviewReads(Mutex<ReviewReadState>);
 #[derive(Default)]
 struct ReviewReadState {
   active: Option<(Uuid, CancellationToken)>,
-  cancelled_before_start: Option<Uuid>,
+  cancelled_before_start: VecDeque<Uuid>,
 }
 
 struct ReviewRead<'a> {
@@ -114,12 +115,21 @@ impl ReviewReads {
       return Err("protocol_error");
     }
     let mut state = self.0.lock().map_err(|_| "unavailable")?;
-    if state.cancelled_before_start == Some(id) {
-      state.cancelled_before_start = None;
+    if let Some(position) = state
+      .cancelled_before_start
+      .iter()
+      .position(|cancelled| *cancelled == id)
+    {
+      state.cancelled_before_start.remove(position);
       return Err("cancelled");
     }
-    if state.active.is_some() {
-      return Err("busy");
+    if let Some((active_id, cancel)) = &state.active {
+      if !cancel.is_cancelled() {
+        return Err("busy");
+      }
+      if *active_id == id {
+        return Err("cancelled");
+      }
     }
     let cancel = CancellationToken::new();
     state.active = Some((id, cancel.clone()));
@@ -139,9 +149,12 @@ impl ReviewReads {
       && *active == id
     {
       cancel.cancel();
-    } else {
-      // Closing the one review panel can arrive before its read is scheduled.
-      state.cancelled_before_start = Some(id);
+    } else if !state.cancelled_before_start.contains(&id) {
+      // A panel's close can arrive before its read is scheduled.
+      if state.cancelled_before_start.len() == MAX_PENDING_REVIEW_CANCELLATIONS {
+        state.cancelled_before_start.pop_front();
+      }
+      state.cancelled_before_start.push_back(id);
     }
     Ok(())
   }
@@ -549,19 +562,34 @@ mod tests {
     assert!(!second.cancel.is_cancelled());
     reads.cancel(second_id).unwrap();
     assert!(second.cancel.is_cancelled());
-    assert!(matches!(reads.begin(Uuid::new_v4()), Err("busy")));
+    assert!(matches!(reads.begin(second_id), Err("cancelled")));
+
+    let replacement = reads.begin(Uuid::new_v4()).unwrap();
     drop(second);
+    assert!(matches!(reads.begin(Uuid::new_v4()), Err("busy")));
+    reads.cancel(second_id).unwrap();
+    assert!(!replacement.cancel.is_cancelled());
+    drop(replacement);
     assert!(reads.begin(Uuid::new_v4()).is_ok());
   }
 
   #[test]
-  fn closing_a_panel_before_its_read_is_scheduled_only_cancels_that_request() {
+  fn early_cancellations_remain_distinct_across_active_and_later_reads() {
     let reads = ReviewReads::default();
-    let closed_id = Uuid::new_v4();
-    reads.cancel(closed_id).unwrap();
-    let selected = reads.begin(Uuid::new_v4()).unwrap();
-    assert!(matches!(reads.begin(closed_id), Err("cancelled")));
-    assert!(!selected.cancel.is_cancelled());
+    let first_closed = Uuid::new_v4();
+    let second_closed = Uuid::new_v4();
+    reads.cancel(first_closed).unwrap();
+    let active = reads.begin(Uuid::new_v4()).unwrap();
+    reads.cancel(second_closed).unwrap();
+    reads.cancel(first_closed).unwrap();
+    assert_eq!(reads.0.lock().unwrap().cancelled_before_start.len(), 2);
+    assert!(matches!(reads.begin(first_closed), Err("cancelled")));
+    assert!(!active.cancel.is_cancelled());
+    drop(active);
+
+    let next = reads.begin(Uuid::new_v4()).unwrap();
+    assert!(matches!(reads.begin(second_closed), Err("cancelled")));
+    assert!(!next.cancel.is_cancelled());
   }
 
   #[tokio::test]

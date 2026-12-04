@@ -35,10 +35,12 @@ inspection.
 The worker's **Open PR review** action reads the current and retained review
 epochs from the connected project. The selected pair is checked before native
 GitHub CLI access and again before returning its diff and inline comments to
-the window. Current PR diffs and historical commit comparisons identify their
-comment anchors. Review content stays on the requesting client. The panel
-closes when the task, profile, project connection, or current commit pair
-changes. Same-pair CI updates preserve the selection.
+the window. The Viewer checks current PR diff bytes against the selected commit
+comparison before presenting current comment anchors. Otherwise it displays
+the selected comparison with historical or unavailable anchors. Review content
+stays on the requesting client. The panel closes when the task, profile,
+project connection, or current commit pair changes. Same-pair CI updates
+preserve the selection.
 Teammates can publish task artifacts from explicitly selected Markdown, inspect
 their contents, and record attributed decisions against their exact revisions.
 Project watches include artifact titles and the latest decision. Exact reads

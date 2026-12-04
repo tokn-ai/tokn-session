@@ -221,12 +221,12 @@ authenticates with the saved profile and certificate pin. Select a task to see
 its assignee, each worker and checkout, the linked PR, commit-specific CI, and
 artifact decisions.
 
-Choose **Open PR review** on a linked worker with verified commits. Pick the
-current or a retained revision to see its exact base and head, diff, and GitHub
-inline comments. The Viewer uses the GitHub CLI account available to the
-desktop app. A historical diff shows a commit comparison and labels original
-comment coordinates as historical. Each comment shows whether its position is
-current, historical, or unavailable.
+Choose **Open PR review** on a linked worker. Pick a verified current or
+retained revision to see its base and head, diff, and GitHub inline comments.
+The Viewer uses the GitHub CLI account available to the desktop app. It checks
+the current PR patch against the selected commit comparison. If the patches
+differ, the Viewer displays the comparison for those commits. Each comment
+shows whether its position is current, historical, or unavailable.
 
 The task list follows live project revisions and shows when it is reconnecting.
 Revoking the profile clears its shared view. Private coordinator transcripts,

@@ -147,12 +147,13 @@ function PinnedReviewDocument({ selection, revision, open, merged }: {
       throw new Error("protocol_error");
     }
     if (document.current_epoch !== review.epoch) throw new Error("review_changed");
-    const { diff_source, observed_base_sha, observed_head_sha } = document.discussion;
-    if (epoch === review.epoch) {
-      if (diff_source !== "pull_request" || observed_base_sha !== base_sha || observed_head_sha !== head_sha) {
-        throw new Error("review_changed");
-      }
-    } else if (diff_source !== "compare") {
+    const { diff_source, observed_base_sha, observed_head_sha, comments } = document.discussion;
+    const current = epoch === review.epoch;
+    if (current && (observed_base_sha !== base_sha || observed_head_sha !== head_sha)) {
+      throw new Error("review_changed");
+    }
+    if (diff_source === "compare" ? comments.some((comment) => comment.anchor.kind === "current")
+      : diff_source !== "pull_request" || !current) {
       throw new Error("protocol_error");
     }
     return document;
@@ -188,7 +189,9 @@ function ReviewContent({ document }: { document: SwarmReviewDocument }) {
   return <>
     <section className="swarm-review__content" aria-label="Pinned diff">
       <h5>Pinned diff</h5>
-      {diff_source === "compare" && <p className="swarm-workspace__muted">Retained commit comparison</p>}
+      {diff_source === "compare" && <p className="swarm-workspace__muted">
+        {document.revision.epoch === document.current_epoch ? "Commit comparison" : "Retained commit comparison"}
+      </p>}
       {document.diff ? <pre className="swarm-review__diff" tabIndex={0}><code>{document.diff}</code></pre>
         : <p className="swarm-workspace__muted">No changes in this diff</p>}
     </section>

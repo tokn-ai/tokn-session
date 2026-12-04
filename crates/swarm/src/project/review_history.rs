@@ -101,7 +101,14 @@ impl<'a> ReviewHistoryJobs<'a> {
 
     let (patch, sample) = if let Some(auth) = auth {
       let auth = auth.await.context(ReviewReadError::ForgeUnavailable)?;
-      let (patch, sample) = discussion::read(&auth, &history.link, &revision, history.current_epoch).await?;
+      let (patch, sample) = discussion::read(
+        &auth,
+        &history.link,
+        &revision,
+        history.current_epoch,
+        expected_pair.is_some(),
+      )
+      .await?;
       (patch, Some(sample))
     } else {
       (read_diff(&history.link, &revision).await?, None)
