@@ -108,27 +108,94 @@ export interface SwarmWorkspacePreparedWorktree {
 
 export interface SwarmWorkspaceReview {
   job: string;
-  link: {
-    repository: string;
-    number: number;
-    base_branch: string;
-    head_branch: string;
-  };
+  link: SwarmWorkspaceReviewLink;
   epoch: number;
-  evidence: {
-    base_sha: string;
-    head_sha: string;
-    ci: "pending" | "failing" | "passing" | "none" | "unknown";
-    failure_diagnostics?: {
-      checks: SwarmWorkspaceCiFailure[];
-      omitted_count: number;
-    };
-    open: boolean;
-    draft: boolean;
-    merged: boolean;
-    merge_commit?: string;
-  } | null;
+  evidence: SwarmWorkspaceReviewEvidence | null;
   pending_feedback: number;
+}
+
+export interface SwarmWorkspaceReviewLink {
+  repository: string;
+  number: number;
+  base_branch: string;
+  head_branch: string;
+}
+
+export interface SwarmWorkspaceReviewEvidence {
+  base_sha: string;
+  head_sha: string;
+  ci: "pending" | "failing" | "passing" | "none" | "unknown";
+  failure_diagnostics?: {
+    checks: SwarmWorkspaceCiFailure[];
+    omitted_count: number;
+  };
+  open: boolean;
+  draft: boolean;
+  merged: boolean;
+  merge_commit?: string;
+}
+
+export type SwarmReviewReadError =
+  | SwarmWorkspaceError | "review_unavailable" | "review_changed" | "forge_unavailable" | "cancelled";
+
+export interface CancelSwarmReviewReadRequest {
+  connection_id: string;
+  request_id: string;
+}
+
+export interface SwarmReviewHistoryRequest extends CancelSwarmReviewReadRequest {
+  job: string;
+}
+
+export interface SwarmReviewPin {
+  epoch: number;
+  base_sha: string;
+  head_sha: string;
+}
+
+export interface InspectSwarmReviewRequest extends SwarmReviewHistoryRequest {
+  pin: SwarmReviewPin;
+}
+
+export interface SwarmReviewRevision {
+  epoch: number;
+  evidence: SwarmWorkspaceReviewEvidence;
+}
+
+export interface SwarmReviewHistory {
+  job: string;
+  link: SwarmWorkspaceReviewLink;
+  current_epoch: number;
+  revisions: SwarmReviewRevision[];
+}
+
+type SwarmReviewSide = "left" | "right";
+type SwarmReviewAnchor =
+  | { kind: "current"; side: SwarmReviewSide; line: number; start_side?: SwarmReviewSide | null; start_line?: number | null }
+  | { kind: "historical"; line: number; start_line?: number | null }
+  | { kind: "unavailable" };
+
+export interface SwarmInlineReviewComment {
+  id: string;
+  path: string;
+  author: string | null;
+  body: string;
+  reply_to: string | null;
+  anchor: SwarmReviewAnchor;
+}
+
+export interface SwarmReviewDocument {
+  job: string;
+  link: SwarmWorkspaceReviewLink;
+  current_epoch: number;
+  revision: SwarmReviewRevision;
+  diff: string;
+  discussion: {
+    observed_base_sha: string;
+    observed_head_sha: string;
+    diff_source: "pull_request" | "compare";
+    comments: SwarmInlineReviewComment[];
+  };
 }
 
 export interface SwarmWorkspaceCiFailure {

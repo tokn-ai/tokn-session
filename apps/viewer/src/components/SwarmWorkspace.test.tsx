@@ -1,13 +1,19 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { closeSwarmWorkspace, inspectSwarmWorktree, openSwarmWorkspace, watchSwarmWorkspace } from "../lib/tauri";
-import type { SwarmLocalWorktree, SwarmWorkspaceSnapshot } from "../lib/types";
+import {
+  cancelSwarmReviewRead, closeSwarmWorkspace, inspectSwarmReview, inspectSwarmWorktree, openSwarmWorkspace,
+  readSwarmReviewHistory, watchSwarmWorkspace,
+} from "../lib/tauri";
+import type { SwarmLocalWorktree, SwarmReviewDocument, SwarmReviewHistory, SwarmWorkspaceSnapshot } from "../lib/types";
 import { SwarmWorkspace } from "./SwarmWorkspace";
 
 vi.mock("../lib/tauri", () => ({
+  cancelSwarmReviewRead: vi.fn(),
   closeSwarmWorkspace: vi.fn(),
+  inspectSwarmReview: vi.fn(),
   inspectSwarmWorktree: vi.fn(),
   openSwarmWorkspace: vi.fn(),
+  readSwarmReviewHistory: vi.fn(),
   watchSwarmWorkspace: vi.fn(),
 }));
 
@@ -19,6 +25,9 @@ const open = vi.mocked(openSwarmWorkspace);
 const watch = vi.mocked(watchSwarmWorkspace);
 const close = vi.mocked(closeSwarmWorkspace);
 const inspect = vi.mocked(inspectSwarmWorktree);
+const review_history = vi.mocked(readSwarmReviewHistory);
+const review_document = vi.mocked(inspectSwarmReview);
+const cancel_review = vi.mocked(cancelSwarmReviewRead);
 
 const local_worktree: SwarmLocalWorktree = {
   job: "parallel", task: "publish-export", checkout_path: "/fixture/local/parallel-worktree", status: "safe_to_clean_up",
@@ -83,6 +92,7 @@ beforeEach(() => {
   open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: snapshot() });
   watch.mockImplementation(() => new Promise(() => {}));
   close.mockResolvedValue(undefined);
+  cancel_review.mockResolvedValue(undefined);
 });
 
 afterEach(cleanup);
@@ -402,4 +412,276 @@ it("releases a late open after cancellation and ignores results after disconnect
   expect(screen.queryByText("Late watch data")).not.toBeInTheDocument();
   expect(screen.queryByText("Export examples")).not.toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Open a Swarm project" })).toBeInTheDocument();
+});
+
+function reviewFixture() {
+  const existing = snapshot().reviews[0]!;
+  const current = { ...existing, epoch: 2 };
+  const history: SwarmReviewHistory = {
+    job: current.job, link: current.link, current_epoch: current.epoch,
+    revisions: [
+      { epoch: current.epoch, evidence: current.evidence! },
+      { epoch: 1, evidence: { ...current.evidence!, base_sha: "d".repeat(40), head_sha: "e".repeat(40) } },
+    ],
+  };
+  const selected = snapshot({ reviews: [current] });
+  const document = (index: number): SwarmReviewDocument => ({
+    job: history.job, link: history.link, current_epoch: history.current_epoch, revision: history.revisions[index]!,
+    diff: index === 0 ? "+<script>privateCurrent()</script>" : "+retained change",
+    discussion: {
+      observed_base_sha: base_sha, observed_head_sha: review_head,
+      diff_source: index === 0 ? "pull_request" : "compare",
+      comments: index === 0
+        ? [{ id: "103", path: "release.txt", author: "reviewer", body: "[review](https://forge.invalid) <img src=x>",
+            reply_to: null, anchor: { kind: "current", side: "right", line: 8, start_line: null } }]
+        : [
+          { id: "104", path: "release.txt", author: null, body: "Historical context", reply_to: "103",
+            anchor: { kind: "historical", line: 4, start_line: 2 } },
+          { id: "105", path: "export.txt", author: "teammate", body: "Missing anchor", reply_to: null,
+            anchor: { kind: "unavailable" } },
+        ],
+    },
+  });
+  return { current, selected, history, document };
+}
+
+async function openReview() {
+  fireEvent.click(await screen.findByRole("button", { name: "Open PR review" }));
+  return screen.getByRole("region", { name: "Pinned PR review" });
+}
+
+it("opens exact current and retained review revisions with escaped text and retains a pin through CI updates", async () => {
+  const { current, selected, history, document } = reviewFixture();
+  const history_response = deferred<SwarmReviewHistory>();
+  const update = deferred<SwarmWorkspaceSnapshot>();
+  const closed = deferred<SwarmWorkspaceSnapshot>();
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: selected });
+  review_history.mockReturnValueOnce(history_response.promise);
+  review_document.mockResolvedValueOnce(document(0)).mockResolvedValueOnce(document(1));
+  watch.mockReturnValueOnce(update.promise).mockReturnValueOnce(closed.promise);
+  render(<SwarmWorkspace />);
+  connect();
+
+  const panel = await openReview();
+  expect(within(panel).getByRole("status")).toHaveTextContent("Loading review revisions");
+  expect(review_history).toHaveBeenCalledExactlyOnceWith({
+    connection_id: "reviewer-connection", job: "worker", request_id: expect.any(String),
+  });
+  expect(review_document).not.toHaveBeenCalled();
+  await act(async () => { history_response.resolve(history); });
+  expect(review_document).toHaveBeenNthCalledWith(1, {
+    connection_id: "reviewer-connection", job: "worker", request_id: expect.any(String),
+    pin: { epoch: 2, base_sha, head_sha: review_head },
+  });
+  expect(review_document.mock.calls[0]![0].request_id).not.toBe(review_history.mock.calls[0]![0].request_id);
+  const patch = within(panel).getByRole("region", { name: "Pinned diff" });
+  const comments = within(panel).getByRole("region", { name: "Inline comments" });
+  expect(patch).toHaveTextContent("+<script>privateCurrent()</script>");
+  expect(patch.querySelector("script")).toBeNull();
+  expect(comments).toHaveTextContent("Current · Right line 8");
+  expect(comments).toHaveTextContent("[review](https://forge.invalid) <img src=x>");
+  expect(comments.querySelector("img")).toBeNull();
+  expect(within(comments).queryByRole("link")).not.toBeInTheDocument();
+
+  await act(async () => {
+    update.resolve({ ...selected, revision: 6, reviews: [{ ...current, evidence: { ...current.evidence!, ci: "passing" } }] });
+  });
+  expect(screen.getByText("Passing")).toBeVisible();
+  expect(patch).toBeInTheDocument();
+  expect(review_history).toHaveBeenCalledTimes(1);
+  expect(review_document).toHaveBeenCalledTimes(1);
+  expect(cancel_review).not.toHaveBeenCalled();
+
+  await act(async () => {
+    closed.resolve({ ...selected, revision: 7,
+      reviews: [{ ...current, evidence: { ...current.evidence!, ci: "passing", open: false } }] });
+  });
+  expect(within(panel).getByText("Pull request closed")).toBeVisible();
+  expect(patch).toBeInTheDocument();
+  expect(review_document).toHaveBeenCalledTimes(1);
+
+  fireEvent.change(within(panel).getByRole("combobox", { name: "Review revision" }), { target: { value: "1" } });
+  expect(patch).not.toBeInTheDocument();
+  expect(await within(panel).findByText("Retained commit comparison")).toBeVisible();
+  const historical = history.revisions[1]!.evidence;
+  expect(review_document).toHaveBeenNthCalledWith(2, {
+    connection_id: "reviewer-connection", job: "worker", request_id: expect.any(String),
+    pin: { epoch: 1, base_sha: historical.base_sha, head_sha: historical.head_sha },
+  });
+  expect(within(panel).getByText(historical.base_sha)).toBeVisible();
+  expect(within(panel).getByText(historical.head_sha)).toBeVisible();
+  expect(within(panel).getByText("Historical · Lines 2–4")).toBeVisible();
+  expect(within(panel).getByText("No line anchor available")).toBeVisible();
+  expect(within(panel).getByText("Reply to comment 103")).toBeVisible();
+});
+
+it("accepts an exact current commit comparison and rejects current line anchors on compare results", async () => {
+  const { selected, history, document } = reviewFixture();
+  const current = document(0);
+  const comparison = { ...current, diff: "+immutable current comparison", discussion: document(1).discussion };
+  const invalid: SwarmReviewDocument = { ...comparison, diff: "+unverified patch",
+    discussion: { ...comparison.discussion, comments: current.discussion.comments } };
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: selected });
+  review_history.mockResolvedValue(history);
+  review_document.mockResolvedValueOnce(comparison).mockResolvedValueOnce(invalid);
+  render(<SwarmWorkspace />);
+  connect();
+
+  const panel = await openReview();
+  const diff = await within(panel).findByRole("region", { name: "Pinned diff" });
+  expect(within(diff).getByText("Commit comparison")).toBeVisible();
+  expect(diff).toHaveTextContent("+immutable current comparison");
+  expect(within(panel).getByText("Historical · Lines 2–4")).toBeVisible();
+  expect(within(panel).getByText("No line anchor available")).toBeVisible();
+  expect(within(panel).queryByText("Current · Right line 8")).not.toBeInTheDocument();
+  expect(review_document).toHaveBeenCalledExactlyOnceWith({
+    connection_id: "reviewer-connection", job: "worker", request_id: expect.any(String),
+    pin: { epoch: 2, base_sha, head_sha: review_head },
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Close PR review" }));
+  const reopened = await openReview();
+  expect(await within(reopened).findByRole("alert")).toHaveTextContent("could not verify the selected review");
+  expect(within(reopened).queryByRole("region", { name: "Inline comments" })).not.toBeInTheDocument();
+  expect(within(reopened).queryByText("+unverified patch")).not.toBeInTheDocument();
+});
+
+it("cancels the exact pending document on selection and ignores its late error", async () => {
+  const { selected, history, document } = reviewFixture();
+  const pending = deferred<SwarmReviewDocument>();
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: selected });
+  review_history.mockResolvedValue(history);
+  review_document.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(document(1));
+  render(<SwarmWorkspace />);
+  connect();
+
+  const panel = await openReview();
+  const picker = await within(panel).findByRole("combobox", { name: "Review revision" });
+  expect(within(panel).getByRole("status")).toHaveTextContent("Loading pinned diff and comments");
+  fireEvent.change(picker, { target: { value: "1" } });
+  expect(cancel_review).toHaveBeenCalledExactlyOnceWith({
+    connection_id: "reviewer-connection", request_id: review_document.mock.calls[0]![0].request_id,
+  });
+  expect(await within(panel).findByText("Historical context")).toBeVisible();
+  await act(async () => { pending.reject({ code: "access_revoked", detail: "/fixture/private/history" }); });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByText(/private\/history/)).not.toBeInTheDocument();
+  expect(close).not.toHaveBeenCalled();
+});
+
+it("clears a review when the visible pair advances and cancels an old read when a cursor reset reconnects", async () => {
+  const { current, selected, history, document } = reviewFixture();
+  const move = deferred<SwarmWorkspaceSnapshot>();
+  const reset = deferred<SwarmWorkspaceSnapshot | null>();
+  const pending = deferred<SwarmReviewHistory>();
+  const next_review = { ...current, epoch: 3, evidence: { ...current.evidence!, head_sha: checkout_head } };
+  const next = { ...selected, reviews: [next_review], revision: 6 };
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: selected });
+  watch.mockReturnValueOnce(move.promise).mockReturnValueOnce(reset.promise)
+    .mockResolvedValueOnce({ ...next, revision: 7 });
+  review_history.mockResolvedValueOnce(history).mockReturnValueOnce(pending.promise);
+  review_document.mockResolvedValueOnce(document(0));
+  render(<SwarmWorkspace />);
+  connect();
+  const old_panel = await openReview();
+  await within(old_panel).findByRole("region", { name: "Pinned diff" });
+
+  await act(async () => { move.resolve(next); });
+  expect(old_panel).not.toBeInTheDocument();
+  await openReview();
+  await act(async () => { reset.reject("cursor_reset"); });
+  expect(cancel_review).toHaveBeenCalledWith({
+    connection_id: "reviewer-connection", request_id: review_history.mock.calls[1]![0].request_id,
+  });
+  await act(async () => { pending.reject("access_revoked"); });
+  expect(screen.queryByRole("region", { name: "Pinned PR review" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Open PR review" })).toBeEnabled();
+  expect(review_document).toHaveBeenCalledOnce();
+  expect(close).not.toHaveBeenCalled();
+});
+
+it("restricts review content to the active worker, task, and connection", async () => {
+  const { current, selected, history, document } = reviewFixture();
+  const other = {
+    ...current, job: "parallel", link: { ...current.link, number: 8, head_branch: "worker/parallel" },
+  };
+  const alternate = deferred<SwarmReviewHistory>();
+  const prior_profile = deferred<SwarmReviewHistory>();
+  const obsolete = deferred<SwarmReviewDocument>();
+  open.mockResolvedValueOnce({ connection_id: "reviewer-connection", snapshot: { ...selected, reviews: [current, other] } })
+    .mockResolvedValueOnce({ connection_id: "next-connection", snapshot: selected });
+  review_history.mockResolvedValueOnce(history).mockReturnValueOnce(alternate.promise)
+    .mockReturnValueOnce(prior_profile.promise).mockResolvedValueOnce(history);
+  review_document.mockReturnValueOnce(obsolete.promise).mockResolvedValueOnce(document(0));
+  render(<SwarmWorkspace />);
+  connect();
+
+  const [first, second] = await screen.findAllByRole("button", { name: "Open PR review" });
+  fireEvent.click(first!);
+  await screen.findByText("Loading pinned diff and comments…");
+  fireEvent.click(second!);
+  expect(screen.getAllByRole("region", { name: "Pinned PR review" })).toHaveLength(1);
+  expect(cancel_review).toHaveBeenNthCalledWith(1, {
+    connection_id: "reviewer-connection", request_id: review_document.mock.calls[0]![0].request_id,
+  });
+  expect(review_history.mock.calls[1]![0].job).toBe(other.job);
+  fireEvent.click(screen.getByRole("button", { name: /audit-export/ }));
+  expect(cancel_review).toHaveBeenNthCalledWith(2, {
+    connection_id: "reviewer-connection", request_id: review_history.mock.calls[1]![0].request_id,
+  });
+  expect(screen.queryByRole("region", { name: "Pinned PR review" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /publish-export/ }));
+  fireEvent.click(screen.getAllByRole("button", { name: "Open PR review" })[0]!);
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  expect(cancel_review).toHaveBeenNthCalledWith(3, {
+    connection_id: "reviewer-connection", request_id: review_history.mock.calls[2]![0].request_id,
+  });
+  connect("/fixture/next-profile");
+  await act(async () => {
+    alternate.resolve({ ...history, job: other.job, link: other.link });
+    prior_profile.resolve(history);
+    obsolete.resolve(document(0));
+  });
+  expect(screen.queryByText(/privateCurrent/)).not.toBeInTheDocument();
+  const panel = await openReview();
+  expect(await within(panel).findByRole("region", { name: "Pinned diff" })).toBeVisible();
+  expect(review_document.mock.calls[1]![0].connection_id).toBe("next-connection");
+  fireEvent.click(screen.getByRole("button", { name: "Close PR review" }));
+  expect(panel).not.toBeInTheDocument();
+});
+
+it("shows empty, closed, forge error, and live-pair-change review states without exposing private data", async () => {
+  const { current, selected, history, document } = reviewFixture();
+  const updated = deferred<SwarmWorkspaceSnapshot>();
+  const before_evidence = { ...current, epoch: 0, evidence: null };
+  const closed_review = { ...current, evidence: { ...current.evidence!, open: false } };
+  const closed_revision = { epoch: closed_review.epoch, evidence: closed_review.evidence };
+  const empty_document = { ...document(0), revision: closed_revision, diff: "",
+    discussion: { ...document(0).discussion, comments: [] } };
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: { ...selected, reviews: [before_evidence] } });
+  watch.mockReturnValueOnce(updated.promise);
+  review_history.mockResolvedValueOnce({ ...history, current_epoch: 0, revisions: [] })
+    .mockResolvedValue({ ...history, revisions: [closed_revision] });
+  review_document.mockRejectedValueOnce("forge_unavailable: /fixture/private/forge").mockResolvedValueOnce(empty_document)
+    .mockResolvedValueOnce({ ...empty_document, diff: "private late diff",
+      discussion: { ...empty_document.discussion, observed_head_sha: checkout_head, diff_source: "compare" } });
+  render(<SwarmWorkspace />);
+  connect();
+
+  const empty_panel = await openReview();
+  expect(await within(empty_panel).findByText("No verified review revisions yet")).toBeVisible();
+  expect(review_document).not.toHaveBeenCalled();
+  await act(async () => { updated.resolve({ ...selected, revision: 6, reviews: [closed_review] }); });
+  const panel = await openReview();
+  expect(await within(panel).findByRole("alert")).toHaveTextContent("Check GitHub access and try again");
+  expect(screen.queryByText(/private\/forge/)).not.toBeInTheDocument();
+  expect(within(panel).getByText("Pull request closed")).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: "Retry review read" }));
+  expect(await within(panel).findByText("No changes in this diff")).toBeVisible();
+  expect(within(panel).getByText("No inline comments on this revision")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Close PR review" }));
+  const reopened = await openReview();
+  expect(await within(reopened).findByRole("alert")).toHaveTextContent("The pull request revision changed");
+  expect(screen.queryByText("private late diff")).not.toBeInTheDocument();
 });

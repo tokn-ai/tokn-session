@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { formatTimestamp, providerLabel } from "../lib/state";
 import { closeSwarmWorkspace, openSwarmWorkspace, watchSwarmWorkspace } from "../lib/tauri";
 import {
@@ -6,6 +6,7 @@ import {
   type SwarmWorkspacePreparedWorktree, type SwarmWorkspaceReview, type SwarmWorkspaceSnapshot, type SwarmWorkspaceTask,
 } from "../lib/types";
 import { PanelIcon } from "./Icons";
+import { SwarmReviewPanel } from "./SwarmReviewPanel";
 import { SwarmWorktreeInspection, swarmErrorCode } from "./SwarmWorktreeInspection";
 import "./SwarmWorkspace.css";
 
@@ -131,10 +132,11 @@ function PreparedWorktreeDetails({ prepared, owner_name, worker_anchor }: {
   </section>;
 }
 
-function ReviewDetails({ review, checkout_head, report_is_historical }: {
+function ReviewDetails({ review, checkout_head, report_is_historical, controls }: {
   review: SwarmWorkspaceReview;
   checkout_head: string | null;
   report_is_historical: boolean;
+  controls?: ReactNode;
 }) {
   const { link, evidence } = review;
   const failures = evidence?.failure_diagnostics;
@@ -168,16 +170,18 @@ function ReviewDetails({ review, checkout_head, report_is_historical }: {
       {evidence?.merge_commit && <div><dt>Merge commit</dt><dd><code>{evidence.merge_commit}</code></dd></div>}
       {review.pending_feedback > 0 && <div><dt>Pending feedback</dt><dd>{review.pending_feedback}</dd></div>}
     </dl>
+    {controls}
   </section>;
 }
 
-function WorkerJob({ job, review, owner_name, anchor, snapshot_stale, inspection }: {
+function WorkerJob({ job, review, owner_name, anchor, snapshot_stale, inspection, review_controls }: {
   job: SwarmWorkspaceJob;
   review?: SwarmWorkspaceReview;
   owner_name: string;
   anchor: string;
   snapshot_stale: boolean;
   inspection?: WorktreeInspectionScope;
+  review_controls?: ReactNode;
 }) {
   const { observation, target } = job;
   const checkout_head = observation?.head ?? null;
@@ -212,8 +216,15 @@ function WorkerJob({ job, review, owner_name, anchor, snapshot_stale, inspection
     </dl>
     {inspection && <SwarmWorktreeInspection key={`${inspection.connection_id}-${inspection.epoch}-${job.task}-${job.id}`}
       connection_id={inspection.connection_id} job={job.id} task={job.task} on_connection_lost={inspection.on_connection_lost} />}
-    {review && <ReviewDetails review={review} checkout_head={checkout_head} report_is_historical={report_is_historical} />}
+    {review && <ReviewDetails review={review} checkout_head={checkout_head} report_is_historical={report_is_historical}
+      controls={review_controls} />}
   </article>;
+}
+
+function reviewReadKey(review: SwarmWorkspaceReview, scope: WorktreeInspectionScope): string {
+  const { repository, number, base_branch, head_branch } = review.link;
+  return JSON.stringify([scope.connection_id, scope.epoch, review.job, repository, number, base_branch, head_branch,
+    review.epoch, review.evidence?.base_sha, review.evidence?.head_sha]);
 }
 
 function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection }: {
@@ -223,6 +234,8 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection }: 
   snapshot_stale: boolean;
   inspection?: WorktreeInspectionScope;
 }) {
+  const [selected_review, setSelectedReview] = useState<string | null>(null);
+  const review_panel_id = useId();
   const jobs = snapshot.jobs.filter((job) => job.task === task.id);
   const prepared = snapshot.prepared_worktrees.find((candidate) => candidate.task === task.id);
   const reviews = new Map(snapshot.reviews.map((review) => [review.job, review]));
@@ -245,9 +258,23 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection }: 
         </section>}
     <h3>Workers</h3>
     {jobs.length ? <div className="swarm-workspace__job-list">
-      {jobs.map((job) => <WorkerJob key={job.id} job={job} review={reviews.get(job.id)}
-        owner_name={names.get(job.owner) ?? "Unknown teammate"} anchor={workerAnchor(job.id)} snapshot_stale={snapshot_stale}
-        inspection={job.owner === snapshot.member_id ? inspection : undefined} />)}
+      {jobs.map((job) => {
+        const review = reviews.get(job.id);
+        const review_key = review && inspection ? reviewReadKey(review, inspection) : null;
+        const review_open = review_key !== null && selected_review === review_key;
+        return <WorkerJob key={job.id} job={job} review={review}
+          owner_name={names.get(job.owner) ?? "Unknown teammate"} anchor={workerAnchor(job.id)} snapshot_stale={snapshot_stale}
+          inspection={job.owner === snapshot.member_id ? inspection : undefined}
+          review_controls={review && <>
+            <button className="secondary-button swarm-review__toggle" type="button" disabled={review_key === null}
+              aria-expanded={review_open} aria-controls={review_open ? review_panel_id : undefined}
+              onClick={() => setSelectedReview(review_open ? null : review_key)}>
+              {review_open ? "Close PR review" : "Open PR review"}
+            </button>
+            {review_open && inspection && <SwarmReviewPanel key={review_key} id={review_panel_id}
+              connection_id={inspection.connection_id} review={review} on_connection_lost={inspection.on_connection_lost} />}
+          </>} />;
+      })}
     </div> : <p className="swarm-workspace__muted">No workers dispatched</p>}
     <h3>Artifacts</h3>
     {artifacts.length ? <ul className="swarm-workspace__artifacts">
@@ -358,7 +385,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
               </button>
             </li>)}</ul>
           </nav>
-          <TaskDetails task={task} snapshot={view.snapshot} detail_id={detail_id} snapshot_stale={view.stale}
+          <TaskDetails key={task.id} task={task} snapshot={view.snapshot} detail_id={detail_id} snapshot_stale={view.stale}
             inspection={inspection} />
         </div> : <p className="swarm-workspace__muted" role="status">No tasks yet</p>}
       </div> : <div className="swarm-workspace__content">

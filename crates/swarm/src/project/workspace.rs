@@ -14,8 +14,14 @@ use super::transport::{Client, ProjectHttpError, retryable_project_read};
 use super::worktree_job::{self, PrivateWorktreeStatus};
 use super::{Credential, JobStatus, ProjectSnapshot, SharedTarget, WorktreeStatus};
 
+mod review;
 #[cfg(test)]
 mod tests;
+
+pub use review::{
+  WorkspaceInlineAnchor, WorkspaceInlineComment, WorkspaceInlineDiscussion, WorkspaceReviewDiffSource,
+  WorkspaceReviewDocument, WorkspaceReviewHistory, WorkspaceReviewPin, WorkspaceReviewRevision, WorkspaceReviewSide,
+};
 
 /// Read-only access to a live project through a saved local teammate profile.
 pub struct WorkspaceConnection {
@@ -134,6 +140,9 @@ pub enum WorkspaceError {
   ProtocolError,
   InvalidStateDir,
   NotLocalRunner,
+  ReviewUnavailable,
+  ReviewChanged,
+  ForgeUnavailable,
 }
 
 impl WorkspaceError {
@@ -159,6 +168,9 @@ impl fmt::Display for WorkspaceError {
       Self::ProtocolError => "Could not verify the Swarm project response.",
       Self::InvalidStateDir => "Choose the absolute local Swarm state folder.",
       Self::NotLocalRunner => "The original runner for this job is unavailable on this client.",
+      Self::ReviewUnavailable => "This job has no available pull request review history.",
+      Self::ReviewChanged => "The selected review changed. Refresh the review history and try again.",
+      Self::ForgeUnavailable => "Could not access the linked pull request through the local GitHub CLI account.",
     })
   }
 }
@@ -505,36 +517,9 @@ impl WorkspaceSnapshot {
         .into_iter()
         .map(|review| WorkspaceReview {
           job: review.job,
-          link: WorkspaceReviewLink {
-            repository: review.link.repository,
-            number: review.link.number,
-            base_branch: review.link.base_branch,
-            head_branch: review.link.head_branch,
-          },
+          link: review.link.into(),
           epoch: review.epoch,
-          evidence: review.evidence.map(|evidence| WorkspaceReviewEvidence {
-            base_sha: evidence.base_sha,
-            head_sha: evidence.head_sha,
-            ci: evidence.ci.into(),
-            failure_diagnostics: evidence
-              .failure_diagnostics
-              .map(|diagnostics| WorkspaceFailureDiagnostics {
-                checks: diagnostics
-                  .checks
-                  .into_iter()
-                  .map(|check| WorkspaceCiFailure {
-                    source: check.source.as_str(),
-                    label: check.label,
-                    conclusion: check.conclusion.as_str(),
-                  })
-                  .collect(),
-                omitted_count: diagnostics.omitted_count,
-              }),
-            open: evidence.open,
-            draft: evidence.draft,
-            merged: evidence.merged,
-            merge_commit: evidence.merge_commit,
-          }),
+          evidence: review.evidence.map(Into::into),
           pending_feedback: review.pending_feedback,
         })
         .collect(),

@@ -450,7 +450,7 @@ impl ReviewAuth {
     Self::connect_using(OsStr::new("gh")).await
   }
 
-  async fn connect_using(executable: &OsStr) -> Result<Self> {
+  pub(crate) async fn connect_using(executable: &OsStr) -> Result<Self> {
     let mut command = silent_gh(executable);
     command.args(["auth", "token", "--hostname", "github.com"]);
     let (status, bytes) = capture(command, None, MAX_AUTH_TOKEN_BYTES).await?;

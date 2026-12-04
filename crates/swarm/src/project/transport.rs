@@ -1807,6 +1807,17 @@ impl std::fmt::Display for ProjectHttpError {
 impl std::error::Error for ProjectHttpError {}
 
 #[derive(Debug)]
+pub(super) struct ProjectFeatureUnavailable(&'static str);
+
+impl std::fmt::Display for ProjectFeatureUnavailable {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str(self.0)
+  }
+}
+
+impl Error for ProjectFeatureUnavailable {}
+
+#[derive(Debug)]
 struct ProjectConnectionError(&'static str);
 
 impl std::fmt::Display for ProjectConnectionError {
@@ -1981,12 +1992,12 @@ impl Client {
       .await
   }
 
-  async fn require_feature(&self, version: WireVersion, path: &str, upgrade: &str) -> Result<()> {
-    ensure!(version == WireVersion::V2, "{upgrade}");
+  async fn require_feature(&self, version: WireVersion, path: &str, upgrade: &'static str) -> Result<()> {
+    ensure!(version == WireVersion::V2, ProjectFeatureUnavailable(upgrade));
     // Older v2 replicas accept ordinary reads but lack this command. Probe
     // the pinned host before submitting, and never retry a mutation here.
     let response = receive(self.http.get(format!("{}{path}", self.base))).await?;
-    ensure!(!response.route_absent(), "{upgrade}");
+    ensure!(!response.route_absent(), ProjectFeatureUnavailable(upgrade));
     let capability: Capabilities = response.json()?;
     ensure!(capability.version == 1, "Unrecognized Swarm feature version for {path}");
     Ok(())
