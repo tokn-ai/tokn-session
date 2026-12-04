@@ -4,6 +4,7 @@ use serde_json::json;
 use tokn_interaction_core::{
   InteractionResponse, PermissionDecision as NativePermissionDecision, QuestionAnswer as NativeQuestionAnswer,
   admission::{SessionInputReceiptLookup, interaction_answer_fingerprint},
+  runtime::RuntimeRecovery,
 };
 use uuid::Uuid;
 
@@ -16,6 +17,8 @@ pub(crate) struct Attention {
   pub(crate) runtime_id: Option<String>,
   pub(crate) instance_id: Option<String>,
   pub(crate) interactions: Vec<Interaction>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub(crate) runtime_recovery: Option<RuntimeRecovery>,
   pub(crate) pi_dialog: Option<PiDialog>,
   pub(crate) unavailable_reason: Option<&'static str>,
 }
@@ -207,6 +210,8 @@ struct SessionInteractions {
   runtime_id: Option<String>,
   instance_id: Option<String>,
   interactions: Vec<Interaction>,
+  #[serde(default)]
+  runtime_recovery: Option<RuntimeRecovery>,
 }
 
 impl Managed {
@@ -246,7 +251,8 @@ impl Managed {
     );
     ensure!(
       current.runtime_id.is_some() == current.instance_id.is_some()
-        && (current.interactions.is_empty() || current.runtime_id.is_some()),
+        && (current.interactions.is_empty() || current.runtime_id.is_some())
+        && (current.runtime_recovery.is_none() || current.runtime_id.is_none()),
       "Pending requests lack an exact runtime instance"
     );
     Ok(Attention {
@@ -258,6 +264,7 @@ impl Managed {
       instance_id: current.instance_id,
       interactions: current.interactions,
       pi_dialog: None,
+      runtime_recovery: current.runtime_recovery,
     })
   }
 

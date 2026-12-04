@@ -159,6 +159,10 @@ run_direct_dispatch() {
   private_watch_denied direct-handoff-private-watch 'not available|not authorized|forbidden' \
     "$reviewer" job "$job_id" --local --watch
 
+  if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
+    opencode_recovery_cut "$owner" worker "$job_id" "$native" "$checkout" "$follow_up"
+  fi
+
   if [[ ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} == 1 ]]; then
     follow_up_request=$(new_id)
     provider_private_values+=("$follow_up_request")
@@ -210,6 +214,10 @@ run_direct_dispatch() {
   if [[ -n $follow_up_request ]]; then
     test "$(provider_turn_count)" -eq "$((turns + 1))"
     printf '%s\n' "The $provider owner recovered the private follow-up receipt and replayed its ID without another native turn."
+  fi
+
+  if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
+    opencode_recovery_verify "$owner" worker "$job_id" "$native" "$follow_up" "$evidence_dir/direct-follow-up.json"
   fi
 
   provider_exercise_input "$job_id" additional "$local_watch"

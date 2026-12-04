@@ -496,6 +496,9 @@ impl RpcRuntimeManager {
   pub(crate) fn binding(&self, key: &str) -> Option<RpcSessionBinding> {
     self.0.runtimes.binding(key).map(Into::into)
   }
+  pub(crate) fn native_recovery(&self, provider: Provider, id: &str) -> Option<core_runtime::RuntimeRecovery> {
+    self.0.runtimes.native_recovery(provider, id)
+  }
   pub(crate) fn native_bindings(&self, provider: Provider, id: &str) -> Result<Vec<RpcSessionBinding>, String> {
     Ok(
       self

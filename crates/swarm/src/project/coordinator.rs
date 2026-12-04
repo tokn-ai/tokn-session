@@ -275,19 +275,28 @@ pub(super) async fn run(
           )
           .await?
       };
+      let failure = match result.status {
+        ActionStatus::NotSent => {
+          Some("The coordinator message was not sent. Inspect its runtime with coordinator requests.")
+        }
+        ActionStatus::Unknown => {
+          Some("Delivery is unconfirmed. Check coordinator send-status before sending another message.")
+        }
+        ActionStatus::Accepted | ActionStatus::Pending => None,
+      };
       if json {
-        print_json(&serde_json::json!({"request_id": result.request_id, "status": result.status}))?;
+        let mut reply = serde_json::json!({"request_id": result.request_id, "status": result.status});
+        if let Some(message) = failure {
+          reply["message"] = serde_json::Value::String(message.into());
+        }
+        print_json(&reply)?;
       } else {
         print_line(format_args!(
           "Coordinator message {}: {:?}",
           result.request_id, result.status
         ))?;
       }
-      ensure!(
-        matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
-        "Check coordinator send-status before sending another message"
-      );
-      Ok(())
+      failure.map_or(Ok(()), |message| Err(anyhow::anyhow!(message)))
     }
     CoordinatorCommand::SendStatus { request_id } => {
       let coordinator = load(&path)?.request_id;

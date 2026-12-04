@@ -1,9 +1,10 @@
 # Control a single request to the fixture's local daemon without changing production code.
 
 start_fixture_reply_relay() {
-  local client=$1 gate=$2 lane=$3 missing=$4 accepted=$5
+  local client=$1 gate=$2
+  shift 2
   docker exec "$client" sh -eu -c 'umask 077; mkdir "$1"' sh "$gate"
-  docker exec -d "$client" /fixture/out/bun /fixture/out/daemon-reply-relay.ts "$gate" "$lane" "$missing" "$accepted"
+  docker exec -d "$client" /fixture/out/bun /fixture/out/daemon-reply-relay.ts "$gate" "$@"
   wait_for 'the private fixture daemon relay is ready' 40 0.25 docker exec "$client" test -f "$gate/ready"
 }
 

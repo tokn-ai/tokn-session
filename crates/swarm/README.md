@@ -146,6 +146,12 @@ Set `SWARM_FIXTURE_TASK_INTAKE=1` with Grok or OpenCode to test selected task
 context sent to an existing coordinator. The fixture advances the board after
 a native send and checks that the original result remains recoverable.
 
+Set `SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1` to hold an explicit worker and
+coordinator send before daemon admission, interrupt the respective disposable
+native servers, and verify exact-instance recovery. Each original receipt
+stays `not_sent` after cleanup. A fresh send reaches the same native session
+once.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.
@@ -315,6 +321,15 @@ An `accepted` receipt confirms admission to the session. If the receipt is
 missing after a daemon restart, delivery stays `unknown`. Inspect the
 original session before choosing a new ID for another send. The local
 records retain fingerprints and status without storing the message text.
+
+If a disconnected runtime still holds the original session, the runner's
+`project job JOB --local` and the owner's `project coordinator requests`
+show the exact instance and how many session leases it retains. Inspect it
+with `tokn-session runtime status INSTANCE`. Close that instance explicitly
+with `runtime stop INSTANCE` for a managed server or `runtime detach INSTANCE`
+for an attached server. A fresh send resumes the saved native session.
+Use `send-status` for the original request, and check the native session
+before making another send when delivery is `unknown`.
 
 ### Let a coordinator use Swarm tools
 

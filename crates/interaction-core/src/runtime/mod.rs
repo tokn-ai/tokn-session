@@ -214,6 +214,31 @@ pub struct SessionBinding {
   pub capabilities: Capabilities,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeRecovery {
+  pub instance_id: String,
+  pub profile_revision: u64,
+  pub ownership: Ownership,
+  pub reason: RuntimeRecoveryReason,
+  pub retained_sessions: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeRecoveryReason {
+  Disconnected,
+  EventHistoryLost,
+}
+
+impl RuntimeRecoveryReason {
+  pub fn message(self) -> &'static str {
+    match self {
+      Self::Disconnected => "The RPC runtime disconnected and still owns this session.",
+      Self::EventHistoryLost => "The RPC runtime missed live events and still owns this session.",
+    }
+  }
+}
+
 pub struct RuntimeCoordinator<H: RuntimeHost>(Arc<Inner<H>>);
 
 impl<H: RuntimeHost> Clone for RuntimeCoordinator<H> {
@@ -847,6 +872,34 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       Ok(bindings)
     }
   }
+
+  /// Inspect the retained lease for a host-verified native session. This does
+  /// not provide a live binding or permit cleanup of another instance.
+  pub fn native_recovery(&self, provider: Provider, native_id: &str) -> Option<RuntimeRecovery> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    let owner = state.binding_owners.get(&format!("{provider:?}:{native_id}"))?;
+    let info = &state.runtimes.get(&owner.runtime_id)?.info;
+    if info.provider != provider || info.instance_id != owner.instance_id {
+      return None;
+    }
+    let reason = match info.status.as_str() {
+      "disconnected" => RuntimeRecoveryReason::Disconnected,
+      "recovery_required" => RuntimeRecoveryReason::EventHistoryLost,
+      _ => return None,
+    };
+    Some(RuntimeRecovery {
+      instance_id: info.instance_id.clone(),
+      profile_revision: info.profile_revision,
+      ownership: info.ownership,
+      reason,
+      retained_sessions: state
+        .binding_owners
+        .values()
+        .filter(|other| other.runtime_id == owner.runtime_id && other.instance_id == owner.instance_id)
+        .count(),
+    })
+  }
+
   /// Read one exact instance and its published bindings without activating native sessions.
   pub fn instance_state(
     &self,

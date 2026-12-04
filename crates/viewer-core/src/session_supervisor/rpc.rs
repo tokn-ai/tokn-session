@@ -7,6 +7,15 @@ use tokn_interaction_core::{
 };
 
 impl SessionSupervisor {
+  pub(crate) fn runtime_recovery(
+    &self,
+    target: &VerifiedSession,
+  ) -> Option<tokn_interaction_core::runtime::RuntimeRecovery> {
+    self
+      .runtimes
+      .native_recovery(target.provider().ok()?, &target.input.session_id)
+  }
+
   async fn coordinator_plan(
     &self,
     target: &VerifiedSession,
@@ -103,6 +112,12 @@ impl SessionSupervisor {
         .into(),
         images_available,
       });
+    }
+    if let Some(recovery) = self.runtime_recovery(target) {
+      return Err(DeliveryError::not_sent(format!(
+        "{} Inspect the exact runtime on its host before sending again.",
+        recovery.reason.message()
+      )));
     }
     if self
       .coordinator_plan(target)

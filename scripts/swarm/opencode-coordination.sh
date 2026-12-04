@@ -198,6 +198,9 @@ run_opencode_coordination() {
     .coordinator_tools | map(.turn) | sort ==
       ["answer","launch_approved","launch_replay","launch_ungranted","plan_allow","plan_deny","request"]
   ' "$evidence_dir/opencode-coordinator-model-audit.json" >/dev/null
+  if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
+    exercise_opencode_coordinator_send_recovery "$reviewer" "$reviewer_native"
+  fi
   if [[ ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ]]; then
     run_task_intake "$reviewer" "$reviewer_native"
   fi
