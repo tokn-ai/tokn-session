@@ -12,10 +12,75 @@ pub const LIST_SUBAGENTS_METHOD: &str = "_x.ai/subagent/list_running";
 pub const CANCEL_SUBAGENT_METHOD: &str = "_x.ai/subagent/cancel";
 pub const QUEUE_CHANGED_METHOD: &str = "_x.ai/queue/changed";
 pub const TESTED_QUEUE_VERSION: &str = "1.0.96";
+pub const TESTED_CHILD_PERMISSION_VERSION: &str = "1.0.96";
+pub const SESSION_NOTIFICATION_METHOD: &str = "_x.ai/session_notification";
 pub const SESSION_PLUGIN_DIRS_CAPABILITY: &str = "x.ai/pluginDirs";
 pub const LIST_PLUGINS_METHOD: &str = "_x.ai/plugins/list";
 pub const TESTED_PROCESS_PLUGIN_VERSION: &str = "1.0.96";
 pub const TESTED_WEB_POLICY_VERSION: &str = "1.0.96";
+
+/// The tool origin can differ from the ACP session holding the permission manager.
+pub fn permission_requesting_session(meta: Option<&Value>) -> Result<Option<&str>, &'static str> {
+  let Some(meta) = meta else {
+    return Ok(None);
+  };
+  let fields = meta.as_object().ok_or("Invalid Grok permission metadata")?;
+  fields
+    .get("x.ai/requestingSessionId")
+    .map(|origin| origin.as_str().ok_or("Invalid Grok permission origin"))
+    .transpose()
+}
+
+pub fn live_permission_prompt(params: &Value) -> Option<&str> {
+  (!is_replay(params))
+    .then(|| params.get("_meta")?.get("promptId")?.as_str())
+    .flatten()
+}
+
+pub fn is_replay(params: &Value) -> bool {
+  params["_meta"].get("isReplay").is_some_and(|value| value != false)
+}
+
+/// Identity-only view of Grok's transient child and pending-interaction events.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildPermissionNotification {
+  pub session_id: String,
+  pub update: ChildPermissionUpdate,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+pub enum ChildPermissionUpdate {
+  SubagentSpawned {
+    parent_session_id: String,
+    subagent_id: String,
+    child_session_id: String,
+    attempt_id: String,
+  },
+  SubagentFinished {
+    subagent_id: String,
+    child_session_id: String,
+    attempt_id: String,
+  },
+  PendingInteraction {
+    tool_call_id: String,
+    kind: ChildInteractionKind,
+  },
+  InteractionResolved {
+    tool_call_id: String,
+  },
+  #[serde(other)]
+  Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildInteractionKind {
+  Permission,
+  #[serde(other)]
+  Other,
+}
 
 #[derive(Deserialize)]
 pub struct SessionPluginCatalog {

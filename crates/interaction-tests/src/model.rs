@@ -52,6 +52,7 @@ pub enum ModelStep {
     gate: Option<ModelGate>,
   },
   ToolCall {
+    id: Option<String>,
     namespace: Option<String>,
     name: String,
     arguments: Value,
@@ -71,6 +72,16 @@ impl ModelStep {
   }
   pub fn tool_call(name: &str, arguments: Value) -> Self {
     Self::ToolCall {
+      id: None,
+      namespace: None,
+      name: name.into(),
+      arguments,
+    }
+  }
+  /// Supply a native fixture ID to exercise providers that reuse one across sessions.
+  pub fn tool_call_with_id(id: &str, name: &str, arguments: Value) -> Self {
+    Self::ToolCall {
+      id: Some(id.into()),
       namespace: None,
       name: name.into(),
       arguments,
@@ -78,6 +89,7 @@ impl ModelStep {
   }
   pub fn responses_tool_call(namespace: &str, name: &str, arguments: Value) -> Self {
     Self::ToolCall {
+      id: None,
       namespace: Some(namespace.into()),
       name: name.into(),
       arguments,
@@ -226,8 +238,9 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
         yield Ok(event(json!({"content":text}), Value::Null));
         yield Ok(event(json!({}), json!("stop")));
       }
-      ModelStep::ToolCall { name, arguments, .. } => {
-        yield Ok(event(json!({"tool_calls":[{"index":0,"id":format!("call_local_fixture_{request_number}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}), Value::Null));
+      ModelStep::ToolCall { id, name, arguments, .. } => {
+        let id = id.unwrap_or_else(|| format!("call_local_fixture_{request_number}"));
+        yield Ok(event(json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}), Value::Null));
         yield Ok(event(json!({}), json!("tool_calls")));
       }
       ModelStep::Stall => {
@@ -273,10 +286,10 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
         yield Ok(event(json!({"type":"response.output_text.delta","item_id":item_id,"output_index":0,"content_index":0,"delta":text})));
         yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[{"type":"output_text","text":output}]}})));
       }
-      ModelStep::ToolCall { namespace, name, arguments } => {
+      ModelStep::ToolCall { id, namespace, name, arguments } => {
         let mut item = json!({
           "type": "function_call",
-          "call_id": format!("call_local_fixture_{request_number}"),
+          "call_id": id.unwrap_or_else(|| format!("call_local_fixture_{request_number}")),
           "name": name,
           "arguments": arguments.to_string(),
         });
@@ -307,7 +320,7 @@ mod tests {
     let arguments = json!({"questions":[{"id":"choice","question":"Choose","options":[]}]});
     let server = ModelServer::start(vec![
       step,
-      ModelStep::tool_call("request_user_input", arguments.clone()),
+      ModelStep::tool_call_with_id("shared_fixture_call", "request_user_input", arguments.clone()),
     ])
     .await?;
     let client = reqwest::Client::builder().no_proxy().build()?;
@@ -350,6 +363,7 @@ mod tests {
       .find(|value| value["item"]["type"] == "function_call")
       .ok_or("Responses stream omitted its function call")?;
     assert_eq!(call["item"]["name"], "request_user_input");
+    assert_eq!(call["item"]["call_id"], "shared_fixture_call");
     assert_eq!(
       serde_json::from_str::<Value>(call["item"]["arguments"].as_str().unwrap())?,
       arguments

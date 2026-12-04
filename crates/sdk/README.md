@@ -193,6 +193,11 @@ blocking question tool is root-only. When Codex offers `Cancel`, present it
 as declining the command and interrupting the child's turn. `Deny` declines
 the command and lets the turn continue when Codex offers that decision.
 
+Grok Build 1.0.96 exposes permissions from verified direct children. Grok
+addresses these ACP callbacks through the parent session. Tokn checks the
+requester's child session, current native attempt, and live parent roster
+before presenting or answering the request.
+
 ## Session extensions
 
 ### Codex MCP status

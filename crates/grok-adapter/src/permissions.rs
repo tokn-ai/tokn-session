@@ -2,20 +2,50 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
 
+#[path = "child_permissions.rs"]
+mod child_permissions;
+use child_permissions::{ChildPermissions, ChildScope};
+
 const MAX_PENDING: usize = 64;
+const MAX_REVERSE_ID_BYTES: usize = 1024;
 const MAX_TOOL_GENERATIONS: usize = 1024;
 const MAX_RETIRED: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Permissions {
   records: BTreeMap<String, Record>,
+  replies_in_flight: Vec<ReservedReply>,
   tool_generations: BTreeMap<(String, String), String>,
+  children: ChildPermissions,
   retired: BTreeSet<String>,
   retirement_order: VecDeque<String>,
 }
+
+struct ReservedReply {
+  envelope: Value,
+  fingerprint: String,
+}
+
+/// Hold the reverse RPC ID until the writer finishes or its future is dropped.
+/// Native resolution can retire the interaction while its reply is still queued.
+struct ReplyReservation<'a> {
+  permissions: &'a Mutex<Permissions>,
+  envelope: Value,
+}
+
+impl Drop for ReplyReservation<'_> {
+  fn drop(&mut self) {
+    self
+      .permissions
+      .lock()
+      .unwrap()
+      .replies_in_flight
+      .retain(|reply| reply.envelope != self.envelope);
+  }
+}
+
 struct Record {
-  session: String,
-  generation: String,
+  owner: PermissionScope,
   tool: String,
   envelope: Value,
   fingerprint: String,
@@ -24,7 +54,104 @@ struct Record {
   public: PendingInteraction,
   dispatched: bool,
 }
+
+#[derive(Clone, Eq, PartialEq)]
+enum PermissionScope {
+  Root { session: String, generation: String },
+  Child(ChildScope),
+}
+
+enum Registration {
+  Rejected,
+  Added(PendingInteraction),
+}
+
+impl Record {
+  fn pending(&self) -> PendingInteraction {
+    let mut public = self.public.clone();
+    public.native["response_pending"] = json!(self.dispatched);
+    public
+  }
+}
+
+impl PermissionScope {
+  fn session(&self) -> &str {
+    match self {
+      Self::Root { session, .. } => session,
+      Self::Child(scope) => scope.child(),
+    }
+  }
+
+  fn is_root(&self, session: &str, generation: &str) -> bool {
+    matches!(self, Self::Root { session: owner, generation: prompt } if owner == session && prompt == generation)
+  }
+
+  fn interaction_id(&self, tool: &str) -> String {
+    match self {
+      Self::Root { session, generation } => business_id(session, generation, tool),
+      Self::Child(scope) => scope.interaction_id(tool),
+    }
+  }
+}
 impl Permissions {
+  fn callback_fingerprint(&self, envelope: &Value) -> Option<&str> {
+    self
+      .replies_in_flight
+      .iter()
+      .find(|reply| &reply.envelope == envelope)
+      .map(|reply| reply.fingerprint.as_str())
+      .or_else(|| {
+        self
+          .records
+          .values()
+          .find(|record| &record.envelope == envelope)
+          .map(|record| record.fingerprint.as_str())
+      })
+  }
+
+  fn is_retransmission(&self, envelope: &Value, fingerprint: Option<&str>) -> Result<bool, InteractionError> {
+    match self.callback_fingerprint(envelope) {
+      None => Ok(false),
+      Some(previous) if Some(previous) == fingerprint => Ok(true),
+      Some(_) => Err(reused_envelope()),
+    }
+  }
+
+  fn ensure_reply_capacity(&self, count: usize) -> Result<(), InteractionError> {
+    if self.replies_in_flight.len() + count > MAX_PENDING {
+      return Err(InteractionError::unavailable(
+        "Too many Grok permission replies are still in flight",
+      ));
+    }
+    Ok(())
+  }
+
+  // The caller has checked capacity and that the locked record is not dispatched.
+  fn reserve_reply(&mut self, id: &str) -> Value {
+    let record = self.records.get_mut(id).expect("checked locked permission");
+    record.dispatched = true;
+    let envelope = record.envelope.clone();
+    debug_assert!(!self.replies_in_flight.iter().any(|reply| reply.envelope == envelope));
+    self.replies_in_flight.push(ReservedReply {
+      envelope: envelope.clone(),
+      fingerprint: record.fingerprint.clone(),
+    });
+    envelope
+  }
+
+  fn insert(&mut self, record: Record) -> Result<Registration, InteractionError> {
+    let key = &record.public.interaction_id;
+    if self.callback_fingerprint(&record.envelope).is_some() {
+      return Err(reused_envelope());
+    }
+    if self.retired.contains(key) || self.records.contains_key(key) || self.records.len() >= MAX_PENDING {
+      return Ok(Registration::Rejected);
+    }
+    let public = record.public.clone();
+    self.records.insert(key.clone(), record);
+    Ok(Registration::Added(public))
+  }
+
   fn retire(&mut self, key: String) {
     self.records.remove(&key);
     if self.retired.insert(key.clone()) {
@@ -35,6 +162,20 @@ impl Permissions {
         self.retired.remove(&key);
       }
     }
+  }
+
+  fn retire_resolved_root(&mut self, session: &str, generation: &str, tool: &str) -> Option<String> {
+    let key = (session.to_owned(), tool.to_owned());
+    if self.tool_generations.get(&key).map(String::as_str) != Some(generation) {
+      return None;
+    }
+    let id = business_id(session, generation, tool);
+    let record = self.records.get(&id)?;
+    if !record.dispatched || !record.owner.is_root(session, generation) || record.tool != tool {
+      return None;
+    }
+    self.retire(id.clone());
+    Some(id)
   }
 }
 fn business_id(session: &str, generation: &str, tool: &str) -> String {
@@ -51,10 +192,24 @@ impl Inner {
     method: &str,
     params: Value,
   ) -> Result<(), InteractionError> {
-    if !envelope.is_string() && !envelope.is_number() {
+    if !envelope.is_number() && envelope.as_str().is_none_or(|id| id.len() > MAX_REVERSE_ID_BYTES) {
       return Err(InteractionError::unavailable("Grok sent an invalid request identity"));
     }
-    if method != "session/request_permission" {
+    let permission = method == "session/request_permission";
+    let fingerprint = permission
+      .then(|| serde_json::to_vec(&params).ok())
+      .flatten()
+      .filter(|bytes| bytes.len() <= 256 * 1024)
+      .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+    if self
+      .permissions
+      .lock()
+      .unwrap()
+      .is_retransmission(&envelope, fingerprint.as_deref())?
+    {
+      return Ok(());
+    }
+    if !permission {
       return self
         .transport
         .send(
@@ -64,16 +219,29 @@ impl Inner {
         .await;
     }
     let cancelled = json!({"jsonrpc":"2.0","id":envelope,"result":{"outcome":{"outcome":"cancelled"}}});
-    let request: acp::PermissionRequest = match serde_json::from_value(params.clone()) {
+    let Some(fingerprint) = fingerprint else {
+      return self.transport.send(cancelled, false).await;
+    };
+    let request: acp::PermissionRequest = match serde_json::from_value(params) {
       Ok(request) => request,
       Err(_) => return self.transport.send(cancelled, false).await,
     };
-    let Some((generation, require_correlation)) = self.permission_generation(&request.session_id) else {
-      return self.transport.send(cancelled, false).await;
+    let origin = match grok_acp::permission_requesting_session(request.tool_call.meta.as_ref()) {
+      Ok(origin) => origin,
+      Err(_) => return self.transport.send(cancelled, false).await,
     };
-    let valid = validate_id(&request.tool_call.tool_call_id).is_ok()
+    let child_origin = origin.filter(|origin| *origin != request.session_id);
+    let child_callback = child_origin.is_some();
+    let root_scope = (!child_callback)
+      .then(|| self.permission_generation(&request.session_id))
+      .flatten();
+    if child_callback && !self.supports_child_permissions() || !child_callback && root_scope.is_none() {
+      return self.transport.send(cancelled, false).await;
+    }
+    let valid = validate_id(&request.session_id).is_ok()
+      && origin.is_none_or(|id| validate_id(id).is_ok())
+      && validate_id(&request.tool_call.tool_call_id).is_ok()
       && request.options.len() <= 16
-      && serde_json::to_vec(&params).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
       && request
         .options
         .iter()
@@ -111,8 +279,6 @@ impl Inner {
     if allow.is_none() && deny.is_none() {
       return self.transport.send(cancelled, false).await;
     }
-    let key = business_id(&request.session_id, &generation, &request.tool_call.tool_call_id);
-    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&params).unwrap()));
     let title = bounded(
       request.tool_call.title.as_deref().unwrap_or("Grok tool permission"),
       4096,
@@ -130,55 +296,55 @@ impl Inner {
     }
     // Deny can always use ACP's cancelled outcome when no explicit reject option exists.
     decisions.push(PermissionDecision::Deny);
-    let public = PendingInteraction {
-      interaction_id: key.clone(),
-      session_id: Some(request.session_id.clone()),
-      kind: InteractionKind::Permission,
-      title,
-      questions: Vec::new(),
-      native: json!({"details":details,"permission_decisions":decisions,"response_pending":false}),
-    };
-    let outcome = {
+    let tool = request.tool_call.tool_call_id;
+    let record = {
       let mut permissions = self.permissions.lock().unwrap();
-      let tool_key = (request.session_id.clone(), request.tool_call.tool_call_id.clone());
-      if permissions.retired.contains(&key)
-        || (require_correlation && permissions.tool_generations.get(&tool_key) != Some(&generation))
-      {
-        0
-      } else if let Some(record) = permissions.records.get_mut(&key) {
-        if record.fingerprint == fingerprint && record.envelope == envelope {
-          1
-        } else {
-          0
+      let owner = match (child_origin, root_scope) {
+        (Some(child), None) => permissions
+          .children
+          .scope(&request.session_id, child, &tool)
+          .map(PermissionScope::Child),
+        (None, Some((generation, require_correlation))) => {
+          let session = request.session_id;
+          let unambiguous = origin.is_some() || !permissions.children.could_own_tool(&session, &tool);
+          (unambiguous
+            && (!require_correlation
+              || permissions.tool_generations.get(&(session.clone(), tool.clone())) == Some(&generation)))
+          .then_some(PermissionScope::Root { session, generation })
         }
-      } else if permissions.records.len() >= MAX_PENDING {
-        0
-      } else {
-        permissions.records.insert(
-          key,
-          Record {
-            session: request.session_id.clone(),
-            generation,
-            tool: request.tool_call.tool_call_id,
-            envelope,
-            fingerprint,
-            allow,
-            deny,
-            public: public.clone(),
-            dispatched: false,
-          },
-        );
-        2
-      }
+        _ => None,
+      };
+      owner.map(|owner| {
+        let public = PendingInteraction {
+          interaction_id: owner.interaction_id(&tool),
+          session_id: Some(owner.session().to_owned()),
+          kind: InteractionKind::Permission,
+          title,
+          questions: Vec::new(),
+          native: json!({"details":details,"permission_decisions":decisions,"response_pending":false}),
+        };
+        permissions.insert(Record {
+          owner,
+          tool,
+          envelope,
+          fingerprint,
+          allow,
+          deny,
+          public,
+          dispatched: false,
+        })
+      })
     };
-    if outcome == 0 {
-      return self.transport.send(cancelled, false).await;
+    match record.transpose()?.unwrap_or(Registration::Rejected) {
+      Registration::Rejected => self.transport.send(cancelled, false).await,
+      Registration::Added(public) => {
+        self.publish(
+          public.session_id.clone(),
+          RuntimeEventKind::InteractionRequested(public),
+        );
+        Ok(())
+      }
     }
-    if outcome == 1 {
-      return Ok(());
-    }
-    self.publish(Some(request.session_id), RuntimeEventKind::InteractionRequested(public));
-    Ok(())
   }
 
   pub(super) fn pending_permissions(&self, session: &str) -> Vec<PendingInteraction> {
@@ -191,12 +357,8 @@ impl Inner {
       .unwrap()
       .records
       .values()
-      .filter(|record| record.session == session && record.generation == generation)
-      .map(|record| {
-        let mut public = record.public.clone();
-        public.native["response_pending"] = json!(record.dispatched);
-        public
-      })
+      .filter(|record| record.owner.is_root(session, &generation))
+      .map(Record::pending)
       .collect()
   }
   pub(super) async fn respond_permission(
@@ -209,13 +371,31 @@ impl Inner {
       .permission_generation(session)
       .map(|(generation, _)| generation)
       .ok_or_else(stale_permission)?;
-    let frame = {
+    let owner = PermissionScope::Root {
+      session: session.to_owned(),
+      generation,
+    };
+    self.dispatch_permission(id, &owner, response).await
+  }
+
+  async fn dispatch_permission(
+    &self,
+    id: &str,
+    owner: &PermissionScope,
+    response: InteractionResponse,
+  ) -> Result<Reply, InteractionError> {
+    let (frame, reservation) = {
       let mut permissions = self.permissions.lock().unwrap();
       let record = permissions
         .records
-        .get_mut(id)
-        .filter(|record| record.session == session && record.generation == generation)
+        .get(id)
+        .filter(|record| &record.owner == owner)
         .ok_or_else(stale_permission)?;
+      if let PermissionScope::Child(scope) = owner
+        && !permissions.children.is_live(scope, &record.tool)
+      {
+        return Err(stale_permission());
+      }
       if record.dispatched {
         return Err(InteractionError::new(
           ErrorKind::Conflict,
@@ -241,21 +421,38 @@ impl Inner {
           ));
         }
       };
-      record.dispatched = true;
-      json!({"jsonrpc":"2.0","id":record.envelope,"result":{"outcome": match option {
+      permissions.ensure_reply_capacity(1)?;
+      let envelope = permissions.reserve_reply(id);
+      let frame = json!({"jsonrpc":"2.0","id":envelope,"result":{"outcome": match option {
         Some(option) => json!({"outcome":"selected","optionId":option}),
         None => json!({"outcome":"cancelled"}),
-      }}})
+      }}});
+      (
+        frame,
+        ReplyReservation {
+          permissions: &self.permissions,
+          envelope,
+        },
+      )
     };
-    if let Err(error) = self.transport.send(frame, true).await {
+    let result = self.transport.send(frame, true).await;
+    drop(reservation);
+    if let Err(error) = result {
       if error.kind != ErrorKind::Uncertain {
-        if let Some(record) = self.permissions.lock().unwrap().records.get_mut(id) {
+        if let Some(record) = self
+          .permissions
+          .lock()
+          .unwrap()
+          .records
+          .get_mut(id)
+          .filter(|record| &record.owner == owner)
+        {
           record.dispatched = false;
         }
       }
       return Err(error);
     }
-    // A pipe write is not native resolution. Retain disabled pending until a tool/turn terminal event.
+    // A pipe write is not native resolution. Retain disabled pending until Grok confirms resolution.
     Ok(Reply::Acknowledged)
   }
   fn permission_generation(&self, session: &str) -> Option<(String, bool)> {
@@ -265,6 +462,35 @@ impl Inner {
       return None;
     }
     Some((session.active_managed_prompt()?.to_owned(), session.queue.is_some()))
+  }
+
+  fn observe_root_permission_resolution(&self, session: &str, tool: &str) {
+    if validate_id(tool).is_err() {
+      return;
+    }
+    let resolved = {
+      let sessions = self.sessions.lock().unwrap();
+      let Some(generation) = sessions
+        .get(session)
+        .filter(|current| current.state.status == ExecutionState::Running)
+        .and_then(|current| current.active_managed_prompt())
+      else {
+        return;
+      };
+      // The notification has no prompt ID. Only remove an answered request
+      // with an independent tool witness in the exact current generation.
+      self
+        .permissions
+        .lock()
+        .unwrap()
+        .retire_resolved_root(session, generation, tool)
+    };
+    if let Some(interaction_id) = resolved {
+      self.publish(
+        Some(session.to_owned()),
+        RuntimeEventKind::InteractionResolved { interaction_id },
+      );
+    }
   }
 
   pub(super) fn observe_permission_update(&self, session: &str, generation: &str, update: &Value) {
@@ -299,9 +525,7 @@ impl Inner {
     let ids: Vec<_> = permissions
       .records
       .iter()
-      .filter(|(_, record)| {
-        record.session == session && record.generation == generation && tool.is_none_or(|tool| record.tool == tool)
-      })
+      .filter(|(_, record)| record.owner.is_root(session, generation) && tool.is_none_or(|tool| record.tool == tool))
       .map(|(id, _)| id.clone())
       .collect();
     for id in &ids {
@@ -318,28 +542,120 @@ impl Inner {
   pub(super) async fn cancel_permissions(&self, session: &str, generation: &str) -> Result<(), InteractionError> {
     let frames: Vec<_> = {
       let mut permissions = self.permissions.lock().unwrap();
-      permissions
+      let ids: Vec<_> = permissions
         .records
-        .values_mut()
-        .filter(|record| record.session == session && record.generation == generation && !record.dispatched)
-        .map(|record| {
-          record.dispatched = true;
-          json!({"jsonrpc":"2.0","id":record.envelope,"result":{"outcome":{"outcome":"cancelled"}}})
+        .iter()
+        .filter(|(_, record)| record.owner.is_root(session, generation) && !record.dispatched)
+        .map(|(id, _)| id.clone())
+        .collect();
+      permissions.ensure_reply_capacity(ids.len())?;
+      ids
+        .iter()
+        .map(|id| {
+          let envelope = permissions.reserve_reply(id);
+          let frame = json!({"jsonrpc":"2.0","id":envelope,"result":{"outcome":{"outcome":"cancelled"}}});
+          (
+            frame,
+            ReplyReservation {
+              permissions: &self.permissions,
+              envelope,
+            },
+          )
         })
         .collect()
     };
-    for frame in frames {
+    for (frame, _reservation) in frames {
       self.transport.send(frame, true).await?;
     }
     self.retire_permissions(session, generation, None);
     Ok(())
   }
 }
+fn reused_envelope() -> InteractionError {
+  InteractionError::unavailable("Grok reused the RPC identity of a pending permission")
+}
 fn stale_permission() -> InteractionError {
   InteractionError::new(
     ErrorKind::StaleTarget,
     "Grok permission is no longer pending for this turn",
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn root_permission() -> Record {
+    let owner = PermissionScope::Root {
+      session: "root".into(),
+      generation: "prompt".into(),
+    };
+    Record {
+      public: PendingInteraction {
+        interaction_id: owner.interaction_id("tool"),
+        session_id: Some("root".into()),
+        kind: InteractionKind::Permission,
+        title: "Fixture permission".into(),
+        questions: Vec::new(),
+        native: Value::Null,
+      },
+      owner,
+      tool: "tool".into(),
+      envelope: json!(7),
+      fingerprint: "original".into(),
+      allow: None,
+      deny: None,
+      dispatched: false,
+    }
+  }
+
+  #[test]
+  fn native_root_resolution_requires_dispatched_record_and_current_tool_witness() {
+    let mut state = Permissions::default();
+    let record = root_permission();
+    let id = record.public.interaction_id.clone();
+    state.insert(record).unwrap();
+    let key = ("root".into(), "tool".into());
+    state.tool_generations.insert(key.clone(), "prompt".into());
+    assert!(state.retire_resolved_root("root", "prompt", "tool").is_none());
+    state.reserve_reply(&id);
+    state.tool_generations.insert(key.clone(), "older-prompt".into());
+    assert!(state.retire_resolved_root("root", "prompt", "tool").is_none());
+    state.tool_generations.insert(key, "prompt".into());
+    assert!(state.retire_resolved_root("another-root", "prompt", "tool").is_none());
+    assert!(state.retire_resolved_root("root", "prompt", "another-tool").is_none());
+    assert_eq!(state.retire_resolved_root("root", "prompt", "tool"), Some(id));
+    assert!(state.records.is_empty());
+    assert!(state.is_retransmission(&json!(7), Some("original")).unwrap());
+  }
+
+  #[test]
+  fn pending_reverse_write_reserves_envelope_after_record_retirement() {
+    let permissions = Mutex::new(Permissions::default());
+    let reservation = {
+      let mut state = permissions.lock().unwrap();
+      let record = root_permission();
+      let id = record.public.interaction_id.clone();
+      state.insert(record).unwrap();
+      state.ensure_reply_capacity(1).unwrap();
+      let envelope = state.reserve_reply(&id);
+      state.retire(id);
+      assert!(state.records.is_empty());
+      assert_eq!(
+        state.is_retransmission(&json!(7), None).unwrap_err().kind,
+        ErrorKind::Unavailable
+      );
+      assert!(state.is_retransmission(&json!(7), Some("different")).is_err());
+      assert!(state.is_retransmission(&json!(7), Some("original")).unwrap());
+      assert!(!state.is_retransmission(&json!("7"), Some("original")).unwrap());
+      ReplyReservation {
+        permissions: &permissions,
+        envelope,
+      }
+    };
+    drop(reservation);
+    assert!(permissions.lock().unwrap().callback_fingerprint(&json!(7)).is_none());
+  }
 }
 fn bounded(value: &str, maximum: usize) -> String {
   let mut end = value.len().min(maximum);

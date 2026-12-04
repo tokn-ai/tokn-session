@@ -187,6 +187,13 @@ with exact approval and checks its instructions and returned result. The case
 also verifies that the caller's `.claude` definition is preserved and becomes
 active after clear, and that an external replacement is protected.
 
+The Grok child approval case reuses one native tool-call ID for the parent
+spawn and the child's MCP request. The SDK exposes the requests separately
+and signals the exact parent to refresh. An unrelated root on the same
+runtime cannot observe or answer the child's request. The denial reaches the
+child without an MCP tool call, the parent receives the native denial result,
+and a fresh SDK client recovers the exact response receipt.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_GROK_BIN=/path/to/linux/grok TOKN_SDK_BUN_BIN=/path/to/linux/bun \

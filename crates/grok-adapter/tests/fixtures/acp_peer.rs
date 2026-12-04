@@ -1,6 +1,8 @@
 //! Standalone std-only ACP peer, compiled by adapter tests with the active Rust toolchain.
 use std::io::{self, BufRead, Write};
 
+mod child_permissions;
+
 fn send(value: &str) {
   println!("{value}");
   io::stdout().flush().unwrap();
@@ -214,6 +216,9 @@ fn web_policy_peer(scenario: &str) {
 
 fn main() {
   let scenario = std::env::var("ACP_FIXTURE_SCENARIO").unwrap_or_default();
+  if scenario.starts_with("child-permissions") {
+    return child_permissions::run(&scenario);
+  }
   if matches!(scenario.as_str(), "queue" | "queue-no-admission") {
     return queue_peer(scenario == "queue");
   }

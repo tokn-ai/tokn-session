@@ -1,6 +1,8 @@
 //! Exercise native Grok MCP, project subagents, and queued input with the SDK.
 #[path = "sdk_grok_mcp/builtin_subagents.rs"]
 mod builtin_subagents;
+#[path = "sdk_grok_mcp/child_attention.rs"]
+mod child_attention;
 #[path = "sdk_grok_mcp/managed_builtin_subagents.rs"]
 mod managed_builtin_subagents;
 #[path = "sdk_grok_mcp/queue.rs"]

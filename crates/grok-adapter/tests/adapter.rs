@@ -5,6 +5,9 @@ use tokn_grok_adapter::{GrokAdapter, LaunchOptions};
 use tokn_grok_protocol::{GrokWebPolicy, subagents::GrokSubagent};
 use tokn_interaction_core::*;
 
+#[path = "scenarios/child_permissions.rs"]
+mod child_permissions;
+
 fn peer() -> &'static PathBuf {
   static PEER: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
   &PEER

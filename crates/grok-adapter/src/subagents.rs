@@ -4,9 +4,30 @@ use std::collections::BTreeSet;
 
 impl Inner {
   pub(super) async fn list_subagents(&self, parent_session_id: &str) -> Result<Vec<Subagent>, InteractionError> {
+    Ok(
+      self
+        .native_subagent_roster(parent_session_id, Operation::ListSubagents)
+        .await?
+        .into_iter()
+        .map(|child| Subagent {
+          id: child.subagent_id,
+          session_id: child.child_session_id,
+          kind: child.subagent_type.chars().take(128).collect(),
+          description: child.description.chars().take(512).collect(),
+          codex: None,
+        })
+        .collect(),
+    )
+  }
+
+  pub(super) async fn native_subagent_roster(
+    &self,
+    parent_session_id: &str,
+    operation: Operation,
+  ) -> Result<Vec<grok_acp::SubagentSummary>, InteractionError> {
     let value = self
       .extension_call(
-        Operation::ListSubagents,
+        operation,
         grok_acp::LIST_SUBAGENTS_METHOD,
         json!({ "sessionId": parent_session_id }),
         false,
@@ -19,29 +40,21 @@ impl Inner {
       ));
     }
     let mut ids = BTreeSet::new();
-    roster
-      .subagents
-      .into_iter()
-      .map(|child| {
-        if child.parent_session_id != parent_session_id
-          || child.child_session_id == parent_session_id
-          || validate_id(&child.subagent_id).is_err()
-          || validate_id(&child.child_session_id).is_err()
-          || !ids.insert(child.subagent_id.clone())
-        {
-          return Err(InteractionError::unavailable(
-            "Grok returned a subagent roster with unverified child identities",
-          ));
-        }
-        Ok(Subagent {
-          id: child.subagent_id,
-          session_id: child.child_session_id,
-          kind: child.subagent_type.chars().take(128).collect(),
-          description: child.description.chars().take(512).collect(),
-          codex: None,
-        })
-      })
-      .collect()
+    let mut child_ids = BTreeSet::new();
+    for child in &roster.subagents {
+      if child.parent_session_id != parent_session_id
+        || child.child_session_id == parent_session_id
+        || validate_id(&child.subagent_id).is_err()
+        || validate_id(&child.child_session_id).is_err()
+        || !ids.insert(&child.subagent_id)
+        || !child_ids.insert(&child.child_session_id)
+      {
+        return Err(InteractionError::unavailable(
+          "Grok returned a subagent roster with unverified child identities",
+        ));
+      }
+    }
+    Ok(roster.subagents)
   }
 
   pub(super) async fn cancel_subagent(

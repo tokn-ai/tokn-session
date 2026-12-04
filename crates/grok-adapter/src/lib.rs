@@ -221,9 +221,10 @@ impl GrokAdapter {
         ));
       }
       let native_queue = queue::supported(grok_shell, metadata.agent_version);
-      Ok((result, grok_shell, native_queue))
+      let child_permissions = grok_shell && metadata.agent_version == Some(grok_acp::TESTED_CHILD_PERMISSION_VERSION);
+      Ok((result, grok_shell, native_queue, child_permissions))
     });
-    let (initialization, grok_shell, native_queue) = match initialization {
+    let (initialization, grok_shell, native_queue, child_permissions) = match initialization {
       Ok(initialization) => initialization,
       Err(error) => {
         let cleanup_confirmed = inner.close_transport().await.is_ok();
@@ -250,6 +251,9 @@ impl GrokAdapter {
     }
     if native_queue {
       capabilities = capabilities.with(Operation::Queue);
+    }
+    if child_permissions {
+      capabilities = capabilities.with(Operation::ChildInteractions);
     }
     capabilities.image_input = initialization.agent_capabilities.prompt_capabilities.image;
     inner.descriptor.lock().unwrap().capabilities = capabilities;
@@ -339,6 +343,15 @@ impl Inner {
         "This Grok runtime does not expose the requested operation",
       ))
     }
+  }
+
+  fn supports_child_permissions(&self) -> bool {
+    self
+      .descriptor
+      .lock()
+      .unwrap()
+      .capabilities
+      .supports(Operation::ChildInteractions)
   }
 
   async fn extension_call(
@@ -470,12 +483,24 @@ impl Inner {
       self.observe_queue(frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null))?;
       return Ok(());
     }
+    if method == Some(grok_acp::SESSION_NOTIFICATION_METHOD) && self.supports_child_permissions() {
+      self.observe_permission_notification(frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null));
+      return Ok(());
+    }
     if method != Some("session/update") {
       return Ok(());
     }
     let params = frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null);
     let generation = params["_meta"]["promptId"].as_str().map(str::to_owned);
+    let child_prompt = if self.supports_child_permissions() {
+      grok_acp::live_permission_prompt(&params).map(str::to_owned)
+    } else {
+      None
+    };
     let update: acp::SessionUpdate = decode(params, false)?;
+    if let Some(prompt) = child_prompt {
+      self.observe_child_permission_tool(&update.session_id, &prompt, &update.update);
+    }
     self.observe_model_update(&update.session_id, &update.update)?;
     let token = self
       .sessions
@@ -615,9 +640,17 @@ impl InteractionAdapter for GrokAdapter {
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),
         )),
-        Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
-          "Grok Build does not expose child-scoped interactions",
-        )),
+        Command::PendingChildInteractions => self.inner.pending_child_interactions(&request.target).await,
+        Command::RespondChild {
+          child_session_id,
+          interaction_id,
+          response,
+        } => {
+          self
+            .inner
+            .respond_child_permission(&request.target, &child_session_id, &interaction_id, response)
+            .await
+        }
         Command::Respond {
           interaction_id,
           response,

@@ -335,6 +335,10 @@ blocking questions to originate on the root thread. An explicit native cancel
 decision can interrupt the exact child turn. Runtime events signal that a
 possible parent should refresh and native identity is verified at both read
 and response time.
+Grok Build 1.0.96 uses the same child interaction interface for ordinary tool
+permissions. The adapter corroborates the explicit ACP requester with the
+child attempt, prompt and pending callback, and rechecks the parent's native
+roster before dispatching a response to the original ACP request ID.
 SDK protocol 22 adds OpenCode Current V2 active direct-child inspection and
 native interruption of the exact child's current execution. The OpenCode
 interrupt reply acknowledges dispatch and cleanup follows asynchronously.
