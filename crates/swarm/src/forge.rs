@@ -203,6 +203,55 @@ impl GitHubActor {
   }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReviewComment {
+  pub(crate) id: u64,
+  pub(crate) pull_request_review_id: Option<u64>,
+  pub(crate) in_reply_to_id: Option<u64>,
+  pub(crate) path: String,
+  pub(crate) body: String,
+  pub(crate) html_url: Option<String>,
+  pub(crate) commit_id: Option<String>,
+  pub(crate) original_commit_id: Option<String>,
+  pub(crate) line: Option<u32>,
+  pub(crate) original_line: Option<u32>,
+  pub(crate) start_line: Option<u32>,
+  pub(crate) original_start_line: Option<u32>,
+  pub(crate) side: Option<ReviewCommentSide>,
+  pub(crate) start_side: Option<ReviewCommentSide>,
+  pub(crate) subject_type: Option<ReviewCommentSubject>,
+  user: Option<ReviewCommentAuthor>,
+}
+
+impl ReviewComment {
+  pub(crate) fn author_login(&self) -> Option<&str> {
+    self.user.as_ref().and_then(|user| user.login.as_deref())
+  }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub(crate) enum ReviewCommentSide {
+  Left,
+  Right,
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReviewCommentSubject {
+  Line,
+  File,
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ReviewCommentAuthor {
+  login: Option<String>,
+}
+
 fn serialize_review_body<S: Serializer>(body: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
   body.as_deref().and_then(visible_review_body).serialize(serializer)
 }
@@ -339,11 +388,7 @@ impl GitHub {
   }
 
   pub(crate) async fn pull(repository: &Repository, number: u64) -> Result<Pull> {
-    ensure!(number > 0, "PR number must be positive");
-    let pull: Pull = read_json(&repo_endpoint(repository, &format!("pulls/{number}"))?, false).await?;
-    validate_commit(&pull.base.sha)?;
-    validate_commit(&pull.head.sha)?;
-    Ok(pull)
+    read_pull(Gh::new(OsStr::new("gh")), repository, number).await
   }
 
   pub(crate) async fn commit(repository: &Repository, sha: &str) -> Result<GitCommit> {
@@ -396,18 +441,7 @@ impl GitHub {
   }
 
   pub(crate) async fn diff(repository: &Repository, base: &str, head: &str) -> Result<String> {
-    validate_commit(base)?;
-    validate_commit(head)?;
-    let endpoint = repo_endpoint(repository, &format!("compare/{base}...{head}"))?;
-    let diff = read(
-      Gh::new(OsStr::new("gh")),
-      &endpoint,
-      "application/vnd.github.diff",
-      false,
-      MAX_DIFF_BYTES,
-    )
-    .await?;
-    String::from_utf8(diff).context("the commit diff response is not UTF-8")
+    read_diff(Gh::new(OsStr::new("gh")), repository, base, head).await
   }
 }
 
@@ -459,6 +493,22 @@ impl ReviewAuth {
 
   pub(crate) async fn reviews(&self, repository: &Repository, number: u64) -> Result<Vec<Review>> {
     read_reviews(self.gh(), repository, number).await
+  }
+
+  pub(crate) async fn review_comments(&self, repository: &Repository, number: u64) -> Result<Vec<ReviewComment>> {
+    read_review_comments(self.gh(), repository, number).await
+  }
+
+  pub(crate) async fn pull(&self, repository: &Repository, number: u64) -> Result<Pull> {
+    read_pull(self.gh(), repository, number).await
+  }
+
+  pub(crate) async fn pull_diff(&self, repository: &Repository, number: u64) -> Result<String> {
+    read_patch(self.gh(), &pull_endpoint(repository, number)?).await
+  }
+
+  pub(crate) async fn diff(&self, repository: &Repository, base: &str, head: &str) -> Result<String> {
+    read_diff(self.gh(), repository, base, head).await
   }
 
   pub(crate) async fn submit_review(
@@ -818,6 +868,29 @@ async fn read_repository(gh: Gh<'_>, remote_slug: &str) -> Result<Repository> {
   Ok(repository)
 }
 
+fn pull_endpoint(repository: &Repository, number: u64) -> Result<String> {
+  ensure!(number > 0, "PR number must be positive");
+  repo_endpoint(repository, &format!("pulls/{number}"))
+}
+
+async fn read_pull(gh: Gh<'_>, repository: &Repository, number: u64) -> Result<Pull> {
+  let pull: Pull = read_json_using(gh, &pull_endpoint(repository, number)?, false).await?;
+  validate_commit(&pull.base.sha)?;
+  validate_commit(&pull.head.sha)?;
+  Ok(pull)
+}
+
+async fn read_diff(gh: Gh<'_>, repository: &Repository, base: &str, head: &str) -> Result<String> {
+  validate_commit(base)?;
+  validate_commit(head)?;
+  read_patch(gh, &repo_endpoint(repository, &format!("compare/{base}...{head}"))?).await
+}
+
+async fn read_patch(gh: Gh<'_>, endpoint: &str) -> Result<String> {
+  let diff = read(gh, endpoint, "application/vnd.github.diff", false, MAX_DIFF_BYTES).await?;
+  String::from_utf8(diff).context("the commit diff response is not UTF-8")
+}
+
 async fn read_reviews(gh: Gh<'_>, repository: &Repository, number: u64) -> Result<Vec<Review>> {
   ensure!(number > 0, "PR number must be positive");
   let pages = read_json_using::<Vec<Vec<Review>>>(
@@ -833,6 +906,22 @@ async fn read_reviews(gh: Gh<'_>, repository: &Repository, number: u64) -> Resul
     "GitHub review pages changed during the read"
   );
   Ok(reviews)
+}
+
+async fn read_review_comments(gh: Gh<'_>, repository: &Repository, number: u64) -> Result<Vec<ReviewComment>> {
+  let endpoint = format!("{}/comments?per_page=100", pull_endpoint(repository, number)?);
+  let data = read(gh, &endpoint, JSON_MEDIA, true, MAX_JSON_BYTES).await?;
+  // A malformed field can contain private comment text. Return only the failure reason.
+  let pages: Vec<Vec<ReviewComment>> =
+    serde_json::from_slice(&data).map_err(|_| anyhow!("GitHub returned an invalid review comment list"))?;
+  ensure!(!pages.is_empty(), "GitHub returned an incomplete review comment list");
+  let comments: Vec<_> = pages.into_iter().flatten().collect();
+  let mut ids = HashSet::with_capacity(comments.len());
+  ensure!(
+    comments.iter().all(|comment| comment.id > 0 && ids.insert(comment.id)),
+    "GitHub returned invalid or repeated review comment IDs"
+  );
+  Ok(comments)
 }
 
 async fn read_viewer_id(gh: Gh<'_>) -> Result<u64> {
@@ -1135,6 +1224,74 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     Ok(())
   }
 
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn reads_paginated_review_comments_with_optional_anchors_and_private_errors() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+
+    let repository = Repository {
+      id: 1,
+      full_name: "example/repo".into(),
+    };
+    let private = "PRIVATE_REVIEW_COMMENT à\n@other";
+    let root = json!({
+      "id": 3, "pull_request_review_id": 7, "path": "src/main.rs", "body": private,
+      "commit_id": "b".repeat(40), "original_commit_id": "a".repeat(40),
+      "line": 8, "original_line": 7, "start_line": 6, "original_start_line": 5,
+      "side": "RIGHT", "start_side": "LEFT", "subject_type": "line", "user": {"login": "reviewer"}
+    });
+    let reply = json!({
+      "id": 5, "in_reply_to_id": 3, "path": "src/main.rs", "body": "Reply", "side": "FUTURE_SIDE",
+      "position": 4, "original_position": 2, "user": null, "line": null
+    });
+    let mut invalid = root.clone();
+    invalid["line"] = json!(private);
+    let (fixture, executable) = fake_gh(&[
+      (200, json!([[root], [reply]])),
+      (403, json!({"message": private})),
+      (200, json!([[invalid]])),
+      (200, json!([[root], [root]])),
+      (200, json!([])),
+      (200, json!([[]])),
+    ])?;
+    let gh = Gh::new(executable.as_os_str());
+    let comments = read_review_comments(gh, &repository, 42).await?;
+    assert_eq!(comments.iter().map(|comment| comment.id).collect::<Vec<_>>(), [3, 5]);
+    assert_eq!(comments[0].body, private);
+    assert_eq!(comments[0].author_login(), Some("reviewer"));
+    assert_eq!(comments[0].original_line, Some(7));
+    assert_eq!(comments[0].start_side, Some(ReviewCommentSide::Left));
+    assert_eq!(comments[0].subject_type, Some(ReviewCommentSubject::Line));
+    assert_eq!(comments[1].in_reply_to_id, Some(3));
+    assert_eq!(comments[1].side, Some(ReviewCommentSide::Unknown));
+    assert_eq!(comments[1].line, None);
+    assert_eq!(comments[1].original_line, None);
+    assert_eq!(comments[1].author_login(), None);
+    let args = fs::read_to_string(fixture.path().join("1.args"))?;
+    assert!(args.contains("--hostname\ngithub.com\n--method\nGET\n"));
+    assert!(args.ends_with("--paginate\n--slurp\nrepos/example/repo/pulls/42/comments?per_page=100\n"));
+    assert!(fs::read(fixture.path().join("1.input"))?.is_empty());
+    for expected in [
+      "check gh auth status",
+      "invalid review comment list",
+      "repeated",
+      "incomplete",
+    ] {
+      let error = read_review_comments(gh, &repository, 42)
+        .await
+        .err()
+        .context("an invalid review comment list was accepted")?;
+      let error = format!("{error:#}");
+      assert!(error.contains(expected));
+      assert!(!error.contains(private));
+    }
+    assert!(read_review_comments(gh, &repository, 42).await?.is_empty());
+    assert!(read_review_comments(gh, &repository, 0).await.is_err());
+    assert!(!fixture.path().join("7.args").exists());
+    Ok(())
+  }
+
   #[test]
   fn validates_pull_text_before_any_request() {
     assert!(validate_pull_text("Valid title", "").is_ok());
@@ -1300,12 +1457,27 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
       "id": 8, "commit_id": head, "state": "APPROVED", "body": "Approval", "user": {"id": 71},
       "html_url": "https://github.com/example/repo/pull/42#pullrequestreview-8"
     });
+    let pull = json!({
+      "number": 42, "title": "Test review", "html_url": "https://github.com/example/repo/pull/42",
+      "state": "open", "draft": false, "merged": false,
+      "base": {"sha": "2".repeat(40), "ref": "dev", "repo": {"id": 9, "full_name": "example/repo"}},
+      "head": {"sha": head, "ref": "worker", "repo": {"id": 9, "full_name": "example/repo"}}
+    });
     let (fixture, _) = fake_gh(&[
       (200, json!({"id": 71})),
       (200, json!({"id": 9, "full_name": "example/repo"})),
       (200, receipt.clone()),
       (200, json!([[receipt]])),
+      (200, pull),
+      (
+        200,
+        json!([[{"id": 3, "path": "src/main.rs", "body": "Private review note"}]]),
+      ),
+      (200, json!(null)),
+      (200, json!(null)),
     ])?;
+    fs::write(fixture.path().join("7.body"), "current review diff\n")?;
+    fs::write(fixture.path().join("8.body"), "retained commit diff\n")?;
     let path = fixture.path().join("account-aware-gh");
     fs::write(
       &path,
@@ -1341,7 +1513,25 @@ exec "$dir/gh" "$@"
       .await?;
     assert_eq!(review.author_id(), Some(auth.author_id()));
     assert_eq!(auth.reviews(&repository, 42).await?[0].author_id(), Some(71));
-    for call in 1..=4 {
+    let pull = auth.pull(&repository, 42).await?;
+    assert_eq!(pull.head.sha, head);
+    assert_eq!(
+      auth.review_comments(&repository, 42).await?[0].body,
+      "Private review note"
+    );
+    assert_eq!(auth.pull_diff(&repository, 42).await?, "current review diff\n");
+    assert_eq!(
+      auth.diff(&repository, &pull.base.sha, &head).await?,
+      "retained commit diff\n"
+    );
+    let current = fs::read_to_string(fixture.path().join("7.args"))?;
+    assert!(current.ends_with("Accept: application/vnd.github.diff\nrepos/example/repo/pulls/42\n"));
+    let retained = fs::read_to_string(fixture.path().join("8.args"))?;
+    assert!(retained.ends_with(&format!(
+      "Accept: application/vnd.github.diff\nrepos/example/repo/compare/{}...{head}\n",
+      pull.base.sha
+    )));
+    for call in 1..=8 {
       let args = fs::read_to_string(fixture.path().join(format!("{call}.args")))?;
       assert!(!args.contains("synthetic-reviewer-token"));
     }

@@ -705,6 +705,8 @@ reaches its size limit. Pick an epoch from the list to read its diff.
 tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-history "$job_id"
 tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-history "$job_id" \
   --epoch "$review_epoch" --diff
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-history "$job_id" \
+  --epoch "$review_epoch" --comments
 ```
 
 Listing history reads project data. Opening a diff also requires the reader's
@@ -712,6 +714,16 @@ own GitHub CLI access and the commits to remain available on GitHub. History
 starts with the review evidence present when the project host is upgraded.
 Use `project review` to refresh the live review before submitting feedback,
 approval, or a squash request.
+
+The `--comments` option includes the diff and the linked PR's inline
+discussion. It uses one active GitHub CLI account for the entire read and
+rechecks the PR and project access before displaying the result. On the
+current verified pair, Swarm reads the PR diff and labels matching GitHub
+line and range anchors as current. Earlier pairs use the exact commit
+comparison. Historical anchors report GitHub's original commit and line
+without assuming placement on that comparison. File-level comments and
+comments without a usable anchor remain visible. Comment bodies stay on
+the reviewing client, and this command does not publish CI or review state.
 
 ### Route one review note to its worker
 
