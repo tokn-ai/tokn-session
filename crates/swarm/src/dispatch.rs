@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::managed::{Attention, Live, Managed, Receipt};
+use crate::managed::{Attention, Live, Managed, Receipt, ReceiptMismatch};
 use crate::runs::{ManagedRun, Outcome, Run, TaskRuns};
 use crate::worktree::{self, WorktreeTarget};
 
@@ -114,16 +114,14 @@ pub(crate) struct Observation {
 
 pub(crate) async fn current_receipt(daemon: &Managed, binding: &ManagedRun) -> Result<Option<Receipt>> {
   let receipt = daemon.status(binding.daemon_request_id).await?;
-  if let Some(receipt) = &receipt {
-    ensure!(
-      receipt.request_id == binding.daemon_request_id
-        && receipt.provider == binding.provider
-        && binding
-          .receipt
-          .as_ref()
-          .is_none_or(|saved| saved.project_id == receipt.project_id),
-      "daemon reported a different job"
-    );
+  if receipt.as_ref().is_some_and(|receipt| {
+    receipt.provider != binding.provider
+      || binding
+        .receipt
+        .as_ref()
+        .is_some_and(|saved| saved.project_id != receipt.project_id)
+  }) {
+    return Err(ReceiptMismatch("daemon reported a different job".into()).into());
   }
   Ok(receipt)
 }

@@ -102,7 +102,7 @@ pi_dialog_turn() {
 }
 
 provider_exercise_input() {
-  local id=$1 phase=$2 dialog_id delivery index marker
+  local id=$1 phase=$2 watch=$3 dialog_id delivery index marker
   if [[ $phase == initial ]]; then
     provider_release 0
     return
@@ -114,6 +114,10 @@ provider_exercise_input() {
   delivery=$!
   wait_for 'The native Pi dialog' 80 0.25 pi_has_dialog "$id" "$evidence_dir/pi-native-dialog.json"
   dialog_id=$(jq -er '.attention.pi_dialog.dialog_id' "$evidence_dir/pi-native-dialog.json")
+  wait_for 'the private watch carries the exact pending Pi dialog' 80 0.25 private_watch_event "$watch" '
+    .type == "snapshot" and .receipt.provider == "pi" and
+      (.attention.pi_dialog | .dialog_id == $dialog and .title == "SWARM_PI_PRIVATE_DIALOG_TITLE")
+  ' --arg dialog "$dialog_id"
   [[ $(provider_turn_count) == "$index" ]] || fail 'Pi called the model before its dialog was answered.'
   wait_for 'The teammate sees worker attention' 80 0.25 pi_shared_attention "$id" "$evidence_dir/pi-teammate-attention.json"
   provider_private_values+=(

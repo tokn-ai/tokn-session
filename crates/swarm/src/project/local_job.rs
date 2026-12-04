@@ -1,24 +1,29 @@
 use std::{
   io::{self, Write},
   path::{Path, PathBuf},
+  time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::Serialize;
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 use uuid::Uuid;
 
 use crate::dispatch::{self, Submission};
 use crate::managed::{FirstInputState, Managed, Receipt, SessionStatus};
-use crate::runs::{Run, Runs, absolute_destination};
+use crate::runs::{ManagedRun, Run, Runs, absolute_destination};
+use crate::watch;
 use crate::worktree::{self, WorktreeTarget};
-use crate::{print_json, print_line, target_text};
+use crate::{print_json, print_json_line, print_line, target_text};
 
-use super::transport::Client;
+use super::transport::{Client, retryable_project_read};
 use super::{Command, Credential, JobAdmission, ProjectSnapshot, Reply, SharedJob, SharedTarget};
 
 #[cfg(test)]
 mod preview_tests;
+
+const WATCH_AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Args)]
 pub(super) struct DispatchArgs {
@@ -419,6 +424,61 @@ impl<'a> LocalJobs<'a> {
       .await?
       .context("The daemon has no receipt for this project job")?;
     Ok((daemon, receipt))
+  }
+
+  pub(super) async fn watch(&self, id: Uuid, json: bool) -> Result<()> {
+    let (_, run) = self.load(id).await?;
+    let binding = run.managed.context("Local job has no daemon request binding")?;
+    let mut observed = None;
+    loop {
+      {
+        let mut authorization = interval_at(
+          Instant::now() + WATCH_AUTHORIZATION_INTERVAL,
+          WATCH_AUTHORIZATION_INTERVAL,
+        );
+        authorization.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let watcher = watch::watch(&binding, &mut observed, |update| crate::print_watch(update, json));
+        tokio::pin!(watcher);
+        loop {
+          tokio::select! {
+            biased;
+            _ = authorization.tick() => match self.recheck_watch(&binding).await {
+              Ok(_) => {},
+              Err(error) if retryable_project_read(&error) => break,
+              Err(error) => return Err(error).context("Could not verify access to the private job watch"),
+            },
+            result = &mut watcher => return result,
+          }
+        }
+      }
+      if json {
+        print_json_line(&serde_json::json!({"type": "project_disconnected"}))?;
+      } else {
+        print_line(format_args!(
+          "Project host disconnected. Private job watch paused while reconnecting."
+        ))?;
+      }
+      loop {
+        sleep(WATCH_AUTHORIZATION_INTERVAL).await;
+        match self.recheck_watch(&binding).await {
+          Ok(()) => break,
+          Err(error) if retryable_project_read(&error) => {}
+          Err(error) => return Err(error).context("Could not verify access to the private job watch"),
+        }
+      }
+    }
+  }
+
+  async fn recheck_watch(&self, binding: &ManagedRun) -> Result<()> {
+    let (_, run) = self.load(binding.request_id).await?;
+    let current = run.managed.context("Local job has no daemon request binding")?;
+    ensure!(
+      current.daemon_request_id == binding.daemon_request_id
+        && current.provider == binding.provider
+        && current.target == binding.target,
+      "The private job binding changed"
+    );
+    Ok(())
   }
 
   pub(super) async fn can_release_checkout(&self, id: Uuid, task: &str, target: &WorktreeTarget) -> Result<bool> {

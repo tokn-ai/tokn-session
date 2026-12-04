@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use tokn_session_storage::{acquire_private_lock, read_private_json, update_private_json};
 use uuid::Uuid;
 
-use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, SessionStatus};
+use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, ReceiptMismatch, SessionStatus};
 use crate::project::worker_grants::{self, GrantArgs};
 use crate::{print_json, print_line, terminal_text};
 
@@ -41,6 +41,8 @@ pub(super) enum CoordinatorCommand {
   },
   /// Show the private conversation's local session ID and creation status.
   Status,
+  /// Follow the private conversation's live output and pending native requests.
+  Watch,
   /// Read a message from stdin and send it to this conversation.
   Send,
   /// Show exact pending questions and native tool permissions.
@@ -191,6 +193,27 @@ pub(super) async fn run(
       }
       display(&path, &binding, receipt.as_ref(), None, json)
     }
+    CoordinatorCommand::Watch => {
+      let mut binding = load(&path)?;
+      let request_id = binding.request_id;
+      let watch = crate::watch::watch_receipt(
+        request_id,
+        async |daemon: &Managed| {
+          let receipt = daemon.status(request_id).await?;
+          if let Some(receipt) = &receipt {
+            // Keep the first verified native identity across reconnects, even if
+            // the saved binding predates the daemon returning a session key.
+            binding.record_receipt_identity(receipt)?;
+          }
+          Ok(receipt)
+        },
+        |update| crate::print_watch(update, json),
+      );
+      tokio::select! {
+        result = watch => result,
+        result = tokio::signal::ctrl_c() => result.context("cannot listen for interrupt"),
+      }
+    }
     CoordinatorCommand::Send => {
       let message = read_message(io::stdin().lock())?;
       let _operation = Operation::acquire(&path)?;
@@ -324,6 +347,11 @@ fn reserve(path: &Path, source: &str, cwd: &Path, message: &str, shared_brief: &
 }
 
 impl Binding {
+  fn record_receipt_identity(&mut self, receipt: &Receipt) -> Result<(), ReceiptMismatch> {
+    self.observed = Some(self.verify_receipt(receipt).map_err(ReceiptMismatch)?);
+    Ok(())
+  }
+
   fn validate(&self) -> Result<(), String> {
     if self.version != VERSION || self.request_id.is_nil() || !self.cwd.is_absolute() {
       return Err("Invalid private coordinator record".into());
@@ -391,7 +419,9 @@ fn remember_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
   update_private_json(path, MAX_STATE_BYTES, |previous: Option<Binding>| {
     let mut current = previous.ok_or("The private coordinator record disappeared")?;
     current.validate()?;
-    current.observed = Some(current.verify_receipt(receipt)?);
+    current
+      .record_receipt_identity(receipt)
+      .map_err(|error| error.to_string())?;
     Ok(current)
   })
   .map_err(anyhow::Error::msg)?;
@@ -556,7 +586,8 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let cwd = directory.path().canonicalize().unwrap();
     let path = cwd.join("conversation.json");
-    let binding = reserve(&path, "pi", &cwd, "private message", "shared brief", false).unwrap();
+    let mut binding = reserve(&path, "pi", &cwd, "private message", "shared brief", false).unwrap();
+    let pending_record = std::fs::read_to_string(&path).unwrap();
     let mut receipt = Receipt {
       revision: 1,
       request_id: binding.request_id,
@@ -564,12 +595,17 @@ mod tests {
       provider: "pi".into(),
       status: SessionStatus::Idle,
       session_id: Some("native-id".into()),
-      session_key: Some("sensitive-native-history-key".into()),
+      session_key: None,
       creation_phase: Some(CreationPhase::Ready),
       creation_input_state: Some(FirstInputState::Accepted),
       message: None,
       last_turn_error: None,
     };
+    binding.record_receipt_identity(&receipt).unwrap();
+    let exact_key = "sensitive-native-history-key";
+    receipt.session_key = Some(exact_key.into());
+    binding.record_receipt_identity(&receipt).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), pending_record);
     remember_receipt(&path, &receipt).unwrap();
     let saved_record = std::fs::read_to_string(&path).unwrap();
     assert!(!saved_record.contains(receipt.session_key.as_ref().unwrap()));
@@ -580,6 +616,10 @@ mod tests {
     receipt.project_id = "local-project".into();
     receipt.session_key = Some("other-key".into());
     assert!(saved.verify_receipt(&receipt).is_err());
+    let error = binding.record_receipt_identity(&receipt).unwrap_err();
+    assert!(anyhow::Error::from(error).is::<ReceiptMismatch>());
+    receipt.session_key = Some(exact_key.into());
+    assert!(binding.record_receipt_identity(&receipt).is_ok());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), saved_record);
   }
 }

@@ -126,11 +126,14 @@ enum ProjectCommand {
   PrepareWorktree(PrepareArgs),
   /// Dispatch an assigned project task to a worker on this client.
   Dispatch(DispatchArgs),
-  /// Inspect a shared job, or open native controls and details on its worker client.
+  /// Inspect a shared job, or inspect and follow its private native activity on the worker client.
   Job {
     job: Uuid,
     #[arg(long)]
     local: bool,
+    /// Follow native output and pending input until interrupted.
+    #[arg(long, requires = "local")]
+    watch: bool,
   },
   /// Check the exact local job worktree and whether its work is integrated.
   Worktree { job: Uuid },
@@ -479,11 +482,22 @@ impl ProjectArgs {
           display_job(&job, None)
         };
       }
-      ProjectCommand::Job { job, local: true } => {
-        let (_, run) = local_jobs()?.load(job).await?;
+      ProjectCommand::Job {
+        job,
+        local: true,
+        watch,
+      } => {
+        let local = local_jobs()?;
+        if watch {
+          return tokio::select! {
+            result = local.watch(job, json) => result,
+            result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
+          };
+        }
+        let (_, run) = local.load(job).await?;
         return crate::print_job(&crate::dispatch::observe_existing(run).await?, json);
       }
-      ProjectCommand::Job { job, local: false } => {
+      ProjectCommand::Job { job, local: false, .. } => {
         let snapshot = snapshot(&client, &credential).await?;
         let job = snapshot
           .jobs

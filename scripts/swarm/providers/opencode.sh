@@ -93,7 +93,7 @@ opencode_peer_needs_input() {
 }
 
 provider_exercise_input() {
-  local job=$1 phase=$2
+  local job=$1 phase=$2 watch=$3
   if [[ "$phase" == additional ]]; then return 0; fi
   [[ "$phase" == initial ]] || fail 'Unexpected OpenCode input phase.'
   local permission="$evidence_dir/opencode-permission.json" question="$evidence_dir/opencode-question.json"
@@ -107,6 +107,11 @@ provider_exercise_input() {
 
   runtime_id=$(jq -er '.attention.runtime_id' "$permission")
   instance_id=$(jq -er '.attention.instance_id' "$permission")
+  wait_for 'the private watch carries the exact pending OpenCode permission' 80 0.25 private_watch_event "$watch" '
+    .type == "snapshot" and .receipt.provider == "opencode" and
+      (.attention | .runtime_id == $runtime and .instance_id == $instance and
+        any(.interactions[]?; .kind == "permission" and .interaction_id == $permission and (.response_pending | not)))
+  ' --arg runtime "$runtime_id" --arg instance "$instance_id" --arg permission "$permission_id"
   response=$(jq -cn --arg id "$(new_id)" --arg runtime "$runtime_id" --arg instance "$instance_id" --arg interaction "$permission_id" '
     {type:"rpc",request_id:$id,runtime_id:$runtime,instance_id:$instance,interaction_id:$interaction,
       response:{type:"permission",decision:"allow_once"}}')
@@ -121,6 +126,11 @@ provider_exercise_input() {
   question_id=$(jq -er --arg interaction "$question_interaction" --arg prompt "$prompt_canary" --arg choice "$choice_canary" '
     .attention.interactions[] | select(.interaction_id == $interaction) | .questions
     | select(length == 1) | .[0] | select(.prompt == $prompt and any(.options[]; .label == $choice)) | .question_id' "$question")
+  wait_for 'the private watch carries the exact pending OpenCode question' 80 0.25 private_watch_event "$watch" '
+    .type == "snapshot" and .receipt.provider == "opencode" and
+      any(.attention.interactions[]?; .kind == "question" and .interaction_id == $interaction and (.response_pending | not)
+        and any(.questions[]?; .question_id == $question and .prompt == $prompt))
+  ' --arg interaction "$question_interaction" --arg question "$question_id" --arg prompt "$prompt_canary"
   response=$(jq -cn --arg id "$(new_id)" --arg runtime "$(jq -er '.attention.runtime_id' "$question")" \
     --arg instance "$(jq -er '.attention.instance_id' "$question")" --arg interaction "$question_interaction" \
     --arg question "$question_id" --arg choice "$choice_canary" '
