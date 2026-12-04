@@ -170,7 +170,7 @@ it("follows preparation into the exact worker and retains the worker after recon
   expect(worktree).toHaveTextContent("fixture-team/swarm");
   expect(worktree).toHaveTextContent("worker/export");
   expect(worktree).toHaveTextContent("refs/heads/dev");
-  expect(within(worktree).getAllByText(base_sha)).toHaveLength(2);
+  expect(within(worktree).getByText(base_sha)).toBeVisible();
   expect(worktree.querySelector("time")).toHaveAttribute("datetime", new Date(verified_at * 1000).toISOString());
   expect(within(worktree).queryByRole("link")).not.toBeInTheDocument();
 
