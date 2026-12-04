@@ -12,6 +12,10 @@ struct ServerState {
   runtime_mcp_response: StdMutex<Value>,
   session_tool_denials_route: AtomicBool,
   restricted_session_response: StdMutex<Value>,
+  child_interaction_routes: AtomicBool,
+  child_forms: StdMutex<Value>,
+  child_permissions: StdMutex<Value>,
+  child_sessions: StdMutex<BTreeMap<String, Value>>,
   legacy: AtomicBool,
   corrupt_admission: AtomicBool,
   fail_mutation: AtomicBool,
@@ -87,7 +91,11 @@ fn current_document() -> Value {
 }
 
 fn current_form() -> Value {
-  json!({"id":"frm_1", "sessionID":"ses_1", "title":"Questions", "metadata":{"kind":"question"}, "fields":[{
+  current_form_for("ses_1", "frm_1")
+}
+
+fn current_form_for(session: &str, id: &str) -> Value {
+  json!({"id":id, "sessionID":session, "title":"Questions", "metadata":{"kind":"question"}, "fields":[{
     "key":"opaque-field", "type":"string", "title":"Choice", "description":"Pick one",
     "options":[{"value":"opaque-native-value","label":"One","description":"First"}],"custom":true
   }]})
@@ -257,6 +265,11 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
         "properties":{"permissions":{"anyOf":[{"$ref":"#/components/schemas/Permission.Ruleset"},{"type":"null"}]}}
       }}}}}});
     }
+    if state.child_interaction_routes.load(Ordering::Relaxed) {
+      for path in ["/api/session/{sessionID}", "/api/form", "/api/permission/request"] {
+        document["paths"][path] = json!({"get":{}});
+      }
+    }
     document
   };
   let session =
@@ -269,6 +282,8 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
     ("GET", "/global/health") => json!({"healthy":true,"version":"1.18.8"}),
     ("GET", "/doc") => with_optional_routes(document()),
     ("GET", "/api/mcp") => state.runtime_mcp_response.lock().unwrap().clone(),
+    ("GET", "/api/form") => state.child_forms.lock().unwrap().clone(),
+    ("GET", "/api/permission/request") => state.child_permissions.lock().unwrap().clone(),
     ("GET", "/api/model") => envelope(
       json!([{"id":"model-1","providerID":"provider-1","name":"Model One", "enabled":true,"capabilities":{"input":["text","image"],"output":["text"],"tools":true}}]),
     ),
@@ -297,6 +312,12 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
     ("GET", "/api/session/ses_1/form") => json!({"data":[current_form()]}),
     ("GET", "/api/session/ses_1/permission") => {
       json!({"data":[{"id":"per_1","sessionID":"ses_1","action":"write","resources":["file.rs"]}]})
+    }
+    ("GET", "/api/session/ses_child/form") => {
+      json!({"data":[current_form_for("ses_child", "frm_child")]})
+    }
+    ("GET", "/api/session/ses_child/permission") => {
+      json!({"data":[{"id":"per_child","sessionID":"ses_child","action":"write","resources":["child-fixture"]}]})
     }
     ("POST", "/api/session/ses_1/prompt") => {
       if state.fail_mutation.load(Ordering::Relaxed) {
@@ -336,7 +357,9 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
       | "/api/session/ses_1/question/que_1/reply"
       | "/api/session/ses_1/question/que_1/reject"
       | "/api/session/ses_1/form/frm_1/reply"
-      | "/api/session/ses_1/permission/per_1/reply",
+      | "/api/session/ses_1/permission/per_1/reply"
+      | "/api/session/ses_child/form/frm_child/reply"
+      | "/api/session/ses_child/permission/per_child/reply",
     ) => return (204, Value::Null),
     ("DELETE", "/api/session/ses_1/form/frm_1") => return (204, Value::Null),
     ("POST", "/api/session") => {
@@ -357,6 +380,13 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
         created["location"]["directory"] = json!("/another/project");
       }
       json!({"data":created})
+    }
+    ("GET", path) if path.starts_with("/api/session/") => {
+      let sessions = state.child_sessions.lock().unwrap();
+      let Some(session) = sessions.get(path.trim_start_matches("/api/session/")) else {
+        return (404, json!({"message":"not found"}));
+      };
+      json!({"data":session})
     }
     _ => return (404, json!({"message":"not found"})),
   };
@@ -540,6 +570,203 @@ fn runtime_target(adapter: &OpenCodeAdapter) -> RuntimeTarget {
     expected_instance_id: descriptor.instance_id,
     provider: descriptor.provider,
   }
+}
+
+#[tokio::test]
+async fn child_interactions_require_native_current_routes() {
+  for (current, child_routes) in [(false, true), (true, false)] {
+    let server = Server::start().await;
+    server.state.current.store(current, Ordering::Relaxed);
+    server
+      .state
+      .child_interaction_routes
+      .store(child_routes, Ordering::Relaxed);
+    let adapter = server.adapter().await;
+    assert!(!adapter.descriptor().capabilities.supports(Operation::ChildInteractions));
+    let error = adapter
+      .execute(request(&adapter, "pending-children", Command::PendingChildInteractions))
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(server.mutations().is_empty());
+    adapter.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn child_interactions_use_live_direct_parent_and_exact_native_callback_paths() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.child_interaction_routes.store(true, Ordering::Relaxed);
+  *server.state.child_sessions.lock().unwrap() = BTreeMap::from([
+    (
+      "ses_child".into(),
+      json!({"id":"ses_child","location":location(),"parentID":"ses_1"}),
+    ),
+    (
+      "ses_other".into(),
+      json!({"id":"ses_other","location":location(),"parentID":"ses_other_root"}),
+    ),
+    (
+      "ses_nested".into(),
+      json!({"id":"ses_nested","location":location(),"parentID":"ses_child"}),
+    ),
+    (
+      "ses_fork".into(),
+      json!({"id":"ses_fork","location":location(),"fork":{"sessionID":"ses_1"}}),
+    ),
+  ]);
+  *server.state.child_forms.lock().unwrap() = json!({"location":location(), "data":[
+    current_form(), current_form_for("global", "frm_global"), current_form_for("ses_child", "frm_child"),
+    current_form_for("ses_other", "frm_other"), current_form_for("ses_nested", "frm_nested"),
+    current_form_for("ses_fork", "frm_fork"),
+  ]});
+  *server.state.child_permissions.lock().unwrap() = json!({"location":location(), "data":[
+    {"id":"per_child","sessionID":"ses_child","action":"write","resources":["child-fixture"]},
+    {"id":"per_other","sessionID":"ses_other","action":"write","resources":["unrelated-fixture"]},
+  ]});
+  let adapter = server.adapter().await;
+  assert!(adapter.descriptor().capabilities.supports(Operation::ChildInteractions));
+  let reply = adapter
+    .execute(request(&adapter, "pending-children", Command::PendingChildInteractions))
+    .await
+    .unwrap();
+  let Reply::ChildInteractions(pending) = reply else {
+    panic!("Expected child interactions");
+  };
+  assert_eq!(pending.len(), 2);
+  assert!(
+    pending
+      .iter()
+      .all(|item| item.session_id.as_deref() == Some("ses_child"))
+  );
+  assert_eq!(pending[0].interaction_id, "form:frm_child");
+  assert_eq!(pending[1].interaction_id, "permission:per_child");
+  assert!(server.mutations().is_empty());
+
+  let respond = |child: &str, interaction: &PendingInteraction, response| {
+    request(
+      &adapter,
+      "child-reply",
+      Command::RespondChild {
+        child_session_id: child.into(),
+        interaction_id: interaction.interaction_id.clone(),
+        response,
+      },
+    )
+  };
+  let approval = InteractionResponse::Permission {
+    decision: PermissionDecision::AllowOnce,
+  };
+  for wrong_child in ["ses_1", "ses_other", "ses_nested", "ses_fork"] {
+    let error = adapter
+      .execute(respond(wrong_child, &pending[1], approval.clone()))
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::StaleTarget);
+  }
+  for decision in [PermissionDecision::AllowAlways, PermissionDecision::Cancel] {
+    let error = adapter
+      .execute(respond(
+        "ses_child",
+        &pending[1],
+        InteractionResponse::Permission { decision },
+      ))
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+  }
+  let error = adapter
+    .execute(request(
+      &adapter,
+      "ordinary-cancel",
+      Command::Respond {
+        interaction_id: "permission:per_1".into(),
+        response: InteractionResponse::Permission {
+          decision: PermissionDecision::Cancel,
+        },
+      },
+    ))
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::InvalidRequest);
+  assert!(server.mutations().is_empty());
+
+  let answer = InteractionResponse::Answers {
+    answers: vec![QuestionAnswer {
+      question_id: pending[0].questions[0].question_id.clone(),
+      answers: vec!["One".into()],
+      custom: None,
+    }],
+  };
+  assert!(matches!(
+    adapter
+      .execute(respond("ses_child", &pending[0], answer))
+      .await
+      .unwrap(),
+    Reply::Acknowledged
+  ));
+  assert!(matches!(
+    adapter
+      .execute(respond("ses_child", &pending[1], approval.clone()))
+      .await
+      .unwrap(),
+    Reply::Acknowledged
+  ));
+
+  // A snapshot from before a native parent mismatch cannot authorize another write.
+  server
+    .state
+    .child_sessions
+    .lock()
+    .unwrap()
+    .get_mut("ses_child")
+    .unwrap()["parentID"] = json!("ses_other_root");
+  let error = adapter
+    .execute(respond("ses_child", &pending[1], approval))
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::StaleTarget);
+  let posted = server.mutations();
+  assert_eq!(posted.len(), 2);
+  assert!(posted[0].1.starts_with("/api/session/ses_child/form/frm_child/reply?"));
+  assert_eq!(posted[0].2, json!({"answer":{"opaque-field":"opaque-native-value"}}));
+  assert!(
+    posted[1]
+      .1
+      .starts_with("/api/session/ses_child/permission/per_child/reply?")
+  );
+  assert_eq!(posted[1].2, json!({"decision":"once"}));
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_interactions_fail_closed_on_foreign_locations_and_overflow() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.child_interaction_routes.store(true, Ordering::Relaxed);
+  *server.state.child_permissions.lock().unwrap() = json!({"location":location(), "data":[]});
+  let adapter = server.adapter().await;
+  for (forms, expected) in [
+    (json!({"data":[]}), ErrorKind::Unavailable),
+    (
+      json!({"location":{"directory":"/foreign"},"data":[]}),
+      ErrorKind::StaleTarget,
+    ),
+    (
+      json!({"location":location(),"data":vec![current_form(); 257]}),
+      ErrorKind::Unavailable,
+    ),
+  ] {
+    *server.state.child_forms.lock().unwrap() = forms;
+    let error = adapter
+      .execute(request(&adapter, "pending-children", Command::PendingChildInteractions))
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, expected);
+  }
+  assert!(server.mutations().is_empty());
+  adapter.close().await.unwrap();
 }
 
 #[tokio::test]

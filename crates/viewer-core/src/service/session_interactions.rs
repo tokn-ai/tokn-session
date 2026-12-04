@@ -8,7 +8,9 @@ use crate::{
   model::{InputDeliveryStatus, SubmitSessionInputRequest, SubmitSessionInputResponse},
   session_supervisor::SessionTransport,
 };
-use tokn_interaction_core::{InteractionKind, Operation, PendingInteraction, PermissionDecision};
+use tokn_interaction_core::{
+  Command, ErrorKind, InteractionError, InteractionKind, Operation, PendingInteraction, PermissionDecision, Reply,
+};
 
 impl ViewerService {
   pub async fn list_session_interactions(
@@ -26,10 +28,84 @@ impl ViewerService {
     self.list_native_interactions(request, true).await
   }
 
+  /// Read only direct children that the existing native runtime can verify.
+  pub async fn list_sdk_child_interactions(
+    &self,
+    request: SessionInteractionsRequest,
+  ) -> Result<SessionInteractions, InteractionError> {
+    self.check_managed_workspace().map_err(InteractionError::unavailable)?;
+    let target = self
+      .control_target(request.session_key.clone())
+      .await
+      .map_err(InteractionError::unavailable)?;
+    if target.session_key != request.session_key {
+      return Err(InteractionError::invalid(
+        "Use the exact parent session key reported by the daemon",
+      ));
+    }
+    if self
+      .sessions
+      .transport(&target)
+      .await
+      .map_err(InteractionError::unavailable)?
+      != SessionTransport::Rpc
+    {
+      return Err(InteractionError::unsupported(
+        "Child interactions require the native RPC connection",
+      ));
+    }
+    let manager = &self.sessions.runtimes;
+    let binding = manager
+      .binding(&target.session_key)
+      .ok_or_else(|| InteractionError::unavailable("The parent session has no live RPC binding"))?;
+    if !binding.capabilities.supports(Operation::ChildInteractions) {
+      return Err(InteractionError::unsupported(
+        "This runtime does not expose native child interactions",
+      ));
+    }
+    let stale = || InteractionError::new(ErrorKind::StaleTarget, "The observed parent session binding changed");
+    if binding.target.session_id.as_deref() != Some(target.input.session_id.as_str()) {
+      return Err(stale());
+    }
+    let reply = manager
+      .execute_binding(
+        &binding,
+        uuid::Uuid::new_v4().to_string(),
+        Command::PendingChildInteractions,
+      )
+      .await?;
+    if manager
+      .binding(&target.session_key)
+      .is_none_or(|current| current.target != binding.target || current.profile_id != binding.profile_id)
+    {
+      return Err(stale());
+    }
+    let Reply::ChildInteractions(pending) = reply else {
+      return Err(InteractionError::unavailable(
+        "The runtime returned an unexpected child interaction response",
+      ));
+    };
+    Ok(SessionInteractions {
+      session_key: target.session_key,
+      runtime_id: Some(binding.target.runtime_id),
+      instance_id: Some(binding.target.instance_id),
+      interactions: pending
+        .into_iter()
+        .map(|pending| {
+          let child_session_id = pending.session_id.clone();
+          SessionInteraction {
+            child_session_id,
+            ..public_interaction(pending)
+          }
+        })
+        .collect(),
+    })
+  }
+
   async fn list_native_interactions(
     &self,
     request: SessionInteractionsRequest,
-    include_codex: bool,
+    sdk: bool,
   ) -> Result<SessionInteractions, String> {
     let target = self.control_target(request.session_key).await?;
     let mut result = SessionInteractions {
@@ -38,7 +114,7 @@ impl ViewerService {
       instance_id: None,
       interactions: Vec::new(),
     };
-    if !native_interaction_provider(target.input.provider, include_codex) {
+    if !native_interaction_provider(target.input.provider, sdk) {
       return Ok(result);
     }
     let Some(binding) = self.sessions.runtimes.binding(&target.session_key) else {
@@ -114,7 +190,7 @@ impl ViewerService {
   async fn respond_native_interaction(
     &self,
     request: RespondSessionInteractionRequest,
-    include_codex: bool,
+    sdk: bool,
   ) -> Result<SubmitSessionInputResponse, String> {
     self.check_managed_workspace()?;
     let rejected = |message| {
@@ -123,12 +199,24 @@ impl ViewerService {
     if !valid_response_identity(&request) {
       return Ok(rejected("Invalid interaction response identity"));
     }
+    if request.child_session_id.is_some() && !sdk {
+      return Ok(rejected(
+        "Child interaction responses require the private SDK connection",
+      ));
+    }
     let target = match self.control_target(request.session_key.clone()).await {
       Ok(target) => target,
       Err(message) => return Ok(rejected(&message)),
     };
-    if !native_interaction_provider(target.input.provider, include_codex) {
+    if !native_interaction_provider(target.input.provider, sdk) {
       return Ok(rejected("This provider uses its existing interaction controls"));
+    }
+    if request
+      .child_session_id
+      .as_ref()
+      .is_some_and(|child| child == &target.input.session_id || request.session_key != target.session_key)
+    {
+      return Ok(rejected("Use the exact parent and child from the observed request"));
     }
     let broker_target = InputTarget {
       provider: target.input.provider,
@@ -149,18 +237,23 @@ impl ViewerService {
     if self.sessions.transport(&target).await? != SessionTransport::Rpc {
       return Ok(rejected("This session's control transport changed"));
     }
+    let command = match request.child_session_id {
+      Some(child_session_id) => Command::RespondChild {
+        child_session_id,
+        interaction_id: request.interaction_id,
+        response: request.response,
+      },
+      None => Command::Respond {
+        interaction_id: request.interaction_id,
+        response: request.response,
+      },
+    };
     let sessions = self.sessions.clone();
     let result = self
       .input_broker
       .submit_control(&broker_target, message, async move {
         sessions
-          .respond_rpc_binding(
-            &target,
-            &binding,
-            request.request_id,
-            request.interaction_id,
-            request.response,
-          )
+          .respond_rpc_binding(&target, &binding, request.request_id, command)
           .await
       })
       .await;
@@ -173,6 +266,7 @@ fn valid_response_identity(request: &RespondSessionInteractionRequest) -> bool {
     && [&request.runtime_id, &request.instance_id, &request.interaction_id]
       .into_iter()
       .all(|value| valid_live_id(value))
+    && request.child_session_id.as_deref().is_none_or(valid_live_id)
 }
 
 fn interaction_control_request(
@@ -181,12 +275,16 @@ fn interaction_control_request(
 ) -> Result<SubmitSessionInputRequest, String> {
   // The receipt stores only a digest, so large answer batches remain separate
   // from prompt validation and secrets are absent from its display text.
-  let response = serde_json::to_vec(&(
+  let identity = (
     &request.runtime_id,
     &request.instance_id,
     &request.interaction_id,
     &request.response,
-  ))
+  );
+  let response = match &request.child_session_id {
+    Some(child) => serde_json::to_vec(&(child, identity)),
+    None => serde_json::to_vec(&identity),
+  }
   .map_err(|_| "Could not encode the interaction response")?;
   Ok(SubmitSessionInputRequest {
     delivery: None,
@@ -233,6 +331,7 @@ fn public_interaction(pending: PendingInteraction) -> SessionInteraction {
       .filter_map(|value| match value.as_str() {
         Some("allow_once") => Some(PermissionDecision::AllowOnce),
         Some("deny") => Some(PermissionDecision::Deny),
+        Some("cancel") => Some(PermissionDecision::Cancel),
         _ => None,
       })
       .fold(Vec::new(), |mut decisions, decision| {
@@ -246,6 +345,7 @@ fn public_interaction(pending: PendingInteraction) -> SessionInteraction {
   };
   SessionInteraction {
     interaction_id: pending.interaction_id,
+    child_session_id: None,
     kind: pending.kind,
     title: pending.title,
     details: pending.native["details"].as_str().map(str::to_owned),
@@ -308,6 +408,7 @@ mod tests {
         runtime_id: "stale-runtime".into(),
         instance_id: "stale-instance".into(),
         interaction_id: "perm_one".into(),
+        child_session_id: None,
         response: tokn_interaction_core::InteractionResponse::Permission {
           decision: PermissionDecision::AllowOnce,
         },
@@ -367,6 +468,7 @@ mod tests {
         runtime_id: "old-runtime".into(),
         instance_id: "old-instance".into(),
         interaction_id: "old-permission".into(),
+        child_session_id: None,
         response: tokn_interaction_core::InteractionResponse::Permission {
           decision: PermissionDecision::AllowOnce,
         },
@@ -398,6 +500,7 @@ mod tests {
       runtime_id: "fixture-runtime".into(),
       instance_id: "retired-instance".into(),
       interaction_id: "permission".into(),
+      child_session_id: None,
       response: tokn_interaction_core::InteractionResponse::Permission {
         decision: PermissionDecision::AllowOnce,
       },
@@ -455,9 +558,13 @@ mod tests {
     };
     let wrong_instance = RespondSessionInteractionRequest {
       instance_id: "replacement-instance".into(),
+      ..request.clone()
+    };
+    let wrong_child = RespondSessionInteractionRequest {
+      child_session_id: Some("unrelated-child".into()),
       ..request
     };
-    for wrong in [wrong_answer, wrong_instance] {
+    for wrong in [wrong_answer, wrong_instance, wrong_child] {
       assert_eq!(
         service.get_sdk_session_interaction_receipt(wrong).unwrap().status,
         InputDeliveryStatus::Unknown

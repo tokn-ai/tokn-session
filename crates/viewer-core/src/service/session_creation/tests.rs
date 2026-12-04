@@ -770,6 +770,7 @@ async fn sdk_codex_interactions_use_the_bound_thread_without_exposing_human_comm
     runtime_id: pending.runtime_id.clone().unwrap(),
     instance_id: pending.instance_id.clone().unwrap(),
     interaction_id,
+    child_session_id: None,
     response,
   };
   let allow = InteractionResponse::Permission {

@@ -50,6 +50,8 @@ pub struct SessionCreateRequest {
 pub struct SessionInfo {
   pub id: String,
   pub location: Location,
+  #[serde(rename = "parentID", default, skip_serializing_if = "Option::is_none")]
+  pub parent_id: Option<String>,
   #[serde(default)]
   pub title: Option<String>,
   #[serde(default)]

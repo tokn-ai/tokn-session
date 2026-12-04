@@ -1,4 +1,6 @@
 //! Exercise the public SDK against pinned Codex in the offline Linux runner.
+#[path = "sdk_codex/child_attention.rs"]
+mod child_attention;
 #[path = "sdk_codex/live_subagents.rs"]
 mod live_subagents;
 #[path = "sdk_codex/mcp_overlay.rs"]

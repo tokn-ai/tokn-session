@@ -40,6 +40,7 @@ pub enum Operation {
   CancelTurn,
   Respond,
   PendingInteractions,
+  ChildInteractions,
   ListMcpServers,
   ReplaceMcpServers,
   ListSubagents,
@@ -282,6 +283,8 @@ pub enum PermissionDecision {
   AllowOnce,
   AllowAlways,
   Deny,
+  /// Decline the action and cancel its native turn.
+  Cancel,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -322,6 +325,15 @@ pub enum Command {
     interaction_id: String,
     response: InteractionResponse,
   },
+  /// Inspect requests from direct native children of this bound parent.
+  PendingChildInteractions,
+  /// Answer one exact child request. The adapter must verify the live parent,
+  /// child relationship, and the native owner of the pending callback.
+  RespondChild {
+    child_session_id: String,
+    interaction_id: String,
+    response: InteractionResponse,
+  },
   /// Observe the credential-free catalog of one bound session.
   ListMcpServers,
   /// Replace the caller-supplied set for one bound session. Provider-managed
@@ -359,6 +371,7 @@ impl Command {
       Self::EditLastMessage { .. } => Operation::EditLastMessage,
       Self::PendingInteractions => Operation::PendingInteractions,
       Self::Respond { .. } => Operation::Respond,
+      Self::PendingChildInteractions | Self::RespondChild { .. } => Operation::ChildInteractions,
       Self::ListMcpServers => Operation::ListMcpServers,
       Self::ReplaceMcpServers { .. } => Operation::ReplaceMcpServers,
       Self::ListSubagents => Operation::ListSubagents,
@@ -372,6 +385,7 @@ impl Command {
       Self::Message { .. }
         | Self::EditLastMessage { .. }
         | Self::Respond { .. }
+        | Self::RespondChild { .. }
         | Self::ReplaceMcpServers { .. }
         | Self::CancelSubagent { .. }
         | Self::CancelTurn
@@ -410,6 +424,7 @@ pub enum Reply {
   State(SessionState),
   Models(Vec<ModelChoice>),
   Interactions(Vec<PendingInteraction>),
+  ChildInteractions(Vec<PendingInteraction>),
   McpServers(McpServerCatalog),
   Subagents(Vec<Subagent>),
   Admission(InputReceipt),

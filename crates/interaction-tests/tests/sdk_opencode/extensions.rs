@@ -723,7 +723,7 @@ async fn probe_tool(session: &Session, model: &ModelServer, prompt: &str, tool: 
   tool_result(&request, tool).ok_or_else(|| format!("Missing {tool} result").into())
 }
 
-async fn wait_for_fixture_request(
+pub(super) async fn wait_for_fixture_request(
   model: &ModelServer,
   offset: usize,
   find: impl Fn(&Value) -> bool,
@@ -762,14 +762,14 @@ fn is_subagent_request(request: &Value) -> bool {
     && has_message(request, "user", SUBAGENT_TASK)
 }
 
-fn has_current_prompt(request: &Value, prompt: &str) -> bool {
+pub(super) fn has_current_prompt(request: &Value, prompt: &str) -> bool {
   request["messages"]
     .as_array()
     .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
     .is_some_and(|message| message_contains(message, prompt))
 }
 
-fn has_message(request: &Value, role: &str, text: &str) -> bool {
+pub(super) fn has_message(request: &Value, role: &str, text: &str) -> bool {
   request["messages"].as_array().is_some_and(|messages| {
     messages
       .iter()
@@ -787,7 +787,7 @@ fn message_contains(message: &Value, text: &str) -> bool {
     })
 }
 
-fn tool_result(request: &Value, name: &str) -> Option<String> {
+pub(super) fn tool_result(request: &Value, name: &str) -> Option<String> {
   let messages = request["messages"].as_array()?;
   let call = messages
     .iter()

@@ -434,6 +434,186 @@ async fn codex_roster_rejects_inconsistent_metadata_or_a_parent_that_closes_duri
   assert_eq!(roster.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
 }
 
+fn approval_callback(id: u64, session: &str) -> Value {
+  json!({
+    "id":id,"method":"item/commandExecution/requestApproval","params":{
+      "threadId":session,"turnId":"fixture-turn","itemId":"fixture-item","kind":"command","command":"printf fixture",
+      "availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicyAmendment":["printf"]}},"cancel"]
+    }
+  })
+}
+
+async fn verify_child_callback_read(peer: &mut Peer, child_parent: &str) {
+  let parent = roster_read(peer).await;
+  assert_eq!(parent["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .answer(&parent, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  let child = roster_read(peer).await;
+  assert_eq!(child["params"]["threadId"], ROSTER_ACTIVE_CHILD);
+  peer
+    .answer(
+      &child,
+      roster_thread(
+        ROSTER_ACTIVE_CHILD,
+        Some(child_parent),
+        json!({"type":"active","activeFlags":["waitingOnApproval"]}),
+      ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_child_callbacks_are_listed_only_for_a_fresh_exact_direct_relationship() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  assert!(adapter.descriptor().capabilities.supports(Operation::ChildInteractions));
+  let mut events = adapter.subscribe();
+  for (request_id, session) in [(12, ROSTER_ACTIVE_CHILD), (13, ROSTER_OTHER_CHILD), (14, ROSTER_PARENT)] {
+    peer.send(approval_callback(request_id, session)).await;
+    assert_eq!(next_interaction(&mut events).await.session_id.as_deref(), Some(session));
+  }
+  let listing = execute(
+    &adapter,
+    InteractionRequest {
+      request_id: "list-child-callbacks".into(),
+      target,
+      command: Command::PendingChildInteractions,
+    },
+  );
+  let parent = roster_read(&mut peer).await;
+  assert_eq!(parent["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .answer(&parent, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  for _ in 0..2 {
+    let read = roster_read(&mut peer).await;
+    let id = read["params"]["threadId"].as_str().unwrap();
+    let parent = match id {
+      ROSTER_ACTIVE_CHILD => ROSTER_PARENT,
+      ROSTER_OTHER_CHILD => ROSTER_OTHER_PARENT,
+      _ => panic!("unexpected pending candidate"),
+    };
+    peer
+      .answer(
+        &read,
+        roster_thread(
+          id,
+          Some(parent),
+          json!({"type":"active","activeFlags":["waitingOnApproval"]}),
+        ),
+      )
+      .await;
+  }
+  let Reply::ChildInteractions(items) = listing.await.unwrap().unwrap() else {
+    panic!("expected addressed child callbacks");
+  };
+  assert_eq!(items.len(), 1);
+  assert_eq!(items[0].interaction_id, "request:12");
+  assert_eq!(items[0].session_id.as_deref(), Some(ROSTER_ACTIVE_CHILD));
+  assert_eq!(items[0].native["permission_decisions"], json!(["allow_once", "cancel"]));
+  assert_eq!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .bound
+      .iter()
+      .map(String::as_str)
+      .collect::<Vec<_>>(),
+    [ROSTER_PARENT]
+  );
+}
+
+#[tokio::test]
+async fn codex_child_callback_cancel_reuses_the_exact_address_without_binding_or_implied_denial() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  let mut events = adapter.subscribe();
+  peer.send(approval_callback(25, ROSTER_ACTIVE_CHILD)).await;
+  let child_callback = next_interaction(&mut events).await;
+  let child_request = |request_id: &str, child: &str, response| InteractionRequest {
+    request_id: request_id.into(),
+    target: target.clone(),
+    command: Command::RespondChild {
+      child_session_id: child.into(),
+      interaction_id: child_callback.interaction_id.clone(),
+      response,
+    },
+  };
+  let cancel = InteractionResponse::Permission {
+    decision: PermissionDecision::Cancel,
+  };
+  let forged = adapter
+    .execute(child_request("forged-child", ROSTER_OTHER_CHILD, cancel.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(forged.kind, ErrorKind::StaleTarget);
+  let direct = adapter
+    .execute(request(
+      &adapter,
+      "direct-child",
+      Some(ROSTER_ACTIVE_CHILD),
+      Command::Respond {
+        interaction_id: child_callback.interaction_id.clone(),
+        response: cancel.clone(),
+      },
+    ))
+    .await
+    .unwrap_err();
+  assert_eq!(direct.kind, ErrorKind::StaleTarget);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+
+  let mismatch = execute(
+    &adapter,
+    child_request("mismatched-parent", ROSTER_ACTIVE_CHILD, cancel.clone()),
+  );
+  verify_child_callback_read(&mut peer, ROSTER_OTHER_PARENT).await;
+  assert_eq!(mismatch.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  for (id, response) in [
+    (
+      "explicit-deny",
+      InteractionResponse::Permission {
+        decision: PermissionDecision::Deny,
+      },
+    ),
+    ("generic-reject", InteractionResponse::Reject),
+  ] {
+    let deny = execute(&adapter, child_request(id, ROSTER_ACTIVE_CHILD, response));
+    verify_child_callback_read(&mut peer, ROSTER_PARENT).await;
+    assert_eq!(deny.await.unwrap().unwrap_err().kind, ErrorKind::Unsupported);
+  }
+  let cancel_request = child_request("exact-child-cancel", ROSTER_ACTIVE_CHILD, cancel);
+  let cancelled = execute(&adapter, cancel_request.clone());
+  verify_child_callback_read(&mut peer, ROSTER_PARENT).await;
+  assert_eq!(peer.next().await, json!({"id":25,"result":{"decision":"cancel"}}));
+  assert!(matches!(cancelled.await.unwrap().unwrap(), Reply::Acknowledged));
+  assert!(matches!(
+    adapter.execute(cancel_request).await.unwrap(),
+    Reply::Acknowledged
+  ));
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  assert_eq!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .bound
+      .iter()
+      .map(String::as_str)
+      .collect::<Vec<_>>(),
+    [ROSTER_PARENT]
+  );
+}
+
 async fn named_mcp_fixture() -> (CodexAdapter, Peer, SessionTarget) {
   let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
   let target = bind_test_thread(&adapter, &mut peer).await;
@@ -1966,6 +2146,7 @@ async fn approval_responses_never_widen_native_decisions() {
   for (id, decision) in [
     ("not-offered", PermissionDecision::AllowOnce),
     ("permanent", PermissionDecision::AllowAlways),
+    ("cancel-not-offered", PermissionDecision::Cancel),
   ] {
     let result = adapter
       .execute(request(

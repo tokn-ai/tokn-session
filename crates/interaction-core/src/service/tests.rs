@@ -868,6 +868,55 @@ fn subagent_roster_rejects_unbounded_or_ambiguous_replies() {
   }
 }
 
+#[test]
+fn child_requests_update_only_the_exact_child_callback() {
+  let read = request("child-read", Command::PendingChildInteractions);
+  let root_request = question("same-id");
+  let child_request = PendingInteraction {
+    session_id: Some("child".into()),
+    ..root_request.clone()
+  };
+  let sibling_request = PendingInteraction {
+    session_id: Some("sibling".into()),
+    ..root_request.clone()
+  };
+  for unexpected in [
+    vec![root_request.clone()],
+    vec![child_request.clone(), child_request.clone()],
+  ] {
+    assert!(validate_reply(&read, &Reply::ChildInteractions(unexpected)).is_err());
+  }
+  let mut cache = Cache::default();
+  let root_key = pending_key(&root_request);
+  let child_key = pending_key(&child_request);
+  let sibling_key = pending_key(&sibling_request);
+  cache.pending.insert(root_key.clone(), root_request);
+  cache.pending.insert(sibling_key.clone(), sibling_request.clone());
+  let scoped = Reply::ChildInteractions(vec![child_request, sibling_request]);
+  validate_reply(&read, &scoped).unwrap();
+  apply_reply(&mut cache, &read, &scoped);
+  for key in [&root_key, &child_key, &sibling_key] {
+    assert!(cache.pending.contains_key(key));
+    cache.claims.insert(key.clone(), "response-claim".into());
+  }
+  let response = request(
+    "child-response",
+    Command::RespondChild {
+      child_session_id: "child".into(),
+      interaction_id: "same-id".into(),
+      response: InteractionResponse::Reject,
+    },
+  );
+  validate_reply(&response, &Reply::Acknowledged).unwrap();
+  apply_reply(&mut cache, &response, &Reply::Acknowledged);
+  assert!(!cache.pending.contains_key(&child_key));
+  assert!(!cache.claims.contains_key(&child_key));
+  for key in [&root_key, &sibling_key] {
+    assert!(cache.pending.contains_key(key));
+    assert!(cache.claims.contains_key(key));
+  }
+}
+
 #[tokio::test]
 async fn shutdown_survives_caller_cancellation_and_reuses_one_completion() {
   let service = InteractionService::default();

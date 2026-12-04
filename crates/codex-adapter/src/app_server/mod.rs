@@ -1,4 +1,5 @@
 //! Codex app-server interaction through its public bidirectional RPC boundary.
+mod child_interactions;
 mod framing;
 mod human;
 mod mapping;
@@ -990,6 +991,16 @@ impl CodexAdapter {
             .collect(),
         ))
       }
+      Command::PendingChildInteractions => self.pending_child_interactions(&request.target).await,
+      Command::RespondChild {
+        child_session_id,
+        interaction_id,
+        response,
+      } => {
+        self
+          .respond_child_interaction(&request.target, child_session_id, interaction_id, response)
+          .await
+      }
       Command::Message { input, delivery } => {
         let id = session.ok_or_else(|| InteractionError::invalid("Codex messages require an explicit thread ID"))?;
         if input.model.is_some() {
@@ -1080,53 +1091,7 @@ impl CodexAdapter {
         response,
       } => {
         let id = session.ok_or_else(|| InteractionError::invalid("Codex replies require an explicit thread ID"))?;
-        let (rpc_id, value) = {
-          let mut snapshot = self.inner.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-          let pending = snapshot
-            .interactions
-            .get_mut(interaction_id)
-            .filter(|pending| !pending.responding && pending.interaction.session_id.as_deref() == Some(id))
-            .ok_or_else(|| {
-              InteractionError::new(
-                ErrorKind::StaleTarget,
-                "This Codex request is no longer pending on this thread",
-              )
-            })?;
-          let value = mapping::response(&pending.interaction, &pending.method, &pending.params, response)?;
-          let rpc_id = pending.id.clone();
-          pending.responding = true;
-          (rpc_id, value)
-        };
-        // Native server-request replies have no acknowledgement: success means
-        // the complete response was written, never that a later turn completed.
-        let result = self.inner.transport.respond(&rpc_id, value).await;
-        let retire = result.is_ok()
-          || self.inner.transport.is_closed()
-          || result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.kind == ErrorKind::Uncertain);
-        let removed = {
-          let mut snapshot = self.inner.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-          if retire {
-            snapshot.interactions.remove(interaction_id).is_some()
-          } else {
-            if let Some(pending) = snapshot.interactions.get_mut(interaction_id) {
-              pending.responding = false;
-            }
-            false
-          }
-        };
-        if removed {
-          self.inner.publish(
-            Some(id.to_owned()),
-            RuntimeEventKind::InteractionResolved {
-              interaction_id: interaction_id.clone(),
-            },
-          );
-        }
-        result?;
-        Ok(Reply::Acknowledged)
+        self.respond_to_pending(id, interaction_id, response).await
       }
     }
   }
@@ -1283,7 +1248,10 @@ impl InteractionAdapter for CodexAdapter {
   fn descriptor(&self) -> RuntimeDescriptor {
     let mut descriptor = self.inner.descriptor.clone();
     if self.native_roster_supported() {
-      descriptor.capabilities = descriptor.capabilities.with(Operation::ListSubagents);
+      descriptor.capabilities = descriptor
+        .capabilities
+        .with(Operation::ListSubagents)
+        .with(Operation::ChildInteractions);
     }
     descriptor
   }

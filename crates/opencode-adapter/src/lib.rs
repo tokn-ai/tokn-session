@@ -1,6 +1,7 @@
 //! Rust control adapter for OpenCode's native V2 server, not its historical V1 store.
 
 mod api;
+mod child_interactions;
 mod forms;
 mod live;
 mod managed;
@@ -762,13 +763,19 @@ impl OpenCodeAdapter {
         ("question", "reply", normalize::answer_body(request, answers)?)
       }
       (InteractionKind::Question, InteractionResponse::Reject) => ("question", "reject", json!({})),
-      (InteractionKind::Permission, InteractionResponse::Permission { decision }) => (
-        "permission",
-        "reply",
-        json!({"reply": match decision {
-          PermissionDecision::AllowOnce => "once", PermissionDecision::AllowAlways => "always", PermissionDecision::Deny => "reject",
-        }}),
-      ),
+      (InteractionKind::Permission, InteractionResponse::Permission { decision }) => {
+        let reply = match decision {
+          PermissionDecision::AllowOnce => "once",
+          PermissionDecision::AllowAlways => "always",
+          PermissionDecision::Deny => "reject",
+          PermissionDecision::Cancel => {
+            return Err(InteractionError::invalid(
+              "OpenCode does not offer a cancel permission decision",
+            ));
+          }
+        };
+        ("permission", "reply", json!({"reply": reply}))
+      }
       (InteractionKind::Permission, InteractionResponse::Reject) => ("permission", "reply", json!({"reply":"reject"})),
       _ => {
         return Err(InteractionError::invalid(
@@ -831,11 +838,21 @@ impl InteractionAdapter for OpenCodeAdapter {
       match request.command {
         Command::State => self.state(session).await.map(Reply::State),
         Command::PendingInteractions => self.pending(session).await.map(Reply::Interactions),
+        Command::PendingChildInteractions => self.pending_children(session).await.map(Reply::ChildInteractions),
         Command::Message { input, delivery } => self.message(session, &request.request_id, input, delivery).await,
         Command::Respond {
           interaction_id,
           response,
         } => self.respond(session, interaction_id, response).await,
+        Command::RespondChild {
+          child_session_id,
+          interaction_id,
+          response,
+        } => {
+          self
+            .respond_child(session, &child_session_id, interaction_id, response)
+            .await
+        }
         Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
           "OpenCode adapter does not support editing the last user message",
         )),
@@ -990,6 +1007,15 @@ fn capabilities(document: &Value, dialect: api::Dialect) -> Result<Capabilities,
         Capability::unavailable("Required native V2 routes are unavailable on this server")
       },
     );
+  }
+  if dialect == api::Dialect::Current
+    && capabilities.supports(Operation::PendingInteractions)
+    && capabilities.supports(Operation::Respond)
+    && ["/api/session/{sessionID}", "/api/form", "/api/permission/request"]
+      .into_iter()
+      .all(|path| route(path, "get"))
+  {
+    capabilities = capabilities.with(Operation::ChildInteractions);
   }
   Ok(capabilities)
 }

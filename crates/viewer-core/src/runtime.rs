@@ -281,8 +281,13 @@ impl ViewerRuntime {
           event = rpc_output_events.recv() => match event {
             Ok(event) => {
               if matches!(event.kind, RuntimeEventKind::InteractionRequested(_) | RuntimeEventKind::InteractionResolved { .. }) {
-                for key in rpc_output.bound_session_keys(&event) {
-                  let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":key}));
+                let keys = rpc_output.interaction_notification_keys(&event);
+                if keys.len() > 32 {
+                  let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":null}));
+                } else {
+                  for key in keys {
+                    let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":key}));
+                  }
                 }
               } else if matches!(event.kind, RuntimeEventKind::Disconnected { .. }) {
                 // Runtime cleanup may have already removed its bindings.

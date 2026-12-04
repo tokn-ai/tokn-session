@@ -12,6 +12,8 @@ use tokn_session_sdk::{
   QuestionAnswer, ResponseReceipt, Session, SessionSnapshot, Uuid,
 };
 
+#[path = "sdk_opencode/child_attention.rs"]
+mod child_attention;
 #[path = "sdk_opencode/extensions.rs"]
 mod extensions;
 
@@ -190,14 +192,14 @@ async fn check_history_discovery(
   Ok(())
 }
 
-fn configure(root: &Path, model: &ModelServer, permission: serde_json::Value) -> TestResult {
+fn fixture_config(model: &ModelServer, permission: serde_json::Value) -> serde_json::Value {
   let model_config = json!({
     "name": "SDK fixture model",
     "tool_call": true,
     "modalities": {"input": ["text"], "output": ["text"]},
     "limit": {"context": 32768, "output": 1024}
   });
-  let config = json!({
+  json!({
     "model": format!("local/{MODEL}"),
     "autoupdate": false,
     "share": "disabled",
@@ -212,7 +214,14 @@ fn configure(root: &Path, model: &ModelServer, permission: serde_json::Value) ->
       }
     },
     "permission": permission
-  });
+  })
+}
+
+fn configure(root: &Path, model: &ModelServer, permission: serde_json::Value) -> TestResult {
+  write_fixture_config(root, fixture_config(model, permission))
+}
+
+fn write_fixture_config(root: &Path, config: serde_json::Value) -> TestResult {
   std::fs::write(root.join("opencode.json"), serde_json::to_vec(&config)?)?;
   std::fs::write(root.join("models.json"), "{}")?;
   Ok(())

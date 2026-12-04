@@ -4,8 +4,8 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 const PAGE_SIZE: u32 = 16;
 const MAX_PAGES: usize = 8;
-const READ_CONCURRENCY: usize = 8;
-const ROSTER_TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const READ_CONCURRENCY: usize = 8;
+pub(super) const METADATA_QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 impl CodexAdapter {
   pub(super) fn native_roster_supported(&self) -> bool {
@@ -25,7 +25,7 @@ impl CodexAdapter {
       .filter(|id| native_thread_id(id))
       .ok_or_else(|| InteractionError::invalid("Codex subagent discovery requires a native parent thread ID"))?;
     self.check_roster_parent(target, parent)?;
-    let roster = tokio::time::timeout(ROSTER_TIMEOUT, self.read_subagent_roster(parent)).await;
+    let roster = tokio::time::timeout(METADATA_QUERY_TIMEOUT, self.read_subagent_roster(parent)).await;
     self.check_roster_parent(target, parent)?;
     roster.map_err(|_| InteractionError::unavailable("Codex did not return a complete live subagent roster in time"))?
   }
@@ -99,7 +99,7 @@ impl CodexAdapter {
     ))
   }
 
-  async fn read_roster_metadata(&self, id: &str) -> Result<wire::ThreadRosterMetadata, InteractionError> {
+  pub(super) async fn read_roster_metadata(&self, id: &str) -> Result<wire::ThreadRosterMetadata, InteractionError> {
     let value = self
       .inner
       .transport
@@ -119,7 +119,7 @@ impl CodexAdapter {
     Ok(metadata)
   }
 
-  fn check_roster_parent(&self, target: &SessionTarget, id: &str) -> Result<(), InteractionError> {
+  pub(super) fn check_roster_parent(&self, target: &SessionTarget, id: &str) -> Result<(), InteractionError> {
     self.inner.check_identity(target)?;
     if self.inner.transport.is_closed()
       || self.inner.disconnected.load(Ordering::Acquire)
@@ -170,7 +170,7 @@ fn active_child(metadata: wire::ThreadRosterMetadata, parent: &str) -> Result<Op
   }))
 }
 
-fn native_thread_id(id: &str) -> bool {
+pub(super) fn native_thread_id(id: &str) -> bool {
   uuid::Uuid::try_parse(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.hyphenated().to_string() == id)
 }
 
@@ -178,7 +178,7 @@ fn invalid_roster() -> InteractionError {
   InteractionError::unavailable("Codex returned incompatible metadata for the live subagent roster")
 }
 
-fn stale_parent() -> InteractionError {
+pub(super) fn stale_parent() -> InteractionError {
   InteractionError::new(
     ErrorKind::StaleTarget,
     "The exact Codex parent thread is no longer loaded and bound",

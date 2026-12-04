@@ -22,6 +22,16 @@ pub struct PendingInteraction {
   target: InteractionTarget,
 }
 
+impl PendingInteraction {
+  /// The exact native child that issued this callback, when observed through its parent.
+  pub fn child_session_id(&self) -> Option<&str> {
+    match &self.target {
+      InteractionTarget::Native(target) => target.child_session_id.as_deref(),
+      InteractionTarget::ManagedDialog { .. } => None,
+    }
+  }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum PendingRequest {
   Native(NativeInteraction),
@@ -40,6 +50,8 @@ struct NativeTarget {
   runtime_id: String,
   instance_id: String,
   interaction_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  child_session_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -81,8 +93,24 @@ impl Session {
         },
       )
       .await?;
-    pending.extend(native_interactions(&session_key, native)?);
+    pending.extend(native_interactions(&session_key, native, NativeScope::Session)?);
     Ok(pending)
+  }
+
+  /// Read native questions and permissions from direct children on the current live binding.
+  /// Answer a selected request through this parent using [`Session::respond`].
+  pub async fn pending_child_interactions(&self) -> Result<Vec<PendingInteraction>, Error> {
+    let session_key = self.published_session_key().await?;
+    let response: Result<SessionInteractions, InteractionError> = self
+      .client
+      .request(
+        "list_sdk_child_interactions",
+        SessionInteractionsRequest {
+          session_key: session_key.clone(),
+        },
+      )
+      .await?;
+    native_interactions(&session_key, response?, NativeScope::Children)
   }
 
   /// Answer a request explicitly. For a native interaction, retry with the
@@ -169,7 +197,12 @@ impl Session {
     request_id: Uuid,
     response: InteractionResponse,
   ) -> Result<RespondSessionInteractionRequest, Error> {
-    if self.session_key().await? != target.session_key {
+    let session_key = if target.child_session_id.is_some() {
+      self.published_session_key().await?
+    } else {
+      self.session_key().await?
+    };
+    if session_key != target.session_key {
       return Err(Error::InvalidRequest(
         "This interaction belongs to a different session.".into(),
       ));
@@ -180,6 +213,7 @@ impl Session {
       runtime_id: target.runtime_id.clone(),
       instance_id: target.instance_id.clone(),
       interaction_id: target.interaction_id.clone(),
+      child_session_id: target.child_session_id.clone(),
       response,
     })
   }
@@ -222,7 +256,16 @@ impl Session {
   }
 }
 
-fn native_interactions(session_key: &str, response: SessionInteractions) -> Result<Vec<PendingInteraction>, Error> {
+enum NativeScope {
+  Session,
+  Children,
+}
+
+fn native_interactions(
+  session_key: &str,
+  response: SessionInteractions,
+  scope: NativeScope,
+) -> Result<Vec<PendingInteraction>, Error> {
   if response.session_key != session_key {
     return Err(Error::InvalidResponse(
       "The daemon returned interactions for a different session.".into(),
@@ -236,6 +279,20 @@ fn native_interactions(session_key: &str, response: SessionInteractions) -> Resu
       "The daemon omitted the live interaction target.".into(),
     ));
   };
+  if runtime_id.is_empty()
+    || instance_id.is_empty()
+    || response.interactions.iter().any(|native| {
+      native.interaction_id.is_empty()
+        || match scope {
+          NativeScope::Session => native.child_session_id.is_some(),
+          NativeScope::Children => native.child_session_id.as_ref().is_none_or(String::is_empty),
+        }
+    })
+  {
+    return Err(Error::InvalidResponse(
+      "The daemon returned an invalid or mismatched interaction target.".into(),
+    ));
+  }
   Ok(
     response
       .interactions
@@ -246,6 +303,7 @@ fn native_interactions(session_key: &str, response: SessionInteractions) -> Resu
           runtime_id: runtime_id.clone(),
           instance_id: instance_id.clone(),
           interaction_id: native.interaction_id.clone(),
+          child_session_id: native.child_session_id.clone(),
         }),
         request: PendingRequest::Native(native),
       })
@@ -264,6 +322,7 @@ mod tests {
       instance_id: Some("instance".into()),
       interactions: vec![NativeInteraction {
         interaction_id: "ask".into(),
+        child_session_id: None,
         kind: InteractionKind::Permission,
         title: "Allow a fixture action?".into(),
         details: None,
@@ -276,12 +335,15 @@ mod tests {
 
   #[test]
   fn reply_handle_persists_the_exact_target() {
-    let pending = native_interactions("session", response()).unwrap().pop().unwrap();
+    let pending = native_interactions("session", response(), NativeScope::Session)
+      .unwrap()
+      .pop()
+      .unwrap();
     let stored = serde_json::to_value(pending).unwrap();
     let pending = serde_json::from_value::<PendingInteraction>(stored).unwrap();
     assert!(matches!(
       pending.target,
-      InteractionTarget::Native(NativeTarget { session_key, runtime_id, instance_id, interaction_id })
+      InteractionTarget::Native(NativeTarget { session_key, runtime_id, instance_id, interaction_id, child_session_id: None })
       if session_key == "session" && runtime_id == "runtime" && instance_id == "instance" && interaction_id == "ask"
     ));
   }
@@ -289,14 +351,29 @@ mod tests {
   #[test]
   fn a_pending_request_requires_the_selected_session_and_runtime_instance() {
     assert!(matches!(
-      native_interactions("different_session", response()),
+      native_interactions("different_session", response(), NativeScope::Session),
       Err(Error::InvalidResponse(_))
     ));
     let mut response = response();
     response.instance_id = None;
     assert!(matches!(
-      native_interactions("session", response),
+      native_interactions("session", response, NativeScope::Session),
       Err(Error::InvalidResponse(_))
     ));
+  }
+
+  #[test]
+  fn child_observations_preserve_owner_and_require_a_child_target() {
+    let mut response = response();
+    assert!(native_interactions("session", response.clone(), NativeScope::Children).is_err());
+    response.interactions[0].child_session_id = Some("child".into());
+    assert!(native_interactions("session", response.clone(), NativeScope::Session).is_err());
+    let pending = native_interactions("session", response, NativeScope::Children)
+      .unwrap()
+      .pop()
+      .unwrap();
+    let saved = serde_json::to_value(pending).unwrap();
+    let restored = serde_json::from_value::<PendingInteraction>(saved).unwrap();
+    assert_eq!(restored.child_session_id(), Some("child"));
   }
 }

@@ -11,6 +11,8 @@ pub struct SessionInteractionsRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInteraction {
   pub interaction_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub child_session_id: Option<String>,
   pub kind: InteractionKind,
   pub title: String,
   pub details: Option<String>,
@@ -35,5 +37,7 @@ pub struct RespondSessionInteractionRequest {
   pub runtime_id: String,
   pub instance_id: String,
   pub interaction_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub child_session_id: Option<String>,
   pub response: InteractionResponse,
 }

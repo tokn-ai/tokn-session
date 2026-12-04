@@ -227,6 +227,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
     )
     result=0
     run_case sdk_recovers_questions_permissions_and_turns_in_the_original_session || result=1
+    run_case child_attention::sdk_answers_child_questions_and_permissions_from_the_exact_parent || result=1
     run_case extensions::sdk_applies_opencode_extensions_to_a_managed_runtime || result=1
     run_case extensions::session_denials::sdk_keeps_opencode_tool_denials_on_one_session || result=1
     if [ -n "$2" ]; then
@@ -270,6 +271,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
       run_case mcp_overlay::sdk_manages_codex_profile_mcp_servers codex || result=1
       run_case subagents::sdk_manages_codex_profile_subagent_roles codex || result=1
       run_case live_subagents::sdk_reads_active_codex_children_for_the_exact_parent codex || result=1
+      run_case child_attention::sdk_addresses_codex_child_approval codex || result=1
     fi
     exit "$result"
   ' sh "$opencode_test" "$grok_test" "$codex_test" 2>&1 | tee "$evidence_dir/acceptance.log"

@@ -344,6 +344,19 @@ impl InteractionService {
       validate_id(subagent_id)?;
       validate_id(child_session_id)?;
     }
+    if let Command::RespondChild { child_session_id, .. } = &request.command {
+      validate_id(child_session_id)?;
+      if request.target.session_id.as_ref() == Some(child_session_id) {
+        return Err(InteractionError::invalid(
+          "A child request must name a different session from its parent",
+        ));
+      }
+    }
+    if matches!(request.command, Command::PendingChildInteractions) && request.target.session_id.is_none() {
+      return Err(InteractionError::invalid(
+        "Child interaction discovery requires an explicit native parent",
+      ));
+    }
     let entry = self
       .0
       .runtimes
@@ -411,10 +424,26 @@ impl InteractionService {
       let reply = entry.adapter.execute(request.clone()).await?;
       validate_reply(&request, &reply)?;
       let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-      if matches!(reply, Reply::State(_) | Reply::Interactions(_)) && cache.generation != generation {
+      if baseline_reply(&reply) && cache.generation != generation {
         return Err(InteractionError::unavailable(
           "Live state advanced during the query; refresh its baseline",
         ));
+      }
+      if let Reply::ChildInteractions(items) = &reply {
+        if cache.reattach_required {
+          return Err(InteractionError::unavailable(
+            "The runtime needs reattachment before inspecting child requests",
+          ));
+        }
+        let new_entries = items
+          .iter()
+          .filter(|item| !cache.pending.contains_key(&pending_key(item)))
+          .count();
+        if new_entries > MAX_INTERACTIONS.saturating_sub(cache.pending.len()) {
+          return Err(InteractionError::unavailable(
+            "The runtime cannot retain more child interaction requests",
+          ));
+        }
       }
       apply_reply(&mut cache, &request, &reply);
       return Ok(reply);
@@ -437,6 +466,7 @@ impl InteractionService {
           ..
         }
       );
+    let response = response_route(&request);
     {
       let mut admission = self.0.admission.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(response) = admission
@@ -463,17 +493,16 @@ impl InteractionService {
           "A message or edit is already awaiting native admission",
         ));
       }
-      if let Command::Respond { interaction_id, .. } = &request.command {
-        validate_id(interaction_id)?;
+      if let Some((key, _)) = &response {
+        validate_id(&key.1)?;
         let cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let key = (request.target.session_id.clone(), interaction_id.clone());
-        if !cache.pending.contains_key(&key) {
+        if !cache.pending.contains_key(key) {
           return Err(InteractionError::new(
             ErrorKind::StaleTarget,
             "This interaction is no longer known to be pending; refresh live requests",
           ));
         }
-        if cache.claims.contains_key(&key) {
+        if cache.claims.contains_key(key) {
           return Err(InteractionError::new(
             ErrorKind::Conflict,
             "This interaction already has an answer submission",
@@ -489,13 +518,8 @@ impl InteractionService {
           Ok(Reply::Pending),
         )
         .map_err(receipt_error)?;
-      if let Command::Respond {
-        interaction_id,
-        response,
-      } = &request.command
-      {
+      if let Some((key, response)) = response {
         let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let key = (request.target.session_id.clone(), interaction_id.clone());
         let validation = cache
           .pending
           .get(&key)
@@ -536,13 +560,13 @@ impl InteractionService {
           reply,
         ),
         Err(error) if error.kind != ErrorKind::Uncertain => {
-          if let Command::Respond { interaction_id, .. } = &request.command {
+          if let Some((key, _)) = response_route(&request) {
             entry
               .cache
               .lock()
               .unwrap_or_else(|error| error.into_inner())
               .claims
-              .remove(&(request.target.session_id.clone(), interaction_id.clone()));
+              .remove(&key);
           }
         }
         _ => {}
@@ -660,10 +684,23 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
       validate_id(&item.interaction_id).is_ok()
         && (request.target.session_id.is_none() || item.session_id == request.target.session_id)
     }),
+    (Command::PendingChildInteractions, Reply::ChildInteractions(items)) => {
+      let mut keys = HashSet::new();
+      items.len() <= MAX_INTERACTIONS
+        && items.iter().all(|item| {
+          item.session_id.as_deref().is_some_and(|child| {
+            Some(child) != request.target.session_id.as_deref()
+              && validate_id(child).is_ok()
+              && validate_id(&item.interaction_id).is_ok()
+              && keys.insert((child, item.interaction_id.as_str()))
+          })
+        })
+    }
     (Command::Message { .. }, Reply::Admission(_))
     | (
       Command::EditLastMessage { .. }
       | Command::Respond { .. }
+      | Command::RespondChild { .. }
       | Command::ReplaceMcpServers { .. }
       | Command::CancelSubagent { .. }
       | Command::CancelTurn,
@@ -757,16 +794,37 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> bool {
   true
 }
 
+fn pending_key(item: &PendingInteraction) -> InteractionKey {
+  (item.session_id.clone(), item.interaction_id.clone())
+}
+
+fn response_route(request: &InteractionRequest) -> Option<(InteractionKey, &InteractionResponse)> {
+  match &request.command {
+    Command::Respond {
+      interaction_id,
+      response,
+    } => Some(((request.target.session_id.clone(), interaction_id.clone()), response)),
+    Command::RespondChild {
+      child_session_id,
+      interaction_id,
+      response,
+    } => Some(((Some(child_session_id.clone()), interaction_id.clone()), response)),
+    _ => None,
+  }
+}
+
+fn baseline_reply(reply: &Reply) -> bool {
+  matches!(
+    reply,
+    Reply::State(_) | Reply::Interactions(_) | Reply::ChildInteractions(_)
+  )
+}
+
 fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
   if cache.reattach_required {
     return;
   }
-  if matches!(reply, Reply::State(_) | Reply::Interactions(_))
-    || matches!(
-      (&request.command, reply),
-      (Command::Respond { .. }, Reply::Acknowledged)
-    )
-  {
+  if baseline_reply(reply) {
     cache.generation = cache.generation.wrapping_add(1);
   }
   match reply {
@@ -784,10 +842,7 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
       cache.pending.retain(|(session, _), _| !in_scope(session));
       let available = MAX_INTERACTIONS.saturating_sub(cache.pending.len());
       for interaction in interactions.iter().take(available) {
-        cache.pending.insert(
-          (interaction.session_id.clone(), interaction.interaction_id.clone()),
-          interaction.clone(),
-        );
+        cache.pending.insert(pending_key(interaction), interaction.clone());
       }
       let pending_keys = cache.pending.keys().cloned().collect::<HashSet<_>>();
       cache
@@ -802,9 +857,16 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
       }
       cache.connected = true;
     }
-    Reply::Acknowledged if matches!(request.command, Command::Respond { .. }) => {
-      if let Command::Respond { interaction_id, .. } = &request.command {
-        let key = (request.target.session_id.clone(), interaction_id.clone());
+    Reply::ChildInteractions(items) => {
+      // This is an observation across several children, not an authoritative
+      // baseline for the parent or for other sessions on this runtime.
+      cache
+        .pending
+        .extend(items.iter().map(|item| (pending_key(item), item.clone())));
+    }
+    Reply::Acknowledged => {
+      if let Some((key, _)) = response_route(request) {
+        cache.generation = cache.generation.wrapping_add(1);
         cache.pending.remove(&key);
         cache.claims.remove(&key);
       }

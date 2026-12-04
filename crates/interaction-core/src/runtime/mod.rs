@@ -987,6 +987,32 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
   /// Resolve published session keys against the exact event producer. A
   /// runtime-wide event applies only to bindings on that same instance.
   pub fn bound_session_keys(&self, runtime_id: &str, instance_id: &str, native_id: Option<&str>) -> Vec<String> {
+    self.runtime_session_keys(runtime_id, instance_id, |binding| {
+      native_id.is_none_or(|id| binding.target.session_id.as_deref() == Some(id))
+    })
+  }
+
+  /// A callback's native child may not have a published binding. Wake the
+  /// same instance's possible parents and let the native provider verify scope
+  /// when the caller reads pending child interactions.
+  pub fn interaction_notification_keys(
+    &self,
+    runtime_id: &str,
+    instance_id: &str,
+    native_id: Option<&str>,
+  ) -> Vec<String> {
+    self.runtime_session_keys(runtime_id, instance_id, |binding| {
+      native_id.is_none_or(|id| binding.target.session_id.as_deref() == Some(id))
+        || binding.capabilities.supports(Operation::ChildInteractions)
+    })
+  }
+
+  fn runtime_session_keys(
+    &self,
+    runtime_id: &str,
+    instance_id: &str,
+    keep: impl Fn(&SessionBinding) -> bool,
+  ) -> Vec<String> {
     self
       .0
       .state
@@ -995,9 +1021,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .bindings
       .values()
       .filter(|binding| {
-        binding.target.runtime_id == runtime_id
-          && binding.target.instance_id == instance_id
-          && native_id.is_none_or(|id| binding.target.session_id.as_deref() == Some(id))
+        binding.target.runtime_id == runtime_id && binding.target.instance_id == instance_id && keep(binding)
       })
       .map(|binding| binding.session_key.clone())
       .collect()
@@ -1326,7 +1350,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
 fn requires_native_input_guard(command: &Command) -> bool {
   matches!(
     command,
-    Command::Message { .. } | Command::EditLastMessage { .. } | Command::Respond { .. }
+    Command::Message { .. } | Command::EditLastMessage { .. } | Command::Respond { .. } | Command::RespondChild { .. }
   )
 }
 fn profile_runtime_id(profile_id: &str, revision: u64, partition: Option<&ProviderCreationOptions>) -> String {

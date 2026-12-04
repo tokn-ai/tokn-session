@@ -615,6 +615,9 @@ impl InteractionAdapter for GrokAdapter {
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),
         )),
+        Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
+          "Grok Build does not expose child-scoped interactions",
+        )),
         Command::Respond {
           interaction_id,
           response,

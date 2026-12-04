@@ -177,6 +177,22 @@ Use `recorded_question` to check the current answer availability for that
 exact ID and `answer_recorded_question` to submit it. Keep prompts, credentials,
 question replies and serialized handles in private application state.
 
+### Requests from direct children
+
+Call `session.pending_child_interactions()` on the bound parent and use
+`pending.child_session_id()` to identify the child in the operator's view.
+Pass the observed request to the same parent's `respond` and
+`interaction_receipt` methods. The daemon verifies the native child, parent,
+callback, and runtime instance before dispatch. These calls use the existing
+runtime connection. An `InteractionsChanged` event for the parent is a signal
+to refresh its own and its children's pending requests.
+
+OpenCode Current V2 exposes native child questions and permissions. Codex
+app-server 0.163.0-alpha.11 exposes ordinary child command approvals. Its
+blocking question tool is root-only. When Codex offers `Cancel`, present it
+as declining the command and interrupting the child's turn. `Deny` declines
+the command and lets the turn continue when Codex offers that decision.
+
 ## Session extensions
 
 ### Codex MCP status

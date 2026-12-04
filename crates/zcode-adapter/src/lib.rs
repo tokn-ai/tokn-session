@@ -720,6 +720,9 @@ impl InteractionAdapter for ZCodeAdapter {
         Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
           "This adapter does not expose MCP configuration for a single session",
         )),
+        Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose native child interactions",
+        )),
         Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
           "This adapter does not expose live subagent management",
         )),

@@ -330,11 +330,11 @@ impl RpcRuntimeManager {
     self.0.runtimes.subscribe_events()
   }
 
-  pub(crate) fn bound_session_keys(&self, event: &RuntimeEvent) -> Vec<String> {
+  pub(crate) fn interaction_notification_keys(&self, event: &RuntimeEvent) -> Vec<String> {
     self
       .0
       .runtimes
-      .bound_session_keys(&event.runtime_id, &event.instance_id, event.session_id.as_deref())
+      .interaction_notification_keys(&event.runtime_id, &event.instance_id, event.session_id.as_deref())
   }
 
   pub(crate) fn record_live_output(&self, event: &RuntimeEvent) -> bool {

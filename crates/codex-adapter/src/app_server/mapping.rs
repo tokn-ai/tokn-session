@@ -220,6 +220,7 @@ fn permission_decisions(params: &Value) -> Result<Vec<PermissionDecision>, Inter
       .filter_map(|value| match value.as_str() {
         Some("accept") => Some(PermissionDecision::AllowOnce),
         Some("decline") => Some(PermissionDecision::Deny),
+        Some("cancel") => Some(PermissionDecision::Cancel),
         _ => None,
       })
       .fold(Vec::new(), |mut decisions, decision| {
@@ -290,6 +291,9 @@ pub(super) fn response(
     }
     | InteractionResponse::Reject => PermissionDecision::Deny,
     InteractionResponse::Permission {
+      decision: PermissionDecision::Cancel,
+    } => PermissionDecision::Cancel,
+    InteractionResponse::Permission {
       decision: PermissionDecision::AllowAlways,
     } => {
       return Err(InteractionError::unsupported(
@@ -307,10 +311,11 @@ pub(super) fn response(
       "This decision was not offered by the Codex approval request",
     ));
   }
-  let native = if decision == PermissionDecision::AllowOnce {
-    "accept"
-  } else {
-    "decline"
+  let native = match decision {
+    PermissionDecision::AllowOnce => "accept",
+    PermissionDecision::Deny => "decline",
+    PermissionDecision::Cancel => "cancel",
+    PermissionDecision::AllowAlways => unreachable!("persistent grants are rejected above"),
   };
   Ok(json!({"decision":native}))
 }

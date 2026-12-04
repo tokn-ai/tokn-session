@@ -357,7 +357,15 @@ impl SessionSupervisor {
       .binding(&target.session_key)
       .ok_or_else(|| DeliveryError::not_sent("The live request no longer has an RPC owner"))?;
     self
-      .respond_rpc_binding(target, &binding, request_id, interaction_id, response)
+      .respond_rpc_binding(
+        target,
+        &binding,
+        request_id,
+        Command::Respond {
+          interaction_id,
+          response,
+        },
+      )
       .await
   }
 
@@ -366,22 +374,14 @@ impl SessionSupervisor {
     target: &VerifiedSession,
     binding: &crate::rpc_runtime::RpcSessionBinding,
     request_id: String,
-    interaction_id: String,
-    response: tokn_interaction_core::InteractionResponse,
+    command: Command,
   ) -> Result<Admission, DeliveryError> {
     if self.transport(target).await.map_err(DeliveryError::not_sent)? != SessionTransport::Rpc {
       return Err(DeliveryError::not_sent("This session's control transport changed"));
     }
     match self
       .runtimes
-      .execute_binding(
-        binding,
-        request_id,
-        Command::Respond {
-          interaction_id,
-          response,
-        },
-      )
+      .execute_binding(binding, request_id, command)
       .await
       .map_err(delivery_error)?
     {

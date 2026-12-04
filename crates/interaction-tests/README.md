@@ -134,6 +134,14 @@ sibling MCP action stays available, and the ordinary session still invokes
 both allowed tools. After a cold attach on one new runtime, the fixture
 recovers both exact native IDs and verifies that their permissions still differ.
 
+The child interaction case spawns one real OpenCode child and answers its
+question and two permission requests through the exact parent. The parent's
+own interaction list stays empty, and an unrelated root on the same runtime
+cannot answer the child. An exact response receipt survives SDK reconnect.
+Only the approved local write runs, and response retries leave the original
+parent prompt and child unchanged. The parent receives an SDK interaction
+invalidation while the child's question is pending.
+
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its
 session-scoped MCP catalog against a disposable stdio tool. A fresh client
@@ -217,6 +225,10 @@ its native role and status. Releasing one child removes it from the roster
 while the other stays active. A cancellation request is rejected without
 changing the child, and inspecting a retired instance leaves Codex stopped
 without sending model input.
+
+The Codex child approval case checks the request on the native child through
+the exact parent. Cancelling the approval interrupts only the child's turn,
+leaves the requested command unexecuted, and retains a response receipt.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

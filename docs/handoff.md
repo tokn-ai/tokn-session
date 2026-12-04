@@ -328,6 +328,13 @@ SDK protocol 20 adds active Codex children to the live subagent roster. A
 bounded native loaded-thread scan projects verified direct children of the
 same bound parent and runtime. Ephemeral children and native waiting flags
 are visible. The roster advertises the provider's cancellation capability.
+SDK protocol 21 adds native child interaction reads and replies through the
+exact bound parent. OpenCode Current V2 exposes direct child questions and
+permissions. Codex app-server exposes ordinary child approvals and requires
+blocking questions to originate on the root thread. An explicit native cancel
+decision can interrupt the exact child turn. Runtime events signal that a
+possible parent should refresh and native identity is verified at both read
+and response time.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).
