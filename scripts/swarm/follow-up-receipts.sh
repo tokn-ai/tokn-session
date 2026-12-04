@@ -71,7 +71,7 @@ run_coordinator_follow_up_receipt() {
   ack="DOCKER_MANUAL_COORDINATOR_FOLLOW_UP_DONE $marker"
   pid_file="/tmp/swarm-manual-send-$request.pid"
   printf '%s' "$prompt" |
-    SWARM_FIXTURE_PROJECT_TIMEOUT=55 SWARM_FIXTURE_PROJECT_PID_FILE="$pid_file" \
+    SWARM_FIXTURE_PROJECT_TIMEOUT=130 SWARM_FIXTURE_PROJECT_PID_FILE="$pid_file" \
       project "$reviewer" coordinator send --request-id "$request" >"$prefix-lost.json" 2>"$prefix-lost.log" &
   send_pid=$!
   wait_for 'the manual coordinator input reaches the gated native turn' 60 0.25 manual_input_held "$marker"

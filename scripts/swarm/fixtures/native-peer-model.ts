@@ -274,9 +274,31 @@ function assertExactArtifact(result: unknown, id: string, accepted?: ExpectedDec
   }
 }
 
-async function holdInput(input: InputAudit) {
-  const gate = new Promise<void>((resolve) => { input.release = resolve; });
-  await Promise.race([gate, Bun.sleep(25000).then(() => { throw new Error("Fixture did not release the native model"); })]);
+function holdInput(input: InputAudit, first: string, remaining: string) {
+  const encoder = new TextEncoder();
+  let keepalive: ReturnType<typeof setInterval>;
+  let deadline: ReturnType<typeof setTimeout>;
+  function closeGate() {
+    clearInterval(keepalive);
+    clearTimeout(deadline);
+    delete input.release;
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      input.release = () => {
+        closeGate();
+        controller.enqueue(encoder.encode(remaining));
+        controller.close();
+      };
+      controller.enqueue(encoder.encode(first));
+      keepalive = setInterval(() => controller.enqueue(encoder.encode(": fixture waiting for release\n\n")), 5000);
+      deadline = setTimeout(() => {
+        closeGate();
+        controller.error(new Error("Fixture did not release the native model"));
+      }, 100_000);
+    },
+    cancel: closeGate,
+  });
 }
 
 Bun.serve({
@@ -299,7 +321,6 @@ Bun.serve({
       if (request.method === "POST" && release) {
         if (!seen?.release) return new Response(null, { status: 409 });
         seen.release();
-        delete seen.release;
         return Response.json({ released: true });
       }
       return new Response(null, { status: 405 });
@@ -352,6 +373,7 @@ Bun.serve({
     if (recipientWorker) assert(!pilot && !reviewer && !observer, "Recipient worker inherited a private coordinator context");
     const steps: Step[] = [];
     let output = "Fixture auxiliary response.";
+    let heldInput: InputAudit | undefined;
 
     const plan = /\bDOCKER_TOOL_PLAN (\d+)\b/.exec(input.trim());
     const go = /\bDOCKER_TOOL_DISPATCH ([a-f0-9-]+)\b/.exec(input.trim());
@@ -402,7 +424,7 @@ Bun.serve({
       const seen = peerImports.get(peer.request) ?? { turns: 0, prompt: query };
       peerImports.set(peer.request, seen);
       assert.equal(++seen.turns, 1, "A peer import reached the native model twice");
-      if (note[1] === "HELD") await holdInput(seen);
+      if (note[1] === "HELD") heldInput = seen;
       output = `DOCKER_PEER_IMPORTED ${peer.request}`;
     } else if (manual) {
       assert(reviewer && !pilot && !observer, "Manual follow-up missed the private reviewer coordinator");
@@ -410,7 +432,7 @@ Bun.serve({
       const seen = manualFollowUps.get(id) ?? { turns: 0, prompt: query };
       manualFollowUps.set(id, seen);
       assert.equal(++seen.turns, 1, "A manual follow-up reached the native model twice");
-      await holdInput(seen);
+      heldInput = seen;
       output = `DOCKER_MANUAL_COORDINATOR_FOLLOW_UP_DONE ${id}`;
     } else if (artifactId) {
       assert(reviewer && !pilot, "Only the reviewer should inspect the shared artifact during this fixture");
@@ -507,9 +529,11 @@ Bun.serve({
     }
     const chunk = (part: object, finish_reason: string | null = null) =>
       ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: part, finish_reason }] });
-    const stream = [chunk({role: "assistant"}), chunk(delta), chunk({}, finish),
-      {...base, object: "chat.completion.chunk", choices: [], usage}];
-    return new Response(stream.map((entry) => "data: " + JSON.stringify(entry) + "\n\n").join("") + "data: [DONE]\n\n",
+    const event = (entry: object) => "data: " + JSON.stringify(entry) + "\n\n";
+    const first = event(chunk({role: "assistant"}));
+    const remaining = [chunk(delta), chunk({}, finish), {...base, object: "chat.completion.chunk", choices: [], usage}]
+      .map(event).join("") + "data: [DONE]\n\n";
+    return new Response(heldInput ? holdInput(heldInput, first, remaining) : first + remaining,
       {headers: {"content-type": "text/event-stream", "cache-control": "no-cache"}});
   },
 });
