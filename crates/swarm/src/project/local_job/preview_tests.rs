@@ -12,6 +12,7 @@ fn args() -> DispatchArgs {
     request_id: None,
     preview: true,
     expect_target: None,
+    prepared: None,
   }
 }
 
@@ -35,7 +36,7 @@ fn preview_fingerprint_binds_the_request_profile_board_and_repository() -> Resul
   let request = Uuid::from_u128(3);
   let revision = 4;
   let repository = Some("fixture-org/fixture-repo");
-  let baseline = preview.fingerprint(&credential, revision, request, &target, repository)?;
+  let baseline = preview.fingerprint(&credential, revision, request, &target, repository, None)?;
 
   for (name, changed) in [
     (
@@ -62,7 +63,7 @@ fn preview_fingerprint_binds_the_request_profile_board_and_repository() -> Resul
   ] {
     assert_ne!(
       baseline,
-      changed.fingerprint(&credential, revision, request, &target, repository)?,
+      changed.fingerprint(&credential, revision, request, &target, repository, None)?,
       "{name}"
     );
   }
@@ -78,17 +79,17 @@ fn preview_fingerprint_binds_the_request_profile_board_and_repository() -> Resul
   ] {
     assert_ne!(
       baseline,
-      preview.fingerprint(&changed, revision, request, &target, repository)?,
+      preview.fingerprint(&changed, revision, request, &target, repository, None)?,
       "{name}"
     );
   }
   assert_ne!(
     baseline,
-    preview.fingerprint(&credential, revision + 1, request, &target, repository)?
+    preview.fingerprint(&credential, revision + 1, request, &target, repository, None)?
   );
   assert_ne!(
     baseline,
-    preview.fingerprint(&credential, revision, Uuid::from_u128(7), &target, repository)?
+    preview.fingerprint(&credential, revision, Uuid::from_u128(7), &target, repository, None)?
   );
   assert_ne!(
     baseline,
@@ -97,7 +98,8 @@ fn preview_fingerprint_binds_the_request_profile_board_and_repository() -> Resul
       revision,
       request,
       &target,
-      Some("fixture-org/another-repo")
+      Some("fixture-org/another-repo"),
+      None,
     )?
   );
 
@@ -111,7 +113,7 @@ fn preview_fingerprint_binds_the_request_profile_board_and_repository() -> Resul
   let refreshed = Credential::generate(credential.project_id, credential.member_id);
   assert_eq!(
     baseline,
-    launch.fingerprint(&refreshed, revision, request, &target, repository)?
+    launch.fingerprint(&refreshed, revision, request, &target, repository, None)?
   );
   Ok(())
 }
@@ -122,7 +124,7 @@ fn preview_fingerprint_binds_all_resolved_checkout_fields() -> Result<()> {
   let target = target();
   let credential = Credential::generate(Uuid::from_u128(1), Uuid::from_u128(2));
   let request = Uuid::from_u128(3);
-  let baseline = args.fingerprint(&credential, 4, request, &target, None)?;
+  let baseline = args.fingerprint(&credential, 4, request, &target, None, None)?;
 
   for (name, changed) in [
     (
@@ -171,10 +173,32 @@ fn preview_fingerprint_binds_all_resolved_checkout_fields() -> Result<()> {
   ] {
     assert_ne!(
       baseline,
-      args.fingerprint(&credential, 4, request, &changed, None)?,
+      args.fingerprint(&credential, 4, request, &changed, None, None)?,
       "{name}"
     );
   }
+  Ok(())
+}
+
+#[test]
+fn preview_fingerprint_pins_the_private_receipt_and_publication_revision() -> Result<()> {
+  let mut launch = args();
+  let target = target();
+  let credential = Credential::generate(Uuid::from_u128(1), Uuid::from_u128(2));
+  let request = Uuid::from_u128(3);
+  let plain = launch.fingerprint(&credential, 4, request, &target, None, None)?;
+  launch.prepared = Some(Uuid::from_u128(5));
+  let prepared = launch.fingerprint(&credential, 4, request, &target, None, Some(6))?;
+  assert_ne!(plain, prepared);
+  assert_ne!(
+    prepared,
+    launch.fingerprint(&credential, 4, request, &target, None, Some(7))?
+  );
+  launch.prepared = Some(Uuid::from_u128(8));
+  assert_ne!(
+    prepared,
+    launch.fingerprint(&credential, 4, request, &target, None, Some(6))?
+  );
   Ok(())
 }
 

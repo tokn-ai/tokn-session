@@ -216,6 +216,7 @@ mod tests {
           expected_revision: 2,
           provider: "grok".into(),
           target: target.clone(),
+          preparation_revision: None,
         },
       )
       .unwrap();

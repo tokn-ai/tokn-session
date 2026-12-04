@@ -41,6 +41,8 @@ pub(crate) struct SharedJob {
   pub(crate) owner: Uuid,
   pub(crate) provider: String,
   pub(crate) target: SharedTarget,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) preparation_revision: Option<u64>,
   pub(crate) revision: u64,
   pub(crate) observed_at: Option<u64>,
   pub(crate) observation: Option<JobObservation>,
@@ -93,6 +95,7 @@ pub(super) struct Admit {
   pub(super) expected_revision: u64,
   pub(super) provider: String,
   pub(super) target: SharedTarget,
+  pub(super) preparation_revision: Option<u64>,
 }
 
 impl SharedTarget {
@@ -175,6 +178,7 @@ impl State {
       expected_revision,
       provider,
       target,
+      preparation_revision,
     } = request;
     if let Some(existing) = self.jobs.get(&id) {
       existing.check_owner(owner)?;
@@ -184,6 +188,7 @@ impl State {
         && job.task == task
         && job.provider == provider
         && job.target == target
+        && job.preparation_revision == preparation_revision
       {
         return Ok(self.current_admission(existing));
       }
@@ -220,6 +225,7 @@ impl State {
         owner,
         provider,
         target,
+        preparation_revision,
         revision: 1,
         observed_at: None,
         observation: None,
@@ -229,6 +235,9 @@ impl State {
       brief: self.brief.clone(),
       task_closed: false,
     };
+    if let Some(revision) = preparation_revision {
+      self.link_prepared_worktree(&admission.job.task, owner, revision, &admission.job.target, id)?;
+    }
     self.jobs.insert(
       id,
       StoredJob {
@@ -324,6 +333,7 @@ mod tests {
       expected_revision,
       provider: "grok".into(),
       target: target(),
+      preparation_revision: None,
     }
   }
 
@@ -632,6 +642,7 @@ mod tests {
             expected_revision: 1,
             provider: "grok".into(),
             target: target(),
+            preparation_revision: None,
           },
         )
         .unwrap();

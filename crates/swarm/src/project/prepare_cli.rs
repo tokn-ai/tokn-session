@@ -1,15 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use uuid::Uuid;
 
-use crate::{print_json, print_line, target_text};
+use crate::{print_json, print_line, target_text, terminal_text};
 
-use super::Credential;
-use super::cli::{local_state_dir, private_path};
+use super::cli::{local_state_dir, private_path, snapshot};
+use super::local_job::assigned_task;
 use super::prepare::{self, Confirmation, Selection};
 use super::transport::Client;
+use super::{Command, Credential, PreparedWorktree, ProjectSnapshot, Reply};
 
 #[derive(Args)]
 pub(super) struct PrepareArgs {
@@ -113,4 +114,83 @@ pub(super) async fn run(
     "Remote      {}",
     receipt.remote.as_deref().unwrap_or("none")
   ))
+}
+
+pub(super) async fn share(
+  task: String,
+  request_id: Uuid,
+  client: &Client,
+  credential: &Credential,
+  state_dir: Option<&Path>,
+  json: bool,
+) -> Result<()> {
+  let state_root = private_path(&local_state_dir(state_dir)?)?;
+  let project = snapshot(client, credential).await?;
+  assigned_task(&project, credential, &task)?;
+  let receipt = prepare::verified_target(&state_root, credential, &task, request_id)?;
+  let target = receipt.shared_target();
+  let publication_id = prepare::publication_id(credential, request_id);
+  let expected_preparation_revision = project
+    .prepared_worktrees
+    .iter()
+    .find(|prepared| prepared.task == task)
+    .map(|prepared| prepared.revision);
+  let Reply::PreparedWorktree(prepared) = client
+    .command(
+      Some(credential),
+      Command::PublishPreparedWorktree {
+        task: task.clone(),
+        expected_board_revision: project.board_revision,
+        expected_preparation_revision,
+        publication_id,
+        target: target.clone(),
+      },
+    )
+    .await?
+  else {
+    bail!("Unexpected prepared worktree response from the Swarm project host");
+  };
+  ensure!(
+    prepared.task == task
+      && prepared.owner == credential.member_id
+      && prepared.publication_id == publication_id
+      && prepared.target == target,
+    "The project host returned a different prepared worktree"
+  );
+  if json {
+    print_json(&prepared)
+  } else {
+    display(&prepared, &project)
+  }
+}
+
+pub(super) fn display(prepared: &PreparedWorktree, snapshot: &ProjectSnapshot) -> Result<()> {
+  let owner = snapshot
+    .members
+    .iter()
+    .find(|member| member.id == prepared.owner)
+    .map(|member| terminal_text(&member.name))
+    .unwrap_or_else(|| prepared.owner.to_string());
+  print_line(format_args!(
+    "Prepared worktree  owner {owner}  revision {}",
+    prepared.revision
+  ))?;
+  let target = &prepared.target;
+  if let Some(repository) = &target.repository {
+    print_line(format_args!("  Repository  {}", terminal_text(repository)))?;
+  }
+  print_line(format_args!(
+    "  Branch      {}  {}  clean when verified",
+    terminal_text(target.branch.as_deref().unwrap_or("detached")),
+    terminal_text(&target.head)
+  ))?;
+  print_line(format_args!(
+    "  Base        {}  {}",
+    terminal_text(&target.base_ref),
+    terminal_text(&target.base_head)
+  ))?;
+  if let Some(job) = prepared.linked_job {
+    print_line(format_args!("  Linked job  {job}"))?;
+  }
+  Ok(())
 }

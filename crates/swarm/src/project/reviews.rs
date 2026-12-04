@@ -545,6 +545,7 @@ mod tests {
           task: "review".into(),
           expected_revision: 1,
           provider: "grok".into(),
+          preparation_revision: None,
           target: SharedTarget {
             repository: Some("example/repo".into()),
             branch: Some("feature/review".into()),

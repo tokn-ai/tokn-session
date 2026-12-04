@@ -133,6 +133,13 @@ enum ProjectCommand {
   Blocker(BlockerCommand),
   /// Preview or prepare a linked Git worktree for an assigned task.
   PrepareWorktree(PrepareArgs),
+  /// Share a verified prepared Git worktree for an assigned task.
+  SharePreparedWorktree {
+    task: String,
+    /// Request ID from this profile's finalized private preparation receipt.
+    #[arg(long)]
+    request_id: Uuid,
+  },
   /// Dispatch an assigned project task to a worker on this client.
   Dispatch(DispatchArgs),
   /// Inspect a shared job, or inspect and follow its private native activity on the worker client.
@@ -487,9 +494,12 @@ impl ProjectArgs {
       ProjectCommand::PrepareWorktree(args) => {
         return prepare_cli::run(args, &client, &credential, state_dir, json).await;
       }
+      ProjectCommand::SharePreparedWorktree { task, request_id } => {
+        return prepare_cli::share(task, request_id, &client, &credential, state_dir, json).await;
+      }
       ProjectCommand::Dispatch(args) => {
         if args.preview {
-          return args.show_preview(&client, &credential, json).await;
+          return args.show_preview(&client, &credential, state_dir, json).await;
         }
         let profile = profile
           .parent()
@@ -497,7 +507,7 @@ impl ProjectArgs {
           .context("Missing project profile directory")?;
         let state_root = local_state_dir(state_dir)?;
         let job = local_jobs()?
-          .dispatch(args, json, |id| {
+          .dispatch(args, state_dir, json, |id| {
             publisher::spawn(profile, self.port, &state_root, tokn_session, id)
           })
           .await?;
@@ -1135,7 +1145,11 @@ pub(super) fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -
     job.task,
     job.provider,
     crate::terminal_text(&location)
-  ))
+  ))?;
+  if let Some(revision) = job.preparation_revision {
+    print_line(format_args!("  Verified worktree publication {revision}"))?;
+  }
+  Ok(())
 }
 
 #[cfg(test)]
@@ -1152,6 +1166,17 @@ mod tests {
       unreachable!("the test parsed a project command");
     };
     Ok(project.command)
+  }
+
+  #[test]
+  fn sharing_a_prepared_worktree_requires_a_private_receipt_id() {
+    let request = Uuid::parse_str(REQUEST).unwrap();
+    assert!(matches!(
+      project_command(&["share-prepared-worktree", "fixture", "--request-id", REQUEST]).unwrap(),
+      ProjectCommand::SharePreparedWorktree { task, request_id }
+        if task == "fixture" && request_id == request
+    ));
+    assert!(project_command(&["share-prepared-worktree", "fixture"]).is_err());
   }
 
   #[test]

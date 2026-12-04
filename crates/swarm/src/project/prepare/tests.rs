@@ -25,6 +25,8 @@ async fn pending_git_creation_and_completed_receipt_recover_without_the_host() -
     &source,
     &["remote", "add", "origin", "https://github.com/example/fixture.git"],
   )?;
+  let fork = "https://github.com/example-fork/fixture.git";
+  git(&source, &["remote", "set-url", "--push", "origin", fork])?;
   git(
     &source,
     &[
@@ -84,22 +86,69 @@ async fn pending_git_creation_and_completed_receipt_recover_without_the_host() -
   .map_err(anyhow::Error::msg)?;
   // Interrupt after Git creates the worktree but before the receipt is saved.
   pending.target.create(request_id)?;
+  assert!(verified_target(&state, &credential, "fixture", request_id).is_err());
 
   let first = confirm(&client, &credential, &state, select(), confirm_intent()).await?;
   assert_eq!(first.task, "fixture");
   assert_eq!(first.request_id, request_id);
   assert_eq!(first.target.head, pending.target.base_head);
   assert_eq!(registration(&first.target)?, Registration::Linked);
+  let verified = verified_target(&state, &credential, "fixture", request_id)?;
+  assert_eq!(verified.target, first.target);
+  assert_eq!(verified.shared_target().repository.as_deref(), Some("example/fixture"));
+  assert!(serde_json::to_value(&first)?.get("repository").is_none());
+  let teammate = Credential::generate(credential.project_id, Uuid::new_v4());
+  assert!(verified_target(&state, &teammate, "fixture", request_id).is_err());
+  assert!(verified_target(&state, &credential, "other-task", request_id).is_err());
+  assert!(verified_target(&state, &credential, "fixture", Uuid::new_v4()).is_err());
+  let alias = publication_id(&credential, request_id);
+  assert_eq!(alias, publication_id(&credential, request_id));
+  assert_ne!(alias, request_id);
+  assert_ne!(alias, publication_id(&teammate, request_id));
+
+  let destination_arg = destination.to_str().context("Invalid fixture destination")?;
+  git(&source, &["worktree", "lock", destination_arg])?;
+  assert_eq!(
+    verified_target(&state, &credential, "fixture", request_id)?.target,
+    first.target
+  );
+  git(&source, &["worktree", "unlock", destination_arg])?;
+
+  let untracked = destination.join("unfinished.txt");
+  fs::write(&untracked, "unfinished work")?;
+  assert!(verified_target(&state, &credential, "fixture", request_id).is_err());
+  fs::remove_file(untracked)?;
+  git(
+    &source,
+    &[
+      "remote",
+      "set-url",
+      "--push",
+      "origin",
+      "https://github.com/example/elsewhere.git",
+    ],
+  )?;
+  assert!(verified_target(&state, &credential, "fixture", request_id).is_err());
+  git(&source, &["remote", "set-url", "--push", "origin", fork])?;
+  git(&source, &["update-ref", "-d", "refs/heads/dev"])?;
+  assert!(verified_target(&state, &credential, "fixture", request_id).is_err());
+  git(&source, &["update-ref", "refs/heads/dev", &first.target.base_head])?;
+  assert_eq!(
+    verified_target(&state, &credential, "fixture", request_id)?.target,
+    first.target
+  );
+
   let moved = root.join("relocated");
   git(
     &source,
     &[
       "worktree",
       "move",
-      destination.to_str().context("Invalid fixture destination")?,
+      destination_arg,
       moved.to_str().context("Invalid fixture destination")?,
     ],
   )?;
+  assert!(verified_target(&state, &credential, "fixture", request_id).is_err());
 
   let replay = confirm(&client, &credential, &state, select(), confirm_intent()).await?;
   assert_eq!(serde_json::to_value(first)?, serde_json::to_value(replay)?);

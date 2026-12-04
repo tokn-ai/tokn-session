@@ -29,11 +29,18 @@ client's Tokn daemon. The shared project provides the first brief and the
 native session stays with the client. Full managed snapshots, including
 pending dialog input, are delivered on the native event stream. Project
 assignees can preview and confirm a new linked Git worktree at a chosen local
-base commit. Preparation returns a private receipt. Launching a worker uses a
-separate dispatch preview with its private checkout and shared board revision.
-The proposed request ID and target fingerprint pin launch to that preview.
+base commit. Preparation returns a private receipt. `project
+share-prepared-worktree TASK --request-id RECEIPT` rechecks the original clean
+checkout, then shares its assignee, repository, branch and exact base in
+`project task TASK`. Readiness reflects the last verification. Replaying a
+receipt preserves its publication and cannot replace a newer one. Handoff,
+completion and membership revocation clear it. Pass `--prepared RECEIPT` to
+both the dispatch preview and confirmation to link the resulting job to that
+publication. The private checkout and receipt stay with the runner. The
+proposed dispatch request ID and target fingerprint pin launch to the preview.
 A recorded native launch can be recovered with the same request after the
-checkout or assignment changes.
+checkout or assignment changes. Readiness uses project state format 10 and
+new wire fields are opt-in for upgraded project clients.
 The detached observer shares worker, attention and checkout states across
 client and project-host reconnects. The native receipt, transcript and full
 worktree path live with the launching runner. Board edits have a separate
@@ -125,7 +132,10 @@ head. The opt-in Grok `--transport ssh` run uses a local OpenSSH fixture
 image and separate client network namespaces on an internal Docker bridge.
 With no host ports published, the reviewer sees named CI failures, loses
 the project forward, and resumes the same task watch to see the passing
-head before the local forge squashes it. Default runs share isolated
+head before the local forge squashes it. The reviewer also reads a prepared
+worktree after a project restart and traces it to an explicitly confirmed
+Grok dispatch. The fixture checks that previews, private paths and receipt
+IDs stay local. Default runs share isolated
 loopback. The runner also accepts `--provider pi` and `--provider opencode`
 for isolated direct dispatch, exact replay, owner input, follow-up, Stop,
 and teammate privacy checks. OpenCode adds the two-coordinator planning,

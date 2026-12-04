@@ -303,17 +303,26 @@ verify_watcher_recovery_lifecycle() {
   ' "$evidence_dir/recover-finished.json" >/dev/null
   watcher_count "$owner" worker 0
 
-  docker exec "$observer" sh -eu -c '
-    git init -q -b dev /tmp/swarm-revocable-worker
-    git -C /tmp/swarm-revocable-worker -c user.name=Fixture -c user.email=fixture@example.invalid \
-      -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm fixture --allow-empty
-    git -C /tmp/swarm-revocable-worker switch -q -c revocation-check
-  '
-  as_pilot add revocation-check --assignee observer --prompt 'Summarize this isolated fixture.' >/dev/null
-  revocable_job=$(as_observer dispatch revocation-check --source grok \
-    --cwd /tmp/swarm-revocable-worker --base dev | jq -er '.id')
+  if [[ $transport_mode == ssh ]]; then
+    source "$scenario_dir/prepared-worktree-readiness.sh"
+    run_prepared_worktree_readiness revocation-check
+    revocable_job=$(jq -er .id "$evidence_dir/prepared-worktree-dispatched.json")
+  else
+    docker exec "$observer" sh -eu -c '
+      git init -q -b dev /tmp/swarm-revocable-worker
+      git -C /tmp/swarm-revocable-worker -c user.name=Fixture -c user.email=fixture@example.invalid \
+        -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm fixture --allow-empty
+      git -C /tmp/swarm-revocable-worker switch -q -c revocation-check
+    '
+    as_pilot add revocation-check --assignee observer --prompt 'Summarize this isolated fixture.' >/dev/null
+    revocable_job=$(as_observer dispatch revocation-check --source grok \
+      --cwd /tmp/swarm-revocable-worker --base dev | jq -er '.id')
+  fi
   wait_for 'the observer owns a verified native worker' 120 0.25 \
     revocable_worker_ready "$revocable_job"
+  if [[ $transport_mode == ssh ]]; then
+    verify_linked_prepared_worktree revocation-check "$revocable_job"
+  fi
   SWARM_FIXTURE_PROJECT_TIMEOUT=30 as_observer job "$revocable_job" --local --watch </dev/null \
     >"$revocable_stream" 2>"$revocable_error" &
   watch_pid=$!
@@ -340,6 +349,9 @@ verify_watcher_recovery_lifecycle() {
   ' >/dev/null
   watcher_count "$observer" ci 0
   test "$(forge_json audit | jq -er .request_count)" -eq "$request_count"
+  if [[ $transport_mode == ssh ]]; then
+    verify_revoked_prepared_worktree revocation-check "$revocable_job"
+  fi
   printf '%s\n' 'Revoking the witness terminated its open private worker watch and denied another connection.'
 }
 

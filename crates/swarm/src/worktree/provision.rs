@@ -68,6 +68,22 @@ pub(crate) fn preview(
 }
 
 impl Target {
+  pub(crate) fn verify_remote(&self, worktree: &Path) -> Result<()> {
+    let Some(remote) = self.remote.as_deref() else {
+      ensure!(
+        default_remote(worktree)?.is_none(),
+        "The default Git remote changed since worktree preparation"
+      );
+      return Ok(());
+    };
+    let (repository, fingerprint) = resolve_remote(worktree, remote)?;
+    ensure!(
+      repository == self.repository && Some(fingerprint) == self.remote_fingerprint,
+      "The selected Git remote changed since worktree preparation"
+    );
+    Ok(())
+  }
+
   pub(crate) fn create(&self, request_id: Uuid) -> Result<()> {
     let reason = lock_reason(request_id)?;
     ensure!(
