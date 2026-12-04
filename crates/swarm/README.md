@@ -775,6 +775,21 @@ manual delivery. If a routed note's outcome is uncertain, Swarm looks up
 the original input receipt. Use `project reconcile-feedback` after verifying
 the native session if the daemon no longer has a conclusive receipt.
 
+To recover the queue receipt after losing a feedback response, use the request
+ID printed before Swarm sends the note. The original reviewer can read its
+delivery status from the project host, even after the PR moves or GitHub is
+unavailable.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river feedback-status "$job_id" \
+  --request-id "$feedback_request_id"
+```
+
+Repeating `feedback` with that ID, the original note, base, head, and routing
+choice returns the saved receipt. Use `--expect-epoch` with the epoch from
+`review-history` to pin a new submission to that exact review, even if a pair
+of commits returns in a later epoch.
+
 ### Publish the worker's next revision
 
 The launching teammate inspects the worker's commit and runs

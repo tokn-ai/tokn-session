@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use super::peer_cli::{self, PeerCommand};
 use super::prepare_cli::{self, PrepareArgs};
 use super::publisher;
 use super::review_history::ReviewHistoryJobs;
-use super::review_job::{Detail, Reconciled, ReviewJobs};
+use super::review_job::{Detail, FeedbackRequest, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
 use super::transport::{Client, retryable_project_read, serve};
@@ -227,6 +228,9 @@ enum ProjectCommand {
     expect_head: String,
     #[arg(long)]
     expect_base: String,
+    /// Pin the review epoch from the inspected task or review.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    expect_epoch: Option<u64>,
     #[arg(long)]
     note: String,
     #[arg(long)]
@@ -234,6 +238,13 @@ enum ProjectCommand {
     /// Let a matching owner-approved route send the note to the original worker.
     #[arg(long)]
     route_to_worker: bool,
+  },
+  /// Read the queue and delivery receipt for one exact feedback request.
+  FeedbackStatus {
+    job: Uuid,
+    /// The request ID printed when feedback submission began.
+    #[arg(long)]
+    request_id: Uuid,
   },
   /// Authorize one review note to reach the original local worker.
   #[command(subcommand)]
@@ -734,18 +745,24 @@ impl ProjectArgs {
         job,
         expect_head,
         expect_base,
+        expect_epoch,
         note,
         request_id,
         route_to_worker,
       } => {
+        let id = request_id.unwrap_or_else(Uuid::new_v4);
+        let _ = writeln!(io::stderr().lock(), "Swarm feedback request {id}");
         let feedback = reviews
           .feedback(
             job,
-            &expect_base,
-            &expect_head,
-            note,
-            request_id.unwrap_or_else(Uuid::new_v4),
-            route_to_worker,
+            FeedbackRequest {
+              id,
+              expected_epoch: expect_epoch,
+              base_sha: expect_base,
+              head_sha: expect_head,
+              note,
+              route_to_worker,
+            },
           )
           .await?;
         return if json {
@@ -756,6 +773,30 @@ impl ProjectArgs {
             feedback.id, feedback.head_sha
           ))
         };
+      }
+      ProjectCommand::FeedbackStatus { job, request_id } => {
+        let receipt = reviews.feedback_status(job, request_id).await?;
+        if json {
+          return print_json(&receipt);
+        }
+        let Some(receipt) = receipt else {
+          return print_line(format_args!("No feedback receipt found for this request."));
+        };
+        let historical = if receipt.historical { "  previous review" } else { "" };
+        let route = if receipt.route_to_worker {
+          "  worker route requested"
+        } else {
+          ""
+        };
+        return print_line(format_args!(
+          "Feedback {}  {}{historical}{route}\n  job {}  epoch {}\n  base {}\n  HEAD {}",
+          receipt.id,
+          receipt.delivery.as_str(),
+          receipt.job,
+          receipt.epoch,
+          receipt.base_sha,
+          receipt.head_sha,
+        ));
       }
       ProjectCommand::FeedbackRoute(command) => {
         let profile_dir = profile
@@ -1376,6 +1417,47 @@ mod tests {
       let missing_epoch = project_command(&["review-history", JOB, flag]).err().unwrap();
       assert_eq!(missing_epoch.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
+  }
+
+  #[test]
+  fn feedback_accepts_an_exact_epoch_and_request_without_changing_legacy_flags() {
+    let job = Uuid::parse_str(JOB).unwrap();
+    let request = Uuid::parse_str(REQUEST).unwrap();
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let note = "Fixture review feedback";
+    let legacy = [
+      "feedback",
+      JOB,
+      "--expect-base",
+      base,
+      "--expect-head",
+      head,
+      "--note",
+      note,
+    ];
+    assert!(matches!(
+      project_command(&legacy).unwrap(),
+      ProjectCommand::Feedback { job: selected, expect_base, expect_head, expect_epoch: None, note: submitted,
+        request_id: None, route_to_worker: false }
+        if selected == job && expect_base == base && expect_head == head && submitted == note
+    ));
+    let mut pinned = legacy.to_vec();
+    pinned.extend(["--expect-epoch", "3", "--request-id", REQUEST, "--route-to-worker"]);
+    assert!(matches!(
+      project_command(&pinned).unwrap(),
+      ProjectCommand::Feedback { job: selected, expect_epoch: Some(3), request_id: Some(id), route_to_worker: true, .. }
+        if selected == job && id == request
+    ));
+    assert!(project_command(&[legacy.as_slice(), &["--expect-epoch", "0"]].concat()).is_err());
+
+    assert!(matches!(
+      project_command(&["feedback-status", JOB, "--request-id", REQUEST, "--json"]).unwrap(),
+      ProjectCommand::FeedbackStatus { job: selected, request_id } if selected == job && request_id == request
+    ));
+    let missing = project_command(&["feedback-status", JOB]).err().unwrap();
+    assert_eq!(missing.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert!(project_command(&["feedback-status", JOB, "--request-id", "invalid-uuid"]).is_err());
   }
 
   #[test]
