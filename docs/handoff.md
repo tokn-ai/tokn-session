@@ -41,6 +41,12 @@ revision from shared progress. The shared review stores its PR link, CI summary
 and explicit feedback. Base or head changes leave older feedback in its own
 review epoch. Feedback, GitHub reviews and squash requests require the
 selected base and head. Teammates use their own GitHub CLI authorization.
+Fresh GitHub reviews reserve a private request before submission. Swarm uses
+the same GitHub CLI credential for account verification and submission. The
+original project member and GitHub account can inspect the saved request with
+`project review-action-status` after an interrupted response. Recovery checks
+the original submission by ID and reports whether it covers an older revision
+when the current review can be verified.
 The project host marks overdue worker reports in the task and attention views
 without changing the last observation or job revision. Confirmed worker
 unavailability also appears in attention. A new report clears the stale flag.

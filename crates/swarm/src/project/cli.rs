@@ -236,7 +236,12 @@ enum ProjectCommand {
     event: ReviewEvent,
     #[arg(long)]
     note: Option<String>,
+    /// Recover a saved submission using the original base, head, event, and note.
+    #[arg(long)]
+    request_id: Option<Uuid>,
   },
+  /// Inspect a private GitHub review receipt, or list this profile's saved reviews for the job.
+  ReviewActionStatus { job: Uuid, request_id: Option<Uuid> },
   /// Request a squash or verify the result of an earlier merge against the selected base and head.
   Merge {
     job: Uuid,
@@ -705,9 +710,17 @@ impl ProjectArgs {
         expect_base,
         event,
         note,
+        request_id,
       } => {
         let review = reviews
-          .submit(job, &expect_base, &expect_head, event, note.as_deref())
+          .submit(
+            &local_state_dir(state_dir)?,
+            job,
+            (&expect_base, &expect_head),
+            event,
+            note.as_deref(),
+            request_id,
+          )
           .await?;
         return if json {
           print_json(&review)
@@ -719,6 +732,11 @@ impl ProjectArgs {
             expect_head
           ))
         };
+      }
+      ProjectCommand::ReviewActionStatus { job, request_id } => {
+        return reviews
+          .action_status(&local_state_dir(state_dir)?, job, request_id, json)
+          .await;
       }
       ProjectCommand::Merge {
         job,
@@ -1178,6 +1196,44 @@ mod tests {
     assert!(matches!(
       project_command(&["coordinator", "send-status"]).unwrap(),
       ProjectCommand::Coordinator(CoordinatorCommand::SendStatus { request_id: None })
+    ));
+  }
+
+  #[test]
+  fn github_review_args_keep_submissions_compatible_and_recover_by_saved_id() {
+    let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let request = Uuid::parse_str(REQUEST).unwrap();
+    let mut arguments = vec![
+      "review-action",
+      JOB,
+      "--expect-base",
+      base,
+      "--expect-head",
+      head,
+      "--event",
+      "request-changes",
+      "--note",
+      "Fixture review note",
+    ];
+    assert!(matches!(
+      project_command(&arguments).unwrap(),
+      ProjectCommand::ReviewAction { expect_base, expect_head, event: ReviewEvent::RequestChanges, note: Some(note), request_id: None, .. }
+        if expect_base == base && expect_head == head && note == "Fixture review note"
+    ));
+    arguments.extend(["--request-id", REQUEST]);
+    assert!(matches!(
+      project_command(&arguments).unwrap(),
+      ProjectCommand::ReviewAction { request_id: Some(id), .. } if id == request
+    ));
+    assert!(project_command(&["review-action", JOB, "--request-id", REQUEST]).is_err());
+    assert!(matches!(
+      project_command(&["review-action-status", JOB]).unwrap(),
+      ProjectCommand::ReviewActionStatus { request_id: None, .. }
+    ));
+    assert!(matches!(
+      project_command(&["review-action-status", JOB, REQUEST]).unwrap(),
+      ProjectCommand::ReviewActionStatus { request_id: Some(id), .. } if id == request
     ));
   }
 }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::forge::{Checks, GitHub, Pull, Repository, Review, ReviewEvent};
+use crate::forge::{Checks, GitHub, Pull, Repository};
 use crate::managed::{ActionStatus, Delivery, FirstInputState, Managed, Receipt, SessionStatus};
 use crate::review::{self, ReviewLink, Snapshot};
 use crate::runs::Run;
@@ -16,6 +16,7 @@ use super::reviews::{
 use super::transport::{Client, ProjectHttpError};
 use super::{Command, Credential, JobAdmission, Reply, cli};
 
+mod action;
 mod merge;
 
 #[derive(Serialize)]
@@ -609,21 +610,6 @@ impl<'a> ReviewJobs<'a> {
       &route.remote,
     )?;
     Ok((view, daemon, receipt))
-  }
-
-  pub(super) async fn submit(
-    &self,
-    job: Uuid,
-    expected_base: &str,
-    expected_head: &str,
-    event: ReviewEvent,
-    note: Option<&str>,
-  ) -> Result<Review> {
-    let view = self.current(job).await?;
-    let evidence = selected(&view, expected_base, expected_head)?;
-    let link = forge_link(&view.link);
-    verify_selected(&link, evidence).await?;
-    GitHub::submit_review(&link.repository, link.number, expected_head, event, note).await
   }
 
   pub(super) async fn reconcile(

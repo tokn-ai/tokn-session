@@ -671,6 +671,32 @@ that review. Copy both commit IDs from `project review`.
 tokn-swarm project --profile ~/.tokn/swarm/profiles/river review "$job_id" --diff
 tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-action "$job_id" \
   --expect-base "$new_reviewed_base" --expect-head "$new_reviewed_head" --event approve
+```
+
+Swarm saves the review request on the reviewer client and prints
+`GitHub review request UUID` to stderr before submission. If the response is
+lost, list the saved requests or inspect the specific request. Use the original
+Swarm profile, state directory, and GitHub account.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-action-status "$job_id"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-action-status "$job_id" "$review_request_id"
+```
+
+The exact status command can verify the original GitHub submission by request
+ID. In JSON, `historical` is `true` for an older review revision, `false` for the
+current revision, and `null` when the current revision cannot be verified.
+An inconclusive lookup leaves the original outcome unconfirmed. You can also
+recover its `review-action` result by adding `--request-id "$review_request_id"`
+and matching the original job, base, head, event, and note. A supplied request
+ID is for recovery only. Receipts stay local to the project member and are
+tied to the GitHub account used for the request. Swarm appends an HTML comment
+with the request ID to the GitHub review body. The note and comment together
+must fit the 64 KiB review body limit.
+
+Request the merge against the exact passing revision you inspected.
+
+```sh
 tokn-swarm project --profile ~/.tokn/swarm/profiles/river merge "$job_id" \
   --expect-base "$new_reviewed_base" --expect-head "$new_reviewed_head"
 ```
@@ -683,7 +709,7 @@ actual parent. The project can still show that GitHub merged the PR. JSON
 success includes the reviewed commits, verified merge parent, and whether
 the shared review was updated.
 
-Repeat the command with the same base and head if readback was interrupted.
+Repeat `merge` with the same base and head if readback was interrupted.
 The client uses its saved GitHub request ID or the linked PR to resume
 verification. If receipt of the original request is uncertain, it checks for
 a reported merge before it can confirm the result. For a queued PR, rerun the
