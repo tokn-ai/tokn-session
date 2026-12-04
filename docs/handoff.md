@@ -72,6 +72,11 @@ review epochs, with their exact commit pairs and last recorded CI. Add
 `--epoch N --diff` to fetch the retained pair's diff through local GitHub
 authorization. This read leaves the live review untouched and requires an
 upgraded project host. Persisted history starts in state format 11.
+`--epoch N --comments` reads the linked PR's inline discussion with one
+verified GitHub CLI account. The exact live pair uses GitHub's PR diff.
+Retained pairs keep the commit comparison and label original GitHub
+coordinates as historical. The read rechecks both PR commits and project
+access before exposing private comment bodies. It leaves shared state untouched.
 Fresh GitHub reviews reserve a private request before submission. Swarm uses
 the same GitHub CLI credential for account verification and submission. The
 original project member and GitHub account can inspect the saved request with

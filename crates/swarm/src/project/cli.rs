@@ -216,6 +216,9 @@ enum ProjectCommand {
     /// Fetch the diff for the selected epoch's exact base and head.
     #[arg(long, requires = "epoch")]
     diff: bool,
+    /// Read GitHub inline discussion and the selected epoch's diff without publishing to the project.
+    #[arg(long, requires = "epoch")]
+    comments: bool,
   },
   /// Leave shared feedback on the inspected PR base and head.
   Feedback {
@@ -689,17 +692,28 @@ impl ProjectArgs {
           .await?;
         return display_review(&review, json);
       }
-      ProjectCommand::ReviewHistory { job, epoch, diff } => {
+      ProjectCommand::ReviewHistory {
+        job,
+        epoch,
+        diff,
+        comments,
+      } => {
         let history_jobs = ReviewHistoryJobs::new(&client, &credential);
         if let Some(epoch) = epoch {
-          let history = history_jobs.inspect(job, epoch, diff).await?;
+          let history = history_jobs.inspect(job, epoch, diff, comments).await?;
           if json {
             return print_json(&history);
           }
           display_review_history_link(&history.link)?;
           display_review_revision(&history.revision, history.current_epoch)?;
+          if let Some(discussion) = &history.discussion {
+            discussion.display_comparison_notice()?;
+          }
           if let Some(diff) = &history.diff {
             print_line(format_args!("{}", crate::terminal_text(diff)))?;
+          }
+          if let Some(discussion) = &history.discussion {
+            discussion.display()?;
           }
           return Ok(());
         }
@@ -1340,22 +1354,28 @@ mod tests {
   }
 
   #[test]
-  fn review_history_requires_a_selected_epoch_for_a_diff() {
+  fn review_history_requires_a_selected_epoch_for_a_diff_or_inline_comments() {
     let expected_job = Uuid::parse_str(JOB).unwrap();
     assert!(matches!(
       project_command(&["review-history", JOB]).unwrap(),
-      ProjectCommand::ReviewHistory { job, epoch: None, diff: false } if job == expected_job
+      ProjectCommand::ReviewHistory { job, epoch: None, diff: false, comments: false } if job == expected_job
     ));
     assert!(matches!(
       project_command(&["review-history", JOB, "--epoch", "3"]).unwrap(),
-      ProjectCommand::ReviewHistory { job, epoch: Some(3), diff: false } if job == expected_job
+      ProjectCommand::ReviewHistory { job, epoch: Some(3), diff: false, comments: false } if job == expected_job
     ));
     assert!(matches!(
       project_command(&["review-history", JOB, "--diff", "--epoch", "3"]).unwrap(),
-      ProjectCommand::ReviewHistory { job, epoch: Some(3), diff: true } if job == expected_job
+      ProjectCommand::ReviewHistory { job, epoch: Some(3), diff: true, comments: false } if job == expected_job
     ));
-    let missing_epoch = project_command(&["review-history", JOB, "--diff"]).err().unwrap();
-    assert_eq!(missing_epoch.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert!(matches!(
+      project_command(&["review-history", JOB, "--comments", "--epoch", "3"]).unwrap(),
+      ProjectCommand::ReviewHistory { job, epoch: Some(3), diff: false, comments: true } if job == expected_job
+    ));
+    for flag in ["--diff", "--comments"] {
+      let missing_epoch = project_command(&["review-history", JOB, flag]).err().unwrap();
+      assert_eq!(missing_epoch.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
   }
 
   #[test]

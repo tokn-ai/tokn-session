@@ -9,6 +9,8 @@ const pullRoute = `${pullsRoute}/7`;
 const pullSearch = `${pullsRoute}?state=all&head=${encodeURIComponent("fixture-owner:export-a")}&per_page=100`;
 const reviewUrl = `https://github.com/${slug}/pull/7`;
 const reviewsRoute = `${pullRoute}/reviews`;
+const reviewCommentsRoute = `${pullRoute}/comments?per_page=100`;
+const diffMedia = "application/vnd.github.diff";
 const reviewMarker = /<!-- tokn-swarm-review:([a-f0-9-]{36}) -->\s*$/;
 const reviewRelease = /^\/review-readback\/([a-f0-9-]{36})\/release$/;
 const mergeRoute = `${pullRoute}/merge-async`;
@@ -37,6 +39,8 @@ type ApiRequest = {
   input: Record<string, unknown> | null;
   paginate: boolean;
   include: boolean;
+  accept: string;
+  using_token: boolean;
 };
 
 type ApiResponse = { status: number; body: unknown; raw?: boolean; lost?: boolean };
@@ -75,6 +79,26 @@ function conclusion(head: string): "failure" | "success" {
   return git(remote, "show", `${head}:fixture.txt`) === "PASS\n" ? "success" : "failure";
 }
 
+function inlineComments(original_head: string, head: string) {
+  const advanced = original_head !== head;
+  const comment = (id: number, body: string, original_commit_id: string) => ({
+    id, body, original_commit_id, commit_id: head, path: "fixture.txt", pull_request_review_id: 22300,
+    user: users.get("pilot"), html_url: `${reviewUrl}#discussion_r${id}`,
+  });
+  const original = {
+    ...comment(22301, "SWARM_INLINE_FORGE_ONLY_ORIGINAL", original_head),
+    subject_type: "line", side: "RIGHT", line: advanced ? null : 1, original_line: 1,
+    position: advanced ? null : 1, original_position: 1,
+  };
+  const file = { ...comment(22302, "SWARM_INLINE_FORGE_ONLY_FILE", original_head), subject_type: "file" };
+  if (!advanced) return [[original], [file]];
+  const revised = {
+    ...comment(22303, "SWARM_INLINE_FORGE_ONLY_REVISED", head),
+    subject_type: "line", side: "RIGHT", line: 1, original_line: 1, position: 1, original_position: 1,
+  };
+  return [[original, file], [revised]];
+}
+
 function serve(checkout: string, merge_case: MergeCase) {
   assert.equal(realpathSync(checkout), worker);
   assert.equal(realpathSync(primary), primary);
@@ -97,6 +121,8 @@ function serve(checkout: string, merge_case: MergeCase) {
   const reviews = new Map<string, Review>();
   const heldReviews = new Set<string>();
   const lostReviewResponses: string[] = [];
+  const inline_comment_reads: { actor: string; head_sha: string; status: number }[] = [];
+  const pull_diff_reads: { actor: string; base_sha: string; head_sha: string }[] = [];
   let opened: OpenedPull | undefined;
   let lostCreateResponses = 0;
   let stalePullReadbacks = 0;
@@ -106,6 +132,7 @@ function serve(checkout: string, merge_case: MergeCase) {
   let moved_base: string | undefined;
   let pinnedCompare: PinnedCompare | undefined;
   let releasePinnedCompare: (() => void) | undefined;
+  let inline_comment_race: "armed" | "comments_read" | "revision_changed" | null = null;
 
   function describePull() {
     assert(opened);
@@ -118,7 +145,7 @@ function serve(checkout: string, merge_case: MergeCase) {
   }
 
   function verifyRequest(request: ApiRequest): ApiResponse {
-    const { actor, method, endpoint, input, paginate, include } = request;
+    const { actor, method, endpoint, input, paginate, include, accept, using_token } = request;
     const user = users.get(actor);
     assert(user, "Missing fixture actor");
     assert(["GET", "POST", "PUT"].includes(method));
@@ -160,7 +187,18 @@ function serve(checkout: string, merge_case: MergeCase) {
     const head = ref(remote, "refs/heads/export-a");
     const base = ref(remote, "refs/heads/dev");
     if (method === "GET" && endpoint === pullRoute) {
+      if (accept === diffMedia) {
+        assert(using_token && !paginate && !include, "Exact PR patch reads must use the local review credential");
+        pull_diff_reads.push({ actor, base_sha: base, head_sha: head });
+        return { status: 200, raw: true, body: git(remote, "diff", "--no-ext-diff", `${base}...${head}`, "--", "fixture.txt") };
+      }
       const pull = describePull();
+      if (inline_comment_race === "comments_read" && actor === "reviewer") {
+        // Return an actual retained commit as a short-lived PR movement during the read.
+        // The Git refs stay fixed so the next test starts from the verified revised head.
+        pull.head.sha = original.head;
+        inline_comment_race = "revision_changed";
+      }
       if (lostCreateResponses === 1 && stalePullReadbacks === 0) {
         // Keep the filtered list and bare refs exact. Only this full readback is stale.
         pull.head.sha = original.base;
@@ -170,6 +208,14 @@ function serve(checkout: string, merge_case: MergeCase) {
     }
     if (method === "GET" && endpoint === `${reviewsRoute}?per_page=100`) {
       return pages([...reviews].filter(([request]) => !heldReviews.has(request)).map(([, review]) => review));
+    }
+    if (method === "GET" && endpoint === reviewCommentsRoute) {
+      assert(using_token && paginate && !include && input === null, "Inline comment reads need the pinned review credential");
+      const status = actor === "reviewer" ? 200 : 403;
+      inline_comment_reads.push({ actor, head_sha: head, status });
+      if (status !== 200) return response({ message: "Fixture token cannot read inline comments" }, status);
+      if (inline_comment_race === "armed") inline_comment_race = "comments_read";
+      return response(inlineComments(original.head, head));
     }
     if (method === "GET" && endpoint.startsWith(gitCommitRoute)) {
       const sha = endpoint.slice(gitCommitRoute.length);
@@ -317,6 +363,7 @@ function serve(checkout: string, merge_case: MergeCase) {
           reads: requests.filter(({ method }) => method === "GET").map(({ actor, endpoint }) => ({ actor, endpoint })),
           approval, reviews: [...reviews.values()], held_reviews: [...heldReviews], lost_review_responses: lostReviewResponses,
           merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
+          inline_comment_reads, inline_comment_race, pull_diff_reads,
           merge_attempts, merge_polls, merge_admission: merge_attempts.at(-1)?.uuid ?? null,
           pinned_compare: pinnedCompare ?? null,
           writes: requests.filter(({ method }) => method !== "GET") });
@@ -334,6 +381,13 @@ function serve(checkout: string, merge_case: MergeCase) {
         releasePinnedCompare();
         releasePinnedCompare = undefined;
         return Response.json(pinnedCompare);
+      }
+      if (request.method === "POST" && path === "/inline-comments/race/arm") {
+        if (!opened || merge || inline_comment_race || ref(remote, "refs/heads/export-a") === original.head) {
+          return new Response(null, { status: 409 });
+        }
+        inline_comment_race = "armed";
+        return Response.json({ state: inline_comment_race });
       }
       const release = reviewRelease.exec(path);
       if (request.method === "POST" && release) {
@@ -386,9 +440,12 @@ async function cli(argv: string[]) {
   const include = argv.includes("--include");
   const paginate = argv.includes("--paginate") && argv.includes("--slurp");
   const input = argv.includes("--input") ? JSON.parse(await Bun.stdin.text()) : null;
+  const accept = value("-H");
+  assert(accept.startsWith("Accept: "), "Expected an explicit GitHub media type");
   const res = await fetch(`${origin}/gh`, {
     method: "POST", redirect: "error", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ actor, method, endpoint, include, paginate, input }),
+    body: JSON.stringify({ actor, method, endpoint, include, paginate, input,
+      accept: accept.slice("Accept: ".length), using_token: Boolean(token) }),
   });
   const output = await res.json() as ApiResponse & { error?: string };
   assert(res.ok, output.error ?? `Fixture forge rejected the request (${res.status})`);

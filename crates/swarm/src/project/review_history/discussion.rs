@@ -1,0 +1,313 @@
+use anyhow::{Context, Result};
+use serde::Serialize;
+
+use crate::forge::{ReviewAuth, ReviewComment, ReviewCommentSide, ReviewCommentSubject};
+use crate::project::review_job::forge_link;
+use crate::review::ensure_same_revision;
+use crate::{print_line, terminal_text};
+
+use super::{ReviewRevision, SharedReviewLink, confirm_repository_name, verify_repository};
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DiffSource {
+  PullRequest,
+  Compare,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Anchor {
+  Current,
+  Historical,
+  Unavailable,
+}
+
+#[derive(Serialize)]
+pub(in crate::project) struct Discussion {
+  observed_base_sha: String,
+  observed_head_sha: String,
+  diff_source: DiffSource,
+  comments: Vec<InlineComment>,
+}
+
+#[derive(Serialize)]
+struct InlineComment {
+  anchor: Anchor,
+  #[serde(flatten)]
+  comment: ReviewComment,
+}
+
+pub(super) struct Sample {
+  observed_base_sha: String,
+  observed_head_sha: String,
+  diff_source: DiffSource,
+  comments: Vec<ReviewComment>,
+}
+
+pub(super) async fn read(
+  link: &SharedReviewLink,
+  revision: &ReviewRevision,
+  current_epoch: u64,
+) -> Result<(String, Sample)> {
+  let evidence = &revision.evidence;
+  let auth = ReviewAuth::connect().await?;
+  let mut forge = forge_link(link);
+  forge.repository = verify_repository(link, auth.repository(&link.repository).await?)?;
+  let before = auth.pull(&forge.repository, forge.number).await?;
+  forge.verify(&before)?;
+  let diff_source = if revision.epoch == current_epoch
+    && before.base.sha == evidence.base_sha
+    && before.head.sha == evidence.head_sha
+  {
+    DiffSource::PullRequest
+  } else {
+    DiffSource::Compare
+  };
+  let read_diff = async {
+    match diff_source {
+      DiffSource::PullRequest => auth.pull_diff(&forge.repository, forge.number).await,
+      DiffSource::Compare => {
+        auth
+          .diff(&forge.repository, &evidence.base_sha, &evidence.head_sha)
+          .await
+      }
+    }
+    .context("Could not read the GitHub diff for the selected review")
+  };
+  let read_comments = async {
+    auth
+      .review_comments(&forge.repository, forge.number)
+      .await
+      .context("Could not read GitHub inline discussion for the linked pull request")
+  };
+  let (diff, comments) = tokio::try_join!(read_diff, read_comments)?;
+  let after = auth.pull(&forge.repository, forge.number).await?;
+  forge.verify(&after)?;
+  ensure_same_revision(&before, &after)?;
+  confirm_repository_name(
+    &forge.repository,
+    &verify_repository(link, auth.repository(&link.repository).await?)?,
+  )?;
+  Ok((
+    diff,
+    Sample {
+      observed_base_sha: after.base.sha,
+      observed_head_sha: after.head.sha,
+      diff_source,
+      comments,
+    },
+  ))
+}
+
+impl Sample {
+  pub(super) fn for_epoch(self, revision: &ReviewRevision, current_epoch: u64) -> Discussion {
+    let current = matches!(self.diff_source, DiffSource::PullRequest)
+      && revision.epoch == current_epoch
+      && self.observed_base_sha == revision.evidence.base_sha
+      && self.observed_head_sha == revision.evidence.head_sha;
+    Discussion {
+      observed_base_sha: self.observed_base_sha,
+      observed_head_sha: self.observed_head_sha,
+      diff_source: self.diff_source,
+      comments: self
+        .comments
+        .into_iter()
+        .map(|comment| InlineComment {
+          anchor: anchor(&comment, &revision.evidence.head_sha, current),
+          comment,
+        })
+        .collect(),
+    }
+  }
+}
+
+fn anchor(comment: &ReviewComment, selected_head: &str, current: bool) -> Anchor {
+  if !matches!(comment.subject_type, None | Some(ReviewCommentSubject::Line)) {
+    return Anchor::Unavailable;
+  }
+  let current_range = match (comment.start_line, comment.start_side, comment.line) {
+    (None, None, _) => true,
+    (Some(start), Some(side), Some(end)) => {
+      start > 0 && side_name(Some(side)).is_some() && (Some(side) != comment.side || start <= end)
+    }
+    _ => false,
+  };
+  if current
+    && comment.commit_id.as_deref() == Some(selected_head)
+    && comment.line.is_some_and(|line| line > 0)
+    && side_name(comment.side).is_some()
+    && current_range
+  {
+    Anchor::Current
+  } else if comment.original_commit_id.as_deref() == Some(selected_head)
+    && comment.original_line.is_some_and(|line| line > 0)
+  {
+    // GitHub supplies an original head and line, but no original base or side.
+    Anchor::Historical
+  } else {
+    Anchor::Unavailable
+  }
+}
+
+fn side_name(side: Option<ReviewCommentSide>) -> Option<&'static str> {
+  match side {
+    Some(ReviewCommentSide::Left) => Some("left"),
+    Some(ReviewCommentSide::Right) => Some("right"),
+    _ => None,
+  }
+}
+
+impl Discussion {
+  pub(in crate::project) fn display_comparison_notice(&self) -> Result<()> {
+    if matches!(self.diff_source, DiffSource::Compare) {
+      print_line(format_args!(
+        "GitHub currently reports base {} and HEAD {}. Showing the selected commit comparison.",
+        self.observed_base_sha, self.observed_head_sha
+      ))?;
+    }
+    Ok(())
+  }
+
+  pub(in crate::project) fn display(&self) -> Result<()> {
+    if self.comments.is_empty() {
+      return print_line(format_args!("No GitHub inline review comments"));
+    }
+    print_line(format_args!("GitHub inline review comments"))?;
+    for inline in &self.comments {
+      let comment = &inline.comment;
+      let author = comment.author_login().unwrap_or("Unknown author").escape_debug();
+      let path = comment.path.escape_debug();
+      let coordinates = match inline.anchor {
+        Anchor::Current => {
+          let end = format!(
+            "{} {}",
+            side_name(comment.side).unwrap_or_default(),
+            comment.line.unwrap_or_default()
+          );
+          let range = match (comment.start_line, side_name(comment.start_side)) {
+            (Some(start), Some(side)) => format!("{side} {start} to {end}"),
+            _ => end,
+          };
+          format!(
+            "current {range} at {}",
+            comment.commit_id.as_deref().unwrap_or_default().escape_debug()
+          )
+        }
+        Anchor::Historical => {
+          let end = comment.original_line.unwrap_or_default();
+          let range = match comment.original_start_line {
+            Some(start) if start > 0 => format!("lines {start} to {end}"),
+            _ => format!("line {end}"),
+          };
+          format!(
+            "historical GitHub {range} at {}",
+            comment.original_commit_id.as_deref().unwrap_or_default().escape_debug()
+          )
+        }
+        Anchor::Unavailable => "anchor unavailable for this diff".into(),
+      };
+      print_line(format_args!("  #{}  {author}  {path}  {coordinates}", comment.id))?;
+      for line in terminal_text(&comment.body).lines() {
+        print_line(format_args!("    {line}"))?;
+      }
+    }
+    Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use serde_json::json;
+
+  use super::*;
+  use crate::project::reviews::{CiState, ReviewEvidence};
+
+  const BASE: &str = "1111111111111111111111111111111111111111";
+  const HEAD: &str = "2222222222222222222222222222222222222222";
+  const OLD: &str = "3333333333333333333333333333333333333333";
+
+  fn line_comment() -> serde_json::Value {
+    json!({
+      "id": 1,
+      "path": "src/lib.rs",
+      "body": "Please add the missing error case.",
+      "commit_id": HEAD,
+      "original_commit_id": OLD,
+      "line": 14,
+      "original_line": 16,
+      "side": "RIGHT",
+      "start_line": 12,
+      "start_side": "LEFT",
+      "original_start_line": 15,
+      "subject_type": "line",
+    })
+  }
+
+  fn read_comment(value: serde_json::Value) -> ReviewComment {
+    serde_json::from_value(value).unwrap()
+  }
+
+  #[test]
+  fn mapped_comments_only_claim_current_lines_for_the_live_selected_pair() {
+    let comment = read_comment(line_comment());
+    assert_eq!(anchor(&comment, HEAD, true), Anchor::Current);
+    assert_eq!(anchor(&comment, HEAD, false), Anchor::Unavailable);
+    assert_eq!(anchor(&comment, OLD, false), Anchor::Historical);
+  }
+
+  #[test]
+  fn positions_and_incomplete_ranges_do_not_supply_current_lines() {
+    for (field, value) in [
+      ("line", json!(null)),
+      ("line", json!(0)),
+      ("side", json!("UNRECOGNIZED")),
+      ("start_line", json!(null)),
+      ("start_side", json!(null)),
+      ("subject_type", json!("file")),
+      ("commit_id", json!(OLD)),
+    ] {
+      let mut comment = line_comment();
+      comment["position"] = json!(28);
+      comment[field] = value;
+      assert_eq!(
+        anchor(&read_comment(comment), HEAD, true),
+        Anchor::Unavailable,
+        "{field}"
+      );
+    }
+    let mut reversed = line_comment();
+    reversed["start_side"] = json!("RIGHT");
+    reversed["start_line"] = json!(15);
+    assert_eq!(anchor(&read_comment(reversed), HEAD, true), Anchor::Unavailable);
+  }
+
+  #[test]
+  fn a_moved_base_disqualifies_current_anchors_even_when_the_head_matches() {
+    let revision = ReviewRevision {
+      epoch: 6,
+      evidence: ReviewEvidence {
+        base_sha: BASE.into(),
+        head_sha: HEAD.into(),
+        ci: CiState::Passing,
+        failure_diagnostics: None,
+        open: true,
+        draft: false,
+        merged: false,
+        merge_commit: None,
+      },
+    };
+    let discussion = Sample {
+      observed_base_sha: OLD.into(),
+      observed_head_sha: HEAD.into(),
+      diff_source: DiffSource::Compare,
+      comments: vec![read_comment(line_comment())],
+    }
+    .for_epoch(&revision, revision.epoch);
+    let json = serde_json::to_value(discussion).unwrap();
+    assert_eq!(json["diff_source"], "compare");
+    assert_eq!(json["comments"][0]["anchor"], "unavailable");
+    assert_eq!(json["comments"][0]["original_commit_id"], OLD);
+    assert_eq!(json["comments"][0]["start_side"], "LEFT");
+  }
+}

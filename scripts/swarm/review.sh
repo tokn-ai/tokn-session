@@ -4,6 +4,7 @@ run_swarm_review() (
     source "$scenario_dir/ssh-review-watch.sh"
   fi
   source "$scenario_dir/review-action-receipts.sh"
+  source "$scenario_dir/review-comments.sh"
   checkout=/fixture/workspaces/export-a
   primary=/fixture/workspaces/swarm-git
   bare_path=/fixture/workspaces/swarm-remote.git
@@ -728,6 +729,7 @@ run_swarm_review() (
       (.target_url | contains("SWARM_CI_FORGE_ONLY_STATUS_URL")))
   ' "$evidence_dir/failed-review.json" >/dev/null
   epoch=$(jq -er .shared.epoch "$evidence_dir/failed-review.json")
+  verify_initial_inline_review_comments
   record_first_review_attention sampled
   review_attention as_reviewer ci_failing "$old" failing
   comment_review="$evidence_dir/review-action-comment"
@@ -887,6 +889,7 @@ run_swarm_review() (
     done
     printf '%s\n' 'The reviewer recovered the same failing epoch and exact old diff after the SSH project restart.'
   fi
+  verify_advanced_inline_review_comments
   record_shared_ci passing-after-restart "$revised" passing
   as_reviewer timeline export-a --after "$timeline_checkpoint" >"$evidence_dir/timeline-resumed.json"
   jq -e --arg job "$job" --arg base "$base" --arg head "$revised" --argjson epoch "$epoch" \
@@ -1133,6 +1136,7 @@ run_swarm_review() (
     .id == $id and .task == "export-a" and (.body | rtrimstr("\n")) == $body
   ' >/dev/null
   verify_watcher_recovery_lifecycle
+  verify_revoked_inline_review_comments
   wait_for 'the revoked member peer route to end' 80 0.25 peer_route_revocation_seen
   forge_json audit >"$evidence_dir/forge-audit.json"
   verify_review_action_forge_audit "$evidence_dir/forge-audit.json"

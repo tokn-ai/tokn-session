@@ -142,7 +142,7 @@ impl ReviewLink {
     Ok(current)
   }
 
-  fn verify(&self, pull: &Pull) -> Result<()> {
+  pub(crate) fn verify(&self, pull: &Pull) -> Result<()> {
     ensure!(
       pull.number == self.number
         && pull
@@ -174,7 +174,7 @@ impl ReviewLink {
   }
 }
 
-fn ensure_same_revision(previous: &Pull, current: &Pull) -> Result<()> {
+pub(crate) fn ensure_same_revision(previous: &Pull, current: &Pull) -> Result<()> {
   ensure!(
     current.head.sha == previous.head.sha && current.base.sha == previous.base.sha,
     "the PR revision changed while loading review evidence; refresh the review"
