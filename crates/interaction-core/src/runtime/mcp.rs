@@ -12,6 +12,47 @@ fn stale_runtime() -> InteractionError {
 }
 
 impl<H: RuntimeHost> RuntimeCoordinator<H> {
+  /// Inspect the retained receipt for a verified native session on its exact
+  /// owning instance. The owner can survive loss of a published live binding.
+  pub fn mcp_replacement_receipt(
+    &self,
+    provider: Provider,
+    native_id: &str,
+    expected_instance_id: &str,
+    request_id: &str,
+    servers: &[McpServer],
+  ) -> Result<McpReplacementReceiptStatus, InteractionError> {
+    self.ensure_open().map_err(InteractionError::unavailable)?;
+    let target = {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      let owner = state
+        .binding_owners
+        .get(&format!("{provider:?}:{native_id}"))
+        .filter(|owner| owner.instance_id == expected_instance_id)
+        .filter(|owner| {
+          state
+            .runtimes
+            .get(&owner.runtime_id)
+            .is_some_and(|record| record.info.instance_id == owner.instance_id && record.info.provider == provider)
+        })
+        .ok_or_else(|| {
+          InteractionError::new(
+            ErrorKind::StaleTarget,
+            "The selected runtime no longer owns this session",
+          )
+        })?;
+      SessionTarget {
+        runtime_id: owner.runtime_id.clone(),
+        instance_id: owner.instance_id.clone(),
+        session_id: Some(native_id.to_owned()),
+      }
+    };
+    self
+      .0
+      .interactions
+      .mcp_replacement_receipt(&target, request_id, servers)
+  }
+
   /// Inspect the selected live runtime before or after session creation. A
   /// disconnected, replaced, or unknown instance never triggers activation.
   pub async fn runtime_mcp_status(&self, target: &RuntimeTarget) -> Result<RuntimeMcpStatus, InteractionError> {

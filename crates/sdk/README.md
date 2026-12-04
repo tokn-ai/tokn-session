@@ -206,6 +206,16 @@ process. Replacements apply to the current instance. Native and administrator
 configuration can add or take precedence over those entries. Provider
 policies determine which registered tools a session can use.
 
+To recover a live replacement after a lost response, retain the observed
+`McpServers`, request UUID, and exact server list. After reconnecting to the
+same daemon, call
+`session.mcp_replacement_receipt(&observed, request_id, &servers)`.
+`Acknowledged` records Grok's reply for that operation. `Pending` means the
+daemon is still waiting, `Uncertain` means it could not confirm the native
+outcome, and `Failed` means it recorded a failure. `Unknown` means there is no
+retained receipt. The read is scoped to the original runtime instance. Use
+`session.mcp_servers()` separately to inspect the current live catalog.
+
 Use `session.mcp_configuration()` to read the saved Grok configuration revision
 and server count. Call `session.set_mcp_configuration(&observed, servers)` to
 save the next attachment's full override. An empty list durably clears the

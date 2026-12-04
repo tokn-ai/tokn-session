@@ -65,7 +65,7 @@ pub use session_extensions::{
   CancelSessionSubagentRequest, CompareSessionGrokSubagentsRequest, CompareSessionMcpConfigurationRequest,
   ReplaceSessionMcpServersRequest, SessionAttachment, SessionGrokSubagentConfiguration,
   SessionGrokSubagentConfigurationMatch, SessionMcpCatalog, SessionMcpConfiguration, SessionMcpConfigurationMatch,
-  SessionSubagents, SetSessionGrokSubagentsRequest, SetSessionMcpConfigurationRequest,
+  SessionMcpReplacementReceipt, SessionSubagents, SetSessionGrokSubagentsRequest, SetSessionMcpConfigurationRequest,
 };
 mod session_models;
 mod trajectory_state;

@@ -123,6 +123,64 @@ async fn runtime_mcp_status_requires_the_exact_live_runtime_without_activating_a
 }
 
 #[tokio::test]
+async fn mcp_replacement_receipt_survives_binding_recovery_only_on_the_exact_instance() {
+  let (mut runtime, shared) = fixture();
+  Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::Grok;
+  let request_id = || uuid::Uuid::new_v4().to_string();
+  let binding = runtime
+    .ensure_session(
+      &request_id(),
+      "opaque-key",
+      Provider::Grok,
+      "native-id",
+      &std::env::temp_dir(),
+    )
+    .await
+    .unwrap();
+  let id = request_id();
+  let lookup = || runtime.mcp_replacement_receipt(Provider::Grok, "native-id", &binding.target.instance_id, &id, &[]);
+  assert_eq!(lookup().unwrap(), McpReplacementReceiptStatus::Unknown);
+  assert!(matches!(
+    runtime
+      .execute_binding(&binding, id.clone(), Command::ReplaceMcpServers { servers: Vec::new() })
+      .await,
+    Ok(Reply::Acknowledged),
+  ));
+
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  adapter
+    .events
+    .send(RuntimeEvent {
+      runtime_id: binding.target.runtime_id.clone(),
+      instance_id: binding.target.instance_id.clone(),
+      session_id: None,
+      sequence: 1,
+      kind: RuntimeEventKind::Disconnected {
+        reason: "Scripted disconnect".into(),
+      },
+    })
+    .unwrap();
+  wait_until(|| runtime.binding(&binding.session_key).is_none()).await;
+  assert_eq!(lookup().unwrap(), McpReplacementReceiptStatus::Acknowledged);
+  assert_eq!(
+    runtime
+      .mcp_replacement_receipt(Provider::Grok, "native-id", "different-instance", &id, &[])
+      .unwrap_err()
+      .kind,
+    ErrorKind::StaleTarget,
+  );
+  runtime
+    .close(CloseRuntimeRequest {
+      request_id: request_id(),
+      runtime_id: binding.target.runtime_id.clone(),
+      expected_instance_id: binding.target.instance_id.clone(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(lookup().unwrap_err().kind, ErrorKind::StaleTarget);
+}
+
+#[tokio::test]
 async fn runtime_mcp_status_discards_an_in_flight_reply_from_a_replaced_runtime() {
   let (mut runtime, shared) = fixture();
   Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;
@@ -735,6 +793,7 @@ impl FakeHost {
           .with(Operation::State)
           .with(Operation::PendingInteractions)
           .with(Operation::CancelTurn)
+          .with(Operation::ReplaceMcpServers)
           .with(Operation::Message),
       },
       events: broadcast::channel(8).0,

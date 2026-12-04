@@ -19,9 +19,9 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, Error, InputDeliveryStatus, InputReceipt, InteractionKind, InteractionResponse, ManagedSessionStatus,
-  McpServer, McpServerState, McpServers, McpTransport, Message, PendingRequest, PermissionDecision, Provider,
-  ResponseReceipt, Session, Uuid,
+  Client, Error, ErrorKind, InputDeliveryStatus, InputReceipt, InteractionKind, InteractionResponse,
+  ManagedSessionStatus, McpReplacementReceiptStatus, McpServer, McpServerState, McpServers, McpTransport, Message,
+  PendingRequest, PermissionDecision, Provider, ResponseReceipt, Session, Uuid,
 };
 
 const SERVER: &str = "sdk_fixture";
@@ -153,18 +153,74 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   let native = native_id(&session).await?;
   let initial = wait_for_catalog(&session, Some(ORIGINAL)).await?;
   let original_instance = wait_for_idle_instance(&session).await?;
-  let request_id = Uuid::new_v4();
+  let replace_id = Uuid::new_v4();
   session
-    .replace_mcp_servers(&initial, request_id, candidate_a.clone())
+    .replace_mcp_servers(&initial, replace_id, candidate_a.clone())
     .await?;
   session
-    .replace_mcp_servers(&initial, request_id, candidate_a.clone())
+    .replace_mcp_servers(&initial, replace_id, candidate_a.clone())
     .await?;
   let replaced = wait_for_catalog(&session, Some(REPLACEMENT)).await?;
-  session
-    .replace_mcp_servers(&replaced, Uuid::new_v4(), Vec::new())
-    .await?;
-  wait_for_catalog(&session, None).await?;
+  let clear_id = Uuid::new_v4();
+  session.replace_mcp_servers(&replaced, clear_id, Vec::new()).await?;
+  let cleared_live = wait_for_catalog(&session, None).await?;
+  let before_receipts = model.requests().len();
+  let replace_observation = serde_json::to_vec(&initial)?;
+  let clear_observation = serde_json::to_vec(&replaced)?;
+  drop(session);
+  drop(client);
+
+  let client = Client::connect()
+    .await?
+    .ok_or("The SDK daemon stopped during client reconnect")?;
+  let session = client.session_by_key(key.clone());
+  let initial: McpServers = serde_json::from_slice(&replace_observation)?;
+  let replaced: McpServers = serde_json::from_slice(&clear_observation)?;
+  let unknown_id = Uuid::new_v4();
+  for (observed, request_id, payload, status) in [
+    (
+      &initial,
+      replace_id,
+      candidate_a.as_slice(),
+      McpReplacementReceiptStatus::Acknowledged,
+    ),
+    (&replaced, clear_id, &[][..], McpReplacementReceiptStatus::Acknowledged),
+    (
+      &initial,
+      unknown_id,
+      candidate_a.as_slice(),
+      McpReplacementReceiptStatus::Unknown,
+    ),
+    (
+      &initial,
+      unknown_id,
+      candidate_b.as_slice(),
+      McpReplacementReceiptStatus::Unknown,
+    ),
+  ] {
+    let receipt = session.mcp_replacement_receipt(observed, request_id, payload).await?;
+    assert_eq!(
+      serde_json::to_value(&receipt)?,
+      json!({
+        "session_key": key,
+        "instance_id": original_instance,
+        "request_id": request_id,
+        "status": status,
+      })
+    );
+  }
+  assert!(matches!(
+    session.mcp_replacement_receipt(&initial, replace_id, &candidate_b).await,
+    Err(Error::Interaction(error)) if error.kind == ErrorKind::Conflict
+  ));
+  assert_eq!(session.mcp_servers().await?.catalog, cleared_live.catalog);
+  assert_eq!(wait_for_idle_instance(&session).await?, original_instance);
+  assert_saved_mcp_compare(&session, &key, 0, &original_servers, true).await?;
+  assert_eq!(
+    model.requests().len(),
+    before_receipts,
+    "Reading live MCP receipts sent a prompt"
+  );
   assert_eq!(std::fs::read_to_string(grok_home.join("config.toml"))?, config);
   assert_eq!(
     foreground_requests(&model).len(),
@@ -193,6 +249,10 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   assert_eq!(attached.session_key, key);
   assert_ne!(attached.instance_id, original_instance);
   assert_eq!(session.attach().await?, attached);
+  assert!(matches!(
+    session.mcp_replacement_receipt(&initial, replace_id, &candidate_a).await,
+    Err(Error::Interaction(error)) if error.kind == ErrorKind::StaleTarget
+  ));
   let restored = wait_for_catalog(&session, Some(ORIGINAL)).await?;
   session
     .replace_mcp_servers(&restored, Uuid::new_v4(), candidate_a.clone())

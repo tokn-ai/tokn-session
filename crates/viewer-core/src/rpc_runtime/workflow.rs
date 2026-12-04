@@ -52,6 +52,21 @@ impl RpcRuntimeManager {
     self.0.runtimes.binding_snapshot(key)
   }
 
+  /// The viewer has already verified that this native ID belongs to the
+  /// requested Grok history. Use the identified owner even after a disconnect.
+  pub(crate) fn mcp_replacement_receipt(
+    &self,
+    native_id: &str,
+    expected_instance_id: &str,
+    request_id: &str,
+    servers: &[McpServer],
+  ) -> Result<McpReplacementReceiptStatus, InteractionError> {
+    self
+      .0
+      .runtimes
+      .mcp_replacement_receipt(Provider::Grok, native_id, expected_instance_id, request_id, servers)
+  }
+
   pub(crate) async fn release_binding(&self, key: &str) -> Result<(), String> {
     self.0.runtimes.release_binding(key).await
   }

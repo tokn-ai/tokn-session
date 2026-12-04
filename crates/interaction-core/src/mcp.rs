@@ -7,6 +7,20 @@ use std::{
   path::{Path, PathBuf},
 };
 
+/// The daemon's retained outcome for one exact live MCP replacement request.
+/// Acknowledgment records the provider's reply. Later configuration and tool
+/// readiness are independent of that reply.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpReplacementReceiptStatus {
+  Pending,
+  Acknowledged,
+  Uncertain,
+  Failed,
+  /// There is no matching retained admission in this process.
+  Unknown,
+}
+
 /// One server supplied by the caller. An existing native configuration with
 /// this name is subject to the provider's precedence and permissions.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -298,6 +298,10 @@ SDK protocol 14 compares one exact saved Grok MCP override after an interrupted
 write. It checks the ordered configuration and reports the verified session
 key, revision, and match. A saved clear is distinct from an unset override.
 The comparison uses already published history and does not attach a runtime.
+SDK protocol 15 reads the retained outcome of a live Grok MCP replacement on
+its exact native session and runtime instance. Use the original request UUID
+and server list. The read can observe an in-flight operation and never
+resubmits it. Acknowledgment records Grok's reply for that operation.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

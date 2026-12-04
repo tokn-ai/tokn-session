@@ -5,7 +5,9 @@ use crate::session_supervisor::{SessionControlRequest, SessionTransport, Verifie
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokn_grok_protocol::subagents::{GrokSubagent, SESSION_SUBAGENT_PLUGIN_NAME};
-use tokn_interaction_core::{Command, ErrorKind, InteractionError, McpServer, McpServerCatalog, Reply, Subagent};
+use tokn_interaction_core::{
+  Command, ErrorKind, InteractionError, McpReplacementReceiptStatus, McpServer, McpServerCatalog, Reply, Subagent,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -99,6 +101,14 @@ pub struct ReplaceSessionMcpServersRequest {
   pub instance_id: String,
   pub request_id: Uuid,
   pub servers: Vec<McpServer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionMcpReplacementReceipt {
+  pub session_key: String,
+  pub instance_id: String,
+  pub request_id: Uuid,
+  pub status: McpReplacementReceiptStatus,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -353,6 +363,52 @@ impl ViewerService {
         "The provider did not confirm the MCP server change",
       )),
     }
+  }
+
+  /// Read an exact live replacement receipt without waiting for its mutation
+  /// gate or contacting the provider.
+  pub async fn get_session_mcp_replacement_receipt(
+    &self,
+    request: ReplaceSessionMcpServersRequest,
+  ) -> Result<SessionMcpReplacementReceipt, InteractionError> {
+    if request.request_id.is_nil() {
+      return Err(InteractionError::invalid("Use a nonzero request ID"));
+    }
+    let locator = decode_session_key(&request.session_key).map_err(InteractionError::invalid)?;
+    if locator.provider != ViewerProvider::Grok {
+      return Err(InteractionError::unsupported(
+        "Live MCP replacement receipts are available for Grok sessions",
+      ));
+    }
+
+    let service = self.clone();
+    let key = request.session_key.clone();
+    let native_id = tokio::task::spawn_blocking(move || {
+      let invalid_history = |_| InteractionError::unavailable("Could not verify the Grok session history");
+      let target = service.verified_control_target(&key).map_err(invalid_history)?;
+      if target.session_key != key {
+        return Err(InteractionError::invalid(
+          "Use the exact session key reported by the daemon",
+        ));
+      }
+      exact_grok_history(&target).map_err(invalid_history)?;
+      Ok(target.input.session_id)
+    })
+    .await
+    .map_err(|_| InteractionError::unavailable("Could not verify the Grok session history"))??;
+
+    let status = self.sessions.runtimes.mcp_replacement_receipt(
+      &native_id,
+      &request.instance_id,
+      &request.request_id.to_string(),
+      &request.servers,
+    )?;
+    Ok(SessionMcpReplacementReceipt {
+      session_key: request.session_key,
+      instance_id: request.instance_id,
+      request_id: request.request_id,
+      status,
+    })
   }
 
   pub async fn list_session_subagents(

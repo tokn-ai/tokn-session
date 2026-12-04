@@ -9,6 +9,7 @@ struct FakeAdapter {
   closed: AtomicUsize,
   waiting: Mutex<Option<oneshot::Receiver<()>>>,
   started: Notify,
+  mcp_error: Mutex<Option<InteractionError>>,
   query_waiting: Mutex<Option<oneshot::Receiver<()>>>,
   close_waiting: Mutex<Option<oneshot::Receiver<()>>>,
   close_started: Notify,
@@ -35,6 +36,7 @@ impl FakeAdapter {
       closed: AtomicUsize::new(0),
       waiting: Mutex::new(None),
       started: Notify::new(),
+      mcp_error: Mutex::new(None),
       query_waiting: Mutex::new(None),
       close_waiting: Mutex::new(None),
       close_started: Notify::new(),
@@ -101,6 +103,19 @@ impl InteractionAdapter for FakeAdapter {
           }
           Ok(Reply::Interactions(vec![question("first"), question("second")]))
         }
+        Command::ReplaceMcpServers { .. } => {
+          let wait = self.waiting.lock().unwrap().take();
+          self.started.notify_one();
+          if let Some(wait) = wait {
+            let _ = wait.await;
+          }
+          self
+            .mcp_error
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Ok(Reply::Acknowledged), Err)
+        }
         _ => Ok(Reply::Acknowledged),
       }
     })
@@ -149,6 +164,130 @@ fn question(id: &str) -> PendingInteraction {
     }],
     native: serde_json::Value::Null,
   }
+}
+
+fn mcp_adapter() -> Arc<FakeAdapter> {
+  let mut adapter = FakeAdapter::new();
+  let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+  descriptor.provider = Provider::Grok;
+  descriptor.capabilities = descriptor.capabilities.clone().with(Operation::ReplaceMcpServers);
+  adapter
+}
+
+#[tokio::test]
+async fn mcp_replacement_receipt_covers_pending_and_acknowledged_without_dispatch() {
+  use McpReplacementReceiptStatus::{Acknowledged, Pending, Unknown};
+
+  let service = InteractionService::default();
+  let adapter = mcp_adapter();
+  service.register(adapter.clone()).unwrap();
+  let server = McpServer {
+    name: "reference".into(),
+    transport: McpTransport::Http {
+      url: "http://localhost/fixture".into(),
+      headers: [("authorization".into(), "Bearer fixture-first".into())].into(),
+    },
+  };
+  let original = request(
+    "replace",
+    Command::ReplaceMcpServers {
+      servers: vec![server.clone()],
+    },
+  );
+  let read = || service.mcp_replacement_receipt(&original.target, &original.request_id, std::slice::from_ref(&server));
+  assert_eq!(read().unwrap(), Unknown);
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
+
+  let (release, wait) = oneshot::channel();
+  *adapter.waiting.lock().unwrap() = Some(wait);
+  let replace = tokio::spawn({
+    let service = service.clone();
+    let original = original.clone();
+    async move { service.execute(original).await }
+  });
+  adapter.started.notified().await;
+  assert_eq!(read().unwrap(), Pending);
+  let mut alternate = server.clone();
+  let McpTransport::Http { headers, .. } = &mut alternate.transport else {
+    panic!("expected an HTTP server");
+  };
+  headers.insert("authorization".into(), "Bearer fixture-alternate".into());
+  assert_eq!(
+    service
+      .mcp_replacement_receipt(&original.target, &original.request_id, &[alternate])
+      .unwrap_err()
+      .kind,
+    ErrorKind::Conflict,
+  );
+  let mut different_target = original.target.clone();
+  different_target.instance_id = "other-instance".into();
+  assert_eq!(
+    service
+      .mcp_replacement_receipt(&different_target, &original.request_id, std::slice::from_ref(&server))
+      .unwrap_err()
+      .kind,
+    ErrorKind::Conflict,
+  );
+  release.send(()).unwrap();
+  assert!(matches!(replace.await.unwrap(), Ok(Reply::Acknowledged)));
+  assert_eq!(read().unwrap(), Acknowledged);
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn mcp_replacement_receipt_distinguishes_uncertain_failed_and_evicted_outcomes() {
+  use McpReplacementReceiptStatus::{Acknowledged, Failed, Uncertain, Unknown};
+
+  let service = InteractionService::default();
+  service.0.admission.lock().unwrap().receipts = ReceiptLedger::new(2);
+  let adapter = mcp_adapter();
+  service.register(adapter.clone()).unwrap();
+  let target = request("fixture", Command::State).target;
+  let read = |id| service.mcp_replacement_receipt(&target, id, &[]);
+
+  *adapter.mcp_error.lock().unwrap() = Some(InteractionError::uncertain("Private native error"));
+  assert_eq!(
+    service
+      .execute(request("uncertain", Command::ReplaceMcpServers { servers: Vec::new() }))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Uncertain,
+  );
+  assert_eq!(read("uncertain").unwrap(), Uncertain);
+
+  *adapter.mcp_error.lock().unwrap() = Some(InteractionError::invalid("Private native diagnostic"));
+  assert_eq!(
+    service
+      .execute(request("failed", Command::ReplaceMcpServers { servers: Vec::new() }))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::InvalidRequest,
+  );
+  assert_eq!(read("failed").unwrap(), Failed);
+
+  *adapter.mcp_error.lock().unwrap() = None;
+  assert!(matches!(
+    service
+      .execute(request(
+        "acknowledged",
+        Command::ReplaceMcpServers { servers: Vec::new() }
+      ))
+      .await,
+    Ok(Reply::Acknowledged),
+  ));
+  assert_eq!(read("acknowledged").unwrap(), Acknowledged);
+  assert_eq!(read("failed").unwrap(), Unknown);
+  assert_eq!(read("uncertain").unwrap(), Uncertain);
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);
+
+  assert!(matches!(
+    service.execute(request("stop", Command::CancelTurn)).await,
+    Ok(Reply::Acknowledged)
+  ));
+  assert_eq!(read("stop").unwrap_err().kind, ErrorKind::Conflict);
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

@@ -284,6 +284,47 @@ impl InteractionService {
     .unwrap_or_else(|_| Err(InteractionError::uncertain("Runtime detach was interrupted")))
   }
 
+  /// Read a previously admitted MCP replacement without contacting the runtime
+  /// or reserving a request ID. No provider details leave the receipt ledger.
+  pub fn mcp_replacement_receipt(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    servers: &[McpServer],
+  ) -> Result<McpReplacementReceiptStatus, InteractionError> {
+    validate_id(request_id)?;
+    validate_id(&target.runtime_id)?;
+    validate_id(&target.instance_id)?;
+    let native_id = target
+      .session_id
+      .as_deref()
+      .ok_or_else(|| InteractionError::invalid("MCP replacement receipts require an explicit native session ID"))?;
+    validate_id(native_id)?;
+    validate_mcp_servers(servers)?;
+    let (scope, fingerprint) = mutation_receipt_identity(
+      target,
+      &Command::ReplaceMcpServers {
+        servers: servers.to_vec(),
+      },
+    )?;
+    let outcome = self
+      .0
+      .admission
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .receipts
+      .lookup(request_id, &scope, &fingerprint)
+      .map_err(receipt_error)?;
+    Ok(match outcome {
+      None => McpReplacementReceiptStatus::Unknown,
+      Some(Ok(Reply::Pending)) => McpReplacementReceiptStatus::Pending,
+      Some(Ok(Reply::Acknowledged)) => McpReplacementReceiptStatus::Acknowledged,
+      Some(Err(error)) if error.kind == ErrorKind::Uncertain => McpReplacementReceiptStatus::Uncertain,
+      Some(Err(_)) => McpReplacementReceiptStatus::Failed,
+      Some(Ok(_)) => McpReplacementReceiptStatus::Uncertain,
+    })
+  }
+
   pub async fn execute(&self, request: InteractionRequest) -> Outcome {
     validate_id(&request.request_id)?;
     validate_id(&request.target.runtime_id)?;
@@ -313,12 +354,8 @@ impl InteractionService {
     if entry.descriptor.instance_id != request.target.instance_id {
       return Err(stale());
     }
-    if request.command.is_mutation() {
-      let scope =
-        serde_json::to_string(&request.target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
-      let fingerprint: [u8; 32] =
-        Sha256::digest(serde_json::to_vec(&request.command).map_err(|_| InteractionError::invalid("Invalid command"))?)
-          .into();
+    let mutation_identity = if request.command.is_mutation() {
+      let (scope, fingerprint) = mutation_receipt_identity(&request.target, &request.command)?;
       if let Some(response) = self
         .0
         .admission
@@ -330,7 +367,10 @@ impl InteractionService {
       {
         return response;
       }
-    }
+      Some((scope, fingerprint))
+    } else {
+      None
+    };
     if self.0.stopping.load(Ordering::Acquire) || entry.closing.load(Ordering::Acquire) {
       return Err(InteractionError::unavailable("Runtime is closing"));
     }
@@ -365,7 +405,7 @@ impl InteractionService {
     {
       validate_edit_last_message(text, expected_message_id)?;
     }
-    if !request.command.is_mutation() {
+    let Some((scope, fingerprint)) = mutation_identity else {
       let generation = entry.cache.lock().unwrap_or_else(|error| error.into_inner()).generation;
       let reply = entry.adapter.execute(request.clone()).await?;
       validate_reply(&request, &reply)?;
@@ -377,17 +417,12 @@ impl InteractionService {
       }
       apply_reply(&mut cache, &request, &reply);
       return Ok(reply);
-    }
+    };
     if request.target.session_id.is_none() {
       return Err(InteractionError::invalid(
         "Mutations require an explicit native session ID",
       ));
     }
-    let scope =
-      serde_json::to_string(&request.target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
-    let fingerprint: [u8; 32] =
-      Sha256::digest(serde_json::to_vec(&request.command).map_err(|_| InteractionError::invalid("Invalid command"))?)
-        .into();
     let message = matches!(
       request.command,
       Command::Message { .. } | Command::EditLastMessage { .. }
@@ -846,6 +881,14 @@ fn validate_id(id: &str) -> Result<(), InteractionError> {
 }
 fn stale() -> InteractionError {
   InteractionError::new(ErrorKind::StaleTarget, "Runtime instance changed; refresh its binding")
+}
+fn mutation_receipt_identity(
+  target: &SessionTarget,
+  command: &Command,
+) -> Result<(String, [u8; 32]), InteractionError> {
+  let scope = serde_json::to_string(target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
+  let encoded = serde_json::to_vec(command).map_err(|_| InteractionError::invalid("Invalid command"))?;
+  Ok((scope, Sha256::digest(encoded).into()))
 }
 fn receipt_error(error: ReceiptError) -> InteractionError {
   match error {

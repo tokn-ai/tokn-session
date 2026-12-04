@@ -1,4 +1,5 @@
 use super::*;
+use serde::Deserialize;
 use tokn_viewer_core::{
   service::{
     CompareSessionMcpConfigurationRequest, ReplaceSessionMcpServersRequest, SessionMcpCatalog,
@@ -8,12 +9,17 @@ use tokn_viewer_core::{
 };
 
 pub use tokn_interaction_core::{
-  McpServer, McpServerCatalog, McpServerState, McpServerStatus, McpToolStatus, McpTransport,
+  McpReplacementReceiptStatus, McpServer, McpServerCatalog, McpServerState, McpServerStatus, McpToolStatus,
+  McpTransport,
 };
-pub use tokn_viewer_core::service::{SessionAttachment, SessionMcpConfiguration, SessionMcpConfigurationMatch};
+pub use tokn_viewer_core::service::{
+  SessionAttachment, SessionMcpConfiguration, SessionMcpConfigurationMatch, SessionMcpReplacementReceipt,
+};
 
 /// Observed server state from one native session and runtime instance.
-#[derive(Clone, Debug)]
+/// Retain this value if the application needs to recover a live replacement.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpServers {
   pub catalog: McpServerCatalog,
   session_key: String,
@@ -171,6 +177,46 @@ impl Session {
       )
       .await?;
     Ok(result?)
+  }
+
+  /// Read the retained outcome of an exact live replacement on the observed
+  /// instance. The daemon checks the original UUID and complete server list
+  /// without contacting the agent or reapplying the operation.
+  pub async fn mcp_replacement_receipt(
+    &self,
+    expected: &McpServers,
+    request_id: Uuid,
+    servers: &[McpServer],
+  ) -> Result<SessionMcpReplacementReceipt, Error> {
+    tokn_interaction_core::validate_mcp_servers(servers)?;
+    let session_key = self.published_session_key().await?;
+    if session_key != expected.session_key {
+      return Err(Error::InvalidRequest(
+        "This MCP catalog belongs to a different session.".into(),
+      ));
+    }
+    let result: Result<SessionMcpReplacementReceipt, InteractionError> = self
+      .client
+      .request(
+        "get_session_mcp_replacement_receipt",
+        ReplaceSessionMcpServersRequest {
+          session_key,
+          instance_id: expected.instance_id.clone(),
+          request_id,
+          servers: servers.to_vec(),
+        },
+      )
+      .await?;
+    let receipt = result?;
+    if receipt.session_key != expected.session_key
+      || receipt.instance_id != expected.instance_id
+      || receipt.request_id != request_id
+    {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a receipt for a different MCP replacement.".into(),
+      ));
+    }
+    Ok(receipt)
   }
 }
 
