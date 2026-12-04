@@ -501,6 +501,13 @@ impl ReviewEvidence {
 }
 
 impl StoredReview {
+  pub(super) fn observed_revision(&self) -> Option<(&SharedReviewLink, u64, &ReviewEvidence)> {
+    self
+      .evidence
+      .as_ref()
+      .map(|evidence| (&self.link, self.epoch, evidence))
+  }
+
   pub(super) fn summary(&self, job: Uuid) -> ReviewSummary {
     let pending_feedback = self
       .feedback

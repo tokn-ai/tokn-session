@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::forge::{GitHub, Repository, ReviewAuth};
 
+use super::peer_exchange::PinnedPeerReview;
 use super::reviews::{ReportedReviewDecision, ReviewHistory, ReviewRevision, SharedReviewLink};
 use super::transport::Client;
 use super::{Command, Credential, Reply};
@@ -67,7 +68,7 @@ impl<'a> ReviewHistoryJobs<'a> {
 
   pub(super) async fn inspect(&self, job: Uuid, epoch: u64, diff: bool, comments: bool) -> Result<HistoricalReview> {
     self
-      .inspect_selected(job, epoch, None, diff, comments.then(ReviewAuth::connect))
+      .inspect_selected(job, epoch, None, None, diff, comments.then(ReviewAuth::connect))
       .await
   }
 
@@ -78,7 +79,22 @@ impl<'a> ReviewHistoryJobs<'a> {
     pair: (&str, &str),
     auth: impl Future<Output = Result<ReviewAuth>>,
   ) -> Result<HistoricalReview> {
-    self.inspect_selected(job, epoch, Some(pair), true, Some(auth)).await
+    self
+      .inspect_selected(job, epoch, Some(pair), None, true, Some(auth))
+      .await
+  }
+
+  pub(super) async fn inspect_handoff(&self, pin: &PinnedPeerReview) -> Result<HistoricalReview> {
+    self
+      .inspect_selected(
+        pin.job,
+        pin.epoch,
+        Some((&pin.base_sha, &pin.head_sha)),
+        Some(&pin.link),
+        true,
+        Some(ReviewAuth::connect()),
+      )
+      .await
   }
 
   async fn inspect_selected(
@@ -86,10 +102,15 @@ impl<'a> ReviewHistoryJobs<'a> {
     job: Uuid,
     epoch: u64,
     expected_pair: Option<(&str, &str)>,
+    expected_link: Option<&SharedReviewLink>,
     diff: bool,
     auth: Option<impl Future<Output = Result<ReviewAuth>>>,
   ) -> Result<HistoricalReview> {
     let history = self.list(job).await?;
+    ensure!(
+      expected_link.is_none_or(|link| history.link == *link),
+      ReviewReadError::Changed
+    );
     let revision = if let Some(pair) = expected_pair {
       let revision = select(&history, epoch).context(ReviewReadError::Changed)?;
       ensure!(commit_pair(&revision) == pair, ReviewReadError::Changed);

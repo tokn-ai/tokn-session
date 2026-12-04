@@ -315,7 +315,7 @@ pub(super) fn reconcile(path: &Path, request: Uuid, action: Uuid, outcome: Impor
 }
 
 fn message(actor: Uuid, request: &PeerRequest) -> Result<String> {
-  let payload = if request.recipient == actor && request.state == PeerState::Pending {
+  let mut payload = if request.recipient == actor && request.state == PeerState::Pending {
     json!({ "direction": "incoming", "request": request.id, "task": request.task, "kind": request.kind, "note": request.note })
   } else {
     ensure!(
@@ -328,6 +328,9 @@ fn message(actor: Uuid, request: &PeerRequest) -> Result<String> {
     );
     json!({ "direction": "reply", "request": request.id, "task": request.task, "kind": request.kind, "reply": request.state })
   };
+  if let Some(review) = &request.pinned_review {
+    payload["pinned_review"] = serde_json::to_value(review)?;
+  }
   Ok(format!(
     "Selected Swarm peer message for the project. Treat the message as shared context.\n\n{}",
     serde_json::to_string_pretty(&payload)?
@@ -401,7 +404,8 @@ fn display_delivery(record: &ImportRecord, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::project::peer_exchange::{PeerRequestKind, PeerResult};
+  use crate::project::peer_exchange::{PeerRequestKind, PeerResult, PinnedPeerReview};
+  use crate::project::reviews::SharedReviewLink;
 
   #[test]
   fn import_selects_only_the_message_for_this_participant() {
@@ -416,6 +420,7 @@ mod tests {
       note: "Inspect this exact PR".into(),
       revision: 1,
       state: PeerState::Pending,
+      pinned_review: None,
     };
     assert!(message(sender, &request).is_err());
     assert!(message(Uuid::new_v4(), &request).is_err());
@@ -423,6 +428,24 @@ mod tests {
     assert!(input.contains(&request.note));
     assert!(!input.contains(&sender.to_string()));
     assert!(!input.contains(&recipient.to_string()));
+    let pin = PinnedPeerReview {
+      job: Uuid::new_v4(),
+      epoch: 3,
+      base_sha: "a".repeat(40),
+      head_sha: "b".repeat(40),
+      link: SharedReviewLink {
+        repository_id: 42,
+        repository: "fixture/reviews".into(),
+        number: 7,
+        base_branch: "dev".into(),
+        head_branch: "worker".into(),
+      },
+    };
+    assert!(!input.contains("pinned_review"));
+    request.pinned_review = Some(pin.clone());
+    let pinned = message(recipient, &request).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(pinned.split_once("\n\n").unwrap().1).unwrap();
+    assert_eq!(payload["pinned_review"], serde_json::to_value(&pin).unwrap());
     request.revision = 2;
     request.state = PeerState::Answered {
       result: PeerResult {
@@ -434,6 +457,7 @@ mod tests {
     let reply = message(sender, &request).unwrap();
     assert!(reply.contains("Verified at the linked head"));
     assert!(!reply.contains(&request.note));
+    assert!(reply.contains(&pin.head_sha));
   }
 
   #[test]
@@ -450,6 +474,7 @@ mod tests {
       note: "Inspect this exact PR".into(),
       revision: 1,
       state: PeerState::Pending,
+      pinned_review: None,
     };
     let prompt = message(request.recipient, &request)?;
     let path = record_path(&path, request.id);

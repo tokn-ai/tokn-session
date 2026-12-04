@@ -10,6 +10,9 @@ run_swarm_review() (
   if [[ $verified_integration_close == 1 ]]; then
     source "$scenario_dir/verified-integration-close.sh"
   fi
+  if [[ $pinned_review_handoff == 1 ]]; then
+    source "$scenario_dir/pinned-review-handoff.sh"
+  fi
   source "$scenario_dir/review-comments.sh"
   source "$scenario_dir/review-feedback-receipts.sh"
   feedback_routed=true
@@ -760,6 +763,9 @@ run_swarm_review() (
   verify_initial_inline_review_comments
   record_first_review_attention sampled
   review_attention as_reviewer ci_failing "$old" failing
+  if [[ $pinned_review_handoff == 1 ]]; then
+    begin_pinned_review_handoff
+  fi
   historical_review="$evidence_dir/review-action-$historical_review_event"
   begin_lost_review_action "$historical_review" "$old" "$historical_review_event" "$historical_review_note"
   if [[ $reported_review_decisions == 1 ]]; then
@@ -770,6 +776,9 @@ run_swarm_review() (
   stop_project
   serve
   record_shared_ci after-restart "$old" failing
+  if [[ $pinned_review_handoff == 1 ]]; then
+    replay_initial_review_handoff
+  fi
   jq -es '.[0] as $before | .[1] | .project_id == $before.project_id and
     .member_id == $before.member_id and .revision >= $before.revision' "$evidence_dir/attention-before-restart.json" \
     "$evidence_dir/attention-after-restart.json" >/dev/null
@@ -1033,6 +1042,9 @@ run_swarm_review() (
     any(.shared.feedback[]; .id == $wrong and .delivery.status == "pending" and .route_to_worker == true) and
     ([.shared.feedback[] | select(.delivery.status == "delivered")] | length) == 1
   ' "$evidence_dir/passing-review.json" >/dev/null
+  if [[ $pinned_review_handoff == 1 ]]; then
+    advance_pinned_review_handoff
+  fi
   verify_historical_feedback_receipt
   model_counts | jq -e --arg old "$old" '
     .review.heads == [$old] and .review.write_calls == 1 and .review.commit_calls == 1 and .review.replies >= 1

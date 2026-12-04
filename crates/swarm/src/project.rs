@@ -41,7 +41,9 @@ pub(crate) use cli::ProjectArgs;
 use integration_close::{IntegrationCompletion, IntegrationPin};
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
-use peer_exchange::{PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput};
+use peer_exchange::{
+  PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput, PeerReviewInput,
+};
 use prepared_worktree::{PreparedWorktree, StoredPreparation};
 use reviews::{
   DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReportedReviewDecision, ReviewDecisionInput,
@@ -66,7 +68,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 14;
+const STATE_VERSION: u32 = 15;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -222,6 +224,9 @@ enum Command {
   },
   SendPeer {
     input: PeerRequestInput,
+  },
+  SendPeerReview {
+    input: PeerReviewInput,
   },
   AnswerPeer {
     id: Uuid,
@@ -851,6 +856,11 @@ impl State {
       Command::SendPeer { input } => {
         return self
           .request_peer(member, input)
+          .map(|value| Reply::PeerRequest(Some(value)));
+      }
+      Command::SendPeerReview { input } => {
+        return self
+          .request_peer_review(member, input)
           .map(|value| Reply::PeerRequest(Some(value)));
       }
       Command::AnswerPeer {

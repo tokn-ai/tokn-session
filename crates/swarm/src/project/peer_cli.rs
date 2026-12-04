@@ -1,10 +1,17 @@
+use std::io::{self, Write};
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{print_json, print_line, terminal_text};
 
-use super::peer_exchange::{PeerOutcome, PeerRequest, PeerRequestInput, PeerRequestKind, PeerResponseInput, PeerState};
+use super::peer_exchange::{
+  PeerOutcome, PeerRequest, PeerRequestInput, PeerRequestKind, PeerResponseInput, PeerReviewInput, PeerReviewStatus,
+  PeerState,
+};
+use super::review_history::{HistoricalReview, ReviewHistoryJobs};
 use super::transport::Client;
 use super::{Command, Credential, Reply};
 
@@ -26,6 +33,25 @@ pub(super) enum PeerCommand {
     #[arg(long)]
     request_id: Option<Uuid>,
   },
+  /// Ask a teammate to review an exact pull request revision.
+  RequestReview {
+    job: Uuid,
+    /// Exact teammate name or project member ID.
+    #[arg(long)]
+    to: String,
+    #[arg(long)]
+    epoch: u64,
+    #[arg(long)]
+    expect_base: String,
+    #[arg(long)]
+    expect_head: String,
+    #[arg(long)]
+    note: String,
+    #[arg(long)]
+    request_id: Option<Uuid>,
+  },
+  /// Open the exact diff selected in a peer review request.
+  Review { id: Uuid },
   /// Record a response to the selected incoming request.
   Reply {
     id: Uuid,
@@ -52,6 +78,12 @@ pub(super) enum PeerCommand {
   },
 }
 
+#[derive(Serialize)]
+struct PeerReviewView {
+  request: PeerRequest,
+  review: HistoricalReview,
+}
+
 pub(super) async fn run(command: PeerCommand, client: &Client, credential: &Credential, json: bool) -> Result<()> {
   let routing = matches!(command, PeerCommand::Route { .. });
   let command = match command {
@@ -67,9 +99,54 @@ pub(super) async fn run(command: PeerCommand, client: &Client, credential: &Cred
         inbox.pending.incoming, inbox.pending.outgoing
       ))?;
       for request in &inbox.requests {
-        display(request, credential.member_id, false)?;
+        display(
+          request,
+          credential.member_id,
+          false,
+          inbox.review_states.get(&request.id),
+        )?;
       }
       return Ok(());
+    }
+    PeerCommand::RequestReview {
+      job,
+      to,
+      epoch,
+      expect_base,
+      expect_head,
+      note,
+      request_id,
+    } => {
+      let recipient = match Uuid::parse_str(&to) {
+        Ok(id) => id,
+        Err(_) => member_by_name(client, credential, &to).await?,
+      };
+      let id = request_id.unwrap_or_else(Uuid::new_v4);
+      writeln!(io::stderr().lock(), "Swarm peer review request {id}")?;
+      Command::SendPeerReview {
+        input: PeerReviewInput {
+          id,
+          recipient,
+          job,
+          epoch,
+          base_sha: expect_base,
+          head_sha: expect_head,
+          note,
+        },
+      }
+    }
+    PeerCommand::Review { id } => {
+      let request = get(client, credential, id).await?;
+      let pin = request
+        .pinned_review
+        .as_ref()
+        .context("This peer request does not select a pull request revision")?;
+      let review = ReviewHistoryJobs::new(client, credential).inspect_handoff(pin).await?;
+      if json {
+        return print_json(&PeerReviewView { request, review });
+      }
+      display(&request, credential.member_id, true, None)?;
+      return super::cli::display_historical_review(&review);
     }
     PeerCommand::Show { id } => Command::PeerRequest { id },
     PeerCommand::Request {
@@ -79,13 +156,7 @@ pub(super) async fn run(command: PeerCommand, client: &Client, credential: &Cred
       note,
       request_id,
     } => {
-      let project = super::cli::snapshot(client, credential).await?;
-      let recipient = project
-        .members
-        .iter()
-        .find(|member| member.name == to)
-        .with_context(|| format!("No active project teammate named {}", terminal_text(&to)))?
-        .id;
+      let recipient = member_by_name(client, credential, &to).await?;
       Command::SendPeer {
         input: PeerRequestInput {
           id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -124,12 +195,22 @@ pub(super) async fn run(command: PeerCommand, client: &Client, credential: &Cred
   if json {
     print_json(&request)
   } else {
-    display(&request, credential.member_id, true)?;
+    display(&request, credential.member_id, true, None)?;
     if routing {
       print_line(format_args!("Coordinator routing authorized for the recipient."))?;
     }
     Ok(())
   }
+}
+
+async fn member_by_name(client: &Client, credential: &Credential, name: &str) -> Result<Uuid> {
+  super::cli::snapshot(client, credential)
+    .await?
+    .members
+    .iter()
+    .find(|member| member.name == name)
+    .map(|member| member.id)
+    .with_context(|| format!("No active project teammate named {}", terminal_text(name)))
 }
 
 pub(super) async fn get(client: &Client, credential: &Credential, id: Uuid) -> Result<PeerRequest> {
@@ -174,7 +255,7 @@ async fn exchange(client: &Client, credential: &Credential, command: Command) ->
   }
 }
 
-fn display(request: &PeerRequest, member: Uuid, full: bool) -> Result<()> {
+fn display(request: &PeerRequest, member: Uuid, full: bool, review_status: Option<&PeerReviewStatus>) -> Result<()> {
   let direction = if request.recipient == member {
     "incoming"
   } else {
@@ -191,6 +272,21 @@ fn display(request: &PeerRequest, member: Uuid, full: bool) -> Result<()> {
     "{}  {direction}  {:?}  {}  {status}  revision {}",
     request.id, request.kind, request.task, request.revision
   ))?;
+  if let Some(pin) = &request.pinned_review {
+    print_line(format_args!(
+      "  PR {}/pull/{}  epoch {}{}",
+      terminal_text(&pin.link.repository),
+      pin.link.number,
+      pin.epoch,
+      review_status.map_or_else(String::new, |status| format!("  {}", status.label())),
+    ))?;
+    print_line(format_args!(
+      "  Base {}  head {}",
+      terminal_text(&pin.base_sha),
+      terminal_text(&pin.head_sha),
+    ))?;
+    print_line(format_args!("  project peer review {}", request.id))?;
+  }
   if full {
     print_line(format_args!("  {}", terminal_text(&request.note)))?;
     if let Some(result) = result {

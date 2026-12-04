@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::board::{validate_slug, validate_text};
 
+use super::reviews::{ReviewEvidence, SharedReviewLink};
 use super::{Access, ProjectError, ProjectResult, State, invalid, unknown_task};
 
 const MAX_PEER_REQUESTS: usize = 256;
@@ -26,6 +27,46 @@ pub(crate) struct PeerRequestInput {
   pub(crate) task: String,
   pub(crate) kind: PeerRequestKind,
   pub(crate) note: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerReviewInput {
+  pub(crate) id: Uuid,
+  pub(crate) recipient: Uuid,
+  pub(crate) job: Uuid,
+  pub(crate) epoch: u64,
+  pub(crate) base_sha: String,
+  pub(crate) head_sha: String,
+  pub(crate) note: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PinnedPeerReview {
+  pub(crate) job: Uuid,
+  pub(crate) epoch: u64,
+  pub(crate) base_sha: String,
+  pub(crate) head_sha: String,
+  pub(crate) link: SharedReviewLink,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PeerReviewStatus {
+  Current,
+  Superseded,
+  Unavailable,
+}
+
+impl PeerReviewStatus {
+  pub(crate) fn label(self) -> &'static str {
+    match self {
+      Self::Current => "Current",
+      Self::Superseded => "Superseded",
+      Self::Unavailable => "Unavailable",
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
@@ -73,6 +114,8 @@ pub(crate) struct PeerRequest {
   pub(crate) note: String,
   pub(crate) revision: u64,
   pub(crate) state: PeerState,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(crate) pinned_review: Option<PinnedPeerReview>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -87,6 +130,8 @@ pub(crate) struct PeerPending {
 pub(crate) struct PeerInbox {
   pub(crate) pending: PeerPending,
   pub(crate) requests: Vec<PeerRequest>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub(crate) review_states: BTreeMap<Uuid, PeerReviewStatus>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -124,16 +169,66 @@ impl State {
       }
       return Err(conflict("This peer request ID is already used"));
     }
-    if input.id.is_nil() {
-      return Err(invalid_message("Invalid peer request ID"));
-    }
-    if input.recipient == sender || !self.is_active_peer_member(input.recipient) {
-      return Err(invalid_message("Choose a different, active project member"));
-    }
+    self.validate_peer_destination(sender, input.id, input.recipient)?;
     validate_slug(&input.task).map_err(invalid)?;
     if !self.tasks.contains_key(&input.task) {
       return Err(unknown_task());
     }
+    self.save_peer_request(sender, input, None)
+  }
+
+  pub(super) fn request_peer_review(&mut self, sender: Uuid, input: PeerReviewInput) -> ProjectResult<PeerRequest> {
+    self.require_peer_actor(sender)?;
+    if let Some(index) = self.peer_exchange.index(input.id) {
+      let previous = &self.peer_exchange.requests[index];
+      if previous.matches_review(sender, &input) {
+        return Ok(previous.clone());
+      }
+      return Err(conflict("This peer request ID is already used"));
+    }
+    self.validate_peer_destination(sender, input.id, input.recipient)?;
+    let job = self
+      .jobs
+      .get(&input.job)
+      .ok_or_else(|| invalid_message("Unknown project job"))?;
+    let task = &job.admission.job.task;
+    if !self.tasks.contains_key(task) {
+      return Err(unknown_task());
+    }
+    let (link, epoch, evidence) = self
+      .open_peer_review(input.job)
+      .ok_or_else(|| conflict("Publish current evidence for the open pull request before requesting a review"))?;
+    if epoch != input.epoch || evidence.base_sha != input.base_sha || evidence.head_sha != input.head_sha {
+      return Err(conflict(
+        "The review revision changed. Read its current epoch and commits",
+      ));
+    }
+    let pin = PinnedPeerReview {
+      job: input.job,
+      epoch,
+      base_sha: input.base_sha,
+      head_sha: input.head_sha,
+      link: link.clone(),
+    };
+    self.save_peer_request(
+      sender,
+      PeerRequestInput {
+        id: input.id,
+        recipient: input.recipient,
+        task: task.clone(),
+        kind: PeerRequestKind::Review,
+        note: input.note,
+      },
+      Some(pin),
+    )
+  }
+
+  fn save_peer_request(
+    &mut self,
+    sender: Uuid,
+    input: PeerRequestInput,
+    pinned_review: Option<PinnedPeerReview>,
+  ) -> ProjectResult<PeerRequest> {
     validate_peer_text(&input.note, "Peer request note")?;
     if self.peer_exchange.requests.len() >= MAX_PEER_REQUESTS {
       return Err(conflict("The project reached its peer request limit"));
@@ -147,6 +242,7 @@ impl State {
       note: input.note,
       revision: 1,
       state: PeerState::Pending,
+      pinned_review,
     };
     self.peer_exchange.requests.push(request.clone());
     self.advance_activity();
@@ -247,9 +343,19 @@ impl State {
   }
 
   pub(super) fn peer_inbox(&self, member: Uuid) -> ProjectResult<PeerInbox> {
+    let pending = self.peer_pending(member)?;
+    let requests: Vec<_> = self.peer_exchange.visible(member).rev().cloned().collect();
+    let review_states = requests
+      .iter()
+      .filter_map(|request| {
+        let pin = request.pinned_review.as_ref()?;
+        Some((request.id, self.peer_review_status(&request.task, pin)))
+      })
+      .collect();
     Ok(PeerInbox {
-      pending: self.peer_pending(member)?,
-      requests: self.peer_exchange.visible(member).rev().cloned().collect(),
+      pending,
+      requests,
+      review_states,
     })
   }
 
@@ -279,6 +385,40 @@ impl State {
       .index(id)
       .filter(|&index| self.peer_exchange.requests[index].is_participant(member))
       .ok_or_else(|| invalid_message("Unknown peer request"))
+  }
+
+  fn open_peer_review(&self, job: Uuid) -> Option<(&SharedReviewLink, u64, &ReviewEvidence)> {
+    self
+      .reviews
+      .get(&job)?
+      .observed_revision()
+      .filter(|(_, _, evidence)| evidence.open)
+  }
+
+  fn peer_review_status(&self, task: &str, pin: &PinnedPeerReview) -> PeerReviewStatus {
+    if !self.tasks.contains_key(task) || self.jobs.get(&pin.job).is_none_or(|job| job.admission.job.task != task) {
+      return PeerReviewStatus::Unavailable;
+    }
+    match self.open_peer_review(pin.job) {
+      Some((link, epoch, evidence)) if link == &pin.link => {
+        if epoch == pin.epoch && evidence.base_sha == pin.base_sha && evidence.head_sha == pin.head_sha {
+          PeerReviewStatus::Current
+        } else {
+          PeerReviewStatus::Superseded
+        }
+      }
+      _ => PeerReviewStatus::Unavailable,
+    }
+  }
+
+  fn validate_peer_destination(&self, sender: Uuid, id: Uuid, recipient: Uuid) -> ProjectResult<()> {
+    if id.is_nil() {
+      return Err(invalid_message("Invalid peer request ID"));
+    }
+    if recipient == sender || !self.is_active_peer_member(recipient) {
+      return Err(invalid_message("Choose a different, active project member"));
+    }
+    Ok(())
   }
 
   fn is_active_peer_member(&self, member: Uuid) -> bool {
@@ -313,11 +453,25 @@ impl PeerRequest {
   }
 
   fn matches(&self, sender: Uuid, input: &PeerRequestInput) -> bool {
-    self.sender == sender
+    self.pinned_review.is_none()
+      && self.sender == sender
       && self.recipient == input.recipient
       && self.task == input.task
       && self.kind == input.kind
       && self.note == input.note
+  }
+
+  fn matches_review(&self, sender: Uuid, input: &PeerReviewInput) -> bool {
+    self.sender == sender
+      && self.recipient == input.recipient
+      && self.kind == PeerRequestKind::Review
+      && self.note == input.note
+      && self.pinned_review.as_ref().is_some_and(|pin| {
+        pin.job == input.job
+          && pin.epoch == input.epoch
+          && pin.base_sha == input.base_sha
+          && pin.head_sha == input.head_sha
+      })
   }
 
   fn check_pending(&self, expected_revision: u64) -> ProjectResult<()> {
@@ -354,6 +508,7 @@ fn conflict(message: &str) -> ProjectError {
 
 #[cfg(test)]
 mod tests {
+  use super::super::{Change, reviews::CiState};
   use super::super::{Command, Credential, MAX_PROJECT_BYTES, Reply, STATE_VERSION, SharedTarget, Store, jobs::Admit};
   use super::*;
   use crate::board::Task;
@@ -624,6 +779,242 @@ mod tests {
     job
   }
 
+  fn pull_review(job: Uuid, recipient: Uuid) -> (PeerReviewInput, SharedReviewLink, ReviewEvidence) {
+    let link = SharedReviewLink {
+      repository_id: 51,
+      repository: "fixture/reviews".into(),
+      number: 7,
+      base_branch: "dev".into(),
+      head_branch: "feature/project".into(),
+    };
+    let evidence = ReviewEvidence {
+      base_sha: "b".repeat(40),
+      head_sha: "a".repeat(40),
+      ci: CiState::Pending,
+      failure_diagnostics: None,
+      open: true,
+      draft: false,
+      merged: false,
+      merge_commit: None,
+    };
+    let input = PeerReviewInput {
+      id: Uuid::new_v4(),
+      recipient,
+      job,
+      epoch: 1,
+      base_sha: evidence.base_sha.clone(),
+      head_sha: evidence.head_sha.clone(),
+      note: "Please review the pinned revision.".into(),
+    };
+    (input, link, evidence)
+  }
+
+  #[test]
+  fn pinned_review_requires_exact_open_shared_evidence_and_uses_the_job_task() -> Result<()> {
+    let Team {
+      mut state,
+      sender,
+      recipient,
+      ..
+    } = team()?;
+    let job = admit(&mut state, recipient, "implementation");
+    let (input, link, evidence) = pull_review(job, recipient);
+    assert!(matches!(
+      state.request_peer_review(sender, input.clone()),
+      Err(ProjectError::Conflict(_))
+    ));
+    let linked = state.link_review(job, recipient, link.clone()).unwrap();
+    assert!(matches!(
+      state.request_peer_review(sender, input.clone()),
+      Err(ProjectError::Conflict(_))
+    ));
+    let observed = state.publish_review(job, linked.revision, evidence.clone()).unwrap();
+    for mismatch in [
+      PeerReviewInput {
+        epoch: 2,
+        ..input.clone()
+      },
+      PeerReviewInput {
+        base_sha: "c".repeat(40),
+        ..input.clone()
+      },
+      PeerReviewInput {
+        head_sha: "d".repeat(40),
+        ..input.clone()
+      },
+    ] {
+      assert!(matches!(
+        state.request_peer_review(sender, mismatch),
+        Err(ProjectError::Conflict(_))
+      ));
+    }
+    let requested = state.request_peer_review(sender, input.clone()).unwrap();
+    assert_eq!(requested.task, "implementation");
+    assert_eq!(requested.kind, PeerRequestKind::Review);
+    assert_eq!(requested.pinned_review.as_ref().unwrap().link, link);
+    assert_eq!(
+      state.peer_inbox(recipient).unwrap().review_states[&input.id],
+      PeerReviewStatus::Current
+    );
+    state
+      .publish_review(
+        job,
+        observed.revision,
+        ReviewEvidence {
+          open: false,
+          ..evidence
+        },
+      )
+      .unwrap();
+    assert_eq!(
+      state.peer_inbox(recipient).unwrap().review_states[&input.id],
+      PeerReviewStatus::Unavailable
+    );
+    assert!(matches!(
+      state.request_peer_review(
+        sender,
+        PeerReviewInput {
+          id: Uuid::new_v4(),
+          ..input
+        }
+      ),
+      Err(ProjectError::Conflict(_))
+    ));
+    Ok(())
+  }
+
+  #[test]
+  fn pinned_review_replays_after_revision_and_assignment_changes_with_private_status() -> Result<()> {
+    let Team {
+      mut state,
+      owner,
+      sender,
+      recipient,
+    } = team()?;
+    let job = admit(&mut state, recipient, "design");
+    let (input, link, evidence) = pull_review(job, recipient);
+    let linked = state.link_review(job, recipient, link).unwrap();
+    let observed = state.publish_review(job, linked.revision, evidence.clone()).unwrap();
+    let old_revision = state.revision;
+    let board_revision = state.board_revision();
+    let first = state.request_peer_review(sender, input.clone()).unwrap();
+    assert_eq!(state.revision, old_revision + 1);
+    assert_eq!(state.board_revision(), board_revision);
+    assert_eq!(state.peer_inbox(sender).unwrap().pending.outgoing, 1);
+    assert_eq!(state.peer_inbox(recipient).unwrap().pending.incoming, 1);
+    assert!(state.peer_inbox(owner).unwrap().review_states.is_empty());
+    assert!(state.peer_request(owner, input.id).unwrap().is_none());
+    let plain = PeerRequestInput {
+      id: input.id,
+      recipient,
+      task: "design".into(),
+      kind: PeerRequestKind::Review,
+      note: input.note.clone(),
+    };
+    assert!(matches!(
+      state.request_peer(sender, plain.clone()),
+      Err(ProjectError::Conflict(_))
+    ));
+    let plain = state
+      .request_peer(
+        sender,
+        PeerRequestInput {
+          id: Uuid::new_v4(),
+          ..plain
+        },
+      )
+      .unwrap();
+    assert!(matches!(
+      state.request_peer_review(
+        sender,
+        PeerReviewInput {
+          id: plain.id,
+          ..input.clone()
+        }
+      ),
+      Err(ProjectError::Conflict(_))
+    ));
+
+    let passing = state
+      .publish_review(
+        job,
+        observed.revision,
+        ReviewEvidence {
+          ci: CiState::Passing,
+          ..evidence.clone()
+        },
+      )
+      .unwrap();
+    assert_eq!(
+      state.peer_inbox(recipient).unwrap().review_states[&input.id],
+      PeerReviewStatus::Current
+    );
+    let revised = state
+      .publish_review(
+        job,
+        passing.revision,
+        ReviewEvidence {
+          head_sha: "c".repeat(40),
+          ..evidence.clone()
+        },
+      )
+      .unwrap();
+    let returned = state.publish_review(job, revised.revision, evidence).unwrap();
+    assert_eq!(
+      state.peer_inbox(recipient).unwrap().review_states[&input.id],
+      PeerReviewStatus::Superseded
+    );
+    let next = state
+      .request_peer_review(
+        sender,
+        PeerReviewInput {
+          id: Uuid::new_v4(),
+          recipient: owner,
+          epoch: returned.epoch,
+          ..input.clone()
+        },
+      )
+      .unwrap();
+    assert_eq!(
+      state.peer_inbox(owner).unwrap().review_states,
+      BTreeMap::from([(next.id, PeerReviewStatus::Current)])
+    );
+    assert!(state.peer_request(recipient, next.id).unwrap().is_none());
+
+    state
+      .change(
+        state.board_revision(),
+        "recipient",
+        false,
+        Change::Handoff {
+          task: "design".into(),
+          to: "sender".into(),
+          note: "Continue the review workflow.".into(),
+        },
+      )
+      .unwrap();
+    state.revoke("recipient").unwrap();
+    let mut restored: State = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+    assert_eq!(restored.request_peer_review(sender, input.clone()).unwrap(), first);
+    assert_eq!(restored.revision, state.revision);
+    assert_eq!(restored.peer_inbox(sender).unwrap().pending.outgoing, 1);
+    assert!(matches!(
+      restored.peer_inbox(recipient),
+      Err(ProjectError::Unauthorized)
+    ));
+    assert!(matches!(
+      restored.request_peer_review(
+        sender,
+        PeerReviewInput {
+          note: "Different scope".into(),
+          ..input
+        }
+      ),
+      Err(ProjectError::Conflict(_))
+    ));
+    Ok(())
+  }
+
   #[test]
   fn requests_are_durable_idempotent_and_visible_only_to_active_participants() -> Result<()> {
     let Team {
@@ -659,7 +1050,8 @@ mod tests {
       state.peer_inbox(owner).unwrap(),
       PeerInbox {
         pending: PeerPending::default(),
-        requests: vec![]
+        requests: vec![],
+        review_states: BTreeMap::new(),
       }
     );
     assert!(state.peer_request(owner, id).unwrap().is_none());
