@@ -1,6 +1,8 @@
 mod artifact_cli;
 mod artifacts;
 mod attention;
+mod blocker_cli;
+mod blockers;
 mod ci_watch;
 mod cli;
 mod coordinator;
@@ -28,6 +30,7 @@ pub mod workspace;
 mod worktree_job;
 
 use artifacts::{Artifact, ArtifactCatalog, ArtifactInput, ArtifactSummary, DecisionInput};
+use blockers::Blocker;
 pub(crate) use cli::ProjectArgs;
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
@@ -54,7 +57,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 7;
+const STATE_VERSION: u32 = 8;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -214,6 +217,15 @@ enum Command {
     expected_revision: u64,
     input: DecisionInput,
   },
+  ReportBlocker {
+    task: String,
+    id: Uuid,
+    note: String,
+  },
+  ResolveBlocker {
+    id: Uuid,
+    note: String,
+  },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -250,6 +262,7 @@ enum Reply {
   PeerRequest(Option<PeerRequest>),
   RoutedPeers(Vec<PeerRequest>),
   Artifact(Option<Artifact>),
+  Blocker(Blocker),
   Observed { revision: u64, task_closed: bool },
   Updated,
 }
@@ -269,6 +282,8 @@ struct ProjectSnapshot {
   peer_pending: PeerPending,
   #[serde(default)]
   artifacts: Vec<ArtifactSummary>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  blockers: Vec<Blocker>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -323,6 +338,8 @@ struct State {
   peer_exchange: PeerExchange,
   #[serde(default, skip_serializing_if = "ArtifactCatalog::is_empty")]
   artifacts: ArtifactCatalog,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  blockers: BTreeMap<Uuid, Blocker>,
   #[serde(default)]
   timeline: Journal,
 }
@@ -383,6 +400,7 @@ impl Store {
         reviews: BTreeMap::new(),
         peer_exchange: PeerExchange::default(),
         artifacts: ArtifactCatalog::default(),
+        blockers: BTreeMap::new(),
         timeline: Journal::new(1),
       })
     })
@@ -519,10 +537,13 @@ impl State {
   }
 
   fn snapshot(self, peer_pending: PeerPending) -> ProjectSnapshot {
+    let board_revision = self.board_revision();
+    let mut blockers: Vec<_> = self.blockers.into_values().collect();
+    blockers.sort_unstable_by_key(|blocker| (blocker.reported_at, blocker.id));
     ProjectSnapshot {
       project_id: self.project_id,
       revision: self.revision,
-      board_revision: self.board_revision(),
+      board_revision,
       brief: self.brief,
       members: self
         .members
@@ -543,6 +564,7 @@ impl State {
         .collect(),
       peer_pending,
       artifacts: self.artifacts.summaries(),
+      blockers,
     }
   }
 
@@ -626,6 +648,12 @@ impl State {
       } => {
         let (artifact, changed) = self.artifacts.decide(member, id, expected_revision, input)?;
         return Ok(self.artifact_reply(artifact, changed));
+      }
+      Command::ReportBlocker { task, id, note } => {
+        return self.report_blocker(member, actor, task, id, note).map(Reply::Blocker);
+      }
+      Command::ResolveBlocker { id, note } => {
+        return self.resolve_blocker(member, actor, id, note).map(Reply::Blocker);
       }
       Command::ClaimFeedback {
         job,

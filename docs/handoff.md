@@ -58,6 +58,10 @@ worker checkout summaries, review and CI evidence, artifacts, and attention
 items. Its watch resumes from a project revision, which can advance when
 another task changes. Exact review uses the linked PR's displayed base and
 head, and native controls open on the original runner.
+Teammates can report task blockers with a stable ID and resolve the exact
+report with an attributed note. Open reports appear in attention and the task
+view retains resolutions. Blocker changes advance activity while task
+assignment and completion use the board revision.
 `project recover-watchers` restores the original runner's job observers and
 the profile's enabled checks-only CI watches after a client restart. It checks
 the retained bindings and reports the local disposition of each watcher.

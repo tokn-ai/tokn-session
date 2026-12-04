@@ -14,6 +14,7 @@ use crate::runs::absolute_destination;
 use crate::{print_json, print_json_line, print_line};
 
 use super::artifact_cli::{self, ArtifactCommand};
+use super::blocker_cli::{self, BlockerCommand};
 use super::ci_watch::{self, CiCommand};
 use super::coordinator::{self, CoordinatorCommand};
 use super::feedback_route::{self, FeedbackRouteCommand};
@@ -124,6 +125,9 @@ enum ProjectCommand {
   /// Share task artifacts and record teammate decisions.
   #[command(subcommand)]
   Artifact(ArtifactCommand),
+  /// Report or resolve a shared task blocker.
+  #[command(subcommand)]
+  Blocker(BlockerCommand),
   /// Preview or prepare a linked Git worktree for an assigned task.
   PrepareWorktree(PrepareArgs),
   /// Dispatch an assigned project task to a worker on this client.
@@ -462,6 +466,7 @@ impl ProjectArgs {
       }
       ProjectCommand::Peer(command) => return peer_cli::run(command, &client, &credential, json).await,
       ProjectCommand::Artifact(command) => return artifact_cli::run(command, &client, &credential, json).await,
+      ProjectCommand::Blocker(command) => return blocker_cli::run(command, &client, &credential, json).await,
       ProjectCommand::PrepareWorktree(args) => {
         return prepare_cli::run(args, &client, &credential, state_dir, json).await;
       }
@@ -906,6 +911,9 @@ fn display(snapshot: &ProjectSnapshot) -> Result<()> {
   }
   for task in &snapshot.tasks {
     crate::print_task(task, false)?;
+  }
+  for blocker in snapshot.blockers.iter().filter(|blocker| blocker.resolution.is_none()) {
+    blocker_cli::display(blocker)?;
   }
   for job in &snapshot.jobs {
     display_job(job, Some(snapshot))?;

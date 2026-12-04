@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::{print_json, print_line, terminal_text};
 
+use super::blockers::Blocker;
 use super::reviews::{CiState, FailureDiagnostics, ReviewEvidence, ReviewSummary};
 use super::{JobStatus, ProjectSnapshot, SharedJob, WorktreeStatus};
 
@@ -21,6 +22,7 @@ pub(super) struct AttentionView<'a> {
 #[serde(rename_all = "snake_case")]
 enum Kind {
   WorkerNeedsInput,
+  TaskBlocker,
   PeerRequests,
   WorktreeMissing,
   JobFailed,
@@ -38,6 +40,8 @@ struct Item<'a> {
   job: Option<JobReference<'a>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pull_request: Option<PullReference<'a>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  blocker: Option<&'a Blocker>,
   #[serde(skip_serializing_if = "Option::is_none")]
   count: Option<usize>,
   next_action: Action,
@@ -106,6 +110,7 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
       kind: Kind::PeerRequests,
       job: None,
       pull_request: None,
+      blocker: None,
       count: Some(snapshot.peer_pending.incoming),
       next_action: Action {
         args: vec!["project".into(), "peer".into(), "inbox".into()],
@@ -113,6 +118,14 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
       },
     });
   }
+
+  items.extend(
+    snapshot
+      .blockers
+      .iter()
+      .filter(|blocker| blocker.resolution.is_none() && task.is_none_or(|task| blocker.task == task))
+      .map(Item::blocker),
+  );
 
   for &job in jobs.values() {
     let Some(observation) = &job.observation else { continue };
@@ -243,6 +256,20 @@ impl<'a> JobReference<'a> {
 }
 
 impl<'a> Item<'a> {
+  fn blocker(blocker: &'a Blocker) -> Self {
+    Self {
+      kind: Kind::TaskBlocker,
+      job: None,
+      pull_request: None,
+      blocker: Some(blocker),
+      count: None,
+      next_action: Action {
+        args: vec!["project".into(), "task".into(), blocker.task.clone()],
+        runner_only: false,
+      },
+    }
+  }
+
   fn job(kind: Kind, job: JobReference<'a>, runner_only: bool) -> Self {
     let mut args = vec!["project".into(), "job".into(), job.job_id.to_string()];
     if runner_only {
@@ -252,6 +279,7 @@ impl<'a> Item<'a> {
       kind,
       job: Some(job),
       pull_request: None,
+      blocker: None,
       count: None,
       next_action: Action { args, runner_only },
     }
@@ -288,6 +316,7 @@ impl<'a> Item<'a> {
         failure_diagnostics: evidence.failure_diagnostics.as_ref(),
         draft: evidence.draft,
       }),
+      blocker: None,
       count,
       next_action: Action {
         args,
@@ -299,6 +328,7 @@ impl<'a> Item<'a> {
   fn label(&self) -> String {
     match self.kind {
       Kind::WorkerNeedsInput => "Worker reported a question or permission request".into(),
+      Kind::TaskBlocker => "Task blocker".into(),
       Kind::PeerRequests => format!("Incoming peer requests ({})", self.count.unwrap_or_default()),
       Kind::WorktreeMissing => "Missing worktree".into(),
       Kind::JobFailed => "Job failed".into(),
@@ -321,16 +351,18 @@ pub(super) fn display(view: &AttentionView<'_>, json: bool) -> Result<()> {
   if !view.items.is_empty() {
     print_line(format_args!("Project attention at revision {}", view.revision))?;
   }
-  display_items(view)
+  display_items(view, true)
 }
 
-pub(super) fn display_items(view: &AttentionView<'_>) -> Result<()> {
+pub(super) fn display_items(view: &AttentionView<'_>, show_blockers: bool) -> Result<()> {
   if view.items.is_empty() {
     return print_line(format_args!("Nothing needs attention"));
   }
-  for item in &view.items {
+  for item in view.items.iter().filter(|item| show_blockers || item.blocker.is_none()) {
     let label = item.label();
-    if let Some(pull) = item.pull_request {
+    if let Some(blocker) = item.blocker {
+      super::blocker_cli::display(blocker)?;
+    } else if let Some(pull) = item.pull_request {
       let draft = if pull.draft { "  draft" } else { "" };
       let status = if item.kind == Kind::CiFailing {
         ""
@@ -429,6 +461,7 @@ mod tests {
       reviews,
       peer_pending: PeerPending::default(),
       artifacts: Vec::new(),
+      blockers: Vec::new(),
     }
   }
 
@@ -603,6 +636,63 @@ mod tests {
         .all(|item| { item["job"]["task"] == "export" && item["job"]["job_id"] == json!(selected.id) })
     );
     assert_eq!(items[1]["next_action"]["args"][2], json!(selected.id));
+    Ok(())
+  }
+
+  #[test]
+  fn unresolved_blockers_remain_actionable_for_completed_tasks() -> Result<()> {
+    use super::super::blockers::BlockerResolution;
+
+    let owner = Uuid::from_u128(100);
+    let mut export = Task::new("export", "river", "Prepare the export")?;
+    export.complete("river", "Export created")?;
+    let mut snapshot = snapshot(export, Vec::new(), Vec::new());
+    snapshot.tasks.push(Task::new("audit", "river", "Inspect the export")?);
+    snapshot.blockers = vec![
+      Blocker {
+        id: Uuid::from_u128(1),
+        task: "export".into(),
+        note: "Waiting for shared approval".into(),
+        reported_by: owner,
+        reporter: "river".into(),
+        reported_at: 1,
+        resolution: None,
+      },
+      Blocker {
+        id: Uuid::from_u128(2),
+        task: "export".into(),
+        note: "The export fixture was missing".into(),
+        reported_by: owner,
+        reporter: "river".into(),
+        reported_at: 2,
+        resolution: Some(BlockerResolution {
+          by: owner,
+          resolver: "river".into(),
+          note: "Restored the fixture".into(),
+          resolved_at: 3,
+        }),
+      },
+      Blocker {
+        id: Uuid::from_u128(3),
+        task: "audit".into(),
+        note: "Waiting for an audit".into(),
+        reported_by: owner,
+        reporter: "river".into(),
+        reported_at: 4,
+        resolution: None,
+      },
+    ];
+
+    assert_eq!(project(&snapshot, owner).items.len(), 2);
+    let scoped = serde_json::to_value(task(&snapshot, owner, "export"))?;
+    assert_eq!(
+      scoped["items"],
+      json!([{
+        "kind": "task_blocker",
+        "blocker": &snapshot.blockers[0],
+        "next_action": {"args": ["project", "task", "export"], "runner_only": false},
+      }])
+    );
     Ok(())
   }
 }
