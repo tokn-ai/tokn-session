@@ -342,9 +342,12 @@ Bun.serve({
     const content = (entry: any) => typeof entry?.content === "string" ? entry.content : JSON.stringify(entry?.content ?? "");
     const lastUser = messages.findLastIndex((entry: any) => entry.role === "user" && !content(entry).trimStart().startsWith("<system-reminder>"));
     const input = content(messages[lastUser]);
-    const query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input)?.[1] ?? input;
+    const user_query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input);
+    const query = user_query?.[1] ?? input;
     const manual = payload.stream ? manualFollowUp.exec(query.trim()) : null;
-    const intake_reply = payload.stream ? taskIntakeReply(query, reviewer && !pilot && !observer) : undefined;
+    // Grok can ask for a summary with the answered query embedded inside a
+    // user_message and agent_reply envelope. Count the active query only.
+    const intake_reply = payload.stream && user_query ? taskIntakeReply(query, reviewer && !pilot && !observer) : undefined;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const workerAction = payload.stream ? workerActionPrompt.exec(query.trim()) : null;
     if (workerAction) {
