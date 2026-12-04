@@ -10,8 +10,11 @@ use crate::forge::{
 };
 use crate::review::ReviewLink;
 
+use super::super::Credential;
 use super::super::integration_close::IntegrationPin;
 use super::{CiState, ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, pull_evidence, selected};
+
+mod status;
 
 const MAX_ATTEMPT_BYTES: u64 = 12 * 1024;
 const QUEUED: &str = "GitHub has queued this PR. Rerun the same command once GitHub reports a merge.";
@@ -75,6 +78,29 @@ struct AttemptFile<'a> {
   head: &'a str,
 }
 
+impl<'a> AttemptFile<'a> {
+  fn new(
+    state_dir: &Path,
+    credential: &Credential,
+    link: &'a SharedReviewLink,
+    base: &'a str,
+    head: &'a str,
+  ) -> Result<Self> {
+    let directory = cli::private_path(
+      &state_dir
+        .join("merge-attempts")
+        .join(credential.project_id.to_string())
+        .join(credential.member_id.to_string()),
+    )?;
+    Ok(Self {
+      path: directory.join(format!("{}-{}.json", link.repository_id, link.number)),
+      link,
+      base,
+      head,
+    })
+  }
+}
+
 impl ReviewJobs<'_> {
   pub(in crate::project) async fn verify_integration(link: &SharedReviewLink, pin: &IntegrationPin) -> Result<()> {
     validate_commit(&pin.base_sha).context("Use the full base SHA from the selected PR review")?;
@@ -94,7 +120,7 @@ impl ReviewJobs<'_> {
 
     // The PR's current base tip can advance independently of this immutable commit's parent.
     let object = auth.commit(&link.repository, &commit).await?;
-    reviewed_parent(object, &pin.base_sha.to_ascii_lowercase())?;
+    reviewed_parent(&object, &pin.base_sha.to_ascii_lowercase())?;
     Ok(())
   }
 
@@ -112,23 +138,11 @@ impl ReviewJobs<'_> {
     let (expected_base, expected_head) = (normalized_base.as_str(), normalized_head.as_str());
     let view = self.current(job).await?;
     let link = forge_link(&view.link);
-    let directory = cli::private_path(
-      &state_dir
-        .join("merge-attempts")
-        .join(self.credential.project_id.to_string())
-        .join(self.credential.member_id.to_string()),
-    )?;
+    let file = AttemptFile::new(state_dir, self.credential, &view.link, expected_base, expected_head)?;
     // Several jobs can link the same PR. Give this client one writer per PR.
-    let path = directory.join(format!("{}-{}.json", view.link.repository_id, view.link.number));
-    let _lease = try_acquire_private_lock(&path.with_extension("operation.lock"))
+    let _lease = try_acquire_private_lock(&file.path.with_extension("operation.lock"))
       .map_err(anyhow::Error::msg)?
       .context("Another local merge is checking this pull request")?;
-    let file = AttemptFile {
-      path,
-      link: &view.link,
-      base: expected_base,
-      head: expected_head,
-    };
     let attempt = file.load()?;
     let pull = link.current().await?;
     let (pull, commit, outcome) = if pull.merged {
@@ -151,7 +165,7 @@ impl ReviewJobs<'_> {
       .with_context(|| {
         format!("GitHub merged as {commit}. Its parent is unavailable; rerun the same command to verify it")
       })
-      .and_then(|object| reviewed_parent(object, expected_base));
+      .and_then(|object| reviewed_parent(&object, expected_base));
 
     // Shared evidence describes the forge's observed PR. The exact-parent
     // confirmation belongs to this receipt and is independent of the moving ref.
@@ -371,7 +385,7 @@ fn merged_commit(pull: &Pull, expected_head: &str) -> Result<String> {
   Ok(commit.to_ascii_lowercase())
 }
 
-fn reviewed_parent(object: GitCommit, expected_base: &str) -> Result<String> {
+fn reviewed_parent(object: &GitCommit, expected_base: &str) -> Result<String> {
   let [parent] = &object.parents[..] else {
     bail!(
       "GitHub merged as {} with {} parents. Expected one parent equal to reviewed base {expected_base}",
@@ -486,7 +500,7 @@ mod tests {
         sha: sha.clone(),
         parents,
       };
-      assert_eq!(reviewed_parent(object, &base).ok(), result);
+      assert_eq!(reviewed_parent(&object, &base).ok(), result);
     }
   }
 }

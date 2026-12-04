@@ -13,6 +13,9 @@ run_swarm_review() (
   if [[ $pinned_review_handoff == 1 ]]; then
     source "$scenario_dir/pinned-review-handoff.sh"
   fi
+  if [[ $merge_status_check == 1 ]]; then
+    source "$scenario_dir/merge-status.sh"
+  fi
   source "$scenario_dir/review-comments.sh"
   source "$scenario_dir/review-feedback-receipts.sh"
   feedback_routed=true
@@ -1078,6 +1081,9 @@ run_swarm_review() (
   if [[ $verified_integration_close == 1 ]]; then
     reject_open_task_integration
   fi
+  if [[ $merge_status_check == 1 ]]; then
+    verify_open_merge_status
+  fi
   selected_merge=(merge "$job" --expect-base "$base" --expect-head "$revised")
   merge_puts=1
   case $merge_case in
@@ -1098,6 +1104,9 @@ run_swarm_review() (
       if [[ $verified_integration_close == 1 ]]; then
         reject_wrong_integration_parent
       fi
+      if [[ $merge_status_check == 1 ]]; then
+        verify_wrong_parent_merge_status
+      fi
       forge_json audit >"$evidence_dir/forge-audit.json"
       jq -es '
         length == 2 and .[0].writes == .[1].writes and .[0].merge == .[1].merge
@@ -1113,6 +1122,10 @@ run_swarm_review() (
       verify_squash "$base" "$merged"
       verify_merge_requests "$evidence_dir/merge-readback-failure-audit.json" "$base" "$merged" '[503]'
       merge_read_statuses='[503,200]'
+      if [[ $merge_status_check == 1 ]]; then
+        verify_interrupted_merge_status merge-status-readback reported_merged
+        merge_read_statuses='[503,200,200]'
+      fi
       ;;
     poll_failure)
       expect_unverified_squash merge-poll-failure
@@ -1126,6 +1139,10 @@ run_swarm_review() (
       verify_squash "$base" "$merged"
       verify_merge_requests "$evidence_dir/merge-poll-failure-audit.json" "$base" "$merged" '[]'
       merge_read_statuses='[200]'
+      if [[ $merge_status_check == 1 ]]; then
+        verify_interrupted_merge_status merge-status-lost-poll pending
+        merge_read_statuses='[200,200]'
+      fi
       ;;
     blocked_ci)
       exercise_required_check
@@ -1157,9 +1174,10 @@ run_swarm_review() (
     printf '%s\n' 'After Git data recovered, the same merge command verified the original squash without sending another request.'
   fi
   if [[ $merge_case == poll_failure ]]; then
-    jq -e --arg uuid "$merge_request_id" '
+    jq -e --arg uuid "$merge_request_id" --argjson status_check "$merge_status_check" '
       .merge_admission == $uuid and .merge_polls ==
-        [{actor:"reviewer", uuid:$uuid, status:503}, {actor:"reviewer", uuid:$uuid, status:200}]
+        ([{actor:"reviewer", uuid:$uuid, status:503}, {actor:"reviewer", uuid:$uuid, status:200}] +
+          (if $status_check == 1 then [{actor:"reviewer", uuid:$uuid, status:200}] else [] end))
     ' "$evidence_dir/merge-verification-audit.json" >/dev/null
     printf '%s\n' 'After the merge status outage, the same command polled the original admission and verified the squash.'
   fi
@@ -1181,6 +1199,9 @@ run_swarm_review() (
   fi
   as_reviewer review "$job" --expect-head "$revised" |
     jq -e '.shared.evidence.merged and (.shared.evidence.open | not)' >/dev/null
+  if [[ $merge_status_check == 1 ]]; then
+    verify_independent_merge_status
+  fi
 
   if [[ $verified_integration_close == 1 ]]; then
     complete_verified_integration

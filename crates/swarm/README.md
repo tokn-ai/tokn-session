@@ -934,7 +934,22 @@ actual parent. The project can still show that GitHub merged the PR. JSON
 success includes the reviewed commits, verified merge parent, and whether
 the shared review was updated.
 
-Repeat `merge` with the same base and head if readback was interrupted.
+If the merge response was interrupted, inspect the selected pair with the
+read-only status command.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river merge-status "$job_id" \
+  --expect-base "$new_reviewed_base" --expect-head "$new_reviewed_head"
+```
+
+Status shows the saved local attempt, any available result for its GitHub
+request, and current evidence from the linked PR. For a reported merge, it
+compares the PR head to the reviewed head and checks the merge commit's sole
+parent against the reviewed base. Use the original project profile and state
+directory to see its saved attempt. A teammate's client may have no local
+receipt and can still read the PR evidence through its own GitHub authorization.
+
+To resume verification, repeat `merge` with the same base and head.
 The client uses its saved GitHub request ID or the linked PR to resume
 verification. If receipt of the original request is uncertain, it checks for
 a reported merge before it can confirm the result. For a queued PR, rerun the
