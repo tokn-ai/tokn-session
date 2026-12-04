@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{Managed, Receipt};
 
-const MAX_ANSWER_LENGTH: usize = 16 * 1024;
+pub(crate) const MAX_ANSWER_LENGTH: usize = 16 * 1024;
 
 #[derive(Default, Eq, PartialEq, Serialize)]
 pub(crate) struct Attention {
@@ -21,6 +21,47 @@ pub(crate) struct Attention {
   pub(crate) runtime_recovery: Option<RuntimeRecovery>,
   pub(crate) pi_dialog: Option<PiDialog>,
   pub(crate) unavailable_reason: Option<&'static str>,
+}
+
+impl Attention {
+  fn interaction(&self, id: &str) -> Option<&Interaction> {
+    self.interactions.iter().find(|item| item.interaction_id == id)
+  }
+
+  pub(crate) fn validate_answer(&self, action: &Answer) -> Result<()> {
+    match action {
+      Answer::Rpc {
+        runtime_id,
+        instance_id,
+        interaction_id,
+        response,
+        ..
+      } => validate_rpc_answer(self, runtime_id, instance_id, interaction_id, response),
+      Answer::Pi {
+        dialog_id, response, ..
+      } => {
+        let dialog = self
+          .pi_dialog
+          .as_ref()
+          .filter(|dialog| dialog.dialog_id == *dialog_id)
+          .context("This Pi dialog is no longer pending")?;
+        validate_pi_answer(dialog, response)
+      }
+    }
+  }
+
+  pub(crate) fn verify_presented_request(&self, presented: &Self, action: &Answer) -> Result<()> {
+    self.validate_answer(action)?;
+    let unchanged = match action {
+      Answer::Rpc { interaction_id, .. } => self.interaction(interaction_id) == presented.interaction(interaction_id),
+      Answer::Pi { .. } => self.pi_dialog == presented.pi_dialog,
+    };
+    ensure!(
+      unchanged,
+      "The displayed worker request changed; reopen it before answering"
+    );
+    Ok(())
+  }
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -279,29 +320,14 @@ impl Managed {
   }
 
   pub(crate) async fn validate_answer(&self, receipt: &Receipt, action: &Answer) -> Result<()> {
-    let attention = self
+    self.answer_attention(receipt).await?.validate_answer(action)
+  }
+
+  pub(crate) async fn answer_attention(&self, receipt: &Receipt) -> Result<Attention> {
+    self
       .attention(receipt)
       .await
-      .map_err(|_| anyhow::anyhow!("The worker's pending requests are unavailable"))?;
-    match action {
-      Answer::Rpc {
-        runtime_id,
-        instance_id,
-        interaction_id,
-        response,
-        ..
-      } => validate_rpc_answer(&attention, runtime_id, instance_id, interaction_id, response),
-      Answer::Pi {
-        dialog_id, response, ..
-      } => {
-        let dialog = attention
-          .pi_dialog
-          .as_ref()
-          .filter(|dialog| dialog.dialog_id == *dialog_id)
-          .context("This Pi dialog is no longer pending")?;
-        validate_pi_answer(dialog, response)
-      }
-    }
+      .map_err(|_| anyhow::anyhow!("The worker's pending requests are unavailable"))
   }
 
   /// Sends one answer after the caller verified it against the exact live request.
@@ -434,9 +460,7 @@ fn validate_rpc_answer(
     "The live runtime changed; inspect pending requests again"
   );
   let interaction = attention
-    .interactions
-    .iter()
-    .find(|item| item.interaction_id == interaction_id)
+    .interaction(interaction_id)
     .context("This interaction is no longer pending")?;
   ensure!(
     !interaction.response_pending,
@@ -573,6 +597,58 @@ mod tests {
     assert!(validate_rpc_answer(&attention, "runtime", "instance", "question", &allow).is_err());
     attention.interactions[0].response_pending = true;
     assert!(validate_rpc_answer(&attention, "runtime", "instance", "question", &deny).is_err());
+  }
+
+  #[test]
+  fn confirmed_preview_checks_the_selected_request_without_requiring_other_requests_to_stay_pending() {
+    let permission = |id: &str, title: &str| {
+      serde_json::from_value(json!({
+        "interaction_id": id, "kind":"permission", "title": title,
+        "questions":[], "permission_decisions":["allow_once", "deny"], "response_pending":false
+      }))
+      .unwrap()
+    };
+    let preview = Attention {
+      runtime_id: Some("runtime".into()),
+      instance_id: Some("instance".into()),
+      interactions: vec![
+        permission("selected", "Read the fixture"),
+        permission("another", "Run checks"),
+      ],
+      ..Attention::default()
+    };
+    let mut live = Attention {
+      runtime_id: preview.runtime_id.clone(),
+      instance_id: preview.instance_id.clone(),
+      interactions: vec![permission("selected", "Read the fixture")],
+      ..Attention::default()
+    };
+    let answer = Answer::Rpc {
+      request_id: Uuid::new_v4(),
+      runtime_id: "runtime".into(),
+      instance_id: "instance".into(),
+      interaction_id: "selected".into(),
+      response: RpcAnswer::Permission {
+        decision: PermissionDecision::AllowOnce,
+      },
+    };
+    live.verify_presented_request(&preview, &answer).unwrap();
+    live.interactions[0].title = "Read a different fixture".into();
+    assert_eq!(
+      live
+        .verify_presented_request(&preview, &answer)
+        .unwrap_err()
+        .to_string(),
+      "The displayed worker request changed; reopen it before answering"
+    );
+    live.interactions[0].interaction_id = "replacement".into();
+    assert_eq!(
+      live
+        .verify_presented_request(&preview, &answer)
+        .unwrap_err()
+        .to_string(),
+      "This interaction is no longer pending"
+    );
   }
 
   #[test]

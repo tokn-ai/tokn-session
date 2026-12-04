@@ -92,6 +92,59 @@ opencode_peer_needs_input() {
   project "$reviewer" job "$1" | jq -e '.observation.needs_input == true' >/dev/null
 }
 
+opencode_reject_stale_interactive_permission() {
+  local job=$1 permission=$2 interaction=$3 response=$4 choice terminal_pid status=0
+  local prefix="$evidence_dir/opencode-interactive-stale" question="$evidence_dir/opencode-interactive-replacement.json"
+  choice=$(jq -er --arg id "$interaction" '
+    .attention.interactions[] | select(.interaction_id == $id) | .permission_decisions | index("allow_once") | numbers | . + 1
+  ' "$permission")
+  verify_interactive_attention "$owner" "$reviewer" "$job" "$prefix" "$permission"
+  mkfifo "$prefix-input"
+  interactive_answer_from_attention "$owner" "$job" "$prefix" <"$prefix-input" \
+    >"$prefix-result.txt" 2>"$prefix-menu.log" &
+  terminal_pid=$!
+  {
+    printf '%s\n' "$choice" >&8
+    wait_for 'the private terminal confirmation is waiting' 80 0.25 grep -Fq 'Type yes to confirm' "$prefix-menu.log"
+    grep -Fq -- "$choice. Allow once" "$prefix-menu.log"
+    project "$owner" answer "$job" <<<"$response" >"$evidence_dir/opencode-permission-receipt.json"
+    jq -e '.status == "accepted" or .status == "pending"' "$evidence_dir/opencode-permission-receipt.json" >/dev/null
+    wait_for 'the native question replaces the permitted callback' 80 0.25 opencode_input_pending "$job" question "$question"
+    printf '%s\n' yes >&8
+  } 8>"$prefix-input"
+  rm -- "$prefix-input"
+  wait "$terminal_pid" || status=$?
+  if [[ $status == 0 ]]; then fail 'The terminal submitted an answer for a replaced native permission.'; fi
+  test ! -s "$prefix-result.txt"
+  grep -Eq 'This interaction is no longer pending|The live runtime changed' "$prefix-menu.log"
+  if grep -Fq 'Swarm worker answer request' "$prefix-menu.log"; then
+    fail 'The stale terminal prompt reserved a new answer.'
+  fi
+  opencode_input_pending "$job" question "$prefix-after.json"
+  jq -es '
+    def question: first(.attention.interactions[] | select(.kind == "question" and (.response_pending | not)));
+    (.[0] | question) == (.[1] | question)
+  ' "$question" "$prefix-after.json" >/dev/null
+}
+
+opencode_cancel_interactive_question() {
+  local job=$1 question=$2 interaction=$3 prefix=$4 prompt=$5 choice=$6
+  printf '%s\n' q | interactive_answer_from_attention "$owner" "$job" "$prefix" \
+    >"$prefix-cancel-result.txt" 2>"$prefix-cancel-menu.log"
+  grep -Fq 'Worker questions' "$prefix-cancel-menu.log"
+  grep -Fq -- "$prompt" "$prefix-cancel-menu.log"
+  grep -Fq -- "$choice" "$prefix-cancel-menu.log"
+  test ! -s "$prefix-cancel-result.txt"
+  if grep -Fq 'Swarm worker answer request' "$prefix-cancel-menu.log"; then
+    fail 'Cancelling the terminal prompt reserved an answer.'
+  fi
+  opencode_input_pending "$job" question "$prefix-after-cancel.json"
+  jq -es --arg id "$interaction" '
+    def question: first(.attention.interactions[] | select(.interaction_id == $id and (.response_pending | not)));
+    (.[0] | question) == (.[1] | question)
+  ' "$question" "$prefix-after-cancel.json" >/dev/null
+}
+
 provider_exercise_input() {
   local job=$1 phase=$2 watch=$3
   if [[ "$phase" == additional ]]; then return 0; fi
@@ -118,8 +171,12 @@ provider_exercise_input() {
   if project "$reviewer" answer "$job" <<<"$response" >"$evidence_dir/opencode-peer-answer.log" 2>&1; then
     fail 'The teammate profile accepted the owner’s native OpenCode permission.'
   fi
-  project "$owner" answer "$job" <<<"$response" |
-    tee "$evidence_dir/opencode-permission-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+  if [[ ${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0} == 1 ]]; then
+    opencode_reject_stale_interactive_permission "$job" "$permission" "$permission_id" "$response"
+  else
+    project "$owner" answer "$job" <<<"$response" |
+      tee "$evidence_dir/opencode-permission-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+  fi
   permission_response=$response
 
   wait_for 'Native OpenCode question' 180 0.25 opencode_input_pending "$job" question "$question"
@@ -132,6 +189,13 @@ provider_exercise_input() {
       any(.attention.interactions[]?; .kind == "question" and .interaction_id == $interaction and (.response_pending | not)
         and any(.questions[]?; .question_id == $question and .prompt == $prompt))
   ' --arg interaction "$question_interaction" --arg question "$question_id" --arg prompt "$prompt_canary"
+  local interactive_prefix="$evidence_dir/opencode-interactive-question"
+  if [[ ${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0} == 1 ]]; then
+    verify_interactive_attention "$owner" "$reviewer" "$job" "$interactive_prefix" "$question" \
+      "$question_id" "$prompt_canary" "$choice_canary"
+    opencode_cancel_interactive_question "$job" "$question" "$question_interaction" "$interactive_prefix" \
+      "$prompt_canary" "$choice_canary"
+  fi
   response=$(jq -cn --arg id "$(new_id)" --arg runtime "$(jq -er '.attention.runtime_id' "$question")" \
     --arg instance "$(jq -er '.attention.instance_id' "$question")" --arg interaction "$question_interaction" \
     --arg question "$question_id" --arg choice "$choice_canary" '
@@ -153,6 +217,15 @@ provider_exercise_input() {
     exercise_answer_receipts "$owner" "$reviewer" "$job" "$response" "$prefix"
     wait_for 'the original OpenCode question receives one native result' 80 0.25 opencode_question_answered "$prefix-model.json"
     provider_private_values+=("$(jq -er .request_id "$prefix-recovered.json")" "$(jq -er .request_id "$prefix-missing-status.json")")
+  elif [[ ${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0} == 1 ]]; then
+    local choice
+    choice=$(jq -er --arg id "$question_id" --arg label "$choice_canary" '
+      .attention.interactions[].questions[]? | select(.question_id == $id) | [.options[].label] | index($label) | numbers | . + 1
+    ' "$question")
+    submit_interactive_answer "$owner" "$job" "$interactive_prefix" "$choice" 'Worker questions' "$choice_canary"
+    wait_for 'the interactive OpenCode question receives one native answer' 80 0.25 \
+      opencode_question_answered "$interactive_prefix-model.json"
+    provider_private_values+=("$(jq -er .request_id "$interactive_prefix-receipt.json")")
   else
     project "$owner" answer "$job" <<<"$response" |
       tee "$evidence_dir/opencode-question-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null

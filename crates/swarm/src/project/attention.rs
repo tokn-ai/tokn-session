@@ -143,10 +143,10 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
   for &job in jobs.values() {
     let report_stale = snapshot.stale_job_reports.contains(&job.id);
     let job_reference = JobReference::new(job, reference(job), report_stale);
-    let runner_only = job.owner == member_id;
+    let owns_job = job.owner == member_id;
     let Some(observation) = &job.observation else {
       if report_stale && !closed_tasks.contains(job.task.as_str()) {
-        items.push(Item::job(Kind::JobReportStale, job_reference, runner_only));
+        items.push(Item::job(Kind::JobReportStale, job_reference, owns_job));
       }
       continue;
     };
@@ -157,7 +157,9 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
         JobStatus::Starting | JobStatus::Running | JobStatus::Idle | JobStatus::Stopping
       )
     {
-      items.push(Item::job(Kind::WorkerNeedsInput, job_reference, runner_only));
+      // Pi can ask during creation before it has saved a session key.
+      let has_answer_target = observation.has_session || job.provider == "pi";
+      items.push(Item::worker_input(job_reference, owns_job, has_answer_target));
     }
 
     let reason = match (observation.status, observation.worktree) {
@@ -169,7 +171,7 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
       _ => continue,
     };
     if !closed_tasks.contains(job.task.as_str()) && !superseded(job, snapshot) {
-      items.push(Item::job(reason, job_reference, runner_only));
+      items.push(Item::job(reason, job_reference, owns_job));
     }
   }
 
@@ -316,13 +318,37 @@ impl<'a> Item<'a> {
     if runner_only && !reconnect {
       args.push("--local".into());
     }
+    Self::job_with_action(kind, job, Action { args, runner_only })
+  }
+
+  fn worker_input(job: JobReference<'a>, owns_job: bool, has_answer_target: bool) -> Self {
+    if owns_job && has_answer_target {
+      Self::job_with_action(
+        Kind::WorkerNeedsInput,
+        job,
+        Action {
+          args: vec![
+            "project".into(),
+            "answer".into(),
+            job.job_id.to_string(),
+            "--interactive".into(),
+          ],
+          runner_only: true,
+        },
+      )
+    } else {
+      Self::job(Kind::WorkerNeedsInput, job, owns_job)
+    }
+  }
+
+  fn job_with_action(kind: Kind, job: JobReference<'a>, next_action: Action) -> Self {
     Self {
       kind,
       job: Some(job),
       pull_request: None,
       blocker: None,
       count: None,
-      next_action: Action { args, runner_only },
+      next_action,
     }
   }
 
@@ -569,8 +595,8 @@ mod tests {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["kind"], "worker_needs_input");
     assert_eq!(
-      items[0]["next_action"]["args"],
-      json!(["project", "job", current.id, "--local"])
+      items[0]["next_action"],
+      json!({"args": ["project", "answer", current.id, "--interactive"], "runner_only": true})
     );
     assert_eq!(items[1]["kind"], "worktree_missing");
     assert_eq!(items[1]["job"]["job_id"], json!(missing.id));
@@ -579,8 +605,50 @@ mod tests {
   }
 
   #[test]
+  fn task_offers_interactive_answer_to_owner_and_shared_inspection_to_teammate() -> Result<()> {
+    let mut starting_pi = job(1, JobStatus::Starting, WorktreeStatus::Clean, 3);
+    starting_pi.provider = "pi".into();
+    let observation = starting_pi.observation.as_mut().unwrap();
+    observation.has_session = false;
+    observation.needs_input = true;
+    let mut starting_rpc = job(2, JobStatus::Starting, WorktreeStatus::Clean, 3);
+    let observation = starting_rpc.observation.as_mut().unwrap();
+    observation.has_session = false;
+    observation.needs_input = true;
+    let snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![starting_pi.clone(), starting_rpc.clone()],
+      Vec::new(),
+    );
+
+    let owner = serde_json::to_value(task(&snapshot, starting_pi.owner, "export"))?;
+    let items = owner["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+      items[0]["next_action"],
+      json!({"args": ["project", "answer", starting_pi.id, "--interactive"], "runner_only": true})
+    );
+    assert_eq!(
+      items[1]["next_action"],
+      json!({"args": ["project", "job", starting_rpc.id, "--local"], "runner_only": true})
+    );
+    let teammate = serde_json::to_value(task(&snapshot, Uuid::from_u128(101), "export"))?;
+    let items = teammate["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for (item, job) in items.iter().zip([starting_pi, starting_rpc]) {
+      assert_eq!(item["kind"], "worker_needs_input");
+      assert_eq!(
+        item["next_action"],
+        json!({"args": ["project", "job", job.id], "runner_only": false})
+      );
+    }
+    Ok(())
+  }
+
+  #[test]
   fn distinguishes_confirmed_unavailability_from_a_stale_report_and_suppresses_stale_input() -> Result<()> {
-    let unavailable = job(1, JobStatus::Unavailable, WorktreeStatus::Clean, 3);
+    let mut unavailable = job(1, JobStatus::Unavailable, WorktreeStatus::Clean, 3);
+    unavailable.observation.as_mut().unwrap().needs_input = true;
     let stale_unavailable = job(2, JobStatus::Unavailable, WorktreeStatus::Clean, 3);
     let stale_running = job(3, JobStatus::Running, WorktreeStatus::Clean, 3);
     let mut snapshot = snapshot(

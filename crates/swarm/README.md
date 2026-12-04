@@ -470,7 +470,9 @@ project's activity revision, so updates to other tasks can advance it.
 
 Use a job ID from the task view to inspect the worker. The launching runner
 can add `--local --watch` to follow the worker's private output and input
-requests. Read an artifact by its displayed ID with `project artifact show`.
+requests. For a fresh input request, the owner's attention action opens the
+worker's terminal answer prompt on that runner. Read an artifact by its
+displayed ID with `project artifact show`.
 Use the linked PR's displayed base and head for an exact review with your
 local GitHub CLI account. On a client running the CI watcher, `ci status`
 shows when it last sampled the PR.
@@ -642,6 +644,26 @@ Daemon-backed jobs keep their dispatch metadata, private session data, and
 working-directory paths in the local run directory.
 
 ### Watch and control a job
+
+To answer from a shared task, take the job ID shown by attention and run the
+command on the client that launched the worker.
+
+```sh
+tokn-swarm project --profile "$profile" answer "$job_id" --interactive
+```
+
+Choose from the live request's numbered options and type `yes` at the final
+prompt to send the answer. Use `q` at the choice prompt or decline at final
+confirmation to leave the request pending. Swarm rechecks the original
+worker and the displayed request before sending. If it changed, reopen it.
+Swarm prints a private answer request ID before submitting it. Use `project
+answer-status JOB --request-id ID` to recover the result after an interruption.
+Other teammates see which worker needs input and who owns it. The question,
+permission details, choices, and answers stay with the runner. Secret
+questions and multiline Pi editor dialogs use the protected JSON input path.
+
+Follow up or stop the same project worker with `project send JOB` or
+`project stop JOB` on its original runner.
 
 ```sh
 tokn-swarm watch examples --as alex
