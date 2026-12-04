@@ -335,6 +335,11 @@ blocking questions to originate on the root thread. An explicit native cancel
 decision can interrupt the exact child turn. Runtime events signal that a
 possible parent should refresh and native identity is verified at both read
 and response time.
+SDK protocol 22 adds OpenCode Current V2 active direct-child inspection and
+native interruption of the exact child's current execution. The OpenCode
+interrupt reply acknowledges dispatch and cleanup follows asynchronously.
+The SDK can prepare and save a cancellation handle for passive lookup of its
+exact retained receipt on the same daemon after runtime retirement.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

@@ -19,7 +19,7 @@ impl OpenCodeAdapter {
       Envelope<Vec<wire::current::FormRequest>>,
       Envelope<Vec<wire::PermissionRequest>>,
     ) = tokio::try_join!(
-      self.interaction_session(parent),
+      self.scoped_session_info(parent),
       self.inner.transport.json(&["api", "form"]),
       self.inner.transport.json(&["api", "permission", "request"]),
     )?;
@@ -87,7 +87,7 @@ impl OpenCodeAdapter {
       ));
     }
     self.check_child().await?;
-    self.interaction_session(parent).await?;
+    self.scoped_session_info(parent).await?;
     if parent == child || !self.is_direct_child(parent, child).await? {
       return Err(InteractionError::new(
         ErrorKind::StaleTarget,
@@ -98,14 +98,6 @@ impl OpenCodeAdapter {
   }
 
   async fn is_direct_child(&self, parent: &str, child: &str) -> Result<bool, InteractionError> {
-    Ok(self.interaction_session(child).await?.parent_id.as_deref() == Some(parent))
-  }
-
-  async fn interaction_session(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
-    let envelope = self.fetch_session(id).await?;
-    if let Some(location) = &envelope.location {
-      self.check_location(location)?;
-    }
-    Ok(envelope.data)
+    Ok(self.scoped_session_info(child).await?.parent_id.as_deref() == Some(parent))
   }
 }

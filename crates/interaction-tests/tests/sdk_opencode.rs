@@ -16,6 +16,8 @@ use tokn_session_sdk::{
 mod child_attention;
 #[path = "sdk_opencode/extensions.rs"]
 mod extensions;
+#[path = "sdk_opencode/live_subagents.rs"]
+mod live_subagents;
 
 const MODEL: &str = "rpc-test-model";
 const SELECTED_MODEL: &str = "rpc-test-selected-model";

@@ -52,6 +52,19 @@ impl RpcRuntimeManager {
     self.0.runtimes.binding_snapshot(key)
   }
 
+  pub(crate) fn subagent_cancellation_receipt(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    subagent_id: &str,
+    child_session_id: &str,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
+    self
+      .0
+      .runtimes
+      .subagent_cancellation_receipt(target, request_id, subagent_id, child_session_id)
+  }
+
   pub(crate) async fn codex_mcp_server_status(
     &self,
     binding: &RpcSessionBinding,

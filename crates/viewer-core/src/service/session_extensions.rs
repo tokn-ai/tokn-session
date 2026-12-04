@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tokn_grok_protocol::subagents::{GrokSubagent, SESSION_SUBAGENT_PLUGIN_NAME};
 use tokn_interaction_core::{
   CodexMcpServerState, Command, ErrorKind, InteractionError, McpReplacementReceiptStatus, McpServer, McpServerCatalog,
-  Operation, Reply, Subagent, validate_codex_mcp_server_name,
+  MutationReceiptStatus, Operation, Reply, SessionTarget, Subagent, validate_codex_mcp_server_name,
 };
 use uuid::Uuid;
 
@@ -131,15 +131,17 @@ pub struct SessionMcpReplacementReceipt {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SessionSubagents {
   pub session_key: String,
+  pub runtime_id: String,
   pub instance_id: String,
   pub can_cancel: bool,
   pub subagents: Vec<Subagent>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelSessionSubagentRequest {
   pub session_key: String,
+  pub runtime_id: String,
   pub instance_id: String,
   pub request_id: Uuid,
   pub subagent_id: String,
@@ -200,7 +202,7 @@ impl ViewerService {
     request: SessionControlRequest,
   ) -> Result<SessionMcpCatalog, InteractionError> {
     let (binding, reply) = self
-      .execute_session_extension(request.session_key, None, Uuid::new_v4(), Command::ListMcpServers)
+      .execute_session_extension(request.session_key, None, None, Uuid::new_v4(), Command::ListMcpServers)
       .await?;
     match reply {
       Reply::McpServers(mcp_servers) => Ok(SessionMcpCatalog {
@@ -408,6 +410,7 @@ impl ViewerService {
       .execute_session_extension(
         request.session_key,
         Some(request.instance_id),
+        None,
         request.request_id,
         Command::ReplaceMcpServers {
           servers: request.servers,
@@ -510,6 +513,7 @@ impl ViewerService {
     match reply? {
       Reply::Subagents(subagents) => Ok(SessionSubagents {
         session_key: current.session_key,
+        runtime_id: current.target.runtime_id,
         instance_id: current.target.instance_id,
         can_cancel: current.capabilities.supports(Operation::CancelSubagent),
         subagents,
@@ -525,6 +529,7 @@ impl ViewerService {
       .execute_session_extension(
         request.session_key,
         Some(request.instance_id),
+        Some(request.runtime_id),
         request.request_id,
         Command::CancelSubagent {
           subagent_id: request.subagent_id,
@@ -535,15 +540,39 @@ impl ViewerService {
     match reply {
       Reply::Acknowledged => Ok(()),
       _ => Err(InteractionError::uncertain(
-        "The provider did not confirm subagent cancellation",
+        "The provider did not acknowledge the subagent cancellation request",
       )),
     }
+  }
+
+  pub fn get_subagent_cancellation_receipt(
+    &self,
+    request: CancelSessionSubagentRequest,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
+    self.check_managed_workspace().map_err(InteractionError::unavailable)?;
+    if request.request_id.is_nil() {
+      return Err(InteractionError::invalid("Use a nonzero request ID"));
+    }
+    // The observation names the original runtime and native parent. The
+    // receipt can outlive their connection and does not revalidate history.
+    let parent = decode_session_key(&request.session_key).map_err(InteractionError::invalid)?;
+    self.sessions.runtimes.subagent_cancellation_receipt(
+      &SessionTarget {
+        runtime_id: request.runtime_id,
+        instance_id: request.instance_id,
+        session_id: Some(parent.session_id),
+      },
+      &request.request_id.to_string(),
+      &request.subagent_id,
+      &request.child_session_id,
+    )
   }
 
   async fn execute_session_extension(
     &self,
     session_key: String,
     expected_instance: Option<String>,
+    expected_runtime: Option<String>,
     request_id: Uuid,
     command: Command,
   ) -> Result<(RpcSessionBinding, Reply), InteractionError> {
@@ -551,9 +580,14 @@ impl ViewerService {
       return Err(InteractionError::invalid("Use a nonzero request ID"));
     }
     let target = self
-      .control_target(session_key)
+      .control_target(session_key.clone())
       .await
       .map_err(InteractionError::unavailable)?;
+    if expected_runtime.is_some() && target.session_key != session_key {
+      return Err(InteractionError::invalid(
+        "Use the exact session key reported by the daemon",
+      ));
+    }
     let guard = self.sessions.gate(&target).await;
     if self
       .sessions
@@ -568,6 +602,16 @@ impl ViewerService {
     }
     let manager = self.sessions.runtimes.clone();
     let binding = live_binding(&manager, &target.session_key, expected_instance.as_deref())?;
+    if binding.target.session_id.as_deref() != Some(target.input.session_id.as_str())
+      || expected_runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime != &binding.target.runtime_id)
+    {
+      return Err(InteractionError::new(
+        ErrorKind::StaleTarget,
+        "The observed session runtime changed",
+      ));
+    }
     // A caller can cancel its HTTP request while the provider owns the change.
     tokio::spawn(async move {
       let _guard = guard;

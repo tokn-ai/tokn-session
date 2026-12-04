@@ -69,15 +69,11 @@ async fn sdk_answers_child_questions_and_permissions_from_the_exact_parent() -> 
   let offset = model.requests().len();
   assert_admitted(parent.send(&spawn).await?.status);
   let spawned = wait_for_fixture_request(&model, offset, |request| {
-    !is_fixture_child(request) && tool_result(request, "subagent").is_some()
+    !has_child_prompt(request, CHILD_PROMPT) && native_child_id(request).is_some()
   })
   .await?;
-  let result = tool_result(&spawned, "subagent").ok_or("Missing native subagent tool output")?;
-  let child_id = result
-    .split_once("sessionID: ")
-    .and_then(|(_, after)| after.split_once(')').map(|(id, _)| id))
-    .filter(|id| id.starts_with("ses_"))
-    .ok_or("Native OpenCode did not return the spawned child identity")?;
+  let child_id = native_child_id(&spawned).ok_or("Native OpenCode did not return the spawned child identity")?;
+  let child_id = child_id.as_str();
   wait_for_child_history(&parent, &parent_id, child_id).await?;
   wait_ready(&parent).await?;
 
@@ -155,7 +151,7 @@ async fn sdk_answers_child_questions_and_permissions_from_the_exact_parent() -> 
 
   let allow = wait_for_child_interaction(&parent, child_id, InteractionKind::Permission).await?;
   let question_result = wait_for_fixture_request(&model, offset, |request| {
-    is_fixture_child(request) && tool_result(request, "question").is_some()
+    has_child_prompt(request, CHILD_PROMPT) && tool_result(request, "question").is_some()
   })
   .await?;
   assert!(tool_result(&question_result, "question").is_some_and(|output| output.contains(ANSWER)));
@@ -229,7 +225,7 @@ async fn sdk_answers_child_questions_and_permissions_from_the_exact_parent() -> 
     model
       .requests()
       .iter()
-      .filter(|request| is_fixture_child(request))
+      .filter(|request| has_child_prompt(request, CHILD_PROMPT))
       .count(),
     3,
     "Answering or replaying responses sent an extra child model turn"
@@ -238,7 +234,7 @@ async fn sdk_answers_child_questions_and_permissions_from_the_exact_parent() -> 
   Ok(())
 }
 
-async fn launch_root(
+pub(super) async fn launch_root(
   client: &Client,
   project: &Project,
   model: &ModelServer,
@@ -252,7 +248,7 @@ async fn launch_root(
   Ok((draft.request_id, session, ready))
 }
 
-async fn wait_for_child_history(parent: &Session, parent_id: &str, child_id: &str) -> TestResult {
+pub(super) async fn wait_for_child_history(parent: &Session, parent_id: &str, child_id: &str) -> TestResult {
   tokio::time::timeout(Duration::from_secs(30), async {
     loop {
       let children = parent.children(None, 8).await?;
@@ -304,9 +300,15 @@ async fn wait_until_resolved(parent: &Session) -> TestResult {
   .map_err(|_| "OpenCode retained a child interaction after the exact response")?
 }
 
-fn is_fixture_child(request: &Value) -> bool {
-  has_message(request, "user", CHILD_PROMPT)
-    && has_message(request, "user", "You are a subagent spawned by another session.")
+pub(super) fn native_child_id(request: &Value) -> Option<String> {
+  let result = tool_result(request, "subagent")?;
+  let (_, after) = result.split_once("sessionID: ")?;
+  let (id, _) = after.split_once(')')?;
+  id.starts_with("ses_").then(|| id.to_owned())
+}
+
+pub(super) fn has_child_prompt(request: &Value, prompt: &str) -> bool {
+  has_message(request, "user", prompt) && has_message(request, "user", "You are a subagent spawned by another session.")
 }
 
 async fn scripted_model() -> TestResult<ModelServer> {
@@ -320,7 +322,7 @@ async fn scripted_model() -> TestResult<ModelServer> {
     ) {
       return Some(ModelStep::text("OpenCode child attention fixture"));
     }
-    if is_fixture_child(request) {
+    if has_child_prompt(request, CHILD_PROMPT) {
       return match child_steps.fetch_add(1, Ordering::SeqCst) {
         0 => Some(ModelStep::tool_call(
           "question",

@@ -13,6 +13,9 @@ struct ServerState {
   session_tool_denials_route: AtomicBool,
   restricted_session_response: StdMutex<Value>,
   child_interaction_routes: AtomicBool,
+  child_interrupt_route_disabled: AtomicBool,
+  child_interrupt_response: StdMutex<Value>,
+  active_response: StdMutex<Option<Value>>,
   child_forms: StdMutex<Value>,
   child_permissions: StdMutex<Value>,
   child_sessions: StdMutex<BTreeMap<String, Value>>,
@@ -270,6 +273,12 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
         document["paths"][path] = json!({"get":{}});
       }
     }
+    if state.child_interrupt_route_disabled.load(Ordering::Relaxed) {
+      document["paths"]
+        .as_object_mut()
+        .unwrap()
+        .remove("/api/session/{sessionID}/interrupt");
+    }
     document
   };
   let session =
@@ -293,7 +302,9 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
     ("GET", "/api/session/ses_1") => json!({"data":session()}),
     ("GET", "/api/session/ses_restricted") => state.restricted_session_response.lock().unwrap().clone(),
     ("GET", "/api/session/active") => {
-      if state.idle.load(Ordering::Acquire) {
+      if let Some(active) = state.active_response.lock().unwrap().as_ref() {
+        active.clone()
+      } else if state.idle.load(Ordering::Acquire) {
         json!({"data":{}})
       } else {
         json!({"data":{"ses_1":{"type":"running"}}})
@@ -351,6 +362,7 @@ fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16,
         json!({"data":admission})
       }
     }
+    ("POST", "/api/session/ses_child/interrupt") => state.child_interrupt_response.lock().unwrap().clone(),
     (
       "POST",
       "/api/session/ses_1/interrupt"
@@ -570,6 +582,206 @@ fn runtime_target(adapter: &OpenCodeAdapter) -> RuntimeTarget {
     expected_instance_id: descriptor.instance_id,
     provider: descriptor.provider,
   }
+}
+
+#[tokio::test]
+async fn active_child_capabilities_require_native_current_routes() {
+  for (current, metadata, interrupt, can_list, can_interrupt) in [
+    (false, true, true, false, false),
+    (true, false, true, false, false),
+    (true, true, false, true, false),
+    (true, true, true, true, true),
+  ] {
+    let server = Server::start().await;
+    server.state.current.store(current, Ordering::Relaxed);
+    server.state.child_interaction_routes.store(metadata, Ordering::Relaxed);
+    server
+      .state
+      .child_interrupt_route_disabled
+      .store(!interrupt, Ordering::Relaxed);
+    let adapter = server.adapter().await;
+    let capabilities = adapter.descriptor().capabilities;
+    assert_eq!(capabilities.supports(Operation::ListSubagents), can_list);
+    assert_eq!(capabilities.supports(Operation::CancelSubagent), can_interrupt);
+    adapter.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn active_subagents_are_exact_direct_children_at_the_parent_location() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.child_interaction_routes.store(true, Ordering::Relaxed);
+  *server.state.child_sessions.lock().unwrap() = BTreeMap::from([
+    (
+      "ses_child".into(),
+      json!({"id":"ses_child","location":location(),"parentID":"ses_1","agent":"explore","title":"Inspect this project"}),
+    ),
+    (
+      "ses_other".into(),
+      json!({"id":"ses_other","location":{"directory":"/other"},"parentID":"ses_other_root"}),
+    ),
+    (
+      "ses_nested".into(),
+      json!({"id":"ses_nested","location":location(),"parentID":"ses_child"}),
+    ),
+    (
+      "ses_fork".into(),
+      json!({"id":"ses_fork","location":location(),"fork":{"sessionID":"ses_1"}}),
+    ),
+    (
+      "ses_idle".into(),
+      json!({"id":"ses_idle","location":location(),"parentID":"ses_1"}),
+    ),
+  ]);
+  *server.state.active_response.lock().unwrap() = Some(json!({"data":{
+    "ses_1":{"type":"running"},
+    "ses_child":{"type":"running"},
+    "ses_other":{"type":"running"},
+    "ses_nested":{"type":"running"},
+    "ses_fork":{"type":"running"},
+    "ses_departed":{"type":"running"},
+  }}));
+  let adapter = server.adapter().await;
+  let list = || request(&adapter, "active-children", Command::ListSubagents);
+  let Reply::Subagents(children) = adapter.execute(list()).await.unwrap() else {
+    panic!("Expected a native active child roster");
+  };
+  assert_eq!(
+    children,
+    [Subagent {
+      id: "ses_child".into(),
+      session_id: "ses_child".into(),
+      kind: "explore".into(),
+      description: "Inspect this project".into(),
+      codex: None,
+    }]
+  );
+  assert!(
+    !server
+      .state
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|(_, path, _)| { path.starts_with("/api/session/ses_idle?") })
+  );
+
+  server
+    .state
+    .child_sessions
+    .lock()
+    .unwrap()
+    .get_mut("ses_child")
+    .unwrap()["location"] = json!({"directory":"/other"});
+  assert_eq!(adapter.execute(list()).await.unwrap_err().kind, ErrorKind::StaleTarget);
+
+  let overflowing: BTreeMap<_, _> = (0..129)
+    .map(|index| (format!("ses_overflow_{index}"), json!({"type":"running"})))
+    .collect();
+  *server.state.active_response.lock().unwrap() = Some(json!({"data":overflowing}));
+  assert_eq!(adapter.execute(list()).await.unwrap_err().kind, ErrorKind::Unavailable);
+  assert!(
+    !server
+      .state
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|(_, path, _)| { path.starts_with("/api/session/ses_overflow_") })
+  );
+  assert!(server.mutations().is_empty());
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_subagent_checks_fresh_parent_and_activity_and_requires_native_acknowledgement() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.child_interaction_routes.store(true, Ordering::Relaxed);
+  *server.state.active_response.lock().unwrap() =
+    Some(json!({"data":{"ses_child":{"type":"running"},"ses_1":{"type":"running"}}}));
+  server.state.child_sessions.lock().unwrap().insert(
+    "ses_child".into(),
+    json!({"id":"ses_child","location":location(),"parentID":"ses_other"}),
+  );
+  let adapter = server.adapter().await;
+  let cancel = |id: &str, child: &str| {
+    request(
+      &adapter,
+      "interrupt-child",
+      Command::CancelSubagent {
+        subagent_id: id.into(),
+        child_session_id: child.into(),
+      },
+    )
+  };
+  for (id, candidate) in [("ses_other", "ses_child"), ("ses_1", "ses_1"), ("", "")] {
+    let error = adapter.execute(cancel(id, candidate)).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+  }
+  assert!(
+    !server
+      .state
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|(_, path, _)| { path.starts_with("/api/session/ses_child?") })
+  );
+  for child in ["ses_child", "ses_missing"] {
+    assert_eq!(
+      adapter.execute(cancel(child, child)).await.unwrap_err().kind,
+      ErrorKind::StaleTarget
+    );
+  }
+  assert_eq!(server.active_reads(), 0);
+  assert!(server.mutations().is_empty());
+
+  server
+    .state
+    .child_sessions
+    .lock()
+    .unwrap()
+    .get_mut("ses_child")
+    .unwrap()["parentID"] = json!("ses_1");
+  for (response, expected) in [
+    (json!({"interrupted":true}), None),
+    (json!({"interrupted":false}), Some(ErrorKind::StaleTarget)),
+    (json!({"interrupted":"true"}), Some(ErrorKind::Uncertain)),
+    (
+      json!({"interrupted":true,"unexpected":true}),
+      Some(ErrorKind::Uncertain),
+    ),
+    (json!(null), Some(ErrorKind::Uncertain)),
+  ] {
+    *server.state.child_interrupt_response.lock().unwrap() = response;
+    let result = adapter.execute(cancel("ses_child", "ses_child")).await;
+    if let Some(kind) = expected {
+      assert_eq!(result.unwrap_err().kind, kind);
+    } else {
+      assert!(matches!(result.unwrap(), Reply::Acknowledged));
+    }
+  }
+  *server.state.active_response.lock().unwrap() = Some(json!({"data":{"ses_1":{"type":"running"}}}));
+  assert_eq!(
+    adapter
+      .execute(cancel("ses_child", "ses_child"))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::StaleTarget
+  );
+  let posts = server.mutations();
+  assert_eq!(posts.len(), 5);
+  for (_, path, body) in posts {
+    assert_eq!(
+      path,
+      "/api/session/ses_child/interrupt?location%5Bdirectory%5D=%2Ftest%2Fproject"
+    );
+    assert_eq!(body, json!({}));
+  }
+  adapter.close().await.unwrap();
 }
 
 #[tokio::test]

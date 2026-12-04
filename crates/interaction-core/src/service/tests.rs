@@ -11,6 +11,7 @@ struct FakeAdapter {
   started: Notify,
   mcp_error: Mutex<Option<InteractionError>>,
   query_waiting: Mutex<Option<oneshot::Receiver<()>>>,
+  child_interactions: Mutex<Vec<PendingInteraction>>,
   close_waiting: Mutex<Option<oneshot::Receiver<()>>>,
   close_started: Notify,
   close_finished: AtomicUsize,
@@ -38,6 +39,7 @@ impl FakeAdapter {
       started: Notify::new(),
       mcp_error: Mutex::new(None),
       query_waiting: Mutex::new(None),
+      child_interactions: Mutex::new(Vec::new()),
       close_waiting: Mutex::new(None),
       close_started: Notify::new(),
       close_finished: AtomicUsize::new(0),
@@ -95,13 +97,18 @@ impl InteractionAdapter for FakeAdapter {
           pending_inputs: Some(0),
           revision: None,
         })),
-        Command::PendingInteractions => {
+        Command::PendingInteractions | Command::PendingChildInteractions => {
+          let snapshot = if matches!(request.command, Command::PendingChildInteractions) {
+            Reply::ChildInteractions(self.child_interactions.lock().unwrap().clone())
+          } else {
+            Reply::Interactions(vec![question("first"), question("second")])
+          };
           let wait = self.query_waiting.lock().unwrap().take();
           if let Some(wait) = wait {
             self.started.notify_one();
             let _ = wait.await;
           }
-          Ok(Reply::Interactions(vec![question("first"), question("second")]))
+          Ok(snapshot)
         }
         Command::ReplaceMcpServers { .. } => {
           let wait = self.waiting.lock().unwrap().take();
@@ -172,6 +179,52 @@ fn mcp_adapter() -> Arc<FakeAdapter> {
   descriptor.provider = Provider::Grok;
   descriptor.capabilities = descriptor.capabilities.clone().with(Operation::ReplaceMcpServers);
   adapter
+}
+
+#[tokio::test]
+async fn child_cancellation_receipt_survives_detach_and_preserves_exact_scope() {
+  use MutationReceiptStatus::{Acknowledged, Unknown};
+
+  let service = InteractionService::default();
+  let mut adapter = FakeAdapter::new();
+  let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+  descriptor.capabilities = descriptor.capabilities.clone().with(Operation::CancelSubagent);
+  service.register(adapter.clone()).unwrap();
+  let original = request(
+    "cancel-child",
+    Command::CancelSubagent {
+      subagent_id: "subagent".into(),
+      child_session_id: "native-child".into(),
+    },
+  );
+  let read = |target, child| service.subagent_cancellation_receipt(target, &original.request_id, "subagent", child);
+
+  assert_eq!(read(&original.target, "native-child").unwrap(), Unknown);
+  for _ in 0..2 {
+    assert!(matches!(
+      service.execute(original.clone()).await.unwrap(),
+      Reply::Acknowledged
+    ));
+  }
+  service
+    .detach(&original.target.runtime_id, &original.target.instance_id)
+    .await
+    .unwrap();
+  assert!(service.snapshots().is_empty());
+  assert_eq!(read(&original.target, "native-child").unwrap(), Acknowledged);
+  assert_eq!(
+    read(&original.target, "other-child").unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  let other_parent = SessionTarget {
+    session_id: Some("other-parent".into()),
+    ..original.target.clone()
+  };
+  assert_eq!(
+    read(&other_parent, "native-child").unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -779,6 +832,73 @@ async fn baseline_queries_cannot_resurrect_an_interaction_after_newer_events() {
   let snapshot = service.snapshot("test").unwrap();
   assert_eq!(snapshot.pending_interactions.len(), 1);
   assert_eq!(snapshot.pending_interactions[0].interaction_id, "newer");
+}
+
+#[tokio::test]
+async fn child_queries_ignore_state_updates_and_refresh_a_resolved_callback() {
+  for resolved in [false, true] {
+    let service = InteractionService::default();
+    let mut adapter = FakeAdapter::new();
+    let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+    descriptor.capabilities = descriptor.capabilities.clone().with(Operation::ChildInteractions);
+    *adapter.child_interactions.lock().unwrap() = vec![PendingInteraction {
+      session_id: Some("child".into()),
+      ..question("child-question")
+    }];
+    service.register(adapter.clone()).unwrap();
+    let mut events = service.subscribe();
+    let (release, wait) = oneshot::channel();
+    *adapter.query_waiting.lock().unwrap() = Some(wait);
+    let querying = service.clone();
+    let query = tokio::spawn(async move {
+      querying
+        .execute(request("children", Command::PendingChildInteractions))
+        .await
+    });
+    adapter.started.notified().await;
+    let (session_id, kind) = if resolved {
+      adapter.child_interactions.lock().unwrap().clear();
+      (
+        "child",
+        RuntimeEventKind::InteractionResolved {
+          interaction_id: "child-question".into(),
+        },
+      )
+    } else {
+      (
+        "unrelated",
+        RuntimeEventKind::State(SessionState {
+          session_id: Some("unrelated".into()),
+          status: ExecutionState::Running,
+          model: None,
+          pending_inputs: None,
+          revision: None,
+        }),
+      )
+    };
+    adapter
+      .events
+      .send(RuntimeEvent {
+        runtime_id: "test".into(),
+        instance_id: "instance".into(),
+        session_id: Some(session_id.into()),
+        sequence: 1,
+        kind,
+      })
+      .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+      .await
+      .unwrap()
+      .unwrap();
+    release.send(()).unwrap();
+    let Reply::ChildInteractions(items) = query.await.unwrap().unwrap() else {
+      panic!("Expected child interactions");
+    };
+    let expected = usize::from(!resolved);
+    assert_eq!(items.len(), expected);
+    assert_eq!(service.snapshot("test").unwrap().pending_interactions.len(), expected);
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1 + usize::from(resolved));
+  }
 }
 
 #[test]

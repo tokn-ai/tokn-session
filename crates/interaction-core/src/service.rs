@@ -13,6 +13,7 @@ const MAX_RUNTIMES: usize = 64;
 const MAX_SESSIONS: usize = 1024;
 const MAX_INTERACTIONS: usize = 256;
 const MAX_SUBAGENTS: usize = 512;
+const CHILD_INTERACTION_READ_RETRIES: usize = 2;
 
 type Outcome = Result<Reply, InteractionError>;
 type InteractionKey = (Option<String>, String);
@@ -32,6 +33,7 @@ pub struct RuntimeSnapshot {
 
 struct Cache {
   generation: u64,
+  interaction_generation: u64,
   connected: bool,
   recovery_required: bool,
   reattach_required: bool,
@@ -47,6 +49,7 @@ impl Default for Cache {
   fn default() -> Self {
     Self {
       generation: 0,
+      interaction_generation: 0,
       connected: false,
       recovery_required: true,
       reattach_required: false,
@@ -61,8 +64,21 @@ impl Default for Cache {
   }
 }
 impl Cache {
-  fn invalidate(&mut self) {
+  fn interactions_changed(&mut self) {
     self.generation = self.generation.wrapping_add(1);
+    self.interaction_generation = self.interaction_generation.wrapping_add(1);
+  }
+
+  fn query_generation(&self, child_interactions: bool) -> u64 {
+    if child_interactions {
+      self.interaction_generation
+    } else {
+      self.generation
+    }
+  }
+
+  fn invalidate(&mut self) {
+    self.interactions_changed();
     self.recovery_required = true;
     for scope in self
       .states
@@ -293,21 +309,50 @@ impl InteractionService {
     request_id: &str,
     servers: &[McpServer],
   ) -> Result<McpReplacementReceiptStatus, InteractionError> {
+    validate_mcp_servers(servers)?;
+    self.mutation_receipt_status(
+      target,
+      request_id,
+      &Command::ReplaceMcpServers {
+        servers: servers.to_vec(),
+      },
+    )
+  }
+
+  /// Inspect the cancellation from this daemon even after the adapter is gone.
+  pub fn subagent_cancellation_receipt(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    subagent_id: &str,
+    child_session_id: &str,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
+    validate_subagent_cancellation(target, subagent_id, child_session_id)?;
+    self.mutation_receipt_status(
+      target,
+      request_id,
+      &Command::CancelSubagent {
+        subagent_id: subagent_id.into(),
+        child_session_id: child_session_id.into(),
+      },
+    )
+  }
+
+  fn mutation_receipt_status(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    command: &Command,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
     validate_id(request_id)?;
     validate_id(&target.runtime_id)?;
     validate_id(&target.instance_id)?;
     let native_id = target
       .session_id
       .as_deref()
-      .ok_or_else(|| InteractionError::invalid("MCP replacement receipts require an explicit native session ID"))?;
+      .ok_or_else(|| InteractionError::invalid("Native mutation receipts require an explicit session ID"))?;
     validate_id(native_id)?;
-    validate_mcp_servers(servers)?;
-    let (scope, fingerprint) = mutation_receipt_identity(
-      target,
-      &Command::ReplaceMcpServers {
-        servers: servers.to_vec(),
-      },
-    )?;
+    let (scope, fingerprint) = mutation_receipt_identity(target, command)?;
     let outcome = self
       .0
       .admission
@@ -317,12 +362,12 @@ impl InteractionService {
       .lookup(request_id, &scope, &fingerprint)
       .map_err(receipt_error)?;
     Ok(match outcome {
-      None => McpReplacementReceiptStatus::Unknown,
-      Some(Ok(Reply::Pending)) => McpReplacementReceiptStatus::Pending,
-      Some(Ok(Reply::Acknowledged)) => McpReplacementReceiptStatus::Acknowledged,
-      Some(Err(error)) if error.kind == ErrorKind::Uncertain => McpReplacementReceiptStatus::Uncertain,
-      Some(Err(_)) => McpReplacementReceiptStatus::Failed,
-      Some(Ok(_)) => McpReplacementReceiptStatus::Uncertain,
+      None => MutationReceiptStatus::Unknown,
+      Some(Ok(Reply::Pending)) => MutationReceiptStatus::Pending,
+      Some(Ok(Reply::Acknowledged)) => MutationReceiptStatus::Acknowledged,
+      Some(Err(error)) if error.kind == ErrorKind::Uncertain => MutationReceiptStatus::Uncertain,
+      Some(Err(_)) => MutationReceiptStatus::Failed,
+      Some(Ok(_)) => MutationReceiptStatus::Uncertain,
     })
   }
 
@@ -341,8 +386,7 @@ impl InteractionService {
       child_session_id,
     } = &request.command
     {
-      validate_id(subagent_id)?;
-      validate_id(child_session_id)?;
+      validate_subagent_cancellation(&request.target, subagent_id, child_session_id)?;
     }
     if let Command::RespondChild { child_session_id, .. } = &request.command {
       validate_id(child_session_id)?;
@@ -420,33 +464,7 @@ impl InteractionService {
       validate_edit_last_message(text, expected_message_id)?;
     }
     let Some((scope, fingerprint)) = mutation_identity else {
-      let generation = entry.cache.lock().unwrap_or_else(|error| error.into_inner()).generation;
-      let reply = entry.adapter.execute(request.clone()).await?;
-      validate_reply(&request, &reply)?;
-      let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-      if baseline_reply(&reply) && cache.generation != generation {
-        return Err(InteractionError::unavailable(
-          "Live state advanced during the query; refresh its baseline",
-        ));
-      }
-      if let Reply::ChildInteractions(items) = &reply {
-        if cache.reattach_required {
-          return Err(InteractionError::unavailable(
-            "The runtime needs reattachment before inspecting child requests",
-          ));
-        }
-        let new_entries = items
-          .iter()
-          .filter(|item| !cache.pending.contains_key(&pending_key(item)))
-          .count();
-        if new_entries > MAX_INTERACTIONS.saturating_sub(cache.pending.len()) {
-          return Err(InteractionError::unavailable(
-            "The runtime cannot retain more child interaction requests",
-          ));
-        }
-      }
-      apply_reply(&mut cache, &request, &reply);
-      return Ok(reply);
+      return query_runtime(&entry, &request).await;
     };
     if request.target.session_id.is_none() {
       return Err(InteractionError::invalid(
@@ -662,6 +680,57 @@ fn current_descriptor(entry: &RuntimeEntry) -> Result<RuntimeDescriptor, Interac
   Ok(descriptor)
 }
 
+async fn query_runtime(entry: &RuntimeEntry, request: &InteractionRequest) -> Outcome {
+  let child_interactions = matches!(request.command, Command::PendingChildInteractions);
+  let mut retries = if child_interactions {
+    CHILD_INTERACTION_READ_RETRIES
+  } else {
+    0
+  };
+  loop {
+    if entry.closing.load(Ordering::Acquire) {
+      return Err(InteractionError::unavailable("Runtime is closing"));
+    }
+    let generation = entry
+      .cache
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .query_generation(child_interactions);
+    let reply = entry.adapter.execute(request.clone()).await?;
+    validate_reply(request, &reply)?;
+    let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+    if baseline_reply(&reply) && cache.query_generation(child_interactions) != generation {
+      // Re-read on the same adapter. A racing callback must not be replaced
+      // by an older observation, and this read cannot start or answer one.
+      if retries > 0 {
+        retries -= 1;
+        continue;
+      }
+      return Err(InteractionError::unavailable(
+        "Live state advanced during the query; refresh its baseline",
+      ));
+    }
+    if let Reply::ChildInteractions(items) = &reply {
+      if cache.reattach_required {
+        return Err(InteractionError::unavailable(
+          "The runtime needs reattachment before inspecting child requests",
+        ));
+      }
+      let new_entries = items
+        .iter()
+        .filter(|item| !cache.pending.contains_key(&pending_key(item)))
+        .count();
+      if new_entries > MAX_INTERACTIONS.saturating_sub(cache.pending.len()) {
+        return Err(InteractionError::unavailable(
+          "The runtime cannot retain more child interaction requests",
+        ));
+      }
+    }
+    apply_reply(&mut cache, request, &reply);
+    return Ok(reply);
+  }
+}
+
 fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), InteractionError> {
   let matches = match (&request.command, reply) {
     (Command::Metadata, Reply::Metadata(_))
@@ -757,7 +826,12 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> bool {
   {
     cache.invalidate();
   }
-  if !matches!(event.kind, RuntimeEventKind::Native(_)) {
+  if matches!(
+    event.kind,
+    RuntimeEventKind::InteractionRequested(_) | RuntimeEventKind::InteractionResolved { .. }
+  ) {
+    cache.interactions_changed();
+  } else if !matches!(event.kind, RuntimeEventKind::Native(_)) {
     cache.generation = cache.generation.wrapping_add(1);
   }
   cache.last_sequence = Some(event.sequence);
@@ -824,11 +898,9 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
   if cache.reattach_required {
     return;
   }
-  if baseline_reply(reply) {
-    cache.generation = cache.generation.wrapping_add(1);
-  }
   match reply {
     Reply::State(state) => {
+      cache.generation = cache.generation.wrapping_add(1);
       if cache.states.len() < MAX_SESSIONS || cache.states.contains_key(&state.session_id) {
         cache.states.insert(state.session_id.clone(), state.clone());
         cache.state_baselines.insert(state.session_id.clone());
@@ -837,6 +909,7 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
       cache.connected = true;
     }
     Reply::Interactions(interactions) => {
+      cache.interactions_changed();
       let in_scope =
         |session: &Option<String>| request.target.session_id.is_none() || session == &request.target.session_id;
       cache.pending.retain(|(session, _), _| !in_scope(session));
@@ -860,13 +933,16 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
     Reply::ChildInteractions(items) => {
       // This is an observation across several children, not an authoritative
       // baseline for the parent or for other sessions on this runtime.
-      cache
-        .pending
-        .extend(items.iter().map(|item| (pending_key(item), item.clone())));
+      if !items.is_empty() {
+        cache.interactions_changed();
+        cache
+          .pending
+          .extend(items.iter().map(|item| (pending_key(item), item.clone())));
+      }
     }
     Reply::Acknowledged => {
       if let Some((key, _)) = response_route(request) {
-        cache.generation = cache.generation.wrapping_add(1);
+        cache.interactions_changed();
         cache.pending.remove(&key);
         cache.claims.remove(&key);
       }
@@ -946,6 +1022,25 @@ pub fn validate_edit_last_message(text: &str, expected_message_id: &str) -> Resu
 fn validate_id(id: &str) -> Result<(), InteractionError> {
   if id.is_empty() || id.len() > 512 || id.trim() != id || id.chars().any(char::is_control) {
     return Err(InteractionError::invalid("Invalid interaction identity"));
+  }
+  Ok(())
+}
+
+fn validate_subagent_cancellation(
+  target: &SessionTarget,
+  subagent_id: &str,
+  child_session_id: &str,
+) -> Result<(), InteractionError> {
+  validate_id(subagent_id)?;
+  validate_id(child_session_id)?;
+  if target
+    .session_id
+    .as_deref()
+    .is_none_or(|parent| parent == child_session_id)
+  {
+    return Err(InteractionError::invalid(
+      "Cancellation requires an explicit parent and a distinct child session",
+    ));
   }
   Ok(())
 }

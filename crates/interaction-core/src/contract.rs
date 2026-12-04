@@ -432,6 +432,19 @@ pub enum Reply {
   Pending,
 }
 
+/// The daemon's retained outcome for one exact native change. Acknowledgment
+/// describes the provider's reply; later runtime activity has its own state.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationReceiptStatus {
+  Pending,
+  Acknowledged,
+  Uncertain,
+  Failed,
+  /// There is no matching retained admission in this process.
+  Unknown,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {

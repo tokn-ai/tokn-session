@@ -142,6 +142,14 @@ Only the approved local write runs, and response retries leave the original
 parent prompt and child unchanged. The parent receives an SDK interaction
 invalidation while the child's question is pending.
 
+The active child case holds three native OpenCode children and a parent reply.
+Each parent sees only its own active children. The SDK interrupts one exact
+child and observes its native cancellation report while the parent, sibling,
+and unrelated child complete normally. An unsubmitted receipt is unknown,
+an exact retry reuses its acknowledgement, and a fresh interrupt of the idle
+child fails. A fresh SDK client recovers the acknowledgement after the runtime
+closes without sending model input or starting another runtime.
+
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its
 session-scoped MCP catalog against a disposable stdio tool. A fresh client

@@ -228,6 +228,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
     result=0
     run_case sdk_recovers_questions_permissions_and_turns_in_the_original_session || result=1
     run_case child_attention::sdk_answers_child_questions_and_permissions_from_the_exact_parent || result=1
+    run_case live_subagents::sdk_interrupts_only_the_selected_opencode_child || result=1
     run_case extensions::sdk_applies_opencode_extensions_to_a_managed_runtime || result=1
     run_case extensions::session_denials::sdk_keeps_opencode_tool_denials_on_one_session || result=1
     if [ -n "$2" ]; then

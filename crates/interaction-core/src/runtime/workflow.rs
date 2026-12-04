@@ -277,6 +277,19 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .map_err(public_command_error)
   }
 
+  pub fn subagent_cancellation_receipt(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    subagent_id: &str,
+    child_session_id: &str,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
+    self
+      .0
+      .interactions
+      .subagent_cancellation_receipt(target, request_id, subagent_id, child_session_id)
+  }
+
   pub(super) async fn verify_guarded_input(
     &self,
     target: &SessionTarget,

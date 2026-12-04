@@ -6,6 +6,7 @@ mod forms;
 mod live;
 mod managed;
 mod normalize;
+mod subagents;
 mod transport;
 
 use base64::Engine;
@@ -389,14 +390,27 @@ impl OpenCodeAdapter {
 
   async fn fetch_session(&self, id: &str) -> Result<Envelope<wire::SessionInfo>, InteractionError> {
     let envelope: Envelope<wire::SessionInfo> = self.inner.transport.json(&["api", "session", id]).await?;
-    if envelope.data.id != id {
+    Self::check_session_identity(&envelope.data, id)?;
+    self.check_location(&envelope.data.location)?;
+    Ok(envelope)
+  }
+
+  fn check_session_identity(info: &wire::SessionInfo, expected_id: &str) -> Result<(), InteractionError> {
+    if info.id != expected_id {
       return Err(InteractionError::new(
         ErrorKind::StaleTarget,
         "OpenCode returned another session",
       ));
     }
-    self.check_location(&envelope.data.location)?;
-    Ok(envelope)
+    Ok(())
+  }
+
+  async fn scoped_session_info(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
+    let envelope = self.fetch_session(id).await?;
+    if let Some(location) = &envelope.location {
+      self.check_location(location)?;
+    }
+    Ok(envelope.data)
   }
 
   async fn session(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
@@ -859,9 +873,11 @@ impl InteractionAdapter for OpenCodeAdapter {
         Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
           "This adapter does not expose MCP configuration for a single session",
         )),
-        Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
-          "This adapter does not expose live subagent management",
-        )),
+        Command::ListSubagents => self.list_active_subagents(session).await.map(Reply::Subagents),
+        Command::CancelSubagent {
+          subagent_id,
+          child_session_id,
+        } => self.interrupt_subagent(session, &subagent_id, &child_session_id).await,
         Command::CancelTurn => {
           self.require_v2_session(session).await?;
           self.ensure_open()?;
@@ -1016,6 +1032,15 @@ fn capabilities(document: &Value, dialect: api::Dialect) -> Result<Capabilities,
       .all(|path| route(path, "get"))
   {
     capabilities = capabilities.with(Operation::ChildInteractions);
+  }
+  if dialect == api::Dialect::Current
+    && capabilities.supports(Operation::State)
+    && route("/api/session/{sessionID}", "get")
+  {
+    capabilities = capabilities.with(Operation::ListSubagents);
+    if capabilities.supports(Operation::CancelTurn) {
+      capabilities = capabilities.with(Operation::CancelSubagent);
+    }
   }
   Ok(capabilities)
 }
