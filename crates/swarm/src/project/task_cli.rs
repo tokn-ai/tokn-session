@@ -10,9 +10,10 @@ use crate::{print_json, print_json_line, print_line};
 
 use super::artifacts::ArtifactSummary;
 use super::attention::{self, AttentionView};
+use super::blockers::Blocker;
 use super::cli::{self, display_job, display_review_summary};
 use super::transport::Client;
-use super::{Credential, ProjectSnapshot, ReviewSummary, SharedJob, artifact_cli};
+use super::{Credential, ProjectSnapshot, ReviewSummary, SharedJob, artifact_cli, blocker_cli};
 
 #[derive(Args)]
 pub(super) struct TaskArgs {
@@ -36,6 +37,7 @@ struct TaskView<'a> {
   job_owners: BTreeMap<Uuid, &'a str>,
   reviews: Vec<&'a ReviewSummary>,
   artifacts: Vec<&'a ArtifactSummary>,
+  blockers: Vec<&'a Blocker>,
   attention: AttentionView<'a>,
 }
 
@@ -115,6 +117,11 @@ impl<'a> TaskView<'a> {
         .iter()
         .filter(|artifact| artifact.task == task.id)
         .collect(),
+      blockers: snapshot
+        .blockers
+        .iter()
+        .filter(|blocker| blocker.task == task.id)
+        .collect(),
       attention: attention::task(snapshot, credential.member_id, &task.id),
     })
   }
@@ -125,6 +132,9 @@ impl<'a> TaskView<'a> {
       self.revision, self.board_revision
     ))?;
     crate::print_task(self.task, false)?;
+    for blocker in &self.blockers {
+      blocker_cli::display(blocker)?;
+    }
     if self.jobs.is_empty() {
       print_line(format_args!("No workers dispatched for this task"))?;
     }
@@ -137,6 +147,6 @@ impl<'a> TaskView<'a> {
     for artifact in &self.artifacts {
       artifact_cli::display_summary(artifact)?;
     }
-    attention::display_items(&self.attention)
+    attention::display_items(&self.attention, false)
   }
 }

@@ -33,6 +33,7 @@ const COMMAND_PATH: &str = "/v1/command";
 const WATCH_PATH: &str = "/v1/watch";
 const TIMELINE_WATCH_PATH: &str = "/v1/watch/timeline";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
+const TASK_BLOCKERS_PATH: &str = "/v2/features/task-blockers";
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -80,10 +81,13 @@ impl WireVersion {
   fn reply(self, mut reply: Reply) -> Reply {
     if self == Self::V1 {
       match &mut reply {
-        Reply::Snapshot(snapshot) => snapshot
-          .reviews
-          .iter_mut()
-          .for_each(|review| omit_failure_diagnostics(&mut review.evidence)),
+        Reply::Snapshot(snapshot) => {
+          snapshot.blockers.clear();
+          snapshot
+            .reviews
+            .iter_mut()
+            .for_each(|review| omit_failure_diagnostics(&mut review.evidence));
+        }
         Reply::Review(Some(review)) => omit_failure_diagnostics(&mut review.evidence),
         Reply::Timeline(batch) => {
           for event in &mut batch.events {
@@ -265,7 +269,8 @@ pub(super) fn router(store: Store, port: u16) -> Router {
   let routes = WireVersion::V1
     .routes()
     .merge(WireVersion::V2.routes())
-    .route(CAPABILITIES_PATH, get(|| async { Json(Capabilities { version: 2 }) }));
+    .route(CAPABILITIES_PATH, get(|| async { Json(Capabilities { version: 2 }) }))
+    .route(TASK_BLOCKERS_PATH, get(|| async { Json(Capabilities { version: 1 }) }));
   project_router(routes, store, port)
 }
 
@@ -354,6 +359,9 @@ async fn read_command(version: WireVersion, request: Request) -> Result<Command,
   let mut json = Request::new(Body::from(bytes.clone()));
   *json.headers_mut() = headers;
   let command = body(json.extract().await)?;
+  if is_blocker_command(&command) {
+    return Err(invalid_body(StatusCode::BAD_REQUEST));
+  }
   if matches!(&command, Command::PublishReview { .. }) {
     let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid_body(StatusCode::BAD_REQUEST))?;
     if raw["evidence"].get("failure_diagnostics").is_some() {
@@ -361,6 +369,10 @@ async fn read_command(version: WireVersion, request: Request) -> Result<Command,
     }
   }
   Ok(command)
+}
+
+fn is_blocker_command(command: &Command) -> bool {
+  matches!(command, Command::ReportBlocker { .. } | Command::ResolveBlocker { .. })
 }
 
 async fn project_command(
@@ -642,6 +654,103 @@ mod tests {
         assert_eq!(json.contains("\"failure_diagnostics\":"), version == WireVersion::V2);
       }
     }
+  }
+
+  #[tokio::test]
+  async fn blockers_use_v2_mutations_and_snapshots_without_changing_v1_reads() {
+    let (_directory, store, owner) = project();
+    store
+      .command(
+        Some(&owner),
+        Command::Update {
+          expected_revision: 1,
+          change: super::super::Change::Add {
+            task: "build".into(),
+            assignee: "lead".into(),
+            prompt: "Build the export".into(),
+          },
+        },
+      )
+      .unwrap();
+    let command = Command::ReportBlocker {
+      task: "build".into(),
+      id: Uuid::new_v4(),
+      note: "Choose a release date".into(),
+    };
+    let app = router(store, PORT);
+    let response = app
+      .clone()
+      .oneshot(post(COMMAND_PATH, &command, Some(&owner)))
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+      .clone()
+      .oneshot(post(WireVersion::V2.command(), &command, Some(&owner)))
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for version in [WireVersion::V1, WireVersion::V2] {
+      let request = post(version.command(), &Command::Snapshot, Some(&owner));
+      let watched = post(version.watch(), &WatchRequest { after: 0 }, Some(&owner));
+      for (request, envelope) in [(request, true), (watched, false)] {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+          .await
+          .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let snapshot = if envelope { &json["data"] } else { &json };
+        if version == WireVersion::V2 {
+          assert_eq!(snapshot["blockers"][0]["note"], "Choose a release date");
+        } else {
+          assert!(snapshot.get("blockers").is_none());
+        }
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn blocker_client_checks_v2_feature_support_before_posting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_directory, store, owner) = project();
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let client = Client::new(port, identity.cert.der()).unwrap();
+    let listener = TlsListener::new(socket, identity.cert.der().to_vec(), identity.key_pair.serialize_der()).unwrap();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let attempts = posts.clone();
+    let routes = Router::new()
+      .route(CAPABILITIES_PATH, get(|| async { Json(Capabilities { version: 2 }) }))
+      .route(
+        WireVersion::V2.command(),
+        axum::routing::post(move || async move {
+          attempts.fetch_add(1, Ordering::Relaxed);
+          StatusCode::BAD_REQUEST
+        }),
+      );
+    let server = tokio::spawn(async move { axum::serve(listener, project_router(routes, store, port)).await });
+    let result = client
+      .command(
+        Some(&owner),
+        Command::ReportBlocker {
+          task: "build".into(),
+          id: Uuid::new_v4(),
+          note: "Choose a release date".into(),
+        },
+      )
+      .await;
+    assert!(
+      result
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("Update the Swarm project host")
+    );
+    assert_eq!(posts.load(Ordering::Relaxed), 0);
+    server.abort();
   }
 
   #[tokio::test]
@@ -1354,12 +1463,30 @@ impl Client {
 
   pub(crate) async fn command(&self, credential: Option<&Credential>, mut command: Command) -> Result<Reply> {
     let version = self.wire_version().await?;
+    if is_blocker_command(&command) {
+      self.require_task_blockers(version).await?;
+    }
     if version == WireVersion::V1
       && let Command::PublishReview { evidence, .. } = &mut command
     {
       evidence.failure_diagnostics = None;
     }
     self.post(version, version.command(), credential, &command).await
+  }
+
+  async fn require_task_blockers(&self, version: WireVersion) -> Result<()> {
+    const UPGRADE: &str = "Update the Swarm project host before reporting or resolving task blockers";
+    ensure!(version == WireVersion::V2, UPGRADE);
+    // Older v2 replicas accept ordinary reads but lack this command. Probe
+    // the pinned host before submitting, and never retry a mutation here.
+    let response = receive(self.http.get(format!("{}{TASK_BLOCKERS_PATH}", self.base))).await?;
+    ensure!(!response.route_absent(), UPGRADE);
+    let capability: Capabilities = response.json()?;
+    ensure!(
+      capability.version == 1,
+      "Unrecognized Swarm task blocker protocol version"
+    );
+    Ok(())
   }
 
   pub(crate) async fn watch(&self, credential: &Credential, after: u64) -> Result<Option<ProjectSnapshot>> {

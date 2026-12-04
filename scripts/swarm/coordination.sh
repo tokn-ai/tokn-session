@@ -407,6 +407,9 @@ drive "$owner" "$pilot_native" "DOCKER_TOOL_PLAN $coord_revision" DOCKER_PLAN_CO
 project "$owner" status | jq -e '[.tasks[].id] | sort == ["export-a", "export-b"]' >/dev/null
 printf '%s\n' 'The pilot coordinator planned both shared tasks through its scoped tools.'
 
+source "$scenario_dir/task-blockers.sh"
+run_task_blockers
+
 prepare_worktrees
 drive "$owner" "$pilot_native" "DOCKER_TOOL_DISPATCH $reviewer_id" DOCKER_DISPATCH_COMPLETE
 coord_jobs=$(settled_jobs)

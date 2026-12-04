@@ -289,6 +289,27 @@ Use `project attention --watch` to follow the queue or `--watch --after` with
 the last activity revision to resume it. Read an agent's private request on
 the worker client with `project job JOB_ID --local`.
 
+### Report a task blocker
+
+A teammate can record a human decision or dependency needed for an open task.
+Open blockers appear in project and task attention, including tasks awaiting
+their first worker. Choose a request ID once and reuse the same ID and note if
+the response was interrupted.
+
+```sh
+blocker_id=$(uuidgen)
+tokn-swarm project blocker report examples --id "$blocker_id" \
+  --note 'Choose the calendar format before the next review.'
+tokn-swarm project attention
+tokn-swarm project blocker resolve "$blocker_id" --note 'Use iCalendar.'
+tokn-swarm project task examples
+```
+
+The project's owner, current task assignee, or original reporter can resolve
+the blocker. The task view retains the original report and the attributed
+resolution. An unresolved blocker remains in attention until someone resolves
+it, even if the task is marked complete.
+
 ### Follow a task through review
 
 `project task` shows the current assignment and handoffs, workers and their
