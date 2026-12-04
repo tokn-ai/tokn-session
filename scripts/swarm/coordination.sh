@@ -431,7 +431,7 @@ check_once "$owner" "$coord_worker_a" 'Create synthetic export A.'
 check_once "$owner" "$coord_worker_b" 'Create synthetic export B.'
 model_counts | jq -e '.workers == ["A", "B"]' >/dev/null
 
-coord_request=$(pending_request)
+coord_request=$(wait_for 'the reviewer can read the pending peer request' 8 0.25 pending_request)
 request_id=$(printf '%s\n' "$coord_request" | jq -er .id)
 request_revision=$(printf '%s\n' "$coord_request" | jq -er .revision)
 drive "$owner" "$pilot_native" "DOCKER_TOOL_DISPATCH $reviewer_id" DOCKER_DISPATCH_COMPLETE 2
@@ -439,7 +439,8 @@ drive "$owner" "$pilot_native" "DOCKER_TOOL_DISPATCH $reviewer_id" DOCKER_DISPAT
 [ "$(worker_session "$coord_job_a")" = "$coord_worker_a" ] &&
   [ "$(worker_session "$coord_job_b")" = "$coord_worker_b" ] ||
   fail "Dispatch replay replaced a native worker"
-[ "$(pending_request)" = "$coord_request" ] || fail "Dispatch replay duplicated the peer request"
+replayed_request=$(wait_for 'the reviewer can read the same peer request after dispatch replay' 8 0.25 pending_request)
+[ "$replayed_request" = "$coord_request" ] || fail "Dispatch replay duplicated the peer request"
 check_once "$owner" "$coord_worker_a" 'Create synthetic export A.'
 check_once "$owner" "$coord_worker_b" 'Create synthetic export B.'
 printf '%s\n' 'Both approved workers overlapped. Dispatch replay preserved their jobs, native sessions, and peer request.'
