@@ -164,6 +164,10 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     selection: Option<RuntimeSelection>,
   ) -> Result<SessionBinding, String> {
     self.ensure_open()?;
+    let owner_key = format!("{provider:?}:{native_id}");
+    let gate = self.gate(&format!("session:{owner_key}"));
+    let _guard = gate.lock().await;
+    self.ensure_open()?;
     if let Some(binding) = self.binding(&key) {
       if binding.target.session_id.as_deref() != Some(native_id.as_str()) {
         return Err("This session is bound to another native session".into());
@@ -188,15 +192,32 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       Some(selection) => (selection.profile_id, selection.expected_revision),
       None => self.0.host.select_profile(provider, &cwd).await?,
     };
+    let partition = self
+      .0
+      .host
+      .history_launch_partition(&key, provider, &native_id, &cwd)
+      .await?;
+    let runtime_id = profile_runtime_id(&profile_id, revision, partition.as_ref());
+    {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      if let Some(owner) = state.binding_owners.get(&owner_key) {
+        if owner.runtime_id != runtime_id
+          || !state.runtimes.get(&runtime_id).is_some_and(|runtime| {
+            runtime.info.instance_id == owner.instance_id
+              && runtime.info.profile_revision == revision
+              && runtime.info.provider == provider
+              && runtime.info.status == "connected"
+          })
+        {
+          return Err("This session already has another runtime owner; close its instance before reconnecting".into());
+        }
+      }
+    }
     let info = self
-      .start_inner(StartRuntimeRequest {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        profile_id: profile_id.clone(),
-        expected_revision: revision,
-      })
+      .start_inner(&profile_id, revision, partition.as_ref(), Some(provider))
       .await?;
     self
-      .bind_inner(key, profile_id, info.instance_id, native_id, provider)
+      .bind_owned_session(key, profile_id, info.instance_id, native_id, provider)
       .await
   }
 
@@ -248,6 +269,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
 
   /// Explicitly relinquish a verified idle binding without stopping a shared
   /// provider server. Failure or uncertain state preserves the ownership lease.
+  /// Isolated sessions keep their owner until their runtime is closed.
   pub async fn release_binding(&self, key: &str) -> Result<(), String> {
     self.ensure_open()?;
     let Some(binding) = self.binding(key) else {
@@ -255,12 +277,14 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     };
     let provider = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      state
+      let record = state
         .runtimes
         .get(&binding.target.runtime_id)
-        .ok_or("Runtime is unavailable")?
-        .info
-        .provider
+        .ok_or("Runtime is unavailable")?;
+      if record.partitioned {
+        return Err("Close the isolated runtime before releasing its session ownership".into());
+      }
+      record.info.provider
     };
     let native_id = binding
       .target

@@ -16,8 +16,9 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, InputDeliveryStatus, InputReceipt, ManagedSessionStatus, McpServer, McpServerState, McpServers, McpTransport,
-  Message, Provider, Session, Uuid,
+  Client, InputDeliveryStatus, InputReceipt, InteractionKind, InteractionResponse, ManagedSessionStatus, McpServer,
+  McpServerState, McpServers, McpTransport, Message, PendingRequest, PermissionDecision, Provider, ResponseReceipt,
+  Session, Uuid,
 };
 
 const SERVER: &str = "sdk_fixture";
@@ -295,6 +296,84 @@ fn is_title_request(request: &Value) -> bool {
   request["tools"]
     .as_array()
     .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "session_title")
+}
+
+struct GrokFixtureSpawn<'a> {
+  agent: &'a str,
+  prompt: &'a str,
+  description: &'a str,
+  background: bool,
+}
+
+async fn wait_for_grok_fixture_child(
+  session: &Session,
+  model: &ModelServer,
+  spawn: GrokFixtureSpawn<'_>,
+) -> TestResult<Value> {
+  tokio::time::timeout(Duration::from_secs(45), async {
+    let mut approved = false;
+    loop {
+      if let Some(request) = foreground_requests(model)
+        .into_iter()
+        .find(|request| has_user_message(request, spawn.prompt))
+      {
+        assert!(approved, "Grok started the fixture child before exact approval");
+        return Ok(request);
+      }
+      let pending = session
+        .pending_interactions()
+        .await
+        .map_err(|error| format!("Could not observe fixture permissions for {}: {error}", spawn.agent))?;
+      for pending in pending {
+        let PendingRequest::Native(ref native) = pending.request else {
+          return Err("Unexpected managed dialog before spawning the Grok fixture child".into());
+        };
+        if native.response_pending {
+          continue;
+        }
+        assert!(!approved, "Repeated Grok child permission");
+        assert_eq!(native.kind, InteractionKind::Permission);
+        assert_eq!(native.title, spawn.description);
+        let details: Value = serde_json::from_str(native.details.as_deref().ok_or("Missing Grok permission preview")?)?;
+        let input = &details["input"];
+        assert_eq!(input["variant"], "Task");
+        assert_eq!(input["description"], spawn.description);
+        assert_eq!(input["prompt"], spawn.prompt);
+        assert_eq!(input["subagent_type"], spawn.agent);
+        assert_eq!(input["run_in_background"], spawn.background);
+        assert!(native.permission_decisions.contains(&PermissionDecision::AllowOnce));
+        let ResponseReceipt::Native(receipt) = session
+          .respond(
+            &pending,
+            Uuid::new_v4(),
+            InteractionResponse::Permission {
+              decision: PermissionDecision::AllowOnce,
+            },
+          )
+          .await
+          .map_err(|error| format!("Could not approve fixture child {}: {error}", spawn.agent))?
+        else {
+          return Err("Expected a receipt for the exact Grok child permission".into());
+        };
+        assert!(matches!(
+          receipt.status,
+          InputDeliveryStatus::Accepted | InputDeliveryStatus::Pending
+        ));
+        approved = true;
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
+  .await
+  .map_err(|_| format!("Grok did not reach the model for fixture child {}", spawn.agent))?
+}
+
+fn has_user_message(request: &Value, text: &str) -> bool {
+  request["messages"].as_array().is_some_and(|messages| {
+    messages
+      .iter()
+      .any(|message| message["role"] == "user" && message["content"].to_string().contains(text))
+  })
 }
 
 fn foreground_requests(model: &ModelServer) -> Vec<Value> {

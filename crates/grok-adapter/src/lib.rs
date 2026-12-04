@@ -94,14 +94,12 @@ struct Session {
   prompts: BTreeMap<String, Prompt>,
   queue: Option<queue::NativeQueue>,
   initial_mcp: Option<mcp::McpBaseline>,
-  plugin_fingerprint: Option<plugins::PluginFingerprint>,
 }
 struct Inner {
   descriptor: Mutex<RuntimeDescriptor>,
   directory: PathBuf,
   transport: transport::Transport,
-  packages: Mutex<plugins::SessionPackages>,
-  session_plugins_supported: AtomicBool,
+  package: Option<plugins::ProcessPackage>,
   native: Mutex<acp::AgentCapabilities>,
   agent: Mutex<Option<acp::AgentInfo>>,
   sessions: Mutex<BTreeMap<String, Session>>,
@@ -134,6 +132,15 @@ impl GrokAdapter {
     options: LaunchOptions,
     web_policy: GrokWebPolicy,
   ) -> Result<Self, GrokLaunchError> {
+    Self::launch_with_extensions_and_cleanup(options, web_policy, &[]).await
+  }
+
+  /// Start an owned process with native web settings and one private subagent package.
+  pub async fn launch_with_extensions_and_cleanup(
+    options: LaunchOptions,
+    web_policy: GrokWebPolicy,
+    subagents: &[GrokSubagent],
+  ) -> Result<Self, GrokLaunchError> {
     if options.runtime_id.is_empty() || !options.directory.is_absolute() || !options.directory.is_dir() {
       return Err(GrokLaunchError::not_started(InteractionError::invalid(
         "Grok requires a runtime ID and absolute project directory",
@@ -142,8 +149,14 @@ impl GrokAdapter {
     validate_arguments(&options.arguments).map_err(GrokLaunchError::not_started)?;
     let directory = std::fs::canonicalize(&options.directory)
       .map_err(|_| GrokLaunchError::not_started(InteractionError::invalid("Grok project directory is unavailable")))?;
+    let package = plugins::ProcessPackage::install(&directory, subagents).map_err(GrokLaunchError::not_started)?;
     // ACP launch can fail while installing async pipes after spawning.
-    let (transport, stdout) = transport::Transport::launch(&options, web_policy).map_err(|error| GrokLaunchError {
+    let (transport, stdout) = transport::Transport::launch(
+      &options,
+      web_policy,
+      package.as_ref().map(plugins::ProcessPackage::path),
+    )
+    .map_err(|error| GrokLaunchError {
       error,
       cleanup_confirmed: false,
     })?;
@@ -158,8 +171,7 @@ impl GrokAdapter {
       }),
       directory,
       transport,
-      packages: Mutex::new(Default::default()),
-      session_plugins_supported: AtomicBool::new(false),
+      package,
       native: Mutex::new(Default::default()),
       agent: Mutex::new(None),
       sessions: Mutex::new(BTreeMap::new()),
@@ -203,14 +215,18 @@ impl GrokAdapter {
           "Disabling Grok's native web tools requires the verified Grok Build 1.0.96 shell",
         ));
       }
+      if inner.package.is_some() && !plugins::supported(grok_shell, metadata.agent_version) {
+        return Err(InteractionError::unsupported(
+          "Private subagent packages require the verified Grok Build 1.0.96 shell",
+        ));
+      }
       let native_queue = queue::supported(grok_shell, metadata.agent_version);
-      let session_plugins = plugins::supported(grok_shell, metadata.agent_version, &value);
-      Ok((result, grok_shell, native_queue, session_plugins))
+      Ok((result, grok_shell, native_queue))
     });
-    let (initialization, grok_shell, native_queue, session_plugins) = match initialization {
+    let (initialization, grok_shell, native_queue) = match initialization {
       Ok(initialization) => initialization,
       Err(error) => {
-        let cleanup_confirmed = inner.transport.close().await.is_ok();
+        let cleanup_confirmed = inner.close_transport().await.is_ok();
         return Err(GrokLaunchError {
           error,
           cleanup_confirmed,
@@ -239,15 +255,17 @@ impl GrokAdapter {
     inner.descriptor.lock().unwrap().capabilities = capabilities;
     *inner.native.lock().unwrap() = initialization.agent_capabilities;
     *inner.agent.lock().unwrap() = initialization.agent_info;
-    inner
-      .session_plugins_supported
-      .store(session_plugins, Ordering::Release);
     let lease = Arc::new(Lease(Arc::downgrade(&inner)));
     Ok(Self { inner, _lease: lease })
   }
 
+  /// Verify that these definitions match the isolated process configuration.
+  pub fn validate_startup_subagents(&self, subagents: &[GrokSubagent]) -> Result<(), InteractionError> {
+    self.inner.validate_startup_subagents(subagents)
+  }
+
   pub async fn create_session(&self, model: Option<ModelIdentity>) -> Result<CreatedSession, InteractionError> {
-    self.inner.bind(None, model, None, None).await
+    self.inner.bind(None, model, None, &[]).await
   }
   /// Configure client MCP servers on the native session creation request.
   /// The first prompt waits for these endpoints to become ready.
@@ -256,21 +274,21 @@ impl GrokAdapter {
     model: Option<ModelIdentity>,
     servers: &[McpServer],
   ) -> Result<CreatedSession, InteractionError> {
-    self.inner.bind(None, model, Some(servers), None).await
+    self.inner.bind(None, model, Some(servers), &[]).await
   }
-  /// Set the MCP baseline and private subagent definitions at native creation.
+  /// Create a session with the stated MCP baseline and exact startup package.
   pub async fn create_session_with_extensions(
     &self,
     model: Option<ModelIdentity>,
     servers: &[McpServer],
     subagents: &[GrokSubagent],
   ) -> Result<CreatedSession, InteractionError> {
-    self.inner.bind(None, model, Some(servers), Some(subagents)).await
+    self.inner.bind(None, model, Some(servers), subagents).await
   }
 
   pub async fn resume_session(&self, native_id: &str) -> Result<CreatedSession, InteractionError> {
     validate_id(native_id)?;
-    self.inner.bind(Some(native_id), None, None, None).await
+    self.inner.bind(Some(native_id), None, None, &[]).await
   }
   /// Restore the client MCP servers for an exact native identity.
   /// Reusing a resident binding requires its original authorized baseline.
@@ -280,7 +298,7 @@ impl GrokAdapter {
     servers: &[McpServer],
   ) -> Result<CreatedSession, InteractionError> {
     validate_id(native_id)?;
-    self.inner.bind(Some(native_id), None, Some(servers), None).await
+    self.inner.bind(Some(native_id), None, Some(servers), &[]).await
   }
   /// Reattach an exact native session with its configured private subagent definitions.
   /// Resident packages cannot be changed in place.
@@ -291,18 +309,28 @@ impl GrokAdapter {
     subagents: &[GrokSubagent],
   ) -> Result<CreatedSession, InteractionError> {
     validate_id(native_id)?;
-    self.inner.bind(Some(native_id), None, servers, Some(subagents)).await
+    self.inner.bind(Some(native_id), None, servers, subagents).await
   }
   pub async fn close(&self) -> Result<(), InteractionError> {
     self.inner.disconnect("Grok runtime was closed");
     let _binding = self.inner.binding.lock().await;
-    self.inner.transport.close().await?;
-    self.inner.packages.lock().unwrap().clear();
-    Ok(())
+    self.inner.close_transport().await
   }
 }
 
 impl Inner {
+  fn validate_startup_subagents(&self, subagents: &[GrokSubagent]) -> Result<(), InteractionError> {
+    plugins::ProcessPackage::check_definitions(self.package.as_ref(), subagents)
+  }
+
+  async fn close_transport(&self) -> Result<(), InteractionError> {
+    self.transport.close().await?;
+    if let Some(package) = &self.package {
+      package.remove_after_reap();
+    }
+    Ok(())
+  }
+
   fn check_extension_operation(&self, operation: Operation) -> Result<(), InteractionError> {
     if self.descriptor.lock().unwrap().capabilities.supports(operation) {
       Ok(())

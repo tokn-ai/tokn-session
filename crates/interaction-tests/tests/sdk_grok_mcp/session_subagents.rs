@@ -1,8 +1,13 @@
-use super::{configure_model, foreground_requests, is_title_request, wait_for_idle_instance, wait_for_ready_session};
+use super::{
+  GrokFixtureSpawn, configure_model, foreground_requests, has_user_message, is_title_request,
+  wait_for_grok_fixture_child, wait_for_idle_instance, wait_for_input_admission, wait_for_ready_session,
+};
 use serde_json::json;
 use std::{
+  collections::BTreeSet,
   env, fs,
   path::{Path, PathBuf},
+  sync::Mutex,
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
@@ -15,9 +20,32 @@ const INITIAL_AGENT: &str = "initial-session-fixture";
 const REPLACEMENT_AGENT: &str = "replacement-session-fixture";
 const FIRST_PROMPT: &str = "Inspect custom subagents on the first fixture turn.";
 const PLAIN_PROMPT: &str = "Inspect custom subagents in the independent fixture session.";
+const PLAIN_ATTACHED_PROMPT: &str = "Inspect custom subagents after manually reattaching the plain fixture session.";
 const BOUND_PROMPT: &str = "Inspect custom subagents before reattaching this session.";
 const REPLACED_PROMPT: &str = "Inspect custom subagents after replacing the saved definitions.";
 const CLEARED_PROMPT: &str = "Inspect custom subagents after clearing the saved definitions.";
+const SPAWN_DESCRIPTION: &str = "Run the registered local fixture child";
+
+#[derive(Clone, Copy)]
+struct ChildProbe {
+  name: &'static str,
+  parent_prompt: &'static str,
+  child_prompt: &'static str,
+  child_result: &'static str,
+}
+
+const INITIAL_CHILD: ChildProbe = ChildProbe {
+  name: INITIAL_AGENT,
+  parent_prompt: "Run the first registered fixture subagent.",
+  child_prompt: "Produce the initial scoped fixture response.",
+  child_result: "Initial scoped child result from the loopback model.",
+};
+const REPLACEMENT_CHILD: ChildProbe = ChildProbe {
+  name: REPLACEMENT_AGENT,
+  parent_prompt: "Run the replacement registered fixture subagent.",
+  child_prompt: "Produce the replacement scoped fixture response.",
+  child_result: "Replacement scoped child result from the loopback model.",
+};
 
 #[tokio::test]
 #[ignore = "requires pinned native Grok in the network-disabled SDK Docker runner"]
@@ -49,6 +77,7 @@ async fn sdk_preserves_grok_session_subagent_isolation() -> TestResult {
   let key = session.session_key().await?;
   let original_native = native_id(&session).await?;
   let original_instance = wait_for_idle_instance(&session).await?;
+  execute_child(&session, &model, INITIAL_CHILD).await?;
   let expected = session.grok_subagent_configuration().await?;
   assert_eq!(expected.session_key, key);
   assert_eq!(expected.agent_names, [format!("{NAMESPACE}:{INITIAL_AGENT}")]);
@@ -60,9 +89,18 @@ async fn sdk_preserves_grok_session_subagent_isolation() -> TestResult {
   let plain_draft = client.prepare_session(&project, Provider::Grok, PLAIN_PROMPT).await?;
   let plain = client.create_session(&plain_draft).await?;
   wait_for_ready_session(&plain).await?;
-  assert_ne!(native_id(&plain).await?, original_native);
+  let plain_native = native_id(&plain).await?;
+  let plain_instance = wait_for_idle_instance(&plain).await?;
+  assert_ne!(plain_native, original_native);
+  assert_ne!(plain_instance, original_instance);
   assert!(plain.grok_subagent_configuration().await?.agent_names.is_empty());
   check_model_subagents(&model, PLAIN_PROMPT, None)?;
+
+  let plain_instance = reattach_after_close(&client, &plain, &model, &plain_instance).await?;
+  assert_eq!(native_id(&plain).await?, plain_native);
+  assert_ne!(plain_instance, original_instance);
+  send_probe(&plain, PLAIN_ATTACHED_PROMPT).await?;
+  check_model_subagents(&model, PLAIN_ATTACHED_PROMPT, None)?;
   check_project_definition(&project_path, project_definition.markdown().as_bytes())?;
 
   let saved = session
@@ -86,8 +124,10 @@ async fn sdk_preserves_grok_session_subagent_isolation() -> TestResult {
 
   let updated_instance = reattach_after_close(&client, &session, &model, &original_instance).await?;
   assert_eq!(native_id(&session).await?, original_native);
+  assert_ne!(updated_instance, plain_instance);
   send_probe(&session, REPLACED_PROMPT).await?;
   check_model_subagents(&model, REPLACED_PROMPT, Some(REPLACEMENT_AGENT))?;
+  execute_child(&session, &model, REPLACEMENT_CHILD).await?;
 
   let cleared = session.set_grok_subagent_configuration(&saved, Vec::new()).await?;
   assert_eq!(cleared.session_key, key);
@@ -97,7 +137,11 @@ async fn sdk_preserves_grok_session_subagent_isolation() -> TestResult {
   check_saved_subagents(&session, cleared.revision, &replacement, false).await?;
   assert_eq!(session.grok_subagent_configuration().await?.revision, cleared.revision);
 
-  reattach_after_close(&client, &session, &model, &updated_instance).await?;
+  let cleared_instance = reattach_after_close(&client, &session, &model, &updated_instance).await?;
+  assert_eq!(
+    cleared_instance, plain_instance,
+    "Clearing the plugin should restore the ordinary project runtime"
+  );
   let recovered = client
     .recover_session(&draft, Some(&key))
     .await?
@@ -115,8 +159,12 @@ fn definition(name: &str) -> TestResult<GrokSubagent> {
   Ok(GrokSubagent::new(
     name,
     format!("Harmless definition for {name}"),
-    "Reply with a short fixture greeting.",
+    instructions(name),
   )?)
+}
+
+fn instructions(name: &str) -> String {
+  format!("Use the registered fixture instructions for {name}.")
 }
 
 async fn check_saved_subagents(
@@ -132,17 +180,83 @@ async fn check_saved_subagents(
 }
 
 async fn fixture_model() -> TestResult<ModelServer> {
-  ModelServer::start_with_request_override(Vec::new(), |request| {
-    Some(if is_title_request(request) {
-      ModelStep::tool_call(
+  let spawned = Mutex::new(BTreeSet::new());
+  ModelServer::start_with_request_override(Vec::new(), move |request| {
+    if is_title_request(request) {
+      return Some(ModelStep::tool_call(
         "session_title",
         json!({"session_title": "Grok session subagent fixture"}),
-      )
-    } else {
-      ModelStep::text("Local fixture response.")
-    })
+      ));
+    }
+    let mut spawned = spawned.lock().unwrap();
+    for child in [INITIAL_CHILD, REPLACEMENT_CHILD] {
+      if has_user_message(request, child.child_prompt) {
+        return Some(ModelStep::text(child.child_result));
+      }
+      if has_user_message(request, child.parent_prompt) && spawned.insert(child.parent_prompt) {
+        return Some(ModelStep::tool_call(
+          "spawn_subagent",
+          json!({
+            "subagent_type": format!("{NAMESPACE}:{}", child.name),
+            "description": SPAWN_DESCRIPTION,
+            "prompt": child.child_prompt,
+            "run_in_background": false,
+          }),
+        ));
+      }
+    }
+    Some(ModelStep::text("Local fixture response."))
   })
   .await
+}
+
+async fn execute_child(session: &Session, model: &ModelServer, probe: ChildProbe) -> TestResult {
+  let parent = Message::new(Uuid::new_v4(), probe.parent_prompt);
+  assert_eq!(session.begin_send(&parent).await?.status, InputDeliveryStatus::Pending);
+  let qualified = format!("{NAMESPACE}:{}", probe.name);
+  let child = wait_for_grok_fixture_child(
+    session,
+    model,
+    GrokFixtureSpawn {
+      agent: &qualified,
+      prompt: probe.child_prompt,
+      description: SPAWN_DESCRIPTION,
+      background: false,
+    },
+  )
+  .await?;
+  let custom_instructions = instructions(probe.name);
+  assert!(
+    child["messages"].as_array().is_some_and(|messages| {
+      messages
+        .iter()
+        .any(|message| message["role"] == "system" && message["content"].to_string().contains(&custom_instructions))
+    }),
+    "The native child model did not receive the registered instructions for {qualified}"
+  );
+  wait_for_input_admission(session, &parent).await?;
+  wait_for_idle_instance(session).await?;
+  let requests = foreground_requests(model);
+  assert!(
+    requests
+      .iter()
+      .any(|request| has_user_message(request, probe.parent_prompt)
+        && request["messages"]
+          .as_array()
+          .is_some_and(|messages| messages.iter().any(|message| {
+            message["role"] == "tool" && message["content"].to_string().contains(probe.child_result)
+          }))),
+    "The native parent model did not receive the child result for {qualified}"
+  );
+  assert_eq!(
+    requests
+      .iter()
+      .filter(|request| has_user_message(request, probe.child_prompt))
+      .count(),
+    1,
+    "The fixture prompted the native child more than once"
+  );
+  Ok(())
 }
 
 fn model_subagents(model: &ModelServer, prompt: &str) -> TestResult<String> {

@@ -146,7 +146,26 @@ async fn grok_launch_does_not_claim_cleanup_when_the_transport_cannot_return_a_c
 #[tokio::test]
 async fn configured_subagents_use_a_private_package_at_create_and_exact_resume() {
   let definitions = [GrokSubagent::new("reviewer", "Review fixture code", "Read the fixture.").unwrap()];
-  let (adapter, project) = launch("plugins").await;
+  let (options, project) = launch_options("plugins-web-policy");
+  let adapter =
+    GrokAdapter::launch_with_extensions_and_cleanup(options, GrokWebPolicy::DisableSearchAndFetch, &definitions)
+      .await
+      .unwrap();
+  adapter.validate_startup_subagents(&definitions).unwrap();
+  let mut changed = definitions.clone();
+  changed[0].prompt = "Read a different fixture.".into();
+  assert_eq!(
+    adapter.validate_startup_subagents(&changed).unwrap_err().kind,
+    ErrorKind::Conflict,
+  );
+  assert_eq!(
+    adapter.create_session(None).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  assert_eq!(
+    adapter.create_session_with_mcp(None, &[]).await.unwrap_err().kind,
+    ErrorKind::Conflict,
+  );
   let created = adapter
     .create_session_with_extensions(None, &[], &definitions)
     .await
@@ -171,6 +190,10 @@ async fn configured_subagents_use_a_private_package_at_create_and_exact_resume()
     .await
     .unwrap();
   assert_eq!(resumed.target, created.target);
+  assert_eq!(
+    adapter.resume_session(native_id).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
   let error = adapter
     .resume_session_with_extensions(native_id, None, &[])
     .await
@@ -182,8 +205,16 @@ async fn configured_subagents_use_a_private_package_at_create_and_exact_resume()
   );
   adapter.close().await.unwrap();
   assert!(!path.exists());
+  assert!(
+    std::fs::read_to_string(project.path().join("methods.txt"))
+      .unwrap()
+      .ends_with("closed\n")
+  );
 
-  let (adapter, project) = launch("plugins").await;
+  let (options, project) = launch_options("plugins");
+  let adapter = GrokAdapter::launch_with_extensions_and_cleanup(options, GrokWebPolicy::Inherit, &definitions)
+    .await
+    .unwrap();
   let resumed = adapter
     .resume_session_with_extensions(native_id, None, &definitions)
     .await
@@ -199,22 +230,25 @@ async fn configured_subagents_use_a_private_package_at_create_and_exact_resume()
 #[tokio::test]
 async fn private_subagents_require_negotiation_and_exact_native_discovery() {
   let definitions = [GrokSubagent::new("reviewer", "Review fixture code", "Read the fixture.").unwrap()];
-  for scenario in ["plugins-unadvertised", "plugins-other-version"] {
-    let (adapter, project) = launch(scenario).await;
-    let error = adapter
-      .create_session_with_extensions(None, &[], &definitions)
+  for scenario in ["plugins-non-shell", "plugins-other-version"] {
+    let (options, project) = launch_options(scenario);
+    let failure = GrokAdapter::launch_with_extensions_and_cleanup(options, GrokWebPolicy::Inherit, &definitions)
       .await
-      .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Unsupported);
+      .err()
+      .expect("the runtime could not verify startup plugin support");
+    assert_eq!(failure.error.kind, ErrorKind::Unsupported);
+    assert!(failure.cleanup_confirmed);
     assert_eq!(
       std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
-      "initialize\n"
+      "initialize\nclosed\n"
     );
-    assert!(!project.path().join("plugin-path.json").exists());
-    adapter.close().await.unwrap();
+    assert!(!read_plugin_path(&project).exists());
   }
   for scenario in ["plugins-wrong-root", "plugins-conflict"] {
-    let (adapter, project) = launch(scenario).await;
+    let (options, project) = launch_options(scenario);
+    let adapter = GrokAdapter::launch_with_extensions_and_cleanup(options, GrokWebPolicy::Inherit, &definitions)
+      .await
+      .unwrap();
     let error = adapter
       .create_session_with_extensions(None, &[], &definitions)
       .await
@@ -229,6 +263,20 @@ async fn private_subagents_require_negotiation_and_exact_native_discovery() {
     adapter.close().await.unwrap();
     assert!(!path.exists());
   }
+  let (adapter, project) = launch("prefer-standard").await;
+  assert_eq!(
+    adapter
+      .create_session_with_extensions(None, &[], &definitions)
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Conflict
+  );
+  assert_eq!(
+    std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+    "initialize\n"
+  );
+  adapter.close().await.unwrap();
 }
 
 fn read_plugin_path(project: &TempDir) -> PathBuf {

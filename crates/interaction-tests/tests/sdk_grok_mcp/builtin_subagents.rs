@@ -1,4 +1,7 @@
-use super::{configure_model, is_title_request, wait_for_input_admission, wait_for_ready_session};
+use super::{
+  GrokFixtureSpawn, configure_model, has_user_message, is_title_request, wait_for_grok_fixture_child,
+  wait_for_input_admission, wait_for_ready_session,
+};
 use serde_json::{Value, json};
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -9,8 +12,7 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  Client, Event, Events, InputDeliveryStatus, InteractionKind, InteractionResponse, Message, PendingRequest,
-  PermissionDecision, Provider, ResponseReceipt, Session, Uuid,
+  Client, Event, Events, InputDeliveryStatus, Message, Provider, Uuid,
   grok::{GrokBuiltinSubagent, GrokSubagent},
 };
 
@@ -62,7 +64,17 @@ async fn sdk_preserves_grok_builtin_subagent_tools() -> TestResult {
       assert_eq!(retry.request_id, started.request_id);
       assert_eq!(retry.status, InputDeliveryStatus::Pending, "{profile} {name}");
       wait_for_spawn_attention(&mut events, &session_key).await?;
-      let request = wait_for_child(&session, &model, profile, builtin).await?;
+      let request = wait_for_grok_fixture_child(
+        &session,
+        &model,
+        GrokFixtureSpawn {
+          agent: builtin.name(),
+          prompt: &child_prompt(profile, builtin),
+          description: SPAWN_DESCRIPTION,
+          background: true,
+        },
+      )
+      .await?;
       wait_for_input_admission(&session, &message).await?;
       assert_eq!(
         model
@@ -146,94 +158,12 @@ async fn wait_for_spawn_attention(events: &mut Events, session_key: &str) -> Tes
   .map_err(|_| "Grok did not publish the keyed permission event")?
 }
 
-async fn wait_for_child(
-  session: &Session,
-  model: &ModelServer,
-  profile: &str,
-  builtin: GrokBuiltinSubagent,
-) -> TestResult<Value> {
-  let prompt = child_prompt(profile, builtin);
-  let mut approved = false;
-  tokio::time::timeout(Duration::from_secs(45), async {
-    loop {
-      if let Some(request) = model
-        .requests()
-        .into_iter()
-        .find(|request| !is_title_request(request) && has_user_message(request, &prompt))
-      {
-        return Ok(request);
-      }
-      let pending = session
-        .pending_interactions()
-        .await
-        .map_err(|error| format!("Could not observe {profile} {} permissions: {error}", builtin.name()))?;
-      for pending in pending {
-        let PendingRequest::Native(ref native) = pending.request else {
-          return Err("Unexpected managed dialog before spawning the Grok fixture child".into());
-        };
-        if native.response_pending {
-          continue;
-        }
-        let details: Value = serde_json::from_str(native.details.as_deref().ok_or("Missing Grok permission preview")?)?;
-        assert!(!approved, "Repeated Grok child permission");
-        assert_eq!(native.kind, InteractionKind::Permission);
-        assert_eq!(native.title, SPAWN_DESCRIPTION);
-        assert_eq!(details["input"]["variant"], "Task");
-        assert_eq!(details["input"]["description"], SPAWN_DESCRIPTION);
-        assert_eq!(details["input"]["prompt"], prompt);
-        assert_eq!(details["input"]["subagent_type"], builtin.name());
-        assert_eq!(details["input"]["run_in_background"], true);
-        assert!(native.permission_decisions.contains(&PermissionDecision::AllowOnce));
-        let ResponseReceipt::Native(receipt) = session
-          .respond(
-            &pending,
-            Uuid::new_v4(),
-            InteractionResponse::Permission {
-              decision: PermissionDecision::AllowOnce,
-            },
-          )
-          .await
-          .map_err(|error| {
-            format!(
-              "Could not approve the {profile} {} fixture spawn: {error}",
-              builtin.name()
-            )
-          })?
-        else {
-          return Err("Expected a receipt for the exact Grok child permission".into());
-        };
-        assert!(matches!(
-          receipt.status,
-          InputDeliveryStatus::Accepted | InputDeliveryStatus::Pending
-        ));
-        approved = true;
-      }
-      tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-  })
-  .await
-  .map_err(|_| {
-    format!(
-      "Grok did not reach the model for the {profile} {} child",
-      builtin.name()
-    )
-  })?
-}
-
 fn parent_prompt(profile: &str, builtin: GrokBuiltinSubagent) -> String {
   format!("Start the {profile} {} fixture subagent", builtin.name())
 }
 
 fn child_prompt(profile: &str, builtin: GrokBuiltinSubagent) -> String {
   format!("{CHILD_PROMPT} from the {profile} {} child", builtin.name())
-}
-
-fn has_user_message(request: &Value, text: &str) -> bool {
-  request["messages"].as_array().is_some_and(|messages| {
-    messages
-      .iter()
-      .any(|message| message["role"] == "user" && message["content"].to_string().contains(text))
-  })
 }
 
 fn is_initial_parent_request(request: &Value, prompt: &str) -> bool {

@@ -1,4 +1,4 @@
-//! Private, read-only packages for Grok's session plugin input.
+//! One private, read-only plugin package for an isolated Grok process.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,30 +12,27 @@ use tokn_grok_protocol::subagents::{
   GrokSubagent, GrokSubagentArtifact, SESSION_SUBAGENT_PLUGIN_NAME, render_session_subagents,
 };
 
-const MAX_SESSION_PACKAGES: usize = 128;
 const MAX_NATIVE_PLUGINS: usize = 512;
-pub(super) type PluginFingerprint = [u8; 32];
+type PluginFingerprint = [u8; 32];
 
-pub(super) fn supported(grok_shell: bool, version: Option<&str>, value: &Value) -> bool {
-  grok_shell
-    && version == Some(grok_acp::TESTED_SESSION_PLUGIN_VERSION)
-    && value["_meta"][grok_acp::SESSION_PLUGIN_DIRS_CAPABILITY] == true
+pub(super) fn supported(grok_shell: bool, version: Option<&str>) -> bool {
+  grok_shell && version == Some(grok_acp::TESTED_PROCESS_PLUGIN_VERSION)
 }
 
-pub(super) struct SessionPackage {
+struct Package {
   fingerprint: PluginFingerprint,
   artifacts: Vec<GrokSubagentArtifact>,
 }
 
-impl SessionPackage {
-  pub(super) fn prepare(definitions: &[GrokSubagent]) -> Result<Option<Self>, InteractionError> {
+impl Package {
+  fn prepare(definitions: &[GrokSubagent]) -> Result<Option<Self>, InteractionError> {
     if definitions.is_empty() {
       return Ok(None);
     }
     let artifacts =
       render_session_subagents(definitions).map_err(|error| InteractionError::invalid(error.to_string()))?;
     let mut digest = Sha256::new();
-    digest.update(b"tokn-grok-session-subagents-v1");
+    digest.update(b"tokn-grok-process-subagents-v1");
     for artifact in &artifacts {
       let markdown = artifact.markdown().as_bytes();
       digest.update((markdown.len() as u64).to_be_bytes());
@@ -45,18 +42,6 @@ impl SessionPackage {
       fingerprint: digest.finalize().into(),
       artifacts,
     }))
-  }
-
-  pub(super) fn fingerprint(&self) -> PluginFingerprint {
-    self.fingerprint
-  }
-
-  fn names(&self) -> BTreeSet<&str> {
-    self
-      .artifacts
-      .iter()
-      .filter_map(|artifact| artifact.relative_path().file_stem()?.to_str())
-      .collect()
   }
 
   fn write(&self, dir: &Path) -> Result<(), InteractionError> {
@@ -72,21 +57,18 @@ impl SessionPackage {
   }
 }
 
-#[derive(Default)]
-pub(super) struct SessionPackages {
-  directories: BTreeMap<PluginFingerprint, TempDir>,
+pub(super) struct ProcessPackage {
+  directory: PathBuf,
+  cleanup: Mutex<Option<TempDir>>,
+  fingerprint: PluginFingerprint,
+  names: BTreeSet<String>,
 }
 
-impl SessionPackages {
-  pub(super) fn install(&mut self, project: &Path, package: &SessionPackage) -> Result<PathBuf, InteractionError> {
-    if let Some(dir) = self.directories.get(&package.fingerprint()) {
-      return Ok(dir.path().to_owned());
-    }
-    if self.directories.len() >= MAX_SESSION_PACKAGES {
-      return Err(InteractionError::unavailable(
-        "Grok has too many private session packages",
-      ));
-    }
+impl ProcessPackage {
+  pub(super) fn install(project: &Path, definitions: &[GrokSubagent]) -> Result<Option<Self>, InteractionError> {
+    let Some(package) = Package::prepare(definitions)? else {
+      return Ok(None);
+    };
     let parent = std::env::temp_dir().canonicalize().map_err(|_| package_io())?;
     let checkout = project
       .ancestors()
@@ -98,26 +80,54 @@ impl SessionPackages {
       ));
     }
     let mut builder = tempfile::Builder::new();
-    builder.prefix("tokn-grok-session-");
+    builder.prefix("tokn-grok-runtime-");
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
       builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let dir = builder.tempdir_in(parent).map_err(|_| package_io())?;
+    let mut dir = builder.tempdir_in(parent).map_err(|_| package_io())?;
     if dir.path().to_str().is_none() {
       return Err(package_io());
     }
     package.write(dir.path())?;
-    let path = dir.path().to_owned();
-    // Register before sending the native mutation. The provider could have
-    // consumed the path even if its confirmation never arrives.
-    self.directories.insert(package.fingerprint(), dir);
-    Ok(path)
+    // Once spawn is attempted, an unconfirmed failure must preserve the
+    // package. Only the confirmed child-reaping path closes the directory.
+    dir.disable_cleanup(true);
+    Ok(Some(Self {
+      directory: dir.path().to_owned(),
+      cleanup: Mutex::new(Some(dir)),
+      fingerprint: package.fingerprint,
+      names: definitions
+        .iter()
+        .map(|definition| definition.name().to_owned())
+        .collect(),
+    }))
   }
 
-  pub(super) fn clear(&mut self) {
-    self.directories.clear();
+  pub(super) fn path(&self) -> &Path {
+    &self.directory
+  }
+
+  pub(super) fn remove_after_reap(&self) {
+    let directory = self.cleanup.lock().unwrap().take();
+    if let Some(directory) = directory {
+      let _ = directory.close();
+    }
+  }
+
+  pub(super) fn check_definitions(
+    current: Option<&Self>,
+    definitions: &[GrokSubagent],
+  ) -> Result<(), InteractionError> {
+    let requested = Package::prepare(definitions)?.map(|package| package.fingerprint);
+    if current.map(|package| package.fingerprint) != requested {
+      return Err(InteractionError::new(
+        ErrorKind::Conflict,
+        "This Grok process was started with different private subagent definitions",
+      ));
+    }
+    Ok(())
   }
 }
 
@@ -125,8 +135,7 @@ impl Inner {
   pub(super) async fn verify_session_package(
     &self,
     session: &str,
-    path: &Path,
-    package: &SessionPackage,
+    package: &ProcessPackage,
   ) -> Result<(), InteractionError> {
     let reply = self
       .transport
@@ -147,15 +156,15 @@ impl Inner {
       return Err(unverified_package());
     }
     let entry: grok_acp::SessionPluginEntry = decode(entry, false).map_err(|_| unverified_package())?;
-    let names: BTreeSet<_> = entry.agent_names.iter().map(String::as_str).collect();
-    if entry.root != path
+    let names: BTreeSet<_> = entry.agent_names.iter().collect();
+    if entry.root != package.path()
       || entry.scope != "cli"
       || !entry.enabled
       || !entry.trusted
       || entry.conflict.is_some()
       || entry.agent_count != names.len()
       || entry.agent_names.len() != names.len()
-      || names != package.names()
+      || names.iter().copied().ne(package.names.iter())
       || entry.skill_count != 0
       || entry.hook_count != 0
       || entry.mcp_server_count != 0
@@ -184,4 +193,20 @@ fn package_io() -> InteractionError {
 
 fn unverified_package() -> InteractionError {
   InteractionError::uncertain("Grok did not confirm the exact private subagent package for this session")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_package_survives_drop_without_confirmed_process_cleanup() {
+    let project = tempfile::tempdir().unwrap();
+    let definitions = [GrokSubagent::new("reviewer", "Review the fixture", "Read the fixture.").unwrap()];
+    let package = ProcessPackage::install(project.path(), &definitions).unwrap().unwrap();
+    let directory = package.path().to_owned();
+    drop(package);
+    assert!(directory.join("agents/reviewer.md").is_file());
+    fs::remove_dir_all(directory).unwrap();
+  }
 }

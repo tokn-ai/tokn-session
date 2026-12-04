@@ -123,7 +123,21 @@ fn queue_peer(observe_admission: bool) {
 
 fn plugin_peer(scenario: &str) {
   let trace = std::path::PathBuf::from(std::env::var("ACP_FIXTURE_TRACE").unwrap());
-  let mut plugin_root = None;
+  let args: Vec<_> = std::env::args().skip(1).collect();
+  let mut prefix = vec!["--no-auto-update"];
+  if scenario == "plugins-web-policy" {
+    prefix.push("--disable-web-search");
+  }
+  prefix.extend(["agent", "--no-leader", "--plugin-dir"]);
+  assert_eq!(&args[..prefix.len()], prefix.as_slice());
+  assert_eq!(args.len(), prefix.len() + 2);
+  assert_eq!(args.last().unwrap(), "stdio");
+  let plugin_root = std::path::Path::new(&args[prefix.len()]);
+  assert!(plugin_root.is_absolute());
+  let private_agent = plugin_root.join("agents/reviewer.md");
+  assert!(private_agent.is_file());
+  let plugin_root_json = format!("{:?}", args[prefix.len()]);
+  std::fs::write(trace.with_file_name("plugin-path.json"), &plugin_root_json).unwrap();
   for line in io::stdin().lock().lines() {
     let line = line.unwrap();
     let method = field(&line, "method");
@@ -133,31 +147,23 @@ fn plugin_peer(scenario: &str) {
     match method {
       "initialize" => {
         let version = if scenario == "plugins-other-version" { "1.0.97" } else { "1.0.96" };
-        let advertised = scenario != "plugins-unadvertised";
+        let grok_shell = scenario != "plugins-non-shell";
         reply(id, &format!(
-          r#"{{"protocolVersion":1,"_meta":{{"grokShell":true,"agentVersion":"{version}","x.ai/pluginDirs":{advertised}}},"agentCapabilities":{{"sessionCapabilities":{{"resume":{{}}}}}}}}"#
+          r#"{{"protocolVersion":1,"_meta":{{"grokShell":{grok_shell},"agentVersion":"{version}"}},"agentCapabilities":{{"sessionCapabilities":{{"resume":{{}}}}}}}}"#
         ));
       }
       "session/new" | "session/resume" => {
         assert!(line.contains(r#""yoloMode":false"#));
         assert!(line.contains(r#""autoMode":false"#));
+        assert!(!line.contains("pluginDirs"));
         if method == "session/resume" {
           assert!(line.contains(r#""sessionId":"fixture-session""#));
-        }
-        if let Some((_, array)) = line.split_once(r#""pluginDirs":["#) {
-          let (without_end_quote, _) = array.split_once(r#""]"#).unwrap();
-          let root = format!(r#"{without_end_quote}""#);
-          std::fs::write(trace.with_file_name("plugin-path.json"), &root).unwrap();
-          plugin_root = Some(root);
         }
         reply(id, r#"{"sessionId":"fixture-session","_meta":{"sessionId":"fixture-session"}}"#);
       }
       "_x.ai/plugins/list" => {
         assert!(line.contains(r#""sessionId":"fixture-session""#));
-        let mut root = plugin_root.as_deref().unwrap();
-        if scenario == "plugins-wrong-root" {
-          root = r#""/unrelated""#;
-        }
+        let root = if scenario == "plugins-wrong-root" { r#""/unrelated""# } else { &plugin_root_json };
         let conflict = if scenario == "plugins-conflict" {
           r#","conflict":"Same name under the project""#
         } else {
@@ -170,6 +176,9 @@ fn plugin_peer(scenario: &str) {
       _ => panic!("Unexpected native method: {method}"),
     }
   }
+  assert!(private_agent.is_file(), "the plugin directory must survive until child shutdown");
+  let mut log = std::fs::OpenOptions::new().append(true).open(&trace).unwrap();
+  writeln!(log, "closed").unwrap();
 }
 
 fn web_policy_peer(scenario: &str) {

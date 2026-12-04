@@ -229,23 +229,22 @@ child session before cancelling.
 
 On Grok Build 1.0.96, use `grok::GrokSubagent::new` and
 `launch.with_initial_grok_subagents(agents)?` to register custom definitions
-before the first prompt. The daemon supplies a private, Markdown-only plugin
-for that session. Grok exposes the agents as `tokn-session:<name>`. A prepared
-launch includes the complete definitions in its receipt fingerprint. Keep
-the serialized launch private for exact recovery.
-
-Grok Build 1.0.96 can advertise these session-only definitions and then report
-`Unknown subagent type` when spawning one. Its spawn lookup uses the process
-plugin registry. A native `--plugin-dir` launch can run the same definitions.
-SDK-managed runtime isolation for that launch path is still pending.
+before the first prompt. The daemon starts Grok with a private Markdown-only
+package so both discovery and native spawning can resolve `tokn-session:<name>`.
+Sessions with identical definitions can share an instance of the same profile
+revision. Different packages and ordinary sessions use separate instances. A
+prepared launch includes the complete definitions in its receipt fingerprint.
+Keep the serialized launch private for exact recovery.
 
 Use `session.grok_subagent_configuration()` to read the saved revision and
 qualified names. Call `session.set_grok_subagent_configuration(&observed, agents)`
 to replace the complete list for the next attachment. An empty list clears
 it. After an interrupted write, `session.compare_grok_subagent_configuration`
 checks the exact desired definitions without returning prompt contents. A
-running attachment retains the configuration it loaded. Close its runtime
-and call `session.attach()` to apply the saved change to the same native ID.
+running attachment retains the configuration it loaded. Close its exact
+runtime and call `session.attach()` to apply the saved change to the same
+native ID. Check `runtime_inventory()` for other sessions sharing the runtime
+before closing it.
 
 `GrokSubagent::override_builtin` selects `general-purpose`, `explore`, or `plan`
 as a project definition's name. Explore and Plan keep their native base tools

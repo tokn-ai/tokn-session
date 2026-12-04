@@ -1,6 +1,7 @@
 //! Provider launcher and error policy around the shared ACP transport.
 use super::{Inner, InteractionError, LaunchOptions};
 use serde_json::Value;
+use std::path::Path;
 use tokio::process::{ChildStdout, Command};
 use tokn_grok_protocol::GrokWebPolicy;
 use tokn_interaction_core::{
@@ -16,7 +17,11 @@ impl std::ops::Deref for Transport {
   }
 }
 impl Transport {
-  pub fn launch(options: &LaunchOptions, web_policy: GrokWebPolicy) -> Result<(Self, ChildStdout), InteractionError> {
+  pub fn launch(
+    options: &LaunchOptions,
+    web_policy: GrokWebPolicy,
+    plugin_directory: Option<&Path>,
+  ) -> Result<(Self, ChildStdout), InteractionError> {
     let policy_args: &[&str] = match web_policy {
       GrokWebPolicy::Inherit => &[],
       GrokWebPolicy::DisableSearchAndFetch => &["--disable-web-search"],
@@ -26,7 +31,12 @@ impl Transport {
       .args(&options.arguments)
       .arg("--no-auto-update")
       .args(policy_args)
-      .args(["agent", "--no-leader", "stdio"])
+      .args(["agent", "--no-leader"]);
+    if let Some(directory) = plugin_directory {
+      command.arg("--plugin-dir").arg(directory);
+    }
+    command
+      .arg("stdio")
       .envs(&options.environment)
       .current_dir(&options.directory);
     let (transport, stdout) = AcpStdio::launch(command, native_error)?;

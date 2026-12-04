@@ -39,6 +39,10 @@ impl ProviderCreationOptions {
   pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, InteractionError> {
     serde_json::from_slice(&self.0).map_err(|_| InteractionError::invalid("Invalid provider creation options"))
   }
+
+  pub(crate) fn as_bytes(&self) -> &[u8] {
+    &self.0
+  }
 }
 
 impl std::fmt::Debug for ProviderCreationOptions {

@@ -259,16 +259,14 @@ a new instance attaches. Live replacement applies to the current instance.
 Apps can separately save or clear the configuration for future attachments.
 SDK protocol 8 adds typed custom Grok subagent definitions for the initial
 prompt and later attachments. The daemon verifies the exact launch intent,
-saves the configuration under the native session identity, and supplies
-Grok Build 1.0.96 with a private Markdown-only session plugin. Revision-fenced
-replacement and exact comparison apply to saved settings. New attachments
-load the saved definitions under the `tokn-session:` namespace. Explicit built-in
-overrides continue to use reviewed project artifacts.
-The pinned binary advertises session-only plugin agents, but native spawning
-returns `Unknown subagent type` because it resolves against the process plugin
-registry. An isolated execution probe verified the same definition runs with
-Grok's native `--plugin-dir` launch option. Runtime isolation for those packages
-and an acceptance case that executes a registered child are open work.
+saves the configuration under the native session identity, and starts
+Grok Build 1.0.96 with a private Markdown-only package using its native
+`--plugin-dir` option. Native child lookup uses that process registry.
+The daemon isolates the exact package and profile revision from ordinary
+instances and instances with different definitions. Revision-fenced replacement
+and exact comparison apply to saved settings. The next attachment of the same
+native ID loads the saved definitions under the `tokn-session:` namespace.
+Explicit built-in overrides continue to use reviewed project artifacts.
 SDK protocol 9 lets an app save Grok's native web search and fetch switch in a
 managed runtime profile. The policy applies to a new verified Grok Build
 1.0.96 process. A prepared session on that profile can mount an app-supplied

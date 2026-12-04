@@ -1,9 +1,10 @@
 use super::*;
-use core_runtime::{HistoryActivationError, RuntimeHandle, RuntimeOpenError};
+use core_runtime::{CreateNativeSessionRequest, HistoryActivationError, RuntimeHandle, RuntimeOpenError};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 use tokn_codex_adapter::{CodexAdapter, ThreadResumeFailure, classify_thread_resume_failure};
 use tokn_grok_protocol::subagents::GrokSubagent;
+use tokn_interaction_core::creation::ProviderCreationOptions;
 use tokn_session_tools::ToolLease;
 
 const CODEX_ARCHIVED: &str = "This Codex thread is archived. Unarchive it in Codex, then try again.";
@@ -204,9 +205,10 @@ async fn open(
   profile: &RpcResolvedProfile,
   reviewer: Option<crate::CodexHumanCommandReviewer>,
   grok_mcp_directory: Option<PathBuf>,
+  grok_subagents: &[GrokSubagent],
 ) -> Result<Handle, RuntimeOpenError> {
   if profile.profile.provider == Provider::Grok {
-    return open_grok(id, profile, grok_mcp_directory).await;
+    return open_grok(id, profile, grok_mcp_directory, grok_subagents).await;
   }
   open_other_provider(id, profile, reviewer)
     .await
@@ -347,6 +349,7 @@ async fn open_grok(
   id: &str,
   profile: &RpcResolvedProfile,
   mcp_directory: Option<PathBuf>,
+  subagents: &[GrokSubagent],
 ) -> Result<Handle, RuntimeOpenError> {
   if profile.profile.mode != RpcRuntimeMode::Managed {
     return Err(RuntimeOpenError::not_started(
@@ -383,7 +386,7 @@ async fn open_grok(
       .ok_or_else(|| RuntimeOpenError::not_started("Grok Build home is not UTF-8"))?
       .into(),
   );
-  let adapter = tokn_grok_adapter::GrokAdapter::launch_with_web_policy_and_cleanup(
+  let adapter = tokn_grok_adapter::GrokAdapter::launch_with_extensions_and_cleanup(
     tokn_grok_adapter::LaunchOptions {
       runtime_id: id.into(),
       executable: path(profile).map_err(RuntimeOpenError::not_started)?,
@@ -392,6 +395,7 @@ async fn open_grok(
       environment,
     },
     profile.profile.grok_web_policy,
+    subagents,
   )
   .await
   .map_err(|error| RuntimeOpenError {
@@ -404,6 +408,33 @@ async fn open_grok(
     directory,
     mcp_directory,
   })
+}
+
+async fn grok_attachment_configuration(
+  key: &str,
+  native_id: &str,
+  history_root: &Path,
+  directory: &Path,
+  configuration_directory: Option<&Path>,
+) -> Result<session_mcp::AttachmentConfiguration, String> {
+  let locator = crate::model::decode_session_key(key)?;
+  if locator.provider != crate::model::ViewerProvider::Grok || locator.session_id != native_id {
+    return Err("The selected history does not match the Grok Build session".into());
+  }
+  let root = history_root.to_owned();
+  let directory = directory.to_owned();
+  let native_id = native_id.to_owned();
+  let configuration = configuration_directory.map(Path::to_owned);
+  tokio::task::spawn_blocking(move || {
+    tokn_session_grok::verify_session_path(&root, &directory, &native_id, &locator.source_path)?;
+    let Some(configuration) = configuration else {
+      return Ok(session_mcp::AttachmentConfiguration::default());
+    };
+    let expected = tokn_session_grok::session_path(&root, &directory, &native_id)?;
+    session_mcp::load(&configuration, &native_id, &expected)
+  })
+  .await
+  .map_err(|_| "Could not verify Grok Build history".to_owned())?
 }
 
 fn qoder_environment(profile: &RpcResolvedProfile, history_root: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -683,27 +714,12 @@ impl core_runtime::RuntimeHandle for Handle {
         mcp_directory,
       } = self
       {
-        let locator = crate::model::decode_session_key(key).map_err(HistoryActivationError::NotActivated)?;
-        if locator.provider != crate::model::ViewerProvider::Grok || locator.session_id != id {
-          return Err(HistoryActivationError::NotActivated(
-            "The selected history does not match the Grok Build session".into(),
-          ));
-        }
-        let root = history_root.clone();
-        let directory = directory.clone();
-        let native_id = id.to_owned();
-        let configuration = mcp_directory.clone();
-        let config = tokio::task::spawn_blocking(move || {
-          tokn_session_grok::verify_session_path(&root, &directory, &native_id, &locator.source_path)?;
-          let Some(configuration) = configuration else {
-            return Ok(session_mcp::AttachmentConfiguration::default());
-          };
-          let expected = tokn_session_grok::session_path(&root, &directory, &native_id)?;
-          session_mcp::load(&configuration, &native_id, &expected)
-        })
-        .await
-        .map_err(|_| HistoryActivationError::NotActivated("Could not verify Grok Build history".into()))?
-        .map_err(HistoryActivationError::NotActivated)?;
+        let config = grok_attachment_configuration(key, id, history_root, directory, mcp_directory.as_deref())
+          .await
+          .map_err(HistoryActivationError::NotActivated)?;
+        adapter
+          .validate_startup_subagents(&config.subagents)
+          .map_err(|error| HistoryActivationError::NotActivated(error.message))?;
         adapter
           .resume_session_with_extensions(id, config.servers.as_deref(), &config.subagents)
           .await
@@ -744,6 +760,7 @@ impl Host {
     runtime_id: &str,
     profile: &RpcResolvedProfile,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
+    grok_subagents: Vec<GrokSubagent>,
   ) -> Result<Arc<dyn RuntimeHandle>, RuntimeOpenError> {
     let lease = match (&self.resolver.tool_store, profile.profile.mode) {
       (Some(store), RpcRuntimeMode::Managed) => {
@@ -758,9 +775,15 @@ impl Host {
       _ => None,
     };
     let Some(lease) = lease.map(Arc::new) else {
-      return open(runtime_id, profile, reviewer, self.grok_mcp_directory.clone())
-        .await
-        .map(|handle| Arc::new(handle) as Arc<dyn RuntimeHandle>);
+      return open(
+        runtime_id,
+        profile,
+        reviewer,
+        self.grok_mcp_directory.clone(),
+        &grok_subagents,
+      )
+      .await
+      .map(|handle| Arc::new(handle) as Arc<dyn RuntimeHandle>);
     };
 
     let id = runtime_id.to_owned();
@@ -778,7 +801,7 @@ impl Host {
           .unwrap_or_else(|error| error.into_inner())
           .push(lease.clone());
       };
-      match open(&id, &profile, reviewer, grok_mcp_directory).await {
+      match open(&id, &profile, reviewer, grok_mcp_directory, &grok_subagents).await {
         Ok(handle) => {
           let pinned = Arc::new(InstalledHandle {
             handle,
@@ -856,6 +879,49 @@ impl core_runtime::RuntimeHost for Host {
     }
   }
 
+  fn creation_launch_partition(
+    &self,
+    provider: Provider,
+    request: &CreateNativeSessionRequest,
+  ) -> Result<Option<ProviderCreationOptions>, InteractionError> {
+    if request.provider_options.is_some() && provider != Provider::Grok {
+      return Err(InteractionError::unsupported(
+        "This provider does not accept session launch options",
+      ));
+    }
+    if request.provider_options.is_some() && self.grok_mcp_directory.is_none() {
+      return Err(InteractionError::unavailable(
+        "Grok session extensions require a private daemon configuration directory",
+      ));
+    }
+    Ok(request.provider_options.clone())
+  }
+
+  fn history_launch_partition<'a>(
+    &'a self,
+    key: &'a str,
+    provider: Provider,
+    native_id: &'a str,
+    cwd: &'a Path,
+  ) -> AdapterFuture<'a, Result<Option<ProviderCreationOptions>, String>> {
+    Box::pin(async move {
+      if provider != Provider::Grok {
+        return Ok(None);
+      }
+      let root = tokn_session_grok::GrokSessionSource::new(None).session_root()?;
+      let config =
+        grok_attachment_configuration(key, native_id, &root, cwd, self.grok_mcp_directory.as_deref()).await?;
+      if config.subagents.is_empty() {
+        return Ok(None);
+      }
+      // Session creation and the saved configuration both order definitions
+      // by name, so equal sets choose the same process partition.
+      ProviderCreationOptions::encode(&config.subagents)
+        .map(Some)
+        .map_err(|error| error.message)
+    })
+  }
+
   fn select_profile<'a>(
     &'a self,
     provider: Provider,
@@ -879,7 +945,12 @@ impl core_runtime::RuntimeHost for Host {
   ) -> AdapterFuture<'a, Result<Arc<dyn core_runtime::RuntimeHandle>, String>> {
     Box::pin(async move {
       self
-        .open_installed(runtime_id, profile, self.codex_human_command_reviewer.clone())
+        .open_installed(
+          runtime_id,
+          profile,
+          self.codex_human_command_reviewer.clone(),
+          Vec::new(),
+        )
         .await
         .map_err(|error| error.message)
     })
@@ -892,7 +963,7 @@ impl core_runtime::RuntimeHost for Host {
   ) -> AdapterFuture<'a, Result<Arc<dyn core_runtime::RuntimeHandle>, String>> {
     Box::pin(async move {
       self
-        .open_installed(runtime_id, profile, None)
+        .open_installed(runtime_id, profile, None, Vec::new())
         .await
         .map_err(|error| error.message)
     })
@@ -909,7 +980,31 @@ impl core_runtime::RuntimeHost for Host {
     } else {
       self.codex_human_command_reviewer.clone()
     };
-    Box::pin(self.open_installed(runtime_id, profile, reviewer))
+    Box::pin(self.open_installed(runtime_id, profile, reviewer, Vec::new()))
+  }
+
+  fn open_partitioned_with_cleanup<'a>(
+    &'a self,
+    runtime_id: &'a str,
+    profile: &'a Self::Profile,
+    partition: &'a ProviderCreationOptions,
+  ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, RuntimeOpenError>> {
+    Box::pin(async move {
+      if profile.profile.provider != Provider::Grok || profile.profile.mode != RpcRuntimeMode::Managed {
+        return Err(RuntimeOpenError::not_started(
+          "This profile does not support session launch options",
+        ));
+      }
+      let definitions: Vec<GrokSubagent> = partition
+        .decode()
+        .map_err(|error| RuntimeOpenError::not_started(error.message))?;
+      if definitions.is_empty() {
+        return Err(RuntimeOpenError::not_started(
+          "A private Grok runtime requires subagent definitions",
+        ));
+      }
+      self.open_installed(runtime_id, profile, None, definitions).await
+    })
   }
 
   fn redact_error(&self, error: &str, profile: &Self::Profile) -> String {

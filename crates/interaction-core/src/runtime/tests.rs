@@ -393,6 +393,9 @@ struct FakeHostState {
   adapter: Mutex<Option<Arc<FakeAdapter>>>,
   open_wait: Mutex<Option<oneshot::Receiver<()>>>,
   open_started: Notify,
+  session_partitions: Mutex<BTreeMap<String, String>>,
+  fail_partition_start: AtomicBool,
+  wrong_partition_descriptor: AtomicBool,
 }
 
 impl RuntimeHost for FakeHost {
@@ -446,47 +449,59 @@ impl RuntimeHost for FakeHost {
     })
   }
 
+  fn creation_launch_partition(
+    &self,
+    provider: Provider,
+    request: &CreateNativeSessionRequest,
+  ) -> Result<Option<ProviderCreationOptions>, InteractionError> {
+    if request.provider_options.is_some() && provider != Provider::Grok {
+      return Err(InteractionError::unsupported("Unrecognized test creation options"));
+    }
+    Ok(request.provider_options.clone())
+  }
+
+  fn history_launch_partition<'a>(
+    &'a self,
+    key: &'a str,
+    _provider: Provider,
+    _native_id: &'a str,
+    _cwd: &'a Path,
+  ) -> AdapterFuture<'a, Result<Option<ProviderCreationOptions>, String>> {
+    Box::pin(async move {
+      self
+        .shared
+        .session_partitions
+        .lock()
+        .unwrap()
+        .get(key)
+        .map(ProviderCreationOptions::encode)
+        .transpose()
+        .map_err(|error| error.message)
+    })
+  }
+
   fn open<'a>(
     &'a self,
     id: &'a str,
-    _profile: &'a Self::Profile,
+    profile: &'a Self::Profile,
   ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, String>> {
+    Box::pin(async move { Ok(self.open_fake(id, profile, None).await) })
+  }
+
+  fn open_partitioned_with_cleanup<'a>(
+    &'a self,
+    id: &'a str,
+    profile: &'a Self::Profile,
+    partition: &'a ProviderCreationOptions,
+  ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, RuntimeOpenError>> {
     Box::pin(async move {
-      self.shared.opens.fetch_add(1, Ordering::SeqCst);
-      let wait = self.shared.open_wait.lock().unwrap().take();
-      self.shared.open_started.notify_one();
-      if let Some(wait) = wait {
-        let _ = wait.await;
+      let scoped = partition
+        .decode::<String>()
+        .map_err(|error| RuntimeOpenError::not_started(error.message))?;
+      if self.shared.fail_partition_start.load(Ordering::SeqCst) {
+        return Err(RuntimeOpenError::unconfirmed("Partition cleanup was not confirmed"));
       }
-      let adapter = Arc::new(FakeAdapter {
-        descriptor: RuntimeDescriptor {
-          runtime_id: id.into(),
-          instance_id: uuid::Uuid::new_v4().to_string(),
-          provider: self.profile.provider,
-          ownership: self.profile.ownership,
-          capabilities: Capabilities::default()
-            .with(Operation::Metadata)
-            .with(Operation::Models)
-            .with(Operation::State)
-            .with(Operation::PendingInteractions)
-            .with(Operation::Message),
-        },
-        events: broadcast::channel(8).0,
-        creates: AtomicUsize::new(0),
-        created_models: Mutex::new(Vec::new()),
-        model_queries: AtomicUsize::new(0),
-        fail_models: AtomicBool::new(false),
-        fail_close: AtomicBool::new(self.shared.fail_close.load(Ordering::SeqCst)),
-        uncertain_create: AtomicBool::new(false),
-        unavailable_state: AtomicBool::new(false),
-        baseline_reads: Mutex::new(Vec::new()),
-        baseline_wait: Mutex::new(None),
-        resumes: AtomicUsize::new(0),
-        sends: AtomicUsize::new(0),
-        closes: AtomicUsize::new(0),
-      });
-      *self.shared.adapter.lock().unwrap() = Some(adapter.clone());
-      Ok(Arc::new(FakeHandle(adapter)) as Arc<dyn RuntimeHandle>)
+      Ok(self.open_fake(id, profile, Some(scoped)).await)
     })
   }
 
@@ -495,16 +510,86 @@ impl RuntimeHost for FakeHost {
   }
 }
 
-struct FakeHandle(Arc<FakeAdapter>);
+impl FakeHost {
+  async fn open_fake(
+    &self,
+    id: &str,
+    profile: &ProfileDescriptor,
+    partition: Option<String>,
+  ) -> Arc<dyn RuntimeHandle> {
+    self.shared.opens.fetch_add(1, Ordering::SeqCst);
+    let wait = self.shared.open_wait.lock().unwrap().take();
+    self.shared.open_started.notify_one();
+    if let Some(wait) = wait {
+      let _ = wait.await;
+    }
+    let runtime_id = if partition.is_some() && self.shared.wrong_partition_descriptor.load(Ordering::SeqCst) {
+      format!("rpc:{}", profile.profile_id)
+    } else {
+      id.to_owned()
+    };
+    let adapter = Arc::new(FakeAdapter {
+      descriptor: RuntimeDescriptor {
+        runtime_id,
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        provider: profile.provider,
+        ownership: profile.ownership,
+        capabilities: Capabilities::default()
+          .with(Operation::Metadata)
+          .with(Operation::Models)
+          .with(Operation::State)
+          .with(Operation::PendingInteractions)
+          .with(Operation::Message),
+      },
+      events: broadcast::channel(8).0,
+      creates: AtomicUsize::new(0),
+      created_models: Mutex::new(Vec::new()),
+      model_queries: AtomicUsize::new(0),
+      fail_models: AtomicBool::new(false),
+      fail_close: AtomicBool::new(self.shared.fail_close.load(Ordering::SeqCst)),
+      uncertain_create: AtomicBool::new(false),
+      unavailable_state: AtomicBool::new(false),
+      baseline_reads: Mutex::new(Vec::new()),
+      baseline_wait: Mutex::new(None),
+      resumes: AtomicUsize::new(0),
+      sends: AtomicUsize::new(0),
+      closes: AtomicUsize::new(0),
+    });
+    *self.shared.adapter.lock().unwrap() = Some(adapter.clone());
+    Arc::new(FakeHandle {
+      adapter,
+      shared: self.shared.clone(),
+      partition,
+    })
+  }
+}
+
+struct FakeHandle {
+  adapter: Arc<FakeAdapter>,
+  shared: Arc<FakeHostState>,
+  partition: Option<String>,
+}
+
 impl RuntimeHandle for FakeHandle {
   fn adapter(&self) -> Arc<dyn InteractionAdapter> {
-    self.0.clone()
+    self.adapter.clone()
   }
 
   fn bind_native<'a>(&'a self, _id: &'a str) -> AdapterFuture<'a, Result<(), String>> {
     Box::pin(async {
-      self.0.resumes.fetch_add(1, Ordering::SeqCst);
+      self.adapter.resumes.fetch_add(1, Ordering::SeqCst);
       Ok(())
+    })
+  }
+
+  fn bind_history<'a>(&'a self, key: &'a str, id: &'a str) -> AdapterFuture<'a, Result<(), HistoryActivationError>> {
+    Box::pin(async move {
+      if self.shared.session_partitions.lock().unwrap().get(key) != self.partition.as_ref() {
+        return Err(HistoryActivationError::NotActivated(
+          "Saved launch partition does not match".into(),
+        ));
+      }
+      self.bind_native(id).await.map_err(HistoryActivationError::from)
     })
   }
 
@@ -513,9 +598,15 @@ impl RuntimeHandle for FakeHandle {
     request: &'a CreateNativeSessionRequest,
   ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, InteractionError>> {
     Box::pin(async move {
-      self.0.creates.fetch_add(1, Ordering::SeqCst);
-      self.0.created_models.lock().unwrap().push(request.model.clone());
-      if self.0.uncertain_create.load(Ordering::SeqCst) {
+      let requested = request
+        .provider_options
+        .as_ref()
+        .map(ProviderCreationOptions::decode::<String>)
+        .transpose()?;
+      assert_eq!(requested, self.partition);
+      self.adapter.creates.fetch_add(1, Ordering::SeqCst);
+      self.adapter.created_models.lock().unwrap().push(request.model.clone());
+      if self.adapter.uncertain_create.load(Ordering::SeqCst) {
         return Err(InteractionError::uncertain("Native create acknowledgement was lost"));
       }
       Ok(NativeSessionDescriptor {
@@ -636,6 +727,9 @@ fn fixture() -> (RuntimeCoordinator<FakeHost>, Arc<FakeHostState>) {
     adapter: Mutex::new(None),
     open_wait: Mutex::new(None),
     open_started: Notify::new(),
+    session_partitions: Mutex::new(BTreeMap::new()),
+    fail_partition_start: AtomicBool::new(false),
+    wrong_partition_descriptor: AtomicBool::new(false),
   });
   let host = FakeHost {
     profile: ProfileDescriptor {
@@ -649,6 +743,261 @@ fn fixture() -> (RuntimeCoordinator<FakeHost>, Arc<FakeHostState>) {
   };
   let runtime = RuntimeCoordinator::new(host, InteractionService::default(), None, SessionOwnership::new(None));
   (runtime, shared)
+}
+
+fn partition_fixture(leases: Option<PathBuf>) -> (RuntimeCoordinator<FakeHost>, Arc<FakeHostState>) {
+  let (mut runtime, shared) = fixture();
+  let inner = Arc::get_mut(&mut runtime.0).unwrap();
+  inner.host.profile.provider = Provider::Grok;
+  inner.host.profile.ownership = Ownership::Managed;
+  inner.lease_directory = leases;
+  (runtime, shared)
+}
+
+fn start_request(profile: &ProfileDescriptor) -> StartRuntimeRequest {
+  StartRuntimeRequest {
+    request_id: uuid::Uuid::new_v4().to_string(),
+    profile_id: profile.profile_id.clone(),
+    expected_revision: profile.revision,
+  }
+}
+
+async fn close_exact(runtime: &RuntimeCoordinator<FakeHost>, target: &SessionTarget) {
+  assert!(
+    runtime
+      .close(CloseRuntimeRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        runtime_id: target.runtime_id.clone(),
+        expected_instance_id: target.instance_id.clone(),
+      })
+      .await
+      .unwrap()
+      .closed
+  );
+}
+
+async fn create_scoped(
+  runtime: &RuntimeCoordinator<FakeHost>,
+  partition: &str,
+) -> Result<CreatedNativeSession, InteractionError> {
+  runtime
+    .create_native_with_options(
+      Provider::Grok,
+      None,
+      CreateNativeSessionRequest {
+        working_directory: std::env::temp_dir(),
+        native_id: None,
+        model: None,
+        initial_mcp_servers: vec![],
+        provider_options: Some(ProviderCreationOptions::encode(&partition).unwrap()),
+      },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn native_create_reuses_only_the_exact_partition_and_revision() {
+  let (runtime, shared) = partition_fixture(None);
+  let first = create_scoped(&runtime, "private plugin prompt A").await.unwrap();
+  let same = create_scoped(&runtime, "private plugin prompt A").await.unwrap();
+  let other = create_scoped(&runtime, "private plugin prompt B").await.unwrap();
+  assert_eq!(first.target.runtime_id, same.target.runtime_id);
+  assert_eq!(first.target.instance_id, same.target.instance_id);
+  assert_ne!(first.target.session_id, same.target.session_id);
+  assert_ne!(first.target.runtime_id, other.target.runtime_id);
+
+  // Profile-level metadata takes an unpartitioned temporary runtime, even
+  // while isolated runtimes for that profile are already connected.
+  let mut start = start_request(&runtime.0.host.profile);
+  let base_id = format!("rpc:{}", start.profile_id);
+  runtime
+    .creation_models(Provider::Grok, std::env::temp_dir(), None)
+    .await
+    .unwrap();
+  let probe = shared.adapter.lock().unwrap().clone().unwrap();
+  assert_eq!(probe.descriptor.runtime_id, base_id);
+  assert_eq!(probe.closes.load(Ordering::SeqCst), 1);
+  assert_eq!(runtime.inventory().runtimes.len(), 2);
+
+  let plain = runtime.start(start.clone()).await.unwrap();
+  assert_eq!(plain.runtime_id, base_id);
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 4);
+  assert_eq!(first.target.runtime_id.len(), base_id.len() + 65);
+  assert!(first.target.runtime_id.starts_with(&format!("{base_id}:")));
+  assert!(
+    !serde_json::to_string(&runtime.inventory())
+      .unwrap()
+      .contains("private plugin prompt")
+  );
+
+  let mut new_profile = runtime.0.host.profile.clone();
+  new_profile.revision += 1;
+  *shared.profile_override.lock().unwrap() = Some(new_profile);
+  let changed = create_scoped(&runtime, "private plugin prompt A").await.unwrap();
+  assert_ne!(first.target.runtime_id, changed.target.runtime_id);
+  start.request_id = uuid::Uuid::new_v4().to_string();
+  start.expected_revision += 1;
+  assert!(runtime.start(start).await.is_err());
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_partition_is_required_for_exact_native_history_and_cold_resume() {
+  let (runtime, shared) = partition_fixture(None);
+  let plain = runtime.start(start_request(&runtime.0.host.profile)).await.unwrap();
+  let cwd = std::env::temp_dir();
+  let key = "verified-history";
+  let native = "native-history";
+  shared.session_partitions.lock().unwrap().insert(key.into(), "A".into());
+  let wrong = runtime
+    .bind(
+      uuid::Uuid::new_v4().to_string(),
+      key.into(),
+      plain.profile_id.clone(),
+      plain.instance_id,
+      native.into(),
+      Provider::Grok,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(wrong, "Saved launch partition does not match");
+  let attach = || async {
+    runtime
+      .ensure_session(&uuid::Uuid::new_v4().to_string(), key, Provider::Grok, native, &cwd)
+      .await
+  };
+  let first = attach().await.unwrap();
+  assert_ne!(first.target.runtime_id, plain.runtime_id);
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 1);
+  assert!(
+    runtime
+      .release_binding(key)
+      .await
+      .unwrap_err()
+      .contains("Close the isolated runtime")
+  );
+
+  shared.session_partitions.lock().unwrap().insert(key.into(), "B".into());
+  assert_eq!(attach().await.unwrap().target, first.target);
+  adapter
+    .events
+    .send(RuntimeEvent {
+      runtime_id: first.target.runtime_id.clone(),
+      instance_id: first.target.instance_id.clone(),
+      session_id: None,
+      sequence: 1,
+      kind: RuntimeEventKind::Disconnected {
+        reason: "scripted".into(),
+      },
+    })
+    .unwrap();
+  wait_until(|| runtime.binding(key).is_none()).await;
+  assert!(
+    attach()
+      .await
+      .unwrap_err()
+      .contains("already has another runtime owner")
+  );
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 2);
+  close_exact(&runtime, &first.target).await;
+  let renewed = attach().await.unwrap();
+  assert_eq!(renewed.target.session_id, first.target.session_id);
+  assert_ne!(renewed.target.runtime_id, first.target.runtime_id);
+  assert_ne!(renewed.target.instance_id, first.target.instance_id);
+  assert!(runtime.0.interactions.snapshot(&plain.runtime_id).is_some());
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn partition_ownership_is_shared_until_the_last_slot_closes() {
+  let dir = tempfile::tempdir().unwrap();
+  let leases = dir.path().join("runtime-locks");
+  let (runtime, shared) = partition_fixture(Some(leases.clone()));
+  let profile = runtime.0.host.profile.clone();
+  let other_host = RuntimeCoordinator::new(
+    FakeHost {
+      profile: profile.clone(),
+      shared,
+    },
+    InteractionService::default(),
+    Some(leases),
+    SessionOwnership::new(None),
+  );
+  let first = create_scoped(&runtime, "A").await.unwrap();
+  let second = create_scoped(&runtime, "B").await.unwrap();
+  assert!(other_host.start(start_request(&profile)).await.is_err());
+  close_exact(&runtime, &first.target).await;
+  assert!(other_host.start(start_request(&profile)).await.is_err());
+  assert!(
+    runtime
+      .with_inactive_profile(profile.profile_id.clone(), || Ok(()))
+      .await
+      .is_err()
+  );
+  close_exact(&runtime, &second.target).await;
+  runtime
+    .with_inactive_profile(profile.profile_id.clone(), || Ok(()))
+    .await
+    .unwrap();
+  other_host.start(start_request(&profile)).await.unwrap();
+  other_host.shutdown().await;
+}
+
+#[tokio::test]
+async fn partition_cleanup_and_descriptor_mismatch_preserve_the_exact_slot() {
+  let (runtime, shared) = partition_fixture(None);
+  let profile = runtime.0.host.profile.clone();
+  let plain = runtime.start(start_request(&profile)).await.unwrap();
+  shared.wrong_partition_descriptor.store(true, Ordering::SeqCst);
+  assert!(
+    create_scoped(&runtime, "A")
+      .await
+      .unwrap_err()
+      .message
+      .contains("different identity")
+  );
+  assert_eq!(runtime.inventory().runtimes.len(), 1);
+  let wrong = shared.adapter.lock().unwrap().clone().unwrap();
+  assert_eq!(wrong.closes.load(Ordering::SeqCst), 1);
+  assert_eq!(wrong.creates.load(Ordering::SeqCst), 0);
+
+  shared.fail_partition_start.store(true, Ordering::SeqCst);
+  assert!(
+    create_scoped(&runtime, "A")
+      .await
+      .unwrap_err()
+      .message
+      .contains("cleanup was not confirmed")
+  );
+  let ledger = runtime.inventory().runtimes;
+  assert_eq!(ledger.len(), 2);
+  let failed = ledger
+    .iter()
+    .find(|runtime| runtime.status == "cleanup_failed")
+    .unwrap();
+  assert_ne!(failed.runtime_id, plain.runtime_id);
+  assert!(failed.runtime_id.starts_with(&format!("{}:", plain.runtime_id)));
+  assert_eq!(runtime.0.interactions.snapshots().len(), 1);
+  close_exact(
+    &runtime,
+    &SessionTarget {
+      runtime_id: plain.runtime_id,
+      instance_id: plain.instance_id,
+      session_id: None,
+    },
+  )
+  .await;
+  assert!(runtime.start(start_request(&profile)).await.is_err());
+  assert!(create_scoped(&runtime, "B").await.is_err());
+  assert!(
+    runtime
+      .with_inactive_profile(profile.profile_id.clone(), || Ok(()))
+      .await
+      .is_err()
+  );
+  assert_eq!(runtime.inventory().runtimes.len(), 1);
+  runtime.shutdown().await;
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -1020,7 +1369,12 @@ async fn unregistered_uncertain_cleanup_remains_visible_and_holds_profile_lease_
     .open(&format!("rpc:{}", profile.profile_id), &profile)
     .await
     .unwrap();
-  first.retain_unconfirmed_start(Some(handle), Some(lease), &profile);
+  first.retain_unconfirmed_start(
+    &format!("rpc:{}", profile.profile_id),
+    Some(handle),
+    Some(Arc::new(lease)),
+    &profile,
+  );
   let info = first.inventory().runtimes[0].clone();
   assert_eq!(info.status, "cleanup_failed");
   assert!(info.last_error.is_some());

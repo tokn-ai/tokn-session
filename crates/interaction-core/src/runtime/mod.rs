@@ -8,6 +8,7 @@ mod workflow;
 pub use creation::{CreateNativeSessionRequest, CreatedNativeSession, NativeSessionDescriptor, RuntimeSelection};
 pub(crate) use models::{creation_model_identity, validate_creation_model};
 
+use crate::creation::ProviderCreationOptions;
 use crate::session_ownership::{SessionLease, SessionOwnership};
 use crate::*;
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,29 @@ pub trait RuntimeHost: Send + Sync + 'static {
       "This runtime uses its default model for new sessions",
     ))
   }
+  /// Resolve the exact private launch options required before native creation.
+  fn creation_launch_partition(
+    &self,
+    _provider: Provider,
+    request: &CreateNativeSessionRequest,
+  ) -> Result<Option<ProviderCreationOptions>, InteractionError> {
+    if request.provider_options.is_some() {
+      return Err(InteractionError::unsupported(
+        "This host does not support provider creation options",
+      ));
+    }
+    Ok(None)
+  }
+  /// Resolve saved launch options for an exact history verified by the host.
+  fn history_launch_partition<'a>(
+    &'a self,
+    _key: &'a str,
+    _provider: Provider,
+    _native_id: &'a str,
+    _cwd: &'a Path,
+  ) -> AdapterFuture<'a, Result<Option<ProviderCreationOptions>, String>> {
+    Box::pin(async { Ok(None) })
+  }
   fn select_profile<'a>(
     &'a self,
     provider: Provider,
@@ -162,6 +186,19 @@ pub trait RuntimeHost: Send + Sync + 'static {
         self.open(runtime_id, profile).await
       };
       result.map_err(RuntimeOpenError::unconfirmed)
+    })
+  }
+  /// Open a managed runtime restricted to the exact partition options.
+  fn open_partitioned_with_cleanup<'a>(
+    &'a self,
+    _runtime_id: &'a str,
+    _profile: &'a Self::Profile,
+    _partition: &'a ProviderCreationOptions,
+  ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, RuntimeOpenError>> {
+    Box::pin(async {
+      Err(RuntimeOpenError::not_started(
+        "This host does not support partitioned runtimes",
+      ))
     })
   }
   fn redact_error(&self, error: &str, profile: &Self::Profile) -> String;
@@ -241,6 +278,20 @@ struct State {
   receipts: ReceiptLedger<Result<ActionReply, String>>,
   active_actions: usize,
 }
+
+impl State {
+  fn profile_cleanup_unconfirmed(&self, profile_id: &str) -> bool {
+    self
+      .quarantined
+      .values()
+      .any(|record| record.info.profile_id == profile_id)
+      || self
+        .runtimes
+        .values()
+        .any(|record| record.info.profile_id == profile_id && record.info.status == "closing")
+  }
+}
+
 struct BindingOwner {
   runtime_id: String,
   instance_id: String,
@@ -267,13 +318,14 @@ impl Drop for RuntimeLease {
 struct Record {
   info: RuntimeInfo,
   handle: Arc<dyn RuntimeHandle>,
-  _lease: Option<RuntimeLease>,
+  partitioned: bool,
+  lease: Option<Arc<RuntimeLease>>,
   pump: tokio::task::JoinHandle<()>,
 }
 struct QuarantinedRecord {
   info: RuntimeInfo,
   _handle: Option<Arc<dyn RuntimeHandle>>,
-  _lease: Option<RuntimeLease>,
+  _lease: Option<Arc<RuntimeLease>>,
 }
 impl Drop for Record {
   fn drop(&mut self) {
@@ -412,11 +464,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     self.ensure_open()?;
     {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      if state
-        .quarantined
-        .values()
-        .any(|record| record.info.profile_id == profile_id)
-      {
+      if state.profile_cleanup_unconfirmed(&profile_id) {
         return Err("Runtime cleanup was not confirmed; this profile remains reserved until host shutdown".into());
       }
       if state
@@ -452,7 +500,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     match self
       .action(&request.request_id, "start", fingerprint, {
         let request = request.clone();
-        async move { manager.start_inner(request).await.map(ActionReply::Started) }
+        async move {
+          manager
+            .start_inner(&request.profile_id, request.expected_revision, None, None)
+            .await
+            .map(ActionReply::Started)
+        }
       })
       .await?
     {
@@ -530,14 +583,42 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     .await
     .map_err(|_| "Runtime action was interrupted; inspect status before retrying".to_owned())?
   }
-  async fn start_inner(&self, request: StartRuntimeRequest) -> Result<RuntimeInfo, String> {
+  /// The caller must hold the profile gate when acquiring or sharing a lease.
+  async fn acquire_profile_lease(&self, profile_id: &str) -> Result<Option<Arc<RuntimeLease>>, String> {
+    let Some(directory) = &self.0.lease_directory else {
+      return Ok(None);
+    };
+    {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      if let Some(lease) = state
+        .runtimes
+        .values()
+        .filter(|record| record.info.profile_id == profile_id)
+        .find_map(|record| record.lease.clone())
+      {
+        return Ok(Some(lease));
+      }
+    }
+    let path = directory.join(format!("{profile_id}.lock"));
+    let lease = tokio::task::spawn_blocking(move || RuntimeLease::acquire(&path))
+      .await
+      .map_err(|_| "Could not acquire runtime ownership")??;
+    Ok(Some(Arc::new(lease)))
+  }
+
+  async fn start_inner(
+    &self,
+    profile_id: &str,
+    revision: u64,
+    partition: Option<&ProviderCreationOptions>,
+    expected_provider: Option<Provider>,
+  ) -> Result<RuntimeInfo, String> {
     self.ensure_open()?;
-    let gate = self.gate(&request.profile_id);
+    let gate = self.gate(profile_id);
     let _guard = gate.lock().await;
     self.ensure_open()?;
     let manager = self.clone();
-    let id = request.profile_id.clone();
-    let revision = request.expected_revision;
+    let id = profile_id.to_owned();
     let resolved = tokio::task::spawn_blocking(move || {
       let resolved = manager.0.host.resolve_profile(&id, revision)?;
       manager.0.host.validate_launch_ready(&resolved)?;
@@ -545,10 +626,20 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     })
     .await
     .map_err(|_| "Could not read runtime profile")??;
-    let runtime_id = format!("rpc:{}", request.profile_id);
+    let profile = self.0.host.describe(&resolved);
+    if profile.profile_id != profile_id
+      || profile.revision != revision
+      || expected_provider.is_some_and(|provider| profile.provider != provider)
+    {
+      return Err("Resolved runtime configuration no longer matches the selected profile".into());
+    }
+    if partition.is_some() && profile.ownership != Ownership::Managed {
+      return Err("An isolated session requires a managed runtime profile".into());
+    }
+    let runtime_id = profile_runtime_id(profile_id, revision, partition);
     {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      if state.quarantined.contains_key(&runtime_id) {
+      if state.profile_cleanup_unconfirmed(profile_id) {
         return Err("Runtime cleanup was not confirmed; this profile remains reserved until host shutdown".into());
       }
       if let Some(record) = state.runtimes.get(&runtime_id) {
@@ -562,25 +653,25 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         return Err("Runtime limit reached; stop an existing runtime".into());
       }
     }
-    let lease = if let Some(directory) = &self.0.lease_directory {
-      let path = directory.join(format!("{}.lock", request.profile_id));
-      Some(
-        tokio::task::spawn_blocking(move || RuntimeLease::acquire(&path))
-          .await
-          .map_err(|_| "Could not acquire runtime ownership")??,
-      )
-    } else {
-      None
-    };
+    let lease = self.acquire_profile_lease(profile_id).await?;
     // Another host process may have deleted this profile after the first read but
     // before we acquired ownership. Recheck while deletion is fenced by lease.
     let manager = self.clone();
-    let profile_id = request.profile_id.clone();
-    let revision = self.0.host.describe(&resolved).revision;
+    let profile_id = profile_id.to_owned();
     tokio::task::spawn_blocking(move || manager.0.host.resolve_profile(&profile_id, revision).map(|_| ()))
       .await
       .map_err(|_| "Could not recheck runtime configuration")??;
-    let handle = match self.0.host.open_with_cleanup(&runtime_id, &resolved, false).await {
+    let opened = match partition {
+      Some(partition) => {
+        self
+          .0
+          .host
+          .open_partitioned_with_cleanup(&runtime_id, &resolved, partition)
+          .await
+      }
+      None => self.0.host.open_with_cleanup(&runtime_id, &resolved, false).await,
+    };
+    let handle = match opened {
       Ok(handle) => handle,
       Err(error) => {
         let reason = if error.cleanup_confirmed {
@@ -588,10 +679,10 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         } else {
           self.0.host.redact_error(&error.message, &resolved)
         };
-        if self.0.host.describe(&resolved).ownership == Ownership::Managed && !error.cleanup_confirmed {
+        if profile.ownership == Ownership::Managed && !error.cleanup_confirmed {
           // Launch errors do not currently prove whether a child was spawned
           // and reaped. Reserve ownership rather than risk a second process.
-          self.retain_unconfirmed_start(None, lease, &resolved);
+          self.retain_unconfirmed_start(&runtime_id, None, lease, &profile);
           return Err(format!(
             "{reason} Startup cleanup was not confirmed; reserved until host shutdown."
           ));
@@ -602,6 +693,30 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     let adapter = handle.adapter();
     let mut events = adapter.subscribe();
     let native = adapter.descriptor();
+    let duplicate_instance = {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      state
+        .runtimes
+        .values()
+        .any(|record| record.info.profile_id == profile.profile_id && record.info.instance_id == native.instance_id)
+    };
+    if native.runtime_id != runtime_id
+      || native.provider != profile.provider
+      || native.ownership != profile.ownership
+      || duplicate_instance
+    {
+      return Err(
+        self
+          .retire_unregistered(
+            &runtime_id,
+            handle,
+            lease,
+            &profile,
+            "Runtime returned a different identity".into(),
+          )
+          .await,
+      );
+    }
     if let Err(error) = adapter
       .execute(InteractionRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
@@ -615,12 +730,22 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .await
     {
       let reason = self.0.host.redact_error(&error.to_string(), &resolved);
-      return Err(self.retire_unregistered(handle, lease, &resolved, reason).await);
+      return Err(
+        self
+          .retire_unregistered(&runtime_id, handle, lease, &profile, reason)
+          .await,
+      );
     }
     if self.0.stopping.load(Ordering::Acquire) {
       return Err(
         self
-          .retire_unregistered(handle, lease, &resolved, "Runtime manager is shutting down".into())
+          .retire_unregistered(
+            &runtime_id,
+            handle,
+            lease,
+            &profile,
+            "Runtime manager is shutting down".into(),
+          )
           .await,
       );
     }
@@ -628,10 +753,14 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       Ok(descriptor) => descriptor,
       Err(error) => {
         let reason = self.0.host.redact_error(&error.to_string(), &resolved);
-        return Err(self.retire_unregistered(handle, lease, &resolved, reason).await);
+        return Err(
+          self
+            .retire_unregistered(&runtime_id, handle, lease, &profile, reason)
+            .await,
+        );
       }
     };
-    let info = runtime_info(descriptor, &self.0.host.describe(&resolved), "connected", None);
+    let info = runtime_info(descriptor, &profile, "connected", None);
     let weak = Arc::downgrade(&self.0);
     let instance = info.instance_id.clone();
     let runtime = info.runtime_id.clone();
@@ -653,6 +782,15 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         else {
           return;
         };
+        if record.info.status == "closing" {
+          return;
+        }
+        if event
+          .as_ref()
+          .is_ok_and(|event| event.runtime_id != runtime || event.instance_id != instance)
+        {
+          continue;
+        }
         match event {
           Ok(RuntimeEvent {
             kind: RuntimeEventKind::Native(_),
@@ -688,7 +826,8 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         Record {
           info: info.clone(),
           handle,
-          _lease: lease,
+          partitioned: partition.is_some(),
+          lease,
           pump,
         },
       );
@@ -698,37 +837,36 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
   }
   async fn retire_unregistered(
     &self,
+    runtime_id: &str,
     handle: Arc<dyn RuntimeHandle>,
-    lease: Option<RuntimeLease>,
-    profile: &H::Profile,
+    lease: Option<Arc<RuntimeLease>>,
+    profile: &ProfileDescriptor,
     reason: String,
   ) -> String {
     if handle.adapter().close().await.is_ok() {
       return reason;
     }
-    self.retain_unconfirmed_start(Some(handle), lease, profile);
+    self.retain_unconfirmed_start(runtime_id, Some(handle), lease, profile);
     format!("{reason} Cleanup was not confirmed; this profile remains reserved until host shutdown.")
   }
   fn retain_unconfirmed_start(
     &self,
+    runtime_id: &str,
     handle: Option<Arc<dyn RuntimeHandle>>,
-    lease: Option<RuntimeLease>,
-    profile: &H::Profile,
+    lease: Option<Arc<RuntimeLease>>,
+    profile: &ProfileDescriptor,
   ) {
     // Some adapters consume their child while attempting cleanup. A second close
     // can succeed without proving that first child exited, so never retry-unlock.
     let info = runtime_info(
-      handle
-        .as_ref()
-        .map(|handle| handle.adapter().descriptor())
-        .unwrap_or_else(|| RuntimeDescriptor {
-          runtime_id: format!("rpc:{}", self.0.host.describe(profile).profile_id),
-          instance_id: uuid::Uuid::new_v4().to_string(),
-          provider: self.0.host.describe(profile).provider,
-          ownership: Ownership::Managed,
-          capabilities: Capabilities::default(),
-        }),
-      &self.0.host.describe(profile),
+      RuntimeDescriptor {
+        runtime_id: runtime_id.to_owned(),
+        instance_id: uuid::Uuid::new_v4().to_string(),
+        provider: profile.provider,
+        ownership: profile.ownership,
+        capabilities: Capabilities::default(),
+      },
+      profile,
       "cleanup_failed",
       Some("Startup failed and cleanup was not confirmed; reserved until host shutdown".into()),
     );
@@ -937,6 +1075,20 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     let owner_key = format!("{provider:?}:{native_id}");
     let session_gate = self.gate(&format!("session:{owner_key}"));
     let _session_guard = session_gate.lock().await;
+    self
+      .bind_owned_session(key, profile_id, instance, native_id, provider)
+      .await
+  }
+
+  /// The caller holds the exact provider/native-session gate.
+  async fn bind_owned_session(
+    &self,
+    key: String,
+    profile_id: String,
+    instance: String,
+    native_id: String,
+    provider: Provider,
+  ) -> Result<SessionBinding, String> {
     let gate = self.gate(&profile_id);
     let _guard = gate.lock().await;
     self.ensure_open()?;
@@ -964,6 +1116,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         return Ok(binding);
       }
     }
+    let owner_key = format!("{provider:?}:{native_id}");
     {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(owner) = state.binding_owners.get(&owner_key) {
@@ -1108,6 +1261,17 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     state.binding_owners.clear();
   }
 }
+fn profile_runtime_id(profile_id: &str, revision: u64, partition: Option<&ProviderCreationOptions>) -> String {
+  let Some(partition) = partition else {
+    return format!("rpc:{profile_id}");
+  };
+  let mut digest = Sha256::new();
+  digest.update(b"tokn:runtime-launch-partition-v1\0");
+  digest.update(revision.to_le_bytes());
+  digest.update(partition.as_bytes());
+  format!("rpc:{profile_id}:{:x}", digest.finalize())
+}
+
 fn runtime_info(
   descriptor: RuntimeDescriptor,
   profile: &ProfileDescriptor,

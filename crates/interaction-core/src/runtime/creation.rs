@@ -141,12 +141,9 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         "The selected runtime belongs to another provider",
       ));
     }
+    let partition = self.0.host.creation_launch_partition(provider, &request)?;
     let info = self
-      .start_inner(StartRuntimeRequest {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        profile_id: profile_id.clone(),
-        expected_revision: revision,
-      })
+      .start_inner(&profile_id, revision, partition.as_ref(), Some(provider))
       .await
       .map_err(InteractionError::unavailable)?;
     if let Some(id) = native_id {

@@ -130,10 +130,13 @@ checks two exact queued input receipts before releasing that response, and
 verifies each follow-up reaches the model in order. The fixture pins Grok's
 queue behavior and leaves prompt combination disabled. After closing the
 runtime, it checks that another queue request leaves the session inactive.
-The custom subagent scenario checks the model's catalog on the first prompt,
-in a second session from the same project, and after reattaching with replacement
-or cleared definitions. It checks saved revisions while the session is bound
-and verifies that the project's existing Markdown remains intact.
+The custom subagent scenario checks the model's catalog on the first prompt
+and runs the registered child with exact approval, checking its instructions
+and the result sent to the parent model. It verifies a plain same-project
+session stays on a separate runtime through explicit attachment, then executes
+the replacement child after reattaching the original session and checks the
+catalog after clearing its definitions. It also checks saved revisions and
+the project's existing Markdown bytes.
 The Grok web policy scenario compares native model tool catalogs with the web
 tools inherited and disabled, approves one app MCP replacement call to a
 loopback document, and restores inherited tools by reattaching the same session
