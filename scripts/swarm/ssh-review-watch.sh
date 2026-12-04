@@ -38,6 +38,15 @@ ssh_review_watch_process() {
   ' "$action" "$ssh_review_watch_pid_file" "$expected"
 }
 
+capture_ssh_review_watch_identity() {
+  local identity
+  identity=$(ssh_review_watch_process capture) || return 1
+  [[ -n $identity ]] || return 1
+  jq -e '(.pid | type == "number" and . > 1) and (.start_ticks | test("^[0-9]+$"))' \
+    <<<"$identity" >/dev/null || return 1
+  ssh_review_watch_identity=$identity
+}
+
 ssh_review_fixture_services() {
   docker exec "$reviewer" /fixture/out/bun -e '
     const [model, forge] = await Promise.all([
@@ -73,8 +82,8 @@ disconnect_ssh_review_watch() {
   SWARM_FIXTURE_FORGE_ACTOR= SWARM_FIXTURE_PROJECT_PID_FILE="$ssh_review_watch_pid_file" \
     project "$reviewer" task export-a --watch </dev/null >"$prefix.jsonl" 2>"$prefix.err" &
   ssh_review_watch_client_pid=$!
-  wait_for 'the native reviewer task watch starts' 40 0.25 ssh_review_watch_process capture >"$prefix-process.json"
-  ssh_review_watch_identity=$(cat "$prefix-process.json")
+  wait_for 'the native reviewer task watch starts' 40 0.25 capture_ssh_review_watch_identity
+  printf '%s\n' "$ssh_review_watch_identity" >"$prefix-process.json"
   wait_for 'the SSH reviewer sees the old failing head' 80 0.25 private_watch_event "$prefix.jsonl" '
     .task.id == "export-a" and any(.reviews[]; .job == $job and
       (.evidence | .base_sha == $base and .head_sha == $head and .ci == "failing" and .failure_diagnostics == $failures))
