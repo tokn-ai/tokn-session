@@ -27,6 +27,8 @@ enum Kind {
   WorktreeMissing,
   JobFailed,
   JobStopped,
+  JobUnavailable,
+  JobReportStale,
   CiFailing,
   FeedbackNeedsConfirmation,
   PendingFeedback,
@@ -56,6 +58,8 @@ struct JobReference<'a> {
   owner: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
   observed_at: Option<u64>,
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  report_stale: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -129,9 +133,11 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
 
   for &job in jobs.values() {
     let Some(observation) = &job.observation else { continue };
-    let job_reference = JobReference::new(job, reference(job));
+    let report_stale = snapshot.stale_job_reports.contains(&job.id);
+    let job_reference = JobReference::new(job, reference(job), report_stale);
     let runner_only = job.owner == member_id;
-    if observation.needs_input
+    if !report_stale
+      && observation.needs_input
       && matches!(
         observation.status,
         JobStatus::Starting | JobStatus::Running | JobStatus::Idle | JobStatus::Stopping
@@ -144,9 +150,11 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
       (_, WorktreeStatus::Missing) => Kind::WorktreeMissing,
       (JobStatus::Failed, _) => Kind::JobFailed,
       (JobStatus::Stopped, _) => Kind::JobStopped,
+      _ if report_stale => Kind::JobReportStale,
+      (JobStatus::Unavailable, _) => Kind::JobUnavailable,
       _ => continue,
     };
-    if !closed_tasks.contains(job.task.as_str()) && !superseded(job, &snapshot.jobs) {
+    if !closed_tasks.contains(job.task.as_str()) && !superseded(job, snapshot) {
       items.push(Item::job(reason, job_reference, runner_only));
     }
   }
@@ -154,7 +162,9 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
   let mut reviews_by_revision = BTreeMap::new();
   for review in &snapshot.reviews {
     let Some(evidence) = &review.evidence else { continue };
-    let job = jobs.get(&review.job).map(|job| JobReference::new(job, reference(job)));
+    let job = jobs
+      .get(&review.job)
+      .map(|job| JobReference::new(job, reference(job), snapshot.stale_job_reports.contains(&job.id)));
     if task.is_some() && job.is_none() {
       continue;
     }
@@ -221,12 +231,13 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
   }
 }
 
-fn superseded(job: &SharedJob, jobs: &[SharedJob]) -> bool {
+fn superseded(job: &SharedJob, snapshot: &ProjectSnapshot) -> bool {
   if job.target.repository.is_none() || job.target.branch.is_none() {
     return false;
   }
-  jobs.iter().any(|current| {
+  snapshot.jobs.iter().any(|current| {
     current.id != job.id
+      && !snapshot.stale_job_reports.contains(&current.id)
       && current.task == job.task
       && current.owner == job.owner
       && current.provider == job.provider
@@ -244,13 +255,14 @@ fn superseded(job: &SharedJob, jobs: &[SharedJob]) -> bool {
 }
 
 impl<'a> JobReference<'a> {
-  fn new(job: &'a SharedJob, owner: Option<&'a str>) -> Self {
+  fn new(job: &'a SharedJob, owner: Option<&'a str>, report_stale: bool) -> Self {
     Self {
       job_id: job.id,
       task: &job.task,
       owner_id: job.owner,
       owner,
       observed_at: job.observed_at,
+      report_stale,
     }
   }
 }
@@ -330,9 +342,14 @@ impl<'a> Item<'a> {
       Kind::WorkerNeedsInput => "Worker reported a question or permission request".into(),
       Kind::TaskBlocker => "Task blocker".into(),
       Kind::PeerRequests => format!("Incoming peer requests ({})", self.count.unwrap_or_default()),
+      Kind::WorktreeMissing if self.job.is_some_and(|job| job.report_stale) => {
+        "Last worker report showed a missing worktree".into()
+      }
       Kind::WorktreeMissing => "Missing worktree".into(),
       Kind::JobFailed => "Job failed".into(),
       Kind::JobStopped => "Job stopped".into(),
+      Kind::JobUnavailable => "Worker reported unavailable".into(),
+      Kind::JobReportStale => "Worker report stale".into(),
       Kind::CiFailing => "CI failing".into(),
       Kind::FeedbackNeedsConfirmation => format!(
         "Feedback delivery needs confirmation ({})",
@@ -458,6 +475,7 @@ mod tests {
       members: Vec::new(),
       tasks: vec![task],
       jobs,
+      stale_job_reports: Default::default(),
       reviews,
       peer_pending: PeerPending::default(),
       artifacts: Vec::new(),
@@ -513,6 +531,74 @@ mod tests {
     assert_eq!(items[1]["kind"], "worktree_missing");
     assert_eq!(items[1]["job"]["job_id"], json!(missing.id));
     assert!(!view.to_string().contains("Fixture task prompt"));
+    Ok(())
+  }
+
+  #[test]
+  fn distinguishes_confirmed_unavailability_from_a_stale_report_and_suppresses_stale_input() -> Result<()> {
+    let unavailable = job(1, JobStatus::Unavailable, WorktreeStatus::Clean, 3);
+    let stale_unavailable = job(2, JobStatus::Unavailable, WorktreeStatus::Clean, 3);
+    let stale_running = job(3, JobStatus::Running, WorktreeStatus::Clean, 3);
+    let mut snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![unavailable.clone(), stale_unavailable.clone(), stale_running.clone()],
+      Vec::new(),
+    );
+    snapshot
+      .stale_job_reports
+      .extend([stale_unavailable.id, stale_running.id]);
+
+    let other = Uuid::from_u128(101);
+    let view = serde_json::to_value(task(&snapshot, other, "export"))?;
+    let items = view["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["kind"], "job_unavailable");
+    assert_eq!(items[0]["job"]["job_id"], json!(unavailable.id));
+    for (item, id) in items[1..].iter().zip([stale_unavailable.id, stale_running.id]) {
+      assert_eq!(item["kind"], "job_report_stale");
+      assert_eq!(item["job"]["job_id"], json!(id));
+      assert_eq!(
+        item["next_action"],
+        json!({"args": ["project", "job", id], "runner_only": false})
+      );
+    }
+    let owner = serde_json::to_value(project(&snapshot, unavailable.owner))?;
+    assert_eq!(
+      owner["items"][1]["next_action"],
+      json!({"args": ["project", "job", stale_unavailable.id, "--local"], "runner_only": true})
+    );
+
+    snapshot.stale_job_reports.remove(&stale_running.id);
+    let observation = snapshot.jobs[2].observation.as_mut().unwrap();
+    observation.status = JobStatus::Idle;
+    observation.needs_input = false;
+    let recovered = project(&snapshot, other);
+    assert_eq!(recovered.items.len(), 2);
+    Ok(())
+  }
+
+  #[test]
+  fn stale_attention_preserves_missing_worktree_priority_and_requires_a_healthy_replacement() -> Result<()> {
+    let missing = job(1, JobStatus::Unavailable, WorktreeStatus::Missing, 3);
+    let replacement = job(2, JobStatus::Idle, WorktreeStatus::Clean, 4);
+    let mut snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![missing.clone(), replacement.clone()],
+      Vec::new(),
+    );
+    snapshot.stale_job_reports.extend([missing.id, replacement.id]);
+
+    let view = project(&snapshot, missing.owner);
+    assert_eq!(view.items.len(), 2);
+    assert!(view.items[0].kind == Kind::WorktreeMissing);
+    assert_eq!(view.items[0].label(), "Last worker report showed a missing worktree");
+    assert!(view.items[1].kind == Kind::JobReportStale);
+    snapshot.stale_job_reports.remove(&replacement.id);
+    assert!(project(&snapshot, missing.owner).items.is_empty());
+
+    snapshot.stale_job_reports.insert(replacement.id);
+    snapshot.tasks[0].complete("river", "Fixture completed")?;
+    assert!(project(&snapshot, missing.owner).items.is_empty());
     Ok(())
   }
 

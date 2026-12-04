@@ -41,6 +41,9 @@ revision from shared progress. The shared review stores its PR link, CI summary
 and explicit feedback. Base or head changes leave older feedback in its own
 review epoch. Feedback, GitHub reviews and squash requests require the
 selected base and head. Teammates use their own GitHub CLI authorization.
+The project host marks overdue worker reports in the task and attention views
+without changing the last observation or job revision. Confirmed worker
+unavailability also appears in attention. A new report clears the stale flag.
 The squash command verifies the resulting Git commit's sole parent against
 the selected base. A private local receipt resumes the original GitHub
 request after interruption. A merge onto a different parent is reported as
@@ -121,6 +124,8 @@ the Grok fixture stops the reviewer's runner during a held native turn and
 checks that teammates can still see the same job and checkout. It replays
 the dispatch after restart, verifies that the same native session answers
 a fresh prompt, and reads the public interruption timeline from the observer.
+With `SWARM_FIXTURE_OBSERVER_OUTAGE=1`, the reviewer watches the same job
+through a missed heartbeat and the original observer's recovery.
 The two-person acceptance run with real GitHub CI remains a subsequent milestone.
 Swarm's local operator watches follow daemon events for an exact job or private
 coordinator and refresh on reconnect. Use `project job JOB --local --watch`

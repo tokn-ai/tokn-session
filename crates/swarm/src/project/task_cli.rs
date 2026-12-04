@@ -34,6 +34,8 @@ struct TaskView<'a> {
   board_revision: u64,
   task: &'a Task,
   jobs: Vec<&'a SharedJob>,
+  #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+  stale_job_reports: BTreeSet<Uuid>,
   job_owners: BTreeMap<Uuid, &'a str>,
   reviews: Vec<&'a ReviewSummary>,
   artifacts: Vec<&'a ArtifactSummary>,
@@ -101,6 +103,7 @@ impl<'a> TaskView<'a> {
       board_revision: snapshot.board_revision,
       task,
       jobs,
+      stale_job_reports: snapshot.stale_job_reports.intersection(&job_ids).copied().collect(),
       job_owners: snapshot
         .members
         .iter()

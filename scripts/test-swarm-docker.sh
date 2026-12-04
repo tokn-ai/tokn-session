@@ -25,6 +25,8 @@ blocked_ci to exercise an intervening base push, a one-time read outage, or
 a required-check rejection and retry in the Grok scenario.
 Set SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER=1 to stop the reviewer’s runner
 during a Grok worker turn and verify recovery of the original worker.
+Set SWARM_FIXTURE_OBSERVER_OUTAGE=1 to stop a Grok job observer and verify
+that a teammate's task watch shows the stale report and its recovery.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -72,6 +74,12 @@ case $interrupt_active_worker in
   0) ;;
   1) [[ $provider == grok ]] || fail 'Active-worker interruption requires the Grok review scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER.' ;;
+esac
+observer_outage=${SWARM_FIXTURE_OBSERVER_OUTAGE:-0}
+case $observer_outage in
+  0) ;;
+  1) [[ $provider == grok ]] || fail 'Observer outage requires the Grok review scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_OBSERVER_OUTAGE.' ;;
 esac
 
 case "${1:-}" in
@@ -295,6 +303,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
     grok)
       printf 'merge_case=%s\n' "$merge_case"
       printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
+      printf 'observer_outage=%s\n' "$observer_outage"
       docker exec "$owner" sha256sum /fixture/out/grok
       docker exec "$owner" /fixture/out/grok --version
       ;;

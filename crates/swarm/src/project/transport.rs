@@ -38,6 +38,7 @@ const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const WATCH_WINDOW: Duration = Duration::from_secs(8);
+const REPORT_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HANDSHAKES: usize = 16;
@@ -83,6 +84,7 @@ impl WireVersion {
       match &mut reply {
         Reply::Snapshot(snapshot) => {
           snapshot.blockers.clear();
+          snapshot.stale_job_reports.clear();
           snapshot
             .reviews
             .iter_mut()
@@ -195,12 +197,43 @@ pub(crate) async fn serve(store: Store, port: u16, certificate_der: Vec<u8>, pri
     io::stdout().lock(),
     "Swarm project listening on https://127.0.0.1:{port}"
   )?;
+  let mut maintenance = JoinSet::new();
+  maintenance.spawn(expire_job_reports(store.clone()));
   axum::serve(listener, router(store, port))
     .with_graceful_shutdown(async {
       let _ = tokio::signal::ctrl_c().await;
     })
     .await
     .context("Local project service stopped unexpectedly")
+}
+
+async fn expire_job_reports(store: Store) {
+  let mut interval = tokio::time::interval(REPORT_SWEEP_INTERVAL);
+  interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+  loop {
+    interval.tick().await;
+    let store = store.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<()> {
+      let now = super::unix_time().map_err(|_| anyhow::anyhow!("The project host clock is unavailable"))?;
+      store.expire_job_reports(now)
+    })
+    .await;
+    match outcome {
+      Ok(Ok(())) => {}
+      Ok(Err(error)) => {
+        let _ = writeln!(
+          io::stderr().lock(),
+          "Could not update Swarm worker report freshness: {error:#}"
+        );
+      }
+      Err(error) => {
+        let _ = writeln!(
+          io::stderr().lock(),
+          "Swarm worker report freshness check stopped unexpectedly: {error}"
+        );
+      }
+    }
+  }
 }
 
 fn tls_acceptor(certificate_der: Vec<u8>, private_key_der: Vec<u8>) -> Result<TlsAcceptor> {
@@ -599,6 +632,66 @@ mod tests {
         },
       },
     )
+  }
+
+  #[tokio::test]
+  async fn worker_report_expiry_wakes_existing_snapshot_watches_without_changing_the_sample() {
+    use super::super::{JobObservation, JobStatus, WorktreeStatus, jobs::REPORT_TIMEOUT_SECONDS};
+
+    let (_directory, store, owner) = project();
+    let (job, _) = ci_publication(&store, &owner);
+    let Reply::Job(Some(admission)) = store.command(Some(&owner), Command::Job { id: job }).unwrap() else {
+      panic!("expected an admitted job");
+    };
+    store
+      .command(
+        Some(&owner),
+        Command::ObserveJob {
+          id: job,
+          expected_revision: admission.job.revision,
+          observation: JobObservation {
+            status: JobStatus::Running,
+            worktree: WorktreeStatus::Clean,
+            needs_input: true,
+            has_session: true,
+            head: None,
+          },
+        },
+      )
+      .unwrap();
+    let Reply::Snapshot(before) = store.command(Some(&owner), Command::Snapshot).unwrap() else {
+      panic!("expected a snapshot");
+    };
+    let app = router(store.clone(), PORT);
+    let watch = |version: WireVersion| {
+      app.clone().oneshot(post(
+        version.watch(),
+        &WatchRequest { after: before.revision },
+        Some(&owner),
+      ))
+    };
+    let mut watches = Box::pin(async { tokio::join!(watch(WireVersion::V1), watch(WireVersion::V2)) });
+    assert!(
+      tokio::time::timeout(Duration::from_millis(50), &mut watches)
+        .await
+        .is_err()
+    );
+    assert_eq!(store.changes.receiver_count(), 2);
+    store
+      .expire_job_reports(before.jobs[0].observed_at.unwrap() + REPORT_TIMEOUT_SECONDS)
+      .unwrap();
+    let (v1, v2) = tokio::time::timeout(Duration::from_secs(2), watches).await.unwrap();
+    for (response, should_report_stale) in [(v1.unwrap(), false), (v2.unwrap(), true)] {
+      assert_eq!(response.status(), StatusCode::OK);
+      let body = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+        .await
+        .unwrap();
+      let update: ProjectSnapshot = serde_json::from_slice(&body).unwrap();
+      assert_eq!(update.revision, before.revision + 1);
+      assert_eq!(update.board_revision, before.board_revision);
+      assert_eq!(update.jobs, before.jobs);
+      assert_eq!(update.stale_job_reports.contains(&job), should_report_stale);
+    }
   }
 
   #[tokio::test]

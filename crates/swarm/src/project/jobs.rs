@@ -8,6 +8,7 @@ use super::{ProjectError, ProjectResult, State, invalid, unix_time, unknown_task
 
 const MAX_JOBS: usize = 128;
 const MAX_REF_BYTES: usize = 1024;
+pub(super) const REPORT_TIMEOUT_SECONDS: u64 = 45;
 
 /// Git anchors the operator has selected to share with the project.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -140,6 +141,24 @@ fn valid_ref_tail(value: &str) -> bool {
 }
 
 impl State {
+  pub(super) fn expired_job_reports(&self, now: u64) -> impl Iterator<Item = Uuid> + '_ {
+    self.jobs.values().filter_map(move |record| {
+      let job = &record.admission.job;
+      let observation = job.observation.as_ref()?;
+      let observed_at = job.observed_at?;
+      // The publisher stops after a terminal sample, or when a completed task is idle.
+      let expects_report = match observation.status {
+        JobStatus::Stopped | JobStatus::Failed => false,
+        JobStatus::Idle => !self.tasks.get(&job.task).is_some_and(completed),
+        JobStatus::Starting | JobStatus::Running | JobStatus::Stopping | JobStatus::Unavailable => true,
+      };
+      (expects_report
+        && now.saturating_sub(observed_at) >= REPORT_TIMEOUT_SECONDS
+        && !self.stale_job_reports.contains(&job.id))
+      .then_some(job.id)
+    })
+  }
+
   pub(super) fn job(&self, id: Uuid, owner: Uuid) -> ProjectResult<Option<JobAdmission>> {
     let Some(record) = self.jobs.get(&id) else {
       return Ok(None);
@@ -250,6 +269,7 @@ impl State {
     job.revision += 1;
     let revision = job.revision;
     let task_closed = self.tasks.get(&job.task).is_some_and(completed);
+    self.stale_job_reports.remove(&id);
     self.advance_activity();
     Ok((revision, task_closed))
   }
@@ -443,6 +463,99 @@ mod tests {
       restarted.command(Some(&operator), Command::Job { id }),
       Err(ProjectError::Unauthorized)
     ));
+    Ok(())
+  }
+
+  #[test]
+  fn a_stale_report_preserves_the_sample_and_clears_on_an_unchanged_heartbeat() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("state.json"));
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Review dev.".into(),
+      vec![Task::new("review", "owner", "Inspect changes.")?],
+    )?;
+    let id = Uuid::new_v4();
+    store.command(Some(&owner), admit(id, Uuid::new_v4(), 1)).unwrap();
+    let publish = |store: &Store, expected_revision, status| {
+      store.command(
+        Some(&owner),
+        Command::ObserveJob {
+          id,
+          expected_revision,
+          observation: JobObservation {
+            status,
+            worktree: WorktreeStatus::Dirty,
+            needs_input: false,
+            has_session: true,
+            head: Some("c".repeat(40)),
+          },
+        },
+      )
+    };
+    let mut changes = store.subscribe();
+    store.expire_job_reports(u64::MAX)?;
+    assert!(!changes.has_changed()?);
+    publish(&store, 1, JobStatus::Running).unwrap();
+    changes.borrow_and_update();
+    let before = snapshot(&store, &owner);
+    let observed_at = before.jobs[0].observed_at.unwrap();
+    store.expire_job_reports(observed_at + REPORT_TIMEOUT_SECONDS - 1)?;
+    assert!(!changes.has_changed()?);
+
+    store.expire_job_reports(observed_at + REPORT_TIMEOUT_SECONDS)?;
+    assert!(changes.has_changed()?);
+    changes.borrow_and_update();
+    let stale = snapshot(&store, &owner);
+    assert_eq!(stale.stale_job_reports, [id].into());
+    assert_eq!(stale.jobs, before.jobs);
+    assert_eq!(stale.revision, before.revision + 1);
+    assert_eq!(stale.board_revision, before.board_revision);
+    store.expire_job_reports(u64::MAX)?;
+    assert!(!changes.has_changed()?);
+
+    let restarted = Store::new(store.path.clone());
+    restarted.expire_job_reports(observed_at - 1)?;
+    assert_eq!(snapshot(&restarted, &owner).stale_job_reports, [id].into());
+    assert!(matches!(
+      publish(&restarted, 1, JobStatus::Running),
+      Err(ProjectError::Conflict(_))
+    ));
+    assert_eq!(snapshot(&restarted, &owner).stale_job_reports, [id].into());
+    publish(&restarted, 2, JobStatus::Running).unwrap();
+    let recovered = snapshot(&restarted, &owner);
+    assert!(recovered.stale_job_reports.is_empty());
+    assert_eq!(recovered.jobs[0].observation, stale.jobs[0].observation);
+    assert_eq!(recovered.jobs[0].revision, stale.jobs[0].revision + 1);
+    assert_eq!(recovered.revision, stale.revision + 1);
+    assert_eq!(recovered.board_revision, stale.board_revision);
+
+    publish(&restarted, 3, JobStatus::Idle).unwrap();
+    restarted.expire_job_reports(u64::MAX)?;
+    assert_eq!(snapshot(&restarted, &owner).stale_job_reports, [id].into());
+    restarted
+      .command(
+        Some(&owner),
+        Command::Update {
+          expected_revision: recovered.board_revision,
+          change: Change::Complete {
+            task: "review".into(),
+            note: "Verified.".into(),
+          },
+        },
+      )
+      .unwrap();
+    restarted.expire_job_reports(u64::MAX)?;
+    assert!(snapshot(&restarted, &owner).stale_job_reports.is_empty());
+
+    publish(&restarted, 4, JobStatus::Running).unwrap();
+    restarted.expire_job_reports(u64::MAX)?;
+    assert_eq!(snapshot(&restarted, &owner).stale_job_reports, [id].into());
+    publish(&restarted, 5, JobStatus::Stopped).unwrap();
+    restarted.expire_job_reports(u64::MAX)?;
+    assert!(snapshot(&restarted, &owner).stale_job_reports.is_empty());
     Ok(())
   }
 

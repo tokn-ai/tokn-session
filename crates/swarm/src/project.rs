@@ -42,7 +42,7 @@ use reviews::{
 use timeline::{Journal, TimelineBatch};
 use timeline_recording::ActivitySource;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -276,6 +276,8 @@ struct ProjectSnapshot {
   members: Vec<MemberView>,
   tasks: Vec<Task>,
   jobs: Vec<SharedJob>,
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  stale_job_reports: BTreeSet<Uuid>,
   #[serde(default)]
   reviews: Vec<ReviewSummary>,
   #[serde(default)]
@@ -332,6 +334,8 @@ struct State {
   tasks: BTreeMap<String, Task>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   jobs: BTreeMap<Uuid, StoredJob>,
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  stale_job_reports: BTreeSet<Uuid>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   reviews: BTreeMap<Uuid, StoredReview>,
   #[serde(default, skip_serializing_if = "PeerExchange::is_empty")]
@@ -397,6 +401,7 @@ impl Store {
         )]),
         tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
         jobs: BTreeMap::new(),
+        stale_job_reports: BTreeSet::new(),
         reviews: BTreeMap::new(),
         peer_exchange: PeerExchange::default(),
         artifacts: ArtifactCatalog::default(),
@@ -515,6 +520,42 @@ impl Store {
   fn subscribe(&self) -> watch::Receiver<()> {
     self.changes.subscribe()
   }
+
+  fn expire_job_reports(&self, now: u64) -> Result<()> {
+    if self.read()?.expired_job_reports(now).next().is_none() {
+      return Ok(());
+    }
+    let _guard = self
+      .mutations
+      .lock()
+      .map_err(|_| anyhow!("Project mutation lock is poisoned"))?;
+    let mut unchanged = false;
+    let result = update_private_json_with_compaction(
+      &self.path,
+      MAX_PROJECT_BYTES,
+      |existing: Option<State>| {
+        let mut state = existing
+          .filter(State::supported)
+          .ok_or("Unknown or uninitialized live project")?;
+        let expired: Vec<_> = state.expired_job_reports(now).collect();
+        if expired.is_empty() {
+          unchanged = true;
+          return Err("No worker reports expired".into());
+        }
+        state.stale_job_reports.extend(expired);
+        state.timeline.start(state.revision);
+        state.advance_activity();
+        state.version = STATE_VERSION;
+        Ok(state)
+      },
+      |state, excess| state.timeline.compact(excess),
+    );
+    if !unchanged {
+      result.map_err(anyhow::Error::msg)?;
+      self.changes.send_modify(|_| {});
+    }
+    Ok(())
+  }
 }
 
 impl State {
@@ -557,6 +598,7 @@ impl State {
         .collect(),
       tasks: self.tasks.into_values().collect(),
       jobs: self.jobs.into_values().map(|job| job.admission.job).collect(),
+      stale_job_reports: self.stale_job_reports,
       reviews: self
         .reviews
         .into_iter()
@@ -849,6 +891,16 @@ impl State {
           return Err(ProjectError::Forbidden);
         }
         task.complete(actor, &note).map_err(invalid)?;
+        self.stale_job_reports.retain(|id| {
+          self.jobs.get(id).is_some_and(|record| {
+            let job = &record.admission.job;
+            job.task != task.id
+              || !job
+                .observation
+                .as_ref()
+                .is_some_and(|sample| sample.status == JobStatus::Idle)
+          })
+        });
       }
       Change::SetBrief { brief } => {
         if !owner {
