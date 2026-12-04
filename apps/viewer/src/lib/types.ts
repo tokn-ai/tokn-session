@@ -19,6 +19,25 @@ export interface WatchSwarmWorkspaceRequest {
   after: number;
 }
 
+export interface InspectSwarmWorktreeRequest {
+  connection_id: string;
+  job: string;
+  state_dir?: string;
+}
+
+export type SwarmWorktreeInspectionError = SwarmWorkspaceError | "not_local_runner" | "invalid_state_dir";
+
+export interface SwarmLocalWorktree {
+  job: string;
+  task: string;
+  checkout_path: string;
+  status: "missing" | "unavailable" | "detached" | "changed" | "active" | "dirty" | "ready" | "safe_to_clean_up";
+  checkout_branch: string | null;
+  checkout_head: string | null;
+  cleanup_reason: string;
+  safe_to_clean_up: boolean;
+}
+
 export interface OpenedSwarmWorkspace {
   connection_id: string;
   snapshot: SwarmWorkspaceSnapshot;

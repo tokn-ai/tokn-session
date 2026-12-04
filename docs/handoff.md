@@ -25,6 +25,13 @@ when it was clean. Once dispatched, the preparation links to the exact worker
 and the worker retains that revision after the active preparation clears.
 During a disconnect or an expired worker heartbeat, the Viewer labels saved
 checkout and worker facts as last reported.
+The original runner can open **Inspect local worktree** from its worker card
+to read the exact checkout path, current Git status, and cleanup eligibility.
+The read uses the existing local worker receipt and the same integration and
+cleanliness checks as the CLI, including a read of the linked PR when needed.
+An alternate local state folder can identify jobs launched with `--state-dir`.
+Switching task or profile or losing the project connection closes the private
+inspection.
 Teammates can publish task artifacts from explicitly selected Markdown, inspect
 their contents, and record attributed decisions against their exact revisions.
 Project watches include artifact titles and the latest decision. Exact reads

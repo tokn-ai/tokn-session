@@ -1,11 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { closeSwarmWorkspace, openSwarmWorkspace, watchSwarmWorkspace } from "../lib/tauri";
-import type { SwarmWorkspaceSnapshot } from "../lib/types";
+import { closeSwarmWorkspace, inspectSwarmWorktree, openSwarmWorkspace, watchSwarmWorkspace } from "../lib/tauri";
+import type { SwarmLocalWorktree, SwarmWorkspaceSnapshot } from "../lib/types";
 import { SwarmWorkspace } from "./SwarmWorkspace";
 
 vi.mock("../lib/tauri", () => ({
   closeSwarmWorkspace: vi.fn(),
+  inspectSwarmWorktree: vi.fn(),
   openSwarmWorkspace: vi.fn(),
   watchSwarmWorkspace: vi.fn(),
 }));
@@ -17,6 +18,13 @@ const reported_at = 1_782_819_600;
 const open = vi.mocked(openSwarmWorkspace);
 const watch = vi.mocked(watchSwarmWorkspace);
 const close = vi.mocked(closeSwarmWorkspace);
+const inspect = vi.mocked(inspectSwarmWorktree);
+
+const local_worktree: SwarmLocalWorktree = {
+  job: "parallel", task: "publish-export", checkout_path: "/fixture/local/parallel-worktree", status: "safe_to_clean_up",
+  checkout_branch: "worker/parallel", checkout_head: review_head,
+  cleanup_reason: "The linked checkout is clean and its work is on the base", safe_to_clean_up: true,
+};
 
 function snapshot(overrides: Partial<SwarmWorkspaceSnapshot> = {}): SwarmWorkspaceSnapshot {
   const worker_target = {
@@ -178,6 +186,7 @@ it("follows preparation into the exact worker and retains the worker after recon
     dispatch.resolve(snapshot({ revision: 7, jobs: [job], reviews: [], prepared_worktrees: [{ ...prepared, linked_job: worker_id }] }));
   });
   expect(await screen.findByText(/Showing the last project update/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Inspect local worktree" })).not.toBeInTheDocument();
   const link = within(worktree).getByRole("link", { name: worker_id });
   const job_card = screen.getByRole("article");
   expect(link).toHaveAttribute("href", `#${job_card.id}`);
@@ -192,6 +201,7 @@ it("follows preparation into the exact worker and retains the worker after recon
   expect(screen.getByText("Assigned to sam · Open")).toBeInTheDocument();
   expect(screen.getByRole("article")).toHaveTextContent(/Preparation revision\s*6/);
   expect(screen.getByRole("article")).toHaveTextContent(worker_id);
+  expect(screen.getByRole("button", { name: "Inspect local worktree" })).toBeEnabled();
   expect(screen.queryByText(/Showing the last project update/)).not.toBeInTheDocument();
 });
 
@@ -222,6 +232,123 @@ it("labels stale observation facts as historical until a fresh worker report arr
   expect(card).toHaveTextContent("Review covers a different commit");
   expect(card.querySelector("time")).toHaveAttribute("datetime", new Date((reported_at + 45) * 1000).toISOString());
   expect(within(card).queryByText("Worker report stale")).not.toBeInTheDocument();
+});
+
+it("inspects only the current member’s exact worker and lets the owner hide the local result", async () => {
+  const result = deferred<SwarmLocalWorktree>();
+  inspect.mockReturnValueOnce(result.promise);
+  render(<SwarmWorkspace />);
+  connect();
+
+  const [teammate_card, owner_card] = await screen.findAllByRole("article");
+  expect(within(teammate_card!).queryByRole("button", { name: "Inspect local worktree" })).not.toBeInTheDocument();
+  expect(screen.queryByText(local_worktree.checkout_path)).not.toBeInTheDocument();
+  expect(inspect).not.toHaveBeenCalled();
+  const action = within(owner_card!).getByRole("button", { name: "Inspect local worktree" });
+  fireEvent.click(action);
+  expect(action).toBeDisabled();
+  expect(within(owner_card!).getByRole("status")).toHaveTextContent("Inspecting local worktree");
+  expect(inspect).toHaveBeenCalledExactlyOnceWith({ connection_id: "reviewer-connection", job: "parallel" });
+
+  await act(async () => { result.resolve(local_worktree); });
+  const report = within(owner_card!).getByRole("region", { name: "Local worktree inspection" });
+  expect(report).toHaveTextContent(local_worktree.checkout_path);
+  expect(report).toHaveTextContent(review_head);
+  expect(report).toHaveTextContent("Safe to clean up when inspected");
+  expect(report).toHaveTextContent(local_worktree.cleanup_reason);
+  expect(within(report).queryByRole("button")).not.toBeInTheDocument();
+  fireEvent.click(within(owner_card!).getByRole("button", { name: "Hide inspection" }));
+  expect(screen.queryByText(local_worktree.checkout_path)).not.toBeInTheDocument();
+  expect(action).toHaveAttribute("aria-expanded", "false");
+});
+
+it("allows a custom local state folder after runner verification fails and rejects mismatched replies", async () => {
+  inspect.mockRejectedValueOnce({ code: "not_local_runner", detail: "/fixture/private/runner" })
+    .mockRejectedValueOnce("invalid_state_dir: /fixture/private/incorrect")
+    .mockResolvedValueOnce({ ...local_worktree, task: "audit-export" })
+    .mockResolvedValueOnce({ ...local_worktree, status: "detached", cleanup_reason: "The checkout has a detached HEAD",
+      checkout_branch: null, safe_to_clean_up: false });
+  render(<SwarmWorkspace />);
+  connect();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect local worktree" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("on the runner that dispatched the worker");
+  expect(screen.queryByText(/private\/runner/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Use a custom state folder" }));
+  const folder = screen.getByRole("textbox", { name: "Local Swarm state folder" });
+  const submit = screen.getByRole("button", { name: "Inspect with state folder" });
+  expect(submit).toBeDisabled();
+  const state_dir = "/fixture/local/state with spaces ";
+  fireEvent.change(folder, { target: { value: state_dir } });
+  fireEvent.click(submit);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Enter the absolute path to the Swarm state folder");
+  expect(inspect).toHaveBeenNthCalledWith(2, { connection_id: "reviewer-connection", job: "parallel", state_dir });
+  expect(screen.queryByText(/private\/incorrect/)).not.toBeInTheDocument();
+
+  fireEvent.click(submit);
+  expect(await screen.findByRole("alert")).toHaveTextContent("could not verify the local worktree inspection");
+  expect(screen.queryByText(local_worktree.checkout_path)).not.toBeInTheDocument();
+  fireEvent.click(submit);
+  const report = await screen.findByRole("region", { name: "Local worktree inspection" });
+  expect(report).toHaveTextContent("Detached HEAD");
+  expect(report).toHaveTextContent(local_worktree.checkout_path);
+  expect(report).not.toHaveTextContent("Safe to clean up");
+});
+
+it("clears private inspections and ignores their errors when a reconnect finishes in the same update", async () => {
+  const reset = deferred<SwarmWorkspaceSnapshot | null>();
+  const stale_inspection = deferred<SwarmLocalWorktree>();
+  const current = snapshot();
+  const jobs = current.jobs.map((job) => job.task === local_worktree.task ? { ...job, owner: current.member_id } : job);
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: { ...current, jobs } });
+  watch.mockReturnValueOnce(reset.promise).mockResolvedValueOnce({ ...current, jobs, revision: 6 });
+  inspect.mockResolvedValueOnce(local_worktree).mockReturnValueOnce(stale_inspection.promise);
+  render(<SwarmWorkspace />);
+  connect();
+
+  const [other_action, parallel_action] = await screen.findAllByRole("button", { name: "Inspect local worktree" });
+  fireEvent.click(parallel_action!);
+  expect(await screen.findByText(local_worktree.checkout_path)).toBeInTheDocument();
+  fireEvent.click(other_action!);
+  await act(async () => {
+    reset.reject("cursor_reset");
+    stale_inspection.reject("access_revoked");
+  });
+  expect(watch.mock.calls.map(([request]) => request.after)).toEqual([5, 0, 6]);
+  expect(screen.queryByText(local_worktree.checkout_path)).not.toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: "Inspect local worktree" })).toHaveLength(2);
+  expect(close).not.toHaveBeenCalled();
+});
+
+it("drops in-flight inspections after switching tasks or profiles and closes on revoked access", async () => {
+  const from_other_task = deferred<SwarmLocalWorktree>();
+  const from_old_profile = deferred<SwarmLocalWorktree>();
+  inspect.mockReturnValueOnce(from_other_task.promise).mockReturnValueOnce(from_old_profile.promise)
+    .mockRejectedValueOnce(new Error("Swarm worktree: access_revoked: /fixture/private/profile"));
+  open.mockResolvedValueOnce({ connection_id: "reviewer-connection", snapshot: snapshot() })
+    .mockResolvedValueOnce({ connection_id: "second-connection", snapshot: snapshot() });
+  render(<SwarmWorkspace />);
+  connect();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Inspect local worktree" }));
+  fireEvent.click(screen.getByRole("button", { name: /audit-export/ }));
+  expect(screen.queryByRole("button", { name: "Inspect local worktree" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /publish-export/ }));
+  await act(async () => { from_other_task.resolve(local_worktree); });
+  expect(screen.queryByText(local_worktree.checkout_path)).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Inspect local worktree" }));
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  connect("/fixture/second-profile");
+  const next_action = await screen.findByRole("button", { name: "Inspect local worktree" });
+  await act(async () => { from_old_profile.resolve(local_worktree); });
+  expect(screen.queryByText(local_worktree.checkout_path)).not.toBeInTheDocument();
+
+  fireEvent.click(next_action);
+  expect(await screen.findByRole("alert")).toHaveTextContent("This profile no longer has access");
+  expect(screen.queryByText(/private\/profile|Prepare the export release/)).not.toBeInTheDocument();
+  expect(inspect).toHaveBeenNthCalledWith(3, { connection_id: "second-connection", job: "parallel" });
+  expect(close).toHaveBeenCalledWith("second-connection");
 });
 
 it("shows stale data while the host is unavailable and resumes from the last revision", async () => {
