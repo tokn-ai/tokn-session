@@ -241,6 +241,10 @@ preserves private inline JSON and JSONC, replaces same-name MCP and subagents,
 and restores the saved profile base when cleared. Saved changes apply at the
 next runtime start. Older daemons cannot read profile records containing a
 saved overlay field.
+SDK protocol 6 can start message delivery and return the daemon's pending
+receipt. The same caller can then respond to native interactions before the
+provider confirms admission. This uses the existing input ledger and delivery
+fences. Grok ACP still supplies definitive admission through its terminal reply.
 Grok uses a session's saved MCP configuration before its first prompt and when
 a new instance attaches. Live replacement applies to the current instance.
 Apps can separately save or clear the configuration for future attachments.

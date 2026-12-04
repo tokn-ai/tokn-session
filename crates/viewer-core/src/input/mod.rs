@@ -139,6 +139,17 @@ impl InputBroker {
   {
     self.0.submit_custom(&target.identity(), request, delivery).await
   }
+  pub(crate) async fn begin_custom<F>(
+    &self,
+    target: &InputTarget,
+    request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self.0.begin_custom(&target.identity(), request, delivery).await
+  }
   pub(crate) async fn submit_control<F>(
     &self,
     target: &InputTarget,

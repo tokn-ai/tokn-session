@@ -1,7 +1,9 @@
 //! Application-owned extensions layered over a managed OpenCode profile.
 use jsonc_parser::{
   ParseOptions,
+  ast::Value as AstValue,
   cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode},
+  parse_to_ast,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -108,17 +110,8 @@ impl OpenCodeExtensions {
         set_property(&entries, &server.name, entry);
       }
     }
-    if !self.subagents.is_empty() {
-      let agents = object_property(&document, "agents")?;
-      for (name, agent) in &self.subagents {
-        set_property(
-          &agents,
-          name,
-          json!({
-            "mode":"subagent", "description":agent.description, "system":agent.prompt, "disabled":false,
-          }),
-        );
-      }
+    for (name, agent) in &self.subagents {
+      apply_subagent(&document, name, agent)?;
     }
     if self.deny_native_web_fetch {
       append_rule(
@@ -167,11 +160,13 @@ fn check_size(content: String) -> Result<String, String> {
 
 fn property(object: &CstObject, key: &str) -> Option<CstObjectProp> {
   // OpenCode's JSONC reader uses the last occurrence of a duplicate key.
-  object.properties().into_iter().rfind(|prop| {
-    prop
-      .name()
-      .is_some_and(|name| name.decoded_value().is_ok_and(|name| name == key))
-  })
+  object.properties().into_iter().rfind(|prop| named(prop, key))
+}
+
+fn named(property: &CstObjectProp, key: &str) -> bool {
+  property
+    .name()
+    .is_some_and(|name| name.decoded_value().is_ok_and(|name| name == key))
 }
 
 fn object_property(object: &CstObject, key: &str) -> Result<CstObject, String> {
@@ -196,6 +191,96 @@ fn append_rule(object: &CstObject, key: &str, rule: Value) -> Result<(), String>
     .ok_or_else(|| format!("Inline OpenCode {key} setting must be an array"))?;
   rules.append(to_cst_value(rule));
   Ok(())
+}
+
+fn agent_section(document: &CstObject, name: &str) -> Option<CstObject> {
+  property(document, name).and_then(|section| section.object_value())
+}
+
+fn apply_subagent(document: &CstObject, name: &str, agent: &SubagentDefinition) -> Result<(), String> {
+  // The normalizer uses whole entries, in precedence order: agents, mode, agent.
+  if let Some(entry) = agent_section(document, "agents").and_then(|agents| property(&agents, name)) {
+    patch_agent_entry(&entry, "system", agent)?;
+    return Ok(());
+  }
+
+  let legacy = agent_section(document, "agent").and_then(|agents| property(&agents, name));
+  if let Some((modes, entry)) =
+    agent_section(document, "mode").and_then(|modes| property(&modes, name).map(|entry| (modes, entry)))
+  {
+    // A malformed mode is ignored before precedence is applied. Leave competing
+    // legacy definitions alone rather than guessing which permission set wins.
+    if legacy.is_some() {
+      return Err("Cannot override a subagent defined in both legacy OpenCode mode and agent settings".into());
+    }
+    let content = patch_agent_entry(&entry, "prompt", agent)?.to_string();
+    let copied = parse_to_ast(&content, &Default::default(), &Default::default())
+      .ok()
+      .and_then(|parsed| parsed.value)
+      .ok_or("Could not copy the legacy OpenCode mode entry")?;
+    for entry in modes.properties().into_iter().filter(|entry| named(entry, name)) {
+      entry.remove();
+    }
+    // OpenCode forces mode entries primary. Move just this entry to the
+    // ordinary legacy map so OpenCode still migrates its other fields.
+    object_property(document, "agent")?.append(name, ordered_value(copied));
+    return Ok(());
+  }
+
+  if let Some(entry) = legacy {
+    patch_agent_entry(&entry, "prompt", agent)?;
+  } else {
+    set_property(
+      &object_property(document, "agents")?,
+      name,
+      json!({"mode":"subagent", "description":agent.description, "system":agent.prompt, "disabled":false}),
+    );
+  }
+  Ok(())
+}
+
+fn patch_agent_entry(entry: &CstObjectProp, prompt_key: &str, agent: &SubagentDefinition) -> Result<CstObject, String> {
+  let entry = entry
+    .object_value()
+    .ok_or("Inline OpenCode agent entry must be an object")?;
+  // Leave malformed entries alone so the override cannot revive a higher-priority definition.
+  for key in ["description", prompt_key, "mode"] {
+    let Some(value) = property(&entry, key) else { continue };
+    let value = value
+      .value()
+      .and_then(|value| value.as_string_lit())
+      .ok_or_else(|| format!("Inline OpenCode agent {key} setting is invalid"))?;
+    if key == "mode"
+      && !value
+        .decoded_value()
+        .is_ok_and(|mode| matches!(mode.as_ref(), "subagent" | "primary" | "all"))
+    {
+      return Err("Inline OpenCode agent mode setting is invalid".into());
+    }
+  }
+  set_property(&entry, "mode", json!("subagent"));
+  set_property(&entry, "description", json!(agent.description));
+  set_property(&entry, prompt_key, json!(agent.prompt));
+  Ok(entry)
+}
+
+// The AST retains property order and repeated keys. Sorting a legacy
+// permission object can change which of its matching rules wins.
+fn ordered_value(value: AstValue<'_>) -> CstInputValue {
+  match value {
+    AstValue::NullKeyword(_) => CstInputValue::Null,
+    AstValue::BooleanLit(value) => CstInputValue::Bool(value.value),
+    AstValue::NumberLit(value) => CstInputValue::Number(value.value.into()),
+    AstValue::StringLit(value) => CstInputValue::String(value.value.into_owned()),
+    AstValue::Array(value) => CstInputValue::Array(value.elements.into_iter().map(ordered_value).collect()),
+    AstValue::Object(value) => CstInputValue::Object(
+      value
+        .properties
+        .into_iter()
+        .map(|property| (property.name.into_string(), ordered_value(property.value)))
+        .collect(),
+    ),
+  }
 }
 
 fn is_legacy_mcp_entry(object: &CstObject, name: &str) -> bool {
@@ -347,6 +432,150 @@ mod tests {
     assert_eq!(
       OpenCodeExtensions::default().compose(Some(base)).unwrap().as_deref(),
       Some(base)
+    );
+  }
+
+  fn subagent_overlay(names: &[&str]) -> OpenCodeExtensions {
+    OpenCodeExtensions {
+      subagents: names
+        .iter()
+        .map(|name| {
+          (
+            (*name).into(),
+            SubagentDefinition {
+              description: "New configured description".into(),
+              prompt: "New configured prompt".into(),
+            },
+          )
+        })
+        .collect(),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn keeps_fields_and_explicit_rule_order_in_the_winning_native_agent() {
+    let base = r#"{
+      "agent": {"explore": {"permission": "allow"}},
+      "mode": {"explore": {"permission": "allow"}},
+      "agents": {"explore": {
+        "mode": "all", "description": "Previous", "system": "Previous",
+        "model": {"providerID": "local", "model": "selected", "variant": "fast"},
+        "hidden": true, "disabled": true,
+        "permissions": [
+          {"action": "shell", "resource": "safe", "effect": "allow"},
+          {"action": "shell", "resource": "*", "effect": "deny"}
+        ]
+      }}
+    }"#;
+    let composed = subagent_overlay(&["explore"]).compose(Some(base)).unwrap().unwrap();
+    let after: Value = serde_json::from_str(&composed).unwrap();
+    let before: Value = serde_json::from_str(base).unwrap();
+    let winning = &after["agents"]["explore"];
+    assert_eq!(winning["mode"], "subagent");
+    assert_eq!(winning["system"], "New configured prompt");
+    assert_eq!(winning["description"], "New configured description");
+    for key in ["model", "hidden", "disabled", "permissions"] {
+      assert_eq!(winning[key], before["agents"]["explore"][key]);
+    }
+    assert_eq!(after["mode"], before["mode"]);
+    assert_eq!(after["agent"], before["agent"]);
+  }
+
+  #[test]
+  fn overrides_an_ordinary_legacy_agent_in_place_with_its_permissions() {
+    let base = r#"{
+      // Caller settings and permission order.
+      "agent": {"explore": {
+        "prompt": "Previous", "model": "local/selected", "hidden": true, "disable": true,
+        "permission": {"bash": {"safe": "allow", "*": "deny"}, "*": "deny"}
+      }},
+      "agents": {"other": {"system": "Leave this alone"}},
+    }"#;
+    let composed = subagent_overlay(&["explore"]).compose(Some(base)).unwrap().unwrap();
+    assert!(composed.contains("// Caller settings and permission order."));
+    assert!(composed.contains(r#""permission": {"bash": {"safe": "allow", "*": "deny"}, "*": "deny"}"#));
+    assert!(composed.contains(r#""model": "local/selected", "hidden": true, "disable": true"#));
+    let root = parse_document(&composed).unwrap().object_value().unwrap();
+    let entry = property(&agent_section(&root, "agent").unwrap(), "explore")
+      .unwrap()
+      .object_value()
+      .unwrap();
+    assert!(entry.to_string().contains(r#""prompt": "New configured prompt""#));
+    assert!(entry.to_string().contains(r#""mode": "subagent""#));
+    assert!(property(&agent_section(&root, "agents").unwrap(), "explore").is_none());
+  }
+
+  #[test]
+  fn moves_standalone_legacy_modes_preserving_order_and_duplicate_permission_rules() {
+    let base = r#"{
+      // Preserve unrelated UTF-8 content: café.
+      "agent": { "existing": {"prompt": "Keep the existing agent"} },
+      "mode": {
+        "explore": {"prompt":"Ignored duplicate"},
+        "explore": {
+          // This comment belongs to the moved entry.
+          "prompt":"Previous", "hidden":true, "disable":true, "model":"local/selected",
+          "permission": {"bash": {"safe": "allow", "*": "ask", "*": "deny"}, "*": "deny"}
+        },
+        "inspect": {"permission": "deny"},
+        "other": {"prompt": "Keep the primary mode"}
+      }
+    }"#;
+    let composed = subagent_overlay(&["explore", "inspect"])
+      .compose(Some(base))
+      .unwrap()
+      .unwrap();
+    assert!(composed.contains("// Preserve unrelated UTF-8 content: café."));
+    let root = parse_document(&composed).unwrap().object_value().unwrap();
+    let modes = agent_section(&root, "mode").unwrap();
+    assert!(property(&modes, "explore").is_none());
+    assert!(property(&modes, "inspect").is_none());
+    assert!(property(&modes, "other").is_some());
+    let agents = agent_section(&root, "agent").unwrap();
+    assert!(property(&agents, "existing").is_some());
+    let explore = property(&agents, "explore").unwrap().object_value().unwrap();
+    let fields: Value = serde_json::from_str(&explore.to_string()).unwrap();
+    assert_eq!(fields["mode"], "subagent");
+    assert_eq!(fields["model"], "local/selected");
+    assert_eq!(fields["hidden"], true);
+    assert_eq!(fields["disable"], true);
+    let permission = property(&explore, "permission").unwrap().object_value().unwrap();
+    let bash = property(&permission, "bash").unwrap().object_value().unwrap();
+    let rules: Vec<_> = bash
+      .properties()
+      .into_iter()
+      .map(|rule| {
+        let key = rule.name().unwrap().decoded_value().unwrap();
+        let effect = rule.value().unwrap().as_string_lit().unwrap().decoded_value().unwrap();
+        (key, effect)
+      })
+      .collect();
+    assert_eq!(
+      rules,
+      [
+        ("safe".to_owned(), "allow".to_owned()),
+        ("*".to_owned(), "ask".to_owned()),
+        ("*".to_owned(), "deny".to_owned())
+      ]
+    );
+    let inspect = property(&agents, "inspect").unwrap().object_value().unwrap();
+    let inspect: Value = serde_json::from_str(&inspect.to_string()).unwrap();
+    assert_eq!(inspect["permission"], "deny");
+    assert_eq!(inspect["mode"], "subagent");
+  }
+
+  #[test]
+  fn declines_ambiguous_or_invalid_existing_entries_before_changing_the_winner() {
+    let extensions = subagent_overlay(&["explore"]);
+    let duplicate = r#"{"mode":{"explore":{"permission":"allow"}},"agent":{"explore":{"permission":"deny"}}}"#;
+    let malformed = r#"{"agents":{"explore":{"mode":false}},"agent":{"explore":{"permission":"deny"}}}"#;
+    assert!(extensions.compose(Some(duplicate)).unwrap_err().contains("both legacy"));
+    assert!(
+      extensions
+        .compose(Some(malformed))
+        .unwrap_err()
+        .contains("mode setting is invalid")
     );
   }
 

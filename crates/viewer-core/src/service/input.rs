@@ -6,6 +6,11 @@ use crate::model::{
 };
 use tokn_interaction_core::admission::{SessionInputReceiptLookup, input_fingerprint};
 
+enum InputReply {
+  Delivery,
+  Reservation,
+}
+
 pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
   match header.agent_role.as_deref() {
     // Native forks and workflow parents are independent tasks. Their parent
@@ -114,7 +119,28 @@ impl ViewerService {
 
   pub async fn submit_session_input(
     &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self
+      .submit_session_input_with_reply(request, InputReply::Delivery)
+      .await
+  }
+
+  /// Start verified delivery and return the broker's current receipt, allowing
+  /// an SDK client to handle interaction requests during native admission.
+  pub async fn begin_sdk_session_input(
+    &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self
+      .submit_session_input_with_reply(request, InputReply::Reservation)
+      .await
+  }
+
+  async fn submit_session_input_with_reply(
+    &self,
     mut request: SubmitSessionInputRequest,
+    reply: InputReply,
   ) -> Result<SubmitSessionInputResponse, String> {
     if let Err(message) = input::validate_request(&mut request) {
       return Ok(SubmitSessionInputResponse {
@@ -170,15 +196,16 @@ impl ViewerService {
       session_file: target.input.session_file.clone(),
     };
     let sessions = self.sessions.clone();
-    let delivery = request.clone();
-    Ok(
-      self
-        .input_broker
-        .submit_custom(&broker_target, request, async move {
-          sessions.submit(target, delivery, images, expected_transport).await
-        })
-        .await,
-    )
+    let delivery_request = request.clone();
+    let delivery = async move {
+      sessions
+        .submit(target, delivery_request, images, expected_transport)
+        .await
+    };
+    Ok(match reply {
+      InputReply::Delivery => self.input_broker.submit_custom(&broker_target, request, delivery).await,
+      InputReply::Reservation => self.input_broker.begin_custom(&broker_target, request, delivery).await,
+    })
   }
 
   async fn resolve_message_images(
@@ -694,6 +721,11 @@ mod tests {
     let found = service.lookup_session_input_receipt(lookup.clone()).unwrap();
     assert_eq!(found.request_id, lookup.request_id);
     assert_eq!(found.status, InputDeliveryStatus::Accepted);
+    // Both send timings recover the exact receipt before attempting to read
+    // the history file or connect the runtime.
+    let begun = service.begin_sdk_session_input(request.clone()).await.unwrap();
+    assert_eq!(begun.request_id, lookup.request_id);
+    assert_eq!(begun.status, InputDeliveryStatus::Accepted);
 
     // A supplied final control digest must still pass through the message namespace.
     let command = SubmitSessionInputRequest {

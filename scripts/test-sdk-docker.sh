@@ -77,7 +77,7 @@ trap 'exit 143' TERM
     git ls-files --cached -z
     git ls-files --others --exclude-standard -z -- crates/sdk \
       crates/interaction-tests/tests/sdk_opencode.rs crates/interaction-tests/tests/sdk_opencode/ \
-      crates/interaction-tests/tests/sdk_grok_mcp.rs
+      crates/interaction-tests/tests/sdk_grok_mcp.rs crates/interaction-tests/tests/sdk_grok_mcp/
   } | while IFS= read -r -d '' file; do
     if [[ -e "$file" || -L "$file" ]]; then printf '%s\0' "$file"; fi
   done | COPYFILE_DISABLE=1 tar --null --no-recursion -cf "$evidence_dir/checkout.tar" -T -
@@ -218,6 +218,7 @@ if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
       export GROK_CLAUDE_MCPS_ENABLED=false GROK_CURSOR_MCPS_ENABLED=false GROK_CODEX_MCPS_ENABLED=false
       export GROK_MANAGED_MCPS_ENABLED=false GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED=false GROK_TELEMETRY_ENABLED=false
       run_case sdk_replaces_mcp_tools_in_one_grok_session || result=1
+      run_case builtin_subagents::sdk_preserves_grok_builtin_subagent_tools || result=1
     fi
     exit "$result"
   ' sh "$opencode_test" "$grok_test" 2>&1 | tee "$evidence_dir/acceptance.log"

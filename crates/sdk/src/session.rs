@@ -593,8 +593,17 @@ impl Session {
       .await
   }
 
+  /// Submit a message and wait for the provider's delivery outcome. Use
+  /// `begin_send` when the same task needs to handle human input while it waits.
   pub async fn send(&self, message: &Message) -> Result<InputReceipt, Error> {
     self.message("submit_session_input", message).await
+  }
+
+  /// Start delivery and return the daemon's current receipt. For new work that
+  /// receipt is pending. While delivery continues, the caller can answer input
+  /// requests and check `input_receipt` or `lookup_input_receipt` for the outcome.
+  pub async fn begin_send(&self, message: &Message) -> Result<InputReceipt, Error> {
+    self.message("begin_sdk_session_input", message).await
   }
 
   /// Inspect the receipt for this exact message without submitting anything.

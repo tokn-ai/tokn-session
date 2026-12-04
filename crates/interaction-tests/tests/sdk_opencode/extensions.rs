@@ -256,7 +256,10 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
 
 fn original_inline_config(document: &DocumentFixture) -> String {
   let config = json!({
-    "agent": {"explore": {"mode": "subagent", "description": BASE_DESCRIPTION}},
+    "agent": {"explore": {
+      "mode": "subagent", "description": BASE_DESCRIPTION,
+      "permission": {"caller_*": "deny"}
+    }},
     "mcp": {
       "sdk_fetch": {"type": "remote", "enabled": true, "url": document.mcp_url("base")},
       "caller": {"type": "remote", "enabled": true, "url": document.mcp_url("caller"),
@@ -411,6 +414,10 @@ async fn exercise_overlay(
     loop {
       let requests = model.requests();
       if let Some(child) = requests.iter().find(|request| is_subagent_request(request)) {
+        assert!(
+          !advertises_tool(child, "caller_fetch_document"),
+          "the overridden explore agent lost the private permission denying the caller MCP tool"
+        );
         assert!(
           has_message(child, "system", SUBAGENT_PROMPT),
           "the real child model did not receive the configured prompt"

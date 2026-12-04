@@ -197,6 +197,107 @@ async fn client_cancellation_does_not_cancel_delivery_or_lose_its_receipt() {
 }
 
 #[tokio::test]
+async fn begin_returns_the_pending_receipt_and_controls_can_complete_the_delivery() {
+  use std::time::Duration;
+
+  let broker = InputBroker::default();
+  let prompt = request("wait for approval");
+  let target = &prompt.session_key;
+  let (started, wait_started) = tokio::sync::oneshot::channel();
+  let (approve, wait_approval) = tokio::sync::oneshot::channel();
+  let pending = tokio::time::timeout(
+    Duration::from_secs(5),
+    broker.begin_custom(target, prompt.clone(), async move {
+      started.send(()).unwrap();
+      wait_approval.await.unwrap();
+      Ok(Admission::Started)
+    }),
+  )
+  .await
+  .expect("begin should return before the native result");
+  assert_eq!(pending.request_id, prompt.request_id);
+  assert_eq!(pending.status, InputDeliveryStatus::Pending);
+  tokio::time::timeout(Duration::from_secs(5), wait_started)
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(broker.has_unresolved(target));
+  assert_eq!(
+    broker.retained_message_receipt(target, &prompt).unwrap().status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .begin_custom(target, prompt.clone(), async {
+        panic!("pending prompt must not replay")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .submit_custom(target, prompt.clone(), async {
+        panic!("the ordinary route shares the same receipt")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  let changed = SubmitSessionInputRequest {
+    text: "different payload".into(),
+    ..prompt.clone()
+  };
+  assert_eq!(
+    broker
+      .begin_custom(target, changed, async { panic!("a conflicting ID must not dispatch") })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  assert_eq!(
+    broker
+      .begin_custom(target, request("another prompt"), async {
+        panic!("the session is busy")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+
+  let response = tokio::time::timeout(
+    Duration::from_secs(5),
+    broker.submit_control(target, request("allow once"), async move {
+      approve.send(()).unwrap();
+      Ok(Admission::Accepted)
+    }),
+  )
+  .await
+  .expect("control should remain available during native delivery");
+  assert_eq!(response.status, InputDeliveryStatus::Accepted);
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let receipt = broker.retained_message_receipt(target, &prompt).unwrap();
+      if receipt.status != InputDeliveryStatus::Pending {
+        assert_eq!(receipt.status, InputDeliveryStatus::Accepted);
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("the detached task should settle the existing receipt");
+  assert!(!broker.has_unresolved(target));
+  let repeat = broker
+    .begin_custom(target, prompt.clone(), async {
+      panic!("completed prompt must not replay")
+    })
+    .await;
+  assert_eq!(repeat.request_id, prompt.request_id);
+  assert_eq!(repeat.status, InputDeliveryStatus::Accepted);
+}
+
+#[tokio::test]
 async fn uncertain_failures_and_panics_are_cached_without_retry() {
   let broker = InputBroker::default();
   let request = request("hello");

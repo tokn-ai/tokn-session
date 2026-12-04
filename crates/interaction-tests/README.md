@@ -115,12 +115,15 @@ private inline configuration. It verifies the connected runtime keeps its
 original configuration until restarted and that the new runtime retains the
 caller-owned MCP server while using the replacement tool. The scenario also
 checks the native webfetch denial and runs the overridden `explore` subagent
-with custom instructions. Clearing the extensions and restarting restores the
-original tool and subagent and removes the entries added by the extensions.
+with custom instructions and its existing per-agent permission rules. Clearing
+the extensions and restarting restores the original tool and subagent and
+removes the entries added by the extensions.
 
 To add the Grok MCP scenario, supply Grok Build 1.0.96 and Bun 1.3.13 for the
 same architecture. The runner gives Grok a separate home and validates its
-session-scoped MCP catalog against a disposable stdio tool.
+session-scoped MCP catalog against a disposable stdio tool. A separate scenario
+compares the tools Grok actually sends to child models for stock and SDK-rendered
+Explore and Plan agents.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

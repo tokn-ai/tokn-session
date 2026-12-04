@@ -117,6 +117,14 @@ interruption. Unused uploads expire or can be discarded with `upload.release()`.
 Call `Session::pending_interactions` and present each `PendingRequest` to the
 operator. `Event::InteractionsChanged` signals when to refresh native requests
 for its session key. When the event has no key, refresh all observed sessions.
+Use `Session::begin_send` when the same task needs to present an interaction
+while the provider processes the message. A new send returns a pending receipt
+once the daemon records it. The daemon continues delivery while the caller
+handles questions or permissions and later reads the outcome with
+`input_receipt` or `lookup_input_receipt`. Grok can wait for approval before
+returning a native result, so a task awaiting `Session::send` needs a separate
+task to handle its pending interactions.
+
 Managed dialogs update through `Event::ManagedSessionChanged`.
 `PendingRequest::Native` exposes questions with option labels and
 allowed permission decisions. `PendingRequest::ManagedDialog` carries the
@@ -185,9 +193,13 @@ child session before cancelling.
 
 `grok::GrokSubagent::new` prepares a custom named project subagent.
 `GrokSubagent::override_builtin` selects `general-purpose`, `explore`, or `plan`
-as the project definition's name. Use the artifact's relative path and Markdown
-to preview the change in the intended checkout. Grok discovers the file under
-`.grok/agents/` and gives a same-name project definition priority.
+as the project definition's name. Explore and Plan keep their native base
+tools and plan permission mode. Their allow and deny selectors can narrow that
+toolset. Use `new` with the built-in name to define a fully custom replacement.
+Preview the artifact's relative path and Markdown in the intended checkout.
+Grok discovers the file under `.grok/agents/` and resolves definitions from the
+working directory toward the repository root. A closer project definition can
+take precedence.
 
 The definition can configure tool allow and deny selectors, prompt mode, and
 which connected MCP servers are inherited. Grok can keep its native toolset
@@ -210,8 +222,11 @@ Save the managed profile, then call
 with the observed profiles snapshot. The daemon saves the entire extension set
 as a separate layer over the profile's existing inline JSON or JSONC. It keeps
 the original document and unrelated environment values private. Same-name
-entries take effect while the overlay is installed. Pass `Extensions::default()`
-to restore the profile's original inline setting and remove overlay-only entries.
+MCP entries take effect while the overlay is installed. A same-name subagent
+keeps its saved model, visibility, and permission rules. If both legacy
+`agent` and `mode` define that name, use an explicit `agents` entry to
+resolve which definition should apply. Pass `Extensions::default()` to
+restore the profile's original inline setting and remove overlay-only entries.
 
 The returned snapshot has the new revision. A connected process continues with
 the settings it started with. Use `runtime_inventory` and `close_runtime` to

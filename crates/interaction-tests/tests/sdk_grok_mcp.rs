@@ -1,6 +1,13 @@
-//! Exercise native Grok MCP from the first prompt through daemon recovery.
+//! Exercise native Grok MCP and project subagents with the SDK.
+#[path = "sdk_grok_mcp/builtin_subagents.rs"]
+mod builtin_subagents;
+
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, time::Duration};
+use std::{
+  env,
+  path::{Path, PathBuf},
+  time::Duration,
+};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
   Client, InputDeliveryStatus, ManagedSessionStatus, McpServer, McpServerState, McpServers, McpTransport, Message,
@@ -29,7 +36,6 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   let bun = PathBuf::from(env::var_os("TOKN_SDK_TEST_BUN").ok_or("Missing Bun fixture executable")?);
   let project_dir = root.join("project");
   std::fs::create_dir(&project_dir)?;
-  std::fs::create_dir(&grok_home)?;
   let discover_tool = |tool| ModelStep::tool_call("search_tool", json!({"query":format!("{SERVER} {tool}")}));
   let model = ModelServer::start_with_request_override(
     vec![
@@ -44,11 +50,7 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     },
   )
   .await?;
-  let config = format!(
-    "[models]\ndefault = \"rpc-test-model\"\n[model.rpc-test-model]\nmodel = \"rpc-test-model\"\napi_key = \"loopback-fixture-key\"\nbase_url = {:?}\napi_backend = \"chat_completions\"\ncontext_window = 32768\n\n[features]\nturn_summary = false\n\n[marketplace]\ndefault_skills_installs_purged = true\n",
-    model.url(),
-  );
-  std::fs::write(grok_home.join("config.toml"), &config)?;
+  let config = configure_model(&grok_home, &model)?;
   let mcp_fixture = root.join("fixture.ts");
   std::fs::write(&mcp_fixture, MCP_FIXTURE)?;
   let fixture_server = |tool: &str| McpServer {
@@ -89,26 +91,7 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     .with_images(std::slice::from_ref(&first_image))?
     .with_initial_mcp_servers(vec![fixture_server(ORIGINAL)])?;
   let session = client.create_session(&draft).await?;
-  tokio::time::timeout(Duration::from_secs(45), async {
-    loop {
-      if let Some(snapshot) = session.snapshot().await? {
-        if snapshot.status == ManagedSessionStatus::Failed || snapshot.last_turn_error.is_some() {
-          return Err(
-            format!(
-              "Grok fixture failed: {:?} {:?}",
-              snapshot.message, snapshot.last_turn_error
-            )
-            .into(),
-          );
-        }
-        if snapshot.status == ManagedSessionStatus::Idle && snapshot.session_key.is_some() {
-          return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
-        }
-      }
-      tokio::time::sleep(Duration::from_millis(80)).await;
-    }
-  })
-  .await??;
+  wait_for_ready_session(&session).await?;
   let first_turn = wait_for_foreground(&model, 2).await?;
   assert!(contains_search_result(&first_turn[1], ORIGINAL));
   assert!(prompt_has_image(&first_turn[0], INITIAL_PROMPT));
@@ -234,6 +217,40 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   );
   client.shutdown().await?;
   Ok(())
+}
+
+fn configure_model(grok_home: &Path, model: &ModelServer) -> TestResult<String> {
+  std::fs::create_dir(grok_home)?;
+  let config = format!(
+    "[models]\ndefault = \"rpc-test-model\"\n[model.rpc-test-model]\nmodel = \"rpc-test-model\"\napi_key = \"loopback-fixture-key\"\nbase_url = {:?}\napi_backend = \"chat_completions\"\ncontext_window = 32768\n\n[features]\nturn_summary = false\n\n[marketplace]\ndefault_skills_installs_purged = true\n",
+    model.url(),
+  );
+  std::fs::write(grok_home.join("config.toml"), &config)?;
+  Ok(config)
+}
+
+async fn wait_for_ready_session(session: &Session) -> TestResult {
+  tokio::time::timeout(Duration::from_secs(45), async {
+    loop {
+      if let Some(snapshot) = session.snapshot().await? {
+        if snapshot.status == ManagedSessionStatus::Failed || snapshot.last_turn_error.is_some() {
+          return Err(
+            format!(
+              "Grok fixture failed: {:?} {:?}",
+              snapshot.message, snapshot.last_turn_error
+            )
+            .into(),
+          );
+        }
+        if snapshot.status == ManagedSessionStatus::Idle && snapshot.session_key.is_some() {
+          return Ok(());
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+  })
+  .await
+  .map_err(|_| "Grok fixture did not publish an idle session")?
 }
 
 async fn wait_for_idle_instance(session: &Session) -> TestResult<String> {

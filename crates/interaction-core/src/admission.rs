@@ -124,6 +124,12 @@ impl Default for RequestState {
 #[derive(Clone, Default)]
 pub struct InputBroker(Arc<Mutex<RequestState>>);
 
+enum Submission {
+  Message,
+  BeginMessage,
+  Control,
+}
+
 /// Reserves the broker while a transport releases ownership and saves its new
 /// route. Controls cannot enter after the switch has passed its idle check.
 pub struct TransportTransition {
@@ -259,7 +265,22 @@ impl InputBroker {
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
     request.session_key = target.to_owned();
-    self.submit_with_mode(request, delivery, false).await
+    self.submit_with_mode(request, delivery, Submission::Message).await
+  }
+
+  /// Start the same detached delivery as `submit_custom` and return its
+  /// broker receipt as soon as the request is reserved.
+  pub async fn begin_custom<F>(
+    &self,
+    target: &str,
+    mut request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    request.session_key = target.to_owned();
+    self.submit_with_mode(request, delivery, Submission::BeginMessage).await
   }
 
   /// Answers and cancellation can unblock a message whose native admission is
@@ -274,25 +295,26 @@ impl InputBroker {
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
     request.session_key = target.to_owned();
-    self.submit_with_mode(request, delivery, true).await
+    self.submit_with_mode(request, delivery, Submission::Control).await
   }
 
   pub async fn submit_with<F>(&self, request: SubmitSessionInputRequest, delivery: F) -> SubmitSessionInputResponse
   where
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
-    self.submit_with_mode(request, delivery, false).await
+    self.submit_with_mode(request, delivery, Submission::Message).await
   }
 
   async fn submit_with_mode<F>(
     &self,
     request: SubmitSessionInputRequest,
     delivery: F,
-    control: bool,
+    submission: Submission,
   ) -> SubmitSessionInputResponse
   where
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
+    let control = matches!(submission, Submission::Control);
     let text_hash = request_fingerprint(&request, control);
     let request_id = request.request_id.clone();
     let response = |status, message: &str| SubmitSessionInputResponse {
@@ -301,7 +323,7 @@ impl InputBroker {
       status,
       message: message.into(),
     };
-    {
+    let pending_receipt = {
       let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
       match state
         .receipts
@@ -338,7 +360,7 @@ impl InputBroker {
         request.request_id.clone(),
         request.session_key.clone(),
         text_hash,
-        pending,
+        pending.clone(),
       ) {
         Ok(ReceiptAdmission::Replay(previous)) => return previous,
         Ok(ReceiptAdmission::New) => {
@@ -358,12 +380,13 @@ impl InputBroker {
           );
         }
       }
-    }
+      pending
+    };
 
     let broker = self.clone();
     // Once delivery starts it must settle and record its result even if an
     // HTTP client disconnects or the selected conversation changes.
-    let pending = tokio::spawn(async move {
+    let delivery = tokio::spawn(async move {
       let outcome = tokio::spawn(delivery).await.unwrap_or_else(|_| {
         Err(DeliveryError::uncertain(
           "Delivery was interrupted. The message may have been sent.",
@@ -435,7 +458,11 @@ impl InputBroker {
       }
       result
     });
-    pending.await.unwrap_or_else(|_| {
+    if matches!(submission, Submission::BeginMessage) {
+      // Dropping its handle detaches delivery. The task still settles the receipt.
+      return pending_receipt;
+    }
+    delivery.await.unwrap_or_else(|_| {
       response(
         InputDeliveryStatus::Unknown,
         "Delivery was interrupted. Check the conversation before sending again.",

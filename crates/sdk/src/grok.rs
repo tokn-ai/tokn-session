@@ -50,6 +50,7 @@ impl GrokBuiltinSubagent {
 #[derive(Clone)]
 pub struct GrokSubagent {
   name: String,
+  builtin_override: Option<GrokBuiltinSubagent>,
   pub description: String,
   pub prompt: String,
   pub prompt_mode: GrokPromptMode,
@@ -76,18 +77,23 @@ impl GrokSubagent {
     Ok(Self::definition(name, description.into(), prompt.into()))
   }
 
-  /// Specify a replacement definition for this built-in name in one project.
+  /// Customize a built-in subagent in one project. Explore and Plan retain
+  /// their native inspection tools and plan permission mode.
+  /// Use `new` with the built-in name for an explicitly custom toolset.
   pub fn override_builtin(
     builtin: GrokBuiltinSubagent,
     description: impl Into<String>,
     prompt: impl Into<String>,
   ) -> Self {
-    Self::definition(builtin.name().into(), description.into(), prompt.into())
+    let mut definition = Self::definition(builtin.name().into(), description.into(), prompt.into());
+    definition.builtin_override = Some(builtin);
+    definition
   }
 
   fn definition(name: String, description: String, prompt: String) -> Self {
     Self {
       name,
+      builtin_override: None,
       description,
       prompt,
       prompt_mode: GrokPromptMode::Extend,
@@ -134,6 +140,7 @@ impl GrokSubagent {
       tools: self.allow_tools.as_deref(),
       disallowed_tools: &self.deny_tools,
       mcp_inheritance: &self.mcp_inheritance,
+      builtin_baseline: self.builtin_override.and_then(builtin_baseline),
     };
     // Grok's YAML parser accepts JSON flow syntax. Escape every Unicode
     // line-break character YAML could otherwise interpret inside a string.
@@ -163,6 +170,60 @@ struct Frontmatter<'a> {
   #[serde(skip_serializing_if = "<[String]>::is_empty")]
   disallowed_tools: &'a [String],
   mcp_inheritance: &'a GrokMcpInheritance,
+  #[serde(flatten)]
+  builtin_baseline: Option<BuiltinBaseline>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuiltinBaseline {
+  tool_config: BuiltinToolConfig,
+  permission_mode: &'static str,
+  inherit_skills: bool,
+}
+
+#[derive(Serialize)]
+struct BuiltinToolConfig {
+  tools: &'static [BuiltinTool],
+}
+
+#[derive(Serialize)]
+struct BuiltinTool {
+  id: &'static str,
+  kind: &'static str,
+}
+
+const READ_FILE: BuiltinTool = BuiltinTool {
+  id: "GrokBuild:read_file",
+  kind: "read",
+};
+const LIST_DIR: BuiltinTool = BuiltinTool {
+  id: "GrokBuild:list_dir",
+  kind: "list",
+};
+const GREP: BuiltinTool = BuiltinTool {
+  id: "GrokBuild:grep",
+  kind: "search",
+};
+const TODO_WRITE: BuiltinTool = BuiltinTool {
+  id: "GrokBuild:todo_write",
+  kind: "plan",
+};
+
+fn builtin_baseline(builtin: GrokBuiltinSubagent) -> Option<BuiltinBaseline> {
+  // Project definitions shadow the entire built-in. Match Grok Build's
+  // base inspection toolsets from xai-grok-agent, allowing Grok to add
+  // the same session-dependent tools it adds to the native builtins.
+  let tools: &'static [BuiltinTool] = match builtin {
+    GrokBuiltinSubagent::Explore => &[READ_FILE, LIST_DIR, GREP],
+    GrokBuiltinSubagent::Plan => &[READ_FILE, LIST_DIR, GREP, TODO_WRITE],
+    GrokBuiltinSubagent::GeneralPurpose => return None,
+  };
+  Some(BuiltinBaseline {
+    tool_config: BuiltinToolConfig { tools },
+    permission_mode: "plan",
+    inherit_skills: false,
+  })
 }
 
 fn yaml_flow(json: &str) -> String {
@@ -263,6 +324,44 @@ mod tests {
         Path::new(".grok/agents").join(format!("{}.md", builtin.name()))
       );
       assert_eq!(split_artifact(&artifact).0["name"], builtin.name());
+    }
+  }
+
+  #[test]
+  fn preserves_builtin_inspection_baselines_and_custom_tool_selection() {
+    for (builtin, tools) in [
+      (
+        GrokBuiltinSubagent::Explore,
+        json!([
+          {"id":"GrokBuild:read_file","kind":"read"},
+          {"id":"GrokBuild:list_dir","kind":"list"},
+          {"id":"GrokBuild:grep","kind":"search"},
+        ]),
+      ),
+      (
+        GrokBuiltinSubagent::Plan,
+        json!([
+          {"id":"GrokBuild:read_file","kind":"read"},
+          {"id":"GrokBuild:list_dir","kind":"list"},
+          {"id":"GrokBuild:grep","kind":"search"},
+          {"id":"GrokBuild:todo_write","kind":"plan"},
+        ]),
+      ),
+    ] {
+      let mut definition = GrokSubagent::override_builtin(builtin, "Specialized", "Use project instructions");
+      definition.allow_tools = Some(vec!["read_file".into()]);
+      let artifact = definition.render().unwrap();
+      let (header, _) = split_artifact(&artifact);
+      assert_eq!(header["permissionMode"], "plan");
+      assert_eq!(header["inheritSkills"], false);
+      assert_eq!(header["toolConfig"]["tools"], tools);
+      assert_eq!(header["tools"], json!(["read_file"]));
+
+      let custom = GrokSubagent::new(builtin.name(), "Custom", "Use the app tools").unwrap();
+      let artifact = custom.render().unwrap();
+      let (header, _) = split_artifact(&artifact);
+      assert!(header.get("toolConfig").is_none());
+      assert!(header.get("permissionMode").is_none());
     }
   }
 
