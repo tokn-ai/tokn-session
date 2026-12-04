@@ -242,6 +242,10 @@ bounded recovery of those reads on the exact created session. The original
 message then uses its durable receipt and is admitted once. The isolated
 OpenCode fixture records the worker's creation and replay evidence before
 running its separate coordinator scenario.
+An unavailable OpenCode activity poll leaves the native event stream open.
+The adapter retries the read while continuing to deliver permissions and
+progress for the same runtime. A successful activity sample still determines
+when the session is idle. A lost event stream still requires runtime recovery.
 Worker answers reserve a private intent before delivery. On the original
 runner, `project answer-status JOB --request-id ID` checks its exact receipt
 even after the prompt clears. An identical retry reads the same outcome, and
