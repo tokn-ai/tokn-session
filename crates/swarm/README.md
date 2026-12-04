@@ -134,6 +134,12 @@ receipt. It also restarts a worker's daemon during an in-flight follow-up.
 The Pi and OpenCode scenarios verify that retrying a recorded request
 returns its acceptance with one native delivery.
 
+Set `SWARM_FIXTURE_ANSWER_RECEIPTS=1` for the native Grok permission and
+OpenCode question scenarios. The fixture withholds an answer before it reaches
+the daemon, then loses the daemon reply to a second answer it did deliver.
+It checks the first result stays unknown and the original runner can recover
+the second result without another delivery. Other profiles cannot read it.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.
@@ -519,6 +525,22 @@ original runner. It pauses private updates while the project host is unreachable
 Use `project job JOB_ID --local --json` for a single snapshot.
 The same client can use `project send JOB_ID --prompt ...` and
 `project stop JOB_ID`. Answer uses the JSON format described below.
+
+Keep the `request_id` from the answer JSON. If the command disconnects or the
+prompt clears before you see the result, use the original runner and profile:
+
+```sh
+tokn-swarm project --profile "$profile" answer-status "$job_id" --request-id "$request_id" --json
+```
+
+The command reads the exact worker's answer receipt without re-entering the
+answer. Confirmed evidence stays local to the runner. An identical repeat of
+`project answer` reads the original result. A changed interaction or response
+requires a different request ID. An `unknown` result means the daemon cannot
+confirm delivery. Inspect the original worker before making a new decision.
+Pi retains a reply confirmed to Swarm and reports `unknown` if that reply was
+lost. The private record stores fingerprints and outcomes, and shared task
+views continue to show whether the worker needs input.
 
 Retry the same pinned dispatch to recover its original job, including after
 a handoff or a commit created by a launched worker. Without

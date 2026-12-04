@@ -97,7 +97,7 @@ provider_exercise_input() {
   if [[ "$phase" == additional ]]; then return 0; fi
   [[ "$phase" == initial ]] || fail 'Unexpected OpenCode input phase.'
   local permission="$evidence_dir/opencode-permission.json" question="$evidence_dir/opencode-question.json"
-  local permission_id question_interaction question_id runtime_id instance_id response
+  local permission_id permission_response permission_request question_interaction question_id runtime_id instance_id response
   local prompt_canary=OPENCODE_PRIVATE_QUESTION_MARKER choice_canary=OPENCODE_PRIVATE_SELECTED_OPTION
 
   wait_for 'Native OpenCode permission' 180 0.25 opencode_input_pending "$job" permission "$permission"
@@ -120,6 +120,7 @@ provider_exercise_input() {
   fi
   project "$owner" answer "$job" <<<"$response" |
     tee "$evidence_dir/opencode-permission-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+  permission_response=$response
 
   wait_for 'Native OpenCode question' 180 0.25 opencode_input_pending "$job" question "$question"
   question_interaction=$(jq -er 'first(.attention.interactions[] | select(.kind == "question" and (.response_pending | not))) | .interaction_id' "$question")
@@ -136,8 +137,30 @@ provider_exercise_input() {
     --arg question "$question_id" --arg choice "$choice_canary" '
     {type:"rpc",request_id:$id,runtime_id:$runtime,instance_id:$instance,interaction_id:$interaction,
       response:{type:"answers",answers:[{question_id:$question,answers:[$choice]}]}}')
-  project "$owner" answer "$job" <<<"$response" |
-    tee "$evidence_dir/opencode-question-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+  if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 ]]; then
+    local prefix="$evidence_dir/opencode-question"
+    permission_request=$(jq -er .request_id <<<"$permission_response")
+    project "$owner" answer-status "$job" --request-id "$permission_request" >"$prefix-prior-permission-status.json"
+    verify_answer_result "$prefix-prior-permission-status.json" "$permission_request" accepted
+    project "$owner" answer "$job" <<<"$permission_response" >"$prefix-prior-permission-replay.json"
+    verify_answer_result "$prefix-prior-permission-replay.json" "$permission_request" accepted
+    opencode_input_pending "$job" question "$prefix-after-permission-replay.json"
+    jq -e --arg interaction "$question_interaction" --arg question "$question_id" '
+      any(.attention.interactions[]; .interaction_id == $interaction and (.response_pending | not) and
+        any(.questions[]; .question_id == $question))
+    ' "$prefix-after-permission-replay.json" >/dev/null
+    wait_for 'the teammate still sees the separate question waiting' 40 0.25 opencode_peer_needs_input "$job"
+    exercise_answer_receipts "$owner" "$reviewer" "$job" "$response" "$prefix"
+    wait_for 'the original OpenCode question receives one native result' 80 0.25 opencode_question_answered "$prefix-model.json"
+    provider_private_values+=("$(jq -er .request_id "$prefix-recovered.json")" "$(jq -er .request_id "$prefix-missing-status.json")")
+  else
+    project "$owner" answer "$job" <<<"$response" |
+      tee "$evidence_dir/opencode-question-receipt.json" | jq -e '.status == "accepted" or .status == "pending"' >/dev/null
+  fi
   provider_private_values+=("$runtime_id" "$instance_id" "$permission_id" "$question_interaction" "$question_id" "$prompt_canary" "$choice_canary")
   printf '%s\n' 'The owner answered the native OpenCode permission and question.'
+}
+
+opencode_question_answered() {
+  opencode_model_audit >"$1" && jq -e '.native_questions == 1 and .answered_questions == 1' "$1" >/dev/null
 }

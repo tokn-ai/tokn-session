@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokn_interaction_core::{
+  InteractionResponse, PermissionDecision as NativePermissionDecision, QuestionAnswer as NativeQuestionAnswer,
+  admission::{SessionInputReceiptLookup, interaction_answer_fingerprint},
+};
 use uuid::Uuid;
 
 use super::{Managed, Receipt};
@@ -90,11 +94,72 @@ pub(crate) enum Answer {
   },
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "digest", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AnswerFingerprint {
+  Rpc([u8; 32]),
+  Pi([u8; 32]),
+}
+
+impl Answer {
+  pub(crate) fn request_id(&self) -> Uuid {
+    match self {
+      Self::Rpc { request_id, .. } | Self::Pi { request_id, .. } => *request_id,
+    }
+  }
+
+  pub(crate) fn fingerprint(&self) -> Result<AnswerFingerprint> {
+    match self {
+      Self::Rpc {
+        runtime_id,
+        instance_id,
+        interaction_id,
+        response,
+        ..
+      } => Ok(AnswerFingerprint::Rpc(interaction_answer_fingerprint(
+        runtime_id,
+        instance_id,
+        interaction_id,
+        &response.native(),
+      ))),
+      Self::Pi {
+        dialog_id, response, ..
+      } => Ok(AnswerFingerprint::Pi(blake3::derive_key(
+        "tokn swarm Pi dialog answer v1",
+        &serde_json::to_vec(&(dialog_id, response))?,
+      ))),
+    }
+  }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RpcAnswer {
   Permission { decision: PermissionDecision },
   Answers { answers: Vec<QuestionAnswer> },
+}
+
+impl RpcAnswer {
+  fn native(&self) -> InteractionResponse {
+    match self {
+      Self::Permission { decision } => InteractionResponse::Permission {
+        decision: match decision {
+          PermissionDecision::AllowOnce => NativePermissionDecision::AllowOnce,
+          PermissionDecision::Deny => NativePermissionDecision::Deny,
+        },
+      },
+      Self::Answers { answers } => InteractionResponse::Answers {
+        answers: answers
+          .iter()
+          .map(|answer| NativeQuestionAnswer {
+            question_id: answer.question_id.clone(),
+            answers: answer.answers.clone(),
+            custom: answer.custom.clone(),
+          })
+          .collect(),
+      },
+    }
+  }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -105,7 +170,7 @@ pub(crate) struct QuestionAnswer {
   pub(crate) custom: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PiAnswer {
   pub(crate) value: Option<String>,
@@ -197,19 +262,48 @@ impl Managed {
   }
 
   pub(crate) async fn answer(&self, receipt: &Receipt, action: Answer) -> Result<ActionResult> {
-    let request_id = match &action {
-      Answer::Rpc { request_id, .. } | Answer::Pi { request_id, .. } => *request_id,
-    };
-    ensure!(
-      request_id.get_version_num() == 4,
-      "Use a fresh version 4 UUID for the response request ID"
-    );
     let current = self
       .status(receipt.request_id)
       .await?
       .context("The dispatch receipt is no longer available")?;
     verify_receipt(receipt, &current)?;
-    let attention = self.attention(&current).await?;
+    self.validate_answer(&current, &action).await?;
+    self.submit_answer(&current, action).await
+  }
+
+  pub(crate) async fn validate_answer(&self, receipt: &Receipt, action: &Answer) -> Result<()> {
+    let attention = self
+      .attention(receipt)
+      .await
+      .map_err(|_| anyhow::anyhow!("The worker's pending requests are unavailable"))?;
+    match action {
+      Answer::Rpc {
+        runtime_id,
+        instance_id,
+        interaction_id,
+        response,
+        ..
+      } => validate_rpc_answer(&attention, runtime_id, instance_id, interaction_id, response),
+      Answer::Pi {
+        dialog_id, response, ..
+      } => {
+        let dialog = attention
+          .pi_dialog
+          .as_ref()
+          .filter(|dialog| dialog.dialog_id == *dialog_id)
+          .context("This Pi dialog is no longer pending")?;
+        validate_pi_answer(dialog, response)
+      }
+    }
+  }
+
+  /// Sends one answer after the caller verified it against the exact live request.
+  pub(crate) async fn submit_answer(&self, current: &Receipt, action: Answer) -> Result<ActionResult> {
+    let request_id = action.request_id();
+    ensure!(
+      request_id.get_version_num() == 4,
+      "Use a version 4 UUID for the response request ID"
+    );
     match action {
       Answer::Rpc {
         runtime_id,
@@ -218,7 +312,6 @@ impl Managed {
         response,
         ..
       } => {
-        validate_rpc_answer(&attention, &runtime_id, &instance_id, &interaction_id, &response)?;
         let session_key = current
           .session_key
           .as_deref()
@@ -249,12 +342,6 @@ impl Managed {
       Answer::Pi {
         dialog_id, response, ..
       } => {
-        let dialog = attention
-          .pi_dialog
-          .as_ref()
-          .filter(|dialog| dialog.dialog_id == dialog_id)
-          .context("This Pi dialog is no longer pending")?;
-        validate_pi_answer(dialog, &response)?;
         // Pi fences the reply with its creation and dialog IDs. The separate
         // action ID correlates this client result and never replaces either.
         let result = self
@@ -270,12 +357,42 @@ impl Managed {
           )
           .await;
         let status = match result {
-          Ok(updated) if verify_receipt(&current, &updated).is_ok() => ActionStatus::Accepted,
+          Ok(updated) if verify_receipt(current, &updated).is_ok() => ActionStatus::Accepted,
           _ => ActionStatus::Unknown,
         };
         Ok(ActionResult { request_id, status })
       }
     }
+  }
+
+  pub(crate) async fn lookup_answer_receipt(
+    &self,
+    receipt: &Receipt,
+    request_id: Uuid,
+    fingerprint: AnswerFingerprint,
+  ) -> Result<ActionResult> {
+    let (AnswerFingerprint::Rpc(fingerprint), Some(session_key)) = (fingerprint, receipt.session_key.as_ref()) else {
+      // Pi has no native dialog receipt keyed by the answer request ID.
+      return Ok(ActionResult {
+        request_id,
+        status: ActionStatus::Unknown,
+      });
+    };
+    let result: ActionResult = self
+      .request(
+        "lookup_session_interaction_receipt",
+        serde_json::to_value(SessionInputReceiptLookup {
+          session_key: session_key.clone(),
+          request_id: request_id.to_string(),
+          fingerprint,
+        })?,
+      )
+      .await?;
+    ensure!(
+      result.request_id == request_id,
+      "The daemon replied for a different answer request"
+    );
+    Ok(result)
   }
 }
 

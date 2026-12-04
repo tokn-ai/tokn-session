@@ -28,6 +28,7 @@ mod timeline_recording;
 mod transport;
 mod watch_process;
 mod watcher_recovery;
+mod worker_answers;
 mod worker_grants;
 pub mod workspace;
 mod worktree_job;
