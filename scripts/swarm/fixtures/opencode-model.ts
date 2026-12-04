@@ -138,7 +138,7 @@ Bun.serve({
       content = "Swarm fixture conversation";
     } else if (intake_reply) {
       content = intake_reply;
-    } else if (body.stream && input === coordinator_recovery) {
+    } else if (body.stream && input.trim() === coordinator_recovery) {
       audit.coordinator_recovery_turns++;
       assert(reviewer, "OpenCode recovery missed the original reviewer coordinator");
       content = "OPENCODE_SWARM_RECOVERY_COORDINATOR_ACK";
