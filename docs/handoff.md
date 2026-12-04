@@ -38,7 +38,14 @@ Project watches include artifact titles and the latest decision. Exact reads
 include the fixed body and full decision history.
 Each teammate can start and continue a private coordinator through their
 client's Tokn daemon. The shared project provides the first brief and the
-native session stays with the client. Full managed snapshots, including
+native session stays with the client. `project coordinator send --task TASK
+--at BOARD_REVISION` sends the selected task as reference material alongside
+a private outcome from stdin. First delivery checks membership and the board
+revision from the task view. Swarm records the original intent and native
+message fingerprints separately, so `coordinator send-status` and exact
+replay can recover the result after a board change. Ordinary private sends
+continue while the host is offline. The Grok and OpenCode fixture opt-in is
+`SWARM_FIXTURE_TASK_INTAKE=1`. Full managed snapshots, including
 pending dialog input, are delivered on the native event stream. Project
 assignees can preview and confirm a new linked Git worktree at a chosen local
 base commit. Preparation returns a private receipt. `project

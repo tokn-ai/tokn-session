@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
-// This relay runs inside the disposable worker container and forwards only to its local daemon.
-const [gate, missing_id, accepted_id] = process.argv.slice(2);
+// This relay runs inside a disposable client container and forwards only to its local daemon.
+const [gate, lane, missing_id, accepted_id] = process.argv.slice(2);
 const uuid_v4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-assert.match(gate, /^\/tmp\/swarm-answer-[a-f0-9-]{36}$/);
+assert.match(gate, /^\/tmp\/swarm-(?:answer|intake)-[a-f0-9-]{36}$/);
+assert(lane === "answer" || lane === "intake");
 assert.match(missing_id, uuid_v4);
 assert.match(accepted_id, uuid_v4);
 assert.notEqual(missing_id, accepted_id);
@@ -21,7 +22,7 @@ const actions = new Map([
   [accepted_id, { name: "accepted", request_id: accepted_id, requests: 0, forwarded: 0, status: "waiting" }],
 ]);
 const daemon = `http://127.0.0.1:${registration.port}`;
-const response_path = "/api/v1/respond_session_interaction";
+const response_path = lane === "answer" ? "/api/v1/respond_session_interaction" : "/api/v1/submit_session_input";
 
 function replace(path: string, content: string) {
   const temporary = `${path}.${accepted_id}.tmp`;

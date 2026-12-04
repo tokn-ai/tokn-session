@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { taskIntakeAudit, taskIntakeReply } from "./task-intake-model";
 
 const model = "swarm-fixture";
 const first = "SWARM_PROVIDER_FIRST_PROMPT";
@@ -64,6 +65,8 @@ Bun.serve({
 
   async fetch(request) {
     const { pathname } = new URL(request.url);
+    const intake_audit = request.method === "GET" ? taskIntakeAudit(pathname) : undefined;
+    if (intake_audit) return intake_audit;
     if (request.method === "GET" && pathname === "/audit") return Response.json({ ...audit, coordinator_tools });
     const release = /^\/release\/(\d+)$/.exec(pathname);
     if (request.method === "POST" && release) {
@@ -83,6 +86,9 @@ Bun.serve({
     const messages = body.messages ?? [];
     const latest = messages.findLastIndex((message) => message.role === "user" && !messageText(message).startsWith("<system-reminder>"));
     const input = messageText(messages[latest]);
+    const intake_reply = body.stream ? taskIntakeReply(input,
+      messages.some((message) => messageText(message).includes("OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL")) &&
+      !messages.some((message) => messageText(message).includes("OPENCODE_SWARM_PILOT_PRIVATE_INITIAL"))) : undefined;
     const tools = (body.tools ?? []).map((tool) => tool.function?.name ?? tool.name ?? "");
     const coordinator = coordinatorTool(input);
     const coordinator_call_id = coordinator ? "call_opencode_" + coordinator.turn : undefined;
@@ -94,7 +100,9 @@ Bun.serve({
     let held_index: number | null = null;
     let stopping = false;
 
-    if (body.stream && input.includes(first)) {
+    if (intake_reply) {
+      content = intake_reply;
+    } else if (body.stream && input.includes(first)) {
       const result = messages.slice(latest + 1).find((message) => message.role === "tool" && message.tool_call_id === call_id);
       if (result) {
         assert(messageText(result).includes(selected), "OpenCode returned a different native question answer");

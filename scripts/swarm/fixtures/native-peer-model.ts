@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { taskIntakeAudit, taskIntakeReply } from "./task-intake-model";
 
 const model = "coordinator-fixture";
 const workers = new Set<string>();
@@ -305,6 +306,8 @@ Bun.serve({
   hostname: "127.0.0.1", port: 7670, idleTimeout: 60,
   async fetch(request) {
     const path = new URL(request.url).pathname;
+    const intake_audit = request.method === "GET" ? taskIntakeAudit(path) : undefined;
+    if (intake_audit) return intake_audit;
     if (path === "/counts") return Response.json({ workers: [...workers].sort(), requests,
       review: { ...review, heads: [...review.heads] } });
     const workerAudit = workerInterruptionPath.exec(path);
@@ -341,6 +344,7 @@ Bun.serve({
     const input = content(messages[lastUser]);
     const query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input)?.[1] ?? input;
     const manual = payload.stream ? manualFollowUp.exec(query.trim()) : null;
+    const intake_reply = payload.stream ? taskIntakeReply(query, reviewer && !pilot && !observer) : undefined;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const workerAction = payload.stream ? workerActionPrompt.exec(query.trim()) : null;
     if (workerAction) {
@@ -384,7 +388,9 @@ Bun.serve({
     const artifactRead = decisionRead ?? new RegExp(`\\bDOCKER_READ_REVIEW_ARTIFACT ${uuid}\\b`).exec(input);
     const artifactId = artifactRead?.[1];
     const accepted = decisionRead ? { id: decisionRead[2], actor: decisionRead[3] } : undefined;
-    if (workerAction) {
+    if (intake_reply) {
+      output = intake_reply;
+    } else if (workerAction) {
       output = "DOCKER_HANDOFF_RECONNECTED " + workerAction[2];
     } else if (handoff) {
       steps.push(...handoff.steps);
