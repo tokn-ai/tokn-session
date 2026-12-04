@@ -116,8 +116,12 @@ head before the local forge squashes it. Default runs share isolated
 loopback. The runner also accepts `--provider pi` and `--provider opencode`
 for isolated direct dispatch, exact replay, owner input, follow-up, Stop,
 and teammate privacy checks. OpenCode adds the two-coordinator planning,
-peer and approved-worker scenario. The two-person acceptance run with
-real GitHub CI remains a subsequent milestone.
+peer and approved-worker scenario. With `SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER=1`,
+the Grok fixture stops the reviewer's runner during a held native turn and
+checks that teammates can still see the same job and checkout. It replays
+the dispatch after restart, verifies that the same native session answers
+a fresh prompt, and reads the public interruption timeline from the observer.
+The two-person acceptance run with real GitHub CI remains a subsequent milestone.
 Swarm's local operator watches follow daemon events for an exact job or private
 coordinator and refresh on reconnect. Use `project job JOB --local --watch`
 on the launching runner or `project coordinator watch` on the coordinator

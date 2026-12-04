@@ -18,6 +18,9 @@ const peerImportNote = new RegExp(`^SWARM_PEER_ROUTE_(HELD|PLAIN|WRONG_SENDER|ST
 const peerAuditPath = new RegExp(`^/peer-import-audit/${uuid}$`);
 const peerReleasePath = new RegExp(`^/peer-import-audit/${uuid}/release$`);
 const peerImports = new Map<string, { turns: number; prompt: string; release?: () => void }>();
+const workerActionPrompt = new RegExp(`^SWARM_HANDOFF_(INTERRUPT|RESUMED) ${uuid}$`);
+const workerInterruptionPath = new RegExp(`^/worker-interruption/${uuid}$`);
+const workerInterruptions = new Map<string, number>();
 const commitSha = "([0-9a-f]{40})";
 const handoffRequest = new RegExp(`^DOCKER_HANDOFF_REQUEST ${uuid} ${uuid} ${commitSha}$`);
 const handoffExecute = new RegExp(`^DOCKER_HANDOFF_EXECUTE ${uuid} (\\d+)$`);
@@ -275,6 +278,10 @@ Bun.serve({
     const path = new URL(request.url).pathname;
     if (path === "/counts") return Response.json({ workers: [...workers].sort(), requests,
       review: { ...review, heads: [...review.heads] } });
+    const workerAudit = workerInterruptionPath.exec(path);
+    if (request.method === "GET" && workerAudit) {
+      return Response.json({ requests: workerInterruptions.get(workerAudit[1]) ?? 0 });
+    }
     const peerAudit = peerAuditPath.exec(path);
     if (request.method === "GET" && peerAudit) {
       const seen = peerImports.get(peerAudit[1]);
@@ -304,6 +311,31 @@ Bun.serve({
     const input = content(messages[lastUser]);
     const query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input)?.[1] ?? input;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
+    const workerAction = payload.stream ? workerActionPrompt.exec(query.trim()) : null;
+    if (workerAction) {
+      assert(!pilot && !reviewer && !observer &&
+        all.includes("Task export-b for reviewer") && all.includes(handoffCapability) &&
+        all.includes("DOCKER_HANDOFF_WORKER_VERIFIED "),
+        "The input missed the reviewer’s verified native worker");
+      const [, action, id] = workerAction;
+      if (action === "INTERRUPT") {
+        const turns = (workerInterruptions.get(id) ?? 0) + 1;
+        workerInterruptions.set(id, turns);
+        assert.equal(turns, 1, "The interrupted input reached the native model more than once");
+        const chunk = { id: "native-tools-fixture-" + ++requests, created: 0, model,
+          object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] };
+        let deadline: ReturnType<typeof setTimeout>;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(chunk) + "\n\n"));
+            deadline = setTimeout(() => controller.error(new Error("The native worker was not interrupted")), 50_000);
+          },
+          cancel() { clearTimeout(deadline); },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+      }
+      assert.equal(workerInterruptions.get(id), 1, "The new turn must follow one interrupted turn");
+    }
     const results = messages.slice(lastUser + 1).filter((entry: any) => entry.role === "tool");
     const handoff = payload.stream ? handoffPlan(query.trim(), results, pilot, reviewer) : undefined;
     const recipientWorker = payload.stream && query.includes("Task export-b for reviewer") && query.includes(handoffCapability);
@@ -320,7 +352,9 @@ Bun.serve({
     const artifactRead = decisionRead ?? new RegExp(`\\bDOCKER_READ_REVIEW_ARTIFACT ${uuid}\\b`).exec(input);
     const artifactId = artifactRead?.[1];
     const accepted = decisionRead ? { id: decisionRead[2], actor: decisionRead[3] } : undefined;
-    if (handoff) {
+    if (workerAction) {
+      output = "DOCKER_HANDOFF_RECONNECTED " + workerAction[2];
+    } else if (handoff) {
       steps.push(...handoff.steps);
       output = handoff.output;
     } else if (pilot && plan) {
