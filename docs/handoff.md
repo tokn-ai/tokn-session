@@ -141,6 +141,11 @@ session. Its owner can authorize a background route for one note expressly
 routed by a named teammate to an exact PR epoch and live Grok worker. The
 runner verifies membership, assignment, and checkout before sending and uses
 read-only daemon receipts to settle an uncertain report after reconnect.
+The original reviewer can recover a queued note through `project
+feedback-status JOB --request-id ID` with project authorization alone. The
+receipt identifies its epoch, commits, and delivery status. Repeating the
+original `feedback` request returns a saved receipt before contacting GitHub.
+For a new note, optionally pass `--expect-epoch` along with both exact commits.
 The original runner can preview the exact worker revision and confirm opening
 its first PR. Swarm publishes an absent remote branch with an empty-ref lease,
 records the GitHub creation intent privately, and uses the request's marker to

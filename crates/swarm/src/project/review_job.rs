@@ -10,13 +10,14 @@ use crate::worktree;
 
 use super::local_job::LocalJobs;
 use super::reviews::{
-  CiState, DeliveryOutcome, FeedbackDelivery, FeedbackInput, FeedbackView, ProjectReview, ReviewEvidence,
-  SharedReviewLink, sample_checks,
+  CiState, DeliveryOutcome, FeedbackDelivery, FeedbackView, ProjectReview, ReviewEvidence, SharedReviewLink,
+  sample_checks,
 };
 use super::transport::{Client, ProjectHttpError};
 use super::{Command, Credential, JobAdmission, Reply, cli};
 
 mod action;
+mod feedback;
 mod merge;
 
 #[derive(Serialize)]
@@ -25,6 +26,37 @@ pub(super) struct Detail {
   pub(super) snapshot: Snapshot,
   #[serde(skip_serializing_if = "std::ops::Not::not")]
   pub(super) checks_superseded: bool,
+}
+
+pub(super) struct FeedbackRequest {
+  pub(super) id: Uuid,
+  pub(super) expected_epoch: Option<u64>,
+  pub(super) base_sha: String,
+  pub(super) head_sha: String,
+  pub(super) note: String,
+  pub(super) route_to_worker: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct FeedbackReceipt {
+  pub(super) job: Uuid,
+  pub(super) id: Uuid,
+  pub(super) epoch: u64,
+  pub(super) base_sha: String,
+  pub(super) head_sha: String,
+  pub(super) route_to_worker: bool,
+  pub(super) historical: bool,
+  pub(super) delivery: FeedbackReceiptDelivery,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FeedbackReceiptDelivery {
+  Pending,
+  Claimed,
+  Delivered,
+  NotSent,
+  Uncertain,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -267,33 +299,6 @@ impl<'a> ReviewJobs<'a> {
       }
       Err(error) => Err(error),
     }
-  }
-
-  pub(super) async fn feedback(
-    &self,
-    job: Uuid,
-    expected_base: &str,
-    expected_head: &str,
-    note: String,
-    id: Uuid,
-    route_to_worker: bool,
-  ) -> Result<FeedbackView> {
-    let view = self.current(job).await?;
-    let evidence = selected(&view, expected_base, expected_head)?;
-    verify_selected(&forge_link(&view.link), evidence).await?;
-    self
-      .command_feedback(Command::QueueFeedback {
-        job,
-        input: FeedbackInput {
-          id,
-          epoch: view.epoch,
-          base_sha: evidence.base_sha.clone(),
-          head_sha: evidence.head_sha.clone(),
-          note,
-          route_to_worker,
-        },
-      })
-      .await
   }
 
   pub(super) async fn deliver(&self, local: &LocalJobs<'_>, job: Uuid, id: Uuid, remote: &str) -> Result<FeedbackView> {

@@ -5,6 +5,7 @@ run_swarm_review() (
   fi
   source "$scenario_dir/review-action-receipts.sh"
   source "$scenario_dir/review-comments.sh"
+  source "$scenario_dir/review-feedback-receipts.sh"
   checkout=/fixture/workspaces/export-a
   primary=/fixture/workspaces/swarm-git
   bare_path=/fixture/workspaces/swarm-remote.git
@@ -764,12 +765,14 @@ run_swarm_review() (
 
   queue_feedback as_observer "$wrong" "$wrong_note" --route-to-worker >/dev/null
   queue_feedback as_reviewer "$plain" "$plain_note" >/dev/null
-  queue_feedback as_reviewer "$feedback" "$note" --route-to-worker >"$evidence_dir/feedback.json"
-  queue_feedback as_reviewer "$feedback" "$note" --route-to-worker >"$evidence_dir/feedback-replay.json"
+  queue_feedback as_reviewer "$feedback" "$note" --expect-epoch "$epoch" --route-to-worker >"$evidence_dir/feedback.json"
+  queue_feedback as_feedback_author_without_forge "$feedback" "$note" --expect-epoch "$epoch" --route-to-worker \
+    >"$evidence_dir/feedback-replay.json"
   jq -es --arg feedback "$feedback" --arg old "$old" --arg reviewer "$reviewer_id" '
     length == 2 and .[0] == .[1] and (.[0] | .id == $feedback and .head_sha == $old and .author == $reviewer and
       .route_to_worker == true and .revision == 1 and .delivery.status == "pending")
   ' "$evidence_dir/feedback.json" "$evidence_dir/feedback-replay.json" >/dev/null
+  record_queued_feedback_receipt
   start_route reviewer >"$evidence_dir/route-started.json"
   jq -e --arg job "$job" --arg base "$base" --arg old "$old" --arg reviewer "$reviewer_id" --argjson epoch "$epoch" '
     .job == $job and .base_sha == $base and .head_sha == $old and .epoch == $epoch and .reviewer == $reviewer
@@ -989,6 +992,7 @@ run_swarm_review() (
     any(.shared.feedback[]; .id == $wrong and .delivery.status == "pending" and .route_to_worker == true) and
     ([.shared.feedback[] | select(.delivery.status == "delivered")] | length) == 1
   ' "$evidence_dir/passing-review.json" >/dev/null
+  verify_historical_feedback_receipt
   model_counts | jq -e --arg old "$old" '
     .review.heads == [$old] and .review.write_calls == 1 and .review.commit_calls == 1 and .review.replies >= 1
   ' >/dev/null
