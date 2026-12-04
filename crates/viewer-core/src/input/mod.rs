@@ -111,6 +111,14 @@ impl InputBroker {
   ) -> Option<SubmitSessionInputResponse> {
     self.0.control_receipt(&target.identity(), request)
   }
+  pub(crate) fn interaction_receipt(
+    &self,
+    target: &InputTarget,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
+    self.0.interaction_receipt(&target.identity(), request_id, fingerprint)
+  }
   pub(crate) fn retained_message_receipt_by_fingerprint(
     &self,
     target: &InputTarget,
@@ -120,6 +128,16 @@ impl InputBroker {
     self
       .0
       .retained_message_receipt_by_fingerprint(&target.identity(), request_id, fingerprint)
+  }
+  pub(crate) fn retained_interaction_receipt_by_fingerprint(
+    &self,
+    target: &InputTarget,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
+    self
+      .0
+      .retained_interaction_receipt_by_fingerprint(&target.identity(), request_id, fingerprint)
   }
   pub(crate) async fn submit_custom<F>(
     &self,
@@ -142,6 +160,21 @@ impl InputBroker {
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
     self.0.submit_control(&target.identity(), request, delivery).await
+  }
+  pub(crate) async fn submit_interaction<F>(
+    &self,
+    target: &InputTarget,
+    request_id: String,
+    fingerprint: [u8; 32],
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self
+      .0
+      .submit_interaction(&target.identity(), request_id, fingerprint, delivery)
+      .await
   }
 }
 #[cfg(test)]

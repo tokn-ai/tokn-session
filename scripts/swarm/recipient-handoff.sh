@@ -95,7 +95,7 @@ run_recipient_handoff() {
   local target_ref=refs/swarm/export-a-for-review source=/fixture/workspaces/swarm-remote.git
   local prefix="$evidence_dir/recipient-handoff"
   local base target_head checkpoint request fingerprint worker_job worker_native interaction
-  local peer peer_revision worker_reply artifact reply_marker command actor client original restored
+  local peer peer_revision worker_reply artifact reply_marker command actor client original restored response
   local interruption= interruption_request= interruption_prompt= send_pid cursor
   local witness_watch_pid= witness_watch_status=0 witness_pid_file witness_prefix witness_process unavailable_task
   local -a interruption_send
@@ -185,10 +185,15 @@ COMMAND
     ' >/dev/null
   }
   wait_for 'the witness sees that the reviewer’s worker needs input' 100 0.25 recipient_shared_needs_input
-  jq -ce --arg action "$(new_id)" --arg request "$interaction" '
+  response=$(jq -ce --arg action "$(new_id)" --arg request "$interaction" '
     .attention | {type:"rpc",request_id:$action,runtime_id,instance_id,interaction_id:$request,
       response:{type:"permission",decision:"allow_once"}}
-  ' "$prefix-active.json" | project "$reviewer" answer "$worker_job" >"$prefix-permission-receipt.json"
+  ' "$prefix-active.json")
+  if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 ]]; then
+    exercise_answer_receipts "$reviewer" "$observer" "$worker_job" "$response" "$prefix-permission"
+  else
+    project "$reviewer" answer "$worker_job" <<<"$response" >"$prefix-permission-receipt.json"
+  fi
   jq -e '.status == "accepted" or .status == "pending"' "$prefix-permission-receipt.json" >/dev/null
   wait_for 'the reviewer owns an accepted native worker on the handoff' 150 0.25 \
     recipient_worker_ready "$worker_job" "$prefix-worker.json"
@@ -364,8 +369,8 @@ COMMAND
   fi
   transcript "$reviewer" "$worker_native" >"$prefix-native.jsonl"
   worker_reply=$(jq -ers --arg reply "$reply_marker" --arg stdout "SWARM_HANDOFF_REVIEWED_EXPORT_A $target_head FAIL" '
-    select(any(.[]; .type == "tool_call" and .record_kind == "result" and .is_error == false and
-      (.output | tostring | contains($stdout)))) |
+    select(([.[] | select(.type == "tool_call" and .record_kind == "result" and .is_error == false and
+      (.output | tostring | contains($stdout)))] | length) == 1) |
     [.[] | select(.type == "message" and .role == "assistant" and .text == $reply) | .text] |
       select(length == 1) | .[0]
   ' "$prefix-native.jsonl")

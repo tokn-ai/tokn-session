@@ -5,10 +5,12 @@ use crate::{
   interactions::{
     RespondSessionInteractionRequest, SessionInteraction, SessionInteractions, SessionInteractionsRequest,
   },
-  model::{InputDeliveryStatus, SubmitSessionInputRequest, SubmitSessionInputResponse},
+  model::{InputDeliveryStatus, SubmitSessionInputResponse},
   session_supervisor::SessionTransport,
 };
-use tokn_interaction_core::{InteractionKind, Operation, PendingInteraction, PermissionDecision};
+use tokn_interaction_core::{
+  InteractionKind, Operation, PendingInteraction, PermissionDecision, admission::interaction_answer_fingerprint,
+};
 
 impl ViewerService {
   pub async fn list_session_interactions(
@@ -96,22 +98,16 @@ impl ViewerService {
     };
     // The receipt stores only a digest, so large answer batches remain separate
     // from prompt validation and secrets are absent from its display text.
-    let response = serde_json::to_vec(&(
+    let fingerprint = interaction_answer_fingerprint(
       &request.runtime_id,
       &request.instance_id,
       &request.interaction_id,
       &request.response,
-    ))
-    .map_err(|_| "Could not encode the interaction response")?;
-    let message = SubmitSessionInputRequest {
-      delivery: None,
-      session_key: target.session_key.clone(),
-      request_id: request.request_id.clone(),
-      text: format!("session-control:interaction:{:x}", Sha256::digest(response)),
-      image_ids: Vec::new(),
-      model_selection: None,
-    };
-    if let Some(receipt) = self.input_broker.control_receipt(&broker_target, &message) {
+    );
+    if let Some(receipt) = self
+      .input_broker
+      .interaction_receipt(&broker_target, &request.request_id, &fingerprint)
+    {
       return Ok(response_status(receipt));
     }
     let Some(binding) = self.sessions.runtimes.binding(&target.session_key).filter(|binding| {
@@ -125,9 +121,10 @@ impl ViewerService {
       return Ok(rejected("This session's control transport changed"));
     }
     let sessions = self.sessions.clone();
+    let request_id = request.request_id.clone();
     let result = self
       .input_broker
-      .submit_control(&broker_target, message, async move {
+      .submit_interaction(&broker_target, request_id, fingerprint, async move {
         sessions
           .respond_rpc_binding(
             &target,

@@ -29,7 +29,12 @@ impl ViewerService {
     let fingerprint = input::validate_request(&mut request)
       .is_ok()
       .then(|| input_fingerprint(&request));
-    Ok(self.retained_input_receipt(&request.session_key, request.request_id, fingerprint))
+    Ok(self.retained_input_receipt(
+      &request.session_key,
+      request.request_id,
+      fingerprint,
+      input::InputBroker::retained_message_receipt_by_fingerprint,
+    ))
   }
 
   /// Recover an exact retained receipt without supplying or admitting an input.
@@ -42,7 +47,41 @@ impl ViewerService {
     let fingerprint = uuid::Uuid::parse_str(&request.request_id)
       .is_ok()
       .then_some(request.fingerprint);
-    Ok(self.retained_input_receipt(&request.session_key, request.request_id, fingerprint))
+    Ok(self.retained_input_receipt(
+      &request.session_key,
+      request.request_id,
+      fingerprint,
+      input::InputBroker::retained_message_receipt_by_fingerprint,
+    ))
+  }
+
+  /// Inspect an exact RPC interaction answer without checking or opening live state.
+  /// For the authenticated native daemon route only.
+  pub fn lookup_session_interaction_receipt(
+    &self,
+    request: SessionInputReceiptLookup,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.check_managed_workspace()?;
+    let fingerprint = uuid::Uuid::parse_str(&request.request_id)
+      .is_ok()
+      .then_some(request.fingerprint);
+    let mut receipt = self.retained_input_receipt(
+      &request.session_key,
+      request.request_id,
+      fingerprint,
+      input::InputBroker::retained_interaction_receipt_by_fingerprint,
+    );
+    // Adapter diagnostics can quote a rejected answer. Readback exposes only
+    // admission status and a fixed message about the original response.
+    receipt.message = match receipt.status {
+      InputDeliveryStatus::Accepted => "The original response was sent.",
+      InputDeliveryStatus::NotSent => "The original response was not sent.",
+      InputDeliveryStatus::Pending => "The original response is pending.",
+      InputDeliveryStatus::Unknown => "The daemon cannot confirm the original response.",
+    }
+    .into();
+    receipt.model_result = None;
+    Ok(receipt)
   }
 
   fn retained_input_receipt(
@@ -50,10 +89,12 @@ impl ViewerService {
     session_key: &str,
     request_id: String,
     fingerprint: Option<[u8; 32]>,
+    lookup: impl FnOnce(&input::InputBroker, &InputTarget, &str, &[u8; 32]) -> Option<SubmitSessionInputResponse>,
   ) -> SubmitSessionInputResponse {
     let receipt = fingerprint.and_then(|fingerprint| {
       let locator = decode_session_key(session_key).ok()?;
-      self.input_broker.retained_message_receipt_by_fingerprint(
+      lookup(
+        &self.input_broker,
         &InputTarget {
           provider: locator.provider,
           session_id: locator.session_id,
@@ -731,6 +772,120 @@ mod tests {
       restarted.lookup_session_input_receipt(lookup).unwrap().status,
       InputDeliveryStatus::Unknown
     );
+  }
+
+  #[tokio::test]
+  async fn interaction_answer_receipt_lookup_is_exact_read_only_and_redacts_diagnostics() {
+    use crate::model::SessionLocator;
+    use tokn_interaction_core::{
+      InteractionResponse, PermissionDecision,
+      admission::interaction_answer_fingerprint,
+      managed_sessions::{MessageModelOutcome, MessageModelResult, SessionModelState},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let service = ViewerService::native_daemon(&root.path().join("index.sqlite"), None).unwrap();
+    let locator = SessionLocator {
+      version: 1,
+      provider: ViewerProvider::Grok,
+      session_id: "worker".into(),
+      source_path: root.path().join("missing-history.jsonl"),
+    };
+    let session_key = crate::model::encode_session_key(&locator).unwrap();
+    let fingerprint = interaction_answer_fingerprint(
+      "runtime",
+      "instance",
+      "permission",
+      &InteractionResponse::Permission {
+        decision: PermissionDecision::AllowOnce,
+      },
+    );
+    let check = |request_id| SessionInputReceiptLookup {
+      session_key: session_key.clone(),
+      request_id,
+      fingerprint,
+    };
+    let target = InputTarget {
+      provider: locator.provider,
+      session_id: locator.session_id,
+      session_file: locator.source_path,
+    };
+    let lookup = check(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+      service
+        .lookup_session_interaction_receipt(lookup.clone())
+        .unwrap()
+        .status,
+      InputDeliveryStatus::Unknown
+    );
+
+    service
+      .input_broker
+      .submit_interaction(&target, lookup.request_id.clone(), fingerprint, async {
+        Ok(input::Admission::Accepted)
+      })
+      .await;
+    let exact = service.lookup_session_interaction_receipt(lookup.clone()).unwrap();
+    assert_eq!(exact.request_id, lookup.request_id);
+    assert_eq!(exact.status, InputDeliveryStatus::Accepted);
+    assert_eq!(
+      service.lookup_session_input_receipt(lookup.clone()).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
+    assert_eq!(
+      service
+        .lookup_session_interaction_receipt(SessionInputReceiptLookup {
+          fingerprint: [0; 32],
+          ..lookup
+        })
+        .unwrap()
+        .status,
+      InputDeliveryStatus::Unknown,
+    );
+
+    let rejected = check(uuid::Uuid::new_v4().to_string());
+    service
+      .input_broker
+      .submit_interaction(&target, rejected.request_id.clone(), fingerprint, async {
+        Err(
+          input::DeliveryError::not_sent("synthetic private answer").with_model_result(MessageModelResult {
+            outcome: MessageModelOutcome::Unchanged,
+            state: SessionModelState::live(None, "synthetic private model detail"),
+          }),
+        )
+      })
+      .await;
+    let receipt = service.lookup_session_interaction_receipt(rejected).unwrap();
+    assert_eq!(receipt.status, InputDeliveryStatus::NotSent);
+    assert!(
+      !serde_json::to_string(&receipt)
+        .unwrap()
+        .contains("synthetic private answer")
+    );
+    assert!(receipt.model_result.is_none());
+
+    let pending = check(uuid::Uuid::new_v4().to_string());
+    let pending_id = pending.request_id.clone();
+    let broker = service.input_broker.clone();
+    let (started, wait_started) = tokio::sync::oneshot::channel();
+    let (finish, wait_finish) = tokio::sync::oneshot::channel();
+    let answer = tokio::spawn(async move {
+      broker
+        .submit_interaction(&target, pending_id, fingerprint, async move {
+          started.send(()).unwrap();
+          wait_finish.await.unwrap();
+          Ok(input::Admission::Accepted)
+        })
+        .await
+    });
+    wait_started.await.unwrap();
+    let receipt = service.lookup_session_interaction_receipt(pending).unwrap();
+    assert_eq!(receipt.status, InputDeliveryStatus::Pending);
+    assert_eq!(receipt.message, "The original response is pending.");
+    assert!(receipt.model_result.is_none());
+    finish.send(()).unwrap();
+    assert_eq!(answer.await.unwrap().status, InputDeliveryStatus::Accepted);
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
   }
 
   #[tokio::test]

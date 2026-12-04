@@ -82,6 +82,94 @@ fn omitted_delivery_preserves_legacy_fingerprints() {
   assert_eq!(input_fingerprint(&request), legacy);
 }
 
+#[test]
+fn interaction_answer_fingerprint_preserves_the_control_digest_and_binds_the_exact_callback() {
+  let response = InteractionResponse::Permission {
+    decision: crate::PermissionDecision::AllowOnce,
+  };
+  let fingerprint = interaction_answer_fingerprint("runtime-a", "instance-a", "interaction-a", &response);
+  let previous = br#"["runtime-a","instance-a","interaction-a",{"type":"permission","decision":"allow_once"}]"#;
+  let previous = Sha256::digest(format!("session-control:interaction:{:x}", Sha256::digest(previous)));
+  let previous: [u8; 32] = Sha256::digest([b"session-control:".as_slice(), previous.as_slice()].concat()).into();
+  assert_eq!(fingerprint, previous);
+  for (runtime, instance, interaction) in [
+    ("other-runtime", "instance-a", "interaction-a"),
+    ("runtime-a", "other-instance", "interaction-a"),
+    ("runtime-a", "instance-a", "other-interaction"),
+  ] {
+    assert_ne!(
+      interaction_answer_fingerprint(runtime, instance, interaction, &response),
+      fingerprint
+    );
+  }
+  let denied = InteractionResponse::Permission {
+    decision: crate::PermissionDecision::Deny,
+  };
+  assert_ne!(
+    interaction_answer_fingerprint("runtime-a", "instance-a", "interaction-a", &denied),
+    fingerprint
+  );
+}
+
+#[tokio::test]
+async fn interaction_answer_receipts_are_exact_and_isolated_from_other_input() {
+  let broker = InputBroker::default();
+  let response = InteractionResponse::Permission {
+    decision: crate::PermissionDecision::AllowOnce,
+  };
+  let fingerprint = interaction_answer_fingerprint("runtime", "instance", "interaction", &response);
+  let request_id = uuid::Uuid::new_v4().to_string();
+  let lookup = |target: &str, id: &str, fingerprint: &[u8; 32]| {
+    broker.retained_interaction_receipt_by_fingerprint(target, id, fingerprint)
+  };
+  assert!(lookup("session-a", &request_id, &fingerprint).is_none());
+  let accepted = broker
+    .submit_interaction("session-a", request_id.clone(), fingerprint, async {
+      Ok(Admission::Accepted)
+    })
+    .await;
+  assert_eq!(accepted.status, InputDeliveryStatus::Accepted);
+  assert_eq!(
+    lookup("session-a", &request_id, &fingerprint).unwrap().status,
+    InputDeliveryStatus::Accepted
+  );
+  assert!(lookup("session-b", &request_id, &fingerprint).is_none());
+  assert!(lookup("session-a", &request_id, &[0; 32]).is_none());
+  assert!(lookup("session-a", &uuid::Uuid::new_v4().to_string(), &fingerprint).is_none());
+  assert!(
+    broker
+      .retained_message_receipt_by_fingerprint("session-a", &request_id, &fingerprint)
+      .is_none()
+  );
+  assert_eq!(
+    broker
+      .submit_interaction("session-a", request_id, fingerprint, async {
+        panic!("must replay the prior receipt")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Accepted
+  );
+
+  let message = request("operator message");
+  let control = request("other operator control");
+  broker
+    .submit_with(message.clone(), async { Ok(Admission::Accepted) })
+    .await;
+  broker
+    .submit_control("session-a", control.clone(), async { Ok(Admission::Accepted) })
+    .await;
+  assert!(lookup("session-a", &message.request_id, &input_fingerprint(&message)).is_none());
+  assert!(
+    lookup(
+      "session-a",
+      &control.request_id,
+      &control_fingerprint(input_fingerprint(&control))
+    )
+    .is_none()
+  );
+}
+
 #[tokio::test]
 async fn delivery_intent_is_bound_to_receipts_without_replay() {
   for uncertain in [false, true] {

@@ -1,7 +1,7 @@
 //! Provider-neutral message/control admission, receipts, and transition fencing.
 use crate::managed_sessions::{Admission, DeliveryError, ModelInputDisposition};
 pub use crate::managed_sessions::{MAX_INPUT_LENGTH, validate_image_ids};
-use crate::{ReceiptAdmission, ReceiptError, ReceiptLedger};
+use crate::{InteractionResponse, ReceiptAdmission, ReceiptError, ReceiptLedger};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -82,12 +82,40 @@ pub fn input_fingerprint(request: &SubmitSessionInputRequest) -> [u8; 32] {
   }
 }
 
-fn request_fingerprint(request: &SubmitSessionInputRequest, control: bool) -> [u8; 32] {
-  let message = input_fingerprint(request);
-  if control {
-    Sha256::digest([b"session-control:".as_slice(), message.as_slice()].concat()).into()
-  } else {
-    message
+fn control_fingerprint(message: [u8; 32]) -> [u8; 32] {
+  Sha256::digest([b"session-control:".as_slice(), message.as_slice()].concat()).into()
+}
+
+/// Compute the retained receipt fingerprint of an exact typed interaction answer.
+pub fn interaction_answer_fingerprint(
+  runtime_id: &str,
+  instance_id: &str,
+  interaction_id: &str,
+  response: &InteractionResponse,
+) -> [u8; 32] {
+  let payload =
+    serde_json::to_vec(&(runtime_id, instance_id, interaction_id, response)).expect("serializable interaction answer");
+  let text = format!("session-control:interaction:{:x}", Sha256::digest(payload));
+  control_fingerprint(message_fingerprint(&text, &[]))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReceiptKind {
+  Message,
+  Control,
+  Interaction,
+}
+
+impl ReceiptKind {
+  fn scope(self, target: &str) -> String {
+    let kind = match self {
+      Self::Message => "message",
+      Self::Control => "control",
+      Self::Interaction => "interaction",
+    };
+    // Fingerprints are supplied by native lookup callers. Keep receipt kinds
+    // separate even when a caller supplies a digest from another operation.
+    format!("{kind}:{target}")
   }
 }
 
@@ -163,7 +191,12 @@ impl InputBroker {
   }
 
   pub fn receipt(&self, target: &str, request: &SubmitSessionInputRequest) -> Option<SubmitSessionInputResponse> {
-    self.lookup_receipt(target, request, false)
+    self.lookup_receipt(
+      target,
+      &request.request_id,
+      &input_fingerprint(request),
+      ReceiptKind::Message,
+    )
   }
 
   /// Read an exact retained message receipt without admitting a request or
@@ -183,14 +216,17 @@ impl InputBroker {
     request_id: &str,
     fingerprint: &[u8; 32],
   ) -> Option<SubmitSessionInputResponse> {
-    self
-      .0
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .receipts
-      .lookup(request_id, target, fingerprint)
-      .ok()
-      .flatten()
+    self.retained_receipt(target, request_id, fingerprint, ReceiptKind::Message)
+  }
+
+  /// Inspect an exact interaction answer without submitting or validating a live response.
+  pub fn retained_interaction_receipt_by_fingerprint(
+    &self,
+    target: &str,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
+    self.retained_receipt(target, request_id, fingerprint, ReceiptKind::Interaction)
   }
 
   pub fn control_receipt(
@@ -198,25 +234,53 @@ impl InputBroker {
     target: &str,
     request: &SubmitSessionInputRequest,
   ) -> Option<SubmitSessionInputResponse> {
-    self.lookup_receipt(target, request, true)
+    self.lookup_receipt(
+      target,
+      &request.request_id,
+      &control_fingerprint(input_fingerprint(request)),
+      ReceiptKind::Control,
+    )
+  }
+
+  pub fn interaction_receipt(
+    &self,
+    target: &str,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
+    self.lookup_receipt(target, request_id, fingerprint, ReceiptKind::Interaction)
+  }
+
+  fn retained_receipt(
+    &self,
+    target: &str,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+    kind: ReceiptKind,
+  ) -> Option<SubmitSessionInputResponse> {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .receipts
+      .lookup(request_id, &kind.scope(target), fingerprint)
+      .ok()
+      .flatten()
   }
 
   fn lookup_receipt(
     &self,
     target: &str,
-    request: &SubmitSessionInputRequest,
-    control: bool,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+    kind: ReceiptKind,
   ) -> Option<SubmitSessionInputResponse> {
     let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-    match state.receipts.lookup(
-      &request.request_id,
-      &target.to_owned(),
-      &request_fingerprint(request, control),
-    ) {
+    match state.receipts.lookup(request_id, &kind.scope(target), fingerprint) {
       Ok(receipt) => receipt,
       Err(_) => Some(SubmitSessionInputResponse {
         model_result: None,
-        request_id: request.request_id.clone(),
+        request_id: request_id.to_owned(),
         status: InputDeliveryStatus::NotSent,
         message: "This request ID was already used for a different message.".into(),
       }),
@@ -226,14 +290,22 @@ impl InputBroker {
   pub async fn submit_custom<F>(
     &self,
     target: &str,
-    mut request: SubmitSessionInputRequest,
+    request: SubmitSessionInputRequest,
     delivery: F,
   ) -> SubmitSessionInputResponse
   where
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
-    request.session_key = target.to_owned();
-    self.submit_with_mode(request, delivery, false).await
+    let fingerprint = input_fingerprint(&request);
+    self
+      .submit_with_kind(
+        target.to_owned(),
+        request.request_id,
+        fingerprint,
+        ReceiptKind::Message,
+        delivery,
+      )
+      .await
   }
 
   /// Answers and cancellation can unblock a message whose native admission is
@@ -241,34 +313,74 @@ impl InputBroker {
   pub async fn submit_control<F>(
     &self,
     target: &str,
-    mut request: SubmitSessionInputRequest,
+    request: SubmitSessionInputRequest,
     delivery: F,
   ) -> SubmitSessionInputResponse
   where
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
-    request.session_key = target.to_owned();
-    self.submit_with_mode(request, delivery, true).await
+    let fingerprint = control_fingerprint(input_fingerprint(&request));
+    self
+      .submit_with_kind(
+        target.to_owned(),
+        request.request_id,
+        fingerprint,
+        ReceiptKind::Control,
+        delivery,
+      )
+      .await
+  }
+
+  pub async fn submit_interaction<F>(
+    &self,
+    target: &str,
+    request_id: String,
+    fingerprint: [u8; 32],
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self
+      .submit_with_kind(
+        target.to_owned(),
+        request_id,
+        fingerprint,
+        ReceiptKind::Interaction,
+        delivery,
+      )
+      .await
   }
 
   pub async fn submit_with<F>(&self, request: SubmitSessionInputRequest, delivery: F) -> SubmitSessionInputResponse
   where
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
-    self.submit_with_mode(request, delivery, false).await
+    let fingerprint = input_fingerprint(&request);
+    self
+      .submit_with_kind(
+        request.session_key,
+        request.request_id,
+        fingerprint,
+        ReceiptKind::Message,
+        delivery,
+      )
+      .await
   }
 
-  async fn submit_with_mode<F>(
+  async fn submit_with_kind<F>(
     &self,
-    request: SubmitSessionInputRequest,
+    target: String,
+    request_id: String,
+    fingerprint: [u8; 32],
+    kind: ReceiptKind,
     delivery: F,
-    control: bool,
   ) -> SubmitSessionInputResponse
   where
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
-    let text_hash = request_fingerprint(&request, control);
-    let request_id = request.request_id.clone();
+    let control = kind != ReceiptKind::Message;
+    let scope = kind.scope(&target);
     let response = |status, message: &str| SubmitSessionInputResponse {
       model_result: None,
       request_id: request_id.clone(),
@@ -277,10 +389,7 @@ impl InputBroker {
     };
     {
       let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-      match state
-        .receipts
-        .lookup(&request.request_id, &request.session_key, &text_hash)
-      {
+      match state.receipts.lookup(&request_id, &scope, &fingerprint) {
         Ok(Some(previous)) => return previous,
         Err(_) => {
           return response(
@@ -290,15 +399,13 @@ impl InputBroker {
         }
         Ok(None) => {}
       }
-      if state.transitions.contains(&request.session_key) {
+      if state.transitions.contains(&target) {
         return response(
           InputDeliveryStatus::NotSent,
           "Session transport is changing; review its control route before sending",
         );
       }
-      if !control
-        && (state.in_flight.contains(&request.session_key) || state.pending_controls.contains_key(&request.session_key))
-      {
+      if !control && (state.in_flight.contains(&target) || state.pending_controls.contains_key(&target)) {
         return response(
           InputDeliveryStatus::NotSent,
           "A message is already pending for this session.",
@@ -308,18 +415,13 @@ impl InputBroker {
         InputDeliveryStatus::Pending,
         "This message is still being sent. Check the conversation before sending again.",
       );
-      match state.receipts.admit(
-        request.request_id.clone(),
-        request.session_key.clone(),
-        text_hash,
-        pending,
-      ) {
+      match state.receipts.admit(request_id.clone(), scope, fingerprint, pending) {
         Ok(ReceiptAdmission::Replay(previous)) => return previous,
         Ok(ReceiptAdmission::New) => {
           if control {
-            *state.pending_controls.entry(request.session_key.clone()).or_default() += 1;
+            *state.pending_controls.entry(target.clone()).or_default() += 1;
           } else {
-            state.in_flight.insert(request.session_key.clone());
+            state.in_flight.insert(target.clone());
           }
         }
         Err(error) => {
@@ -335,6 +437,7 @@ impl InputBroker {
     }
 
     let broker = self.clone();
+    let outcome_request_id = request_id.clone();
     // Once delivery starts it must settle and record its result even if an
     // HTTP client disconnects or the selected conversation changes.
     let pending = tokio::spawn(async move {
@@ -386,26 +489,26 @@ impl InputBroker {
       };
       let result = SubmitSessionInputResponse {
         model_result,
-        request_id: request.request_id.clone(),
+        request_id: outcome_request_id,
         status,
         message,
       };
       let mut state = broker.0.lock().unwrap_or_else(|error| error.into_inner());
       if control {
-        if let Some(count) = state.pending_controls.get_mut(&request.session_key) {
+        if let Some(count) = state.pending_controls.get_mut(&target) {
           *count = count.saturating_sub(1);
           if *count == 0 {
-            state.pending_controls.remove(&request.session_key);
+            state.pending_controls.remove(&target);
           }
         }
       } else {
-        state.in_flight.remove(&request.session_key);
+        state.in_flight.remove(&target);
       }
       if result.status == InputDeliveryStatus::Unknown {
-        state.uncertain_sessions.insert(request.session_key.clone());
-        state.receipts.retain_outcome(&request.request_id, result.clone());
+        state.uncertain_sessions.insert(target);
+        state.receipts.retain_outcome(&result.request_id, result.clone());
       } else {
-        state.receipts.complete(&request.request_id, result.clone());
+        state.receipts.complete(&result.request_id, result.clone());
       }
       result
     });

@@ -29,6 +29,8 @@ Set SWARM_FIXTURE_OBSERVER_OUTAGE=1 to stop a Grok job observer and verify
 that a teammate's task watch shows the stale report and its recovery.
 Set SWARM_FIXTURE_FOLLOW_UP_RECEIPTS=1 to exercise recovery of private
 follow-ups after a lost result and verify that a replay sends no second input.
+Set SWARM_FIXTURE_ANSWER_RECEIPTS=1 to verify lost private worker answers
+with a native Grok permission or OpenCode question.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -86,6 +88,11 @@ esac
 case ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} in
   0|1) ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_FOLLOW_UP_RECEIPTS.' ;;
+esac
+case ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} in
+  0) ;;
+  1) [[ $provider == grok || $provider == opencode ]] || fail 'Answer receipts require Grok or OpenCode.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_ANSWER_RECEIPTS.' ;;
 esac
 
 case "${1:-}" in
@@ -271,6 +278,9 @@ case $provider in
     install_fixtures 644 opencode-model.ts
     ;;
 esac
+if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 ]]; then
+  install_fixtures 644 answer-acknowledgement.ts
+fi
 if [[ $1 == --build ]]; then build_tokn; fi
 
 start_runtime() {
@@ -298,6 +308,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   printf 'mode=%s\nprovider=%s\ncheckout=%s\n' "${1#--}" "$provider" "$(git -C "$repository_root" rev-parse HEAD)"
   printf 'transport=%s\n' "$transport_mode"
   printf 'follow_up_receipts=%s\n' "${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0}"
+  printf 'answer_receipts=%s\n' "${SWARM_FIXTURE_ANSWER_RECEIPTS:-0}"
   if git -C "$repository_root" diff --quiet HEAD; then
     printf 'tracked_changes=false\n'
   else
@@ -460,6 +471,9 @@ model_counts() {
   docker exec "$owner" /fixture/out/bun -e 'const response = await fetch("http://127.0.0.1:7670/counts"); if (!response.ok) process.exit(1); console.log(await response.text());'
 }
 
+if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 ]]; then
+  source "$scenario_dir/answer-receipts.sh"
+fi
 if [[ $provider == grok ]]; then
   docker exec -d "$owner" sh -c 'exec /fixture/out/bun /fixture/out/native-peer-model.ts > /tmp/model.log 2>&1'
   wait_for 'The synthetic local model' 40 0.25 model_counts >/dev/null 2>&1 ||
@@ -479,6 +493,13 @@ else
   if [[ $provider == opencode ]]; then
     source "$scenario_dir/opencode-coordination.sh"
     run_opencode_coordination
+  fi
+fi
+if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 ]]; then
+  if [[ $provider == grok ]]; then
+    verify_worker_answers_after_restart "$reviewer" "$evidence_dir/recipient-handoff-permission"
+  else
+    verify_worker_answers_after_restart "$owner" "$evidence_dir/opencode-question"
   fi
 fi
 printf 'Swarm Docker %s acceptance passed. Evidence is in %s\n' "$provider" "$evidence_dir"

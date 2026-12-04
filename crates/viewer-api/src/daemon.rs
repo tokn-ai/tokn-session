@@ -139,6 +139,11 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
       .lookup_session_input_receipt(request!("request"))
       .map_err(invalid)
       .and_then(encode),
+    "lookup_session_interaction_receipt" => state
+      .service
+      .lookup_session_interaction_receipt(request!("request"))
+      .map_err(invalid)
+      .and_then(encode),
     "list_session_creation_models" => call!(list_session_creation_models),
     "get_managed_session" => call!(get_managed_session),
     "stop_managed_session" => call!(stop_managed_session),

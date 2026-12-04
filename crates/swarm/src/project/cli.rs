@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::board::{Board, validate_slug};
 use crate::forge::ReviewEvent;
-use crate::managed::{ActionStatus, Delivery};
-use crate::runs::absolute_destination;
+use crate::managed::{ActionResult, ActionStatus, Delivery};
+use crate::runs::{Runs, absolute_destination};
 use crate::{print_json, print_json_line, print_line};
 
 use super::artifact_cli::{self, ArtifactCommand};
@@ -19,7 +19,7 @@ use super::ci_watch::{self, CiCommand};
 use super::coordinator::{self, CoordinatorCommand};
 use super::feedback_route::{self, FeedbackRouteCommand};
 use super::follow_up::{self, FollowUps, Target};
-use super::local_job::{DispatchArgs, LocalJobs};
+use super::local_job::{DispatchArgs, LocalJobReader, LocalJobs, NotLocalRunner};
 use super::open_pr::{self, OpenPrArgs};
 use super::peer_cli::{self, PeerCommand};
 use super::prepare_cli::{self, PrepareArgs};
@@ -29,6 +29,7 @@ use super::review_job::{Detail, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
 use super::transport::{Client, retryable_project_read, serve};
+use super::worker_answers::WorkerAnswers;
 use super::{Change, Command, Credential, JobStatus, ProjectSnapshot, Reply, SharedJob, Store, WorktreeStatus};
 
 const DEFAULT_PORT: u16 = 7668;
@@ -176,7 +177,16 @@ enum ProjectCommand {
   /// Stop a job on its worker client.
   Stop { job: Uuid },
   /// Answer the exact pending interaction using a JSON object on stdin.
+  ///
+  /// Use answer-status with the request ID from that answer to check its outcome.
   Answer { job: Uuid },
+  /// Read the original worker's private answer receipt by request ID.
+  AnswerStatus {
+    job: Uuid,
+    /// The request ID from the original answer JSON.
+    #[arg(long)]
+    request_id: Uuid,
+  },
   /// Preview or open and link a PR for a confirmed worker revision.
   OpenPr(OpenPrArgs),
   /// Pin a pull request to this client's worktree job.
@@ -362,7 +372,18 @@ impl ProjectArgs {
       }
     }
 
-    let profile = profile_path(self.profile.as_deref())?;
+    let is_worker_answer = matches!(
+      command,
+      ProjectCommand::Answer { .. } | ProjectCommand::AnswerStatus { .. }
+    );
+    let profile_error = |error| {
+      if is_worker_answer {
+        anyhow::anyhow!("Could not read the Swarm teammate profile. Check --profile")
+      } else {
+        error
+      }
+    };
+    let profile = profile_path(self.profile.as_deref()).map_err(profile_error)?;
     if let ProjectCommand::Join { invite } = command {
       let invitation = load(&invitation_path(&invite)?)?;
       let client = Client::new(self.port, &invitation.certificate_der)?;
@@ -387,12 +408,25 @@ impl ProjectArgs {
     let Profile {
       credential,
       certificate_der,
-    } = load(&profile)?;
+    } = load(&profile).map_err(profile_error)?;
     let client = Client::new(self.port, &certificate_der)?;
     let reviews = ReviewJobs::new(&client, &credential);
     let local_jobs = || {
       let root = private_path(&local_state_dir(state_dir)?.join("project-workers"))?;
       LocalJobs::new(&client, &credential, tokn_session, &root)
+    };
+    let worker_answer_state = || {
+      let state_root = local_state_dir(state_dir)
+        .and_then(|path| private_path(&path))
+        .map_err(|_| anyhow::anyhow!("Could not open private Swarm worker state. Check --state-dir"))?;
+      let runs = Runs::open_existing_project(
+        &state_root.join("project-workers"),
+        credential.project_id,
+        credential.member_id,
+      )
+      .map_err(|_| NotLocalRunner)?
+      .ok_or(NotLocalRunner)?;
+      Ok::<_, anyhow::Error>((state_root, runs))
     };
     let change = match command {
       ProjectCommand::Invite { name, out } => {
@@ -616,18 +650,26 @@ impl ProjectArgs {
       }
       ProjectCommand::Answer { job } => {
         let answer = crate::read_answer()?;
-        let (daemon, receipt) = local_jobs()?.active(job).await?;
-        let result = daemon.answer(&receipt, answer).await?;
-        if json {
-          print_json(&result)?;
-        } else {
-          print_line(format_args!("Human response  {:?}", result.status))?;
-        }
+        let (state_root, runs) = worker_answer_state()?;
+        let local = LocalJobReader::new(&client, &credential, &runs);
+        let result = WorkerAnswers::new(&state_root, &credential)
+          .submit(&local, job, answer)
+          .await?;
+        display_worker_answer(&result, json)?;
         ensure!(
           matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
-          "Inspect the current pending request before resubmitting any answer"
+          "Inspect the original response with `tokn-swarm project answer-status {job} --request-id {}`",
+          result.request_id
         );
         return Ok(());
+      }
+      ProjectCommand::AnswerStatus { job, request_id } => {
+        let (state_root, runs) = worker_answer_state()?;
+        let local = LocalJobReader::new(&client, &credential, &runs);
+        let result = WorkerAnswers::new(&state_root, &credential)
+          .status(&local, job, request_id)
+          .await?;
+        return display_worker_answer(&result, json);
       }
       ProjectCommand::LinkPr { job, number, remote } => {
         return display_review(&reviews.link(&local_jobs()?, job, &remote, number).await?, json);
@@ -1123,6 +1165,17 @@ fn display_review_revision(revision: &ReviewRevision, current_epoch: u64) -> Res
   display_failure_diagnostics(evidence.failure_diagnostics.as_ref())
 }
 
+fn display_worker_answer(result: &ActionResult, json: bool) -> Result<()> {
+  if json {
+    print_json(result)
+  } else {
+    print_line(format_args!(
+      "Human response  {:?}  request {}",
+      result.status, result.request_id
+    ))
+  }
+}
+
 fn display_review(review: &Detail, json: bool) -> Result<()> {
   if json {
     return print_json(review);
@@ -1253,6 +1306,37 @@ mod tests {
       unreachable!("the test parsed a project command");
     };
     Ok(project.command)
+  }
+
+  #[test]
+  fn answer_status_requires_an_exact_request_and_accepts_trailing_json() {
+    let expected_job = Uuid::parse_str(JOB).unwrap();
+    let expected_request = Uuid::parse_str(REQUEST).unwrap();
+    let parsed = crate::Cli::try_parse_from([
+      "tokn-swarm",
+      "project",
+      "answer-status",
+      JOB,
+      "--request-id",
+      REQUEST,
+      "--json",
+    ])
+    .unwrap();
+    assert!(parsed.json);
+    let crate::Command::Project(project) = parsed.command else {
+      unreachable!("the test parsed a project command");
+    };
+    assert!(matches!(
+      project.command,
+      ProjectCommand::AnswerStatus { job, request_id } if job == expected_job && request_id == expected_request
+    ));
+    let missing_request = project_command(&["answer-status", JOB]).err().unwrap();
+    assert_eq!(missing_request.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert!(matches!(
+      project_command(&["answer", JOB]).unwrap(),
+      ProjectCommand::Answer { job } if job == expected_job
+    ));
+    assert!(project_command(&["answer", JOB, "--request-id", REQUEST]).is_err());
   }
 
   #[test]

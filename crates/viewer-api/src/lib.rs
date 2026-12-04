@@ -503,7 +503,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn input_receipt_lookup_is_available_only_on_the_authenticated_native_route() {
+  async fn receipt_lookup_is_available_only_on_the_authenticated_native_route() {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native_daemon(directory.path().join("index.sqlite"), None).unwrap();
     let (events, _) = broadcast::channel(16);
@@ -533,6 +533,10 @@ mod tests {
       ),
       (
         "lookup_session_input_receipt",
+        json!({"request_id": request_id, "session_key": "missing", "fingerprint": fingerprint}),
+      ),
+      (
+        "lookup_session_interaction_receipt",
         json!({"request_id": request_id, "session_key": "missing", "fingerprint": fingerprint}),
       ),
     ] {
@@ -568,6 +572,12 @@ mod tests {
       assert_eq!(
         local.clone().oneshot(browser_request).await.unwrap().status(),
         StatusCode::FORBIDDEN
+      );
+      let mut get = make_request("native-test-token");
+      *get.method_mut() = axum::http::Method::GET;
+      assert_eq!(
+        local.clone().oneshot(get).await.unwrap().status(),
+        StatusCode::METHOD_NOT_ALLOWED
       );
       let response = local.clone().oneshot(make_request("native-test-token")).await.unwrap();
       assert_eq!(response.status(), StatusCode::OK);

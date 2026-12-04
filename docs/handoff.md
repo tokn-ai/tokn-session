@@ -183,6 +183,14 @@ on the launching runner or `project coordinator watch` on the coordinator
 client. The worker watch pauses while it cannot verify project access. The
 private coordinator watch also works while the project host is offline.
 Human requests, follow-ups, and Stop reuse the daemon's verified sessions.
+Worker answers reserve a private intent before delivery. On the original
+runner, `project answer-status JOB --request-id ID` checks its exact receipt
+even after the prompt clears. An identical retry reads the same outcome, and
+the local record retains confirmed evidence across daemon restarts. Grok and
+OpenCode can recover a lost reply through the authenticated local daemon.
+Pi returns `unknown` when its acknowledgement was lost. Swarm does not repeat
+an uncertain answer. `SWARM_FIXTURE_ANSWER_RECEIPTS=1` tests an interrupted
+submit and a lost native reply with Grok permissions and OpenCode questions.
 Swarm stores a private fingerprint before submitting a worker or coordinator
 follow-up. An exact request ID can inspect the retained receipt without
 sending again. `send-status` lists private request metadata or checks a single
