@@ -1146,12 +1146,12 @@ mod tests {
     // Use a post-registration file creation as an event-stream fence. FSEvents
     // may still deliver a record from the short interval while its run loop is
     // coming up, so an immediate assertion about `active.jsonl` could pass on
-    // its earlier create rather than the append below. Once this fence has
-    // arrived, earlier callbacks have been consumed; discard any trailing
-    // metadata callbacks for the fence before writing the existing rollout.
+    // its earlier create rather than the append below. Observe this fence
+    // before coalescing: a full catalog batch can subsume its file hint.
+    // Discard trailing callbacks before writing the existing rollout.
     let fence = root.join("watcher-ready.jsonl");
     std::fs::write(&fence, "{\"ready\":true}\n").unwrap();
-    next_native_request_for_path(&mut watcher, &fence).await;
+    wait_for_native_fence(&mut watcher, &fence).await;
     discard_queued_native_wakes(&mut watcher).await;
 
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
@@ -1168,28 +1168,27 @@ mod tests {
     );
   }
 
-  async fn next_native_request_for_path(watcher: &mut SessionFileWatcher, path: &Path) -> WatchRequest {
+  async fn wait_for_native_fence(watcher: &mut SessionFileWatcher, path: &Path) {
+    let canonical = super::canonical_callback_path(path);
     tokio::time::timeout(Duration::from_secs(3), async {
       loop {
-        let request = watcher
-          .next_request()
+        let event = watcher
+          .wake_rx
+          .recv()
           .await
-          .expect("native watcher callback channel should remain open");
-        if changed_file_request_contains(&request, path) {
-          return request;
+          .expect("native watcher callback channel should remain open")
+          .expect("native watcher reported a backend error");
+        if event
+          .paths
+          .iter()
+          .any(|candidate| candidate == path || super::canonical_callback_path(candidate) == canonical)
+        {
+          return;
         }
       }
     })
     .await
-    .unwrap_or_else(|_| panic!("native watcher should observe {}", path.display()))
-  }
-
-  fn changed_file_request_contains(request: &WatchRequest, path: &Path) -> bool {
-    matches!(
-      request,
-      WatchRequest::ChangedFiles(paths)
-        if paths.contains(&(ViewerProvider::Codex, path.to_path_buf()))
-    )
+    .unwrap_or_else(|_| panic!("native watcher should observe {}", path.display()));
   }
 
   async fn discard_queued_native_wakes(watcher: &mut SessionFileWatcher) {
