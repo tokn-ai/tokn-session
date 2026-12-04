@@ -27,6 +27,8 @@ Set SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER=1 to stop the reviewer’s runner
 during a Grok worker turn and verify recovery of the original worker.
 Set SWARM_FIXTURE_OBSERVER_OUTAGE=1 to stop a Grok job observer and verify
 that a teammate's task watch shows the stale report and its recovery.
+Set SWARM_FIXTURE_FOLLOW_UP_RECEIPTS=1 to exercise recovery of private
+follow-ups after a lost result and verify that a replay sends no second input.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -80,6 +82,10 @@ case $observer_outage in
   0) ;;
   1) [[ $provider == grok ]] || fail 'Observer outage requires the Grok review scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_OBSERVER_OUTAGE.' ;;
+esac
+case ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} in
+  0|1) ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_FOLLOW_UP_RECEIPTS.' ;;
 esac
 
 case "${1:-}" in
@@ -291,6 +297,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
 {
   printf 'mode=%s\nprovider=%s\ncheckout=%s\n' "${1#--}" "$provider" "$(git -C "$repository_root" rev-parse HEAD)"
   printf 'transport=%s\n' "$transport_mode"
+  printf 'follow_up_receipts=%s\n' "${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0}"
   if git -C "$repository_root" diff --quiet HEAD; then
     printf 'tracked_changes=false\n'
   else

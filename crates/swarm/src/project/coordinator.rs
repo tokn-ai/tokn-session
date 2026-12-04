@@ -11,6 +11,7 @@ use tokn_session_storage::{acquire_private_lock, read_private_json, update_priva
 use uuid::Uuid;
 
 use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, ReceiptMismatch, SessionStatus};
+use crate::project::follow_up::{Access, FollowUps, Target};
 use crate::project::worker_grants::{self, GrantArgs};
 use crate::{print_json, print_line, terminal_text};
 
@@ -44,7 +45,13 @@ pub(super) enum CoordinatorCommand {
   /// Follow the private conversation's live output and pending native requests.
   Watch,
   /// Read a message from stdin and send it to this conversation.
-  Send,
+  Send {
+    /// Give this send a known ID so its result can be recovered later.
+    #[arg(long)]
+    request_id: Option<Uuid>,
+  },
+  /// Read a private coordinator follow-up receipt, or list recent sends.
+  SendStatus { request_id: Option<Uuid> },
   /// Show exact pending questions and native tool permissions.
   Requests,
   /// Answer an exact pending interaction using a JSON object on stdin.
@@ -214,15 +221,35 @@ pub(super) async fn run(
         result = tokio::signal::ctrl_c() => result.context("cannot listen for interrupt"),
       }
     }
-    CoordinatorCommand::Send => {
+    CoordinatorCommand::Send { request_id } => {
       let message = read_message(io::stdin().lock())?;
-      let _operation = Operation::acquire(&path)?;
-      let binding = load(&path)?;
-      tool_broker::ensure(&path, &binding, context).await?;
-      let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
-      let receipt = ready_for_follow_up(&managed, &binding).await?;
-      remember_receipt(&path, &receipt)?;
-      let result = managed.send(&receipt, Uuid::new_v4(), &message, None).await?;
+      let coordinator = load(&path)?.request_id;
+      // Keep the conversation lock across native submission, but leave readback passive.
+      let mut operation = None;
+      let operation_slot = &mut operation;
+      let path = path.as_path();
+      let result = FollowUps::new(context.state_root, context.credential)
+        .send(
+          Target::Coordinator { coordinator },
+          request_id,
+          &message,
+          None,
+          move |access| async move {
+            match access {
+              Access::Submit => {
+                *operation_slot = Some(Operation::acquire(path)?);
+                let binding = follow_up_binding(path, coordinator)?;
+                tool_broker::ensure(path, &binding, context).await?;
+                let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+                let receipt = ready_for_follow_up(&managed, &binding).await?;
+                remember_receipt(path, &receipt)?;
+                Ok((managed, receipt))
+              }
+              Access::Recover => follow_up_session(path, coordinator).await,
+            }
+          },
+        )
+        .await?;
       if json {
         print_json(&serde_json::json!({"request_id": result.request_id, "status": result.status}))?;
       } else {
@@ -233,9 +260,20 @@ pub(super) async fn run(
       }
       ensure!(
         matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
-        "Inspect the conversation before trying to send this message again."
+        "Check coordinator send-status before sending another message"
       );
       Ok(())
+    }
+    CoordinatorCommand::SendStatus { request_id } => {
+      let coordinator = load(&path)?.request_id;
+      FollowUps::new(context.state_root, context.credential)
+        .status(
+          Target::Coordinator { coordinator },
+          request_id,
+          || follow_up_session(&path, coordinator),
+          json,
+        )
+        .await
     }
     CoordinatorCommand::Requests => {
       let binding = load(&path)?;
@@ -392,6 +430,22 @@ async fn existing_receipt(managed: &Managed, binding: &Binding) -> Result<Receip
     .context("The local daemon has no receipt for this coordinator conversation")?;
   binding.verify_receipt(&receipt).map_err(anyhow::Error::msg)?;
   Ok(receipt)
+}
+
+fn follow_up_binding(path: &Path, coordinator: Uuid) -> Result<Binding> {
+  let binding = load(path)?;
+  ensure!(
+    binding.request_id == coordinator,
+    "The private coordinator changed before this follow-up"
+  );
+  Ok(binding)
+}
+
+async fn follow_up_session(path: &Path, coordinator: Uuid) -> Result<(Managed, Receipt)> {
+  let binding = follow_up_binding(path, coordinator)?;
+  let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+  let receipt = existing_receipt(&managed, &binding).await?;
+  Ok((managed, receipt))
 }
 
 async fn ready_for_follow_up(managed: &Managed, binding: &Binding) -> Result<Receipt> {

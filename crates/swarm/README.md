@@ -123,6 +123,12 @@ progress observer while the native session stays available. The reviewer
 keeps one task watch open. It sees the last worker report become stale and
 sees the same job report again after observer recovery.
 
+Set `SWARM_FIXTURE_FOLLOW_UP_RECEIPTS=1` to exercise follow-up recovery.
+The Grok scenario loses the coordinator client's reply and recovers the
+receipt. It also restarts a worker's daemon during an in-flight follow-up.
+The Pi and OpenCode scenarios verify that retrying a recorded request
+returns its acceptance with one native delivery.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.
@@ -239,6 +245,32 @@ requests, and reconnects to the same coordinator when the local daemon returns.
 Use the native ID from `coordinator status` to open the full transcript with
 the local `tokn-session show` or Viewer. Share selected findings through the
 project task and handoff commands.
+
+### Recover a worker or coordinator follow-up
+
+Use a request ID to inspect or retry one follow-up after a disconnect.
+Both send commands generate a request ID if you omit it. They print it to
+stderr before submission and save private metadata on the sending client.
+
+```sh
+request_id=$(uuidgen)
+printf '%s' 'Check the sample against the brief.' |
+  tokn-swarm project send "$job_id" --stdin --request-id "$request_id"
+tokn-swarm project send-status "$job_id" "$request_id"
+
+request_id=$(uuidgen)
+printf '%s' 'Which check should I review first?' |
+  tokn-swarm project coordinator send --request-id "$request_id"
+tokn-swarm project coordinator send-status "$request_id"
+```
+
+Omit the ID from `send-status` to list the target's local requests, newest
+first. To retry a send with the same ID, use the same target, message, and
+delivery mode. Swarm looks up the original receipt without submitting again.
+An `accepted` receipt confirms admission to the session. If the receipt is
+missing after a daemon restart, delivery stays `unknown`. Inspect the
+original session before choosing a new ID for another send. The local
+records retain fingerprints and status without storing the message text.
 
 ### Let a coordinator use Swarm tools
 

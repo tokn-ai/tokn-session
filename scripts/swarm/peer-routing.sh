@@ -71,10 +71,10 @@ peer_route_absent() {
   peer_route_process list | jq -e '. == []' >/dev/null
 }
 
-retained_peer_input() {
+retained_native_input() {
   docker exec "$reviewer" /fixture/out/bun -e '
     const { createHmac, randomBytes } = require("node:crypto");
-    const [coordinator, native, action, peer, recordPath] = process.argv.slice(1);
+    const [coordinator, native, action, auditPath, delivery, recordPath] = process.argv.slice(1);
     const endpoint = await Bun.file("/tmp/native-home/.tokn/sessions/viewer/daemon-control.json").json();
     if (!Number.isInteger(endpoint.port) || endpoint.port <= 0 || endpoint.port > 65535 ||
         !/^[A-Za-z0-9_-]{43}$/.test(endpoint.token)) process.exit(1);
@@ -95,18 +95,24 @@ retained_peer_input() {
     }
     const binding = await call("get_managed_session", { request_id: coordinator });
     if (binding?.session_id !== native || binding.provider !== "grok" || !binding.session_key) process.exit(1);
-    const model = await fetch("http://127.0.0.1:7670/peer-import-audit/" + peer).then((r) => r.json());
+    const model = await fetch("http://127.0.0.1:7670/" + auditPath).then((r) => r.json());
     if (model.turns !== 1 || typeof model.prompt !== "string") process.exit(1);
-    const claim = await Bun.file(recordPath).json();
-    if (claim.action_id !== action || (claim.input && (!claim.input.routed || claim.input.prompt !== model.prompt))) {
-      process.exit(1);
+    if (recordPath) {
+      const claim = await Bun.file(recordPath).json();
+      if (claim.action_id !== action || (claim.input && (!claim.input.routed || claim.input.prompt !== model.prompt))) {
+        process.exit(1);
+      }
     }
     const receipt = await call("get_session_input_receipt", {
-      request_id: action, session_key: binding.session_key, text: model.prompt, delivery: "prompt",
+      request_id: action, session_key: binding.session_key, text: model.prompt, delivery: delivery || null,
     });
     if (receipt.request_id !== action || receipt.status !== "accepted") process.exit(1);
     console.log(JSON.stringify({ daemon_pid: endpoint.pid, request_id: receipt.request_id, status: receipt.status }));
-  ' "$1" "$reviewer_native" "$2" "$3" "$4"
+  ' "$1" "$reviewer_native" "$2" "$3" "$4" "${5:-}"
+}
+
+retained_peer_input() {
+  retained_native_input "$1" "$2" "peer-import-audit/$3" prompt "$4"
 }
 
 peer_route_delivered() {

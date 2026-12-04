@@ -7,6 +7,7 @@ mod ci_watch;
 mod cli;
 mod coordinator;
 mod feedback_route;
+mod follow_up;
 mod jobs;
 mod local_job;
 mod open_pr;

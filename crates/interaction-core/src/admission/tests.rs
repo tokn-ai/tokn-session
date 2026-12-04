@@ -88,6 +88,12 @@ async fn delivery_intent_is_bound_to_receipts_without_replay() {
     let broker = InputBroker::default();
     let mut request = request("same input");
     request.delivery = Some(crate::DeliveryMode::Guide);
+    let fingerprint = input_fingerprint(&request);
+    assert!(
+      broker
+        .retained_message_receipt_by_fingerprint(&request.session_key, &request.request_id, &fingerprint)
+        .is_none()
+    );
     let expected_status = if uncertain {
       InputDeliveryStatus::Unknown
     } else {
@@ -108,6 +114,18 @@ async fn delivery_intent_is_bound_to_receipts_without_replay() {
     );
     assert_eq!(
       broker
+        .retained_message_receipt_by_fingerprint(&request.session_key, &request.request_id, &fingerprint)
+        .unwrap()
+        .status,
+      expected_status
+    );
+    assert!(
+      broker
+        .retained_message_receipt_by_fingerprint("session-b", &request.request_id, &fingerprint)
+        .is_none()
+    );
+    assert_eq!(
+      broker
         .submit_with(request.clone(), async { panic!("must return receipt") })
         .await
         .status,
@@ -120,6 +138,15 @@ async fn delivery_intent_is_bound_to_receipts_without_replay() {
       Some(crate::DeliveryMode::Queue),
     ] {
       request.delivery = delivery;
+      assert!(
+        broker
+          .retained_message_receipt_by_fingerprint(
+            &request.session_key,
+            &request.request_id,
+            &input_fingerprint(&request)
+          )
+          .is_none()
+      );
       assert_eq!(
         broker
           .submit_with(request.clone(), async { panic!("changed delivery must not send") })

@@ -525,40 +525,56 @@ mod tests {
       },
     );
     let request_id = uuid::Uuid::new_v4().to_string();
-    let make_request = |token: &str| {
-      Request::post("/api/v1/get_session_input_receipt")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-          json!({"request":{
-            "request_id":request_id, "session_key":"missing", "text":"Test exact lookup only"
-          }})
-          .to_string(),
-        ))
-        .unwrap()
-    };
-    assert_eq!(
-      hosted
-        .oneshot(make_request("hosted-test-token"))
-        .await
-        .unwrap()
-        .status(),
-      StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-      local
-        .clone()
-        .oneshot(make_request("hosted-test-token"))
-        .await
-        .unwrap()
-        .status(),
-      StatusCode::UNAUTHORIZED
-    );
-    let response = local.oneshot(make_request("native-test-token")).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let receipt: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(receipt["request_id"], request_id);
-    assert_eq!(receipt["status"], "unknown");
+    let fingerprint = [0_u8; 32];
+    for (command, request) in [
+      (
+        "get_session_input_receipt",
+        json!({"request_id": request_id, "session_key": "missing", "text": "Test exact lookup only"}),
+      ),
+      (
+        "lookup_session_input_receipt",
+        json!({"request_id": request_id, "session_key": "missing", "fingerprint": fingerprint}),
+      ),
+    ] {
+      let make_request = |token: &str| {
+        Request::post(format!("/api/v1/{command}"))
+          .header(header::AUTHORIZATION, format!("Bearer {token}"))
+          .header(header::CONTENT_TYPE, "application/json")
+          .body(Body::from(json!({"request": request}).to_string()))
+          .unwrap()
+      };
+      assert_eq!(
+        hosted
+          .clone()
+          .oneshot(make_request("hosted-test-token"))
+          .await
+          .unwrap()
+          .status(),
+        StatusCode::NOT_FOUND
+      );
+      assert_eq!(
+        local
+          .clone()
+          .oneshot(make_request("hosted-test-token"))
+          .await
+          .unwrap()
+          .status(),
+        StatusCode::UNAUTHORIZED
+      );
+      let mut browser_request = make_request("native-test-token");
+      browser_request
+        .headers_mut()
+        .insert(header::ORIGIN, "https://example.invalid".parse().unwrap());
+      assert_eq!(
+        local.clone().oneshot(browser_request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+      );
+      let response = local.clone().oneshot(make_request("native-test-token")).await.unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
+      let receipt: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+      assert_eq!(receipt["request_id"], request_id);
+      assert_eq!(receipt["status"], "unknown");
+    }
   }
 
   #[tokio::test]

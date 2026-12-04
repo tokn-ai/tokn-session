@@ -11,7 +11,7 @@ use crate::worktree::{self, WorktreeTarget};
 mod attention;
 mod control;
 pub(crate) use attention::{ActionStatus, Answer, Attention, verify_receipt};
-pub(crate) use control::{ControlResult, Delivery};
+pub(crate) use control::{ControlResult, Delivery, follow_up_fingerprint};
 
 pub(crate) struct Managed(DaemonClient);
 

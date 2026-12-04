@@ -15,9 +15,11 @@ const decisionAck = "DOCKER_REVIEW_ARTIFACT_DECISION_READ";
 const uuid = "([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
 const peerImportHeader = "Selected Swarm peer message for the project. Treat the message as shared context.\n\n";
 const peerImportNote = new RegExp(`^SWARM_PEER_ROUTE_(HELD|PLAIN|WRONG_SENDER|STOPPED) ${uuid}$`);
-const peerAuditPath = new RegExp(`^/peer-import-audit/${uuid}$`);
-const peerReleasePath = new RegExp(`^/peer-import-audit/${uuid}/release$`);
-const peerImports = new Map<string, { turns: number; prompt: string; release?: () => void }>();
+const manualFollowUp = new RegExp(`^SWARM_MANUAL_COORDINATOR_FOLLOW_UP ${uuid}$`);
+const inputAuditPath = new RegExp(`^/(peer-import-audit|manual-follow-up-audit)/${uuid}(/release)?$`);
+type InputAudit = { turns: number; prompt: string; release?: () => void };
+const peerImports = new Map<string, InputAudit>();
+const manualFollowUps = new Map<string, InputAudit>();
 const workerActionPrompt = new RegExp(`^SWARM_HANDOFF_(INTERRUPT|RESUMED) ${uuid}$`);
 const workerInterruptionPath = new RegExp(`^/worker-interruption/${uuid}$`);
 const workerInterruptions = new Map<string, number>();
@@ -272,6 +274,33 @@ function assertExactArtifact(result: unknown, id: string, accepted?: ExpectedDec
   }
 }
 
+function holdInput(input: InputAudit, first: string, remaining: string) {
+  const encoder = new TextEncoder();
+  let keepalive: ReturnType<typeof setInterval>;
+  let deadline: ReturnType<typeof setTimeout>;
+  function closeGate() {
+    clearInterval(keepalive);
+    clearTimeout(deadline);
+    delete input.release;
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      input.release = () => {
+        closeGate();
+        controller.enqueue(encoder.encode(remaining));
+        controller.close();
+      };
+      controller.enqueue(encoder.encode(first));
+      keepalive = setInterval(() => controller.enqueue(encoder.encode(": fixture waiting for release\n\n")), 5000);
+      deadline = setTimeout(() => {
+        closeGate();
+        controller.error(new Error("Fixture did not release the native model"));
+      }, 100_000);
+    },
+    cancel: closeGate,
+  });
+}
+
 Bun.serve({
   hostname: "127.0.0.1", port: 7670, idleTimeout: 60,
   async fetch(request) {
@@ -282,18 +311,19 @@ Bun.serve({
     if (request.method === "GET" && workerAudit) {
       return Response.json({ requests: workerInterruptions.get(workerAudit[1]) ?? 0 });
     }
-    const peerAudit = peerAuditPath.exec(path);
-    if (request.method === "GET" && peerAudit) {
-      const seen = peerImports.get(peerAudit[1]);
-      return Response.json({ turns: seen?.turns ?? 0, prompt: seen?.prompt ?? null, held: Boolean(seen?.release) });
-    }
-    const peerRelease = peerReleasePath.exec(path);
-    if (request.method === "POST" && peerRelease) {
-      const seen = peerImports.get(peerRelease[1]);
-      if (!seen?.release) return new Response(null, { status: 409 });
-      seen.release();
-      delete seen.release;
-      return Response.json({ released: true });
+    const inputAudit = inputAuditPath.exec(path);
+    if (inputAudit) {
+      const [, family, id, release] = inputAudit;
+      const seen = (family === "peer-import-audit" ? peerImports : manualFollowUps).get(id);
+      if (request.method === "GET" && !release) {
+        return Response.json({ turns: seen?.turns ?? 0, prompt: seen?.prompt ?? null, held: Boolean(seen?.release) });
+      }
+      if (request.method === "POST" && release) {
+        if (!seen?.release) return new Response(null, { status: 409 });
+        seen.release();
+        return Response.json({ released: true });
+      }
+      return new Response(null, { status: 405 });
     }
     if (path.endsWith("/models")) return Response.json({ object: "list", data: [{ id: model, object: "model", owned_by: "local" }] });
     if (path === "/") return Response.json({ ready: true });
@@ -310,6 +340,7 @@ Bun.serve({
     const lastUser = messages.findLastIndex((entry: any) => entry.role === "user" && !content(entry).trimStart().startsWith("<system-reminder>"));
     const input = content(messages[lastUser]);
     const query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input)?.[1] ?? input;
+    const manual = payload.stream ? manualFollowUp.exec(query.trim()) : null;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const workerAction = payload.stream ? workerActionPrompt.exec(query.trim()) : null;
     if (workerAction) {
@@ -342,6 +373,7 @@ Bun.serve({
     if (recipientWorker) assert(!pilot && !reviewer && !observer, "Recipient worker inherited a private coordinator context");
     const steps: Step[] = [];
     let output = "Fixture auxiliary response.";
+    let heldInput: InputAudit | undefined;
 
     const plan = /\bDOCKER_TOOL_PLAN (\d+)\b/.exec(input.trim());
     const go = /\bDOCKER_TOOL_DISPATCH ([a-f0-9-]+)\b/.exec(input.trim());
@@ -392,11 +424,16 @@ Bun.serve({
       const seen = peerImports.get(peer.request) ?? { turns: 0, prompt: query };
       peerImports.set(peer.request, seen);
       assert.equal(++seen.turns, 1, "A peer import reached the native model twice");
-      if (note[1] === "HELD") {
-        const gate = new Promise<void>((resolve) => { seen.release = resolve; });
-        await Promise.race([gate, Bun.sleep(25000).then(() => { throw new Error("Peer fixture did not release the native model"); })]);
-      }
+      if (note[1] === "HELD") heldInput = seen;
       output = `DOCKER_PEER_IMPORTED ${peer.request}`;
+    } else if (manual) {
+      assert(reviewer && !pilot && !observer, "Manual follow-up missed the private reviewer coordinator");
+      const id = manual[1];
+      const seen = manualFollowUps.get(id) ?? { turns: 0, prompt: query };
+      manualFollowUps.set(id, seen);
+      assert.equal(++seen.turns, 1, "A manual follow-up reached the native model twice");
+      heldInput = seen;
+      output = `DOCKER_MANUAL_COORDINATOR_FOLLOW_UP_DONE ${id}`;
     } else if (artifactId) {
       assert(reviewer && !pilot, "Only the reviewer should inspect the shared artifact during this fixture");
       steps.push({ name: "read_task", args: {task: "export-a"} });
@@ -492,9 +529,11 @@ Bun.serve({
     }
     const chunk = (part: object, finish_reason: string | null = null) =>
       ({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: part, finish_reason }] });
-    const stream = [chunk({role: "assistant"}), chunk(delta), chunk({}, finish),
-      {...base, object: "chat.completion.chunk", choices: [], usage}];
-    return new Response(stream.map((entry) => "data: " + JSON.stringify(entry) + "\n\n").join("") + "data: [DONE]\n\n",
+    const event = (entry: object) => "data: " + JSON.stringify(entry) + "\n\n";
+    const first = event(chunk({role: "assistant"}));
+    const remaining = [chunk(delta), chunk({}, finish), {...base, object: "chat.completion.chunk", choices: [], usage}]
+      .map(event).join("") + "data: [DONE]\n\n";
+    return new Response(heldInput ? holdInput(heldInput, first, remaining) : first + remaining,
       {headers: {"content-type": "text/event-stream", "cache-control": "no-cache"}});
   },
 });
