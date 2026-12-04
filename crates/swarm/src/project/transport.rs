@@ -36,6 +36,7 @@ const TIMELINE_ATTENTION_HEADER: &str = "x-tokn-swarm-timeline-attention";
 const PREPARED_WORKTREES_HEADER: &str = "x-tokn-swarm-prepared-worktrees";
 const REVIEW_DECISIONS_HEADER: &str = "x-tokn-swarm-review-decisions";
 const INTEGRATION_COMPLETIONS_HEADER: &str = "x-tokn-swarm-integration-completions";
+const PENDING_INTEGRATIONS_HEADER: &str = "x-tokn-swarm-pending-integrations";
 const PEER_REVIEW_HANDOFFS_HEADER: &str = "x-tokn-swarm-peer-review-handoffs";
 const FEATURE_VERSION: &str = "1";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
@@ -66,6 +67,7 @@ struct WireFeatures {
   prepared_worktrees: bool,
   review_decisions: bool,
   integration_completions: bool,
+  pending_integrations: bool,
   peer_review_handoffs: bool,
 }
 
@@ -80,6 +82,7 @@ impl WireFeatures {
       prepared_worktrees: requested(PREPARED_WORKTREES_HEADER),
       review_decisions: requested(REVIEW_DECISIONS_HEADER),
       integration_completions: requested(INTEGRATION_COMPLETIONS_HEADER),
+      pending_integrations: requested(PENDING_INTEGRATIONS_HEADER),
       peer_review_handoffs: requested(PEER_REVIEW_HANDOFFS_HEADER),
     }
   }
@@ -159,6 +162,12 @@ impl WireVersion {
         }
         _ => {}
       }
+    }
+    // Older V2 readers do not need the derived candidate pins.
+    if let Reply::Snapshot(snapshot) = &mut reply
+      && (self == Self::V1 || !features.pending_integrations)
+    {
+      snapshot.pending_integrations.clear();
     }
     if self == Self::V1 || !features.peer_review_handoffs {
       match &mut reply {
@@ -1284,6 +1293,75 @@ mod tests {
         assert_eq!(history.revisions.len(), 1);
         assert!(history.revisions[0].evidence.failure_diagnostics.is_some());
       }
+    }
+  }
+
+  #[tokio::test]
+  async fn pending_integrations_require_an_explicit_v2_opt_in_on_snapshot_and_watch() {
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+
+    let (_directory, store, owner) = project();
+    let (job, publication) = ci_publication(&store, &owner);
+    let Command::PublishReview { evidence, .. } = &publication else {
+      panic!("expected a review publication");
+    };
+    let merge_commit = "c".repeat(40);
+    let pin = IntegrationPin {
+      job,
+      epoch: 1,
+      base_sha: evidence.base_sha.clone(),
+      head_sha: evidence.head_sha.clone(),
+      merge_commit: merge_commit.clone(),
+    };
+    let merged = super::super::ReviewEvidence {
+      open: false,
+      merged: true,
+      merge_commit: Some(merge_commit),
+      ..evidence.clone()
+    };
+    let Reply::Review(Some(review)) = store.command(Some(&owner), publication).unwrap() else {
+      panic!("expected the published review");
+    };
+    let after = store.read().unwrap().revision;
+    store
+      .command(
+        Some(&owner),
+        Command::PublishReview {
+          job,
+          expected_revision: review.revision,
+          evidence: merged,
+        },
+      )
+      .unwrap();
+
+    let app = router(store, PORT);
+    let read_json = async |request: Request| {
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
+      let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await.unwrap();
+      serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    for (version, headers, visible) in [
+      (WireVersion::V1, &[FEATURE_VERSION][..], false),
+      (WireVersion::V2, &[][..], false),
+      (WireVersion::V2, &["2"][..], false),
+      (WireVersion::V2, &[FEATURE_VERSION, FEATURE_VERSION][..], false),
+      (WireVersion::V2, &[FEATURE_VERSION][..], true),
+    ] {
+      let opt_in = |mut request: Request| {
+        for &value in headers {
+          request
+            .headers_mut()
+            .append(PENDING_INTEGRATIONS_HEADER, HeaderValue::from_static(value));
+        }
+        request
+      };
+      let snapshot = read_json(opt_in(post(version.command(), &Command::Snapshot, Some(&owner)))).await;
+      let watch = read_json(opt_in(post(version.watch(), &WatchRequest { after }, Some(&owner)))).await;
+      let expected = visible.then(|| json!([pin]));
+      assert_eq!(snapshot["data"].get("pending_integrations"), expected.as_ref());
+      assert_eq!(watch.get("pending_integrations"), expected.as_ref());
     }
   }
 
@@ -2591,6 +2669,7 @@ impl Client {
       prepared_worktrees: true,
       review_decisions: true,
       integration_completions: true,
+      pending_integrations: true,
       peer_review_handoffs: true,
     };
     self
@@ -2621,6 +2700,7 @@ impl Client {
           prepared_worktrees: true,
           review_decisions: true,
           integration_completions: true,
+          pending_integrations: true,
           ..WireFeatures::default()
         },
       )
@@ -2681,6 +2761,9 @@ impl Client {
       }
       if features.integration_completions {
         request = request.header(INTEGRATION_COMPLETIONS_HEADER, FEATURE_VERSION);
+      }
+      if features.pending_integrations {
+        request = request.header(PENDING_INTEGRATIONS_HEADER, FEATURE_VERSION);
       }
       if features.peer_review_handoffs {
         request = request.header(PEER_REVIEW_HANDOFFS_HEADER, FEATURE_VERSION);

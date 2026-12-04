@@ -130,6 +130,13 @@ retained review, and shared merge observation before closing the task.
 State format 14 stores the typed completion separately
 from retained review samples. Task and timeline watches show it to teammates.
 Exact replay recovers the existing record after a restart or history eviction.
+Project and task attention show a reported merge to the current assignee.
+The closure command pins a retained open review of that head and the reported
+merge commit, then checks the immutable parent against the reviewed base.
+Each eligible epoch stays selectable. When the original pair is unavailable,
+the item opens review history. State format 16 remembers which retained epochs
+were observed open and ready for review, including an epoch whose final sample
+is merged. Compatible V2 clients opt in to the pending integration pins.
 An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Bounded

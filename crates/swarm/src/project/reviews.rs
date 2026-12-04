@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::board::validate_text;
 use crate::forge::validate_repository;
 
-use super::{Access, ProjectError, ProjectResult, State, invalid};
+use super::{Access, IntegrationPin, ProjectError, ProjectResult, State, invalid};
 
 mod ci;
 mod decisions;
@@ -151,6 +153,8 @@ pub(super) struct StoredReview {
   evidence: Option<ReviewEvidence>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   prior_revisions: Vec<ReviewRevision>,
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  open_ready_epochs: BTreeSet<u64>,
   feedback: Vec<StoredFeedback>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   reported_decisions: Vec<ReportedReviewDecision>,
@@ -199,6 +203,7 @@ impl State {
       epoch: 0,
       evidence: None,
       prior_revisions: Vec::new(),
+      open_ready_epochs: BTreeSet::new(),
       feedback: Vec::new(),
       reported_decisions: Vec::new(),
     };
@@ -250,6 +255,7 @@ impl State {
         excess = excess.saturating_sub(bytes.len() as u64);
       }
       review.reported_decisions.retain(|report| report.epoch != dropped.epoch);
+      review.open_ready_epochs.remove(&dropped.epoch);
       if excess == 0 {
         break;
       }
@@ -275,6 +281,11 @@ impl State {
     {
       return Ok(review.view());
     }
+    // Preserve an observed non-draft pair when its latest sample changes.
+    // This also carries forward current open evidence from older stores.
+    if review.evidence.as_ref().is_some_and(ReviewEvidence::open_ready) {
+      review.open_ready_epochs.insert(review.epoch);
+    }
     if review
       .evidence
       .as_ref()
@@ -291,6 +302,7 @@ impl State {
         while review.prior_revisions.len() > MAX_PRIOR_REVIEW_EPOCHS {
           let dropped = review.prior_revisions.pop().expect("retained review history");
           review.reported_decisions.retain(|report| report.epoch != dropped.epoch);
+          review.open_ready_epochs.remove(&dropped.epoch);
         }
       }
       review.epoch += 1;
@@ -466,6 +478,10 @@ impl State {
 }
 
 impl ReviewEvidence {
+  fn open_ready(&self) -> bool {
+    self.open && !self.draft && !self.merged
+  }
+
   pub(super) fn matches_legacy(&self, legacy: &Self) -> bool {
     if self.failure_diagnostics.is_none() || legacy.failure_diagnostics.is_some() {
       return false;
@@ -501,6 +517,39 @@ impl ReviewEvidence {
 }
 
 impl StoredReview {
+  pub(super) fn pending_integrations(&self, job: Uuid) -> Vec<IntegrationPin> {
+    let Some(merged) = self
+      .evidence
+      .as_ref()
+      .filter(|evidence| evidence.merged && !evidence.open)
+    else {
+      return Vec::new();
+    };
+    let Some(merge_commit) = &merged.merge_commit else {
+      return Vec::new();
+    };
+    // The merged sample supplies the head and result. The selected base
+    // comes from an epoch that was actually observed ready for review.
+    std::iter::once((self.epoch, merged))
+      .chain(
+        self
+          .prior_revisions
+          .iter()
+          .map(|revision| (revision.epoch, &revision.evidence)),
+      )
+      .filter(|(epoch, evidence)| {
+        evidence.head_sha == merged.head_sha && (evidence.open_ready() || self.open_ready_epochs.contains(epoch))
+      })
+      .map(|(epoch, evidence)| IntegrationPin {
+        job,
+        epoch,
+        base_sha: evidence.base_sha.clone(),
+        head_sha: evidence.head_sha.clone(),
+        merge_commit: merge_commit.clone(),
+      })
+      .collect()
+  }
+
   pub(super) fn observed_revision(&self) -> Option<(&SharedReviewLink, u64, &ReviewEvidence)> {
     self
       .evidence
@@ -717,9 +766,125 @@ mod tests {
   }
 
   #[test]
-  fn exact_integration_closes_once_and_replays_after_review_history_expires() -> Result<()> {
-    use super::super::integration_close::IntegrationPin;
+  fn integration_candidate_uses_a_ready_observation_before_same_epoch_merge() -> Result<()> {
+    for previous in [None, Some(false), Some(true)] {
+      let (mut state, job, owner) = project()?;
+      let linked = state.link_review(job, owner, link()).unwrap();
+      let reviewed = evidence();
+      let revision = previous.map_or(linked.revision, |draft| {
+        state
+          .publish_review(
+            job,
+            linked.revision,
+            ReviewEvidence {
+              draft,
+              ..reviewed.clone()
+            },
+          )
+          .unwrap()
+          .revision
+      });
+      let merged = ReviewEvidence {
+        open: false,
+        merged: true,
+        ..reviewed.clone()
+      };
+      let unconfirmed = state.publish_review(job, revision, merged.clone()).unwrap();
+      assert!(state.reviews[&job].pending_integrations(job).is_empty());
+      let merge_commit = "d".repeat(40);
+      let confirmed = state
+        .publish_review(
+          job,
+          unconfirmed.revision,
+          ReviewEvidence {
+            merge_commit: Some(merge_commit.clone()),
+            ..merged
+          },
+        )
+        .unwrap();
+      assert_eq!(confirmed.epoch, 1);
+      let candidates = state.reviews[&job].pending_integrations(job);
+      if previous == Some(false) {
+        assert_eq!(
+          candidates,
+          vec![IntegrationPin {
+            job,
+            epoch: confirmed.epoch,
+            base_sha: reviewed.base_sha,
+            head_sha: reviewed.head_sha,
+            merge_commit,
+          }]
+        );
+      } else {
+        assert!(candidates.is_empty());
+      }
+    }
+    Ok(())
+  }
 
+  #[test]
+  fn legacy_open_review_can_be_read_as_a_merge_candidate_after_restart() -> Result<()> {
+    let (directory, store, owner, job) = project_store()?;
+    store
+      .command(Some(&owner), Command::LinkReview { job, link: link() })
+      .unwrap();
+    let reviewed = evidence();
+    store
+      .command(
+        Some(&owner),
+        Command::PublishReview {
+          job,
+          expected_revision: 1,
+          evidence: reviewed.clone(),
+        },
+      )
+      .unwrap();
+    tokn_session_storage::update_private_json(&store.path, MAX_PROJECT_BYTES, |state: Option<serde_json::Value>| {
+      let mut state = state.unwrap();
+      state["version"] = serde_json::json!(STATE_VERSION - 1);
+      state["reviews"][job.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("open_ready_epochs");
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+    let merge_commit = "d".repeat(40);
+    store
+      .command(
+        Some(&owner),
+        Command::PublishReview {
+          job,
+          expected_revision: 2,
+          evidence: ReviewEvidence {
+            open: false,
+            merged: true,
+            merge_commit: Some(merge_commit.clone()),
+            ..reviewed.clone()
+          },
+        },
+      )
+      .unwrap();
+    let restarted = Store::new(directory.path().join("state.json"));
+    assert_eq!(restarted.read()?.version, STATE_VERSION);
+    let Reply::Snapshot(snapshot) = restarted.command(Some(&owner), Command::Snapshot).unwrap() else {
+      panic!("expected project snapshot");
+    };
+    assert_eq!(
+      snapshot.pending_integrations,
+      [IntegrationPin {
+        job,
+        epoch: 1,
+        base_sha: reviewed.base_sha,
+        head_sha: reviewed.head_sha,
+        merge_commit,
+      }]
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn exact_integration_closes_once_and_replays_after_review_history_expires() -> Result<()> {
     let (directory, store, assignee, job) = project_store()?;
     store
       .command(Some(&assignee), Command::LinkReview { job, link: link() })
@@ -755,6 +920,13 @@ mod tests {
       expected_board_revision,
       integration,
     };
+    let candidates = || {
+      let Reply::Snapshot(snapshot) = store.command(Some(&assignee), Command::Snapshot).unwrap() else {
+        panic!("expected project snapshot");
+      };
+      snapshot.pending_integrations
+    };
+    assert!(candidates().is_empty());
     assert!(matches!(
       store.command(Some(&assignee), close(pin.clone(), board)),
       Err(ProjectError::Conflict(_))
@@ -769,6 +941,7 @@ mod tests {
     };
     let current = publish(selected.revision, merged.clone());
     assert!(current.epoch > selected.epoch);
+    assert_eq!(candidates(), [pin.clone()]);
     let before = store.read()?;
     assert!(matches!(
       store.command(
@@ -822,6 +995,7 @@ mod tests {
     assert_eq!(after.tasks["review"].completion.as_ref().unwrap().by, "owner");
     assert_eq!(saved.integration, pin);
     assert_eq!(saved.link, link());
+    assert!(candidates().is_empty());
 
     let mut revision = current.revision;
     for digit in ['0', '1', '2', '3', '4'] {
@@ -845,6 +1019,7 @@ mod tests {
         .iter()
         .any(|item| item.epoch == pin.epoch)
     );
+    assert!(!state.reviews[&job].open_ready_epochs.contains(&pin.epoch));
     let Reply::IntegratedCompletion(replayed) = restarted.command(Some(&assignee), close(pin, board)).unwrap() else {
       panic!("expected the original completion");
     };
@@ -938,7 +1113,9 @@ mod tests {
     );
 
     assert!(!state.compact_review_history(1, Some((job, first.epoch))).unwrap());
+    assert!(state.reviews[&job].open_ready_epochs.contains(&first.epoch));
     assert!(state.compact_review_history(1, Some((job, third.epoch))).unwrap());
+    assert!(!state.reviews[&job].open_ready_epochs.contains(&first.epoch));
     assert!(
       state
         .review_history(job)

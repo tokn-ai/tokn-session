@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::{print_json, print_line, terminal_text};
 
 use super::blockers::Blocker;
+use super::integration_close::IntegrationPin;
 use super::reviews::{CiState, FailureDiagnostics, ReviewEvidence, ReviewSummary};
 use super::{JobStatus, ProjectSnapshot, SharedJob, WorktreeStatus};
 
@@ -32,6 +33,7 @@ enum Kind {
   CiFailing,
   FeedbackNeedsConfirmation,
   PendingFeedback,
+  IntegrationPending,
   OpenReview,
   ReviewUnobserved,
 }
@@ -45,6 +47,8 @@ struct Item<'a> {
   pull_request: Option<PullReference<'a>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   blocker: Option<&'a Blocker>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  integration: Option<&'a IntegrationPin>,
   #[serde(skip_serializing_if = "Option::is_none")]
   count: Option<usize>,
   next_action: Action,
@@ -69,6 +73,8 @@ struct JobReference<'a> {
 struct PullReference<'a> {
   repository: &'a str,
   number: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  merge_commit: Option<&'a str>,
   #[serde(flatten)]
   evidence: Option<PullEvidence<'a>>,
 }
@@ -115,6 +121,17 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
     .filter(|task| task.completion.is_some())
     .map(|task| task.id.as_str())
     .collect();
+  let assignee = owners.get(&member_id).copied();
+  let assigned_tasks: BTreeSet<_> = snapshot
+    .tasks
+    .iter()
+    .filter(|task| task.completion.is_none() && assignee == Some(task.assignee.as_str()))
+    .map(|task| task.id.as_str())
+    .collect();
+  let mut integration_pins: BTreeMap<_, Vec<_>> = BTreeMap::new();
+  for pin in &snapshot.pending_integrations {
+    integration_pins.entry(pin.job).or_default().push(pin);
+  }
   let reference = |job: &SharedJob| owners.get(&job.owner).copied();
   let mut items = Vec::new();
 
@@ -124,6 +141,7 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
       job: None,
       pull_request: None,
       blocker: None,
+      integration: None,
       count: Some(snapshot.peer_pending.incoming),
       next_action: Action {
         args: vec!["project".into(), "peer".into(), "inbox".into()],
@@ -202,6 +220,23 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
       ));
     }
     if !evidence.open || evidence.merged {
+      if let (Some(job), Some(merge_commit)) = (job, evidence.merge_commit.as_deref())
+        && evidence.merged
+        && !evidence.open
+        && assigned_tasks.contains(job.task)
+      {
+        let mut pins = integration_pins
+          .remove(&review.job)
+          .into_iter()
+          .flatten()
+          .filter(|pin| pin.head_sha == evidence.head_sha && pin.merge_commit == merge_commit)
+          .peekable();
+        if pins.peek().is_none() {
+          items.push(Item::integration(job, review, evidence, None, snapshot.board_revision));
+        } else {
+          items.extend(pins.map(|pin| Item::integration(job, review, evidence, Some(pin), snapshot.board_revision)));
+        }
+      }
       continue;
     }
     if review.pending_feedback > 0 && is_owner {
@@ -296,6 +331,23 @@ impl<'a> JobReference<'a> {
   }
 }
 
+impl<'a> PullReference<'a> {
+  fn new(review: &'a ReviewSummary, evidence: Option<&'a ReviewEvidence>) -> Self {
+    Self {
+      repository: &review.link.repository,
+      number: review.link.number,
+      merge_commit: evidence.and_then(|evidence| evidence.merge_commit.as_deref()),
+      evidence: evidence.map(|evidence| PullEvidence {
+        base_sha: &evidence.base_sha,
+        head_sha: &evidence.head_sha,
+        ci: evidence.ci,
+        failure_diagnostics: evidence.failure_diagnostics.as_ref(),
+        draft: evidence.draft,
+      }),
+    }
+  }
+}
+
 impl<'a> Item<'a> {
   fn blocker(blocker: &'a Blocker) -> Self {
     Self {
@@ -303,6 +355,7 @@ impl<'a> Item<'a> {
       job: None,
       pull_request: None,
       blocker: Some(blocker),
+      integration: None,
       count: None,
       next_action: Action {
         args: vec!["project".into(), "task".into(), blocker.task.clone()],
@@ -347,6 +400,7 @@ impl<'a> Item<'a> {
       job: Some(job),
       pull_request: None,
       blocker: None,
+      integration: None,
       count: None,
       next_action,
     }
@@ -374,19 +428,51 @@ impl<'a> Item<'a> {
     Self {
       kind,
       job,
-      pull_request: Some(PullReference {
-        repository: &review.link.repository,
-        number: review.link.number,
-        evidence: evidence.map(|evidence| PullEvidence {
-          base_sha: &evidence.base_sha,
-          head_sha: &evidence.head_sha,
-          ci: evidence.ci,
-          failure_diagnostics: evidence.failure_diagnostics.as_ref(),
-          draft: evidence.draft,
-        }),
-      }),
+      pull_request: Some(PullReference::new(review, evidence)),
       blocker: None,
+      integration: None,
       count,
+      next_action: Action {
+        args,
+        runner_only: false,
+      },
+    }
+  }
+
+  fn integration(
+    job: JobReference<'a>,
+    review: &'a ReviewSummary,
+    evidence: &'a ReviewEvidence,
+    pin: Option<&'a IntegrationPin>,
+    board_revision: u64,
+  ) -> Self {
+    let args = match pin {
+      Some(pin) => vec![
+        "project".into(),
+        "complete-integrated".into(),
+        job.task.into(),
+        "--job".into(),
+        job.job_id.to_string(),
+        "--epoch".into(),
+        pin.epoch.to_string(),
+        "--expect-base".into(),
+        pin.base_sha.clone(),
+        "--expect-head".into(),
+        pin.head_sha.clone(),
+        "--expect-merge".into(),
+        pin.merge_commit.clone(),
+        "--at".into(),
+        board_revision.to_string(),
+      ],
+      None => vec!["project".into(), "review-history".into(), job.job_id.to_string()],
+    };
+    Self {
+      kind: Kind::IntegrationPending,
+      job: Some(job),
+      pull_request: Some(PullReference::new(review, Some(evidence))),
+      blocker: None,
+      integration: pin,
+      count: None,
       next_action: Action {
         args,
         runner_only: false,
@@ -414,6 +500,7 @@ impl<'a> Item<'a> {
         self.count.unwrap_or_default()
       ),
       Kind::PendingFeedback => format!("Feedback ready to deliver ({})", self.count.unwrap_or_default()),
+      Kind::IntegrationPending => "Merged PR needs verification".into(),
       Kind::OpenReview => "Open pull request".into(),
       Kind::ReviewUnobserved => "Pull request awaiting review evidence".into(),
     }
@@ -438,6 +525,26 @@ pub(super) fn display_items(view: &AttentionView<'_>, show_blockers: bool) -> Re
     let label = item.label();
     if let Some(blocker) = item.blocker {
       super::blocker_cli::display(blocker)?;
+    } else if let (Kind::IntegrationPending, Some(job), Some(pull)) = (item.kind, item.job, item.pull_request) {
+      let head = pull.evidence.map_or("unobserved", |evidence| evidence.head_sha);
+      let merge = pull.merge_commit.unwrap_or("unobserved");
+      print_line(format_args!(
+        "{label}  {}  {} #{}  HEAD {}  merge {}",
+        terminal_text(job.task),
+        terminal_text(pull.repository),
+        pull.number,
+        terminal_text(head),
+        terminal_text(merge),
+      ))?;
+      if let Some(pin) = item.integration {
+        print_line(format_args!(
+          "  Review epoch {}  reviewed base {}",
+          pin.epoch,
+          terminal_text(&pin.base_sha)
+        ))?;
+      } else {
+        print_line(format_args!("  Select the reviewed commit pair from history"))?;
+      }
     } else if let Some(pull) = item.pull_request {
       if let Some(evidence) = pull.evidence {
         let draft = if evidence.draft { "  draft" } else { "" };
@@ -543,6 +650,7 @@ mod tests {
       members: Vec::new(),
       tasks: vec![task],
       integration_completions: Vec::new(),
+      pending_integrations: Vec::new(),
       jobs,
       prepared_worktrees: Vec::new(),
       stale_job_reports: Default::default(),
@@ -579,6 +687,116 @@ mod tests {
         merge_commit: None,
       }),
     }
+  }
+
+  fn merged_review(job: Uuid) -> ReviewSummary {
+    let mut review = failing_review(job);
+    let evidence = review.evidence.as_mut().unwrap();
+    evidence.base_sha = "d".repeat(40);
+    evidence.open = false;
+    evidence.merged = true;
+    evidence.merge_commit = Some("d".repeat(40));
+    review
+  }
+
+  #[test]
+  fn integration_uses_the_assignee_and_the_retained_base_even_after_handoff() -> Result<()> {
+    let worker = job(1, JobStatus::Idle, WorktreeStatus::Clean, 3);
+    let river = Uuid::from_u128(101);
+    let ash = Uuid::from_u128(102);
+    let mut snapshot = snapshot(
+      Task::new("export", "river", "Fixture task prompt")?,
+      vec![worker.clone()],
+      vec![merged_review(worker.id)],
+    );
+    snapshot.members = [(worker.owner, "pilot"), (river, "river"), (ash, "ash")]
+      .into_iter()
+      .map(|(id, name)| super::super::MemberView {
+        id,
+        name: name.into(),
+        owner: id == worker.owner,
+      })
+      .collect();
+    let pin = IntegrationPin {
+      job: worker.id,
+      epoch: 3,
+      base_sha: "b".repeat(40),
+      head_sha: "c".repeat(40),
+      merge_commit: "d".repeat(40),
+    };
+    snapshot.pending_integrations.push(pin.clone());
+
+    let view = serde_json::to_value(task(&snapshot, river, "export"))?;
+    let item = &view["items"][0];
+    assert_eq!(item["kind"], "integration_pending");
+    assert_eq!(item["integration"], json!(pin));
+    assert_eq!(item["pull_request"]["merge_commit"], pin.merge_commit);
+    assert_eq!(item["pull_request"]["base_sha"], pin.merge_commit);
+    assert_eq!(
+      item["next_action"],
+      json!({
+        "args": ["project", "complete-integrated", "export", "--job", worker.id, "--epoch", "3",
+          "--expect-base", pin.base_sha, "--expect-head", pin.head_sha, "--expect-merge", pin.merge_commit, "--at", "1"],
+        "runner_only": false,
+      })
+    );
+    assert!(project(&snapshot, worker.owner).items.is_empty());
+    assert!(project(&snapshot, ash).items.is_empty());
+
+    snapshot.tasks[0].handoff("river", "ash", "Please verify the merge")?;
+    snapshot.board_revision = 2;
+    assert!(project(&snapshot, river).items.is_empty());
+    let view = project(&snapshot, ash);
+    assert_eq!(view.items[0].integration, Some(&pin));
+    assert_eq!(view.items[0].next_action.args.last().unwrap(), "2");
+    snapshot.tasks[0].complete("ash", "Fixture completed")?;
+    assert!(project(&snapshot, ash).items.is_empty());
+    Ok(())
+  }
+
+  #[test]
+  fn integration_keeps_review_pins_separate_and_uses_history_for_a_job_without_a_pin() -> Result<()> {
+    let first = job(1, JobStatus::Idle, WorktreeStatus::Clean, 3);
+    let second = job(2, JobStatus::Idle, WorktreeStatus::Clean, 4);
+    let mut snapshot = snapshot(
+      Task::new("export", "pilot", "Fixture task prompt")?,
+      vec![first.clone(), second.clone()],
+      vec![merged_review(first.id), merged_review(second.id)],
+    );
+    snapshot.members = vec![super::super::MemberView {
+      id: first.owner,
+      name: "pilot".into(),
+      owner: true,
+    }];
+    let pin = IntegrationPin {
+      job: first.id,
+      epoch: 2,
+      base_sha: "b".repeat(40),
+      head_sha: "c".repeat(40),
+      merge_commit: "d".repeat(40),
+    };
+    let other = IntegrationPin {
+      epoch: 1,
+      base_sha: "a".repeat(40),
+      ..pin.clone()
+    };
+    let stale = IntegrationPin {
+      job: second.id,
+      merge_commit: "e".repeat(40),
+      ..pin.clone()
+    };
+    snapshot.pending_integrations = vec![pin.clone(), other.clone(), stale];
+
+    let view = project(&snapshot, first.owner);
+    assert_eq!(view.items.len(), 3);
+    assert_eq!(view.items[0].integration, Some(&pin));
+    assert_eq!(view.items[1].integration, Some(&other));
+    assert_eq!(view.items[2].integration, None);
+    assert_eq!(
+      view.items[2].next_action.args,
+      ["project", "review-history", &second.id.to_string()]
+    );
+    Ok(())
   }
 
   #[test]

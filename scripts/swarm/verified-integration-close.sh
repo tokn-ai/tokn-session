@@ -8,10 +8,53 @@ verify_open_integration_task() {
   ' "$before" "$after" >/dev/null
 }
 
+no_integration_attention() {
+  jq -es '
+    all(.[]; all((.attention // .).items[]; .kind != "integration_pending" or .job.task != "export-a"))
+  ' "$@" >/dev/null
+}
+
+integration_attention_item() {
+  local selected_epoch=$1 board=$2
+  shift 2
+  jq -ce --arg pilot "$pilot_id" --arg job "$job" --arg base "$base" --arg head "$revised" \
+    --arg merge "$merged" --argjson epoch "$selected_epoch" --argjson board "$board" '
+    (.attention // .) | select(.member_id == $pilot) |
+    [.items[] | select(.kind == "integration_pending" and .job.task == "export-a")] |
+    select(length == 1) | .[0] | select(.job.job_id == $job and
+      .integration == {job:$job,epoch:$epoch,base_sha:$base,head_sha:$head,merge_commit:$merge} and
+      .next_action == {args:["project","complete-integrated","export-a","--job",$job,"--epoch",($epoch | tostring),
+        "--expect-base",$base,"--expect-head",$head,"--expect-merge",$merge,"--at",($board | tostring)],runner_only:false}) |
+    {integration,next_action}
+  ' "$@"
+}
+
+capture_integration_attention() {
+  local prefix=$1 selected_epoch=$2 board command
+  forge_json audit >"$prefix-attention-forge-before.json"
+  SWARM_FIXTURE_FORGE_ACTOR= project "$owner" task export-a >"$prefix-before.json"
+  board=$(jq -er '.board_revision | numbers' "$prefix-before.json")
+  SWARM_FIXTURE_FORGE_ACTOR= project "$owner" attention >"$prefix-attention.json"
+  SWARM_FIXTURE_FORGE_ACTOR= project "$reviewer" attention >"$prefix-reviewer-attention.json"
+  no_integration_attention "$prefix-reviewer-attention.json"
+  integration_attention_item "$selected_epoch" "$board" "$prefix-before.json" >"$prefix-task-action.json"
+  integration_attention_item "$selected_epoch" "$board" "$prefix-attention.json" >"$prefix-action.json"
+  cmp "$prefix-task-action.json" "$prefix-action.json"
+  jq -er '.next_action.args[1:][]' "$prefix-action.json" >"$prefix-action-args.txt"
+  command=$(jq -er '.next_action.args | join(" ")' "$prefix-action.json")
+  SWARM_FIXTURE_FORGE_ACTOR= SWARM_FIXTURE_PROJECT_TEXT=1 project "$owner" attention >"$prefix-attention.txt"
+  grep -Fq -- "Use \`tokn-swarm $command\`" "$prefix-attention.txt"
+  forge_json audit >"$prefix-attention-forge-after.json"
+  jq -es '.[0].request_count == .[1].request_count and .[0].writes == .[1].writes' \
+    "$prefix-attention-forge-before.json" "$prefix-attention-forge-after.json" >/dev/null
+}
+
 reject_open_task_integration() {
   local prefix="$evidence_dir/integration-close-open" board selected_epoch
   selected_epoch=$(jq -er .shared.epoch "$evidence_dir/passing-review.json")
-  as_shared_observer task export-a >"$prefix-before.json"
+  SWARM_FIXTURE_FORGE_ACTOR= project "$owner" task export-a >"$prefix-before.json"
+  SWARM_FIXTURE_FORGE_ACTOR= project "$owner" attention >"$prefix-attention.json"
+  no_integration_attention "$prefix-before.json" "$prefix-attention.json"
   board=$(jq -er .board_revision "$prefix-before.json")
   reject integration-close-open.log 'The shared PR has yet to confirm this merge commit and head' \
     as_pilot complete-integrated export-a \
@@ -22,26 +65,28 @@ reject_open_task_integration() {
 }
 
 reject_wrong_integration_parent() {
-  local prefix="$evidence_dir/integration-close-wrong-parent" board selected_epoch
+  local prefix="$evidence_dir/integration-close-wrong-parent" board selected_epoch arg
+  local -a selected=()
   selected_epoch=$(jq -er .shared.epoch "$evidence_dir/passing-review.json")
   as_reviewer review "$job" --expect-head "$revised" >"$prefix-merged.json"
   jq -e --arg merge "$merged" '.shared.evidence | .merged and (.open | not) and .merge_commit == $merge' \
     "$prefix-merged.json" >/dev/null
-  as_shared_observer task export-a >"$prefix-before.json"
+  capture_integration_attention "$prefix" "$selected_epoch"
   board=$(jq -er .board_revision "$prefix-before.json")
+  while IFS= read -r arg; do selected+=("$arg"); done <"$prefix-action-args.txt"
   forge_json audit >"$prefix-forge-before.json"
-  reject integration-close-wrong-parent.log 'reviewed base' as_pilot complete-integrated export-a \
-    --job "$job" --epoch "$selected_epoch" --expect-base "$base" --expect-head "$revised" \
-    --expect-merge "$merged" --at "$board"
+  reject integration-close-wrong-parent.log 'reviewed base' as_pilot "${selected[@]}"
   grep -Fq "GitHub merged as $merged on parent $moved_base; the reviewed base was $base" "$prefix.log"
-  as_shared_observer task export-a >"$prefix-after.json"
+  SWARM_FIXTURE_FORGE_ACTOR= project "$owner" task export-a >"$prefix-after.json"
   verify_open_integration_task "$prefix-before.json" "$prefix-after.json"
+  integration_attention_item "$selected_epoch" "$board" "$prefix-after.json" >"$prefix-action-after.json"
+  cmp "$prefix-action.json" "$prefix-action-after.json"
   forge_json audit >"$prefix-forge-after.json"
   jq -es --arg merge "$merged" '
     .[0] as $before | .[1] | .writes == $before.writes and
     .git_commit_reads[($before.git_commit_reads | length):] == [{actor:"pilot",sha:$merge,status:200}]
   ' "$prefix-forge-before.json" "$prefix-forge-after.json" >/dev/null
-  printf '%s\n' 'The wrong-parent squash remained visible through SSH and the task stayed open.'
+  printf '%s\n' 'The assignee followed the attention action for the wrong-parent squash. Verification failed and the action stayed visible through SSH.'
 }
 
 record_integration_close_views() {
@@ -60,17 +105,18 @@ record_integration_close_views() {
   ' "$prefix.json" "$prefix-$phase-task.json" "$prefix-$phase-timeline.json" >/dev/null
   verify_task_view_redaction "$prefix-$phase-task.json"
   verify_task_view_redaction "$prefix-$phase-timeline.json"
+  SWARM_FIXTURE_FORGE_ACTOR= project "$owner" attention >"$prefix-$phase-attention.json"
+  no_integration_attention "$prefix-$phase-attention.json"
 }
 
 complete_verified_integration() {
-  local prefix="$evidence_dir/integration-close" selected_epoch board cursor advanced
-  local -a selected
+  local prefix="$evidence_dir/integration-close" selected_epoch board cursor advanced arg
+  local -a selected=()
   selected_epoch=$(jq -er .shared.epoch "$evidence_dir/passing-review.json")
-  as_shared_observer task export-a >"$prefix-before.json"
+  capture_integration_attention "$prefix" "$selected_epoch"
   board=$(jq -er .board_revision "$prefix-before.json")
   cursor=$(as_shared_observer timeline export-a | jq -er .through_revision)
-  selected=(complete-integrated export-a --job "$job" --epoch "$selected_epoch" --expect-base "$base"
-    --expect-head "$revised" --expect-merge "$merged" --at "$board")
+  while IFS= read -r arg; do selected+=("$arg"); done <"$prefix-action-args.txt"
   reject integration-close-wrong-member.log 'Only the current task assignee can record verified integration' \
     as_reviewer "${selected[@]}"
   reject integration-close-wrong-job.log 'The selected job does not belong to this task' \
@@ -125,5 +171,5 @@ complete_verified_integration() {
   forge_json audit >"$prefix-forge-replay.json"
   jq -es '.[0].request_count == .[1].request_count and .[0].writes == .[1].writes' \
     "$prefix-forge-after.json" "$prefix-forge-replay.json" >/dev/null
-  printf '%s\n' 'The pilot closed the exact squash after remote dev advanced. Replay over SSH kept one completion and used no forge calls.'
+  printf '%s\n' 'The assignee closed the exact squash from attention after remote dev advanced. Replay over SSH kept one completion and used no forge calls.'
 }
