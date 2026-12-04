@@ -139,6 +139,8 @@ OpenCode question scenarios. The fixture withholds an answer before it reaches
 the daemon, then loses the daemon reply to a second answer it did deliver.
 It checks the first result stays unknown and the original runner can recover
 the second result without another delivery. Other profiles cannot read it.
+The Pi fixture checks that a confirmed dialog answer remains readable and that
+replaying the request leaves the native turn untouched.
 
 ## Run a team project
 

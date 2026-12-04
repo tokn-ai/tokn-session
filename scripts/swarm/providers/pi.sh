@@ -102,7 +102,7 @@ pi_dialog_turn() {
 }
 
 provider_exercise_input() {
-  local id=$1 phase=$2 watch=$3 dialog_id delivery index marker
+  local id=$1 phase=$2 watch=$3 dialog_id delivery index marker response request_id
   if [[ $phase == initial ]]; then
     provider_release 0
     return
@@ -133,11 +133,19 @@ provider_exercise_input() {
     project "$reviewer" answer "$id" >"$evidence_dir/pi-teammate-answer-denied.log" 2>&1; then
     fail 'A teammate answered the owner-local Pi dialog.'
   fi
-  grep -Fq 'This project action is not available to this member' "$evidence_dir/pi-teammate-answer-denied.log"
+  grep -Fq 'This job belongs to another local runner' "$evidence_dir/pi-teammate-answer-denied.log"
   [[ $(provider_turn_count) == "$index" ]] || fail 'The rejected teammate answer reached Pi.'
-  pi_answer_payload "$dialog_id" | project "$owner" answer "$id" >"$evidence_dir/pi-dialog-answer.json"
-  jq -e '.status == "accepted" or .status == "pending"' "$evidence_dir/pi-dialog-answer.json" >/dev/null
+  response=$(pi_answer_payload "$dialog_id")
+  request_id=$(jq -er .request_id <<<"$response")
+  provider_private_values+=("$request_id")
+  project "$owner" answer "$id" <<<"$response" >"$evidence_dir/pi-dialog-answer.json"
+  jq -e --arg id "$request_id" '. == {request_id:$id,status:"accepted"}' "$evidence_dir/pi-dialog-answer.json" >/dev/null
   wait_for 'Pi called the model after receiving the owner answer' 80 0.25 pi_dialog_turn "$index"
+  project "$owner" answer-status "$id" --request-id "$request_id" >"$evidence_dir/pi-dialog-answer-status.json"
+  project "$owner" answer "$id" <<<"$response" >"$evidence_dir/pi-dialog-answer-replay.json"
+  cmp "$evidence_dir/pi-dialog-answer.json" "$evidence_dir/pi-dialog-answer-status.json"
+  cmp "$evidence_dir/pi-dialog-answer.json" "$evidence_dir/pi-dialog-answer-replay.json"
+  [[ $(provider_turn_count) == "$((index + 1))" ]] || fail 'Replaying the confirmed Pi answer ran an additional model turn.'
   provider_release "$index"
   wait "$delivery"
   jq -e '.status == "accepted"' "$evidence_dir/pi-dialog-send.json" >/dev/null
