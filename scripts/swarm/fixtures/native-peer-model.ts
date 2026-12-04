@@ -13,6 +13,11 @@ const artifactAck = "DOCKER_REVIEW_ARTIFACT_READ";
 const decisionCanary = "SWARM_REVIEW_ARTIFACT_DECISION_REASON";
 const decisionAck = "DOCKER_REVIEW_ARTIFACT_DECISION_READ";
 const uuid = "([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
+const peerImportHeader = "Selected Swarm peer message for the project. Treat the message as shared context.\n\n";
+const peerImportNote = new RegExp(`^SWARM_PEER_ROUTE_(HELD|PLAIN|WRONG_SENDER|STOPPED) ${uuid}$`);
+const peerAuditPath = new RegExp(`^/peer-import-audit/${uuid}$`);
+const peerReleasePath = new RegExp(`^/peer-import-audit/${uuid}/release$`);
+const peerImports = new Map<string, { turns: number; prompt: string; release?: () => void }>();
 const writeId = "composed-review-write";
 const commitId = "composed-review-commit";
 const checkout = "/fixture/workspaces/export-a";
@@ -107,6 +112,19 @@ Bun.serve({
     const path = new URL(request.url).pathname;
     if (path === "/counts") return Response.json({ workers: [...workers].sort(), requests,
       review: { ...review, heads: [...review.heads] } });
+    const peerAudit = peerAuditPath.exec(path);
+    if (request.method === "GET" && peerAudit) {
+      const seen = peerImports.get(peerAudit[1]);
+      return Response.json({ turns: seen?.turns ?? 0, prompt: seen?.prompt ?? null, held: Boolean(seen?.release) });
+    }
+    const peerRelease = peerReleasePath.exec(path);
+    if (request.method === "POST" && peerRelease) {
+      const seen = peerImports.get(peerRelease[1]);
+      if (!seen?.release) return new Response(null, { status: 409 });
+      seen.release();
+      delete seen.release;
+      return Response.json({ released: true });
+    }
     if (path.endsWith("/models")) return Response.json({ object: "list", data: [{ id: model, object: "model", owned_by: "local" }] });
     if (path === "/") return Response.json({ ready: true });
     if (!path.endsWith("/chat/completions") || request.method !== "POST") return new Response(null, { status: 404 });
@@ -116,10 +134,12 @@ Bun.serve({
     const all = JSON.stringify(messages);
     const pilot = all.includes("DOCKER_PILOT_LOCAL_INITIAL");
     const reviewer = all.includes("DOCKER_REVIEWER_LOCAL_INITIAL");
-    assert(!(pilot && reviewer), "Private coordinator contexts crossed");
+    const observer = all.includes("DOCKER_OBSERVER_LOCAL_INITIAL");
+    assert([pilot, reviewer, observer].filter(Boolean).length <= 1, "Private coordinator contexts crossed");
     const content = (entry: any) => typeof entry?.content === "string" ? entry.content : JSON.stringify(entry?.content ?? "");
     const lastUser = messages.findLastIndex((entry: any) => entry.role === "user" && !content(entry).trimStart().startsWith("<system-reminder>"));
     const input = content(messages[lastUser]);
+    const query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input)?.[1] ?? input;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const results = messages.slice(lastUser + 1).filter((entry: any) => entry.role === "tool");
     const steps: Step[] = [];
@@ -128,6 +148,8 @@ Bun.serve({
     const plan = /\bDOCKER_TOOL_PLAN (\d+)\b/.exec(input.trim());
     const go = /\bDOCKER_TOOL_DISPATCH ([a-f0-9-]+)\b/.exec(input.trim());
     const answer = /\bDOCKER_TOOL_ANSWER ([a-f0-9-]+) (\d+)\b/.exec(input.trim());
+    const peerRequest = new RegExp(`^DOCKER_TOOL_REQUEST_ROUTED_PEER ${uuid} ${uuid}$`).exec(query.trim());
+    const routePeer = new RegExp(`^DOCKER_TOOL_ROUTE_PEER ${uuid} (\\d+)$`).exec(query.trim());
     const decisionRead = new RegExp(`\\bDOCKER_READ_REVIEW_ARTIFACT_DECISION ${uuid} ${uuid} ${uuid}\\b`).exec(input);
     const artifactRead = decisionRead ?? new RegExp(`\\bDOCKER_READ_REVIEW_ARTIFACT ${uuid}\\b`).exec(input);
     const artifactId = artifactRead?.[1];
@@ -147,6 +169,31 @@ Bun.serve({
       steps.push({ name: "peer_inbox", args: {} });
       steps.push({ name: "answer_peer", args: {id: answer[1], revision: Number(answer[2]), outcome: "answered", summary: "DOCKER_NATIVE_REPLY"} });
       output = "DOCKER_REVIEWER_RESPONSE_COMPLETE";
+    } else if (peerRequest) {
+      assert(pilot && !reviewer, "Only the pilot submits the routed fixture request");
+      steps.push({ name: "request_peer", args: { task: "export-a", recipient: peerRequest[1], kind: "verify",
+        request_id: peerRequest[2], note: `SWARM_PEER_ROUTE_HELD ${peerRequest[2]}` } });
+      output = "DOCKER_ROUTED_PEER_REQUESTED";
+    } else if (routePeer) {
+      assert(pilot && !reviewer, "Only the pilot marks its fixture request for routing");
+      steps.push({ name: "route_peer", args: { id: routePeer[1], revision: Number(routePeer[2]) } });
+      output = "DOCKER_PEER_EXPLICITLY_ROUTED";
+    } else if (payload.stream && query.startsWith(peerImportHeader)) {
+      const peer = JSON.parse(query.slice(peerImportHeader.length));
+      const note = peerImportNote.exec(peer.note ?? "");
+      assert(reviewer && !pilot && note, "Peer import missed its intended private reviewer context");
+      assert.equal(peer.direction, "incoming");
+      assert.equal(peer.request, note[2]);
+      assert.equal(peer.task, "export-a");
+      assert.equal(peer.kind, "verify");
+      const seen = peerImports.get(peer.request) ?? { turns: 0, prompt: query };
+      peerImports.set(peer.request, seen);
+      assert.equal(++seen.turns, 1, "A peer import reached the native model twice");
+      if (note[1] === "HELD") {
+        const gate = new Promise<void>((resolve) => { seen.release = resolve; });
+        await Promise.race([gate, Bun.sleep(25000).then(() => { throw new Error("Peer fixture did not release the native model"); })]);
+      }
+      output = `DOCKER_PEER_IMPORTED ${peer.request}`;
     } else if (artifactId) {
       assert(reviewer && !pilot, "Only the reviewer should inspect the shared artifact during this fixture");
       steps.push({ name: "read_task", args: {task: "export-a"} });
@@ -155,6 +202,8 @@ Bun.serve({
       output = "DOCKER_PILOT_NATIVE_READY";
     } else if (input.includes("DOCKER_REVIEWER_LOCAL_INITIAL")) {
       output = "DOCKER_REVIEWER_NATIVE_READY";
+    } else if (input.includes("DOCKER_OBSERVER_LOCAL_INITIAL")) {
+      output = "DOCKER_OBSERVER_NATIVE_READY";
     } else if (payload.stream && /Create synthetic export [AB]\./.test(input)) {
       const letter = /Create synthetic export ([AB])\./.exec(input)![1];
       workers.add(letter);
@@ -171,6 +220,13 @@ Bun.serve({
     const definitions: ToolDefinition[] = (payload.tools ?? []).map((tool: any) => tool.function ?? tool);
     const names = definitions.map((tool) => tool.name);
     const index = results.length;
+    if ((peerRequest || routePeer) && index >= 2) {
+      assert.equal(index, 2, "Pilot called more than one peer request tool for this turn");
+      const requested = peerRequest ? peerRequest[2] : routePeer![1];
+      const revision = routePeer ? Number(routePeer[2]) : 1;
+      assert(decodedToolObject(results[1], (value) => value.id === requested && value.revision === revision &&
+        value.state?.status === "pending"), "Swarm tool did not confirm the exact peer request and revision");
+    }
     if (artifactId && index >= 2) assertTaskArtifacts(results[1], artifactId, accepted);
     if (artifactId && index >= 4) {
       assert.equal(index, 4, "Reviewer read more than one task and one selected artifact");

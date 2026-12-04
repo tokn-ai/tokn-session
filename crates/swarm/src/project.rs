@@ -53,7 +53,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 6;
+const STATE_VERSION: u32 = 7;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -182,6 +182,10 @@ enum Command {
   PeerRequest {
     id: Uuid,
   },
+  RoutedPeers {
+    sender: Uuid,
+    task: String,
+  },
   SendPeer {
     input: PeerRequestInput,
   },
@@ -191,6 +195,10 @@ enum Command {
     input: PeerResponseInput,
   },
   CancelPeer {
+    id: Uuid,
+    expected_revision: u64,
+  },
+  RoutePeer {
     id: Uuid,
     expected_revision: u64,
   },
@@ -239,6 +247,7 @@ enum Reply {
   Feedback(FeedbackView),
   PeerInbox(PeerInbox),
   PeerRequest(Option<PeerRequest>),
+  RoutedPeers(Vec<PeerRequest>),
   Artifact(Option<Artifact>),
   Observed { revision: u64, task_closed: bool },
   Updated,
@@ -424,13 +433,16 @@ impl Store {
         state.authenticate(credential)?;
         return Ok(Reply::Artifact(state.artifacts.get(id)));
       }
-      Command::PeerInbox | Command::PeerRequest { .. } => {
+      Command::PeerInbox | Command::PeerRequest { .. } | Command::RoutedPeers { .. } => {
         let state = self.read().map_err(ProjectError::Internal)?;
         let actor = credential.ok_or(ProjectError::Unauthorized)?;
         state.authenticate(Some(actor))?;
         return match command {
           Command::PeerInbox => state.peer_inbox(actor.member_id).map(Reply::PeerInbox),
           Command::PeerRequest { id } => state.peer_request(actor.member_id, id).map(Reply::PeerRequest),
+          Command::RoutedPeers { sender, task } => state
+            .routed_peers(actor.member_id, sender, &task)
+            .map(Reply::RoutedPeers),
           _ => unreachable!(),
         };
       }
@@ -653,6 +665,11 @@ impl State {
       Command::CancelPeer { id, expected_revision } => {
         return self
           .cancel_peer(member, id, expected_revision)
+          .map(|value| Reply::PeerRequest(Some(value)));
+      }
+      Command::RoutePeer { id, expected_revision } => {
+        return self
+          .route_peer(member, id, expected_revision)
           .map(|value| Reply::PeerRequest(Some(value)));
       }
       _ => Err(ProjectError::Forbidden),

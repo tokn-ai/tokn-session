@@ -240,6 +240,27 @@ conversation. Use `coordinator import-status` to inspect a delivery after
 client interruption. If the daemon did not confirm it, inspect the native
 conversation before recording the outcome with `coordinator reconcile-import`.
 
+For automatic delivery, the sender marks one pending request at its current
+revision. The recipient opts in to one marked request from that teammate about
+the named task. A coordinator with Swarm tools can mark its own pending request
+with `route_peer`.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/alex peer route "$peer_request" --at 1
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator peer-route start --from alex --task examples
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator peer-route status
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator peer-route stop
+```
+
+The route waits for the recipient's original Grok coordinator to be idle and
+uses the same private delivery record as manual import. Rerun the same
+`peer-route start` after an interruption to check or restore that route. If
+the daemon retained the exact delivery receipt, recovery records its outcome
+without submitting again. When the receipt is unavailable, inspect the native
+conversation and use `reconcile-import`. Stopping withdraws permission for
+another send. A delivery already claimed can still settle, and teammates can
+still handle requests manually.
+
 Open `project attention` for agent input requests, worker interruptions,
 missing worktrees, open reviews, failed checks, and incoming peer requests.
 Use `project attention --watch` to follow the queue or `--watch --after` with

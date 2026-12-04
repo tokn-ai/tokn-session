@@ -532,6 +532,7 @@ run_swarm_review() (
     .review.evidence.head_sha == $revised and .review.evidence.merge_commit == $merged
   ' "$evidence_dir/merged-job.json" >/dev/null
   verify_watcher_recovery_lifecycle
+  wait_for 'the revoked member peer route to end' 80 0.25 peer_route_revocation_seen
   forge_json audit >"$evidence_dir/forge-audit.json"
   jq -e --arg old "$old" --arg revised "$revised" --arg base "$base" --arg merged "$merged" '
     any(.checks[]; .head_sha == $old and .conclusion == "failure") and

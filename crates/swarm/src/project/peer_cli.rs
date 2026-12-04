@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use uuid::Uuid;
 
@@ -44,9 +44,16 @@ pub(super) enum PeerCommand {
     #[arg(long)]
     at: u64,
   },
+  /// Allow the recipient to route this pending request to their coordinator.
+  Route {
+    id: Uuid,
+    #[arg(long)]
+    at: u64,
+  },
 }
 
 pub(super) async fn run(command: PeerCommand, client: &Client, credential: &Credential, json: bool) -> Result<()> {
+  let routing = matches!(command, PeerCommand::Route { .. });
   let command = match command {
     PeerCommand::Inbox => {
       let Reply::PeerInbox(inbox) = client.command(Some(credential), Command::PeerInbox).await? else {
@@ -108,17 +115,55 @@ pub(super) async fn run(command: PeerCommand, client: &Client, credential: &Cred
       id,
       expected_revision: at,
     },
+    PeerCommand::Route { id, at } => Command::RoutePeer {
+      id,
+      expected_revision: at,
+    },
   };
   let request = exchange(client, credential, command).await?;
   if json {
     print_json(&request)
   } else {
-    display(&request, credential.member_id, true)
+    display(&request, credential.member_id, true)?;
+    if routing {
+      print_line(format_args!("Coordinator routing authorized for the recipient."))?;
+    }
+    Ok(())
   }
 }
 
 pub(super) async fn get(client: &Client, credential: &Credential, id: Uuid) -> Result<PeerRequest> {
   exchange(client, credential, Command::PeerRequest { id }).await
+}
+
+pub(super) async fn routed(
+  client: &Client,
+  credential: &Credential,
+  sender: Uuid,
+  task: &str,
+) -> Result<Vec<PeerRequest>> {
+  let Reply::RoutedPeers(requests) = client
+    .command(
+      Some(credential),
+      Command::RoutedPeers {
+        sender,
+        task: task.to_owned(),
+      },
+    )
+    .await?
+  else {
+    bail!("Unexpected routed peer response from the Swarm project host");
+  };
+  ensure!(
+    requests.iter().all(|request| {
+      request.sender == sender
+        && request.recipient == credential.member_id
+        && request.task == task
+        && request.state == PeerState::Pending
+    }),
+    "The project host returned a routed request outside the selected scope"
+  );
+  Ok(requests)
 }
 
 async fn exchange(client: &Client, credential: &Credential, command: Command) -> Result<PeerRequest> {

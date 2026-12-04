@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -91,6 +93,8 @@ pub(crate) struct PeerInbox {
 #[serde(deny_unknown_fields)]
 pub(super) struct PeerExchange {
   requests: Vec<PeerRequest>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  routes: BTreeMap<Uuid, u64>,
 }
 
 impl PeerExchange {
@@ -195,6 +199,42 @@ impl State {
     Ok(self.settle_peer(index, PeerState::Cancelled))
   }
 
+  pub(super) fn route_peer(&mut self, sender: Uuid, id: Uuid, expected_revision: u64) -> ProjectResult<PeerRequest> {
+    let index = self.peer_request_index(sender, id)?;
+    let request = &self.peer_exchange.requests[index];
+    if request.sender != sender || !self.is_active_peer_member(request.recipient) {
+      return Err(ProjectError::Forbidden);
+    }
+    request.check_pending(expected_revision)?;
+    // The route authorizes delivery of this exact request. Its content and
+    // revision are shared with the manual import path.
+    self.peer_exchange.routes.insert(id, expected_revision);
+    Ok(request.clone())
+  }
+
+  pub(super) fn routed_peers(&self, recipient: Uuid, sender: Uuid, task: &str) -> ProjectResult<Vec<PeerRequest>> {
+    self.require_peer_actor(recipient)?;
+    validate_slug(task).map_err(invalid)?;
+    if !self.is_active_peer_member(sender) {
+      return Ok(Vec::new());
+    }
+    Ok(
+      self
+        .peer_exchange
+        .requests
+        .iter()
+        .filter(|request| {
+          request.recipient == recipient
+            && request.sender == sender
+            && request.task == task
+            && request.state == PeerState::Pending
+            && self.peer_exchange.routes.get(&request.id) == Some(&request.revision)
+        })
+        .cloned()
+        .collect(),
+    )
+  }
+
   pub(super) fn peer_request(&self, member: Uuid, id: Uuid) -> ProjectResult<Option<PeerRequest>> {
     self.require_peer_actor(member)?;
     Ok(
@@ -258,6 +298,7 @@ impl State {
 
   fn settle_peer(&mut self, index: usize, state: PeerState) -> PeerRequest {
     let request = &mut self.peer_exchange.requests[index];
+    self.peer_exchange.routes.remove(&request.id);
     request.state = state;
     request.revision += 1;
     let request = request.clone();
@@ -313,7 +354,7 @@ fn conflict(message: &str) -> ProjectError {
 
 #[cfg(test)]
 mod tests {
-  use super::super::{Credential, SharedTarget, Store, jobs::Admit};
+  use super::super::{Command, Credential, MAX_PROJECT_BYTES, Reply, STATE_VERSION, SharedTarget, Store, jobs::Admit};
   use super::*;
   use crate::board::Task;
   use anyhow::Result;
@@ -373,6 +414,187 @@ mod tests {
       summary: "Verified the requested claim.".into(),
       shared_job,
     }
+  }
+
+  #[test]
+  fn route_markers_survive_restart_without_changing_the_peer_or_project_revision() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("state.json");
+    let store = Store::new(path.clone());
+    let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    store.init(
+      &owner,
+      "owner",
+      "Shared project brief.".into(),
+      vec![
+        Task::new("design", "recipient", "Verify the design.")?,
+        Task::new("implementation", "recipient", "Verify the implementation.")?,
+      ],
+    )?;
+    let join = |name: &str| {
+      let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
+      let credential = Credential::generate(owner.project_id, invitation.member_id);
+      store
+        .command(
+          Some(&owner),
+          Command::Invite {
+            name: name.to_owned(),
+            invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+          },
+        )
+        .unwrap();
+      store
+        .command(
+          None,
+          Command::Join {
+            invitation,
+            credential: Credential::from_bearer(&credential.bearer()).unwrap(),
+          },
+        )
+        .unwrap();
+      credential
+    };
+    let sender = join("sender");
+    let recipient = join("recipient");
+    let send = |task: &str| {
+      let Reply::PeerRequest(Some(request)) = store
+        .command(
+          Some(&sender),
+          Command::SendPeer {
+            input: PeerRequestInput {
+              task: task.to_owned(),
+              ..input(recipient.member_id)
+            },
+          },
+        )
+        .unwrap()
+      else {
+        unreachable!();
+      };
+      request
+    };
+    let first = send("design");
+    let second = send("design");
+    let manual = send("design");
+    let different_task = send("implementation");
+
+    tokn_session_storage::update_private_json(&path, MAX_PROJECT_BYTES, |state: Option<State>| {
+      let mut state = state.unwrap();
+      state.version = STATE_VERSION - 1;
+      Ok(state)
+    })
+    .map_err(anyhow::Error::msg)?;
+    let before = store.read()?;
+    assert!(serde_json::to_value(&before.peer_exchange)?.get("routes").is_none());
+    let changes = store.subscribe();
+    let route = |actor, id, expected_revision| store.command(Some(actor), Command::RoutePeer { id, expected_revision });
+    let read = |store: &Store, actor: &Credential, source| {
+      store.command(
+        Some(actor),
+        Command::RoutedPeers {
+          sender: source,
+          task: "design".into(),
+        },
+      )
+    };
+    assert!(
+      matches!(read(&store, &recipient, sender.member_id).unwrap(), Reply::RoutedPeers(items) if items.is_empty())
+    );
+    assert!(matches!(route(&sender, first.id, 2), Err(ProjectError::Conflict(_))));
+    assert!(matches!(route(&recipient, first.id, 1), Err(ProjectError::Forbidden)));
+    assert!(matches!(route(&owner, first.id, 1), Err(ProjectError::Invalid(_))));
+    for request in [&second, &different_task, &first, &first] {
+      assert!(matches!(
+        route(&sender, request.id, request.revision).unwrap(),
+        Reply::PeerRequest(Some(current)) if current == *request
+      ));
+    }
+    assert!(!changes.has_changed()?);
+
+    let restarted = Store::new(path);
+    let after = restarted.read()?;
+    assert_eq!(after.version, STATE_VERSION);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.board_revision(), before.board_revision());
+    assert_eq!(
+      after.peer_inbox(recipient.member_id).unwrap(),
+      before.peer_inbox(recipient.member_id).unwrap()
+    );
+    assert!(matches!(
+      read(&restarted, &recipient, sender.member_id).unwrap(),
+      Reply::RoutedPeers(items) if items == vec![first.clone(), second.clone()]
+    ));
+    for (actor, source) in [
+      (&sender, sender.member_id),
+      (&owner, sender.member_id),
+      (&recipient, owner.member_id),
+    ] {
+      assert!(matches!(read(&restarted, actor, source).unwrap(), Reply::RoutedPeers(items) if items.is_empty()));
+    }
+
+    restarted
+      .command(
+        Some(&recipient),
+        Command::AnswerPeer {
+          id: first.id,
+          expected_revision: first.revision,
+          input: answer(None),
+        },
+      )
+      .unwrap();
+    restarted
+      .command(
+        Some(&sender),
+        Command::CancelPeer {
+          id: second.id,
+          expected_revision: second.revision,
+        },
+      )
+      .unwrap();
+    let state = restarted.read()?;
+    assert_eq!(state.peer_exchange.routes.len(), 1);
+    assert!(state.peer_exchange.routes.contains_key(&different_task.id));
+    assert_eq!(
+      state.peer_request(recipient.member_id, manual.id).unwrap(),
+      Some(manual)
+    );
+    assert!(
+      matches!(read(&restarted, &recipient, sender.member_id).unwrap(), Reply::RoutedPeers(items) if items.is_empty())
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn peer_routes_require_both_members_to_remain_active() -> Result<()> {
+    let Team {
+      mut state,
+      sender,
+      recipient,
+      ..
+    } = team()?;
+    let request = state.request_peer(sender, input(recipient)).unwrap();
+    state.route_peer(sender, request.id, request.revision).unwrap();
+    state.revoke("sender").unwrap();
+    assert!(state.routed_peers(recipient, sender, "design").unwrap().is_empty());
+    assert_eq!(state.peer_request(recipient, request.id).unwrap(), Some(request));
+
+    let Team {
+      mut state,
+      sender,
+      recipient,
+      ..
+    } = team()?;
+    let request = state.request_peer(sender, input(recipient)).unwrap();
+    state.revoke("recipient").unwrap();
+    assert!(matches!(
+      state.route_peer(sender, request.id, request.revision),
+      Err(ProjectError::Forbidden)
+    ));
+    assert!(matches!(
+      state.routed_peers(recipient, sender, "design"),
+      Err(ProjectError::Unauthorized)
+    ));
+    Ok(())
   }
 
   fn admit(state: &mut State, owner: Uuid, task: &str) -> Uuid {
