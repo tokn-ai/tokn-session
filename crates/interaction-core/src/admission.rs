@@ -163,6 +163,24 @@ impl InputBroker {
     target: &str,
     request: &SubmitSessionInputRequest,
   ) -> Option<SubmitSessionInputResponse> {
+    self.retained_receipt(target, request, false)
+  }
+
+  /// Read only the receipt for an exact admitted control.
+  pub fn retained_control_receipt(
+    &self,
+    target: &str,
+    request: &SubmitSessionInputRequest,
+  ) -> Option<SubmitSessionInputResponse> {
+    self.retained_receipt(target, request, true)
+  }
+
+  fn retained_receipt(
+    &self,
+    target: &str,
+    request: &SubmitSessionInputRequest,
+    control: bool,
+  ) -> Option<SubmitSessionInputResponse> {
     self
       .0
       .lock()
@@ -171,7 +189,7 @@ impl InputBroker {
       .lookup(
         &request.request_id,
         &target.to_owned(),
-        &request_fingerprint(request, false),
+        &request_fingerprint(request, control),
       )
       .ok()
       .flatten()

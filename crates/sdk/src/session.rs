@@ -1,20 +1,32 @@
 use super::*;
 use serde::Deserialize;
 use tokn_interaction_core::{
-  admission::SubmitSessionInputRequest, managed_sessions::ManagedSessionRequest, validate_mcp_servers,
+  ModelIdentity,
+  admission::SubmitSessionInputRequest,
+  managed_sessions::{ListSessionModelsRequest, ManagedSessionRequest, SessionModelStatusRequest},
+  validate_mcp_servers,
 };
 use tokn_session_daemon::{DaemonEvent, DaemonEvents};
 use tokn_viewer_core::{
+  images::ImageTarget,
   model::SessionInputStatusRequest,
   session_supervisor::{CancelSessionTurnRequest, SessionControlRequest},
-  workspace::{CreateProjectSessionRequest, CreateSessionWithMcpRequest, SessionCreationError},
+  workspace::{
+    CreateProjectSessionRequest, CreateSessionWithMcpRequest, ListSessionCreationModelsRequest, SessionCreationError,
+    SessionCreationModelSelection, SessionCreationModels,
+  },
 };
 
-pub use tokn_interaction_core::managed_sessions::MessageModelSelection;
+pub use tokn_interaction_core::{
+  ModelChoice,
+  managed_sessions::{
+    ListSessionModelsResponse as SessionModels, MessageModelSelection, ModelInputMode, SessionModelStatus,
+  },
+};
 pub use tokn_viewer_core::{
   background::BackgroundAssistantMessage as AssistantMessagePreview,
   live_output::{SessionLiveOutput, SessionLiveOutputKind, SessionLiveOutputPart},
-  model::{SessionInputStatus, ViewerProvider as HistoryProvider},
+  model::SessionInputStatus,
   session_supervisor::{SessionControlStatus, SessionTransport},
 };
 
@@ -34,9 +46,56 @@ struct Launch {
   project_id: String,
   provider: Provider,
   prompt: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  model: Option<SessionCreationModelSelection>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  image_ids: Vec<String>,
   runtime_profile_id: Option<String>,
   runtime_revision: Option<u64>,
   runtime_plan_id: String,
+}
+
+/// Model choices observed for one project's prepared runtime selection.
+#[derive(Clone, Debug)]
+pub struct LaunchModels {
+  scope: ListSessionCreationModelsRequest,
+  catalog: SessionCreationModels,
+}
+
+impl LaunchModels {
+  fn from_response(scope: ListSessionCreationModelsRequest, catalog: SessionCreationModels) -> Result<Self, Error> {
+    if catalog.runtime_plan_id != scope.runtime_plan_id
+      || catalog.runtime_profile_id.is_some() != catalog.runtime_revision.is_some()
+      || scope.runtime_profile_id.is_some()
+        && (catalog.runtime_profile_id != scope.runtime_profile_id
+          || catalog.runtime_revision != scope.runtime_revision)
+    {
+      return Err(Error::InvalidResponse(
+        "The daemon returned models for a different launch runtime.".into(),
+      ));
+    }
+    if catalog
+      .catalog_revision
+      .as_deref()
+      .map_or(!catalog.models.is_empty(), |revision| {
+        revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+      })
+    {
+      return Err(Error::InvalidResponse(
+        "The daemon returned an invalid model catalog revision.".into(),
+      ));
+    }
+    Ok(Self { scope, catalog })
+  }
+
+  pub fn models(&self) -> &[ModelChoice] {
+    &self.catalog.models
+  }
+
+  /// The daemon's explanation when this runtime cannot list model choices.
+  pub fn reason(&self) -> Option<&str> {
+    self.catalog.reason.as_deref()
+  }
 }
 
 impl CreateSession {
@@ -46,6 +105,64 @@ impl CreateSession {
 
   pub fn project_id(&self) -> &str {
     &self.request.project_id
+  }
+
+  /// Select a model advertised for this launch's project and runtime. The
+  /// daemon revalidates the catalog before starting a new session.
+  pub fn with_model(mut self, catalog: &LaunchModels, choice: &ModelChoice) -> Result<Self, Error> {
+    if catalog.scope != self.creation_model_scope() {
+      return Err(Error::InvalidRequest(
+        "Choose a model from this launch's runtime catalog.".into(),
+      ));
+    }
+    let model = &choice.model;
+    if !catalog.models().iter().any(|advertised| {
+      advertised.model.model_provider == model.model_provider && advertised.model.model_id == model.model_id
+    }) {
+      return Err(Error::InvalidRequest(
+        "The model was not offered by this launch's runtime catalog.".into(),
+      ));
+    }
+    let catalog_revision = catalog
+      .catalog
+      .catalog_revision
+      .clone()
+      .ok_or_else(|| Error::InvalidResponse("The daemon omitted verification for the chosen model.".into()))?;
+    self.request.model = Some(SessionCreationModelSelection {
+      model_provider: model.model_provider.clone(),
+      model_id: model.model_id.clone(),
+      catalog_revision,
+      runtime_profile_id: catalog.catalog.runtime_profile_id.clone(),
+      runtime_revision: catalog.catalog.runtime_revision,
+      runtime_plan_id: catalog.catalog.runtime_plan_id.clone(),
+    });
+    Ok(self)
+  }
+
+  /// The requested first-prompt model identity, when the app selected one.
+  pub fn selected_model(&self) -> Option<ModelIdentity> {
+    self.request.model.as_ref().map(|model| ModelIdentity {
+      model_provider: model.model_provider.clone(),
+      model_id: model.model_id.clone(),
+      display_name: None,
+    })
+  }
+
+  /// Clear the draft model selection and use the runtime default.
+  pub fn with_runtime_default_model(mut self) -> Self {
+    self.request.model = None;
+    self
+  }
+
+  /// Attach staged images from the same project before submitting the launch.
+  pub fn with_images(mut self, images: &[StagedImage]) -> Result<Self, Error> {
+    self.request.image_ids = crate::images::image_ids(
+      &ImageTarget::Project {
+        project_id: self.project_id().into(),
+      },
+      images,
+    )?;
+    Ok(self)
   }
 
   /// Supply app-owned MCP servers before the first prompt of a Grok session.
@@ -67,8 +184,18 @@ impl CreateSession {
       runtime_profile_id: self.request.runtime_profile_id.clone(),
       runtime_revision: self.request.runtime_revision,
       runtime_plan_id: Some(self.request.runtime_plan_id.clone()),
-      model: None,
-      image_ids: Vec::new(),
+      model: self.request.model.clone(),
+      image_ids: self.request.image_ids.clone(),
+    }
+  }
+
+  fn creation_model_scope(&self) -> ListSessionCreationModelsRequest {
+    ListSessionCreationModelsRequest {
+      project_id: self.project_id().into(),
+      provider: self.provider(),
+      runtime_profile_id: self.request.runtime_profile_id.clone(),
+      runtime_revision: self.request.runtime_revision,
+      runtime_plan_id: Some(self.request.runtime_plan_id.clone()),
     }
   }
 
@@ -118,6 +245,14 @@ impl Client {
   ) -> Result<CreateSession, Error> {
     let options = self.launch_options(project).await?;
     prepare(&options, provider, profile_id, request_id, prompt.into())
+  }
+
+  /// Discover choices for a prepared launch. The daemon may start or consult
+  /// its configured runtime for this catalog. It sends no session prompt.
+  pub async fn creation_models(&self, launch: &CreateSession) -> Result<LaunchModels, Error> {
+    let scope = launch.creation_model_scope();
+    let catalog = self.request("list_session_creation_models", &scope).await?;
+    LaunchModels::from_response(scope, catalog)
   }
 
   /// Admit the prepared request. Native creation and first-input delivery can
@@ -231,6 +366,8 @@ fn prepare(
       project_id: options.project_id.clone(),
       provider,
       prompt,
+      model: None,
+      image_ids: Vec::new(),
       runtime_plan_id,
       runtime_profile_id: profile,
       runtime_revision: revision,
@@ -426,6 +563,34 @@ impl Session {
       )
       .await?;
     checked_control(&session_key, control)
+  }
+
+  /// Inspect the current model reported by the session's existing runtime.
+  /// A session without a connected runtime may report unavailable status.
+  pub async fn model_status(&self) -> Result<SessionModelStatus, Error> {
+    self
+      .client
+      .request(
+        "get_session_model_status",
+        SessionModelStatusRequest {
+          session_key: self.session_key().await?,
+        },
+      )
+      .await
+  }
+
+  /// Inspect the model catalog and capabilities exposed by the connected
+  /// runtime. This read never starts an agent or resumes the session.
+  pub async fn models(&self) -> Result<SessionModels, Error> {
+    self
+      .client
+      .request(
+        "list_session_models",
+        ListSessionModelsRequest {
+          session_key: self.session_key().await?,
+        },
+      )
+      .await
   }
 
   pub async fn send(&self, message: &Message) -> Result<InputReceipt, Error> {
@@ -654,6 +819,8 @@ mod tests {
     .unwrap();
     let saved = serde_json::to_value(explicit.with_initial_mcp_servers(Vec::new()).unwrap()).unwrap();
     assert!(saved.get("initial_mcp_servers").is_none());
+    assert!(saved.get("model").is_none());
+    assert!(saved.get("image_ids").is_none());
     let replay = serde_json::from_value::<CreateSession>(saved).unwrap().wire_request();
     assert_eq!(replay.request_id, request_id.to_string());
     assert_eq!(replay.project_id, "project");
@@ -661,6 +828,135 @@ mod tests {
     assert_eq!(replay.runtime_profile_id.as_deref(), Some("explicit"));
     assert_eq!(replay.runtime_revision, Some(7));
     assert_eq!(replay.runtime_plan_id.as_deref(), Some("pinned-profile"));
+  }
+
+  fn creation_catalog(plan: &str, profile: &str, revision: u64) -> SessionCreationModels {
+    serde_json::from_value(json!({
+      "models": [
+        {"model": {"model_provider":"first", "model_id":"example-model", "display_name":"Example one"}, "supports_images": false},
+        {"model": {"model_provider":"second", "model_id":"example-model", "display_name":"Example two"}, "supports_images": true}
+      ],
+      "catalog_revision": "a".repeat(64),
+      "runtime_profile_id": profile,
+      "runtime_revision": revision,
+      "runtime_plan_id": plan,
+    })).unwrap()
+  }
+
+  #[test]
+  fn automatic_launch_preserves_the_exact_selected_model_and_resolved_runtime_proof() {
+    let request_id = Uuid::new_v4();
+    let launch = prepare(&launch_options(), Provider::OpenCode, None, request_id, "prompt".into()).unwrap();
+    let catalog = LaunchModels::from_response(
+      launch.creation_model_scope(),
+      creation_catalog("automatic-pin", "resolved-runtime", 12),
+    )
+    .unwrap();
+    let selected = launch.with_model(&catalog, &catalog.models()[1]).unwrap();
+    let bytes = serde_json::to_vec(&selected).unwrap();
+    let loaded: CreateSession = serde_json::from_slice(&bytes).unwrap();
+    let recovery = loaded.prepared_request().creation;
+    let creation = selected.wire_request();
+    assert_eq!(
+      serde_json::to_value(&recovery).unwrap(),
+      serde_json::to_value(&creation).unwrap()
+    );
+    assert_eq!(recovery.request_id, request_id.to_string());
+    assert_eq!(recovery.runtime_plan_id.as_deref(), Some("automatic-pin"));
+    assert!(recovery.runtime_profile_id.is_none());
+    assert!(recovery.runtime_revision.is_none());
+    let proof = recovery.model.unwrap();
+    assert_eq!(proof.model_provider.as_deref(), Some("second"));
+    assert_eq!(proof.model_id, "example-model");
+    assert_eq!(proof.catalog_revision, "a".repeat(64));
+    assert_eq!(proof.runtime_profile_id.as_deref(), Some("resolved-runtime"));
+    assert_eq!(proof.runtime_revision, Some(12));
+    assert_eq!(proof.runtime_plan_id.as_deref(), Some("automatic-pin"));
+    assert_eq!(
+      loaded.selected_model().unwrap().model_provider.as_deref(),
+      Some("second")
+    );
+    assert!(loaded.with_runtime_default_model().wire_request().model.is_none());
+  }
+
+  #[test]
+  fn launch_models_require_the_matching_project_runtime_and_catalog_choice() {
+    let options = launch_options();
+    let explicit = prepare(
+      &options,
+      Provider::OpenCode,
+      Some("explicit"),
+      Uuid::new_v4(),
+      "prompt".into(),
+    )
+    .unwrap();
+    let scope = explicit.creation_model_scope();
+    for stale in [
+      creation_catalog("different-plan", "explicit", 7),
+      creation_catalog("pinned-profile", "different-profile", 7),
+      creation_catalog("pinned-profile", "explicit", 8),
+    ] {
+      assert!(matches!(
+        LaunchModels::from_response(scope.clone(), stale),
+        Err(Error::InvalidResponse(_))
+      ));
+    }
+    let catalog =
+      LaunchModels::from_response(scope.clone(), creation_catalog("pinned-profile", "explicit", 7)).unwrap();
+    let model = &catalog.models()[0];
+    let automatic = prepare(&options, Provider::OpenCode, None, Uuid::new_v4(), "prompt".into()).unwrap();
+    assert!(matches!(
+      automatic.with_model(&catalog, model),
+      Err(Error::InvalidRequest(_))
+    ));
+    let mut other = explicit.clone();
+    other.request.project_id = "another-project".into();
+    assert!(matches!(
+      other.with_model(&catalog, model),
+      Err(Error::InvalidRequest(_))
+    ));
+
+    let mut missing = model.clone();
+    missing.model.model_provider = Some("unlisted-provider".into());
+    assert!(matches!(
+      explicit.clone().with_model(&catalog, &missing),
+      Err(Error::InvalidRequest(_))
+    ));
+    assert!(explicit.with_model(&catalog, model).is_ok());
+
+    let mut empty = creation_catalog("pinned-profile", "explicit", 7);
+    empty.catalog_revision = None;
+    assert!(matches!(
+      LaunchModels::from_response(scope.clone(), empty.clone()),
+      Err(Error::InvalidResponse(_))
+    ));
+    empty.models.clear();
+    empty.reason = Some("Use the runtime default.".into());
+    let catalog = LaunchModels::from_response(scope, empty).unwrap();
+    assert!(catalog.models().is_empty());
+    assert_eq!(catalog.reason(), Some("Use the runtime default."));
+  }
+
+  #[test]
+  fn pi_selection_uses_a_catalog_without_a_shared_runtime_profile() {
+    let options: LaunchOptions = serde_json::from_value(json!({
+      "project_id":"project",
+      "providers":[{"provider":"pi", "available":true, "supports_images":true, "runtime_plan_id":"worker-plan", "runtimes":[]}]
+    })).unwrap();
+    let launch = prepare(&options, Provider::Pi, None, Uuid::new_v4(), "prompt".into()).unwrap();
+    let mut response = creation_catalog("worker-plan", "unused", 0);
+    response.runtime_profile_id = None;
+    response.runtime_revision = None;
+    let catalog = LaunchModels::from_response(launch.creation_model_scope(), response).unwrap();
+    let proof = launch
+      .with_model(&catalog, &catalog.models()[0])
+      .unwrap()
+      .wire_request()
+      .model
+      .unwrap();
+    assert!(proof.runtime_profile_id.is_none());
+    assert!(proof.runtime_revision.is_none());
+    assert_eq!(proof.runtime_plan_id.as_deref(), Some("worker-plan"));
   }
 
   #[test]

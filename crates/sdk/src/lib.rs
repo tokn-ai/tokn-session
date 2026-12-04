@@ -4,6 +4,8 @@
 //! managed session, send input, and answer the interactions it offers.
 
 pub mod grok;
+mod history;
+mod images;
 mod interactions;
 mod mcp;
 pub mod opencode;
@@ -18,6 +20,8 @@ use serde_json::{Value, json};
 use tokn_session_daemon::{DaemonClient, SDK_PROTOCOL_VERSION};
 use tokn_viewer_core::workspace::{RegisterProjectRequest, SessionCreationOptionsRequest};
 
+pub use history::*;
+pub use images::{ImageUpload, StagedImage};
 pub use interactions::*;
 pub use mcp::*;
 pub use runtime::*;

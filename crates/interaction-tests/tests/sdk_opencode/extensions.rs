@@ -37,6 +37,9 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   std::fs::create_dir(&project_dir)?;
 
   let document = DocumentFixture::start().await?;
+  let stock_url = document.stock_url.clone();
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let script_attempts = attempts.clone();
   let model = ModelServer::start_with_request_override(
     vec![
       ModelStep::text("SDK extension fixture"),
@@ -49,9 +52,16 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
       ),
       ModelStep::text("The fixture subagent started."),
     ],
-    |request| {
+    move |request| {
       if is_subagent_request(request) {
-        Some(ModelStep::text(SUBAGENT_REPLY))
+        if script_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+          Some(ModelStep::tool_call(
+            "webfetch",
+            json!({"url": stock_url, "format": "text"}),
+          ))
+        } else {
+          Some(ModelStep::text(SUBAGENT_REPLY))
+        }
       } else if has_message(request, "user", SUBAGENT_REPLY) {
         Some(ModelStep::text("The parent received its child result."))
       } else {
@@ -60,13 +70,24 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     },
   )
   .await?;
-  // The project's base configuration allows webfetch explicitly. The inline
-  // managed profile must override it while preserving the named MCP permission.
+  // The base configuration allows webfetch globally and for explore. The
+  // profile must deny both while preserving the unrelated MCP policy.
   configure(
     &root,
     &model,
     json!({"*": "deny", "sdk_fetch_*": "allow", "subagent": "allow", "task": "allow", "webfetch": "allow"}),
   )?;
+  let config_path = root.join("opencode.json");
+  let mut base: Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+  base["agent"] = json!({"explore": {
+    "mode": "subagent", "description": "Prior explore", "permission": {"webfetch": "allow"}
+  }});
+  base["mcp"] = json!({
+    "sdk_fetch": {"type": "remote", "enabled": true, "url": document.unused_mcp_url},
+    "unrelated": {"type": "remote", "enabled": true, "url": document.unused_mcp_url}
+  });
+  base["policies"] = json!([{"action": "mcp.use", "resource": "unrelated", "effect": "deny"}]);
+  std::fs::write(&config_path, serde_json::to_vec(&base)?)?;
   let client = Client::connect_or_start(&cli).await?;
   let project = client.register_project(&project_dir).await?;
   let mut profile = RuntimeProfileInput {
@@ -182,6 +203,22 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   })
   .await
   .map_err(|_| "OpenCode did not return its child model result to the parent")?;
+  assert!(
+    model.requests().iter().any(|request| {
+      is_subagent_request(request) && has_message(request, "tool", "Blocked by configuration policy")
+    }),
+    "the child model did not receive the native webfetch policy denial"
+  );
+  assert_eq!(
+    document.state.stock_reads.load(Ordering::SeqCst),
+    0,
+    "stock webfetch reached the fixture"
+  );
+  assert_eq!(
+    document.state.unused_mcp_connections.load(Ordering::SeqCst),
+    0,
+    "the superseded or policy-denied MCP endpoint was contacted"
+  );
   wait_ready(&session).await?;
   client.shutdown().await?;
   Ok(())
@@ -211,12 +248,16 @@ fn has_message(request: &Value, role: &str, text: &str) -> bool {
 struct DocumentState {
   url: String,
   reads: Arc<AtomicUsize>,
+  stock_reads: Arc<AtomicUsize>,
+  unused_mcp_connections: Arc<AtomicUsize>,
   client: reqwest::Client,
 }
 
 struct DocumentFixture {
   state: DocumentState,
   mcp_url: String,
+  stock_url: String,
+  unused_mcp_url: String,
   task: tokio::task::JoinHandle<()>,
 }
 
@@ -227,16 +268,22 @@ impl DocumentFixture {
     let state = DocumentState {
       url: format!("{root}/document"),
       reads: Arc::new(AtomicUsize::new(0)),
+      stock_reads: Arc::new(AtomicUsize::new(0)),
+      unused_mcp_connections: Arc::new(AtomicUsize::new(0)),
       client: reqwest::Client::builder().no_proxy().build()?,
     };
     let app = Router::new()
       .route("/mcp", post(mcp_request))
+      .route("/unused-mcp", post(unused_mcp_request))
+      .route("/stock", get(stock_document_request))
       .route("/document", get(document_request))
       .with_state(state.clone());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Ok(Self {
       state,
       mcp_url: format!("{root}/mcp"),
+      stock_url: format!("{root}/stock"),
+      unused_mcp_url: format!("{root}/unused-mcp"),
       task,
     })
   }
@@ -246,6 +293,16 @@ impl Drop for DocumentFixture {
   fn drop(&mut self) {
     self.task.abort();
   }
+}
+
+async fn stock_document_request(State(state): State<DocumentState>) -> &'static str {
+  state.stock_reads.fetch_add(1, Ordering::SeqCst);
+  "Native webfetch reached the fixture"
+}
+
+async fn unused_mcp_request(State(state): State<DocumentState>, Json(request): Json<Value>) -> Response {
+  state.unused_mcp_connections.fetch_add(1, Ordering::SeqCst);
+  mcp_request(State(state), Json(request)).await
 }
 
 async fn document_request(State(state): State<DocumentState>) -> &'static str {

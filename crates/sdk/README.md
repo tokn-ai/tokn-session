@@ -1,8 +1,7 @@
 # Tokn Session SDK
 
-Use `tokn-session-sdk` for daemon lifecycle, managed sessions, native input, and
-interactions. Use `tokn-session-client::AgentClient` for direct history discovery
-and normalized history reads.
+Use `tokn-session-sdk` for daemon lifecycle, session discovery and history,
+managed sessions, native input, and interactions.
 
 The SDK and the installed `tokn-session` executable must support the same SDK
 protocol. Call `Client::connect()` to discover a daemon without starting it.
@@ -17,6 +16,20 @@ Use `runtime_profiles` to read the configuration revision and
 `runtime_inventory` shows the live instances and their capabilities.
 `start_runtime` uses the chosen profile revision. Pass an observed runtime to
 `close_runtime` to stop precisely that instance or detach its connection.
+
+## Browse and reopen sessions
+
+Call `client.projects()` to discover launch folders and `client.list_sessions()`
+to browse the daemon's indexed sessions. Keep the same `SessionQuery` while
+following `next_cursor`. `pending_providers` identifies catalogs still being
+built, and `source_errors` reports indexing failures. Open a returned
+`session_key` with `client.session_by_key()`. This works for indexed sessions
+created outside the SDK as well.
+
+Use `session.history(None, limit)` to read the newest rows in chronological
+order, then pass `older_cursor` for earlier pages. `session.history_event()`
+loads the normalized payload behind a row. `session.children()` lists indexed
+direct child sessions. History reads are available without starting an agent.
 
 ## Create and reconnect
 
@@ -49,6 +62,20 @@ may have started, recover by its original UUID first.
 receipt without resending it. Pass a previously verified session key when
 one is available.
 
+Call `client.creation_models(&launch)` to present the available first-prompt
+models for the prepared project and runtime. Pass the catalog and the selected
+choice to `launch.with_model(&catalog, choice)` before saving and submitting
+the launch. The daemon rechecks the catalog during admission. If a catalog
+has no choices, `reason()` explains the provider's fallback when available.
+Call `with_runtime_default_model` to clear a draft's explicit selection.
+
+After launch, call `session.model_status()` to read the runtime's current
+model and `session.models()` to read its available models and capabilities.
+Both reads use an existing runtime connection without starting an agent or
+resuming a session. An unbound RPC session returns unavailable status and
+an empty catalog. OpenCode reports its current model and model catalog.
+Ordinary follow-up prompts use the session's selected model.
+
 Use `client.events()` to follow managed snapshots and runtime changes. Take
 a fresh baseline after reconnecting. `Event::SessionNotification` carries the
 opaque session key and latest indexed message preview. Use
@@ -62,6 +89,21 @@ receipt confirms admission. The current session state reports turn completion.
 `cancel_turn` requests cancellation through a verified native session key.
 `stop` uses the managed session identity and can cancel a pending creation.
 
+## Image attachments
+
+Use a separate upload UUID for each image. For the first prompt, stage the
+bytes with `client.project_image_upload(&project, upload_id)?` and pass the
+returned image to `launch.with_images(&images)?`. For a follow-up prompt,
+stage with `session.image_upload(upload_id).await?` and use
+`session.attach_images(message, &images).await?` before sending. In either case,
+call `upload.stage(&bytes, "image/png", Some("diagram.png")).await?` to stage
+the actual encoded raster. The daemon validates the bytes and destination.
+
+Retry an interrupted upload on the same daemon using the same destination,
+UUID, bytes, MIME type, and name. Preserve the resulting prepared launch or
+message and its original request ID to inspect the prompt receipt after an
+interruption. Unused uploads expire or can be discarded with `upload.release()`.
+
 ## Human interactions
 
 Call `Session::pending_interactions` and present each `PendingRequest` to the
@@ -72,10 +114,12 @@ Managed dialogs update through `Event::ManagedSessionChanged`.
 allowed permission decisions. `PendingRequest::ManagedDialog` carries the
 provider's dialog kind and available controls. Call `Session::respond` with an
 explicit `InteractionResponse`, the interaction selected by the operator, and
-a new request UUID. Keep the UUID and the exact native request when resuming an
-uncertain native reply. The SDK sends its original session, instance and request
-identity so a provider can decline responses for a retired interaction.
-For a managed dialog, inspect the latest snapshot before replying again.
+a new request UUID. Keep the UUID, observed interaction, and exact answer.
+Use `Session::interaction_receipt` to check admission of that native reply
+without dispatching an answer. An unknown result means the daemon has no
+retained evidence for that exact reply. The original session, runtime instance,
+and interaction identity constrain any explicit retry. For a managed dialog,
+inspect the latest snapshot before replying again.
 
 Ordinary Codex app-server questions and approvals appear through
 `pending_interactions` when the session is bound. Present the offered decisions
@@ -149,8 +193,9 @@ preview alongside its own editing and conflict handling.
 Supply MCP servers to add tools or override a named server, and supply named
 subagent definitions to add or override a subagent. To use an application
 fetch tool, set `deny_native_web_fetch` and supply the replacement server.
-The model sees the MCP tool under its own name, and OpenCode applies its
-configured permission rules and administrator policy.
+The model sees the MCP tool under its own name. An agent-specific permission
+may still advertise stock `webfetch`. OpenCode applies the execution denial
+according to its policy precedence, including administrator policy.
 
 Call `extensions.apply_to(&mut profile)` before saving the profile. The SDK
 preserves other supplied environment overrides. Use `to_inline_config` when

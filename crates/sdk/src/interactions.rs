@@ -30,16 +30,16 @@ pub enum PendingRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum InteractionTarget {
-  Native {
-    session_key: String,
-    runtime_id: String,
-    instance_id: String,
-    interaction_id: String,
-  },
-  ManagedDialog {
-    creation_id: Uuid,
-    dialog_id: String,
-  },
+  Native(NativeTarget),
+  ManagedDialog { creation_id: Uuid, dialog_id: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct NativeTarget {
+  session_key: String,
+  runtime_id: String,
+  instance_id: String,
+  interaction_id: String,
 }
 
 #[derive(Debug)]
@@ -95,31 +95,9 @@ impl Session {
     response: InteractionResponse,
   ) -> Result<ResponseReceipt, Error> {
     match &pending.target {
-      InteractionTarget::Native {
-        session_key,
-        runtime_id,
-        instance_id,
-        interaction_id,
-      } => {
-        if self.session_key().await?.as_str() != session_key {
-          return Err(Error::InvalidRequest(
-            "This interaction belongs to a different session.".into(),
-          ));
-        }
-        let receipt = self
-          .client
-          .request(
-            "respond_sdk_session_interaction",
-            RespondSessionInteractionRequest {
-              session_key: session_key.clone(),
-              request_id: request_id.to_string(),
-              runtime_id: runtime_id.clone(),
-              instance_id: instance_id.clone(),
-              interaction_id: interaction_id.clone(),
-              response,
-            },
-          )
-          .await?;
+      InteractionTarget::Native(target) => {
+        let request = self.native_response_request(target, request_id, response).await?;
+        let receipt = self.client.request("respond_sdk_session_interaction", request).await?;
         Ok(ResponseReceipt::Native(checked_input(request_id, receipt)?))
       }
       InteractionTarget::ManagedDialog { creation_id, dialog_id } => {
@@ -159,6 +137,51 @@ impl Session {
         Ok(ResponseReceipt::ManagedDialog(snapshot))
       }
     }
+  }
+
+  /// Read the exact retained native reply receipt without submitting an answer.
+  /// Keep the original pending interaction, UUID and response for this lookup.
+  /// An unknown receipt can mean that admission evidence is unavailable.
+  pub async fn interaction_receipt(
+    &self,
+    pending: &PendingInteraction,
+    request_id: Uuid,
+    response: &InteractionResponse,
+  ) -> Result<InputReceipt, Error> {
+    let InteractionTarget::Native(target) = &pending.target else {
+      return Err(Error::InvalidRequest(
+        "Read the managed session snapshot for dialog state.".into(),
+      ));
+    };
+    let request = self
+      .native_response_request(target, request_id, response.clone())
+      .await?;
+    let receipt = self
+      .client
+      .request("get_sdk_session_interaction_receipt", request)
+      .await?;
+    checked_input(request_id, receipt)
+  }
+
+  async fn native_response_request(
+    &self,
+    target: &NativeTarget,
+    request_id: Uuid,
+    response: InteractionResponse,
+  ) -> Result<RespondSessionInteractionRequest, Error> {
+    if self.session_key().await? != target.session_key {
+      return Err(Error::InvalidRequest(
+        "This interaction belongs to a different session.".into(),
+      ));
+    }
+    Ok(RespondSessionInteractionRequest {
+      session_key: target.session_key.clone(),
+      request_id: request_id.to_string(),
+      runtime_id: target.runtime_id.clone(),
+      instance_id: target.instance_id.clone(),
+      interaction_id: target.interaction_id.clone(),
+      response,
+    })
   }
 
   /// Inspect a provider's recorded question by its normalized history ID.
@@ -218,12 +241,12 @@ fn native_interactions(session_key: &str, response: SessionInteractions) -> Resu
       .interactions
       .into_iter()
       .map(|native| PendingInteraction {
-        target: InteractionTarget::Native {
+        target: InteractionTarget::Native(NativeTarget {
           session_key: session_key.into(),
           runtime_id: runtime_id.clone(),
           instance_id: instance_id.clone(),
           interaction_id: native.interaction_id.clone(),
-        },
+        }),
         request: PendingRequest::Native(native),
       })
       .collect(),
@@ -258,7 +281,7 @@ mod tests {
     let pending = serde_json::from_value::<PendingInteraction>(stored).unwrap();
     assert!(matches!(
       pending.target,
-      InteractionTarget::Native { session_key, runtime_id, instance_id, interaction_id }
+      InteractionTarget::Native(NativeTarget { session_key, runtime_id, instance_id, interaction_id })
       if session_key == "session" && runtime_id == "runtime" && instance_id == "instance" && interaction_id == "ask"
     ));
   }

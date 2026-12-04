@@ -227,9 +227,12 @@ host, reaps managed agents and detaches external connections.
 `tokn-session-sdk` exposes the private daemon's versioned contract to Rust
 clients. It covers runtime profiles and lifecycle, prepared launches and
 durable session IDs, typed input receipts, events, and explicit replies to
-native questions and permissions. Pair the SDK with a daemon that speaks
-the same version. Recovery checks the original launch fingerprint, and the
-private stream signals changes to a bound session's pending requests. RPC
+native questions and permissions. It also lists launch folders and indexed
+sessions, reads history through opaque session keys, selects a first-prompt
+model, reads live model catalogs, and stages native image input against a
+project or bound session. SDK protocol 3 adds read-only receipts for exact native
+answers. Recovery checks the original launch fingerprint, and the private
+stream signals changes to a bound session's pending requests. RPC
 sessions can attach to the exact recorded session without sending a prompt.
 Grok uses a session's saved MCP configuration before its first prompt and when
 a new instance attaches. Live replacement applies to the current instance.

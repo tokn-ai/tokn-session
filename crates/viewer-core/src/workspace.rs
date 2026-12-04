@@ -50,7 +50,7 @@ impl SessionCreationModelSelection {
   }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ListSessionCreationModelsRequest {
   pub project_id: String,
   pub provider: tokn_interaction_core::Provider,
@@ -59,7 +59,7 @@ pub struct ListSessionCreationModelsRequest {
   pub runtime_plan_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionCreationModels {
   pub models: Vec<tokn_interaction_core::ModelChoice>,
   pub catalog_revision: Option<String>,
@@ -146,7 +146,7 @@ pub struct RegisteredProject {
   pub unavailable_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProjectWorkspaceSnapshot {
   pub available: bool,
   pub unavailable_reason: Option<String>,

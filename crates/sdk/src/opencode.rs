@@ -13,8 +13,8 @@ const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
 pub struct Extensions {
   pub mcp_servers: Vec<McpServer>,
   pub subagents: BTreeMap<String, SubagentDefinition>,
-  /// Add a deny rule for the native `webfetch` tool. An application can
-  /// provide a separately named alternative from one of its MCP servers.
+  /// Deny the native `webfetch` tool through OpenCode permission and policy rules.
+  /// Provide a separately named alternative through an MCP server.
   pub deny_native_web_fetch: bool,
 }
 
@@ -63,6 +63,12 @@ impl Extensions {
     let mut config = Map::new();
     if self.deny_native_web_fetch {
       config.insert("permission".into(), json!({"webfetch": "deny"}));
+      // Per-agent permissions can supersede global visibility rules. This
+      // policy also prevents execution when such an agent advertises webfetch.
+      config.insert(
+        "policies".into(),
+        json!([{"action": "tool.use", "resource": "webfetch:*", "effect": "deny"}]),
+      );
     }
     if !self.mcp_servers.is_empty() {
       let servers = self
@@ -161,5 +167,9 @@ mod tests {
     assert_eq!(document["agent"]["explore"]["mode"], "subagent");
     assert_eq!(document["agent"]["explore"]["prompt"], "Use the documents collection.");
     assert_eq!(document["permission"]["webfetch"], "deny");
+    assert_eq!(
+      document["policies"],
+      json!([{"action": "tool.use", "resource": "webfetch:*", "effect": "deny"}])
+    );
   }
 }

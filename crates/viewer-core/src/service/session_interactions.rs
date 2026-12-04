@@ -82,6 +82,35 @@ impl ViewerService {
     self.respond_native_interaction(request, true).await
   }
 
+  /// Inspect this exact native response even if its runtime or saved history
+  /// has since disappeared. The private daemon can only return retained receipts.
+  pub fn get_sdk_session_interaction_receipt(
+    &self,
+    request: RespondSessionInteractionRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.check_managed_workspace()?;
+    if valid_response_identity(&request)
+      && let Ok(locator) = decode_session_key(&request.session_key)
+      && native_interaction_provider(locator.provider, true)
+      && let Some(receipt) = self.input_broker.retained_control_receipt(
+        &InputTarget {
+          provider: locator.provider,
+          session_id: locator.session_id,
+          session_file: locator.source_path,
+        },
+        &interaction_control_request(&request, &request.session_key)?,
+      )
+    {
+      return Ok(response_status(receipt));
+    }
+    Ok(SubmitSessionInputResponse {
+      model_result: None,
+      request_id: request.request_id,
+      status: InputDeliveryStatus::Unknown,
+      message: "The daemon has no retained receipt for this exact interaction response".into(),
+    })
+  }
+
   async fn respond_native_interaction(
     &self,
     request: RespondSessionInteractionRequest,
@@ -91,11 +120,7 @@ impl ViewerService {
     let rejected = |message| {
       crate::session_supervisor::input_response(request.request_id.clone(), Err(DeliveryError::not_sent(message)))
     };
-    if !valid_request_id(&request.request_id)
-      || [&request.runtime_id, &request.instance_id, &request.interaction_id]
-        .into_iter()
-        .any(|value| !valid_live_id(value))
-    {
+    if !valid_response_identity(&request) {
       return Ok(rejected("Invalid interaction response identity"));
     }
     let target = match self.control_target(request.session_key.clone()).await {
@@ -110,23 +135,7 @@ impl ViewerService {
       session_id: target.input.session_id.clone(),
       session_file: target.input.session_file.clone(),
     };
-    // The receipt stores only a digest, so large answer batches remain separate
-    // from prompt validation and secrets are absent from its display text.
-    let response = serde_json::to_vec(&(
-      &request.runtime_id,
-      &request.instance_id,
-      &request.interaction_id,
-      &request.response,
-    ))
-    .map_err(|_| "Could not encode the interaction response")?;
-    let message = SubmitSessionInputRequest {
-      delivery: None,
-      session_key: target.session_key.clone(),
-      request_id: request.request_id.clone(),
-      text: format!("session-control:interaction:{:x}", Sha256::digest(response)),
-      image_ids: Vec::new(),
-      model_selection: None,
-    };
+    let message = interaction_control_request(&request, &target.session_key)?;
     if let Some(receipt) = self.input_broker.control_receipt(&broker_target, &message) {
       return Ok(response_status(receipt));
     }
@@ -157,6 +166,36 @@ impl ViewerService {
       .await;
     Ok(response_status(result))
   }
+}
+
+fn valid_response_identity(request: &RespondSessionInteractionRequest) -> bool {
+  valid_request_id(&request.request_id)
+    && [&request.runtime_id, &request.instance_id, &request.interaction_id]
+      .into_iter()
+      .all(|value| valid_live_id(value))
+}
+
+fn interaction_control_request(
+  request: &RespondSessionInteractionRequest,
+  session_key: &str,
+) -> Result<SubmitSessionInputRequest, String> {
+  // The receipt stores only a digest, so large answer batches remain separate
+  // from prompt validation and secrets are absent from its display text.
+  let response = serde_json::to_vec(&(
+    &request.runtime_id,
+    &request.instance_id,
+    &request.interaction_id,
+    &request.response,
+  ))
+  .map_err(|_| "Could not encode the interaction response")?;
+  Ok(SubmitSessionInputRequest {
+    delivery: None,
+    session_key: session_key.into(),
+    request_id: request.request_id.clone(),
+    text: format!("session-control:interaction:{:x}", Sha256::digest(response)),
+    image_ids: Vec::new(),
+    model_selection: None,
+  })
 }
 
 fn native_interaction_provider(provider: ViewerProvider, include_codex: bool) -> bool {
@@ -337,6 +376,94 @@ mod tests {
     assert_eq!(response.status, InputDeliveryStatus::NotSent);
     assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
     service.shutdown_managed_sessions().await;
+  }
+
+  #[tokio::test]
+  async fn retained_native_response_is_read_only_after_acknowledgement_disconnect() {
+    use crate::model::SessionLocator;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let root = tempfile::tempdir().unwrap();
+    let service = ViewerService::native_daemon(&root.path().join("index.sqlite"), None).unwrap();
+    let locator = SessionLocator {
+      version: 1,
+      provider: ViewerProvider::OpenCode,
+      session_id: "fixture-session".into(),
+      source_path: root.path().join("missing-history.db"),
+    };
+    let request = RespondSessionInteractionRequest {
+      session_key: encode_session_key(&locator).unwrap(),
+      request_id: uuid::Uuid::new_v4().to_string(),
+      runtime_id: "fixture-runtime".into(),
+      instance_id: "retired-instance".into(),
+      interaction_id: "permission".into(),
+      response: tokn_interaction_core::InteractionResponse::Permission {
+        decision: PermissionDecision::AllowOnce,
+      },
+    };
+    let lookup = || {
+      service
+        .get_sdk_session_interaction_receipt(request.clone())
+        .unwrap()
+        .status
+    };
+    assert_eq!(lookup(), InputDeliveryStatus::Unknown);
+
+    let broker = service.input_broker.clone();
+    let message = interaction_control_request(&request, &request.session_key).unwrap();
+    let target = InputTarget {
+      provider: locator.provider,
+      session_id: locator.session_id,
+      session_file: locator.source_path,
+    };
+    let delivery_started = Arc::new(Notify::new());
+    let deliver = Arc::new(Notify::new());
+    let caller = tokio::spawn({
+      let delivery_started = delivery_started.clone();
+      let deliver = deliver.clone();
+      async move {
+        broker
+          .submit_control(&target, message, async move {
+            delivery_started.notify_one();
+            deliver.notified().await;
+            Ok(crate::input::Admission::Accepted)
+          })
+          .await
+      }
+    });
+    tokio::time::timeout(Duration::from_secs(2), delivery_started.notified())
+      .await
+      .unwrap();
+    assert_eq!(lookup(), InputDeliveryStatus::Pending);
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    deliver.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+      while lookup() == InputDeliveryStatus::Pending {
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .unwrap();
+    assert_eq!(lookup(), InputDeliveryStatus::Accepted);
+    let wrong_answer = RespondSessionInteractionRequest {
+      response: tokn_interaction_core::InteractionResponse::Permission {
+        decision: PermissionDecision::Deny,
+      },
+      ..request.clone()
+    };
+    let wrong_instance = RespondSessionInteractionRequest {
+      instance_id: "replacement-instance".into(),
+      ..request
+    };
+    for wrong in [wrong_answer, wrong_instance] {
+      assert_eq!(
+        service.get_sdk_session_interaction_receipt(wrong).unwrap().status,
+        InputDeliveryStatus::Unknown
+      );
+    }
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
   }
 
   #[test]

@@ -7056,9 +7056,11 @@ dependencies = [
 name = "tokn-session-sdk"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "tokn-interaction-core",
+ "tokn-session-core",
  "tokn-session-daemon",
  "tokn-viewer-core",
  "uuid",

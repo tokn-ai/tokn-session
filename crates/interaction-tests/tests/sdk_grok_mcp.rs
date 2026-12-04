@@ -12,6 +12,13 @@ const ORIGINAL: &str = "fixture_original";
 const REPLACEMENT: &str = "fixture_replacement";
 const INITIAL_PROMPT: &str = "Discover the original fixture tool on this first turn.";
 const FOLLOW_UP_PROMPT: &str = "Discover the tool after the daemon restart.";
+// A solid 32×32 PNG, large enough for the native Grok vision input.
+const FIXTURE_PNG: &[u8] = &[
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0, 0, 32, 8, 2, 0, 0, 0, 252, 24, 237,
+  163, 0, 0, 0, 49, 73, 68, 65, 84, 120, 156, 99, 168, 61, 17, 73, 83, 196, 48, 106, 193, 104, 16, 141, 166, 162, 209,
+  124, 48, 90, 84, 140, 150, 166, 163, 245, 193, 104, 149, 57, 218, 170, 24, 109, 23, 141, 54, 29, 79, 12, 145, 124, 0,
+  0, 104, 134, 120, 91, 140, 229, 211, 230, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 #[tokio::test]
 #[ignore = "requires a native Grok executable in an isolated, network-disabled container"]
@@ -56,9 +63,30 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   assert!(Client::connect().await?.is_none());
   let client = Client::connect_or_start(&cli).await?;
   let project = client.register_project(&project_dir).await?;
+  let upload_id = Uuid::new_v4();
+  let upload = client.project_image_upload(&project, upload_id)?;
+  let first_image = upload.stage(FIXTURE_PNG, "image/png", Some("initial.png")).await?;
+  assert_eq!(
+    upload
+      .stage(FIXTURE_PNG, "image/png", Some("initial.png"))
+      .await?
+      .image_id(),
+    first_image.image_id()
+  );
+  let another_path = root.join("another-project");
+  std::fs::create_dir(&another_path)?;
+  let another_project = client.register_project(&another_path).await?;
+  let cross_project = client.project_image_upload(&another_project, upload_id)?;
+  assert!(
+    cross_project
+      .stage(FIXTURE_PNG, "image/png", Some("initial.png"))
+      .await
+      .is_err()
+  );
   let draft = client
     .prepare_session(&project, Provider::Grok, INITIAL_PROMPT)
     .await?
+    .with_images(std::slice::from_ref(&first_image))?
     .with_initial_mcp_servers(vec![fixture_server(ORIGINAL)])?;
   let session = client.create_session(&draft).await?;
   tokio::time::timeout(Duration::from_secs(45), async {
@@ -83,6 +111,14 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   .await??;
   let first_turn = wait_for_foreground(&model, 2).await?;
   assert!(contains_search_result(&first_turn[1], ORIGINAL));
+  assert!(prompt_has_image(&first_turn[0], INITIAL_PROMPT));
+  assert!(
+    session
+      .attach_images(Message::new(Uuid::new_v4(), "Wrong image target"), &[first_image])
+      .await
+      .is_err()
+  );
+  upload.release().await?;
   let key = session.session_key().await?;
   let initial = wait_for_catalog(&session, Some(ORIGINAL)).await?;
   let original_instance = wait_for_idle_instance(&session).await?;
@@ -138,7 +174,13 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     describe_requests(&model)
   );
 
-  let follow_up = Message::new(Uuid::new_v4(), FOLLOW_UP_PROMPT);
+  let follow_up_upload = session.image_upload(Uuid::new_v4()).await?;
+  let follow_up_image = follow_up_upload
+    .stage(FIXTURE_PNG, "image/png", Some("follow-up.png"))
+    .await?;
+  let follow_up = session
+    .attach_images(Message::new(Uuid::new_v4(), FOLLOW_UP_PROMPT), &[follow_up_image])
+    .await?;
   let receipt = session.send(&follow_up).await?;
   assert!(
     matches!(
@@ -151,13 +193,14 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   let requests = wait_for_foreground(&model, 4).await?;
   assert!(contains_search_result(&requests[3], REPLACEMENT));
   assert_eq!(requests.len(), 4);
-  assert!(requests[2].to_string().contains(FOLLOW_UP_PROMPT));
+  assert!(prompt_has_image(&requests[2], FOLLOW_UP_PROMPT));
   let restored_instance = wait_for_idle_instance(&session).await?;
   assert_eq!(restored_instance, attached.instance_id);
   assert_eq!(
     session.input_receipt(&follow_up).await?.status,
     InputDeliveryStatus::Accepted
   );
+  follow_up_upload.release().await?;
   wait_for_catalog(&session, Some(REPLACEMENT)).await?;
   assert_eq!(std::fs::read_to_string(grok_home.join("config.toml"))?, config);
 
@@ -263,6 +306,25 @@ fn contains_search_result(request: &Value, tool: &str) -> bool {
     .as_array()
     .and_then(|messages| messages.iter().rev().find(|message| message["role"] == "tool"))
     .is_some_and(|message| message["content"].to_string().contains(&expected))
+}
+
+fn prompt_has_image(request: &Value, prompt: &str) -> bool {
+  request["messages"].as_array().is_some_and(|messages| {
+    messages.iter().any(|message| {
+      message["role"] == "user"
+        && message["content"].as_array().is_some_and(|blocks| {
+          blocks
+            .iter()
+            .any(|block| block["type"] == "text" && block["text"].as_str().is_some_and(|text| text.contains(prompt)))
+            && blocks.iter().any(|block| {
+              block["type"] == "image_url"
+                && block["image_url"]["url"]
+                  .as_str()
+                  .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+            })
+        })
+    })
+  })
 }
 
 async fn wait_for_catalog(session: &Session, tool: Option<&str>) -> TestResult<McpServers> {

@@ -30,7 +30,7 @@ pub enum ImageTarget {
   Project { project_id: String },
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadImageChunkRequest {
   pub target: ImageTarget,
@@ -42,14 +42,14 @@ pub struct UploadImageChunkRequest {
   pub data_base64: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UploadImageChunkResponse {
   pub upload_id: String,
   pub received_bytes: usize,
   pub image_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseImageUploadRequest {
   pub target: ImageTarget,
