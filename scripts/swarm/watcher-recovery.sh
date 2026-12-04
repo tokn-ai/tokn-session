@@ -1,18 +1,20 @@
 # Sourced inside the Grok review fixture, with its project and forge helpers available.
 
 watcher_processes() {
-  local client=$1 kind=$2 mode=${3:-list}
+  local client=$1 kind=$2 mode=${3:-list} reference=${4:-$job}
   docker exec "$client" /fixture/out/bun -e '
     const fs = require("node:fs");
-    const [kind, job, mode] = process.argv.slice(1);
+    const [kind, reference, mode] = process.argv.slice(1);
     const processes = fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
       try {
         const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
         if (args[0] !== "/fixture/out/tokn-swarm" || !args.includes("project") ||
             !args.includes("/tmp/swarm-profile")) return [];
-        const match = kind === "ci"
-          ? args.at(-4) === "ci" && args.at(-3) === "observe" && args.at(-2) === job
-          : args.at(-2) === "observe" && args.at(-1) === job;
+        const match = kind === "task"
+          ? args.at(-3) === "task" && args.at(-2) === reference && args.at(-1) === "--watch"
+          : kind === "ci"
+            ? args.at(-4) === "ci" && args.at(-3) === "observe" && args.at(-2) === reference
+            : args.at(-2) === "observe" && args.at(-1) === reference;
         if (!match) return [];
         const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
         const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
@@ -23,12 +25,12 @@ watcher_processes() {
         throw error;
       }
     });
-    if (mode === "kill") {
-      if (processes.length !== 1) throw new Error(`Expected exactly one ${kind} observer before killing it`);
-      process.kill(processes[0].pid, "SIGKILL");
+    if (mode === "kill" || mode === "terminate") {
+      if (processes.length !== 1) throw new Error(`Expected exactly one ${kind} process before stopping it`);
+      process.kill(processes[0].pid, mode === "kill" ? "SIGKILL" : "SIGTERM");
     }
     console.log(JSON.stringify(processes));
-  ' "$kind" "$job" "$mode"
+  ' "$kind" "$reference" "$mode"
 }
 
 watcher_count() {
@@ -62,11 +64,78 @@ watcher_race() {
   ' "$evidence_dir/recover-$key-a.json" "$evidence_dir/recover-$key-b.json" >/dev/null
 }
 
+verify_observer_outage() {
+  local prefix=$1 original_job=$2
+  wait_for 'the reviewer task watch starts with a fresh report' 80 0.25 \
+    private_watch_event "$prefix-task-watch.jsonl" '
+      .task.id == "export-a" and ((.stale_job_reports // []) | index($job)) == null
+    ' --arg job "$job"
+  wait_for 'the same task watch flags the report from the stopped observer' 75 1 \
+    private_watch_event "$prefix-task-watch.jsonl" '
+      .task.id == "export-a" and ((.stale_job_reports // []) | index($job)) != null and
+      any(.attention.items[]; .kind == "job_report_stale" and .job.job_id == $job)
+    ' --arg job "$job"
+  as_shared_observer status >"$prefix-stale-project.json"
+  as_reviewer task export-a >"$prefix-stale-task.json"
+  as_reviewer job "$job" >"$prefix-stale-job.json"
+  as_pilot attention >"$prefix-stale-owner-attention.json"
+  as_pilot job "$job" --local | jq -e --arg worker "$worker" '
+    .receipt.session_id == $worker and .receipt.session_key != null and .live.session_key == .receipt.session_key
+  ' >/dev/null
+  jq -e --arg job "$job" '(.stale_job_reports // []) | index($job) != null' "$prefix-stale-project.json" >/dev/null
+  jq -es --arg job "$job" '
+    .[0] as $before | .[1] as $stale |
+    $stale.revision > $before.revision and $stale.board_revision == $before.board_revision and
+    $stale.task == $before.task and $stale.stale_job_reports == [$job]
+  ' "$prefix-before-task.json" "$prefix-stale-task.json" >/dev/null
+  jq -es '
+    .[1].report_stale == true and
+    (map({id, task, owner, provider, target, revision, observed_at, observation}) | .[0] == .[1]) and
+    (.[0].observation | .has_session and .worktree == "clean" and (.status == "idle" or .status == "running"))
+  ' "$original_job" "$prefix-stale-job.json" >/dev/null
+  verify_outage_attention "$prefix-stale-owner-attention.json" "$job" export-a "$pilot_id" job_report_stale true
+  verify_outage_attention "$prefix-stale-task.json" "$job" export-a "$pilot_id" job_report_stale false
+}
+
+verify_observer_report_resumed() {
+  local prefix=$1 current_job=$2 watch_pid=$3 stale_revision watch_status=0
+  stale_revision=$(jq -er .revision "$prefix-stale-task.json")
+  wait_for 'the same task watch clears the stale report after the worker reports again' 80 0.25 \
+    private_watch_event "$prefix-task-watch.jsonl" '
+      .revision > $stale and ((.stale_job_reports // []) | index($job)) == null and
+      any(.jobs[]; .id == $job and .observation.worktree == "dirty") and
+      all(.attention.items[]; .kind != "job_report_stale" or .job.job_id != $job)
+    ' --arg job "$job" --argjson stale "$stale_revision"
+  watcher_processes "$reviewer" task terminate export-a >/dev/null
+  wait "$watch_pid" || watch_status=$?
+  test "$watch_status" -eq 0 || test "$watch_status" -eq 143
+  as_shared_observer status >"$prefix-cleared-project.json"
+  as_reviewer task export-a >"$prefix-cleared-task.json"
+  as_pilot attention >"$prefix-cleared-owner-attention.json"
+  jq -e --arg job "$job" '(.stale_job_reports // []) | index($job) == null' "$prefix-cleared-project.json" >/dev/null
+  jq -es '
+    .[0] as $stale | .[1] as $fresh |
+    ($fresh.report_stale // false) == false and $fresh.revision > $stale.revision and
+    $fresh.observed_at > $stale.observed_at and
+    (map({id, task, owner, provider, target}) | .[0] == .[1])
+  ' "$prefix-stale-job.json" "$current_job" >/dev/null
+  jq -es --arg member "$reviewer_id" --argjson stale "$stale_revision" '
+    .[0].board_revision as $board |
+    all(.[]; .task.id == "export-a" and .member_id == $member and .board_revision == $board) and
+    (map(.revision) | . == (unique | sort)) and any(.[]; .revision >= $stale)
+  ' "$prefix-task-watch.jsonl" >/dev/null
+  verify_outage_attention "$prefix-cleared-owner-attention.json" "$job" export-a "$pilot_id" '' true
+  verify_outage_attention "$prefix-cleared-task.json" "$job" export-a "$pilot_id" '' false
+  verify_task_view_redaction "$prefix-task-watch.jsonl"
+  printf '%s\n' 'The reviewer kept the last worker observation during the observer outage and saw the same task watch clear the stale report after recovery.'
+}
+
 exercise_watcher_recovery() {
   local kind read_offset before_publishes original_receipt marker="$checkout/.fixture-recover-marker"
   local audited_before="$evidence_dir/recover-forge-before.json" audited_after="$evidence_dir/recover-forge-after.json"
   local model_before="$evidence_dir/recover-model-before.json" model_after="$evidence_dir/recover-model-after.json"
   local shared_before="$evidence_dir/recover-shared-before.json" shared_after="$evidence_dir/recover-shared-after.json"
+  local task_watch_pid prefix="$evidence_dir/observer-outage"
 
   as_reviewer ci start "$job" >"$evidence_dir/recover-stopped-start.json"
   wait_for 'the reviewer CI watcher samples' 80 0.25 watcher_ci_sampled as_reviewer
@@ -100,6 +169,15 @@ exercise_watcher_recovery() {
   model_counts >"$model_before"
   read_offset=$(jq -er '.reads | length' "$audited_before")
 
+  if [[ $observer_outage == 1 ]]; then
+    source "$scenario_dir/outage-attention.sh"
+    as_reviewer task export-a >"$prefix-before-task.json"
+    SWARM_FIXTURE_PROJECT_TIMEOUT=120 as_reviewer task export-a --watch </dev/null \
+      >"$prefix-task-watch.jsonl" 2>"$prefix-task-watch.log" &
+    task_watch_pid=$!
+    verify_observer_outage "$prefix" "$shared_before"
+  fi
+
   watcher_race as_pilot job_observers
   watcher_race as_observer ci_watchers
   as_reviewer recover-watchers >"$evidence_dir/recover-stopped.json"
@@ -111,6 +189,9 @@ exercise_watcher_recovery() {
   wait_for 'the restored watcher shares failed CI on the same exact head' 80 0.25 \
     review_attention as_reviewer ci_failing "$revised" failing
   as_reviewer job "$job" >"$shared_after"
+  if [[ $observer_outage == 1 ]]; then
+    verify_observer_report_resumed "$prefix" "$shared_after" "$task_watch_pid"
+  fi
   jq -es --arg head "$revised" --argjson failure "$ci_failures" '
     .[0] as $before | .[1] as $after |
     $after.id == $before.id and $before.observation.worktree == "clean" and $after.observation.worktree == "dirty" and

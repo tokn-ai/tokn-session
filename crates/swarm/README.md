@@ -118,6 +118,11 @@ the original dispatch and sends a fresh prompt to the same native session.
 The shared timeline records the unavailable worker and its recovery, and
 the synthetic model verifies the interrupted prompt reached it once.
 
+Set `SWARM_FIXTURE_OBSERVER_OUTAGE=1` to also exercise loss of the job's
+progress observer while the native session stays available. The reviewer
+keeps one task watch open. It sees the last worker report become stale and
+sees the same job report again after observer recovery.
+
 ## Run a team project
 
 Create a board in a Git checkout with a brief and a task for each worker.
@@ -368,6 +373,11 @@ requests. Read an artifact by its displayed ID with `project artifact show`.
 Use the linked PR's displayed base and head for an exact review with your
 local GitHub CLI account. On a client running the CI watcher, `ci status`
 shows when it last sampled the PR.
+
+Attention identifies a confirmed unavailable worker and an overdue worker
+report separately. The project host flags an overdue report after 45 seconds
+without a new observation. The task view retains the last confirmed worker
+and worktree state. The next accepted report clears the flag for that job.
 
 ```sh
 tokn-swarm project job "$job_id"

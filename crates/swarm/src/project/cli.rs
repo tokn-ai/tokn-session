@@ -52,6 +52,8 @@ pub(super) struct Profile {
 struct SharedJobDetail<'a> {
   #[serde(flatten)]
   job: &'a SharedJob,
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  report_stale: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   review: Option<&'a ReviewSummary>,
 }
@@ -514,7 +516,11 @@ impl ProjectArgs {
           .context("The project has no job with that ID")?;
         let review = snapshot.reviews.iter().find(|review| review.job == job.id);
         if json {
-          return print_json(&SharedJobDetail { job, review });
+          return print_json(&SharedJobDetail {
+            job,
+            report_stale: snapshot.stale_job_reports.contains(&job.id),
+            review,
+          });
         }
         display_job(job, Some(&snapshot))?;
         if let Some(review) = review {
@@ -1006,6 +1012,7 @@ fn display_review(review: &Detail, json: bool) -> Result<()> {
 pub(super) fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -> Result<()> {
   let owner = snapshot.and_then(|snapshot| snapshot.members.iter().find(|member| member.id == job.owner));
   let owner = owner.map_or_else(|| job.owner.to_string(), |member| member.name.clone());
+  let report_stale = snapshot.is_some_and(|snapshot| snapshot.stale_job_reports.contains(&job.id));
   let location = format!(
     "{}  {}  {} against {} at {}",
     job.target.repository.as_deref().unwrap_or("local repository"),
@@ -1038,21 +1045,34 @@ pub(super) fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -
         .zip(super::unix_time().ok())
         .map(|(seen, now)| {
           let elapsed = now.saturating_sub(seen);
-          if elapsed >= 45 && !matches!(observation.status, JobStatus::Stopped | JobStatus::Failed) {
+          if report_stale
+            || (elapsed >= super::jobs::REPORT_TIMEOUT_SECONDS
+              && !matches!(observation.status, JobStatus::Stopped | JobStatus::Failed))
+          {
             format!("  last seen {elapsed}s ago")
           } else {
             format!("  seen {elapsed}s ago")
           }
         })
         .unwrap_or_default();
-      let attention = if observation.needs_input { "  needs input" } else { "" };
       let head = observation
         .head
         .as_deref()
         .filter(|head| *head != job.target.head)
-        .map(|head| format!("  current HEAD {head}"))
+        .map(|head| {
+          if report_stale {
+            format!("  last reported HEAD {head}")
+          } else {
+            format!("  current HEAD {head}")
+          }
+        })
         .unwrap_or_default();
-      format!("{status}  worktree {worktree}{attention}{head}{age}")
+      if report_stale {
+        format!("worker report stale  last confirmed status {status}  last reported worktree {worktree}{head}{age}")
+      } else {
+        let attention = if observation.needs_input { "  needs input" } else { "" };
+        format!("{status}  worktree {worktree}{attention}{head}{age}")
+      }
     }
   };
   print_line(format_args!(

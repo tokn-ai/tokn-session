@@ -163,6 +163,7 @@ COMMAND
   check_once "$reviewer" "$worker_native" "$worker_message"
 
   if [[ $interrupt_active_worker == 1 ]]; then
+    source "$scenario_dir/outage-attention.sh"
     interruption=$(new_id)
     cursor=$(project "$owner" timeline "$task" | jq -er '.through_revision | numbers')
     SWARM_FIXTURE_PROJECT_TIMEOUT=55 project "$reviewer" send "$worker_job" \
@@ -177,6 +178,10 @@ COMMAND
       "$reviewer" timeout 25 /fixture/out/tokn-session daemon stop >"$prefix-interrupt-stop.log"
     wait_for 'the pilot sees the same reviewer worker unavailable' 80 0.25 \
       recipient_interruption_observed "$worker_job" unavailable "$base" "$prefix-interrupt-unavailable.json"
+    project "$reviewer" attention >"$prefix-interrupt-owner-attention.json"
+    project "$observer" task "$task" >"$prefix-interrupt-observer-task.json"
+    verify_outage_attention "$prefix-interrupt-owner-attention.json" "$worker_job" "$task" "$reviewer_id" job_unavailable true
+    verify_outage_attention "$prefix-interrupt-observer-task.json" "$worker_job" "$task" "$reviewer_id" job_unavailable false
     wait "$send_pid" || true
     jq -e '.status == "unknown"' "$prefix-interrupt-send.json" >/dev/null
   else
@@ -200,6 +205,10 @@ COMMAND
     check_once "$reviewer" "$worker_native" "SWARM_HANDOFF_RESUMED $interruption"
     wait_for 'the pilot sees the original reviewer worker idle after the new turn' 80 0.25 \
       recipient_interruption_observed "$worker_job" idle "$base" "$prefix-interrupt-recovered.json"
+    project "$reviewer" attention >"$prefix-interrupt-cleared-attention.json"
+    project "$observer" task "$task" >"$prefix-interrupt-cleared-task.json"
+    verify_outage_attention "$prefix-interrupt-cleared-attention.json" "$worker_job" "$task" "$reviewer_id" '' true
+    verify_outage_attention "$prefix-interrupt-cleared-task.json" "$worker_job" "$task" "$reviewer_id" '' false
     project "$observer" timeline "$task" --after "$cursor" >"$prefix-interrupt-timeline.json"
     jq -e --arg job "$worker_job" --arg reviewer "$reviewer_id" --arg id "$interruption" '
       (.history_gap | not) and (. | tostring | contains($id) | not) and
