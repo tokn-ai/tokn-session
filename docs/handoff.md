@@ -109,6 +109,14 @@ the selected base. A private local receipt resumes the original GitHub
 request after interruption. A merge onto a different parent is reported as
 a completed remote merge with different ancestry. Shared review evidence
 tracks the PR that GitHub reports.
+The current assignee can use `project complete-integrated` with the exact
+job, retained review epoch, base, head, merge commit, and board revision.
+The assignee's client verifies the linked GitHub PR and immutable merge parent.
+The project attributes the verification and checks the same task, assignee,
+retained review, and shared merge observation before closing the task.
+State format 14 stores the typed completion separately
+from retained review samples. Task and timeline watches show it to teammates.
+Exact replay recovers the existing record after a restart or history eviction.
 An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Bounded

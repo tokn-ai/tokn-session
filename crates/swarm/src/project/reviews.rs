@@ -710,6 +710,146 @@ mod tests {
   }
 
   #[test]
+  fn exact_integration_closes_once_and_replays_after_review_history_expires() -> Result<()> {
+    use super::super::integration_close::IntegrationPin;
+
+    let (directory, store, assignee, job) = project_store()?;
+    store
+      .command(Some(&assignee), Command::LinkReview { job, link: link() })
+      .unwrap();
+    let publish = |revision, evidence| {
+      let Reply::Review(Some(review)) = store
+        .command(
+          Some(&assignee),
+          Command::PublishReview {
+            job,
+            expected_revision: revision,
+            evidence,
+          },
+        )
+        .unwrap()
+      else {
+        panic!("expected shared review");
+      };
+      review
+    };
+    let reviewed = evidence();
+    let selected = publish(1, reviewed.clone());
+    let pin = IntegrationPin {
+      job,
+      epoch: selected.epoch,
+      base_sha: reviewed.base_sha.clone(),
+      head_sha: reviewed.head_sha.clone(),
+      merge_commit: "d".repeat(40),
+    };
+    let board = store.read()?.board_revision();
+    let close = |integration, expected_board_revision| Command::CompleteIntegrated {
+      task: "review".into(),
+      expected_board_revision,
+      integration,
+    };
+    assert!(matches!(
+      store.command(Some(&assignee), close(pin.clone(), board)),
+      Err(ProjectError::Conflict(_))
+    ));
+
+    let merged = ReviewEvidence {
+      base_sha: "e".repeat(40),
+      merge_commit: Some(pin.merge_commit.clone()),
+      open: false,
+      merged: true,
+      ..reviewed
+    };
+    let current = publish(selected.revision, merged.clone());
+    assert!(current.epoch > selected.epoch);
+    let before = store.read()?;
+    assert!(matches!(
+      store.command(
+        Some(&assignee),
+        close(
+          IntegrationPin {
+            job: Uuid::new_v4(),
+            ..pin.clone()
+          },
+          board
+        )
+      ),
+      Err(ProjectError::Invalid(_))
+    ));
+    for invalid in [
+      close(
+        IntegrationPin {
+          epoch: current.epoch,
+          ..pin.clone()
+        },
+        board,
+      ),
+      close(
+        IntegrationPin {
+          merge_commit: "f".repeat(40),
+          ..pin.clone()
+        },
+        board,
+      ),
+      close(pin.clone(), board - 1),
+    ] {
+      assert!(matches!(
+        store.command(Some(&assignee), invalid),
+        Err(ProjectError::Conflict(_))
+      ));
+    }
+    let mut state = store.read()?;
+    assert!(matches!(
+      state.complete_integrated("review".into(), Uuid::new_v4(), "other", board, pin.clone()),
+      Err(ProjectError::Forbidden)
+    ));
+    assert_eq!(state.revision, before.revision);
+    assert!(state.tasks["review"].completion.is_none());
+
+    let Reply::IntegratedCompletion(saved) = store.command(Some(&assignee), close(pin.clone(), board)).unwrap() else {
+      panic!("expected verified completion");
+    };
+    let after = store.read()?;
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.board_revision(), board + 1);
+    assert_eq!(after.tasks["review"].completion.as_ref().unwrap().by, "owner");
+    assert_eq!(saved.integration, pin);
+    assert_eq!(saved.link, link());
+
+    let mut revision = current.revision;
+    for digit in ['0', '1', '2', '3', '4'] {
+      revision = publish(
+        revision,
+        ReviewEvidence {
+          base_sha: digit.to_string().repeat(40),
+          ..merged.clone()
+        },
+      )
+      .revision;
+    }
+    let restarted = Store::new(directory.path().join("state.json"));
+    let state = restarted.read()?;
+    assert!(
+      !state
+        .review_history(job)
+        .unwrap()
+        .unwrap()
+        .revisions
+        .iter()
+        .any(|item| item.epoch == pin.epoch)
+    );
+    let Reply::IntegratedCompletion(replayed) = restarted.command(Some(&assignee), close(pin, board)).unwrap() else {
+      panic!("expected the original completion");
+    };
+    assert_eq!(replayed, saved);
+    let reloaded = restarted.read()?;
+    assert_eq!(reloaded.revision, state.revision);
+    assert_eq!(reloaded.board_revision(), state.board_revision());
+    assert_eq!(reloaded.integration_completions["review"], saved);
+    Ok(())
+  }
+
+  #[test]
   fn reported_decisions_remain_with_their_exact_epoch_and_leave_review_revisions_usable() -> Result<()> {
     let (mut state, job, owner) = project()?;
     state.link_review(job, owner, link()).unwrap();

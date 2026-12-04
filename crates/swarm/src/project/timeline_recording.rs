@@ -7,6 +7,7 @@ use super::{Change, Command, Reply, State};
 /// The reply may contain private details. Project only the fields listed here.
 pub(super) enum ActivitySource {
   Task(String, Activity),
+  TaskIntegrationCompleted,
   Admission,
   Observation { job: Uuid, changed: bool, was_stale: bool },
   BlockerReported,
@@ -34,6 +35,7 @@ impl ActivitySource {
         change: Change::Complete { task, .. },
         ..
       } => Self::Task(task.clone(), Activity::TaskCompleted),
+      Command::CompleteIntegrated { .. } => Self::TaskIntegrationCompleted,
       Command::AdmitJob { .. } => Self::Admission,
       Command::ObserveJob { id, observation, .. } => {
         let current = state.jobs.get(id)?.admission.job.observation.as_ref();
@@ -65,6 +67,17 @@ impl ActivitySource {
   pub(super) fn after(self, state: &State, reply: &Reply) -> Option<(String, Activity)> {
     Some(match self {
       Self::Task(task, activity) => (task, activity),
+      Self::TaskIntegrationCompleted => {
+        let Reply::IntegratedCompletion(completion) = reply else {
+          return None;
+        };
+        (
+          completion.task.clone(),
+          Activity::TaskIntegrationCompleted {
+            completion: completion.clone(),
+          },
+        )
+      }
       Self::Admission => {
         let Reply::Job(Some(admission)) = reply else {
           return None;

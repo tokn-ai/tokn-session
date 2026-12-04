@@ -542,6 +542,7 @@ mod tests {
       brief: "Fixture project brief".into(),
       members: Vec::new(),
       tasks: vec![task],
+      integration_completions: Vec::new(),
       jobs,
       prepared_worktrees: Vec::new(),
       stale_job_reports: Default::default(),

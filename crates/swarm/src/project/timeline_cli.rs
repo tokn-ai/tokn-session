@@ -106,6 +106,17 @@ fn display(batch: &TimelineBatch) -> Result<()> {
     let line = match &event.activity {
       Activity::TaskAssigned { assignee } => format!("Assigned to {assignee}"),
       Activity::TaskCompleted => "Task completed".to_owned(),
+      Activity::TaskIntegrationCompleted { completion } => format!(
+        "{} completed the task  PR {} #{}  merged as {}  job {}  review epoch {}  base {}  head {}",
+        completion.completed_by_name,
+        completion.link.repository,
+        completion.link.number,
+        completion.integration.merge_commit,
+        completion.integration.job,
+        completion.integration.epoch,
+        completion.integration.base_sha,
+        completion.integration.head_sha,
+      ),
       Activity::JobAdmitted { job, provider, target } => format!(
         "Admitted {provider} job {job}  {}  {} at {}  base {} at {}",
         target.repository.as_deref().unwrap_or("local repository"),

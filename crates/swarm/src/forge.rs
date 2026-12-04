@@ -392,7 +392,7 @@ impl GitHub {
   }
 
   pub(crate) async fn commit(repository: &Repository, sha: &str) -> Result<GitCommit> {
-    read_git_commit(OsStr::new("gh"), repository, sha).await
+    read_git_commit(Gh::new(OsStr::new("gh")), repository, sha).await
   }
 
   pub(crate) async fn create_pull(
@@ -501,6 +501,10 @@ impl ReviewAuth {
 
   pub(crate) async fn pull(&self, repository: &Repository, number: u64) -> Result<Pull> {
     read_pull(self.gh(), repository, number).await
+  }
+
+  pub(crate) async fn commit(&self, repository: &Repository, sha: &str) -> Result<GitCommit> {
+    read_git_commit(self.gh(), repository, sha).await
   }
 
   pub(crate) async fn pull_diff(&self, repository: &Repository, number: u64) -> Result<String> {
@@ -830,12 +834,12 @@ pub(crate) fn validate_commit(sha: &str) -> Result<()> {
   Ok(())
 }
 
-async fn read_git_commit(gh: &OsStr, repository: &Repository, sha: &str) -> Result<GitCommit> {
+async fn read_git_commit(gh: Gh<'_>, repository: &Repository, sha: &str) -> Result<GitCommit> {
   validate_commit(sha)?;
   ensure!(repository.id > 0, "expected a verified GitHub repository identity");
   let sha = sha.to_ascii_lowercase();
   let endpoint = repo_endpoint(repository, &format!("git/commits/{sha}"))?;
-  let bytes = read(Gh::new(gh), &endpoint, JSON_MEDIA, false, MAX_JSON_BYTES).await?;
+  let bytes = read(gh, &endpoint, JSON_MEDIA, false, MAX_JSON_BYTES).await?;
   let response: GitCommitResponse =
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("GitHub returned an invalid commit object"))?;
   validate_commit(&response.sha)?;
@@ -1327,13 +1331,13 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     ])?;
 
     assert!(
-      read_git_commit(gh.as_os_str(), &repository, "refs/heads/dev")
+      read_git_commit(Gh::new(gh.as_os_str()), &repository, "refs/heads/dev")
         .await
         .is_err()
     );
     assert!(!fixture.path().join("1.args").exists());
     assert_eq!(
-      read_git_commit(gh.as_os_str(), &repository, &sha.to_ascii_uppercase()).await?,
+      read_git_commit(Gh::new(gh.as_os_str()), &repository, &sha.to_ascii_uppercase()).await?,
       GitCommit {
         sha: sha.clone(),
         parents: vec!["c".repeat(40), "b".repeat(40)],
@@ -1346,7 +1350,7 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     assert!(!args.contains("--paginate"));
     assert!(args.ends_with(&format!("repos/example/repo/git/commits/{sha}\n")));
     assert!(
-      read_git_commit(gh.as_os_str(), &repository, &sha)
+      read_git_commit(Gh::new(gh.as_os_str()), &repository, &sha)
         .await?
         .parents
         .is_empty()
@@ -1357,7 +1361,9 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
       "invalid commit object",
       "request failed",
     ] {
-      let error = read_git_commit(gh.as_os_str(), &repository, &sha).await.unwrap_err();
+      let error = read_git_commit(Gh::new(gh.as_os_str()), &repository, &sha)
+        .await
+        .unwrap_err();
       assert!(format!("{error:#}").contains(expected));
       assert!(!format!("{error:#}").contains(private));
     }
@@ -1453,6 +1459,7 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     use std::os::unix::fs::PermissionsExt;
 
     let head = "1".repeat(40);
+    let merge = "3".repeat(40);
     let receipt = json!({
       "id": 8, "commit_id": head, "state": "APPROVED", "body": "Approval", "user": {"id": 71},
       "html_url": "https://github.com/example/repo/pull/42#pullrequestreview-8"
@@ -1475,6 +1482,7 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
       ),
       (200, json!(null)),
       (200, json!(null)),
+      (200, json!({"sha": merge, "parents": [{"sha": "2".repeat(40)}]})),
     ])?;
     fs::write(fixture.path().join("7.body"), "current review diff\n")?;
     fs::write(fixture.path().join("8.body"), "retained commit diff\n")?;
@@ -1524,6 +1532,16 @@ exec "$dir/gh" "$@"
       auth.diff(&repository, &pull.base.sha, &head).await?,
       "retained commit diff\n"
     );
+    assert_eq!(
+      auth.commit(&repository, &merge).await?,
+      GitCommit {
+        sha: merge.clone(),
+        parents: vec![pull.base.sha.clone()]
+      }
+    );
+    let commit = fs::read_to_string(fixture.path().join("9.args"))?;
+    assert!(commit.contains("--method\nGET\n"));
+    assert!(commit.ends_with(&format!("repos/example/repo/git/commits/{merge}\n")));
     let current = fs::read_to_string(fixture.path().join("7.args"))?;
     assert!(current.ends_with("Accept: application/vnd.github.diff\nrepos/example/repo/pulls/42\n"));
     let retained = fs::read_to_string(fixture.path().join("8.args"))?;
@@ -1531,7 +1549,7 @@ exec "$dir/gh" "$@"
       "Accept: application/vnd.github.diff\nrepos/example/repo/compare/{}...{head}\n",
       pull.base.sha
     )));
-    for call in 1..=8 {
+    for call in 1..=9 {
       let args = fs::read_to_string(fixture.path().join(format!("{call}.args")))?;
       assert!(!args.contains("synthetic-reviewer-token"));
     }
