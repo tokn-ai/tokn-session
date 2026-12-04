@@ -99,6 +99,7 @@ pub fn run() {
       commands::local::list_registered_projects,
       commands::swarm::swarm_open,
       commands::swarm::swarm_watch,
+      commands::swarm::swarm_inspect_worktree,
       commands::swarm::swarm_close,
       commands::local::get_session_creation_options,
       commands::local::list_session_creation_models,

@@ -1,12 +1,17 @@
-use std::{fmt, path::Path};
+use std::{
+  fmt,
+  path::{Path, PathBuf},
+};
 
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::artifacts::DecisionOutcome;
-use super::cli::{load, profile_path, snapshot};
+use super::cli::{load, local_state_dir, private_path, profile_path, snapshot};
+use super::local_job::NotLocalRunner;
 use super::reviews::CiState;
 use super::transport::{Client, ProjectHttpError, retryable_project_read};
+use super::worktree_job::{self, PrivateWorktreeStatus};
 use super::{Credential, JobStatus, ProjectSnapshot, SharedTarget, WorktreeStatus};
 
 #[cfg(test)]
@@ -62,6 +67,50 @@ impl WorkspaceConnection {
       .transpose()
   }
 
+  /// Inspect an admitted job only where its original local runner is available.
+  pub async fn inspect_worktree(
+    &self,
+    job: Uuid,
+    state_dir: Option<&Path>,
+  ) -> Result<WorkspaceLocalWorktree, WorkspaceError> {
+    let state_dir = state_dir
+      .map(Path::to_owned)
+      .or_else(|| std::env::var_os("TOKN_SWARM_STATE_DIR").map(PathBuf::from));
+    if state_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
+      return Err(WorkspaceError::InvalidStateDir);
+    }
+    let state_root = tokio::task::spawn_blocking(move || private_path(&local_state_dir(state_dir.as_deref())?))
+      .await
+      .map_err(|_| WorkspaceError::InvalidStateDir)?
+      .map_err(|_| WorkspaceError::InvalidStateDir)?;
+    let report = worktree_job::inspect_private(&self.client, &self.credential, &state_root, job)
+      .await
+      .map_err(|error| {
+        if error.is::<NotLocalRunner>() {
+          WorkspaceError::NotLocalRunner
+        } else {
+          WorkspaceError::from_read(error)
+        }
+      })?;
+    if report.job != job {
+      return Err(WorkspaceError::ProtocolError);
+    }
+    Ok(WorkspaceLocalWorktree {
+      job: report.job,
+      task: report.task,
+      checkout_path: report
+        .path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| WorkspaceError::ProtocolError)?,
+      status: report.status.into(),
+      checkout_branch: report.branch,
+      checkout_head: report.head,
+      cleanup_reason: report.cleanup_reason,
+      safe_to_clean_up: report.safe_to_clean_up,
+    })
+  }
+
   fn shared_view(&self, current: ProjectSnapshot) -> Result<WorkspaceSnapshot, WorkspaceError> {
     if current.project_id != self.credential.project_id
       || !current
@@ -83,6 +132,8 @@ pub enum WorkspaceError {
   Unavailable,
   CursorReset,
   ProtocolError,
+  InvalidStateDir,
+  NotLocalRunner,
 }
 
 impl WorkspaceError {
@@ -106,11 +157,54 @@ impl fmt::Display for WorkspaceError {
       Self::Unavailable => "The Swarm project is temporarily unavailable.",
       Self::CursorReset => "The Swarm project revision changed. Read the current snapshot.",
       Self::ProtocolError => "Could not verify the Swarm project response.",
+      Self::InvalidStateDir => "Choose the absolute local Swarm state folder.",
+      Self::NotLocalRunner => "The original runner for this job is unavailable on this client.",
     })
   }
 }
 
 impl std::error::Error for WorkspaceError {}
+
+/// Private job data returned only by the original runner's explicit inspection.
+#[derive(Serialize)]
+pub struct WorkspaceLocalWorktree {
+  pub job: Uuid,
+  pub task: String,
+  pub checkout_path: String,
+  pub status: WorkspaceInspectionStatus,
+  pub checkout_branch: Option<String>,
+  pub checkout_head: Option<String>,
+  pub cleanup_reason: &'static str,
+  pub safe_to_clean_up: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceInspectionStatus {
+  Missing,
+  Unavailable,
+  Detached,
+  Changed,
+  Active,
+  Dirty,
+  Ready,
+  SafeToCleanUp,
+}
+
+impl From<PrivateWorktreeStatus> for WorkspaceInspectionStatus {
+  fn from(status: PrivateWorktreeStatus) -> Self {
+    match status {
+      PrivateWorktreeStatus::Missing => Self::Missing,
+      PrivateWorktreeStatus::Unavailable => Self::Unavailable,
+      PrivateWorktreeStatus::Detached => Self::Detached,
+      PrivateWorktreeStatus::Changed => Self::Changed,
+      PrivateWorktreeStatus::Active => Self::Active,
+      PrivateWorktreeStatus::Dirty => Self::Dirty,
+      PrivateWorktreeStatus::Ready => Self::Ready,
+      PrivateWorktreeStatus::SafeToCleanUp => Self::SafeToCleanUp,
+    }
+  }
+}
 
 /// Explicit IPC view of data shared with all active project members.
 #[derive(Serialize)]

@@ -61,14 +61,14 @@
   border-radius: 12px;
 }
 
-.swarm-workspace__form label {
+.swarm-workspace__form label, .swarm-workspace__inspection-folder {
   display: grid;
   gap: 6px;
   font-size: 13px;
   font-weight: 550;
 }
 
-.swarm-workspace__form input {
+.swarm-workspace__form input, .swarm-workspace__inspection-folder input {
   min-height: 40px;
   min-width: 0;
   padding: 8px 10px;
@@ -196,6 +196,25 @@
 .swarm-workspace__facts dt { color: var(--text-soft); font-size: 11px; }
 .swarm-workspace__facts dd { margin: 2px 0 0; overflow-wrap: anywhere; font-size: 13px; }
 .swarm-workspace__facts dd > code, .swarm-workspace__facts dd > .swarm-workspace__muted { display: block; font-size: 11px; }
+
+.swarm-workspace__inspection {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.swarm-workspace__inspection > div:empty { display: none; }
+.swarm-workspace__inspection-folder { max-width: 32rem; }
+.swarm-workspace__inspection-actions { display: flex; flex-wrap: wrap; gap: 6px 8px; }
+.swarm-workspace__inspection-result {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.swarm-workspace__inspection-path { grid-column: 1 / -1; }
+.swarm-workspace__inspection-path code { white-space: pre-wrap; }
 
 .swarm-workspace__ci-failures { grid-column: 1 / -1; }
 .swarm-workspace__ci-failures ul {

@@ -44,6 +44,7 @@ import type {
   SessionControlRequest, SetSessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
   SessionInteractionsResponse, RespondSessionInteractionRequest,
   OpenSwarmWorkspaceRequest, OpenedSwarmWorkspace, WatchSwarmWorkspaceRequest, SwarmWorkspaceSnapshot,
+  InspectSwarmWorktreeRequest, SwarmLocalWorktree,
 } from "./types";
 
 export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<OpenedSwarmWorkspace> {
@@ -52,6 +53,10 @@ export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<
 
 export function watchSwarmWorkspace(request: WatchSwarmWorkspaceRequest): Promise<SwarmWorkspaceSnapshot | null> {
   return invokeHost("swarm_watch", { request });
+}
+
+export function inspectSwarmWorktree(request: InspectSwarmWorktreeRequest): Promise<SwarmLocalWorktree> {
+  return invokeHost("swarm_inspect_worktree", { request });
 }
 
 export function closeSwarmWorkspace(connection_id: string): Promise<void> {

@@ -537,6 +537,151 @@ async fn prepared_worktree_and_linked_job_are_visible_after_reconnect_without_pr
 }
 
 #[tokio::test]
+async fn only_the_original_runner_can_inspect_a_local_worktree() -> anyhow::Result<()> {
+  use crate::runs::{ManagedRun, Runs};
+
+  let project = Project::new();
+  let host = project.serve(0).await;
+  let owner_profile = project.profile("inspect-owner", &project.owner, &project.identity);
+  let reviewer_profile = project.profile("inspect-reviewer", &project.reviewer, &project.identity);
+  let (owner, initial) = WorkspaceConnection::open(&owner_profile, host.port).await?;
+  let (reviewer, _) = WorkspaceConnection::open(&reviewer_profile, host.port).await?;
+  let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+  std::fs::create_dir_all(&root)?;
+  let git_fixture = tempfile::tempdir_in(&root)?;
+  let source = git_fixture.path().join("source");
+  let checkout = git_fixture.path().join("owner-only-checkout");
+  std::fs::create_dir(&source)?;
+  let git = |path: &Path, args: &[&str]| -> anyhow::Result<()> {
+    let output = std::process::Command::new("git")
+      .arg("-C")
+      .arg(path)
+      .args(args)
+      .output()?;
+    anyhow::ensure!(output.status.success(), "Git fixture failed: {args:?}");
+    Ok(())
+  };
+  git(&source, &["init", "-q", "-b", "dev"])?;
+  git(
+    &source,
+    &[
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "commit",
+      "-qm",
+      "Test base",
+      "--allow-empty",
+    ],
+  )?;
+  let path = checkout.to_str().expect("UTF-8 fixture path");
+  git(&source, &["worktree", "add", "-qb", "review-export", path, "dev"])?;
+  let target = crate::worktree::inspect(&checkout, "refs/heads/dev")?;
+  let state_root = project.directory.path().join("local-state");
+  let runs = Runs::open_project(
+    &state_root.join("project-workers"),
+    project.owner.project_id,
+    project.owner.member_id,
+  )?;
+  let job = Uuid::new_v4();
+  let runner_id = runs.runner_id()?;
+  runs.lock(TASK)?.begin_managed(
+    TASK,
+    None,
+    ManagedRun {
+      request_id: job,
+      daemon_request_id: Uuid::new_v4(),
+      provider: "grok".into(),
+      target: target.clone(),
+      prompt_digest: blake3::hash(PROMPT.as_bytes()).to_hex().to_string(),
+      receipt: None,
+      review: None,
+    },
+  )?;
+  project
+    .store
+    .command(
+      Some(&project.owner),
+      Command::AdmitJob {
+        id: job,
+        runner_id,
+        task: TASK.into(),
+        provider: "grok".into(),
+        expected_revision: initial.board_revision,
+        target: SharedTarget {
+          repository: None,
+          branch: target.branch.clone(),
+          head: target.head.clone(),
+          base_ref: target.base_ref.clone(),
+          base_head: target.base_head.clone(),
+          dirty: false,
+        },
+        preparation_revision: None,
+      },
+    )
+    .unwrap();
+
+  let absent_state = project.directory.path().join("no-runner-state");
+  assert!(matches!(
+    owner.inspect_worktree(job, Some(&absent_state)).await,
+    Err(WorkspaceError::NotLocalRunner)
+  ));
+  assert!(!absent_state.exists());
+  assert!(matches!(
+    reviewer.inspect_worktree(job, Some(&state_root)).await,
+    Err(WorkspaceError::NotLocalRunner)
+  ));
+  assert!(
+    !state_root
+      .join("project-workers")
+      .join(project.owner.project_id.to_string())
+      .join(project.reviewer.member_id.to_string())
+      .exists()
+  );
+  assert!(matches!(
+    owner.inspect_worktree(job, Some(&checkout)).await,
+    Err(WorkspaceError::InvalidStateDir)
+  ));
+  for profile in [&owner, &reviewer] {
+    let shared = serde_json::to_string(&profile.snapshot().await?)?;
+    assert!(!shared.contains("owner-only-checkout") && !shared.contains(&runner_id.to_string()));
+  }
+
+  let ready = owner.inspect_worktree(job, Some(&state_root)).await?;
+  assert_eq!(ready.job, job);
+  assert_eq!(ready.task, TASK);
+  assert_eq!(Path::new(&ready.checkout_path), target.worktree);
+  assert_eq!(ready.checkout_head.as_deref(), Some(target.head.as_str()));
+  assert!(matches!(ready.status, WorkspaceInspectionStatus::Ready));
+  assert_eq!(ready.cleanup_reason, "The project task is open");
+  assert!(!ready.safe_to_clean_up);
+
+  let local_edit = checkout.join("unfinished.txt");
+  std::fs::write(&local_edit, "Pending local edit")?;
+  let dirty = owner.inspect_worktree(job, Some(&state_root)).await?;
+  assert!(matches!(dirty.status, WorkspaceInspectionStatus::Dirty));
+  assert!(!dirty.safe_to_clean_up);
+  assert_eq!(std::fs::read_to_string(&local_edit)?, "Pending local edit");
+  std::fs::remove_file(local_edit)?;
+
+  git(&checkout, &["switch", "-q", "--detach"])?;
+  let detached = owner.inspect_worktree(job, Some(&state_root)).await?;
+  assert!(matches!(detached.status, WorkspaceInspectionStatus::Detached));
+  assert!(detached.checkout_branch.is_none() && !detached.safe_to_clean_up);
+  git(&source, &["worktree", "remove", path])?;
+  let missing = owner.inspect_worktree(job, Some(&state_root)).await?;
+  assert!(matches!(missing.status, WorkspaceInspectionStatus::Missing));
+  assert!(!missing.safe_to_clean_up);
+  host.stop().await;
+  Ok(())
+}
+
+#[tokio::test]
 async fn same_cursor_recovers_after_restart_and_open_watches_recheck_access() {
   let project = Project::new();
   let host = project.serve(0).await;

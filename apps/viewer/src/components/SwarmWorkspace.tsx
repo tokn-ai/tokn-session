@@ -6,6 +6,7 @@ import {
   type SwarmWorkspacePreparedWorktree, type SwarmWorkspaceReview, type SwarmWorkspaceSnapshot, type SwarmWorkspaceTask,
 } from "../lib/types";
 import { PanelIcon } from "./Icons";
+import { SwarmWorktreeInspection, swarmErrorCode } from "./SwarmWorktreeInspection";
 import "./SwarmWorkspace.css";
 
 const DEFAULT_PORT = 7668;
@@ -23,7 +24,13 @@ const PROBLEMS = {
 
 type WorkspaceView = { kind: "closed"; problem?: SwarmWorkspaceError }
   | { kind: "connecting" }
-  | { kind: "connected"; snapshot: SwarmWorkspaceSnapshot; stale: boolean };
+  | { kind: "connected"; connection_id: string; snapshot: SwarmWorkspaceSnapshot; stale: boolean; inspection_epoch: number };
+
+type WorktreeInspectionScope = {
+  connection_id: string;
+  epoch: number;
+  on_connection_lost: (problem: "access_revoked" | "closed") => void;
+};
 
 const WORKER_STATUS = {
   starting: "Starting", running: "Running", idle: "Idle", stopping: "Stopping",
@@ -39,13 +46,6 @@ const CI_FAILURE_STATUS = {
   failure: "Failed", error: "Error", cancelled: "Cancelled", action_required: "Action required",
   startup_failure: "Startup failed", stale: "Stale", timed_out: "Timed out",
 } satisfies Record<SwarmWorkspaceCiFailure["conclusion"], string>;
-
-function problemCode(error: unknown): SwarmWorkspaceError {
-  const message = typeof error === "string" ? error : error instanceof Error ? error.message
-    : error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
-  const words = message.split(/[^a-z_]+/);
-  return (Object.keys(PROBLEMS) as SwarmWorkspaceError[]).find((code) => words.includes(code)) ?? "protocol_error";
-}
 
 function waitToRetry(signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
@@ -70,7 +70,7 @@ async function followWorkspace(connection_id: string, initial: SwarmWorkspaceSna
       snapshot = await watchSwarmWorkspace({ connection_id, after });
     } catch (error) {
       if (signal.aborted) return;
-      const problem = problemCode(error);
+      const problem = swarmErrorCode(error, PROBLEMS);
       if (problem === "cursor_reset" && after > 0) {
         after = 0;
         on_stale();
@@ -171,12 +171,13 @@ function ReviewDetails({ review, checkout_head, report_is_historical }: {
   </section>;
 }
 
-function WorkerJob({ job, review, owner_name, anchor, snapshot_stale }: {
+function WorkerJob({ job, review, owner_name, anchor, snapshot_stale, inspection }: {
   job: SwarmWorkspaceJob;
   review?: SwarmWorkspaceReview;
   owner_name: string;
   anchor: string;
   snapshot_stale: boolean;
+  inspection?: WorktreeInspectionScope;
 }) {
   const { observation, target } = job;
   const checkout_head = observation?.head ?? null;
@@ -209,15 +210,18 @@ function WorkerJob({ job, review, owner_name, anchor, snapshot_stale }: {
       <div><dt>Worker ID</dt><dd><code>{job.id}</code></dd></div>
       {job.preparation_revision !== null && <div><dt>Preparation revision</dt><dd>{job.preparation_revision}</dd></div>}
     </dl>
+    {inspection && <SwarmWorktreeInspection key={`${inspection.connection_id}-${inspection.epoch}-${job.task}-${job.id}`}
+      connection_id={inspection.connection_id} job={job.id} task={job.task} on_connection_lost={inspection.on_connection_lost} />}
     {review && <ReviewDetails review={review} checkout_head={checkout_head} report_is_historical={report_is_historical} />}
   </article>;
 }
 
-function TaskDetails({ task, snapshot, detail_id, snapshot_stale }: {
+function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection }: {
   task: SwarmWorkspaceTask;
   snapshot: SwarmWorkspaceSnapshot;
   detail_id: string;
   snapshot_stale: boolean;
+  inspection?: WorktreeInspectionScope;
 }) {
   const jobs = snapshot.jobs.filter((job) => job.task === task.id);
   const prepared = snapshot.prepared_worktrees.find((candidate) => candidate.task === task.id);
@@ -242,7 +246,8 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale }: {
     <h3>Workers</h3>
     {jobs.length ? <div className="swarm-workspace__job-list">
       {jobs.map((job) => <WorkerJob key={job.id} job={job} review={reviews.get(job.id)}
-        owner_name={names.get(job.owner) ?? "Unknown teammate"} anchor={workerAnchor(job.id)} snapshot_stale={snapshot_stale} />)}
+        owner_name={names.get(job.owner) ?? "Unknown teammate"} anchor={workerAnchor(job.id)} snapshot_stale={snapshot_stale}
+        inspection={job.owner === snapshot.member_id ? inspection : undefined} />)}
     </div> : <p className="swarm-workspace__muted">No workers dispatched</p>}
     <h3>Artifacts</h3>
     {artifacts.length ? <ul className="swarm-workspace__artifacts">
@@ -262,6 +267,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
   const [view, setView] = useState<WorkspaceView>({ kind: "closed" });
   const [selected_task_id, setSelectedTaskId] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
+  const inspection_epoch = useRef(0);
   const heading = useRef<HTMLHeadingElement>(null);
   const heading_id = useId();
   const detail_id = useId();
@@ -269,11 +275,13 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
   const valid = profile_dir.trim() !== "" && Number.isInteger(port_value) && port_value > 0 && port_value <= 65_535;
 
   useEffect(() => () => {
+    inspection_epoch.current += 1;
     active.current?.abort();
     active.current = null;
   }, []);
 
   function leave(problem?: SwarmWorkspaceError) {
+    inspection_epoch.current += 1;
     active.current?.abort();
     active.current = null;
     setView({ kind: "closed", problem });
@@ -286,6 +294,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
     if (!valid || active.current) return;
     const operation = new AbortController();
     const { signal } = operation;
+    const opening_epoch = ++inspection_epoch.current;
     active.current = operation;
     setView({ kind: "connecting" });
     try {
@@ -296,23 +305,35 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
       }
       signal.addEventListener("abort", () => releaseConnection(connection_id), { once: true });
       heading.current?.focus({ preventScroll: true });
-      setView({ kind: "connected", snapshot, stale: false });
+      setView({ kind: "connected", connection_id, snapshot, stale: false, inspection_epoch: opening_epoch });
       setSelectedTaskId(snapshot.tasks[0]?.id ?? null);
       await followWorkspace(connection_id, snapshot, signal, (next) => {
+        const epoch = inspection_epoch.current;
         setView((current) => current.kind === "connected" && (next || current.stale)
-          ? { kind: "connected", snapshot: next ?? current.snapshot, stale: false } : current);
+          ? { ...current, snapshot: next ?? current.snapshot, stale: false, inspection_epoch: epoch } : current);
         if (next) setSelectedTaskId((current) => next.tasks.some((task) => task.id === current)
           ? current : next.tasks[0]?.id ?? null);
-      }, () => setView((current) => current.kind === "connected" && !current.stale
-        ? { ...current, stale: true } : current), leave);
+      }, () => {
+        const epoch = ++inspection_epoch.current;
+        setView((current) => current.kind === "connected" && !current.stale
+          ? { ...current, stale: true, inspection_epoch: epoch } : current);
+      }, leave);
     } catch (error) {
-      if (!signal.aborted) leave(problemCode(error));
+      if (!signal.aborted) leave(swarmErrorCode(error, PROBLEMS));
     }
   }
 
   const snapshot = view.kind === "connected" ? view.snapshot : null;
   const member = snapshot?.members.find((teammate) => teammate.id === snapshot.member_id);
   const task = snapshot?.tasks.find((item) => item.id === selected_task_id) ?? snapshot?.tasks[0];
+  const inspection: WorktreeInspectionScope | undefined = view.kind === "connected" && !view.stale ? {
+    connection_id: view.connection_id,
+    epoch: view.inspection_epoch,
+    on_connection_lost(problem) {
+      // An old inspection can settle before its card's unmount cleanup runs.
+      if (inspection_epoch.current === view.inspection_epoch) leave(problem);
+    },
+  } : undefined;
   return <main className="conversation swarm-workspace" aria-labelledby={heading_id}>
     <header className="swarm-workspace__bar" data-tauri-drag-region>
       {on_sidebar_open && <button type="button" aria-label="Open sessions" className="mobile-sidebar-button icon-button" onClick={on_sidebar_open}><PanelIcon /></button>}
@@ -337,7 +358,8 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
               </button>
             </li>)}</ul>
           </nav>
-          <TaskDetails task={task} snapshot={view.snapshot} detail_id={detail_id} snapshot_stale={view.stale} />
+          <TaskDetails task={task} snapshot={view.snapshot} detail_id={detail_id} snapshot_stale={view.stale}
+            inspection={inspection} />
         </div> : <p className="swarm-workspace__muted" role="status">No tasks yet</p>}
       </div> : <div className="swarm-workspace__content">
         <form className="swarm-workspace__form" onSubmit={(event) => { void connect(event); }} aria-busy={view.kind === "connecting"}>

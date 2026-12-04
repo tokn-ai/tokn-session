@@ -1,12 +1,16 @@
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::JobAdmission;
-use super::local_job::LocalJobs;
+use super::local_job::{LocalJobReader, LocalJobs, NotLocalRunner, worktree_admission};
 use super::review_job::{PrIntegration, ReviewJobs};
+use super::transport::Client;
+use super::{Credential, JobAdmission};
 use crate::dispatch::{self, Observation};
 use crate::managed::{CreationPhase, FirstInputState, Managed, Receipt, SessionStatus, verify_receipt};
+use crate::runs::{Run, Runs};
 use crate::worktree::{self, Registration, WorktreeTarget};
 use crate::{print_json, print_line, terminal_text};
 
@@ -33,8 +37,110 @@ struct Report<'a> {
   cleanup: &'static str,
 }
 
-pub(super) async fn inspect(local: &LocalJobs<'_>, reviews: &ReviewJobs<'_>, job: Uuid, json: bool) -> Result<()> {
-  let (admission, run) = local.load(job).await?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PrivateWorktreeStatus {
+  Missing,
+  Unavailable,
+  Changed,
+  Detached,
+  Active,
+  Dirty,
+  Ready,
+  SafeToCleanUp,
+}
+
+impl From<Status> for PrivateWorktreeStatus {
+  fn from(status: Status) -> Self {
+    match status {
+      Status::Missing => Self::Missing,
+      Status::Unavailable => Self::Unavailable,
+      Status::Changed => Self::Changed,
+      Status::Active => Self::Active,
+      Status::Dirty => Self::Dirty,
+      Status::Ready => Self::Ready,
+      Status::SafeToCleanUp => Self::SafeToCleanUp,
+    }
+  }
+}
+
+#[derive(Serialize)]
+pub(super) struct PrivateWorktreeReport {
+  pub(super) job: Uuid,
+  pub(super) task: String,
+  pub(super) path: PathBuf,
+  pub(super) status: PrivateWorktreeStatus,
+  pub(super) head: Option<String>,
+  pub(super) branch: Option<String>,
+  pub(super) cleanup_reason: &'static str,
+  pub(super) safe_to_clean_up: bool,
+}
+
+struct Assessment {
+  observed: Observation,
+  status: Status,
+  cleanup: &'static str,
+}
+
+pub(super) async fn inspect_private(
+  client: &Client,
+  credential: &Credential,
+  state_root: &Path,
+  job: Uuid,
+) -> Result<PrivateWorktreeReport> {
+  let admission = worktree_admission(client, credential, job).await?;
+  let runs = Runs::open_existing_project(
+    &state_root.join("project-workers"),
+    credential.project_id,
+    credential.member_id,
+  )
+  .context(NotLocalRunner)?
+  .ok_or(NotLocalRunner)?;
+  let local = LocalJobReader::new(client, credential, &runs);
+  let run = local.bound_run(&admission)?;
+  let reviews = ReviewJobs::new(client, credential);
+  let assessment = assess(&local, &reviews, &admission, run).await?;
+  local.recheck(&assessment.observed.run).await?;
+  private_report(admission, assessment)
+}
+
+fn private_report(admission: JobAdmission, assessment: Assessment) -> Result<PrivateWorktreeReport> {
+  let Assessment {
+    observed,
+    status,
+    cleanup,
+  } = assessment;
+  let binding = observed.run.managed.ok_or(NotLocalRunner)?;
+  let (status, cleanup_reason) = if observed
+    .worktree
+    .as_ref()
+    .is_some_and(|current| current.branch.is_none())
+  {
+    (
+      PrivateWorktreeStatus::Detached,
+      "The linked worktree has a detached HEAD",
+    )
+  } else {
+    (status.into(), cleanup)
+  };
+  Ok(PrivateWorktreeReport {
+    job: admission.job.id,
+    task: admission.job.task,
+    path: binding.target.worktree,
+    status,
+    head: observed.worktree.as_ref().map(|current| current.head.clone()),
+    branch: observed.worktree.and_then(|current| current.branch),
+    cleanup_reason,
+    safe_to_clean_up: status == PrivateWorktreeStatus::SafeToCleanUp,
+  })
+}
+
+async fn assess(
+  local: &LocalJobReader<'_>,
+  reviews: &ReviewJobs<'_>,
+  admission: &JobAdmission,
+  run: Run,
+) -> Result<Assessment> {
   let observed = dispatch::observe_existing(run).await?;
   let binding = observed
     .run
@@ -49,7 +155,7 @@ pub(super) async fn inspect(local: &LocalJobs<'_>, reviews: &ReviewJobs<'_>, job
     }
     Some(_) if active(&observed) => (Status::Active, "The worker is active"),
     Some(current) if current.dirty => (Status::Dirty, "The checkout has local changes"),
-    Some(current) => match eligible(local, reviews, &admission, &observed, current).await {
+    Some(current) => match eligible(local, reviews, admission, &observed, current).await {
       Ok(None) => (
         Status::SafeToCleanUp,
         "The linked checkout is clean and its work is on the base",
@@ -58,6 +164,26 @@ pub(super) async fn inspect(local: &LocalJobs<'_>, reviews: &ReviewJobs<'_>, job
       Err(_) => (Status::Ready, "Could not verify cleanup eligibility"),
     },
   };
+  Ok(Assessment {
+    observed,
+    status,
+    cleanup,
+  })
+}
+
+pub(super) async fn inspect(local: &LocalJobs<'_>, reviews: &ReviewJobs<'_>, job: Uuid, json: bool) -> Result<()> {
+  let local = local.reader();
+  let (admission, run) = local.load(job).await?;
+  let Assessment {
+    observed,
+    status,
+    cleanup,
+  } = assess(&local, reviews, &admission, run).await?;
+  let binding = observed
+    .run
+    .managed
+    .as_ref()
+    .context("The worker has no local dispatch binding")?;
   let report = Report {
     job,
     task: &admission.job.task,
@@ -104,7 +230,7 @@ fn active(observed: &Observation) -> bool {
 }
 
 async fn eligible(
-  local: &LocalJobs<'_>,
+  local: &LocalJobReader<'_>,
   reviews: &ReviewJobs<'_>,
   admission: &JobAdmission,
   observed: &Observation,
@@ -151,8 +277,14 @@ async fn eligible(
   let daemon = Managed::existing()
     .await?
     .context("The local Tokn daemon is unavailable")?;
-  for other in local.runs.list()?.into_iter().filter_map(|run| run.managed) {
-    if other.request_id == admission.job.id || other.target.worktree != checkout.worktree {
+  let daemon_request = observed
+    .run
+    .managed
+    .as_ref()
+    .context("The worker has no local dispatch binding")?
+    .daemon_request_id;
+  for other in local.runs.managed_checkout_users(&checkout.worktree)? {
+    if other.request_id == admission.job.id && other.daemon_request_id == daemon_request {
       continue;
     }
     let receipt = dispatch::current_receipt(&daemon, &other).await?;

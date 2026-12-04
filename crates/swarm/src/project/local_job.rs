@@ -226,6 +226,88 @@ pub(super) struct LocalJobs<'a> {
   pub(super) runs: Runs,
 }
 
+pub(super) struct LocalJobReader<'a> {
+  client: &'a Client,
+  credential: &'a Credential,
+  pub(super) runs: &'a Runs,
+}
+
+#[derive(Debug)]
+pub(super) struct NotLocalRunner;
+
+impl std::fmt::Display for NotLocalRunner {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("This job belongs to another local runner. Open it on the client that admitted it")
+  }
+}
+
+impl std::error::Error for NotLocalRunner {}
+
+impl<'a> LocalJobReader<'a> {
+  pub(super) fn new(client: &'a Client, credential: &'a Credential, runs: &'a Runs) -> Self {
+    Self {
+      client,
+      credential,
+      runs,
+    }
+  }
+
+  pub(super) async fn load(&self, job: Uuid) -> Result<(JobAdmission, Run)> {
+    let admission = worktree_admission(self.client, self.credential, job).await?;
+    let run = self.bound_run(&admission)?;
+    Ok((admission, run))
+  }
+
+  pub(super) fn bound_run(&self, admission: &JobAdmission) -> Result<Run> {
+    if admission.job.owner != self.credential.member_id
+      || self.runs.existing_runner_id().context(NotLocalRunner)? != Some(admission.runner_id)
+    {
+      return Err(NotLocalRunner.into());
+    }
+    let run = self
+      .runs
+      .inspect_managed(&admission.job.task, admission.job.id)
+      .context(NotLocalRunner)?
+      .ok_or(NotLocalRunner)?;
+    verify_run(admission, &run, admission.job.id).context(NotLocalRunner)?;
+    Ok(run)
+  }
+
+  pub(super) async fn recheck(&self, previous: &Run) -> Result<()> {
+    let previous = previous.managed.as_ref().ok_or(NotLocalRunner)?;
+    let (_, run) = self.load(previous.request_id).await?;
+    let current = run.managed.as_ref().ok_or(NotLocalRunner)?;
+    if current.daemon_request_id != previous.daemon_request_id
+      || current.provider != previous.provider
+      || current.target != previous.target
+    {
+      return Err(NotLocalRunner.into());
+    }
+    Ok(())
+  }
+}
+
+pub(super) async fn worktree_admission(client: &Client, credential: &Credential, job: Uuid) -> Result<JobAdmission> {
+  use super::transport::ProjectHttpError;
+  use reqwest::StatusCode;
+
+  match client.command(Some(credential), Command::Job { id: job }).await {
+    Ok(Reply::Job(Some(admission))) if admission.job.id == job && admission.job.owner == credential.member_id => {
+      Ok(admission)
+    }
+    Ok(Reply::Job(_)) => Err(NotLocalRunner.into()),
+    Ok(_) => bail!("Unexpected job response from the Swarm project host"),
+    Err(error)
+      if error
+        .downcast_ref::<ProjectHttpError>()
+        .is_some_and(|reply| reply.status == StatusCode::FORBIDDEN) =>
+    {
+      Err(error.context(NotLocalRunner))
+    }
+    Err(error) => Err(error),
+  }
+}
+
 pub(super) struct DispatchGrant<'a> {
   pub(super) task: &'a str,
   pub(super) source: &'a str,
@@ -261,6 +343,10 @@ impl<'a> LocalJobs<'a> {
 
   pub(super) fn profile_ids(&self) -> (Uuid, Uuid) {
     (self.credential.project_id, self.credential.member_id)
+  }
+
+  pub(super) fn reader(&self) -> LocalJobReader<'_> {
+    LocalJobReader::new(self.client, self.credential, &self.runs)
   }
 
   pub(super) async fn dispatch_granted(
@@ -527,17 +613,7 @@ impl<'a> LocalJobs<'a> {
       .runs
       .managed(&admission.job.task, Some(id))?
       .context("The project's admitted job is missing its private local dispatch record")?;
-    let binding = run
-      .managed
-      .as_ref()
-      .context("Local job has no daemon request binding")?;
-    ensure!(
-      admission.job.id == id
-        && admission.task.id == run.task_id
-        && admission.job.provider == binding.provider
-        && admission.job.target == shared_target(&binding.target, admission.job.target.repository.clone()),
-      "The local record does not match the admitted project job"
-    );
+    verify_run(&admission, &run, id)?;
     Ok((admission, run))
   }
 
@@ -677,6 +753,25 @@ impl<'a> LocalJobs<'a> {
     );
     Ok(())
   }
+}
+
+fn verify_run(admission: &JobAdmission, run: &Run, id: Uuid) -> Result<()> {
+  let binding = run
+    .managed
+    .as_ref()
+    .context("Local job has no daemon request binding")?;
+  ensure!(
+    admission.job.id == id
+      && binding.request_id == id
+      && !binding.daemon_request_id.is_nil()
+      && admission.job.task == run.task_id
+      && admission.task.id == run.task_id
+      && run.cwd == binding.target.worktree
+      && admission.job.provider == binding.provider
+      && admission.job.target == shared_target(&binding.target, admission.job.target.repository.clone()),
+    "The local record does not match the admitted project job"
+  );
+  Ok(())
 }
 
 fn reclaimable(receipt: &Receipt, task_closed: bool, running: Option<bool>) -> bool {

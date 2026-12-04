@@ -71,6 +71,24 @@ impl Runs {
     Self::open_impl(root, project, None, &member.to_string())
   }
 
+  pub(crate) fn open_existing_project(root: &Path, project: Uuid, member: Uuid) -> Result<Option<Self>> {
+    ensure!(root.is_absolute(), "existing project state needs an absolute path");
+    let candidate = root.join(project.to_string()).join(member.to_string());
+    match candidate.canonicalize() {
+      Ok(resolved) => {
+        ensure!(resolved == candidate, "local project state must not be redirected");
+        ensure!(resolved.is_dir(), "local project state is not a directory");
+        ensure!(
+          !resolved.ancestors().any(|path| path.join(".git").exists()),
+          "local session state must be outside Git checkouts"
+        );
+        Ok(Some(Self(resolved)))
+      }
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+      Err(error) => Err(error).context("could not open existing project state"),
+    }
+  }
+
   fn open_impl(root: &Path, project: Uuid, board: Option<&Path>, actor: &str) -> Result<Self> {
     validate_slug(actor)?;
     let root = if root.is_absolute() {
@@ -109,6 +127,49 @@ impl Runs {
       return Ok(None);
     }
     find_managed(&directory, request_id)
+  }
+
+  pub(crate) fn inspect_managed(&self, task: &str, request_id: Uuid) -> Result<Option<Run>> {
+    let directory = self.task_directory(task)?;
+    if !directory.try_exists()? {
+      return Ok(None);
+    }
+    let mut found = None;
+    for record in inspection_records(&directory)? {
+      let Some(run) = record? else { continue };
+      if run
+        .managed
+        .as_ref()
+        .is_some_and(|binding| binding.request_id == request_id)
+      {
+        ensure!(found.is_none(), "multiple local records claim the same job");
+        found = Some(run);
+      }
+    }
+    Ok(found)
+  }
+
+  pub(crate) fn managed_checkout_users(&self, checkout: &Path) -> Result<Vec<ManagedRun>> {
+    let mut users = Vec::new();
+    for entry in fs::read_dir(&self.0)? {
+      let entry = entry?;
+      if !entry.file_type()?.is_dir() {
+        continue;
+      }
+      let name = entry.file_name();
+      let Some(task) = name.to_str().filter(|task| validate_slug(task).is_ok()) else {
+        continue;
+      };
+      let directory = self.task_directory(task)?;
+      for record in inspection_records(&directory)? {
+        if let Some(binding) = record?.and_then(|run| run.managed)
+          && binding.target.worktree == checkout
+        {
+          users.push(binding);
+        }
+      }
+    }
+    Ok(users)
   }
 
   pub(crate) fn observer_lock(&self, job: Uuid) -> Result<Option<File>> {
@@ -412,6 +473,14 @@ fn read_record(path: &Path) -> Result<Run> {
   serde_json::from_reader(BufReader::new(file.take(MAX_RECORD_BYTES + 1))).context("could not read local run")
 }
 
+fn inspection_records(directory: &Path) -> Result<impl Iterator<Item = Result<Option<Run>>>> {
+  Ok(
+    attempts(directory)?
+      .into_iter()
+      .map(|(_, path)| tokn_session_storage::read_private_json(&path, MAX_RECORD_BYTES).map_err(anyhow::Error::msg)),
+  )
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -447,8 +516,11 @@ mod tests {
     let root = tempfile::tempdir()?;
     let project = Uuid::new_v4();
     let member = Uuid::new_v4();
-    let runs = Runs::open_project(root.path(), project, member)?;
     let cwd = root.path().canonicalize()?;
+    let state_root = cwd.join("project-workers");
+    assert!(Runs::open_existing_project(&state_root, project, member)?.is_none());
+    assert!(!state_root.exists());
+    let runs = Runs::open_project(&state_root, project, member)?;
     let job = Uuid::new_v4();
     let binding = || ManagedRun {
       request_id: job,
@@ -469,6 +541,15 @@ mod tests {
     };
     let history = runs.lock("worker-task")?;
     history.begin_managed("worker-task", None, binding())?;
+    drop(history);
+    let task_lock = runs.0.join("worker-task/.lock");
+    fs::remove_file(&task_lock)?;
+    let inspecting = Runs::open_existing_project(&state_root, project, member)?.unwrap();
+    let inspected = inspecting.inspect_managed("worker-task", job)?.unwrap();
+    assert_eq!(inspected.managed.unwrap().request_id, job);
+    assert_eq!(inspecting.managed_checkout_users(&cwd)?.len(), 1);
+    assert!(!task_lock.exists());
+    assert_eq!(inspecting.existing_runner_id()?, None);
     let legacy = runs.lock("legacy-task")?;
     legacy.begin("legacy-task", cwd.clone(), None, None)?;
     assert_eq!(
@@ -481,6 +562,19 @@ mod tests {
     assert_eq!(runs.managed_job_candidates()?, BTreeMap::from([(job, None)]));
     assert_eq!(runs.existing_runner_id()?, None);
     assert!(!runs.0.join("runner.json").exists());
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn worktree_inspection_rejects_another_profiles_redirected_state() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let state = root.path().canonicalize()?;
+    let project = Uuid::new_v4();
+    let owner = Runs::open_project(&state, project, Uuid::new_v4())?;
+    let other = Uuid::new_v4();
+    std::os::unix::fs::symlink(owner.0, state.join(project.to_string()).join(other.to_string()))?;
+    assert!(Runs::open_existing_project(&state, project, other).is_err());
     Ok(())
   }
 
