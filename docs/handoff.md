@@ -266,12 +266,17 @@ The daemon isolates the exact package and profile revision from ordinary
 instances and instances with different definitions. Revision-fenced replacement
 and exact comparison apply to saved settings. The next attachment of the same
 native ID loads the saved definitions under the `tokn-session:` namespace.
-Explicit built-in overrides continue to use reviewed project artifacts.
 SDK protocol 9 lets an app save Grok's native web search and fetch switch in a
 managed runtime profile. The policy applies to a new verified Grok Build
 1.0.96 process. A prepared session on that profile can mount an app-supplied
 MCP replacement before the first prompt. Profile reads show the saved policy
 and revision, and existing instances keep the policy they started with.
+SDK protocol 10 adds project-wide Grok overrides for exact built-in names on
+macOS and Linux. The daemon claims a free `.grok/agents` destination with a
+relative link and publishes versions in an ignored project directory. Revisions
+and exact comparisons fence updates. Clear switches to an empty generation so
+Grok can fall back to user definitions or the built-in. Existing and externally
+replaced project files remain under their editor's ownership.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

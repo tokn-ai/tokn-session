@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 9;
+pub const SDK_PROTOCOL_VERSION: u32 = 10;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -148,6 +148,24 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "compare_opencode_runtime_extensions" => call!(compare_opencode_runtime_extensions),
     "save_grok_runtime_profile" => call!(save_grok_runtime_profile),
     "set_grok_web_policy" => call!(set_grok_web_policy),
+    "grok_project_subagent_configuration" => encode(
+      state
+        .service
+        .grok_project_subagent_configuration(request!("request"))
+        .await,
+    ),
+    "set_grok_project_subagent_configuration" => encode(
+      state
+        .service
+        .set_grok_project_subagent_configuration(request!("request"))
+        .await,
+    ),
+    "compare_grok_project_subagent_configuration" => encode(
+      state
+        .service
+        .compare_grok_project_subagent_configuration(request!("request"))
+        .await,
+    ),
     "attach_session" => encode(state.service.attach_session(request!("request")).await),
     "submit_bound_input" => call!(submit_bound_input),
     "begin_sdk_session_input" => call!(begin_sdk_session_input),

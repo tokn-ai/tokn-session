@@ -246,21 +246,35 @@ runtime and call `session.attach()` to apply the saved change to the same
 native ID. Check `runtime_inventory()` for other sessions sharing the runtime
 before closing it.
 
-`GrokSubagent::override_builtin` selects `general-purpose`, `explore`, or `plan`
-as a project definition's name. Explore and Plan keep their native base tools
-and plan permission mode. Their allow and deny selectors can narrow that
-toolset. To define a project replacement with a fully custom toolset, use
-`new` with the built-in name and render the project artifact. Review its
-relative path and Markdown before applying it in the intended checkout.
-Grok discovers the file under `.grok/agents/` and resolves definitions from the
-working directory toward the repository root. A closer project definition can
-take precedence.
+### Grok project overrides
 
-The definition can configure tool allow and deny selectors, prompt mode, and
-which connected MCP servers are inherited. Grok can keep its native toolset
-when an allow selector is unmapped. Native trust and permissions still govern
-execution. Rendering leaves project files untouched so the app can apply the
-preview alongside its own editing and conflict handling.
+Use `GrokSubagent::override_builtin` to prepare `general-purpose`, `explore`, or
+`plan` under its native name. Explore and Plan retain their base tools and plan
+permission mode. A definition can also configure prompt mode, tool selectors,
+and MCP inheritance. Use `render()` to review the exact Markdown and relative
+path. `GrokSubagent::new` with the built-in name can provide a custom toolset.
+
+On macOS and Linux, call `client.grok_project_subagent_configuration(&project, builtin)`
+to inspect a registered project's destination. Use the observed configuration
+and a fresh request UUID with `client.set_grok_project_subagent_configuration`
+to install or update the override. The first install creates a relative link
+under `.grok/agents/` when the destination is free. If a checkout editor later
+replaces or removes that link, the daemon reports a conflict and preserves the
+checkout edit.
+
+Use `client.clear_grok_project_subagent_configuration(&observed, request_id)` to
+deactivate the override. The owned link stays in place for later reactivation.
+Grok can fall back to the existing `.claude` definition or stock built-in.
+Grok Build 1.0.96 reads the new version on subsequent child launches, including
+children of an already running parent. Its normal project lookup and trust
+rules still apply.
+
+Updates publish a new generation in an ignored directory under `.grok/` and
+preserve prior generations. Keep the request and its observed revision to
+retry an interrupted write. `client.compare_grok_project_subagent_configuration`
+checks the active version against the proposed artifact or a clear operation.
+Review the relative marker when staging checkout changes. The override applies
+to Grok sessions that discover the registered folder's project definitions.
 
 ### OpenCode tools and subagents
 

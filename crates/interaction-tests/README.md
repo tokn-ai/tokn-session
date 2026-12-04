@@ -141,6 +141,11 @@ The Grok web policy scenario compares native model tool catalogs with the web
 tools inherited and disabled, approves one app MCP replacement call to a
 loopback document, and restores inherited tools by reattaching the same session
 after a runtime restart.
+The managed Explore scenario installs, updates, clears, and reapplies a
+same-name project override. Each fresh attachment executes the native child
+with exact approval and checks its instructions and returned result. The case
+also verifies that the caller's `.claude` definition is preserved and becomes
+active after clear, and that an external replacement is protected.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

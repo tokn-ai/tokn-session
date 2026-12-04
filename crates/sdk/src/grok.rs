@@ -1,5 +1,7 @@
 //! Configure Grok Build web tools and managed subagent definitions.
 
+mod project;
+
 use crate::{Client, Error, Provider, RuntimeMode, RuntimeProfileInput, RuntimeProfiles, Session};
 use tokn_grok_protocol::subagents::{
   GrokSubagent as NativeDefinition, SESSION_SUBAGENT_PLUGIN_NAME, SubagentError, validate_session_subagents,
@@ -10,6 +12,7 @@ use tokn_viewer_core::{
   session_supervisor::SessionControlRequest,
 };
 
+pub use project::{GrokProjectSubagentConfiguration, GrokProjectSubagentConfigurationMatch, GrokProjectSubagentState};
 pub use tokn_grok_protocol::GrokWebPolicy;
 pub use tokn_grok_protocol::subagents::{
   GrokBuiltinSubagent, GrokMcpInheritance, GrokPromptMode, GrokSubagentArtifact,

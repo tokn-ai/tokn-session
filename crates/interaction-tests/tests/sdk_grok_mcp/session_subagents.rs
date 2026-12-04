@@ -1,6 +1,6 @@
 use super::{
-  GrokFixtureSpawn, configure_model, foreground_requests, has_user_message, is_title_request,
-  wait_for_grok_fixture_child, wait_for_idle_instance, wait_for_input_admission, wait_for_ready_session,
+  GrokFixtureSpawn, configure_model, execute_grok_fixture_foreground_child, foreground_requests, has_user_message,
+  is_title_request, native_id, reattach_after_close, wait_for_idle_instance, wait_for_ready_session,
 };
 use serde_json::json;
 use std::{
@@ -211,51 +211,21 @@ async fn fixture_model() -> TestResult<ModelServer> {
 }
 
 async fn execute_child(session: &Session, model: &ModelServer, probe: ChildProbe) -> TestResult {
-  let parent = Message::new(Uuid::new_v4(), probe.parent_prompt);
-  assert_eq!(session.begin_send(&parent).await?.status, InputDeliveryStatus::Pending);
   let qualified = format!("{NAMESPACE}:{}", probe.name);
-  let child = wait_for_grok_fixture_child(
+  execute_grok_fixture_foreground_child(
     session,
     model,
+    probe.parent_prompt,
     GrokFixtureSpawn {
       agent: &qualified,
       prompt: probe.child_prompt,
       description: SPAWN_DESCRIPTION,
       background: false,
     },
+    &instructions(probe.name),
+    probe.child_result,
   )
   .await?;
-  let custom_instructions = instructions(probe.name);
-  assert!(
-    child["messages"].as_array().is_some_and(|messages| {
-      messages
-        .iter()
-        .any(|message| message["role"] == "system" && message["content"].to_string().contains(&custom_instructions))
-    }),
-    "The native child model did not receive the registered instructions for {qualified}"
-  );
-  wait_for_input_admission(session, &parent).await?;
-  wait_for_idle_instance(session).await?;
-  let requests = foreground_requests(model);
-  assert!(
-    requests
-      .iter()
-      .any(|request| has_user_message(request, probe.parent_prompt)
-        && request["messages"]
-          .as_array()
-          .is_some_and(|messages| messages.iter().any(|message| {
-            message["role"] == "tool" && message["content"].to_string().contains(probe.child_result)
-          }))),
-    "The native parent model did not receive the child result for {qualified}"
-  );
-  assert_eq!(
-    requests
-      .iter()
-      .filter(|request| has_user_message(request, probe.child_prompt))
-      .count(),
-    1,
-    "The fixture prompted the native child more than once"
-  );
   Ok(())
 }
 
@@ -294,39 +264,6 @@ async fn send_probe(session: &Session, prompt: &str) -> TestResult {
   assert_eq!(receipt.status, InputDeliveryStatus::Accepted, "{}", receipt.message);
   wait_for_idle_instance(session).await?;
   Ok(())
-}
-
-async fn native_id(session: &Session) -> TestResult<String> {
-  session
-    .snapshot()
-    .await?
-    .and_then(|snapshot| snapshot.session_id)
-    .ok_or_else(|| "Grok did not record a native session ID".into())
-}
-
-async fn reattach_after_close(
-  client: &Client,
-  session: &Session,
-  model: &ModelServer,
-  instance_id: &str,
-) -> TestResult<String> {
-  let inventory = client.runtime_inventory().await?;
-  let runtime = inventory
-    .runtimes
-    .iter()
-    .find(|runtime| runtime.instance_id == instance_id)
-    .ok_or("Could not find the observed Grok runtime")?;
-  assert!(client.close_runtime(Uuid::new_v4(), runtime).await?);
-  let count = model.requests().len();
-  let attachment = session.attach().await?;
-  assert_eq!(attachment.session_key, session.session_key().await?);
-  assert_ne!(attachment.instance_id, instance_id);
-  assert_eq!(
-    model.requests().len(),
-    count,
-    "Reattaching should leave model requests unchanged"
-  );
-  Ok(attachment.instance_id)
 }
 
 fn check_project_definition(path: &Path, original: &[u8]) -> TestResult {

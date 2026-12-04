@@ -1,6 +1,8 @@
 //! Exercise native Grok MCP, project subagents, and queued input with the SDK.
 #[path = "sdk_grok_mcp/builtin_subagents.rs"]
 mod builtin_subagents;
+#[path = "sdk_grok_mcp/managed_builtin_subagents.rs"]
+mod managed_builtin_subagents;
 #[path = "sdk_grok_mcp/queue.rs"]
 mod queue;
 #[path = "sdk_grok_mcp/session_subagents.rs"]
@@ -366,6 +368,81 @@ async fn wait_for_grok_fixture_child(
   })
   .await
   .map_err(|_| format!("Grok did not reach the model for fixture child {}", spawn.agent))?
+}
+
+async fn execute_grok_fixture_foreground_child(
+  session: &Session,
+  model: &ModelServer,
+  parent_prompt: &str,
+  spawn: GrokFixtureSpawn<'_>,
+  instructions: &str,
+  result: &str,
+) -> TestResult<Value> {
+  let parent = Message::new(Uuid::new_v4(), parent_prompt);
+  assert_eq!(session.begin_send(&parent).await?.status, InputDeliveryStatus::Pending);
+  let agent = spawn.agent;
+  let child_prompt = spawn.prompt;
+  let child = wait_for_grok_fixture_child(session, model, spawn).await?;
+  assert!(
+    child["messages"].as_array().is_some_and(|messages| {
+      messages
+        .iter()
+        .any(|message| message["role"] == "system" && message["content"].to_string().contains(instructions))
+    }),
+    "The native child model did not receive the expected instructions for {agent}"
+  );
+  wait_for_input_admission(session, &parent).await?;
+  wait_for_idle_instance(session).await?;
+  let requests = foreground_requests(model);
+  assert!(
+    requests.iter().any(|request| has_user_message(request, parent_prompt)
+      && request["messages"].as_array().is_some_and(|messages| messages
+        .iter()
+        .any(|message| { message["role"] == "tool" && message["content"].to_string().contains(result) }))),
+    "The native parent model did not receive the child result for {agent}"
+  );
+  assert_eq!(
+    requests
+      .iter()
+      .filter(|request| has_user_message(request, child_prompt))
+      .count(),
+    1,
+    "The fixture prompted the native child more than once"
+  );
+  Ok(child)
+}
+
+async fn native_id(session: &Session) -> TestResult<String> {
+  session
+    .snapshot()
+    .await?
+    .and_then(|snapshot| snapshot.session_id)
+    .ok_or_else(|| "Grok did not record a native session ID".into())
+}
+
+async fn reattach_after_close(
+  client: &Client,
+  session: &Session,
+  model: &ModelServer,
+  instance_id: &str,
+) -> TestResult<String> {
+  let inventory = client.runtime_inventory().await?;
+  let runtime = inventory
+    .runtimes
+    .iter()
+    .find(|runtime| runtime.instance_id == instance_id)
+    .ok_or("Could not find the observed Grok runtime")?;
+  assert!(client.close_runtime(Uuid::new_v4(), runtime).await?);
+  let count = model.requests().len();
+  let attachment = session.attach().await?;
+  assert_eq!(attachment.session_key, session.session_key().await?);
+  assert_ne!(attachment.instance_id, instance_id);
+  assert_eq!(
+    model.requests().len(),
+    count,
+    "Reattaching should leave model requests unchanged"
+  );
+  Ok(attachment.instance_id)
 }
 
 fn has_user_message(request: &Value, text: &str) -> bool {

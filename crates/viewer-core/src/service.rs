@@ -40,6 +40,7 @@ mod agent_activity;
 mod compaction;
 mod event_filter;
 mod goal_projection;
+mod grok_project_override;
 mod image_resources;
 mod input;
 mod managed_sessions;
