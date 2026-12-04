@@ -57,7 +57,8 @@ run_recipient_handoff() {
   local prefix="$evidence_dir/recipient-handoff"
   local base target_head checkpoint request fingerprint worker_job worker_native interaction
   local peer peer_revision worker_reply artifact reply_marker command actor client original restored
-  local interruption= send_pid cursor
+  local interruption= interruption_request= interruption_prompt= send_pid cursor
+  local -a interruption_send
   local worker_message='Create synthetic export B.'
 
   base=$(docker exec "$owner" git --git-dir="$source" rev-parse refs/heads/dev)
@@ -162,12 +163,17 @@ COMMAND
   wait_transcript "$reviewer" "$worker_native" "$reply_marker"
   check_once "$reviewer" "$worker_native" "$worker_message"
 
-  if [[ $interrupt_active_worker == 1 ]]; then
+  if [[ $interrupt_active_worker == 1 || ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} == 1 ]]; then
     source "$scenario_dir/outage-attention.sh"
     interruption=$(new_id)
+    interruption_prompt="SWARM_HANDOFF_INTERRUPT $interruption"
+    interruption_send=(send "$worker_job" --prompt "$interruption_prompt")
+    if [[ ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} == 1 ]]; then
+      interruption_request=$(new_id)
+      interruption_send+=(--request-id "$interruption_request")
+    fi
     cursor=$(project "$owner" timeline "$task" | jq -er '.through_revision | numbers')
-    SWARM_FIXTURE_PROJECT_TIMEOUT=55 project "$reviewer" send "$worker_job" \
-      --prompt "SWARM_HANDOFF_INTERRUPT $interruption" </dev/null \
+    SWARM_FIXTURE_PROJECT_TIMEOUT=55 project "$reviewer" "${interruption_send[@]}" </dev/null \
       >"$prefix-interrupt-send.json" 2>"$prefix-interrupt-send.log" &
     send_pid=$!
     wait_for 'the exact Grok worker reaches the held model turn' 80 0.25 \
@@ -196,6 +202,30 @@ COMMAND
   jq -es 'map(.receipt | {request_id,session_id,session_key}) | length == 2 and .[0] == .[1]' \
     "$prefix-worker.json" "$prefix-worker-replay.json" >/dev/null
   check_once "$reviewer" "$worker_native" "$worker_message"
+  if [[ -n $interruption_request ]]; then
+    local coordinator_follow_up
+    coordinator_follow_up=$(jq -er .request_id "$evidence_dir/manual-coordinator-recovered.json")
+    project "$reviewer" coordinator send-status "$coordinator_follow_up" >"$prefix-coordinator-status-restarted.json"
+    jq -es 'length == 2 and .[0] == .[1]' "$evidence_dir/manual-coordinator-recovered.json" \
+      "$prefix-coordinator-status-restarted.json" >/dev/null
+    jq -e --arg request "$interruption_request" '.request_id == $request and .status == "unknown"' \
+      "$prefix-interrupt-send.json" >/dev/null
+    project "$reviewer" send-status "$worker_job" "$interruption_request" >"$prefix-interrupt-status.json"
+    jq -e --arg request "$interruption_request" '.request_id == $request and .status == "unknown"' \
+      "$prefix-interrupt-status.json" >/dev/null
+    if printf '%s' "$interruption_prompt" | project "$reviewer" send "$worker_job" --stdin \
+      --request-id "$interruption_request" >"$prefix-interrupt-replay.json" 2>"$prefix-interrupt-replay.log"; then
+      fail 'A durable interrupted worker send became accepted after the daemon restarted.'
+    fi
+    jq -e --arg request "$interruption_request" '.request_id == $request and .status == "unknown"' \
+      "$prefix-interrupt-replay.json" >/dev/null
+    peer_fixture_reject recipient-handoff-interrupt-coordinator-status.log 'No private follow-up matches this request and target' \
+      project "$reviewer" coordinator send-status "$interruption_request"
+    peer_fixture_reject recipient-handoff-interrupt-teammate-status.log 'No private follow-up matches this request and target' \
+      project "$owner" send-status "$worker_job" "$interruption_request"
+    recipient_interruption_once "$interruption" "$prefix-interrupt-model-replayed.json"
+    manual_follow_up_hidden "$observer" "$task" "$prefix-interrupt" "$interruption_request" "$interruption" "$worker_native"
+  fi
   if [[ -n $interruption ]]; then
     SWARM_FIXTURE_PROJECT_TIMEOUT=45 project "$reviewer" send "$worker_job" \
       --prompt "SWARM_HANDOFF_RESUMED $interruption" </dev/null \

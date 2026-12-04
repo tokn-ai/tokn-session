@@ -29,6 +29,15 @@ pub struct SubmitSessionInputRequest {
   pub delivery: Option<crate::DeliveryMode>,
 }
 
+/// A read-only lookup by the exact identity and fingerprint of a message.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInputReceiptLookup {
+  pub session_key: String,
+  pub request_id: String,
+  pub fingerprint: [u8; 32],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDeliveryStatus {
@@ -56,7 +65,8 @@ pub fn message_fingerprint(text: &str, image_ids: &[String]) -> [u8; 32] {
   Sha256::digest(serde_json::to_vec(&(text, image_ids)).expect("string message fingerprint")).into()
 }
 
-fn input_fingerprint(request: &SubmitSessionInputRequest) -> [u8; 32] {
+/// Compute the canonical input fingerprint used by message receipts.
+pub fn input_fingerprint(request: &SubmitSessionInputRequest) -> [u8; 32] {
   let legacy: [u8; 32] = match &request.model_selection {
     None => message_fingerprint(&request.text, &request.image_ids),
     Some(selection) => {
@@ -163,16 +173,22 @@ impl InputBroker {
     target: &str,
     request: &SubmitSessionInputRequest,
   ) -> Option<SubmitSessionInputResponse> {
+    self.retained_message_receipt_by_fingerprint(target, &request.request_id, &input_fingerprint(request))
+  }
+
+  /// Inspect an exact message receipt when the original input is unavailable.
+  pub fn retained_message_receipt_by_fingerprint(
+    &self,
+    target: &str,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
     self
       .0
       .lock()
       .unwrap_or_else(|error| error.into_inner())
       .receipts
-      .lookup(
-        &request.request_id,
-        &target.to_owned(),
-        &request_fingerprint(request, false),
-      )
+      .lookup(request_id, target, fingerprint)
       .ok()
       .flatten()
   }

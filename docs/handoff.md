@@ -126,14 +126,20 @@ the dispatch after restart, verifies that the same native session answers
 a fresh prompt, and reads the public interruption timeline from the observer.
 With `SWARM_FIXTURE_OBSERVER_OUTAGE=1`, the reviewer watches the same job
 through a missed heartbeat and the original observer's recovery.
+`SWARM_FIXTURE_FOLLOW_UP_RECEIPTS=1` tests recovery of a lost Grok
+coordinator reply, an interrupted worker follow-up, and accepted replay
+with the Pi and OpenCode direct workers.
 The two-person acceptance run with real GitHub CI remains a subsequent milestone.
 Swarm's local operator watches follow daemon events for an exact job or private
 coordinator and refresh on reconnect. Use `project job JOB --local --watch`
 on the launching runner or `project coordinator watch` on the coordinator
 client. The worker watch pauses while it cannot verify project access. The
 private coordinator watch also works while the project host is offline.
-Human requests, follow-ups, and Stop reuse the daemon's verified sessions,
-native interaction identities, and delivery receipts.
+Human requests, follow-ups, and Stop reuse the daemon's verified sessions.
+Swarm stores a private fingerprint before submitting a worker or coordinator
+follow-up. An exact request ID can inspect the retained receipt without
+sending again. `send-status` lists private request metadata or checks a single
+request without the message text. A missing native receipt stays unconfirmed.
 Local managed jobs can also link a GitHub PR to the verified checkout and read
 its diff and CI evidence by exact commit.
 

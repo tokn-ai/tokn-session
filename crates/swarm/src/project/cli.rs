@@ -18,6 +18,7 @@ use super::blocker_cli::{self, BlockerCommand};
 use super::ci_watch::{self, CiCommand};
 use super::coordinator::{self, CoordinatorCommand};
 use super::feedback_route::{self, FeedbackRouteCommand};
+use super::follow_up::{self, FollowUps, Target};
 use super::local_job::{DispatchArgs, LocalJobs};
 use super::open_pr::{self, OpenPrArgs};
 use super::peer_cli::{self, PeerCommand};
@@ -150,11 +151,20 @@ enum ProjectCommand {
   /// Send a follow-up from the worker's own client.
   Send {
     job: Uuid,
-    #[arg(long)]
-    prompt: String,
+    /// Message text. Use --stdin to keep private text out of command arguments.
+    #[arg(long, required_unless_present = "stdin")]
+    prompt: Option<String>,
+    /// Read the message from stdin.
+    #[arg(long, conflicts_with = "prompt")]
+    stdin: bool,
     #[arg(long, value_enum)]
     delivery: Option<Delivery>,
+    /// Give this send a known ID so its result can be recovered later.
+    #[arg(long)]
+    request_id: Option<Uuid>,
   },
+  /// Read a private worker follow-up receipt, or list recent sends for this job.
+  SendStatus { job: Uuid, request_id: Option<Uuid> },
   /// Stop a job on its worker client.
   Stop { job: Uuid },
   /// Answer the exact pending interaction using a JSON object on stdin.
@@ -539,14 +549,40 @@ impl ProjectArgs {
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
       }
-      ProjectCommand::Send { job, prompt, delivery } => {
+      ProjectCommand::Send {
+        job,
+        prompt,
+        stdin,
+        delivery,
+        request_id,
+      } => {
+        let prompt = if stdin {
+          follow_up::read_prompt(std::io::stdin().lock())?
+        } else {
+          prompt.context("Choose --prompt or --stdin")?
+        };
         ensure!(
           !prompt.trim().is_empty() && !prompt.contains('\0'),
           "Prompt must contain text without NUL bytes"
         );
-        let (daemon, receipt) = local_jobs()?.active(job).await?;
-        let result = daemon.send(&receipt, Uuid::new_v4(), &prompt, delivery).await?;
+        let state_root = private_path(&local_state_dir(state_dir)?)?;
+        let result = FollowUps::new(&state_root, &credential)
+          .send(Target::Worker { job }, request_id, &prompt, delivery, |_| async {
+            local_jobs()?.follow_up_session(job).await
+          })
+          .await?;
         return crate::print_control(&result, json);
+      }
+      ProjectCommand::SendStatus { job, request_id } => {
+        let state_root = private_path(&local_state_dir(state_dir)?)?;
+        return FollowUps::new(&state_root, &credential)
+          .status(
+            Target::Worker { job },
+            request_id,
+            || async { local_jobs()?.follow_up_session(job).await },
+            json,
+          )
+          .await;
       }
       ProjectCommand::Stop { job } => {
         let (daemon, receipt) = local_jobs()?.active(job).await?;
@@ -1082,4 +1118,66 @@ pub(super) fn display_job(job: &SharedJob, snapshot: Option<&ProjectSnapshot>) -
     job.provider,
     crate::terminal_text(&location)
   ))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use clap::Parser;
+
+  const JOB: &str = "638436e7-c61d-493d-8256-9c50c2acda67";
+  const REQUEST: &str = "090b2684-ada0-42f6-8585-2949c71e5ae1";
+
+  fn project_command(arguments: &[&str]) -> Result<ProjectCommand, clap::Error> {
+    let parsed = crate::Cli::try_parse_from(["tokn-swarm", "project"].into_iter().chain(arguments.iter().copied()))?;
+    let crate::Command::Project(project) = parsed.command else {
+      unreachable!("the test parsed a project command");
+    };
+    Ok(project.command)
+  }
+
+  #[test]
+  fn worker_send_requires_exactly_one_input_source() {
+    assert!(matches!(
+      project_command(&["send", JOB, "--prompt", "worker message", "--delivery", "steer"]).unwrap(),
+      ProjectCommand::Send { prompt: Some(prompt), stdin: false, delivery: Some(Delivery::Steer), request_id: None, .. }
+        if prompt == "worker message"
+    ));
+    assert!(matches!(
+      project_command(&["send", JOB, "--stdin", "--request-id", REQUEST]).unwrap(),
+      ProjectCommand::Send { prompt: None, stdin: true, request_id: Some(id), .. }
+        if id == Uuid::parse_str(REQUEST).unwrap()
+    ));
+    assert!(project_command(&["send", JOB]).is_err());
+    assert!(project_command(&["send", JOB, "--stdin", "--prompt", "worker message"]).is_err());
+  }
+
+  #[test]
+  fn follow_up_status_accepts_exact_lookup_and_listing_without_input() {
+    let request = Uuid::parse_str(REQUEST).unwrap();
+    assert!(matches!(
+      project_command(&["send-status", JOB, REQUEST]).unwrap(),
+      ProjectCommand::SendStatus { request_id: Some(id), .. } if id == request
+    ));
+    assert!(matches!(
+      project_command(&["send-status", JOB]).unwrap(),
+      ProjectCommand::SendStatus { request_id: None, .. }
+    ));
+    assert!(matches!(
+      project_command(&["coordinator", "send"]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::Send { request_id: None })
+    ));
+    assert!(matches!(
+      project_command(&["coordinator", "send", "--request-id", REQUEST]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::Send { request_id: Some(id) }) if id == request
+    ));
+    assert!(matches!(
+      project_command(&["coordinator", "send-status", REQUEST]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::SendStatus { request_id: Some(id) }) if id == request
+    ));
+    assert!(matches!(
+      project_command(&["coordinator", "send-status"]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::SendStatus { request_id: None })
+    ));
+  }
 }

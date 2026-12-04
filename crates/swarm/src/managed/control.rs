@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokn_interaction_core::{
+  DeliveryMode,
+  admission::{SessionInputReceiptLookup, SubmitSessionInputRequest, input_fingerprint, validate_request},
+};
 use uuid::Uuid;
 
 use super::{ActionStatus, Managed, Receipt, SessionStatus};
@@ -13,6 +17,23 @@ pub(crate) enum Delivery {
   Queue,
 }
 
+pub(crate) fn follow_up_fingerprint(request_id: Uuid, text: &str, delivery: Option<Delivery>) -> Result<[u8; 32]> {
+  let mut request = SubmitSessionInputRequest {
+    request_id: request_id.to_string(),
+    session_key: String::new(),
+    text: text.into(),
+    image_ids: Vec::new(),
+    model_selection: None,
+    delivery: delivery.map(|delivery| match delivery {
+      Delivery::Prompt => DeliveryMode::Prompt,
+      Delivery::Steer => DeliveryMode::Steer,
+      Delivery::Queue => DeliveryMode::Queue,
+    }),
+  };
+  validate_request(&mut request).map_err(anyhow::Error::msg)?;
+  Ok(input_fingerprint(&request))
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ControlResult {
   pub(crate) request_id: Uuid,
@@ -21,6 +42,30 @@ pub(crate) struct ControlResult {
 }
 
 impl Managed {
+  pub(crate) async fn lookup_input_receipt(
+    &self,
+    receipt: &Receipt,
+    request_id: Uuid,
+    fingerprint: [u8; 32],
+  ) -> Result<ControlResult> {
+    let request = SessionInputReceiptLookup {
+      session_key: receipt
+        .session_key
+        .clone()
+        .context("the daemon has no verified native session yet")?,
+      request_id: request_id.to_string(),
+      fingerprint,
+    };
+    let result: ControlResult = self
+      .request("lookup_session_input_receipt", serde_json::to_value(request)?)
+      .await?;
+    ensure!(
+      result.request_id == request_id,
+      "daemon replied for a different input receipt"
+    );
+    Ok(result)
+  }
+
   pub(crate) async fn send(
     &self,
     receipt: &Receipt,

@@ -541,3 +541,7 @@ printf '%s\n' 'The reviewer read the selected task artifact and its exact attrib
 
 source "$scenario_dir/peer-routing.sh"
 run_peer_routing
+if [[ ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} == 1 ]]; then
+  source "$scenario_dir/follow-up-receipts.sh"
+  run_coordinator_follow_up_receipt
+fi

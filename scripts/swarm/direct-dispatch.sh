@@ -53,6 +53,7 @@ run_direct_dispatch() {
   local local_watch="$evidence_dir/direct-private-watch.jsonl"
   local base new_base tree request revision fingerprint job_id watch_pid local_watch_pid send_pid checkpoint
   local receipt verified_receipt native session_key daemon_request turns history private_value shared_state
+  local follow_up_request= send_status=0
   local -a provider_private_values=("$checkout" "$first_reply" "$follow_up" "$follow_reply" "$cancel" "$cancelled_reply")
   local -a dispatch=(dispatch "$task" --source "$provider" --cwd "$checkout" --base dev)
   local -a confirmed
@@ -158,11 +159,46 @@ run_direct_dispatch() {
   private_watch_denied direct-handoff-private-watch 'not available|not authorized|forbidden' \
     "$reviewer" job "$job_id" --local --watch
 
-  project "$owner" send "$job_id" --prompt "$follow_up" </dev/null >"$evidence_dir/direct-follow-up.json" &
+  if [[ ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} == 1 ]]; then
+    follow_up_request=$(new_id)
+    provider_private_values+=("$follow_up_request")
+    # Lose the CLI result after native acceptance. Some providers acknowledge
+    # before generating any model output, so parking at that event would race.
+    (
+      if printf '%s' "$follow_up" | project "$owner" send "$job_id" --stdin --request-id "$follow_up_request" >/dev/null; then
+        exit 73
+      else
+        exit "$?"
+      fi
+    ) &
+  else
+    project "$owner" send "$job_id" --prompt "$follow_up" </dev/null >"$evidence_dir/direct-follow-up.json" &
+  fi
   send_pid=$!
   wait_for 'the native follow-up turn' 120 0.25 direct_turn_started "$turns"
   provider_release "$turns"
-  wait "$send_pid"
+  if [[ -n $follow_up_request ]]; then
+    wait "$send_pid" || send_status=$?
+    test "$send_status" -eq 73
+    project "$owner" send-status "$job_id" "$follow_up_request" >"$evidence_dir/direct-follow-up-status.json"
+    jq -e --arg request "$follow_up_request" '.request_id == $request and .status == "accepted"' \
+      "$evidence_dir/direct-follow-up-status.json" >/dev/null
+    project "$owner" send "$job_id" --prompt "$follow_up" --request-id "$follow_up_request" \
+      >"$evidence_dir/direct-follow-up.json"
+    jq -e --arg request "$follow_up_request" '.request_id == $request and .status == "accepted"' \
+      "$evidence_dir/direct-follow-up.json" >/dev/null
+    project "$owner" send-status "$job_id" | jq -e --arg request "$follow_up_request" '
+      any(.[]; .request_id == $request and .status == "accepted")
+    ' >/dev/null
+    direct_reject direct-follow-up-conflict 'different input or delivery' \
+      project "$owner" send "$job_id" --prompt "$follow_up changed" --request-id "$follow_up_request"
+    direct_reject direct-follow-up-other-target 'No private follow-up matches this request and target' \
+      project "$owner" send-status "$(new_id)" "$follow_up_request"
+    direct_reject direct-follow-up-teammate 'No private follow-up matches this request and target' \
+      project "$reviewer" send-status "$job_id" "$follow_up_request"
+  else
+    wait "$send_pid"
+  fi
   jq -e '.status == "accepted" or .status == "pending"' "$evidence_dir/direct-follow-up.json" >/dev/null
   wait_for 'the original session receives its follow-up reply' 120 0.25 direct_transcript_has "$native" "$follow_reply"
   wait_for 'the follow-up settles' 120 0.25 direct_observed_job "$job_id" idle
@@ -171,6 +207,10 @@ run_direct_dispatch() {
       ((.activity.latest_assistant_message.preview // "" | contains($reply)) or
         any(.live.live_output.parts[]?; .text | contains($reply)))
   ' --arg key "$session_key" --arg reply "$follow_reply"
+  if [[ -n $follow_up_request ]]; then
+    test "$(provider_turn_count)" -eq "$((turns + 1))"
+    printf '%s\n' "The $provider owner recovered the private follow-up receipt and replayed its ID without another native turn."
+  fi
 
   provider_exercise_input "$job_id" additional "$local_watch"
   wait_for 'native input settles' 120 0.25 direct_observed_job "$job_id" idle

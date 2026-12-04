@@ -7164,6 +7164,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokn-interaction-core",
  "tokn-session-daemon",
  "tokn-session-storage",
  "tower",

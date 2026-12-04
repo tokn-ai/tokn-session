@@ -415,6 +415,26 @@ impl<'a> LocalJobs<'a> {
   }
 
   pub(super) async fn active(&self, id: Uuid) -> Result<(Managed, Receipt)> {
+    let (daemon, receipt, _) = self.control_session(id).await?;
+    Ok((daemon, receipt))
+  }
+
+  pub(super) async fn follow_up_session(&self, id: Uuid) -> Result<(Managed, Receipt)> {
+    self
+      .runs
+      .existing_runner_id()?
+      .context("This job has no saved local runner identity")?;
+    let (daemon, receipt, saved_session_key) = self.control_session(id).await?;
+    ensure!(
+      saved_session_key
+        .as_ref()
+        .is_none_or(|expected| receipt.session_key.as_ref() == Some(expected)),
+      "The daemon receipt belongs to a different native worker session"
+    );
+    Ok((daemon, receipt))
+  }
+
+  async fn control_session(&self, id: Uuid) -> Result<(Managed, Receipt, Option<String>)> {
     let (_, run) = self.load(id).await?;
     let binding = run.managed.context("Local job has no daemon request binding")?;
     let daemon = Managed::existing()
@@ -423,7 +443,8 @@ impl<'a> LocalJobs<'a> {
     let receipt = dispatch::current_receipt(&daemon, &binding)
       .await?
       .context("The daemon has no receipt for this project job")?;
-    Ok((daemon, receipt))
+    let saved_session_key = binding.receipt.and_then(|saved| saved.session_key);
+    Ok((daemon, receipt, saved_session_key))
   }
 
   pub(super) async fn watch(&self, id: Uuid, json: bool) -> Result<()> {
