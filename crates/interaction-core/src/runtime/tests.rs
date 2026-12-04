@@ -1431,6 +1431,34 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
   .unwrap();
 }
 
+async fn advance_baseline_cache(runtime: &RuntimeCoordinator<FakeHost>, adapter: &FakeAdapter, native_id: &str) {
+  let runtime_id = &adapter.descriptor.runtime_id;
+  adapter
+    .events
+    .send(RuntimeEvent {
+      runtime_id: runtime_id.clone(),
+      instance_id: adapter.descriptor.instance_id.clone(),
+      session_id: Some(native_id.into()),
+      sequence: 1,
+      kind: RuntimeEventKind::State(SessionState {
+        session_id: Some(native_id.into()),
+        status: ExecutionState::Idle,
+        model: None,
+        pending_inputs: Some(0),
+        revision: None,
+      }),
+    })
+    .unwrap();
+  wait_until(|| {
+    runtime
+      .0
+      .interactions
+      .snapshot(runtime_id)
+      .is_some_and(|snapshot| snapshot.last_sequence == Some(1))
+  })
+  .await;
+}
+
 #[tokio::test]
 async fn bind_retries_racing_baseline_reads_without_repeating_native_activation() {
   for operation in [Operation::State, Operation::PendingInteractions] {
@@ -1471,31 +1499,8 @@ async fn bind_retries_racing_baseline_reads_without_repeating_native_activation(
         .any(|request| request.command.operation() == operation)
     })
     .await;
-    adapter
-      .events
-      .send(RuntimeEvent {
-        runtime_id: info.runtime_id.clone(),
-        instance_id: info.instance_id.clone(),
-        session_id: Some("native-id".into()),
-        sequence: 1,
-        kind: RuntimeEventKind::State(SessionState {
-          session_id: Some("native-id".into()),
-          status: ExecutionState::Idle,
-          model: None,
-          pending_inputs: Some(0),
-          revision: None,
-        }),
-      })
-      .unwrap();
     // Force the native event to win the first read before allowing its reply.
-    wait_until(|| {
-      runtime
-        .0
-        .interactions
-        .snapshot(&info.runtime_id)
-        .is_some_and(|snapshot| snapshot.last_sequence == Some(1))
-    })
-    .await;
+    advance_baseline_cache(&runtime, &adapter, "native-id").await;
     release.send(()).unwrap();
     let binding = bind.await.unwrap().unwrap();
     let snapshot = runtime.binding_snapshot("read-race").unwrap();
@@ -1530,30 +1535,7 @@ async fn bind_unavailable_baseline_retries_are_bounded_and_require_a_connected_i
       .unwrap();
     let adapter = shared.adapter.lock().unwrap().clone().unwrap();
     if connected {
-      adapter
-        .events
-        .send(RuntimeEvent {
-          runtime_id: info.runtime_id.clone(),
-          instance_id: info.instance_id.clone(),
-          session_id: Some("native-id".into()),
-          sequence: 1,
-          kind: RuntimeEventKind::State(SessionState {
-            session_id: Some("native-id".into()),
-            status: ExecutionState::Idle,
-            model: None,
-            pending_inputs: Some(0),
-            revision: None,
-          }),
-        })
-        .unwrap();
-      wait_until(|| {
-        runtime
-          .0
-          .interactions
-          .snapshot(&info.runtime_id)
-          .is_some_and(|snapshot| snapshot.connected)
-      })
-      .await;
+      advance_baseline_cache(&runtime, &adapter, "native-id").await;
     }
     adapter.unavailable_state.store(true, Ordering::SeqCst);
     let error = runtime
@@ -1576,6 +1558,106 @@ async fn bind_unavailable_baseline_retries_are_bounded_and_require_a_connected_i
     assert_eq!(adapter.resumes.load(Ordering::SeqCst), 1);
     assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
     runtime.shutdown().await;
+  }
+}
+
+#[tokio::test]
+async fn creation_retries_a_racing_baseline_without_repeating_creation_or_input() {
+  for operation in [Operation::State, Operation::PendingInteractions] {
+    let (runtime, shared) = fixture();
+    let native_id = "created-read-race";
+    let created = runtime
+      .create_native(
+        Provider::Codex,
+        std::env::temp_dir(),
+        None,
+        Some(native_id.into()),
+        None,
+      )
+      .await
+      .unwrap();
+    let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+    let (release, wait) = oneshot::channel();
+    *adapter.baseline_wait.lock().unwrap() = Some((operation, wait));
+    let sending = tokio::spawn({
+      let runtime = runtime.clone();
+      let created = created.clone();
+      async move {
+        runtime
+          .execute_created(&created, uuid::Uuid::new_v4().to_string(), first_prompt())
+          .await
+      }
+    });
+    wait_until(|| {
+      adapter
+        .baseline_reads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| request.command.operation() == operation)
+    })
+    .await;
+    advance_baseline_cache(&runtime, &adapter, native_id).await;
+    assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+    release.send(()).unwrap();
+    assert!(matches!(sending.await.unwrap().unwrap(), Reply::Admission(_)));
+    {
+      let reads = adapter.baseline_reads.lock().unwrap();
+      assert_eq!(reads.len(), 3);
+      assert!(reads.iter().all(|request| request.target == created.target));
+      let repeated = reads.iter().filter(|request| request.command.operation() == operation);
+      assert_eq!(repeated.count(), 2);
+    }
+    let binding = runtime
+      .adopt_created(&created, "verified-read-race".into())
+      .await
+      .unwrap();
+    assert_eq!(binding.target, created.target);
+    assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 5);
+    assert_eq!(adapter.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(adapter.sends.load(Ordering::SeqCst), 1);
+    runtime.shutdown().await;
+  }
+}
+
+#[tokio::test]
+async fn creation_returns_the_terminal_baseline_error_without_sending() {
+  let (runtime, shared) = fixture();
+  let native_id = "created-unavailable-baseline";
+  let created = runtime
+    .create_native(
+      Provider::Codex,
+      std::env::temp_dir(),
+      None,
+      Some(native_id.into()),
+      None,
+    )
+    .await
+    .unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  advance_baseline_cache(&runtime, &adapter, native_id).await;
+  adapter.unavailable_state.store(true, Ordering::SeqCst);
+  let error = runtime
+    .execute_created(&created, uuid::Uuid::new_v4().to_string(), first_prompt())
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unavailable);
+  assert_eq!(error.message, "Native state recovery failed");
+  assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 3);
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+fn first_prompt() -> Command {
+  Command::Message {
+    input: MessageInput {
+      text: "first prompt".into(),
+      ..Default::default()
+    },
+    delivery: DeliveryMode::StartOrSteer,
   }
 }
 

@@ -294,31 +294,23 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     command: Command,
   ) -> Result<Reply, InteractionError> {
     self.check_created(created)?;
-    for command in [Command::State, Command::PendingInteractions] {
-      self
-        .0
-        .interactions
-        .execute(InteractionRequest {
-          request_id: uuid::Uuid::new_v4().to_string(),
-          target: created.target.clone(),
-          command,
-        })
-        .await?;
-    }
+    self
+      .recover_session_baseline(&created.target, "create", std::convert::identity)
+      .await?;
     self.check_created(created)?;
     if requires_native_input_guard(&command) {
       self.verify_guarded_input(&created.target, None).await?;
       self.check_created(created)?;
     }
-    self
-      .0
-      .interactions
-      .execute(InteractionRequest {
-        request_id,
-        target: created.target.clone(),
-        command,
-      })
-      .await
+    let request = InteractionRequest {
+      request_id,
+      target: created.target.clone(),
+      command,
+    };
+    if matches!(request.command, Command::State | Command::PendingInteractions) {
+      return self.read_session_baseline(request, std::convert::identity).await;
+    }
+    self.0.interactions.execute(request).await
   }
 
   /// Publish an exact host-verified history key for an already created target.
@@ -335,8 +327,9 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     // First-input validation may have failed before recovering live state.
     // Adopt only after obtaining a fresh baseline; this never resumes native work.
     self
-      .execute_created(created, uuid::Uuid::new_v4().to_string(), Command::State)
+      .recover_session_baseline(&created.target, "adopt", std::convert::identity)
       .await?;
+    self.check_created(created)?;
     self.verify_guarded_input(&created.target, Some(&key)).await?;
     let binding = SessionBinding {
       session_key: key.clone(),

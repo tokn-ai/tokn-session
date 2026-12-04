@@ -1209,43 +1209,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       }
       return Err(error.into_message());
     }
-    for (id, command) in [("state", Command::State), ("pending", Command::PendingInteractions)] {
-      for attempt in 0..3 {
-        self.ensure_open()?;
-        let result = self
-          .0
-          .interactions
-          .execute(InteractionRequest {
-            request_id: format!("bind-{id}-{}", uuid::Uuid::new_v4()),
-            target: target.clone(),
-            command: command.clone(),
-          })
-          .await;
-        match result {
-          Ok(_) => break,
-          Err(error) => {
-            // Native bind events can advance the cache during a baseline read.
-            // Retry only inspection on the same connected instance, never the
-            // activation above or a mutation whose dispatch may be uncertain.
-            let retry = attempt < 2
-              && error.kind == ErrorKind::Unavailable
-              && self
-                .0
-                .interactions
-                .snapshot(&target.runtime_id)
-                .is_some_and(|snapshot| {
-                  snapshot.descriptor.instance_id == target.instance_id
-                    && snapshot.connected
-                    && !snapshot.reattach_required
-                });
-            if !retry {
-              return Err("Could not recover live session state".into());
-            }
-            tokio::task::yield_now().await;
-          }
-        }
-      }
-    }
+    self
+      .recover_session_baseline(&target, "bind", |_| {
+        InteractionError::unavailable("Could not recover live session state")
+      })
+      .await
+      .map_err(|error| error.message)?;
     let binding = SessionBinding {
       session_key: key.clone(),
       profile_id,
@@ -1269,6 +1238,64 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     self.changed();
     Ok(binding)
   }
+
+  async fn recover_session_baseline(
+    &self,
+    target: &SessionTarget,
+    request_label: &str,
+    map_read_error: impl Fn(InteractionError) -> InteractionError,
+  ) -> Result<(), InteractionError> {
+    for (kind, command) in [("state", Command::State), ("pending", Command::PendingInteractions)] {
+      self
+        .read_session_baseline(
+          InteractionRequest {
+            request_id: format!("{request_label}-{kind}-{}", uuid::Uuid::new_v4()),
+            target: target.clone(),
+            command,
+          },
+          &map_read_error,
+        )
+        .await?;
+    }
+    Ok(())
+  }
+
+  async fn read_session_baseline(
+    &self,
+    mut request: InteractionRequest,
+    map_read_error: impl Fn(InteractionError) -> InteractionError,
+  ) -> Result<Reply, InteractionError> {
+    const MAX_READ_ATTEMPTS: usize = 3;
+    let retryable = matches!(request.command, Command::State | Command::PendingInteractions);
+    let mut attempt = 1;
+    loop {
+      self.ensure_open().map_err(InteractionError::unavailable)?;
+      let error = match self.0.interactions.execute(request.clone()).await {
+        Ok(reply) => return Ok(reply),
+        Err(error) => error,
+      };
+      if !retryable || attempt == MAX_READ_ATTEMPTS || error.kind != ErrorKind::Unavailable {
+        return Err(map_read_error(error));
+      }
+      // Native events can advance the cache while a baseline reply is in flight.
+      // Retry the read only on the same connected, recoverable instance.
+      tokio::task::yield_now().await;
+      let target = &request.target;
+      if !self
+        .0
+        .interactions
+        .snapshot(&target.runtime_id)
+        .is_some_and(|snapshot| {
+          snapshot.descriptor.instance_id == target.instance_id && snapshot.connected && !snapshot.reattach_required
+        })
+      {
+        return Err(map_read_error(error));
+      }
+      request.request_id = uuid::Uuid::new_v4().to_string();
+      attempt += 1;
+    }
+  }
+
   pub async fn shutdown(&self) {
     self.0.stopping.store(true, Ordering::Release);
     loop {
