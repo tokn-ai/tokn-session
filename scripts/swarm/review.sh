@@ -3,6 +3,7 @@ run_swarm_review() (
   if [[ ${transport_mode:-loopback} == ssh ]]; then
     source "$scenario_dir/ssh-review-watch.sh"
   fi
+  source "$scenario_dir/review-action-receipts.sh"
   checkout=/fixture/workspaces/export-a
   primary=/fixture/workspaces/swarm-git
   bare_path=/fixture/workspaces/swarm-remote.git
@@ -29,10 +30,10 @@ run_swarm_review() (
   receive_count() { transport | awk '$0=="receive-pack" { n++ } END { print n+0 }'; }
   forge_json() {
     docker exec "$owner" /fixture/out/bun -e '
-      const response = await fetch("http://127.0.0.1:7671/" + process.argv[1]);
+      const response = await fetch("http://127.0.0.1:7671/" + process.argv[1], { method: process.argv[2] });
       if (!response.ok) process.exit(1);
       console.log(await response.text());
-    ' "$1"
+    ' "$1" "${2:-GET}"
   }
 
   verify_squash() {
@@ -594,6 +595,8 @@ run_swarm_review() (
   ' "$evidence_dir/failed-review.json" >/dev/null
   epoch=$(jq -er .shared.epoch "$evidence_dir/failed-review.json")
   review_attention as_reviewer ci_failing "$old" failing
+  comment_review="$evidence_dir/review-action-comment"
+  begin_lost_review_action "$comment_review" "$old" comment "$historical_review_note"
 
   record_shared_ci before-restart "$old" failing
   stop_project
@@ -841,10 +844,26 @@ run_swarm_review() (
   model_counts | jq -e --arg old "$old" '
     .review.heads == [$old] and .review.write_calls == 1 and .review.commit_calls == 1 and .review.replies >= 1
   ' >/dev/null
+  passing_shared_review=$(as_shared_observer job "$job" | jq -cS .review)
+  release_review_action "$comment_review"
+  recover_review_action "$comment_review" "$old" comment "$historical_review_note" true
+  test "$(as_shared_observer job "$job" | jq -cS .review)" = "$passing_shared_review"
+
   source "$scenario_dir/watcher-recovery.sh"
   exercise_watcher_recovery
-  as_reviewer review-action "$job" --expect-base "$base" --expect-head "$revised" --event approve |
-    jq -e --arg revised "$revised" '.commit_id == $revised and .state == "APPROVED"' >/dev/null
+  approval_review="$evidence_dir/review-action-approval"
+  begin_lost_review_action "$approval_review" "$revised" approve "$approval_review_note"
+  release_review_action "$approval_review"
+  reject_review_action_mismatches "$approval_review"
+  recover_review_action "$approval_review" "$revised" approve "$approval_review_note" false
+  as_reviewer review-action-status "$job" >"$evidence_dir/review-action-list.json"
+  jq -es '
+    (.[0] | sort_by(.request_id)) == ([.[1], .[2]] | map(.historical = null) | sort_by(.request_id))
+  ' "$evidence_dir/review-action-list.json" "$comment_review-status.json" "$approval_review-status.json" >/dev/null
+  forge_json audit >"$evidence_dir/review-action-recovered-audit.json"
+  verify_review_action_forge_audit "$evidence_dir/review-action-recovered-audit.json"
+  verify_shared_review_action_privacy
+  printf '%s\n' 'The reviewer recovered the lost historical comment and current approval. Each was posted once to its exact commit.'
   selected_merge=(merge "$job" --expect-base "$base" --expect-head "$revised")
   merge_puts=1
   case $merge_case in
@@ -971,6 +990,7 @@ run_swarm_review() (
   verify_watcher_recovery_lifecycle
   wait_for 'the revoked member peer route to end' 80 0.25 peer_route_revocation_seen
   forge_json audit >"$evidence_dir/forge-audit.json"
+  verify_review_action_forge_audit "$evidence_dir/forge-audit.json"
   jq -e --arg old "$old" --arg revised "$revised" --arg base "$base" --arg merged "$merged" --argjson merge_puts "$merge_puts" '
     any(.checks[]; .head_sha == $old and .conclusion == "failure") and
     any(.checks[]; .head_sha == $revised and .conclusion == "success") and
@@ -979,6 +999,7 @@ run_swarm_review() (
     ([.writes[] | [.actor,.method,.endpoint]] == [
       ["observer","POST","repos/fixture-owner/swarm-reviews/pulls"],
       ["pilot","POST","repos/fixture-owner/swarm-reviews/pulls"],
+      ["reviewer","POST","repos/fixture-owner/swarm-reviews/pulls/7/reviews"],
       ["reviewer","POST","repos/fixture-owner/swarm-reviews/pulls/7/reviews"]] +
       [range($merge_puts) | ["reviewer","PUT","repos/fixture-owner/swarm-reviews/pulls/7/merge-async"]])
   ' "$evidence_dir/forge-audit.json" >/dev/null

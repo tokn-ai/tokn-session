@@ -747,7 +747,7 @@ fn print_review(snapshot: &review::Snapshot) -> Result<()> {
       "Review  {}  {revision}  {commit}",
       terminal_text(&review.state)
     ))?;
-    if let Some(body) = &review.body {
+    if let Some(body) = review.body() {
       let preview: String = terminal_text(body).chars().take(240).collect();
       if !preview.is_empty() {
         print_line(format_args!("  {preview}"))?;

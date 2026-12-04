@@ -1,0 +1,560 @@
+use std::{
+  fs::{self, File},
+  io::{self, Write},
+  path::{Path, PathBuf},
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use tokn_session_storage::{acquire_private_lock, read_private_json, try_acquire_private_lock, update_private_json};
+use uuid::Uuid;
+
+use crate::forge::{
+  GitHubCliNotStarted, REVIEW_MARKER_PREFIX, Review, ReviewAuth, ReviewEvent, validate_commit, validate_review_body,
+};
+use crate::{print_json, print_line};
+
+use super::super::transport::retryable_project_read;
+use super::{ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, selected, verify_selected};
+
+const VERSION: u32 = 1;
+const MAX_RECORD_BYTES: u64 = 8 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+  version: u32,
+  request_id: Uuid,
+  job: Uuid,
+  link: SharedReviewLink,
+  epoch: u64,
+  base_sha: String,
+  head_sha: String,
+  event: ReviewEvent,
+  author: u64,
+  body_digest: [u8; 32],
+  created_at_ms: u64,
+  phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum Phase {
+  Unknown,
+  NotSent,
+  Submitted { review_id: u64 },
+}
+
+#[derive(Serialize)]
+struct Summary<'a> {
+  request_id: Uuid,
+  job: Uuid,
+  repository: &'a str,
+  pull_number: u64,
+  epoch: u64,
+  base_sha: &'a str,
+  head_sha: &'a str,
+  event: ReviewEvent,
+  status: &'static str,
+  review_id: Option<u64>,
+  historical: Option<bool>,
+  created_at_ms: u64,
+}
+
+impl Intent {
+  fn summary(&self, historical: Option<bool>) -> Summary<'_> {
+    let (status, review_id) = match self.phase {
+      Phase::Unknown => ("unknown", None),
+      Phase::NotSent => ("not_sent", None),
+      Phase::Submitted { review_id } => ("submitted", Some(review_id)),
+    };
+    Summary {
+      request_id: self.request_id,
+      job: self.job,
+      repository: &self.link.repository,
+      pull_number: self.link.number,
+      epoch: self.epoch,
+      base_sha: &self.base_sha,
+      head_sha: &self.head_sha,
+      event: self.event,
+      status,
+      review_id,
+      historical,
+      created_at_ms: self.created_at_ms,
+    }
+  }
+
+  fn verify_input(&self, revision: (&str, &str), event: ReviewEvent, body: &str) -> Result<()> {
+    ensure!(
+      self.base_sha == revision.0
+        && self.head_sha == revision.1
+        && self.event == event
+        && self.body_digest == body_digest(body),
+      "This review request already has a different revision, event, or body"
+    );
+    Ok(())
+  }
+
+  fn verify_author(&self, author: u64) -> Result<()> {
+    ensure!(
+      self.author == author,
+      "Switch to the original GitHub account to inspect this review request"
+    );
+    Ok(())
+  }
+
+  fn matches(&self, review: &Review) -> bool {
+    review.id > 0
+      && review.author_id() == Some(self.author)
+      && review
+        .commit_id
+        .as_deref()
+        .is_some_and(|commit| commit == self.head_sha)
+      && review.state == self.event.submitted_state()
+      && review
+        .raw_body()
+        .is_some_and(|body| body_digest(body) == self.body_digest)
+  }
+
+  fn match_readback(&self, reviews: Vec<Review>) -> Result<Option<Review>> {
+    let mut matches = reviews.into_iter().filter(|review| self.matches(review));
+    let Some(review) = matches.next() else {
+      return Ok(None);
+    };
+    ensure!(
+      matches.next().is_none(),
+      "GitHub returned more than one matching review"
+    );
+    if let Phase::Submitted { review_id } = self.phase {
+      ensure!(
+        review_id == review.id,
+        "GitHub returned a different review ID for this request"
+      );
+    }
+    Ok(Some(review))
+  }
+
+  async fn readback(&self, auth: &ReviewAuth) -> Result<Option<Review>> {
+    let link = forge_link(&self.link);
+    let repository = auth.repository(&link.repository.full_name).await?;
+    ensure!(
+      repository.id == link.repository.id,
+      "The original review belongs to a different GitHub repository"
+    );
+    let reviews = auth.reviews(&repository, link.number).await?;
+    self.match_readback(reviews)
+  }
+}
+
+impl ReviewJobs<'_> {
+  pub(in crate::project) async fn submit(
+    &self,
+    root: &Path,
+    job: Uuid,
+    revision: (&str, &str),
+    event: ReviewEvent,
+    note: Option<&str>,
+    request_id: Option<Uuid>,
+  ) -> Result<Review> {
+    validate_commit(revision.0)?;
+    validate_commit(revision.1)?;
+    let store = self.review_action_store(root)?;
+    let id = request_id.unwrap_or_else(Uuid::new_v4);
+    ensure!(!id.is_nil(), "A review request ID cannot be nil");
+    let body = marked_body(id, event, note)?;
+
+    if request_id.is_some() {
+      // A supplied ID grants only readback of an existing local intent.
+      let initial = store.find(job, id)?;
+      self.read_existing_review(job).await?;
+      let auth = ReviewAuth::connect().await?;
+      initial.verify_author(auth.author_id())?;
+      initial.verify_input(revision, event, &body)?;
+      let _operation = store.lock(id)?;
+      let mut record = store.find(job, id)?;
+      ensure!(record.phase != Phase::NotSent, "The original review was not sent");
+      let review = record
+        .readback(&auth)
+        .await?
+        .with_context(|| format!("GitHub has no confirmed match for review request {id}"))?;
+      store.set_phase(&mut record, Phase::Submitted { review_id: review.id })?;
+      return Ok(review);
+    }
+
+    let view = self.current(job).await?;
+    let evidence = selected(&view, revision.0, revision.1)?;
+    let link = forge_link(&view.link);
+    let _operation = store.lock(id)?;
+    let auth = ReviewAuth::connect().await?;
+    verify_selected(&link, evidence).await?;
+    let mut record = Intent {
+      version: VERSION,
+      request_id: id,
+      job,
+      link: view.link,
+      epoch: view.epoch,
+      base_sha: revision.0.into(),
+      head_sha: revision.1.into(),
+      event,
+      author: auth.author_id(),
+      body_digest: body_digest(&body),
+      created_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?,
+      phase: Phase::Unknown,
+    };
+    store.save(None, &record)?;
+    let _ = writeln!(io::stderr().lock(), "GitHub review request {id}");
+    let result = auth
+      .submit_review(&link.repository, link.number, revision.1, event, Some(&body))
+      .await;
+    let review = match result {
+      Ok(review) => review,
+      Err(error) => {
+        if error.is::<GitHubCliNotStarted>() {
+          store.set_phase(&mut record, Phase::NotSent)?;
+        }
+        return Err(error).with_context(|| format!("Inspect review request {id} with review-action-status"));
+      }
+    };
+    ensure!(
+      record.matches(&review),
+      "GitHub did not confirm the exact review request {id}; inspect it with review-action-status"
+    );
+    store
+      .set_phase(&mut record, Phase::Submitted { review_id: review.id })
+      .with_context(|| format!("Inspect review request {id} with review-action-status"))?;
+    Ok(review)
+  }
+
+  pub(in crate::project) async fn action_status(
+    &self,
+    root: &Path,
+    job: Uuid,
+    request_id: Option<Uuid>,
+    json: bool,
+  ) -> Result<()> {
+    let store = self.review_action_store(root)?;
+    let Some(id) = request_id else {
+      let mut records = store.list(job)?;
+      if !records.is_empty() {
+        self.read_existing_review(job).await?;
+        let author = ReviewAuth::connect().await?.author_id();
+        records.retain(|record| record.author == author);
+      }
+      let summaries: Vec<_> = records.iter().map(|record| record.summary(None)).collect();
+      return if json {
+        print_json(&summaries)
+      } else if summaries.is_empty() {
+        print_line(format_args!(
+          "No private GitHub review requests recorded for this job and account"
+        ))
+      } else {
+        for summary in summaries {
+          print_action(&summary)?;
+        }
+        Ok(())
+      };
+    };
+    ensure!(!id.is_nil(), "A review request ID cannot be nil");
+    let mut record = store.find(job, id)?;
+    let current = self.read_existing_review(job).await?;
+    let auth = ReviewAuth::connect().await?;
+    record.verify_author(auth.author_id())?;
+    if record.phase == Phase::Unknown
+      && let Some(_operation) = store.try_lock(id)?
+    {
+      record = store.find(job, id)?;
+      if record.phase == Phase::Unknown
+        && let Ok(Some(review)) = record.readback(&auth).await
+      {
+        store.set_phase(&mut record, Phase::Submitted { review_id: review.id })?;
+      }
+    }
+    let historical = match current {
+      Some(view) if view.epoch != record.epoch || view.link != record.link => Some(true),
+      Some(view) => forge_link(&view.link)
+        .current()
+        .await
+        .ok()
+        .map(|pull| pull.base.sha != record.base_sha || pull.head.sha != record.head_sha),
+      None => None,
+    };
+    let summary = record.summary(historical);
+    if json {
+      print_json(&summary)
+    } else {
+      print_action(&summary)
+    }
+  }
+
+  async fn read_existing_review(&self, job: Uuid) -> Result<Option<ProjectReview>> {
+    match self.linked(job).await {
+      Err(error) if retryable_project_read(&error) => Ok(None),
+      result => result,
+    }
+  }
+
+  fn review_action_store(&self, root: &Path) -> Result<Store> {
+    Ok(Store {
+      directory: cli::private_path(&root.join("review-actions"))?
+        .join(self.credential.project_id.to_string())
+        .join(self.credential.member_id.to_string()),
+    })
+  }
+}
+
+fn print_action(summary: &Summary<'_>) -> Result<()> {
+  let selection = match summary.historical {
+    Some(true) => "previous revision",
+    Some(false) => "current revision",
+    None => "current revision unconfirmed",
+  };
+  print_line(format_args!(
+    "{}  {}  {:?}  {}#{}  base {}  head {}  {}",
+    summary.request_id,
+    summary.status,
+    summary.event,
+    summary.repository,
+    summary.pull_number,
+    summary.base_sha,
+    summary.head_sha,
+    selection
+  ))?;
+  if let Some(review_id) = summary.review_id {
+    print_line(format_args!("GitHub review {review_id}"))?;
+  }
+  Ok(())
+}
+
+fn marked_body(request_id: Uuid, event: ReviewEvent, note: Option<&str>) -> Result<String> {
+  validate_review_body(event, note)?;
+  ensure!(
+    note.is_none_or(|note| !note.contains(REVIEW_MARKER_PREFIX)),
+    "Review body contains a reserved Swarm review marker"
+  );
+  let marker = format!("{REVIEW_MARKER_PREFIX}{request_id} -->");
+  let body = match note {
+    Some(note) => format!("{note}\n\n{marker}"),
+    None => marker,
+  };
+  validate_review_body(event, Some(&body))?;
+  Ok(body)
+}
+
+fn body_digest(body: &str) -> [u8; 32] {
+  blake3::derive_key("tokn swarm review action body v1", body.as_bytes())
+}
+
+struct Store {
+  directory: PathBuf,
+}
+
+struct Operation(File);
+
+impl Drop for Operation {
+  fn drop(&mut self) {
+    let _ = self.0.unlock();
+  }
+}
+
+impl Store {
+  fn path(&self, id: Uuid) -> PathBuf {
+    self.directory.join(format!("{id}.json"))
+  }
+
+  fn lock(&self, id: Uuid) -> Result<Operation> {
+    acquire_private_lock(&self.path(id).with_extension("operation.lock"))
+      .map(Operation)
+      .map_err(anyhow::Error::msg)
+  }
+
+  fn try_lock(&self, id: Uuid) -> Result<Option<Operation>> {
+    try_acquire_private_lock(&self.path(id).with_extension("operation.lock"))
+      .map(|file| file.map(Operation))
+      .map_err(anyhow::Error::msg)
+  }
+
+  fn read(&self, id: Uuid) -> Result<Option<Intent>> {
+    let record: Option<Intent> = read_private_json(&self.path(id), MAX_RECORD_BYTES).map_err(anyhow::Error::msg)?;
+    ensure!(
+      record
+        .as_ref()
+        .is_none_or(|record| record.version == VERSION && record.request_id == id),
+      "The private review record does not match its request"
+    );
+    Ok(record)
+  }
+
+  fn find(&self, job: Uuid, id: Uuid) -> Result<Intent> {
+    self
+      .read(id)?
+      .filter(|record| record.job == job)
+      .context("No private review request matches this ID and job")
+  }
+
+  fn list(&self, job: Uuid) -> Result<Vec<Intent>> {
+    let entries = match fs::read_dir(&self.directory) {
+      Ok(entries) => entries,
+      Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+      Err(error) => return Err(error.into()),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+      let path = entry?.path();
+      if path.extension().is_some_and(|extension| extension == "json")
+        && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+        && let Ok(id) = Uuid::parse_str(stem)
+        && let Some(record) = self.read(id)?
+        && record.job == job
+      {
+        records.push(record);
+      }
+    }
+    records.sort_unstable_by_key(|record| std::cmp::Reverse((record.created_at_ms, record.request_id)));
+    Ok(records)
+  }
+
+  fn save(&self, previous: Option<&Intent>, record: &Intent) -> Result<()> {
+    update_private_json(
+      &self.path(record.request_id),
+      MAX_RECORD_BYTES,
+      |current: Option<Intent>| {
+        if current.as_ref() != previous {
+          return Err("The private review receipt changed during this operation".into());
+        }
+        Ok(record.clone())
+      },
+    )
+    .map(|_| ())
+    .map_err(anyhow::Error::msg)
+  }
+
+  fn set_phase(&self, record: &mut Intent, phase: Phase) -> Result<()> {
+    if record.phase != phase {
+      ensure!(
+        record.phase == Phase::Unknown,
+        "The original review already has a different outcome"
+      );
+      let updated = Intent {
+        phase,
+        ..record.clone()
+      };
+      self.save(Some(record), &updated)?;
+      *record = updated;
+    }
+    Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const BODY: &str = "Synthetic note for the reviewed revision.";
+
+  fn intent() -> (Intent, String) {
+    let request_id = Uuid::new_v4();
+    let event = ReviewEvent::Comment;
+    let body = marked_body(request_id, event, Some(BODY)).unwrap();
+    (
+      Intent {
+        version: VERSION,
+        request_id,
+        job: Uuid::new_v4(),
+        link: SharedReviewLink {
+          repository_id: 42,
+          repository: "fixture-owner/reviews".into(),
+          number: 7,
+          base_branch: "dev".into(),
+          head_branch: "feature".into(),
+        },
+        epoch: 1,
+        base_sha: BASE.into(),
+        head_sha: HEAD.into(),
+        event,
+        author: 102,
+        body_digest: body_digest(&body),
+        created_at_ms: 1,
+        phase: Phase::Unknown,
+      },
+      body,
+    )
+  }
+
+  fn review(id: u64, head: &str, state: &str, author: u64, body: &str) -> Review {
+    serde_json::from_value(json!({
+      "id": id,
+      "commit_id": head,
+      "state": state,
+      "user": { "id": author },
+      "body": body,
+      "html_url": "https://example.invalid/fixture-review"
+    }))
+    .unwrap()
+  }
+
+  #[test]
+  fn rejects_a_different_request_body_event_revision_or_account() {
+    let (saved, body) = intent();
+    assert!(saved.verify_input((BASE, HEAD), ReviewEvent::Comment, &body).is_ok());
+    assert!(saved.verify_input((HEAD, HEAD), ReviewEvent::Comment, &body).is_err());
+    assert!(saved.verify_input((BASE, BASE), ReviewEvent::Comment, &body).is_err());
+    assert!(saved.verify_input((BASE, HEAD), ReviewEvent::Approve, &body).is_err());
+    assert!(saved.verify_input((BASE, HEAD), ReviewEvent::Comment, BODY).is_err());
+    assert!(saved.verify_author(102).is_ok());
+    assert!(saved.verify_author(103).is_err());
+    assert!(marked_body(saved.request_id, ReviewEvent::Comment, Some(&body)).is_err());
+  }
+
+  #[test]
+  fn recovers_only_one_matching_review_and_preserves_the_saved_review_id() {
+    let (mut saved, body) = intent();
+    let nonmatches = vec![
+      review(1, HEAD, "COMMENTED", 102, BODY),
+      review(2, HEAD, "COMMENTED", 103, &body),
+      review(3, BASE, "COMMENTED", 102, &body),
+      review(4, HEAD, "APPROVED", 102, &body),
+    ];
+    assert!(saved.match_readback(nonmatches).unwrap().is_none());
+    let exact = || review(5, HEAD, "COMMENTED", 102, &body);
+    assert_eq!(saved.match_readback(vec![exact()]).unwrap().unwrap().id, 5);
+    assert!(
+      saved
+        .match_readback(vec![exact(), review(6, HEAD, "COMMENTED", 102, &body)])
+        .is_err()
+    );
+    saved.phase = Phase::Submitted { review_id: 5 };
+    assert!(
+      saved
+        .match_readback(vec![review(6, HEAD, "COMMENTED", 102, &body)])
+        .is_err()
+    );
+  }
+
+  #[test]
+  fn persists_only_private_receipt_evidence_and_keeps_the_original_outcome() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut saved, _) = intent();
+    let store = Store {
+      directory: directory.path().into(),
+    };
+    let _operation = store.lock(saved.request_id).unwrap();
+    store.save(None, &saved).unwrap();
+    assert!(store.save(None, &saved).is_err());
+    assert!(store.find(Uuid::new_v4(), saved.request_id).is_err());
+    assert_eq!(store.find(saved.job, saved.request_id).unwrap(), saved);
+    assert!(!fs::read_to_string(store.path(saved.request_id)).unwrap().contains(BODY));
+    store.set_phase(&mut saved, Phase::Submitted { review_id: 5 }).unwrap();
+    assert!(store.set_phase(&mut saved, Phase::NotSent).is_err());
+    assert_eq!(store.list(saved.job).unwrap(), vec![saved.clone()]);
+    let summary = serde_json::to_value(saved.summary(Some(true))).unwrap();
+    assert_eq!(summary["status"], "submitted");
+    assert_eq!(summary["review_id"], 5);
+    assert_eq!(summary["historical"], true);
+    assert!(summary.get("author").is_none());
+    assert!(summary.get("body_digest").is_none());
+  }
+}

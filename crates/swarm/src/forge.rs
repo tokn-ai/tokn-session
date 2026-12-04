@@ -1,11 +1,11 @@
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use std::{fmt, io};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use tokio::{
   io::{AsyncReadExt, AsyncWriteExt},
   process::Command,
@@ -17,6 +17,7 @@ const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DIFF_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WRITE_RESPONSE_BYTES: u64 = 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_AUTH_TOKEN_BYTES: u64 = 4096;
 const MAX_REVIEW_BODY_BYTES: usize = 64 * 1024;
 const MAX_PULL_TITLE_BYTES: usize = 256;
 const MAX_PULL_BODY_BYTES: usize = 64 * 1024;
@@ -28,8 +29,30 @@ const API_VERSION: &str = "X-GitHub-Api-Version: 2026-03-10";
 const JSON_MEDIA: &str = "application/vnd.github+json";
 const SQUASH: &str = "squash";
 const DIRECT_MERGE: &str = "direct_merge";
+pub(crate) const REVIEW_MARKER_PREFIX: &str = "<!-- tokn-swarm-review:";
 
 pub(crate) struct GitHub;
+
+pub(crate) struct ReviewAuth {
+  executable: OsString,
+  token: String,
+  author_id: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Gh<'a> {
+  executable: &'a OsStr,
+  token: Option<&'a str>,
+}
+
+impl<'a> Gh<'a> {
+  fn new(executable: &'a OsStr) -> Self {
+    Self {
+      executable,
+      token: None,
+    }
+  }
+}
 
 #[derive(Debug)]
 pub(crate) struct GitHubCliNotStarted(io::Error);
@@ -148,11 +171,64 @@ pub(crate) struct Review {
   pub(crate) id: u64,
   pub(crate) commit_id: Option<String>,
   pub(crate) state: String,
-  pub(crate) body: Option<String>,
+  #[serde(serialize_with = "serialize_review_body")]
+  body: Option<String>,
   pub(crate) html_url: String,
+  #[serde(skip_serializing)]
+  user: Option<GitHubActor>,
 }
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum, Serialize)]
+impl Review {
+  pub(crate) fn author_id(&self) -> Option<u64> {
+    self.user.as_ref().and_then(GitHubActor::positive_id)
+  }
+
+  pub(crate) fn raw_body(&self) -> Option<&str> {
+    self.body.as_deref()
+  }
+
+  pub(crate) fn body(&self) -> Option<&str> {
+    self.raw_body().and_then(visible_review_body)
+  }
+}
+
+#[derive(Deserialize)]
+struct GitHubActor {
+  id: Option<u64>,
+}
+
+impl GitHubActor {
+  fn positive_id(&self) -> Option<u64> {
+    self.id.filter(|id| *id > 0)
+  }
+}
+
+fn serialize_review_body<S: Serializer>(body: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+  body.as_deref().and_then(visible_review_body).serialize(serializer)
+}
+
+fn visible_review_body(body: &str) -> Option<&str> {
+  let Some((note, request_id)) = body.rsplit_once(REVIEW_MARKER_PREFIX) else {
+    return Some(body);
+  };
+  let Some(request_id) = request_id.strip_suffix(" -->") else {
+    return Some(body);
+  };
+  if request_id.len() != 36 || Uuid::try_parse(request_id).is_err() {
+    return Some(body);
+  }
+  if note.is_empty() {
+    return None;
+  }
+  Some(
+    note
+      .strip_suffix("\n\n")
+      .or_else(|| note.strip_suffix('\n'))
+      .unwrap_or(note),
+  )
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum ReviewEvent {
   Comment,
@@ -161,7 +237,7 @@ pub(crate) enum ReviewEvent {
 }
 
 impl ReviewEvent {
-  fn submitted_state(self) -> &'static str {
+  pub(crate) fn submitted_state(self) -> &'static str {
     match self {
       Self::Comment => "COMMENTED",
       Self::Approve => "APPROVED",
@@ -259,11 +335,7 @@ impl PendingMerge {
 
 impl GitHub {
   pub(crate) async fn repository(remote_slug: &str) -> Result<Repository> {
-    validate_repository(remote_slug)?;
-    let repository: Repository = read_json(&format!("repos/{remote_slug}"), false).await?;
-    validate_repository(&repository.full_name)?;
-    ensure!(repository.id != 0, "GitHub did not return a valid repository identity");
-    Ok(repository)
+    read_repository(Gh::new(OsStr::new("gh")), remote_slug).await
   }
 
   pub(crate) async fn pull(repository: &Repository, number: u64) -> Result<Pull> {
@@ -307,28 +379,7 @@ impl GitHub {
   }
 
   pub(crate) async fn reviews(repository: &Repository, number: u64) -> Result<Vec<Review>> {
-    ensure!(number > 0, "PR number must be positive");
-    let pages = read_json::<Vec<Vec<Review>>>(
-      &repo_endpoint(repository, &format!("pulls/{number}/reviews?per_page=100"))?,
-      true,
-    )
-    .await?;
-    let reviews: Vec<_> = pages.into_iter().flatten().collect();
-    ensure!(
-      reviews.iter().map(|review| review.id).collect::<HashSet<_>>().len() == reviews.len(),
-      "GitHub review pages changed during the read"
-    );
-    Ok(reviews)
-  }
-
-  pub(crate) async fn submit_review(
-    repository: &Repository,
-    number: u64,
-    head: &str,
-    event: ReviewEvent,
-    body: Option<&str>,
-  ) -> Result<Review> {
-    submit_review(OsStr::new("gh"), repository, number, head, event, body).await
+    read_reviews(Gh::new(OsStr::new("gh")), repository, number).await
   }
 
   pub(crate) async fn request_squash(repository: &Repository, number: u64, head: &str) -> Result<MergeAdmission> {
@@ -349,7 +400,7 @@ impl GitHub {
     validate_commit(head)?;
     let endpoint = repo_endpoint(repository, &format!("compare/{base}...{head}"))?;
     let diff = read(
-      OsStr::new("gh"),
+      Gh::new(OsStr::new("gh")),
       &endpoint,
       "application/vnd.github.diff",
       false,
@@ -357,6 +408,68 @@ impl GitHub {
     )
     .await?;
     String::from_utf8(diff).context("the commit diff response is not UTF-8")
+  }
+}
+
+impl ReviewAuth {
+  pub(crate) async fn connect() -> Result<Self> {
+    Self::connect_using(OsStr::new("gh")).await
+  }
+
+  async fn connect_using(executable: &OsStr) -> Result<Self> {
+    let mut command = silent_gh(executable);
+    command.args(["auth", "token", "--hostname", "github.com"]);
+    let (status, bytes) = capture(command, None, MAX_AUTH_TOKEN_BYTES).await?;
+    ensure!(
+      status.success(),
+      "Could not read the active GitHub credential; check gh auth status"
+    );
+    let mut token = String::from_utf8(bytes).map_err(|_| anyhow!("GitHub CLI returned an invalid credential"))?;
+    token.truncate(token.trim_ascii_end().len());
+    ensure!(
+      !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+      "GitHub CLI returned an invalid credential"
+    );
+    let author_id = read_viewer_id(Gh {
+      executable,
+      token: Some(&token),
+    })
+    .await?;
+    Ok(Self {
+      executable: executable.into(),
+      token,
+      author_id,
+    })
+  }
+
+  fn gh(&self) -> Gh<'_> {
+    Gh {
+      executable: &self.executable,
+      token: Some(&self.token),
+    }
+  }
+
+  pub(crate) fn author_id(&self) -> u64 {
+    self.author_id
+  }
+
+  pub(crate) async fn repository(&self, remote_slug: &str) -> Result<Repository> {
+    read_repository(self.gh(), remote_slug).await
+  }
+
+  pub(crate) async fn reviews(&self, repository: &Repository, number: u64) -> Result<Vec<Review>> {
+    read_reviews(self.gh(), repository, number).await
+  }
+
+  pub(crate) async fn submit_review(
+    &self,
+    repository: &Repository,
+    number: u64,
+    head: &str,
+    event: ReviewEvent,
+    body: Option<&str>,
+  ) -> Result<Review> {
+    submit_review(self.gh(), repository, number, head, event, body).await
   }
 }
 
@@ -375,6 +488,18 @@ pub(crate) fn validate_pull_text(title: &str, body: &str) -> Result<()> {
         .chars()
         .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t')),
     "Pull request body must fit in {MAX_PULL_BODY_BYTES} bytes and use supported whitespace"
+  );
+  Ok(())
+}
+
+pub(crate) fn validate_review_body(event: ReviewEvent, body: Option<&str>) -> Result<()> {
+  ensure!(
+    matches!(event, ReviewEvent::Approve) || body.is_some_and(|body| !body.trim().is_empty()),
+    "A comment or request for changes requires a review body"
+  );
+  ensure!(
+    body.is_none_or(|body| body.len() <= MAX_REVIEW_BODY_BYTES && !body.contains('\0')),
+    "Review body must fit in {MAX_REVIEW_BODY_BYTES} bytes and contain no NUL"
   );
   Ok(())
 }
@@ -411,7 +536,7 @@ async fn create_pull(
     title,
     body,
   })?;
-  let (status, data) = versioned_request(gh, "POST", &endpoint, Some(&payload)).await?;
+  let (status, data) = versioned_request(Gh::new(gh), "POST", &endpoint, Some(&payload)).await?;
   let (http_status, body) = split_http_response(&data)?;
   if matches!(http_status, 401 | 403 | 404) {
     let rejection: ForgeErrorResponse =
@@ -447,7 +572,7 @@ async fn pull_candidates(gh: &OsStr, repository: &Repository, head_branch: &str)
     .append_pair("head", &format!("{owner}:{head_branch}"))
     .append_pair("per_page", "100");
   let endpoint = format!("{endpoint}?{}", url.query().context("Missing pull request query")?);
-  let bytes = read(gh, &endpoint, JSON_MEDIA, true, MAX_JSON_BYTES).await?;
+  let bytes = read(Gh::new(gh), &endpoint, JSON_MEDIA, true, MAX_JSON_BYTES).await?;
   let pages: Vec<Vec<PullCandidate>> =
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("GitHub returned invalid pull request candidates"))?;
   ensure!(!pages.is_empty(), "GitHub returned an incomplete pull request list");
@@ -465,7 +590,7 @@ async fn pull_candidates(gh: &OsStr, repository: &Repository, head_branch: &str)
 }
 
 async fn submit_review(
-  gh: &OsStr,
+  gh: Gh<'_>,
   repository: &Repository,
   number: u64,
   head: &str,
@@ -473,14 +598,7 @@ async fn submit_review(
   body: Option<&str>,
 ) -> Result<Review> {
   validate_commit(head)?;
-  ensure!(
-    matches!(event, ReviewEvent::Approve) || body.is_some_and(|body| !body.trim().is_empty()),
-    "A comment or request for changes requires a review body"
-  );
-  ensure!(
-    body.is_none_or(|body| body.len() <= MAX_REVIEW_BODY_BYTES && !body.contains('\0')),
-    "Review body must fit in {MAX_REVIEW_BODY_BYTES} bytes and contain no NUL"
-  );
+  validate_review_body(event, body)?;
   let endpoint = pull_write_endpoint(repository, number, "reviews")?;
   let payload = serde_json::to_vec(&ReviewRequest {
     commit_id: head,
@@ -511,7 +629,7 @@ async fn request_squash(gh: &OsStr, repository: &Repository, number: u64, head: 
     merge_action: DIRECT_MERGE,
     bypass_rules: false,
   })?;
-  let (status, data) = versioned_request(gh, "PUT", &endpoint, Some(&payload)).await?;
+  let (status, data) = versioned_request(Gh::new(gh), "PUT", &endpoint, Some(&payload)).await?;
   let (http_status, body) = split_http_response(&data)?;
   if matches!(http_status, 401 | 403 | 404 | 422) {
     let rejection: ForgeErrorResponse =
@@ -564,7 +682,7 @@ async fn wait_squash(
   let status_endpoint = format!("{endpoint}/{uuid}");
   let poll = async {
     loop {
-      let response: AsyncMerge = versioned_json(gh, "GET", &status_endpoint, None, 200).await?;
+      let response: AsyncMerge = versioned_json(Gh::new(gh), "GET", &status_endpoint, None, 200).await?;
       match response {
         AsyncMerge::Pending(current) => current.verify(head, Some(uuid))?,
         AsyncMerge::Merged { sha } => {
@@ -667,7 +785,7 @@ async fn read_git_commit(gh: &OsStr, repository: &Repository, sha: &str) -> Resu
   ensure!(repository.id > 0, "expected a verified GitHub repository identity");
   let sha = sha.to_ascii_lowercase();
   let endpoint = repo_endpoint(repository, &format!("git/commits/{sha}"))?;
-  let bytes = read(gh, &endpoint, JSON_MEDIA, false, MAX_JSON_BYTES).await?;
+  let bytes = read(Gh::new(gh), &endpoint, JSON_MEDIA, false, MAX_JSON_BYTES).await?;
   let response: GitCommitResponse =
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("GitHub returned an invalid commit object"))?;
   validate_commit(&response.sha)?;
@@ -684,11 +802,49 @@ async fn read_git_commit(gh: &OsStr, repository: &Repository, sha: &str) -> Resu
 }
 
 async fn read_json<T: DeserializeOwned>(endpoint: &str, paginate: bool) -> Result<T> {
-  let data = read(OsStr::new("gh"), endpoint, JSON_MEDIA, paginate, MAX_JSON_BYTES).await?;
+  read_json_using(Gh::new(OsStr::new("gh")), endpoint, paginate).await
+}
+
+async fn read_json_using<T: DeserializeOwned>(gh: Gh<'_>, endpoint: &str, paginate: bool) -> Result<T> {
+  let data = read(gh, endpoint, JSON_MEDIA, paginate, MAX_JSON_BYTES).await?;
   serde_json::from_slice(&data).with_context(|| format!("invalid GitHub response for {endpoint}"))
 }
 
-async fn read(gh: &OsStr, endpoint: &str, accept: &str, paginate: bool, limit: u64) -> Result<Vec<u8>> {
+async fn read_repository(gh: Gh<'_>, remote_slug: &str) -> Result<Repository> {
+  validate_repository(remote_slug)?;
+  let repository: Repository = read_json_using(gh, &format!("repos/{remote_slug}"), false).await?;
+  validate_repository(&repository.full_name)?;
+  ensure!(repository.id != 0, "GitHub did not return a valid repository identity");
+  Ok(repository)
+}
+
+async fn read_reviews(gh: Gh<'_>, repository: &Repository, number: u64) -> Result<Vec<Review>> {
+  ensure!(number > 0, "PR number must be positive");
+  let pages = read_json_using::<Vec<Vec<Review>>>(
+    gh,
+    &repo_endpoint(repository, &format!("pulls/{number}/reviews?per_page=100"))?,
+    true,
+  )
+  .await?;
+  ensure!(!pages.is_empty(), "GitHub returned an incomplete review list");
+  let reviews: Vec<_> = pages.into_iter().flatten().collect();
+  ensure!(
+    reviews.iter().map(|review| review.id).collect::<HashSet<_>>().len() == reviews.len(),
+    "GitHub review pages changed during the read"
+  );
+  Ok(reviews)
+}
+
+async fn read_viewer_id(gh: Gh<'_>) -> Result<u64> {
+  let data = read(gh, "user", JSON_MEDIA, false, MAX_JSON_BYTES).await?;
+  let actor: GitHubActor =
+    serde_json::from_slice(&data).map_err(|_| anyhow!("GitHub returned an invalid authenticated user"))?;
+  actor
+    .positive_id()
+    .context("GitHub did not return a valid authenticated user ID")
+}
+
+async fn read(gh: Gh<'_>, endpoint: &str, accept: &str, paginate: bool, limit: u64) -> Result<Vec<u8>> {
   let mut command = gh_command(gh, "GET", accept);
   if paginate {
     command.args(["--paginate", "--slurp"]);
@@ -703,7 +859,7 @@ async fn read(gh: &OsStr, endpoint: &str, accept: &str, paginate: bool, limit: u
 }
 
 async fn versioned_json<T: DeserializeOwned>(
-  gh: &OsStr,
+  gh: Gh<'_>,
   method: &str,
   endpoint: &str,
   input: Option<&[u8]>,
@@ -719,7 +875,7 @@ async fn versioned_json<T: DeserializeOwned>(
 }
 
 async fn versioned_request(
-  gh: &OsStr,
+  gh: Gh<'_>,
   method: &str,
   endpoint: &str,
   input: Option<&[u8]>,
@@ -766,18 +922,26 @@ fn split_http_response(data: &[u8]) -> Result<(u16, &[u8])> {
   bail!("GitHub CLI did not return a complete HTTP response")
 }
 
-fn gh_command(executable: &OsStr, method: &str, accept: &str) -> Command {
+fn gh_command(gh: Gh<'_>, method: &str, accept: &str) -> Command {
+  let mut command = silent_gh(gh.executable);
+  command.args([
+    "api",
+    "--hostname",
+    "github.com",
+    "--method",
+    method,
+    "-H",
+    &format!("Accept: {accept}"),
+  ]);
+  if let Some(token) = gh.token {
+    command.env("GH_TOKEN", token);
+  }
+  command
+}
+
+fn silent_gh(executable: &OsStr) -> Command {
   let mut command = Command::new(executable);
   command
-    .args([
-      "api",
-      "--hostname",
-      "github.com",
-      "--method",
-      method,
-      "-H",
-      &format!("Accept: {accept}"),
-    ])
     .env("GH_PROMPT_DISABLED", "1")
     .env("GH_PAGER", "cat")
     .env("NO_COLOR", "1")
@@ -1064,7 +1228,7 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     different["commit_id"] = json!("2".repeat(40));
     let (fixture, gh) = fake_gh(&[(200, receipt), (200, different)])?;
     let review = submit_review(
-      gh.as_os_str(),
+      Gh::new(gh.as_os_str()),
       &repository,
       42,
       &head,
@@ -1084,7 +1248,7 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     );
     assert!(
       submit_review(
-        gh.as_os_str(),
+        Gh::new(gh.as_os_str()),
         &repository,
         42,
         &head,
@@ -1096,6 +1260,151 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     );
     assert!(!fixture.path().join("3.args").exists());
     Ok(())
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn reads_the_authenticated_github_user_id() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+
+    let (fixture, gh) = fake_gh(&[
+      (200, json!({"id": 71, "login": "example"})),
+      (200, json!({"id": 0})),
+      (200, json!({"login": "example"})),
+      (200, json!({"id": "71"})),
+      (401, json!({"message": "example private response"})),
+    ])?;
+    let gh = Gh::new(gh.as_os_str());
+    assert_eq!(read_viewer_id(gh).await?, 71);
+    let args = fs::read_to_string(fixture.path().join("1.args"))?;
+    assert!(args.contains("--hostname\ngithub.com\n--method\nGET\n"));
+    assert!(args.ends_with("\nuser\n"));
+    assert!(fs::read(fixture.path().join("1.input"))?.is_empty());
+    for _ in 0..4 {
+      let error = read_viewer_id(gh).await.unwrap_err();
+      assert!(!format!("{error:#}").contains("example"));
+    }
+    Ok(())
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn pins_the_same_github_credential_when_the_default_account_changes() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let head = "1".repeat(40);
+    let receipt = json!({
+      "id": 8, "commit_id": head, "state": "APPROVED", "body": "Approval", "user": {"id": 71},
+      "html_url": "https://github.com/example/repo/pull/42#pullrequestreview-8"
+    });
+    let (fixture, _) = fake_gh(&[
+      (200, json!({"id": 71})),
+      (200, json!({"id": 9, "full_name": "example/repo"})),
+      (200, receipt.clone()),
+      (200, json!([[receipt]])),
+    ])?;
+    let path = fixture.path().join("account-aware-gh");
+    fs::write(
+      &path,
+      r#"#!/bin/sh
+set -eu
+dir=${0%/*}
+if [ "${1-}" = auth ]; then
+  [ "$*" = 'auth token --hostname github.com' ]
+  [ ! -e "$dir/active-account-changed" ]
+  printf '%s\n' 'synthetic-reviewer-token'
+  exit
+fi
+[ -z "${GH_DEBUG-}" ]
+if [ "${GH_TOKEN-}" != 'synthetic-reviewer-token' ]; then
+  printf '%s\n' '{"id":72}'
+  exit
+fi
+case "$*" in
+  *' user') : > "$dir/active-account-changed" ;;
+  *) [ -f "$dir/active-account-changed" ] ;;
+esac
+exec "$dir/gh" "$@"
+"#,
+    )?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+
+    let auth = ReviewAuth::connect_using(path.as_os_str()).await?;
+    assert_eq!(auth.author_id(), 71);
+    let repository = auth.repository("example/repo").await?;
+    assert_eq!(repository.id, 9);
+    let review = auth
+      .submit_review(&repository, 42, &head, ReviewEvent::Approve, Some("Approval"))
+      .await?;
+    assert_eq!(review.author_id(), Some(auth.author_id()));
+    assert_eq!(auth.reviews(&repository, 42).await?[0].author_id(), Some(71));
+    for call in 1..=4 {
+      let args = fs::read_to_string(fixture.path().join(format!("{call}.args")))?;
+      assert!(!args.contains("synthetic-reviewer-token"));
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn keeps_review_evidence_private_and_preserves_the_visible_body() -> Result<()> {
+    use serde_json::json;
+
+    let request_id = Uuid::new_v4();
+    let marker = format!("{REVIEW_MARKER_PREFIX}{request_id} -->");
+    let note = "Review à\n";
+    let marked = format!("{note}\n\n{marker}");
+    let original = json!({
+      "id": 9,
+      "commit_id": "1".repeat(40),
+      "state": "APPROVED",
+      "body": note,
+      "html_url": "https://github.com/example/repo/pull/42#pullrequestreview-9",
+    });
+    let mut wire = original.clone();
+    wire["body"] = json!(marked);
+    wire["user"] = json!({"id": 73, "login": "example"});
+    let review: Review = serde_json::from_value(wire.clone())?;
+    assert_eq!(review.author_id(), Some(73));
+    assert_eq!(review.raw_body(), Some(marked.as_str()));
+    assert_eq!(review.body(), Some(note));
+    assert_eq!(serde_json::to_value(review)?, original);
+
+    let invalid_marker = format!("{REVIEW_MARKER_PREFIX}invalid -->");
+    let empty_note = format!("\n\n{marker}");
+    let embedded_marker = format!("{marker}\nOther text");
+    for (body, expected) in [
+      (None, None),
+      (Some(marker.as_str()), None),
+      (Some(invalid_marker.as_str()), Some(invalid_marker.as_str())),
+      (Some(empty_note.as_str()), Some("")),
+      (Some(embedded_marker.as_str()), Some(embedded_marker.as_str())),
+    ] {
+      wire["body"] = json!(body);
+      wire["user"] = json!(null);
+      let review: Review = serde_json::from_value(wire.clone())?;
+      assert_eq!(review.author_id(), None);
+      assert_eq!(review.raw_body(), body);
+      assert_eq!(review.body(), expected);
+      assert_eq!(serde_json::to_value(review)?["body"], json!(expected));
+    }
+    let ordinary = serde_json::from_value::<Review>(original)?;
+    assert_eq!(ordinary.author_id(), None);
+    assert_eq!(ordinary.body(), Some(note));
+    Ok(())
+  }
+
+  #[test]
+  fn validates_review_body_before_submission() {
+    assert!(validate_review_body(ReviewEvent::Approve, None).is_ok());
+    assert!(validate_review_body(ReviewEvent::Comment, Some("\n   ")).is_err());
+    assert!(validate_review_body(ReviewEvent::RequestChanges, None).is_err());
+    assert!(validate_review_body(ReviewEvent::Approve, Some("NUL\0")).is_err());
+    let body = "à".repeat(MAX_REVIEW_BODY_BYTES / 2);
+    assert!(validate_review_body(ReviewEvent::Comment, Some(&body)).is_ok());
+    assert!(validate_review_body(ReviewEvent::Comment, Some(&format!("{body}\n"))).is_err());
   }
 
   #[cfg(unix)]

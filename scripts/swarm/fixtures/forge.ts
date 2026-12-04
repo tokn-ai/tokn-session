@@ -8,6 +8,9 @@ const pullsRoute = `${repoRoute}/pulls`;
 const pullRoute = `${pullsRoute}/7`;
 const pullSearch = `${pullsRoute}?state=all&head=${encodeURIComponent("fixture-owner:export-a")}&per_page=100`;
 const reviewUrl = `https://github.com/${slug}/pull/7`;
+const reviewsRoute = `${pullRoute}/reviews`;
+const reviewMarker = /<!-- tokn-swarm-review:([a-f0-9-]{36}) -->\s*$/;
+const reviewRelease = /^\/review-readback\/([a-f0-9-]{36})\/release$/;
 const mergeRoute = `${pullRoute}/merge-async`;
 const gitCommitRoute = `${repoRoute}/git/commits/`;
 const pullTitle = "Verify the native export revision";
@@ -20,6 +23,12 @@ const failedCheckOverride = "/tmp/swarm-recovery-failing-sha";
 const shaPattern = /^[0-9a-f]{40}$/;
 const check_url = "https://forge.invalid/SWARM_CI_FORGE_ONLY_CHECK_URL";
 const status_url = "https://forge.invalid/SWARM_CI_FORGE_ONLY_STATUS_URL";
+const fixtureTokenPrefix = "swarm-fixture-token-";
+const users = new Map([
+  ["pilot", { id: 101, login: "pilot" }],
+  ["reviewer", { id: 102, login: "reviewer" }],
+  ["observer", { id: 103, login: "observer" }],
+]);
 
 type ApiRequest = {
   actor: string;
@@ -32,6 +41,15 @@ type ApiRequest = {
 
 type ApiResponse = { status: number; body: unknown; raw?: boolean; lost?: boolean };
 type OpenedPull = { actor: string; number: number; base: string; head: string; request_id: string; body: string };
+type Review = {
+  actor: string;
+  user: { id: number; login: string };
+  commit_id: string;
+  state: "COMMENTED" | "APPROVED";
+  id: number;
+  body: string;
+  html_url: string;
+};
 type MergeCase = "exact" | "base_moved" | "readback_failure" | "poll_failure" | "blocked_ci";
 type MergeAttempt = { uuid: string; actor: string; base: string; head: string; status: 202 };
 
@@ -75,10 +93,13 @@ function serve(checkout: string, merge_case: MergeCase) {
   const merge_attempts: MergeAttempt[] = [];
   const merge_polls: { actor: string; uuid: string; status: number; decision?: "failed" | "merged" }[] = [];
   const pullAttempts: { actor: string; status: number }[] = [];
+  const reviews = new Map<string, Review>();
+  const heldReviews = new Set<string>();
+  const lostReviewResponses: string[] = [];
   let opened: OpenedPull | undefined;
   let lostCreateResponses = 0;
   let stalePullReadbacks = 0;
-  let approval: { actor: string; commit_id: string; state: string; id: number; body: string | null; html_url: string } | undefined;
+  let approval: Review | undefined;
   let rejected_admission: string | undefined;
   let merge: { sha: string; base: string; head: string; actor: string } | undefined;
   let moved_base: string | undefined;
@@ -95,7 +116,8 @@ function serve(checkout: string, merge_case: MergeCase) {
 
   function verifyRequest(request: ApiRequest): ApiResponse {
     const { actor, method, endpoint, input, paginate, include } = request;
-    assert(["pilot", "reviewer", "observer"].includes(actor), "Missing fixture actor");
+    const user = users.get(actor);
+    assert(user, "Missing fixture actor");
     assert(["GET", "POST", "PUT"].includes(method));
     assert.equal(typeof endpoint, "string");
     assert(requests.length < 256, "Exhausted fixture request budget");
@@ -105,6 +127,7 @@ function serve(checkout: string, merge_case: MergeCase) {
       assert(paginate && !include, "Paginated fixture read did not use --paginate --slurp");
       return response([page]);
     };
+    if (method === "GET" && endpoint === "user") return response(user);
     if (method === "GET" && endpoint === repoRoute) return response(repository);
     if (method === "GET" && endpoint === pullSearch) return pages(opened ? [describePull()] : []);
     if (method === "POST" && endpoint === pullsRoute) {
@@ -142,8 +165,8 @@ function serve(checkout: string, merge_case: MergeCase) {
       }
       return response(pull);
     }
-    if (method === "GET" && endpoint === `${pullRoute}/reviews?per_page=100`) {
-      return pages(approval ? [approval] : []);
+    if (method === "GET" && endpoint === `${reviewsRoute}?per_page=100`) {
+      return pages([...reviews].filter(([request]) => !heldReviews.has(request)).map(([, review]) => review));
     }
     if (method === "GET" && endpoint.startsWith(gitCommitRoute)) {
       const sha = endpoint.slice(gitCommitRoute.length);
@@ -190,14 +213,31 @@ function serve(checkout: string, merge_case: MergeCase) {
       assert([original.base, base].includes(selectedBase) && [original.head, head].includes(selectedHead));
       return { status: 200, raw: true, body: git(remote, "diff", "--no-ext-diff", `${selectedBase}...${selectedHead}`, "--", "fixture.txt") };
     }
-    if (method === "POST" && endpoint === `${pullRoute}/reviews`) {
-      assert.equal(actor, "reviewer", "Only the distinct fixture reviewer can approve");
-      assert(include && !approval && !merge, "Approval was duplicated or used the wrong gh output mode");
-      assert(input && input.commit_id === head && input.event === "APPROVE");
-      assert(head !== original.head && conclusion(head) === "success", "Reviewer tried to approve failing CI");
-      approval = { actor, commit_id: head, state: "APPROVED", id: 12345,
-        body: typeof input.body === "string" ? input.body : null, html_url: `${reviewUrl}#pullrequestreview-12345` };
-      return response(approval);
+    if (method === "POST" && endpoint === reviewsRoute) {
+      assert.equal(actor, "reviewer", "Only the distinct fixture reviewer can submit these reviews");
+      assert(include && !merge && input && input.commit_id === head && typeof input.body === "string");
+      assert.deepEqual(Object.keys(input).sort(), ["body", "commit_id", "event"]);
+      const marker = reviewMarker.exec(input.body);
+      assert(marker && !reviews.has(marker[1]), "The review POST missed its marker or was duplicated");
+      const request_id = marker[1];
+      const isApproval = input.event === "APPROVE";
+      if (isApproval) {
+        assert(!approval && head !== original.head && conclusion(head) === "success", "Reviewer tried to duplicate an approval or approve failing CI");
+      } else {
+        assert(input.event === "COMMENT" && head === original.head && reviews.size === 0, "Only one comment on the original head is expected");
+      }
+      const note = isApproval ? "SWARM_REVIEW_RECEIPT_EXACT_APPROVAL" : "SWARM_REVIEW_RECEIPT_HISTORICAL_COMMENT";
+      assert.equal(input.body.slice(0, marker.index).trimEnd(), note);
+      const id = isApproval ? 12345 : 12344;
+      const review: Review = { actor, user, commit_id: head, state: isApproval ? "APPROVED" : "COMMENTED", id,
+        body: input.body, html_url: `${reviewUrl}#pullrequestreview-${id}` };
+      reviews.set(request_id, review);
+      if (isApproval) approval = review;
+      // Store the submitted review before dropping the response. Hold its list readback
+      // until the scenario records that the client cannot yet confirm the review.
+      heldReviews.add(request_id);
+      lostReviewResponses.push(request_id);
+      return { ...response(review), lost: true };
     }
     if (method === "PUT" && endpoint === mergeRoute) {
       assert.equal(actor, "reviewer", "Only the approving reviewer may request the fixture merge");
@@ -272,9 +312,15 @@ function serve(checkout: string, merge_case: MergeCase) {
           lost_create_responses: lostCreateResponses, stale_pull_readbacks: stalePullReadbacks,
           request_count: requests.length,
           reads: requests.filter(({ method }) => method === "GET").map(({ actor, endpoint }) => ({ actor, endpoint })),
-          approval, merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
+          approval, reviews: [...reviews.values()], held_reviews: [...heldReviews], lost_review_responses: lostReviewResponses,
+          merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
           merge_attempts, merge_polls, merge_admission: merge_attempts.at(-1)?.uuid ?? null,
           writes: requests.filter(({ method }) => method !== "GET") });
+      }
+      const release = reviewRelease.exec(path);
+      if (request.method === "POST" && release) {
+        if (!heldReviews.delete(release[1])) return new Response(null, { status: 404 });
+        return Response.json({ released: release[1] });
       }
       if (request.method !== "POST" || path !== "/gh") return new Response(null, { status: 404 });
       try {
@@ -289,11 +335,26 @@ function serve(checkout: string, merge_case: MergeCase) {
 
 async function cli(argv: string[]) {
   const value = (flag: string) => argv[argv.indexOf(flag) + 1];
-  assert.equal(argv[0], "api", "Only the local forge API is emulated");
+  const authToken = argv[0] === "auth";
+  if (authToken) {
+    assert.deepEqual(argv, ["auth", "token", "--hostname", "github.com"]);
+  } else {
+    assert.equal(argv[0], "api", "Only the local forge API and auth token commands are emulated");
+  }
   assert.equal(value("--hostname"), "github.com");
-  const actor = process.env.SWARM_FIXTURE_FORGE_ACTOR;
+  let actor = process.env.SWARM_FIXTURE_FORGE_ACTOR;
+  const token = authToken ? undefined : process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  if (token) {
+    assert(token.startsWith(fixtureTokenPrefix), "Unexpected credential in the local forge fixture");
+    actor = token.slice(fixtureTokenPrefix.length);
+    assert(users.has(actor), "Unexpected credential in the local forge fixture");
+  }
   if (!actor) await Bun.write("/tmp/swarm-forge-without-actor", "attempted\n");
-  assert(actor && ["pilot", "reviewer", "observer"].includes(actor), "Set a fixture-only actor name");
+  assert(actor && users.has(actor), "Set a fixture-only actor name");
+  if (authToken) {
+    process.stdout.write(`${fixtureTokenPrefix}${actor}\n`);
+    return;
+  }
   const method = value("--method");
   const endpoint = argv.at(-1);
   const include = argv.includes("--include");
@@ -306,7 +367,7 @@ async function cli(argv: string[]) {
   const output = await res.json() as ApiResponse & { error?: string };
   assert(res.ok, output.error ?? `Fixture forge rejected the request (${res.status})`);
   if (output.lost) {
-    assert(include && output.status === 201);
+    assert(include && (output.status === 200 || output.status === 201));
     process.exitCode = 42;
     return;
   }
