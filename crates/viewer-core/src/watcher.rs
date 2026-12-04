@@ -1146,11 +1146,11 @@ mod tests {
     // Use a post-registration file creation as an event-stream fence. FSEvents
     // may still deliver a record from the short interval while its run loop is
     // coming up, so an immediate assertion about `active.jsonl` could pass on
-    // its earlier create rather than the append below. Observe this fence
-    // before coalescing: a full catalog batch can subsume its file hint.
+    // its earlier create rather than the append below. Use a non-rollout
+    // fence so later readiness callbacks stay outside the targeted batch.
     // Discard trailing callbacks before writing the existing rollout.
-    let fence = root.join("watcher-ready.jsonl");
-    std::fs::write(&fence, "{\"ready\":true}\n").unwrap();
+    let fence = root.join("watcher-ready.txt");
+    std::fs::write(&fence, "ready\n").unwrap();
     wait_for_native_fence(&mut watcher, &fence).await;
     discard_queued_native_wakes(&mut watcher).await;
 
@@ -1159,7 +1159,8 @@ mod tests {
     file.flush().unwrap();
     drop(file);
 
-    let request = tokio::time::timeout(Duration::from_secs(2), watcher.next_request())
+    // This covers native callback scheduling and the coalescer's quiet period.
+    let request = tokio::time::timeout(Duration::from_secs(10), watcher.next_request())
       .await
       .expect("native watcher should observe a rollout append");
     assert_eq!(
@@ -1170,20 +1171,24 @@ mod tests {
 
   async fn wait_for_native_fence(watcher: &mut SessionFileWatcher, path: &Path) {
     let canonical = super::canonical_callback_path(path);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
+      // A registration can still be starting when the first fence is written.
+      // Probe until the native callback arrives. The rollout append is tested once.
+      let mut probe = tokio::time::interval(Duration::from_millis(500));
+      probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
-        let event = watcher
-          .wake_rx
-          .recv()
-          .await
-          .expect("native watcher callback channel should remain open")
-          .expect("native watcher reported a backend error");
-        if event
-          .paths
-          .iter()
-          .any(|candidate| candidate == path || super::canonical_callback_path(candidate) == canonical)
-        {
-          return;
+        tokio::select! {
+          _ = probe.tick() => std::fs::write(path, "ready\n").unwrap(),
+          event = watcher.wake_rx.recv() => {
+            let event = event
+              .expect("native watcher callback channel should remain open")
+              .expect("native watcher reported a backend error");
+            if event.paths.iter().any(|candidate| {
+              candidate == path || super::canonical_callback_path(candidate) == canonical
+            }) {
+              return;
+            }
+          }
         }
       }
     })
