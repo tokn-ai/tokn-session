@@ -7,6 +7,9 @@ run_swarm_review() (
   if [[ $reported_review_decisions == 1 ]]; then
     source "$scenario_dir/reported-review-decisions.sh"
   fi
+  if [[ $verified_integration_close == 1 ]]; then
+    source "$scenario_dir/verified-integration-close.sh"
+  fi
   source "$scenario_dir/review-comments.sh"
   source "$scenario_dir/review-feedback-receipts.sh"
   feedback_routed=true
@@ -458,6 +461,9 @@ run_swarm_review() (
           .merge_commit == $merge and .failure_diagnostics == null) and
         all(.attention.items[]; .kind != "ci_failing" and .kind != "open_review")
       ' "$view" >/dev/null
+      if [[ $verified_integration_close == 1 ]]; then
+        jq -es '.[0] == .[1].integration_completion' "$evidence_dir/integration-close.json" "$view" >/dev/null
+      fi
     done
     SWARM_FIXTURE_FORGE_ACTOR= project "$reviewer" task export-b >"$evidence_dir/task-handoff-reviewer.json"
     docker exec "$reviewer" test ! -e /tmp/swarm-forge-without-actor
@@ -1057,6 +1063,9 @@ run_swarm_review() (
   verify_review_action_forge_audit "$evidence_dir/review-action-recovered-audit.json"
   verify_shared_review_action_privacy
   printf '%s\n' 'The reviewer recovered both lost review responses. GitHub received each review once, on its exact commit.'
+  if [[ $verified_integration_close == 1 ]]; then
+    reject_open_task_integration
+  fi
   selected_merge=(merge "$job" --expect-base "$base" --expect-head "$revised")
   merge_puts=1
   case $merge_case in
@@ -1074,6 +1083,9 @@ run_swarm_review() (
         grep -Fq -- "$merged" "$evidence_dir/$attempt.log"
         grep -Fq -- "$moved_base" "$evidence_dir/$attempt.log"
       done
+      if [[ $verified_integration_close == 1 ]]; then
+        reject_wrong_integration_parent
+      fi
       forge_json audit >"$evidence_dir/forge-audit.json"
       jq -es '
         length == 2 and .[0].writes == .[1].writes and .[0].merge == .[1].merge
@@ -1158,7 +1170,11 @@ run_swarm_review() (
   as_reviewer review "$job" --expect-head "$revised" |
     jq -e '.shared.evidence.merged and (.shared.evidence.open | not)' >/dev/null
 
-  as_pilot complete export-a --note 'Verified exact review and integration.' >/dev/null
+  if [[ $verified_integration_close == 1 ]]; then
+    complete_verified_integration
+  else
+    as_pilot complete export-a --note 'Verified exact review and integration.' >/dev/null
+  fi
   cleanup_ready() {
     as_pilot worktree "$job" >"$evidence_dir/merged-worktree.json" &&
       jq -e '.status == "safe_to_clean_up"' "$evidence_dir/merged-worktree.json" >/dev/null

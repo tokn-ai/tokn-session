@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::artifacts::DecisionOutcome;
+use super::integration_close::IntegrationCompletion;
 use super::reviews::ReportedReviewDecision;
 use super::{JobObservation, ProjectError, ProjectResult, ReviewEvidence, SharedTarget};
 
@@ -49,6 +50,9 @@ pub(super) enum Activity {
     assignee: String,
   },
   TaskCompleted,
+  TaskIntegrationCompleted {
+    completion: IntegrationCompletion,
+  },
   JobAdmitted {
     job: Uuid,
     provider: String,

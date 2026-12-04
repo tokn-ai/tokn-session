@@ -1,0 +1,129 @@
+# Continue from a real reviewed export-a squash in the isolated Grok SSH scenario.
+
+verify_open_integration_task() {
+  local before=$1 after=$2
+  jq -es '
+    (.[0].board_revision == .[1].board_revision) and
+    all(.[]; .task.id == "export-a" and .task.completion == null and .integration_completion == null)
+  ' "$before" "$after" >/dev/null
+}
+
+reject_open_task_integration() {
+  local prefix="$evidence_dir/integration-close-open" board selected_epoch
+  selected_epoch=$(jq -er .shared.epoch "$evidence_dir/passing-review.json")
+  as_shared_observer task export-a >"$prefix-before.json"
+  board=$(jq -er .board_revision "$prefix-before.json")
+  reject integration-close-open.log 'The shared PR has yet to confirm this merge commit and head' \
+    as_pilot complete-integrated export-a \
+    --job "$job" --epoch "$selected_epoch" --expect-base "$base" --expect-head "$revised" \
+    --expect-merge "$revised" --at "$board"
+  as_shared_observer task export-a >"$prefix-after.json"
+  verify_open_integration_task "$prefix-before.json" "$prefix-after.json"
+}
+
+reject_wrong_integration_parent() {
+  local prefix="$evidence_dir/integration-close-wrong-parent" board selected_epoch
+  selected_epoch=$(jq -er .shared.epoch "$evidence_dir/passing-review.json")
+  as_reviewer review "$job" --expect-head "$revised" >"$prefix-merged.json"
+  jq -e --arg merge "$merged" '.shared.evidence | .merged and (.open | not) and .merge_commit == $merge' \
+    "$prefix-merged.json" >/dev/null
+  as_shared_observer task export-a >"$prefix-before.json"
+  board=$(jq -er .board_revision "$prefix-before.json")
+  forge_json audit >"$prefix-forge-before.json"
+  reject integration-close-wrong-parent.log 'reviewed base' as_pilot complete-integrated export-a \
+    --job "$job" --epoch "$selected_epoch" --expect-base "$base" --expect-head "$revised" \
+    --expect-merge "$merged" --at "$board"
+  grep -Fq "GitHub merged as $merged on parent $moved_base; the reviewed base was $base" "$prefix.log"
+  as_shared_observer task export-a >"$prefix-after.json"
+  verify_open_integration_task "$prefix-before.json" "$prefix-after.json"
+  forge_json audit >"$prefix-forge-after.json"
+  jq -es --arg merge "$merged" '
+    .[0] as $before | .[1] | .writes == $before.writes and
+    .git_commit_reads[($before.git_commit_reads | length):] == [{actor:"pilot",sha:$merge,status:200}]
+  ' "$prefix-forge-before.json" "$prefix-forge-after.json" >/dev/null
+  printf '%s\n' 'The wrong-parent squash remained visible through SSH and the task stayed open.'
+}
+
+record_integration_close_views() {
+  local phase=$1 cursor=$2 board=$3 prefix="$evidence_dir/integration-close"
+  as_shared_observer task export-a >"$prefix-$phase-task.json"
+  as_shared_observer timeline export-a --after "$cursor" >"$prefix-$phase-timeline.json"
+  jq -es --arg job "$job" --arg head "$revised" --arg merge "$merged" --argjson board "$board" '
+    .[0] as $completion | .[1] as $task | .[2] as $timeline |
+    $task.board_revision == ($board + 1) and $task.task.completion.by == "pilot" and
+    $task.integration_completion == $completion and
+    any($task.jobs[]; .id == $job and .target.branch == "export-a" and .observation.head == $head) and
+    any($task.reviews[]; .job == $job and .link == $completion.link and
+      (.evidence | .merged and .head_sha == $head and .merge_commit == $merge)) and
+    $timeline.history_gap == false and
+    [$timeline.events[] | select(.kind == "task_integration_completed") | .completion] == [$completion]
+  ' "$prefix.json" "$prefix-$phase-task.json" "$prefix-$phase-timeline.json" >/dev/null
+  verify_task_view_redaction "$prefix-$phase-task.json"
+  verify_task_view_redaction "$prefix-$phase-timeline.json"
+}
+
+complete_verified_integration() {
+  local prefix="$evidence_dir/integration-close" selected_epoch board cursor advanced
+  local -a selected
+  selected_epoch=$(jq -er .shared.epoch "$evidence_dir/passing-review.json")
+  as_shared_observer task export-a >"$prefix-before.json"
+  board=$(jq -er .board_revision "$prefix-before.json")
+  cursor=$(as_shared_observer timeline export-a | jq -er .through_revision)
+  selected=(complete-integrated export-a --job "$job" --epoch "$selected_epoch" --expect-base "$base"
+    --expect-head "$revised" --expect-merge "$merged" --at "$board")
+  reject integration-close-wrong-member.log 'Only the current task assignee can record verified integration' \
+    as_reviewer "${selected[@]}"
+  reject integration-close-wrong-job.log 'The selected job does not belong to this task' \
+    as_pilot complete-integrated export-a \
+    --job "$other_job" --epoch "$selected_epoch" --expect-base "$base" --expect-head "$revised" \
+    --expect-merge "$merged" --at "$board"
+  reject integration-close-wrong-pin.log 'The shared PR has yet to confirm this merge commit and head' \
+    as_pilot complete-integrated export-a \
+    --job "$job" --epoch "$epoch" --expect-base "$base" --expect-head "$old" \
+    --expect-merge "$merged" --at "$board"
+  reject integration-close-wrong-merge.log 'The shared PR has yet to confirm this merge commit and head' \
+    as_pilot complete-integrated export-a \
+    --job "$job" --epoch "$selected_epoch" --expect-base "$base" --expect-head "$revised" \
+    --expect-merge "$revised" --at "$board"
+  as_shared_observer task export-a >"$prefix-after-denial.json"
+  verify_open_integration_task "$prefix-before.json" "$prefix-after-denial.json"
+
+  # Simulate another contributor advancing the bare remote. The pilot keeps the verified local base.
+  advanced=$(bare_git -c user.name='Swarm Fixture' -c user.email=swarm-fixture@example.invalid \
+    -c commit.gpgsign=false commit-tree "$merged^{tree}" -p "$merged" -m 'Advance the remote base after squash')
+  bare_git update-ref refs/heads/dev "$advanced" "$merged"
+  test "$(bare_git rev-list --parents -n 1 refs/heads/dev)" = "$advanced $merged"
+  test "$(bare_git rev-list --parents -n 1 "$merged")" = "$merged $base"
+  test "$(worker_git rev-parse refs/heads/dev)" = "$merged"
+  jq -n --arg live "$advanced" --arg merge "$merged" --arg parent "$base" \
+    '{remote_base:$live, merge_commit:$merge, merge_parent:$parent}' >"$prefix-git.json"
+
+  forge_json audit >"$prefix-forge-before.json"
+  as_pilot "${selected[@]}" >"$prefix.json"
+  jq -e --arg pilot "$pilot_id" --arg job "$job" --arg base "$base" --arg head "$revised" --arg merge "$merged" \
+    --argjson epoch "$selected_epoch" '
+    . == {task:"export-a",completed_by:$pilot,completed_by_name:"pilot",
+      link:{repository_id:8675309,repository:"fixture-owner/swarm-reviews",number:7,base_branch:"dev",head_branch:"export-a"},
+      integration:{job:$job,epoch:$epoch,base_sha:$base,head_sha:$head,merge_commit:$merge}}
+  ' "$prefix.json" >/dev/null
+  record_integration_close_views published "$cursor" "$board"
+  forge_json audit >"$prefix-forge-after.json"
+  jq -es --arg merge "$merged" '
+    .[0] as $before | .[1] | .writes == $before.writes and
+    any(.reads[($before.reads | length):][]; .actor == "pilot" and .endpoint == "repos/fixture-owner/swarm-reviews/pulls/7") and
+    .git_commit_reads[($before.git_commit_reads | length):] == [{actor:"pilot",sha:$merge,status:200}]
+  ' "$prefix-forge-before.json" "$prefix-forge-after.json" >/dev/null
+
+  stop_project
+  serve
+  record_integration_close_views restarted "$cursor" "$board"
+  SWARM_FIXTURE_FORGE_ACTOR= project "$owner" "${selected[@]}" >"$prefix-replay.json"
+  jq -es '.[0] == .[1]' "$prefix.json" "$prefix-replay.json" >/dev/null
+  record_integration_close_views replayed "$cursor" "$board"
+  docker exec "$owner" test ! -e /tmp/swarm-forge-without-actor
+  docker exec "$observer" test ! -e /tmp/swarm-forge-without-actor
+  forge_json audit >"$prefix-forge-replay.json"
+  jq -es '.[0].request_count == .[1].request_count and .[0].writes == .[1].writes' \
+    "$prefix-forge-after.json" "$prefix-forge-replay.json" >/dev/null
+  printf '%s\n' 'The pilot closed the exact squash after remote dev advanced. Replay over SSH kept one completion and used no forge calls.'
+}

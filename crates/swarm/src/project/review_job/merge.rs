@@ -5,9 +5,12 @@ use serde::{Deserialize, Serialize};
 use tokn_session_storage::{read_private_json, try_acquire_private_lock, update_private_json};
 use uuid::Uuid;
 
-use crate::forge::{GitCommit, GitHub, GitHubCliNotStarted, MergeAdmission, MergeOutcome, Pull, validate_commit};
+use crate::forge::{
+  GitCommit, GitHub, GitHubCliNotStarted, MergeAdmission, MergeOutcome, Pull, ReviewAuth, validate_commit,
+};
 use crate::review::ReviewLink;
 
+use super::super::integration_close::IntegrationPin;
 use super::{CiState, ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, pull_evidence, selected};
 
 const MAX_ATTEMPT_BYTES: u64 = 12 * 1024;
@@ -73,6 +76,28 @@ struct AttemptFile<'a> {
 }
 
 impl ReviewJobs<'_> {
+  pub(in crate::project) async fn verify_integration(link: &SharedReviewLink, pin: &IntegrationPin) -> Result<()> {
+    validate_commit(&pin.base_sha).context("Use the full base SHA from the selected PR review")?;
+    validate_commit(&pin.head_sha).context("Use the full head SHA from the selected PR review")?;
+    validate_commit(&pin.merge_commit).context("Use the full merge commit SHA from the selected integration")?;
+
+    let mut link = forge_link(link);
+    let auth = ReviewAuth::connect().await?;
+    let repository = auth.repository(&link.repository.full_name).await?;
+    ensure!(
+      repository.id == link.repository.id,
+      "The linked GitHub repository identity changed"
+    );
+    link.repository = repository;
+    let pull = auth.pull(&link.repository, link.number).await?;
+    let commit = selected_integration_commit(&link, &pull, pin)?;
+
+    // The PR's current base tip can advance independently of this immutable commit's parent.
+    let object = auth.commit(&link.repository, &commit).await?;
+    reviewed_parent(object, &pin.base_sha.to_ascii_lowercase())?;
+    Ok(())
+  }
+
   pub(in crate::project) async fn merge(
     &self,
     state_dir: &Path,
@@ -323,6 +348,16 @@ impl AttemptFile<'_> {
   }
 }
 
+fn selected_integration_commit(link: &ReviewLink, pull: &Pull, pin: &IntegrationPin) -> Result<String> {
+  link.verify(pull)?;
+  let commit = merged_commit(pull, &pin.head_sha.to_ascii_lowercase())?;
+  ensure!(
+    commit.eq_ignore_ascii_case(&pin.merge_commit),
+    "The linked PR reports a different merge commit from the selected integration"
+  );
+  Ok(commit)
+}
+
 fn merged_commit(pull: &Pull, expected_head: &str) -> Result<String> {
   let commit = pull
     .merge_commit_sha
@@ -354,7 +389,87 @@ fn reviewed_parent(object: GitCommit, expected_base: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+  use crate::forge::PullRef;
+
   use super::*;
+
+  fn integration_fixture() -> (ReviewLink, IntegrationPin, Pull) {
+    let link = forge_link(&SharedReviewLink {
+      repository_id: 42,
+      repository: "fixture/reviews".into(),
+      number: 7,
+      base_branch: "dev".into(),
+      head_branch: "worker".into(),
+    });
+    let repository = || crate::forge::Repository {
+      id: link.repository.id,
+      full_name: link.repository.full_name.clone(),
+    };
+    let pin = IntegrationPin {
+      job: Uuid::new_v4(),
+      epoch: 1,
+      base_sha: "a".repeat(40),
+      head_sha: "b".repeat(40),
+      merge_commit: "c".repeat(40),
+    };
+    let pull = Pull {
+      number: link.number,
+      title: "Synthetic worker integration".into(),
+      html_url: "https://github.com/fixture/reviews/pull/7".into(),
+      state: "closed".into(),
+      draft: false,
+      merged: true,
+      merge_commit_sha: Some(pin.merge_commit.clone()),
+      base: PullRef {
+        reference: link.base_branch.clone(),
+        sha: "d".repeat(40),
+        repo: Some(repository()),
+      },
+      head: PullRef {
+        reference: link.head_branch.clone(),
+        sha: pin.head_sha.clone(),
+        repo: Some(repository()),
+      },
+    };
+    (link, pin, pull)
+  }
+
+  #[test]
+  fn selects_only_the_pinned_merged_pull_even_when_its_live_base_moves() {
+    let (link, pin, pull) = integration_fixture();
+    assert_ne!(pull.base.sha, pin.base_sha);
+    assert_eq!(
+      selected_integration_commit(&link, &pull, &pin).unwrap(),
+      pin.merge_commit
+    );
+
+    let mismatches: [fn(&mut Pull); 9] = [
+      |pull| pull.number += 1,
+      |pull| pull.base.repo.as_mut().unwrap().id += 1,
+      |pull| pull.head.repo = None,
+      |pull| pull.base.reference.push_str("-different"),
+      |pull| pull.head.reference.push_str("-different"),
+      |pull| pull.head.sha = "e".repeat(40),
+      |pull| pull.state = "open".into(),
+      |pull| pull.draft = true,
+      |pull| pull.merged = false,
+    ];
+    for change in mismatches {
+      let (link, pin, mut pull) = integration_fixture();
+      change(&mut pull);
+      assert!(selected_integration_commit(&link, &pull, &pin).is_err());
+    }
+  }
+
+  #[test]
+  fn requires_the_exact_merge_commit_before_reading_its_parent() {
+    let (link, pin, mut pull) = integration_fixture();
+    pull.merge_commit_sha = Some("f".repeat(40));
+    let error = selected_integration_commit(&link, &pull, &pin).unwrap_err();
+    assert!(error.to_string().contains("different merge commit"));
+    pull.merge_commit_sha = None;
+    assert!(selected_integration_commit(&link, &pull, &pin).is_err());
+  }
 
   #[test]
   fn verifies_only_the_selected_immutable_parent() {

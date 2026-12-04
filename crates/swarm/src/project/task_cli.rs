@@ -12,6 +12,7 @@ use super::artifacts::ArtifactSummary;
 use super::attention::{self, AttentionView};
 use super::blockers::Blocker;
 use super::cli::{self, display_job, display_review_summary};
+use super::integration_close::{self, IntegrationCompletion};
 use super::transport::Client;
 use super::{
   Credential, PreparedWorktree, ProjectSnapshot, ReviewSummary, SharedJob, artifact_cli, blocker_cli, prepare_cli,
@@ -35,6 +36,8 @@ struct TaskView<'a> {
   revision: u64,
   board_revision: u64,
   task: &'a Task,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  integration_completion: Option<&'a IntegrationCompletion>,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   prepared_worktrees: Vec<&'a PreparedWorktree>,
   jobs: Vec<&'a SharedJob>,
@@ -106,6 +109,10 @@ impl<'a> TaskView<'a> {
       revision: snapshot.revision,
       board_revision: snapshot.board_revision,
       task,
+      integration_completion: snapshot
+        .integration_completions
+        .iter()
+        .find(|completion| completion.task == task.id),
       prepared_worktrees: snapshot
         .prepared_worktrees
         .iter()
@@ -144,6 +151,9 @@ impl<'a> TaskView<'a> {
       self.revision, self.board_revision
     ))?;
     crate::print_task(self.task, false)?;
+    if let Some(completion) = self.integration_completion {
+      integration_close::display(completion)?;
+    }
     for blocker in &self.blockers {
       blocker_cli::display(blocker)?;
     }

@@ -20,6 +20,7 @@ use super::ci_watch::{self, CiCommand};
 use super::coordinator::{self, CoordinatorCommand};
 use super::feedback_route::{self, FeedbackRouteCommand};
 use super::follow_up::{self, FollowUps, Target};
+use super::integration_close::CloseIntegratedArgs;
 use super::local_job::{DispatchArgs, LocalJobReader, LocalJobs, NotLocalRunner};
 use super::open_pr::{self, OpenPrArgs};
 use super::peer_cli::{self, PeerCommand};
@@ -354,6 +355,8 @@ enum ProjectCommand {
     #[arg(long)]
     at: Option<u64>,
   },
+  /// Close a task against a verified linked PR merge and retained review revision.
+  CompleteIntegrated(CloseIntegratedArgs),
   /// Update the shared brief as the owner.
   Brief {
     #[arg(long)]
@@ -1069,6 +1072,7 @@ impl ProjectArgs {
       } => (Change::Add { task, assignee, prompt }, at),
       ProjectCommand::Handoff { task, to, note, at } => (Change::Handoff { task, to, note }, at),
       ProjectCommand::Complete { task, note, at } => (Change::Complete { task, note }, at),
+      ProjectCommand::CompleteIntegrated(args) => return args.run(&client, &credential, json).await,
       ProjectCommand::Brief { text, at } => (Change::SetBrief { brief: text }, at),
       ProjectCommand::Init { .. } | ProjectCommand::Serve | ProjectCommand::Join { .. } => unreachable!(),
     };

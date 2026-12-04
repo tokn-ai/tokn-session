@@ -8,6 +8,7 @@ mod cli;
 mod coordinator;
 mod feedback_route;
 mod follow_up;
+mod integration_close;
 mod jobs;
 mod local_job;
 mod open_pr;
@@ -37,6 +38,7 @@ mod worktree_job;
 use artifacts::{Artifact, ArtifactCatalog, ArtifactInput, ArtifactSummary, DecisionInput};
 use blockers::Blocker;
 pub(crate) use cli::ProjectArgs;
+use integration_close::{IntegrationCompletion, IntegrationPin};
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};
 use peer_exchange::{PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput};
@@ -64,7 +66,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 13;
+const STATE_VERSION: u32 = 14;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -141,6 +143,11 @@ enum Command {
   Update {
     expected_revision: u64,
     change: Change,
+  },
+  CompleteIntegrated {
+    task: String,
+    expected_board_revision: u64,
+    integration: IntegrationPin,
   },
   PublishPreparedWorktree {
     task: String,
@@ -278,6 +285,7 @@ enum Change {
 enum Reply {
   Snapshot(ProjectSnapshot),
   Timeline(TimelineBatch),
+  IntegratedCompletion(IntegrationCompletion),
   Job(Option<JobAdmission>),
   Review(Option<ProjectReview>),
   ReviewHistory(Option<ReviewHistory>),
@@ -301,6 +309,8 @@ struct ProjectSnapshot {
   brief: String,
   members: Vec<MemberView>,
   tasks: Vec<Task>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  integration_completions: Vec<IntegrationCompletion>,
   jobs: Vec<SharedJob>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   prepared_worktrees: Vec<PreparedWorktree>,
@@ -360,6 +370,8 @@ struct State {
   brief: String,
   members: BTreeMap<Uuid, Member>,
   tasks: BTreeMap<String, Task>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  integration_completions: BTreeMap<String, IntegrationCompletion>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   jobs: BTreeMap<Uuid, StoredJob>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -432,6 +444,7 @@ impl Store {
           },
         )]),
         tasks: tasks.into_iter().map(|task| (task.id.clone(), task)).collect(),
+        integration_completions: BTreeMap::new(),
         jobs: BTreeMap::new(),
         prepared_worktrees: BTreeMap::new(),
         prepared_worktree_publications: BTreeSet::new(),
@@ -670,6 +683,7 @@ impl State {
         })
         .collect(),
       tasks: self.tasks.into_values().collect(),
+      integration_completions: self.integration_completions.into_values().collect(),
       jobs: self.jobs.into_values().map(|job| job.admission.job).collect(),
       prepared_worktrees: self
         .prepared_worktrees
@@ -708,6 +722,15 @@ impl State {
         expected_revision,
         change,
       } => self.change(expected_revision, &actor, owner, change),
+      Command::CompleteIntegrated {
+        task,
+        expected_board_revision,
+        integration,
+      } => {
+        return self
+          .complete_integrated(task, member, &actor, expected_board_revision, integration)
+          .map(Reply::IntegratedCompletion);
+      }
       Command::PublishPreparedWorktree {
         task,
         publication_id,

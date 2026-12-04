@@ -914,6 +914,24 @@ a reported merge before it can confirm the result. For a queued PR, rerun the
 command when GitHub shows the merge. A merge performed outside this client
 can be verified against the same head and parent.
 
+Once the shared review shows the merge, the current task assignee can close
+the task with its exact integration. Use the job, retained epoch, base, and
+head from `project review-history` and the board revision from `project task`.
+
+```sh
+tokn-swarm project complete-integrated examples --job "$job_id" --epoch "$review_epoch" \
+  --expect-base "$reviewed_base" --expect-head "$reviewed_head" \
+  --expect-merge "$merge_commit" --at "$board_revision"
+```
+
+The assignee's client reads the linked GitHub PR and the merge commit. The
+commit's sole parent must equal the selected review base, even if the base
+branch has since advanced. The project checks the assignee and shared review
+evidence, then records the assignee's verification with the worker job, PR,
+review epoch, and commit IDs in task progress and the timeline. The original
+assignee can repeat the exact request to recover the stored completion after reconnect.
+Use `project worktree JOB` on the original runner to check cleanup eligibility.
+
 The project stores the shared PR link, observed CI, and teammate feedback.
 Full diffs, GitHub reviews, and credentials are handled by the reviewer client.
 

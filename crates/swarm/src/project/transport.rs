@@ -35,12 +35,14 @@ const TIMELINE_WATCH_PATH: &str = "/v1/watch/timeline";
 const TIMELINE_ATTENTION_HEADER: &str = "x-tokn-swarm-timeline-attention";
 const PREPARED_WORKTREES_HEADER: &str = "x-tokn-swarm-prepared-worktrees";
 const REVIEW_DECISIONS_HEADER: &str = "x-tokn-swarm-review-decisions";
+const INTEGRATION_COMPLETIONS_HEADER: &str = "x-tokn-swarm-integration-completions";
 const FEATURE_VERSION: &str = "1";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
 const TASK_BLOCKERS_PATH: &str = "/v2/features/task-blockers";
 const PREPARED_WORKTREES_PATH: &str = "/v2/features/prepared-worktrees";
 const REVIEW_HISTORY_PATH: &str = "/v2/features/review-history";
 const REVIEW_DECISIONS_PATH: &str = "/v2/features/review-decisions";
+const INTEGRATION_COMPLETIONS_PATH: &str = "/v2/features/integration-completions";
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -61,6 +63,7 @@ struct WireFeatures {
   timeline_attention: bool,
   prepared_worktrees: bool,
   review_decisions: bool,
+  integration_completions: bool,
 }
 
 impl WireFeatures {
@@ -73,6 +76,7 @@ impl WireFeatures {
       timeline_attention: requested(TIMELINE_ATTENTION_HEADER),
       prepared_worktrees: requested(PREPARED_WORKTREES_HEADER),
       review_decisions: requested(REVIEW_DECISIONS_HEADER),
+      integration_completions: requested(INTEGRATION_COMPLETIONS_HEADER),
     }
   }
 }
@@ -136,6 +140,19 @@ impl WireVersion {
         Reply::Timeline(batch) => batch
           .events
           .retain(|event| !matches!(event.activity, Activity::ReviewDecisionReported { .. })),
+        _ => {}
+      }
+    }
+    if self == Self::V1 || !features.integration_completions {
+      match &mut reply {
+        Reply::Snapshot(snapshot) => snapshot.integration_completions.clear(),
+        Reply::Timeline(batch) => {
+          for event in &mut batch.events {
+            if matches!(event.activity, Activity::TaskIntegrationCompleted { .. }) {
+              event.activity = Activity::TaskCompleted;
+            }
+          }
+        }
         _ => {}
       }
     }
@@ -371,6 +388,10 @@ pub(super) fn router(store: Store, port: u16) -> Router {
     .route(
       REVIEW_DECISIONS_PATH,
       get(|| async { Json(Capabilities { version: 1 }) }),
+    )
+    .route(
+      INTEGRATION_COMPLETIONS_PATH,
+      get(|| async { Json(Capabilities { version: 1 }) }),
     );
   project_router(routes, store, port)
 }
@@ -463,6 +484,7 @@ async fn read_command(version: WireVersion, request: Request) -> Result<Command,
   if is_blocker_command(&command)
     || is_prepared_worktree_write(&command)
     || is_review_decision_write(&command)
+    || is_integration_completion_write(&command)
     || matches!(command, Command::ReviewHistory { .. })
   {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
@@ -495,6 +517,10 @@ fn is_review_decision_write(command: &Command) -> bool {
   matches!(command, Command::ReportReviewDecision { .. })
 }
 
+fn is_integration_completion_write(command: &Command) -> bool {
+  matches!(command, Command::CompleteIntegrated { .. })
+}
+
 async fn project_command(
   State(state): State<Service>,
   Extension(version): Extension<WireVersion>,
@@ -505,6 +531,7 @@ async fn project_command(
   let command = read_command(version, request).await?;
   if (is_prepared_worktree_write(&command) && !features.prepared_worktrees)
     || (is_review_decision_write(&command) && !features.review_decisions)
+    || (is_integration_completion_write(&command) && !features.integration_completions)
   {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
   }
@@ -616,6 +643,7 @@ async fn watch_revision<T>(
 
 #[cfg(test)]
 mod tests {
+  use super::super::integration_close::IntegrationPin;
   use super::*;
   use axum::body::Body;
   use tower::ServiceExt;
@@ -1068,6 +1096,17 @@ mod tests {
           decision: ReviewDecision::Approved,
         },
       },
+      Command::CompleteIntegrated {
+        task: "build".into(),
+        expected_board_revision: 1,
+        integration: IntegrationPin {
+          job: Uuid::new_v4(),
+          epoch: 1,
+          base_sha: "a".repeat(40),
+          head_sha: "b".repeat(40),
+          merge_commit: "c".repeat(40),
+        },
+      },
     ] {
       let result = client.command(Some(&owner), command).await;
       assert!(
@@ -1112,6 +1151,168 @@ mod tests {
         assert!(history.revisions[0].evidence.failure_diagnostics.is_some());
       }
     }
+  }
+
+  #[tokio::test]
+  async fn integration_completions_preserve_the_legacy_task_and_timeline() {
+    use super::super::reviews::CiState;
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+
+    let (_directory, store, owner) = project();
+    let (job, mut publication) = ci_publication(&store, &owner);
+    let Command::PublishReview { evidence, .. } = &mut publication else {
+      panic!("expected a review publication");
+    };
+    let integration = IntegrationPin {
+      job,
+      epoch: 1,
+      base_sha: evidence.base_sha.clone(),
+      head_sha: evidence.head_sha.clone(),
+      merge_commit: "c".repeat(40),
+    };
+    evidence.ci = CiState::Passing;
+    evidence.failure_diagnostics = None;
+    evidence.open = false;
+    evidence.merged = true;
+    evidence.merge_commit = Some(integration.merge_commit.clone());
+    store.command(Some(&owner), publication).unwrap();
+
+    let before = store.read().unwrap();
+    let task = "build".to_owned();
+    let complete = || Command::CompleteIntegrated {
+      task: task.clone(),
+      expected_board_revision: before.board_revision(),
+      integration: integration.clone(),
+    };
+    let app = router(store.clone(), PORT);
+    let opt_in = |mut request: Request, versions: &[&'static str]| {
+      for &version in versions {
+        request
+          .headers_mut()
+          .append(INTEGRATION_COMPLETIONS_HEADER, HeaderValue::from_static(version));
+      }
+      request
+    };
+    for (version, headers) in [
+      (WireVersion::V1, &[FEATURE_VERSION][..]),
+      (WireVersion::V2, &[][..]),
+      (WireVersion::V2, &["2"][..]),
+      (WireVersion::V2, &[FEATURE_VERSION, FEATURE_VERSION][..]),
+    ] {
+      let request = opt_in(post(version.command(), &complete(), Some(&owner)), headers);
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(store.read().unwrap().revision, before.revision);
+
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let client = Client::new(port, identity.cert.der()).unwrap();
+    let listener = TlsListener::new(socket, identity.cert.der().to_vec(), identity.key_pair.serialize_der()).unwrap();
+    let server = tokio::spawn({
+      let store = store.clone();
+      async move { axum::serve(listener, router(store, port)).await }
+    });
+    assert!(client.wire_version().await.unwrap() == WireVersion::V2);
+    let mut watches = Box::pin(async {
+      tokio::join!(
+        client.watch(&owner, before.revision),
+        client.watch_timeline(&owner, &task, before.revision),
+      )
+    });
+    assert!(
+      tokio::time::timeout(Duration::from_millis(50), &mut watches)
+        .await
+        .is_err()
+    );
+    let Reply::IntegratedCompletion(saved) = client.command(Some(&owner), complete()).await.unwrap() else {
+      panic!("expected an integrated completion");
+    };
+    assert_eq!(saved.task, task);
+    assert_eq!(saved.completed_by, owner.member_id);
+    assert_eq!(saved.completed_by_name, "lead");
+    assert_eq!(saved.integration, integration);
+    let Reply::IntegratedCompletion(replayed) = client.command(Some(&owner), complete()).await.unwrap() else {
+      panic!("expected the original integrated completion");
+    };
+    assert_eq!(replayed, saved);
+    let through = before.revision + 1;
+    assert_eq!(store.read().unwrap().revision, through);
+    let (snapshot_watch, timeline_watch) = tokio::time::timeout(Duration::from_secs(5), watches).await.unwrap();
+    let watched = snapshot_watch.unwrap().unwrap();
+    assert_eq!(watched.revision, through);
+    assert_eq!(watched.board_revision, before.board_revision() + 1);
+    assert_eq!(watched.integration_completions.as_slice(), std::slice::from_ref(&saved));
+    let completed_task = json!(watched.tasks[0].completion);
+    assert_eq!(completed_task["by"], "lead");
+    let watched = timeline_watch.unwrap().unwrap();
+    assert_eq!(watched.events.len(), 1);
+    assert_eq!(watched.events[0].reported_by, Some(owner.member_id));
+    assert_eq!(
+      watched.events[0].activity,
+      Activity::TaskIntegrationCompleted {
+        completion: saved.clone()
+      }
+    );
+
+    let read_json = async |request: Request| {
+      let response = app.clone().oneshot(request).await.unwrap();
+      assert_eq!(response.status(), StatusCode::OK);
+      let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await.unwrap();
+      serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    for (version, headers, rich) in [
+      (WireVersion::V1, &[FEATURE_VERSION][..], false),
+      (WireVersion::V2, &[][..], false),
+      (WireVersion::V2, &["2"][..], false),
+      (WireVersion::V2, &[FEATURE_VERSION, FEATURE_VERSION][..], false),
+      (WireVersion::V2, &[FEATURE_VERSION][..], true),
+    ] {
+      let prepare = |request| {
+        let mut request = opt_in(request, headers);
+        if !rich {
+          request
+            .headers_mut()
+            .insert(TIMELINE_ATTENTION_HEADER, HeaderValue::from_static(FEATURE_VERSION));
+        }
+        request
+      };
+      let snapshot = read_json(prepare(post(version.command(), &Command::Snapshot, Some(&owner)))).await;
+      let watch_request = WatchRequest { after: before.revision };
+      let watch = read_json(prepare(post(version.watch(), &watch_request, Some(&owner)))).await;
+      let reports = rich.then(|| json!([saved]));
+      assert_eq!(snapshot["data"], watch);
+      assert_eq!(watch.get("integration_completions"), reports.as_ref());
+      assert_eq!(watch["tasks"][0]["completion"], completed_task);
+
+      let timeline_request = Command::Timeline {
+        task: task.clone(),
+        after: Some(before.revision),
+      };
+      let timeline = read_json(prepare(post(version.command(), &timeline_request, Some(&owner)))).await;
+      let watch_request = TimelineWatchRequest {
+        task: &task,
+        after: before.revision,
+      };
+      let watched = read_json(prepare(post(version.timeline(), &watch_request, Some(&owner)))).await;
+      assert_eq!(timeline["data"], watched);
+      assert_eq!(watched["through_revision"], through);
+      let events = watched["events"].as_array().unwrap();
+      assert_eq!(events.len(), 1);
+      assert_eq!(events[0]["revision"], through);
+      assert_eq!(events[0]["task"], "build");
+      assert_eq!(events[0]["reported_by"], json!(owner.member_id));
+      let (kind, completion) = if rich {
+        ("task_integration_completed", Some(json!(saved)))
+      } else {
+        ("task_completed", None)
+      };
+      assert_eq!(events[0]["kind"], kind);
+      assert_eq!(events[0].get("completion"), completion.as_ref());
+    }
+    server.abort();
   }
 
   #[tokio::test]
@@ -2228,6 +2429,15 @@ impl Client {
         )
         .await?;
     }
+    if is_integration_completion_write(&command) {
+      self
+        .require_feature(
+          version,
+          INTEGRATION_COMPLETIONS_PATH,
+          "Update the Swarm project host before completing tasks with integration evidence",
+        )
+        .await?;
+    }
     if version == WireVersion::V1
       && let Command::PublishReview { evidence, .. } = &mut command
     {
@@ -2237,6 +2447,7 @@ impl Client {
       timeline_attention: matches!(&command, Command::Timeline { .. }),
       prepared_worktrees: true,
       review_decisions: true,
+      integration_completions: true,
     };
     self
       .post(version, version.command(), credential, &command, features)
@@ -2265,6 +2476,7 @@ impl Client {
         WireFeatures {
           prepared_worktrees: true,
           review_decisions: true,
+          integration_completions: true,
           ..WireFeatures::default()
         },
       )
@@ -2287,6 +2499,7 @@ impl Client {
         WireFeatures {
           timeline_attention: true,
           review_decisions: true,
+          integration_completions: true,
           ..WireFeatures::default()
         },
       )
@@ -2321,6 +2534,9 @@ impl Client {
       }
       if features.review_decisions {
         request = request.header(REVIEW_DECISIONS_HEADER, FEATURE_VERSION);
+      }
+      if features.integration_completions {
+        request = request.header(INTEGRATION_COMPLETIONS_HEADER, FEATURE_VERSION);
       }
     }
     if let Some(credential) = credential {
