@@ -20,6 +20,11 @@ The local Tokn Viewer desktop sidebar opens an existing Swarm teammate profile.
 Its typed, window-scoped connection follows shared task and worker activity,
 worktree state, linked PR/CI evidence, and artifact decisions. Credentials,
 certificate pins, and runner-local records stay in the native backend.
+The task view shows who verified a prepared checkout, its exact Git base, and
+when it was clean. Once dispatched, the preparation links to the exact worker
+and the worker retains that revision after the active preparation clears.
+During a disconnect or an expired worker heartbeat, the Viewer labels saved
+checkout and worker facts as last reported.
 Teammates can publish task artifacts from explicitly selected Markdown, inspect
 their contents, and record attributed decisions against their exact revisions.
 Project watches include artifact titles and the latest decision. Exact reads

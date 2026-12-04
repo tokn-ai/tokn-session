@@ -33,6 +33,7 @@ export interface SwarmWorkspaceSnapshot {
   members: SwarmWorkspaceMember[];
   tasks: SwarmWorkspaceTask[];
   jobs: SwarmWorkspaceJob[];
+  prepared_worktrees: SwarmWorkspacePreparedWorktree[];
   reviews: SwarmWorkspaceReview[];
   artifacts: SwarmWorkspaceArtifact[];
 }
@@ -55,14 +56,10 @@ export interface SwarmWorkspaceJob {
   task: string;
   owner: string;
   provider: string;
-  target: {
-    repository: string | null;
-    branch: string | null;
-    head: string;
-    base_ref: string;
-    base_head: string;
-    dirty: boolean;
-  };
+  target: SwarmWorkspaceTarget;
+  preparation_revision: number | null;
+  observed_at: number | null;
+  report_stale: boolean;
   observation: {
     status: "starting" | "running" | "idle" | "stopping" | "stopped" | "failed" | "unavailable";
     worktree: "clean" | "dirty" | "changed" | "missing" | "unavailable";
@@ -70,6 +67,24 @@ export interface SwarmWorkspaceJob {
     has_session: boolean;
     head: string | null;
   } | null;
+}
+
+export interface SwarmWorkspaceTarget {
+  repository: string | null;
+  branch: string | null;
+  head: string;
+  base_ref: string;
+  base_head: string;
+  dirty: boolean;
+}
+
+export interface SwarmWorkspacePreparedWorktree {
+  task: string;
+  owner: string;
+  target: SwarmWorkspaceTarget;
+  revision: number;
+  verified_at: number;
+  linked_job: string | null;
 }
 
 export interface SwarmWorkspaceReview {

@@ -152,7 +152,7 @@
 
 .swarm-workspace__task-head p { margin: 3px 0 0; color: var(--text-soft); font-size: 13px; }
 
-.swarm-workspace__job {
+.swarm-workspace__job, .swarm-workspace__preparation {
   display: grid;
   min-width: 0;
   gap: 12px;
@@ -161,6 +161,14 @@
   border: 1px solid var(--border);
   border-radius: 10px;
 }
+
+.swarm-workspace__preparation h3 { margin: 0; }
+.swarm-workspace__job { scroll-margin-block: 10px; }
+.swarm-workspace__job:target, .swarm-workspace__job:focus-visible {
+  outline: 2px solid var(--codex);
+  outline-offset: 2px;
+}
+.swarm-workspace__worker-link { color: var(--codex); }
 
 .swarm-workspace__job header {
   display: flex;
@@ -172,7 +180,8 @@
 
 .swarm-workspace__worker-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .swarm-workspace__status { color: var(--text-soft); font-size: 12px; font-weight: 550; }
-.swarm-workspace__status[data-tone="needs_input"], .swarm-workspace__status[data-tone="pending"] { color: var(--warning); }
+.swarm-workspace__status[data-tone="needs_input"], .swarm-workspace__status[data-tone="pending"],
+.swarm-workspace__status[data-tone="stale"] { color: var(--warning); }
 .swarm-workspace__status[data-tone="failed"], .swarm-workspace__status[data-tone="failing"] { color: var(--danger); }
 .swarm-workspace__status[data-tone="running"], .swarm-workspace__status[data-tone="passing"] { color: var(--codex); }
 
