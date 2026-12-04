@@ -38,6 +38,7 @@ const FEATURE_VERSION: &str = "1";
 const CAPABILITIES_PATH: &str = "/v2/capabilities";
 const TASK_BLOCKERS_PATH: &str = "/v2/features/task-blockers";
 const PREPARED_WORKTREES_PATH: &str = "/v2/features/prepared-worktrees";
+const REVIEW_HISTORY_PATH: &str = "/v2/features/review-history";
 const CAPABILITIES_TTL: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -347,7 +348,8 @@ pub(super) fn router(store: Store, port: u16) -> Router {
     .route(
       PREPARED_WORKTREES_PATH,
       get(|| async { Json(Capabilities { version: 1 }) }),
-    );
+    )
+    .route(REVIEW_HISTORY_PATH, get(|| async { Json(Capabilities { version: 1 }) }));
   project_router(routes, store, port)
 }
 
@@ -436,7 +438,10 @@ async fn read_command(version: WireVersion, request: Request) -> Result<Command,
   let mut json = Request::new(Body::from(bytes.clone()));
   *json.headers_mut() = headers;
   let command = body(json.extract().await)?;
-  if is_blocker_command(&command) || is_prepared_worktree_write(&command) {
+  if is_blocker_command(&command)
+    || is_prepared_worktree_write(&command)
+    || matches!(command, Command::ReviewHistory { .. })
+  {
     return Err(invalid_body(StatusCode::BAD_REQUEST));
   }
   if matches!(&command, Command::PublishReview { .. } | Command::AdmitJob { .. }) {
@@ -981,7 +986,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn client_checks_v2_feature_support_before_mutating() {
+  async fn client_checks_v2_feature_support_before_sending_commands() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (_directory, store, owner) = project();
@@ -1022,6 +1027,7 @@ mod tests {
           dirty: false,
         },
       },
+      Command::ReviewHistory { job: Uuid::new_v4() },
     ] {
       let result = client.command(Some(&owner), command).await;
       assert!(
@@ -1034,6 +1040,38 @@ mod tests {
     }
     assert_eq!(posts.load(Ordering::Relaxed), 0);
     server.abort();
+  }
+
+  #[tokio::test]
+  async fn review_history_uses_an_authenticated_v2_read() {
+    let (_directory, store, owner) = project();
+    let (job, publication) = ci_publication(&store, &owner);
+    store.command(Some(&owner), publication).unwrap();
+    let app = router(store, PORT);
+    let command = Command::ReviewHistory { job };
+    for (version, credential, expected) in [
+      (WireVersion::V1, Some(&owner), StatusCode::BAD_REQUEST),
+      (WireVersion::V2, None, StatusCode::UNAUTHORIZED),
+      (WireVersion::V2, Some(&owner), StatusCode::OK),
+    ] {
+      let response = app
+        .clone()
+        .oneshot(post(version.command(), &command, credential))
+        .await
+        .unwrap();
+      assert_eq!(response.status(), expected);
+      if expected == StatusCode::OK {
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+          .await
+          .unwrap();
+        let Reply::ReviewHistory(Some(history)) = serde_json::from_slice(&bytes).unwrap() else {
+          panic!("expected review history");
+        };
+        assert_eq!(history.current_epoch, 1);
+        assert_eq!(history.revisions.len(), 1);
+        assert!(history.revisions[0].evidence.failure_diagnostics.is_some());
+      }
+    }
   }
 
   #[tokio::test]
@@ -1917,6 +1955,15 @@ impl Client {
           version,
           PREPARED_WORKTREES_PATH,
           "Update the Swarm project host before sharing or dispatching a prepared worktree",
+        )
+        .await?;
+    }
+    if matches!(command, Command::ReviewHistory { .. }) {
+      self
+        .require_feature(
+          version,
+          REVIEW_HISTORY_PATH,
+          "Update the Swarm project host before opening review history",
         )
         .await?;
     }

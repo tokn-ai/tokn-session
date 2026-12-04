@@ -60,6 +60,11 @@ revision from shared progress. The shared review stores its PR link, CI summary
 and explicit feedback. Base or head changes leave older feedback in its own
 review epoch. Feedback, GitHub reviews and squash requests require the
 selected base and head. Teammates use their own GitHub CLI authorization.
+`project review-history JOB` lists the current and up to four previous
+review epochs, with their exact commit pairs and last recorded CI. Add
+`--epoch N --diff` to fetch the retained pair's diff through local GitHub
+authorization. This read leaves the live review untouched and requires an
+upgraded project host. Persisted history starts in state format 11.
 Fresh GitHub reviews reserve a private request before submission. Swarm uses
 the same GitHub CLI credential for account verification and submission. The
 original project member and GitHub account can inspect the saved request with

@@ -622,10 +622,27 @@ tokn-swarm project --profile ~/.tokn/swarm/profiles/alex deliver-feedback "$job_
 ```
 
 Feedback belongs to the inspected commit pair. A base or head change starts
-a new review epoch and keeps earlier notes in the review history. The worker
+a new review epoch and keeps earlier notes on their original epoch. The worker
 client checks the PR and its local checkout before delivering a note to the
 original native session. If the delivery is unconfirmed, inspect the session
 and record the outcome using `project reconcile-feedback` with the action ID.
+
+Use `review-history` to list the current and up to four previous review
+epochs for a job, newest first. Each epoch shows the exact base, head, and
+last recorded CI. The host may trim older epochs when the project store
+reaches its size limit. Pick an epoch from the list to read its diff.
+
+```sh
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-history "$job_id"
+tokn-swarm project --profile ~/.tokn/swarm/profiles/river review-history "$job_id" \
+  --epoch "$review_epoch" --diff
+```
+
+Listing history reads project data. Opening a diff also requires the reader's
+own GitHub CLI access and the commits to remain available on GitHub. History
+starts with the review evidence present when the project host is upgraded.
+Use `project review` to refresh the live review before submitting feedback,
+approval, or a squash request.
 
 ### Route one review note to its worker
 
