@@ -65,6 +65,7 @@ struct Inner {
   workspace_id: Option<String>,
   version: Option<String>,
   dialect: api::Dialect,
+  has_runtime_mcp_status: bool,
   events: broadcast::Sender<RuntimeEvent>,
   live: Arc<live::LiveState>,
   closed: AtomicBool,
@@ -134,6 +135,7 @@ impl OpenCodeAdapter {
       ));
     }
     let capabilities = capabilities(&document, dialect)?;
+    let has_runtime_mcp_status = dialect == api::Dialect::Current && document["paths"]["/api/mcp"]["get"].is_object();
     let descriptor = RuntimeDescriptor {
       runtime_id: options.runtime_id,
       instance_id: uuid::Uuid::new_v4().to_string(),
@@ -166,6 +168,7 @@ impl OpenCodeAdapter {
         workspace_id: options.workspace_id,
         version,
         dialect,
+        has_runtime_mcp_status,
         events,
         live,
         closed: AtomicBool::new(false),
@@ -766,6 +769,50 @@ impl InteractionAdapter for OpenCodeAdapter {
         }
         Command::Metadata | Command::Models => unreachable!(),
       }
+    })
+  }
+
+  fn runtime_mcp_status<'a>(
+    &'a self,
+    target: &'a RuntimeTarget,
+  ) -> AdapterFuture<'a, Result<RuntimeMcpStatus, InteractionError>> {
+    Box::pin(async move {
+      if !target.matches(&self.inner.descriptor) {
+        return Err(InteractionError::new(
+          ErrorKind::StaleTarget,
+          "OpenCode runtime instance changed",
+        ));
+      }
+      if !self.inner.has_runtime_mcp_status {
+        return Err(InteractionError::unsupported(
+          "This OpenCode server does not expose directory-scoped V2 MCP status",
+        ));
+      }
+      self.ensure_open()?;
+      self.check_child().await?;
+      let response: Envelope<Vec<wire::current::McpServerStatus>> = self.inner.transport.json(&["api", "mcp"]).await?;
+      self.check_envelope(&response)?;
+      self.ensure_open()?;
+      self.check_child().await?;
+      let status = RuntimeMcpStatus {
+        servers: response
+          .data
+          .into_iter()
+          .map(|server| RuntimeMcpServerStatus {
+            name: server.name,
+            state: match server.status {
+              wire::current::McpConnectionStatus::Connected => McpServerState::Ready,
+              wire::current::McpConnectionStatus::Pending => McpServerState::Starting,
+              wire::current::McpConnectionStatus::Disabled => McpServerState::Disabled,
+              wire::current::McpConnectionStatus::Failed => McpServerState::Unavailable,
+              wire::current::McpConnectionStatus::NeedsAuth => McpServerState::NeedsAuthentication,
+              wire::current::McpConnectionStatus::Unknown => McpServerState::Unresolved,
+            },
+          })
+          .collect(),
+      };
+      status.validate()?;
+      Ok(status)
     })
   }
 

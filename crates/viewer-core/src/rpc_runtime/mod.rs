@@ -42,6 +42,22 @@ pub struct RpcCloseRuntimeResponse {
   pub instance_id: String,
   pub closed: bool,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcOpenCodeMcpStatusRequest {
+  pub runtime_id: String,
+  pub expected_instance_id: String,
+}
+
+/// Native MCP connection states for one observed OpenCode runtime.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RpcOpenCodeMcpStatus {
+  pub runtime_id: String,
+  pub instance_id: String,
+  pub servers: Vec<RuntimeMcpServerStatus>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcRuntimeInfo {
   pub runtime_id: String,
@@ -407,6 +423,23 @@ impl RpcRuntimeManager {
         instance_id: response.instance_id,
         closed: response.closed,
       })
+  }
+
+  pub(crate) async fn opencode_mcp_status(
+    &self,
+    request: RpcOpenCodeMcpStatusRequest,
+  ) -> Result<RpcOpenCodeMcpStatus, InteractionError> {
+    let target = RuntimeTarget {
+      runtime_id: request.runtime_id,
+      expected_instance_id: request.expected_instance_id,
+      provider: Provider::OpenCode,
+    };
+    let status = self.0.runtimes.runtime_mcp_status(&target).await?;
+    Ok(RpcOpenCodeMcpStatus {
+      runtime_id: target.runtime_id,
+      instance_id: target.expected_instance_id,
+      servers: status.servers,
+    })
   }
 
   pub(crate) fn instance_status(&self, instance_id: &str) -> Option<serde_json::Value> {

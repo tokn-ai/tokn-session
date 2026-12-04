@@ -285,6 +285,10 @@ switch to the revisioned overlay. One exact action can request approval
 without granting access to sibling tools. The overlay keeps OpenCode's native
 permission precedence and guards stock search through the tool and explicit
 provider search paths. Clearing the overlay restores the saved base.
+SDK protocol 12 reads OpenCode MCP server names and connection states from an
+observed runtime before session creation. The daemon fences the read to that
+instance and its native directory. It returns no provider diagnostics or
+connection credentials. MCP readiness is separate from session tool visibility.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

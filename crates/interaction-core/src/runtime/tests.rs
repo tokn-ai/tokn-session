@@ -58,6 +58,108 @@ async fn draft_catalog_reuses_live_runtime_and_never_closes_it_on_query_failure(
 }
 
 #[tokio::test]
+async fn runtime_mcp_status_requires_the_exact_live_runtime_without_activating_a_session() {
+  let (mut runtime, shared) = fixture();
+  Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;
+  let request = start_request(&runtime.0.host.profile);
+  let unknown = RuntimeTarget {
+    runtime_id: format!("rpc:{}", request.profile_id),
+    expected_instance_id: uuid::Uuid::new_v4().to_string(),
+    provider: Provider::OpenCode,
+  };
+  assert_eq!(
+    runtime.runtime_mcp_status(&unknown).await.unwrap_err().kind,
+    ErrorKind::StaleTarget
+  );
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 0);
+
+  let info = runtime.start(request).await.unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let mut target = RuntimeTarget {
+    runtime_id: info.runtime_id,
+    expected_instance_id: info.instance_id,
+    provider: Provider::Grok,
+  };
+  assert_eq!(
+    runtime.runtime_mcp_status(&target).await.unwrap_err().kind,
+    ErrorKind::StaleTarget
+  );
+  assert_eq!(
+    runtime.runtime_mcp_status(&unknown).await.unwrap_err().kind,
+    ErrorKind::StaleTarget
+  );
+  assert_eq!(adapter.mcp_queries.load(Ordering::SeqCst), 0);
+
+  target.provider = Provider::OpenCode;
+  let status = runtime.runtime_mcp_status(&target).await.unwrap();
+  assert_eq!(status.servers[0].name, "reference");
+  assert_eq!(status.servers[0].state, McpServerState::Ready);
+  assert_eq!(adapter.mcp_queries.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  assert!(runtime.0.state.lock().unwrap().bindings.is_empty());
+
+  adapter
+    .events
+    .send(RuntimeEvent {
+      runtime_id: target.runtime_id.clone(),
+      instance_id: target.expected_instance_id.clone(),
+      session_id: None,
+      sequence: 1,
+      kind: RuntimeEventKind::Disconnected {
+        reason: "Scripted disconnect".into(),
+      },
+    })
+    .unwrap();
+  wait_until(|| runtime.inventory().runtimes[0].status == "disconnected").await;
+  assert_eq!(
+    runtime.runtime_mcp_status(&target).await.unwrap_err().kind,
+    ErrorKind::StaleTarget
+  );
+  assert_eq!(adapter.mcp_queries.load(Ordering::SeqCst), 1);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn runtime_mcp_status_discards_an_in_flight_reply_from_a_replaced_runtime() {
+  let (mut runtime, shared) = fixture();
+  Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;
+  let info = runtime.start(start_request(&runtime.0.host.profile)).await.unwrap();
+  let old_adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let (release, wait) = oneshot::channel();
+  *old_adapter.mcp_wait.lock().unwrap() = Some(wait);
+  let target = RuntimeTarget {
+    runtime_id: info.runtime_id.clone(),
+    expected_instance_id: info.instance_id.clone(),
+    provider: info.provider,
+  };
+  let query = tokio::spawn({
+    let runtime = runtime.clone();
+    async move { runtime.runtime_mcp_status(&target).await }
+  });
+  wait_until(|| old_adapter.mcp_queries.load(Ordering::SeqCst) == 1).await;
+
+  runtime
+    .close(CloseRuntimeRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      runtime_id: info.runtime_id.clone(),
+      expected_instance_id: info.instance_id.clone(),
+    })
+    .await
+    .unwrap();
+  let replacement = runtime.start(start_request(&runtime.0.host.profile)).await.unwrap();
+  assert_eq!(replacement.runtime_id, info.runtime_id);
+  assert_ne!(replacement.instance_id, info.instance_id);
+  release.send(()).unwrap();
+  assert_eq!(query.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  let replacement_adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  assert_eq!(replacement_adapter.mcp_queries.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn draft_catalog_failed_cleanup_reserves_profile_without_starting_a_second_probe() {
   let (runtime, shared) = fixture();
   shared.fail_close.store(true, Ordering::SeqCst);
@@ -545,6 +647,8 @@ impl FakeHost {
       creates: AtomicUsize::new(0),
       created_models: Mutex::new(Vec::new()),
       model_queries: AtomicUsize::new(0),
+      mcp_queries: AtomicUsize::new(0),
+      mcp_wait: Mutex::new(None),
       fail_models: AtomicBool::new(false),
       fail_close: AtomicBool::new(self.shared.fail_close.load(Ordering::SeqCst)),
       uncertain_create: AtomicBool::new(false),
@@ -627,6 +731,8 @@ struct FakeAdapter {
   creates: AtomicUsize,
   created_models: Mutex<Vec<Option<ModelIdentity>>>,
   model_queries: AtomicUsize,
+  mcp_queries: AtomicUsize,
+  mcp_wait: Mutex<Option<oneshot::Receiver<()>>>,
   fail_models: AtomicBool,
   fail_close: AtomicBool,
   uncertain_create: AtomicBool,
@@ -699,6 +805,26 @@ impl InteractionAdapter for FakeAdapter {
           })
         }
         _ => Reply::Acknowledged,
+      })
+    })
+  }
+
+  fn runtime_mcp_status<'a>(
+    &'a self,
+    target: &'a RuntimeTarget,
+  ) -> AdapterFuture<'a, Result<RuntimeMcpStatus, InteractionError>> {
+    Box::pin(async move {
+      assert!(target.matches(&self.descriptor));
+      self.mcp_queries.fetch_add(1, Ordering::SeqCst);
+      let wait = self.mcp_wait.lock().unwrap().take();
+      if let Some(wait) = wait {
+        wait.await.unwrap();
+      }
+      Ok(RuntimeMcpStatus {
+        servers: vec![RuntimeMcpServerStatus {
+          name: "reference".into(),
+          state: McpServerState::Ready,
+        }],
       })
     })
   }

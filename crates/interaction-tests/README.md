@@ -115,7 +115,11 @@ private inline configuration. After discarding the write responses, a
 reconnected SDK client checks the saved overlay and revision against matching
 and changed desired configurations. The scenario verifies the connected runtime
 keeps its original configuration until restarted and the new runtime retains
-the caller-owned MCP server. The replacement's exact native permission asks
+the caller-owned MCP server. Before the first prompt on each runtime it reads
+MCP readiness without starting a session or sending a model request. It
+checks ready, disabled, and failed loopback servers, the omission of a
+policy-denied server, and rejection of handles to closed and replaced runtimes.
+The replacement's exact native permission asks
 for one approval before fetching a loopback document. A sibling action on the
 same server stays blocked. Both stock web tools are omitted from the primary
 catalog, and attempted calls fail in the primary session and the overridden

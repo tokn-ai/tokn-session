@@ -8,6 +8,8 @@ use tokio::{
 #[derive(Default)]
 struct ServerState {
   current: AtomicBool,
+  runtime_mcp_route: AtomicBool,
+  runtime_mcp_response: StdMutex<Value>,
   legacy: AtomicBool,
   corrupt_admission: AtomicBool,
   fail_mutation: AtomicBool,
@@ -243,15 +245,22 @@ impl Server {
 
 fn response(state: &ServerState, method: &str, path: &str, body: Value) -> (u16, Value) {
   let envelope = |data| json!({"location":location(),"data":data});
+  let with_mcp_route = |mut document: Value| {
+    if state.runtime_mcp_route.load(Ordering::Relaxed) {
+      document["paths"]["/api/mcp"] = json!({"get":{}});
+    }
+    document
+  };
   let session =
     || json!({"id":"ses_1","title":"Test","location":location(),"model":{"id":"model-1","providerID":"provider-1"}});
   let result = match (method, path) {
     ("GET", "/api/health") if state.current.load(Ordering::Relaxed) => return (404, json!({"message":"not found"})),
     ("GET", "/api/health") => json!({"healthy":true}),
     ("GET", "/api/info") => json!({"version":"2.3.0","pid":1,"urls":[],"paths":{"tmp":"/fixture/tmp"}}),
-    ("GET", "/openapi.json") => current_document(),
+    ("GET", "/openapi.json") => with_mcp_route(current_document()),
     ("GET", "/global/health") => json!({"healthy":true,"version":"1.18.8"}),
-    ("GET", "/doc") => document(),
+    ("GET", "/doc") => with_mcp_route(document()),
+    ("GET", "/api/mcp") => state.runtime_mcp_response.lock().unwrap().clone(),
     ("GET", "/api/model") => envelope(
       json!([{"id":"model-1","providerID":"provider-1","name":"Model One", "enabled":true,"capabilities":{"input":["text","image"],"output":["text"],"tools":true}}]),
     ),
@@ -410,6 +419,159 @@ fn request(adapter: &OpenCodeAdapter, id: &str, command: Command) -> Interaction
     },
     command,
   }
+}
+
+fn runtime_target(adapter: &OpenCodeAdapter) -> RuntimeTarget {
+  let descriptor = adapter.descriptor();
+  RuntimeTarget {
+    runtime_id: descriptor.runtime_id,
+    expected_instance_id: descriptor.instance_id,
+    provider: descriptor.provider,
+  }
+}
+
+#[tokio::test]
+async fn runtime_mcp_status_is_directory_scoped_read_only_and_redacted() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.runtime_mcp_route.store(true, Ordering::Relaxed);
+  *server.state.runtime_mcp_response.lock().unwrap() = json!({
+    "location": location(),
+    "data": [
+      {"name":"Reference docs", "status":{"status":"connected"}, "title":"private title",
+        "integrationID":"private integration", "endpoint":"http://private.local/mcp"},
+      {"name":"starting", "status":{"status":"pending"}},
+      {"name":"disabled", "status":{"status":"disabled"}},
+      {"name":"failed", "status":{"status":"failed","error":"private diagnostic"}},
+      {"name":"auth", "status":{"status":"needs_auth","error":"private token"}},
+      {"name":"future", "status":{"status":"needs_client_registration","token":"private OAuth credential"}},
+    ],
+  });
+  let adapter = server.adapter().await;
+  let observed = adapter.runtime_mcp_status(&runtime_target(&adapter)).await.unwrap();
+  assert_eq!(
+    serde_json::to_value(observed).unwrap(),
+    json!({"servers":[
+      {"name":"Reference docs","state":"ready"},
+      {"name":"starting","state":"starting"},
+      {"name":"disabled","state":"disabled"},
+      {"name":"failed","state":"unavailable"},
+      {"name":"auth","state":"needs_authentication"},
+      {"name":"future","state":"unresolved"},
+    ]})
+  );
+  let requests = server.state.requests.lock().unwrap();
+  assert!(
+    requests
+      .iter()
+      .all(|(method, path, _)| method == "GET" && !path.starts_with("/api/session"))
+  );
+  let (method, path, body) = requests
+    .iter()
+    .find(|(_, path, _)| path.starts_with("/api/mcp?"))
+    .unwrap();
+  let url = reqwest::Url::parse(&format!("http://localhost{path}")).unwrap();
+  assert_eq!(method, "GET");
+  assert_eq!(url.path(), "/api/mcp");
+  assert_eq!(
+    url.query_pairs().collect::<Vec<_>>(),
+    [("location[directory]".into(), "/test/project".into())]
+  );
+  assert_eq!(*body, Value::Null);
+}
+
+#[tokio::test]
+async fn runtime_mcp_status_requires_the_v2_route_and_exact_runtime_identity() {
+  for (current, route) in [(true, false), (false, true), (true, true)] {
+    let server = Server::start().await;
+    server.state.current.store(current, Ordering::Relaxed);
+    server.state.runtime_mcp_route.store(route, Ordering::Relaxed);
+    let adapter = server.adapter().await;
+    let exact = runtime_target(&adapter);
+    if current && route {
+      for foreign in [
+        RuntimeTarget {
+          runtime_id: "other-runtime".into(),
+          ..exact.clone()
+        },
+        RuntimeTarget {
+          expected_instance_id: "old-instance".into(),
+          ..exact.clone()
+        },
+        RuntimeTarget {
+          provider: Provider::Grok,
+          ..exact.clone()
+        },
+      ] {
+        assert_eq!(
+          adapter.runtime_mcp_status(&foreign).await.unwrap_err().kind,
+          ErrorKind::StaleTarget
+        );
+      }
+    } else {
+      assert_eq!(
+        adapter.runtime_mcp_status(&exact).await.unwrap_err().kind,
+        ErrorKind::Unsupported
+      );
+    }
+    assert!(
+      server
+        .state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, path, _)| !path.starts_with("/api/mcp") && !path.starts_with("/mcp"))
+    );
+  }
+}
+
+#[tokio::test]
+async fn runtime_mcp_status_rejects_foreign_envelopes_and_unbounded_identity() {
+  let server = Server::start().await;
+  server.state.current.store(true, Ordering::Relaxed);
+  server.state.runtime_mcp_route.store(true, Ordering::Relaxed);
+  let adapter = server.adapter().await;
+  let target = runtime_target(&adapter);
+  let server_row = |name: &str| json!({"name":name,"status":{"status":"connected"}});
+  let oversize_catalog: Vec<_> = (0..513).map(|index| server_row(&format!("server-{index}"))).collect();
+  for (envelope, kind) in [
+    (json!({"data":[]}), ErrorKind::Unavailable),
+    (
+      json!({"location":{"directory":"/other/project"},"data":[]}),
+      ErrorKind::StaleTarget,
+    ),
+    (
+      json!({"location":{"directory":"/test/project","workspaceID":"foreign"},"data":[]}),
+      ErrorKind::StaleTarget,
+    ),
+    (
+      json!({"location":location(),"data":oversize_catalog}),
+      ErrorKind::Unavailable,
+    ),
+    (
+      json!({"location":location(),"data":[server_row(&"x".repeat(129))]}),
+      ErrorKind::Unavailable,
+    ),
+    (
+      json!({"location":location(),"data":[server_row("zero\0byte")]}),
+      ErrorKind::Unavailable,
+    ),
+    (
+      json!({"location":location(),"data":[server_row("same"),server_row("same")]}),
+      ErrorKind::Unavailable,
+    ),
+  ] {
+    *server.state.runtime_mcp_response.lock().unwrap() = envelope;
+    assert_eq!(adapter.runtime_mcp_status(&target).await.unwrap_err().kind, kind);
+  }
+  *server.state.runtime_mcp_response.lock().unwrap() = json!({
+    "location":location(),
+    "data":[{"name":"oversized response","status":{"status":"failed","error":"x".repeat(transport::MAX_BODY)}}],
+  });
+  let error = adapter.runtime_mcp_status(&target).await.unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unavailable);
+  assert!(error.message.contains("exceeds the byte limit"));
 }
 
 #[tokio::test]

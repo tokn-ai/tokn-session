@@ -16,7 +16,9 @@ use std::{
   },
 };
 use tokn_session_sdk::{
-  AgentRuntime, McpServer, Project, RuntimeMode, RuntimeProfileInput,
+  AgentRuntime, Error, ErrorKind, McpServer, McpServerState,
+  McpServerState::{Disabled, Ready, Unavailable},
+  Project, RuntimeMode, RuntimeProfileInput,
   opencode::{Extensions, PermissionEffect, SubagentDefinition, ToolPolicy},
 };
 
@@ -41,6 +43,14 @@ const WEBFETCH_PROMPT: &str = "Attempt the stock webfetch tool in the primary fi
 const WEBSEARCH_PROMPT: &str = "Attempt the stock websearch tool in the primary fixture.";
 const CHILD_PROMPT: &str = "Start the configured explore subagent.";
 const RESTORED_FETCH_PROMPT: &str = "Read the loopback document with the restored stock webfetch.";
+const BASE_MCP: [(&str, McpServerState); 3] = [("caller", Ready), ("caller_disabled", Disabled), ("sdk_fetch", Ready)];
+const OVERLAY_MCP: [(&str, McpServerState); 5] = [
+  ("caller", Ready),
+  ("caller_disabled", Disabled),
+  ("sdk_fetch", Ready),
+  ("sdk_temporary", Ready),
+  ("sdk_unavailable", Unavailable),
+];
 
 #[tokio::test]
 #[ignore = "run the isolated native provider with scripts/test-sdk-docker.sh"]
@@ -102,6 +112,10 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   assert!(!serde_json::to_string(&saved)?.contains(CALLER_TOKEN));
 
   let original = client.start_runtime(Uuid::new_v4(), profile_id, saved.revision).await?;
+  check_pre_prompt_mcp(&client, &original, &model, &BASE_MCP).await?;
+  assert!(document.activity("base").requests() > 0);
+  assert_eq!(document.activity("base").calls(), 0);
+  assert_eq!(document.activity("unused").requests(), 0);
   let original_session = launch_session(&client, &project, &original, BASE_PROMPT).await?;
   check_original_config(&original_session, &model, BASE_PROMPT, 0, true).await?;
   let original_request_id = original_session
@@ -118,6 +132,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     mcp_servers: vec![
       McpServer::http("sdk_fetch", document.mcp_url("overlay")),
       McpServer::http("sdk_temporary", document.mcp_url("temporary")),
+      McpServer::http("sdk_unavailable", document.mcp_url("failed")),
     ],
     subagents: BTreeMap::from([
       (
@@ -195,6 +210,7 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
     "the overlay changed public profile fields"
   );
   assert!(!serde_json::to_string(&updated)?.contains(CALLER_TOKEN));
+  check_runtime_mcp(&client, &original, &model, &BASE_MCP).await?;
 
   let request_count = model.requests().len();
   let original_session = client.session(original_request_id);
@@ -217,11 +233,21 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   drop(original_session);
 
   assert!(client.close_runtime(Uuid::new_v4(), &original).await?);
+  assert_stale_mcp_runtime(&client, &original).await?;
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
   let base_requests = document.activity("base").requests();
   let updated_runtime = client
     .start_runtime(Uuid::new_v4(), profile_id, updated.revision)
     .await?;
+  assert_eq!(original.runtime_id, updated_runtime.runtime_id);
   assert_ne!(original.instance_id, updated_runtime.instance_id);
+  assert_stale_mcp_runtime(&client, &original).await?;
+  check_pre_prompt_mcp(&client, &updated_runtime, &model, &OVERLAY_MCP).await?;
+  assert!(document.activity("overlay").requests() > 0);
+  assert!(document.activity("temporary").requests() > 0);
+  assert!(document.activity("failed").requests() > 0);
+  assert_eq!(document.activity("overlay").calls(), 0);
+  assert_eq!(document.state.reads.load(Ordering::SeqCst), 1);
   let request_count = model.requests().len();
   let session = launch_session(&client, &project, &updated_runtime, OVERLAY_PROMPT).await?;
   exercise_overlay(&session, &model, &document, request_count).await?;
@@ -260,10 +286,15 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   assert!(client.close_runtime(Uuid::new_v4(), &updated_runtime).await?);
   let overlay_requests = document.activity("overlay").requests();
   let temporary_requests = document.activity("temporary").requests();
+  let failed_requests = document.activity("failed").requests();
   let restored = client
     .start_runtime(Uuid::new_v4(), profile_id, cleared.revision)
     .await?;
+  assert_eq!(restored.runtime_id, updated_runtime.runtime_id);
   assert_ne!(restored.instance_id, updated_runtime.instance_id);
+  assert_stale_mcp_runtime(&client, &updated_runtime).await?;
+  check_pre_prompt_mcp(&client, &restored, &model, &BASE_MCP).await?;
+  assert_eq!(document.activity("base").calls(), 1);
   let request_count = model.requests().len();
   let restored_session = launch_session(&client, &project, &restored, RESTORED_PROMPT).await?;
   check_original_config(&restored_session, &model, RESTORED_PROMPT, request_count, true).await?;
@@ -285,13 +316,89 @@ async fn sdk_applies_opencode_extensions_to_a_managed_runtime() -> TestResult {
   assert_eq!(document.state.reads.load(Ordering::SeqCst), 3);
   assert_eq!(document.activity("overlay").requests(), overlay_requests);
   assert_eq!(document.activity("temporary").requests(), temporary_requests);
+  assert_eq!(document.activity("failed").requests(), failed_requests);
   assert_eq!(
     document.activity("unused").requests(),
     0,
-    "the superseded or policy-denied MCP endpoint was contacted"
+    "a superseded, disabled, or policy-denied MCP endpoint was contacted"
   );
   client.shutdown().await?;
   Ok(())
+}
+
+async fn check_pre_prompt_mcp(
+  client: &Client,
+  runtime: &AgentRuntime,
+  model: &ModelServer,
+  expected: &[(&str, McpServerState)],
+) -> TestResult {
+  check_runtime_mcp(client, runtime, model, expected).await?;
+  let inventory = client.runtime_inventory().await?;
+  let [observed] = inventory.runtimes.as_slice() else {
+    return Err(format!("Expected one OpenCode runtime, got {:?}", inventory.runtimes).into());
+  };
+  assert_eq!(observed.instance_id, runtime.instance_id);
+  assert_eq!(
+    observed.session_count, 0,
+    "MCP status inspection bound a native session"
+  );
+  Ok(())
+}
+
+async fn check_runtime_mcp(
+  client: &Client,
+  runtime: &AgentRuntime,
+  model: &ModelServer,
+  expected: &[(&str, McpServerState)],
+) -> TestResult {
+  let before = model.requests().len();
+  let expected: BTreeMap<_, _> = expected
+    .iter()
+    .map(|(name, state)| ((*name).to_owned(), *state))
+    .collect();
+  let mut actual = BTreeMap::new();
+  let settled = tokio::time::timeout(Duration::from_secs(35), async {
+    loop {
+      let status = client.opencode_mcp_servers(runtime).await?;
+      assert_eq!(status.runtime_id, runtime.runtime_id);
+      assert_eq!(status.instance_id, runtime.instance_id);
+      actual = status
+        .servers
+        .iter()
+        .map(|server| (server.name.clone(), server.state))
+        .collect();
+      assert_eq!(actual.len(), status.servers.len());
+      assert!(
+        !actual.contains_key("unrelated"),
+        "OpenCode reported a policy-denied server"
+      );
+      if actual == expected {
+        return Ok::<_, Error>(status);
+      }
+      tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+  })
+  .await
+  .map_err(|_| format!("MCP servers did not settle. Expected {expected:?}; saw {actual:?}"))??;
+  for server in settled.servers {
+    assert_eq!(
+      serde_json::to_value(&server)?,
+      json!({"name": server.name, "state": server.state})
+    );
+  }
+  assert_eq!(
+    model.requests().len(),
+    before,
+    "MCP status inspection sent a model request"
+  );
+  Ok(())
+}
+
+async fn assert_stale_mcp_runtime(client: &Client, runtime: &AgentRuntime) -> TestResult {
+  match client.opencode_mcp_servers(runtime).await {
+    Err(Error::Interaction(error)) if error.kind == ErrorKind::StaleTarget => Ok(()),
+    other => Err(format!("MCP status must reject a stale runtime instance: {other:?}").into()),
+  }
 }
 
 async fn check_saved_overlay(
@@ -318,7 +425,8 @@ fn original_inline_config(document: &DocumentFixture) -> String {
     "mcp": {
       "sdk_fetch": {"type": "remote", "enabled": true, "url": document.mcp_url("base")},
       "caller": {"type": "remote", "enabled": true, "url": document.mcp_url("caller"),
-        "headers": {"x-sdk-fixture-token": "{env:TOKN_SDK_FIXTURE_TOKEN}"}}
+        "headers": {"x-sdk-fixture-token": "{env:TOKN_SDK_FIXTURE_TOKEN}"}},
+      "caller_disabled": {"type": "remote", "enabled": false, "url": document.mcp_url("unused")}
     }
   });
   let config = config.to_string();
@@ -730,7 +838,7 @@ impl DocumentFixture {
       url: format!("{root}/document"),
       reads: Arc::new(AtomicUsize::new(0)),
       stock_reads: Arc::new(AtomicUsize::new(0)),
-      mcp: ["base", "overlay", "temporary", "caller", "unused"]
+      mcp: ["base", "overlay", "temporary", "caller", "unused", "failed"]
         .into_iter()
         .map(|name| (name, McpActivity::default()))
         .collect(),
@@ -785,6 +893,9 @@ async fn mcp_request(
     return StatusCode::NOT_FOUND.into_response();
   };
   activity.requests.fetch_add(1, Ordering::SeqCst);
+  if name == "failed" {
+    return (StatusCode::SERVICE_UNAVAILABLE, "Synthetic private MCP failure").into_response();
+  }
   if name == "caller" && headers.get("x-sdk-fixture-token").and_then(|value| value.to_str().ok()) != Some(CALLER_TOKEN)
   {
     return StatusCode::FORBIDDEN.into_response();

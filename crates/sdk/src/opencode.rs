@@ -1,15 +1,20 @@
 //! Application-provided overrides for a managed OpenCode runtime.
-use crate::{Client, Error, McpServer, Provider, RuntimeMode, RuntimeProfileInput, RuntimeProfiles};
+use crate::{
+  AgentRuntime, Client, Error, InteractionError, McpServer, Provider, RuntimeMode, RuntimeProfileInput, RuntimeProfiles,
+};
 use std::collections::BTreeMap;
 use tokn_viewer_core::{
   opencode_extensions::OpenCodeExtensions,
   rpc_profiles::{RpcCompareOpenCodeExtensionsRequest, RpcSetOpenCodeExtensionsRequest},
+  rpc_runtime::RpcOpenCodeMcpStatusRequest,
 };
 
+pub use tokn_interaction_core::RuntimeMcpServerStatus;
 pub use tokn_viewer_core::opencode_extensions::{
   OpenCodePermissionEffect as PermissionEffect, OpenCodeToolPolicy as ToolPolicy, SubagentDefinition,
 };
 pub use tokn_viewer_core::rpc_profiles::RpcOpenCodeExtensionsMatch as OpenCodeExtensionsMatch;
+pub use tokn_viewer_core::rpc_runtime::RpcOpenCodeMcpStatus as RuntimeMcpStatus;
 
 const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
 
@@ -85,6 +90,30 @@ impl Extensions {
 }
 
 impl Client {
+  /// Read MCP connection states for an observed OpenCode runtime. This can
+  /// run before the first session and never starts or attaches a Tokn runtime.
+  pub async fn opencode_mcp_servers(&self, runtime: &AgentRuntime) -> Result<RuntimeMcpStatus, Error> {
+    if runtime.provider != Provider::OpenCode {
+      return Err(InteractionError::unsupported("This MCP status query requires an OpenCode runtime").into());
+    }
+    let result: Result<RuntimeMcpStatus, InteractionError> = self
+      .request(
+        "list_opencode_runtime_mcp_servers",
+        RpcOpenCodeMcpStatusRequest {
+          runtime_id: runtime.runtime_id.clone(),
+          expected_instance_id: runtime.instance_id.clone(),
+        },
+      )
+      .await?;
+    let status = result?;
+    if status.runtime_id != runtime.runtime_id || status.instance_id != runtime.instance_id {
+      return Err(Error::InvalidResponse(
+        "The daemon returned MCP status for a different runtime".into(),
+      ));
+    }
+    Ok(status)
+  }
+
   /// Replace all daemon-managed extensions for a saved managed OpenCode profile.
   /// An empty overlay restores the profile's original inline configuration.
   /// The revision comes from `runtime_profiles`; existing processes keep their

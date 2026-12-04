@@ -161,6 +161,36 @@ fn entry_size(entries: &BTreeMap<String, String>) -> usize {
   entries.iter().map(|(name, value)| name.len() + value.len()).sum()
 }
 
+/// Connection status reported by an existing runtime. No session tools,
+/// endpoint settings, native errors, or authentication details are disclosed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeMcpStatus {
+  pub servers: Vec<RuntimeMcpServerStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeMcpServerStatus {
+  pub name: String,
+  pub state: McpServerState,
+}
+
+impl RuntimeMcpStatus {
+  pub fn validate(&self) -> Result<(), InteractionError> {
+    let mut names = BTreeSet::new();
+    if self.servers.len() > 512
+      || self.servers.iter().any(|server| {
+        let name = &server.name;
+        name.len() > 128 || name.trim().is_empty() || name.chars().any(char::is_control) || !names.insert(name)
+      })
+    {
+      return Err(InteractionError::unavailable(
+        "Runtime returned an invalid or oversized MCP status list",
+      ));
+    }
+    Ok(())
+  }
+}
+
 /// Observed provider state. A server can be requested before it is ready.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct McpServerCatalog {
@@ -196,6 +226,24 @@ pub struct McpToolStatus {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn bounds_runtime_status_labels_without_changing_valid_server_names() {
+    let mut status = RuntimeMcpStatus {
+      servers: vec![RuntimeMcpServerStatus {
+        name: "Public reference (日本語)".into(),
+        state: McpServerState::NeedsAuthentication,
+      }],
+    };
+    assert!(status.validate().is_ok());
+    status.servers.push(status.servers[0].clone());
+    assert_eq!(status.validate().unwrap_err().kind, crate::ErrorKind::Unavailable);
+    status.servers.pop();
+    for name in ["\n", "   ", "bad\0name", &"日".repeat(43)] {
+      status.servers[0].name = name.into();
+      assert_eq!(status.validate().unwrap_err().kind, crate::ErrorKind::Unavailable);
+    }
+  }
 
   #[test]
   fn rejects_duplicates_oversize_or_unsafe_endpoint_shapes() {

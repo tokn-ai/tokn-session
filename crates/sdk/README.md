@@ -352,3 +352,13 @@ overlay and policy after an interrupted write. `set_opencode_extensions`
 replaces the complete overlay with an empty tool policy. For caller-owned
 profiles, `apply_to_with_tool_policy` and `to_inline_config_with_tool_policy`
 render the same rules into the base configuration.
+
+Once an OpenCode runtime starts, call `client.opencode_mcp_servers(&runtime)`
+to check its MCP server names and connection states before creating a session.
+This reports the native state for that runtime's directory. A server can move
+from `Starting` to `Ready` or report `NeedsAuthentication` or `Unavailable`.
+The response carries the exact runtime and instance IDs. If the instance
+closes or is replaced, refresh `runtime_inventory` before checking again.
+The daemon shares server names and states and keeps provider diagnostics and
+endpoint configuration private. `Ready` describes the MCP connection.
+OpenCode evaluates each tool's availability and permissions in its session.

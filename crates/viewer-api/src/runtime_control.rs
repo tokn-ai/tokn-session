@@ -111,6 +111,7 @@ mod tests {
       "sdk_info",
       "set_opencode_runtime_extensions",
       "compare_opencode_runtime_extensions",
+      "list_opencode_runtime_mcp_servers",
       "save_grok_runtime_profile",
       "set_grok_web_policy",
       "grok_project_subagent_configuration",
@@ -162,6 +163,17 @@ mod tests {
         .status(),
       StatusCode::BAD_REQUEST,
     );
+    let request = Request::post("/api/v1/list_opencode_runtime_mcp_servers")
+      .header(header::CONTENT_TYPE, "application/json")
+      .header(header::AUTHORIZATION, "Bearer test-token")
+      .body(Body::from(
+        r#"{"request":{"runtime_id":"missing-runtime","expected_instance_id":"missing-instance"}}"#,
+      ))
+      .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(response["Err"]["kind"], "stale_target");
     let attach = Request::post("/api/v1/attach_session")
       .header(header::CONTENT_TYPE, "application/json")
       .header(header::AUTHORIZATION, "Bearer test-token")
@@ -207,6 +219,7 @@ mod tests {
       "sdk_info",
       "set_opencode_runtime_extensions",
       "compare_opencode_runtime_extensions",
+      "list_opencode_runtime_mcp_servers",
       "save_grok_runtime_profile",
       "set_grok_web_policy",
       "grok_project_subagent_configuration",

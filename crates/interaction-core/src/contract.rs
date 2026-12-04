@@ -1,4 +1,4 @@
-use crate::{McpServer, McpServerCatalog};
+use crate::{McpServer, McpServerCatalog, RuntimeMcpStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin};
@@ -101,6 +101,23 @@ pub struct RuntimeDescriptor {
   pub provider: Provider,
   pub ownership: Ownership,
   pub capabilities: Capabilities,
+}
+
+/// A specific connected runtime, independent of any native session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeTarget {
+  pub runtime_id: String,
+  pub expected_instance_id: String,
+  pub provider: Provider,
+}
+
+impl RuntimeTarget {
+  pub fn matches(&self, descriptor: &RuntimeDescriptor) -> bool {
+    self.runtime_id == descriptor.runtime_id
+      && self.expected_instance_id == descriptor.instance_id
+      && self.provider == descriptor.provider
+  }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -459,6 +476,18 @@ pub enum RuntimeEventKind {
 pub trait InteractionAdapter: Send + Sync + 'static {
   fn descriptor(&self) -> RuntimeDescriptor;
   fn execute(&self, request: InteractionRequest) -> AdapterFuture<'_, Result<Reply, InteractionError>>;
+  /// Read names and connection states for the exact existing runtime. This
+  /// must not start, reconnect, authenticate, or activate a session.
+  fn runtime_mcp_status<'a>(
+    &'a self,
+    _target: &'a RuntimeTarget,
+  ) -> AdapterFuture<'a, Result<RuntimeMcpStatus, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot inspect MCP server status",
+      ))
+    })
+  }
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent>;
   /// Detach attached endpoints; terminate only children this adapter owns.
   fn close(&self) -> AdapterFuture<'_, Result<(), InteractionError>>;

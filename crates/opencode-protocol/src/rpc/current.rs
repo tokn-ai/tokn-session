@@ -50,6 +50,26 @@ pub struct FormRequest {
   pub extra: BTreeMap<String, Value>,
 }
 
+/// Directory-scoped configured server status. Connection details and native
+/// diagnostic text are intentionally outside this projection.
+#[derive(Debug, Deserialize)]
+pub struct McpServerStatus {
+  pub name: String,
+  pub status: McpConnectionStatus,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum McpConnectionStatus {
+  Connected,
+  Pending,
+  Disabled,
+  Failed,
+  NeedsAuth,
+  #[serde(other)]
+  Unknown,
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

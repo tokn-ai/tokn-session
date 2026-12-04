@@ -6,6 +6,7 @@ use crate::{
   rpc_runtime::*,
   runtimes::{RuntimeRestartRequest, RuntimeRestartResponse},
 };
+use tokn_interaction_core::InteractionError;
 
 impl ViewerService {
   pub async fn get_rpc_runtime_profiles(&self) -> Result<RpcRuntimeProfilesSnapshot, String> {
@@ -82,6 +83,13 @@ impl ViewerService {
     tokio::task::spawn_blocking(move || profiles.compare_opencode_extensions(request))
       .await
       .map_err(|_| "Could not compare saved OpenCode runtime extensions")?
+  }
+  pub async fn list_opencode_runtime_mcp_servers(
+    &self,
+    request: RpcOpenCodeMcpStatusRequest,
+  ) -> Result<RpcOpenCodeMcpStatus, InteractionError> {
+    self.check_managed_workspace().map_err(InteractionError::unavailable)?;
+    self.sessions.runtimes.opencode_mcp_status(request).await
   }
   pub async fn delete_rpc_runtime_profile(
     &self,
