@@ -199,11 +199,24 @@ fn bearer(profile: &RpcResolvedProfile) -> Option<&str> {
     None
   }
 }
-pub(super) async fn open(
+async fn open(
   id: &str,
   profile: &RpcResolvedProfile,
   reviewer: Option<crate::CodexHumanCommandReviewer>,
   grok_mcp_directory: Option<PathBuf>,
+) -> Result<Handle, RuntimeOpenError> {
+  if profile.profile.provider == Provider::Grok {
+    return open_grok(id, profile, grok_mcp_directory).await;
+  }
+  open_other_provider(id, profile, reviewer)
+    .await
+    .map_err(RuntimeOpenError::unconfirmed)
+}
+
+async fn open_other_provider(
+  id: &str,
+  profile: &RpcResolvedProfile,
+  reviewer: Option<crate::CodexHumanCommandReviewer>,
 ) -> Result<Handle, String> {
   let owned = profile.profile.mode == RpcRuntimeMode::Managed;
   let result = match profile.profile.provider {
@@ -309,47 +322,7 @@ pub(super) async fn open(
         directory,
       })
     }
-    Provider::Grok => {
-      if !owned {
-        return Err("Grok Build requires a managed ACP runtime".into());
-      }
-      let history_root = tokn_session_grok::GrokSessionSource::new(None).session_root()?;
-      let directory = cwd(profile)?
-        .canonicalize()
-        .map_err(|_| "Grok Build project folder is unavailable")?;
-      let home = history_root
-        .parent()
-        .filter(|path| path.is_absolute())
-        .ok_or("Grok Build history needs an absolute home directory")?;
-      if let Some(configured) = profile.environment.get("GROK_HOME") {
-        let configured = Path::new(configured);
-        if !configured.is_absolute()
-          || configured.canonicalize().unwrap_or_else(|_| configured.to_owned())
-            != home.canonicalize().unwrap_or_else(|_| home.to_owned())
-        {
-          return Err("This Grok Build runtime configuration uses a different history directory".into());
-        }
-      }
-      let mut environment = profile.environment.clone();
-      environment.insert(
-        "GROK_HOME".into(),
-        home.to_str().ok_or("Grok Build home is not UTF-8")?.into(),
-      );
-      tokn_grok_adapter::GrokAdapter::launch(tokn_grok_adapter::LaunchOptions {
-        runtime_id: id.into(),
-        executable: path(profile)?,
-        arguments: profile.profile.arguments.clone(),
-        directory: directory.clone(),
-        environment,
-      })
-      .await
-      .map(|adapter| Handle::Grok {
-        adapter: Arc::new(adapter),
-        history_root,
-        directory,
-        mcp_directory: grok_mcp_directory,
-      })
-    }
+    Provider::Grok => unreachable!("Grok startup preserves its native cleanup result"),
     Provider::Dsh => {
       let adapter = if owned {
         let mut options = tokn_dsh_adapter::ManagedOptions::new(cwd(profile)?);
@@ -368,6 +341,69 @@ pub(super) async fn open(
     }
   };
   result.map_err(|error| error.to_string())
+}
+
+async fn open_grok(
+  id: &str,
+  profile: &RpcResolvedProfile,
+  mcp_directory: Option<PathBuf>,
+) -> Result<Handle, RuntimeOpenError> {
+  if profile.profile.mode != RpcRuntimeMode::Managed {
+    return Err(RuntimeOpenError::not_started(
+      "Grok Build requires a managed ACP runtime",
+    ));
+  }
+  let history_root = tokn_session_grok::GrokSessionSource::new(None)
+    .session_root()
+    .map_err(RuntimeOpenError::not_started)?;
+  let directory = cwd(profile)
+    .map_err(RuntimeOpenError::not_started)?
+    .canonicalize()
+    .map_err(|_| RuntimeOpenError::not_started("Grok Build project folder is unavailable"))?;
+  let home = history_root
+    .parent()
+    .filter(|path| path.is_absolute())
+    .ok_or_else(|| RuntimeOpenError::not_started("Grok Build history needs an absolute home directory"))?;
+  if let Some(configured) = profile.environment.get("GROK_HOME") {
+    let configured = Path::new(configured);
+    if !configured.is_absolute()
+      || configured.canonicalize().unwrap_or_else(|_| configured.to_owned())
+        != home.canonicalize().unwrap_or_else(|_| home.to_owned())
+    {
+      return Err(RuntimeOpenError::not_started(
+        "This Grok Build runtime configuration uses a different history directory",
+      ));
+    }
+  }
+  let mut environment = profile.environment.clone();
+  environment.insert(
+    "GROK_HOME".into(),
+    home
+      .to_str()
+      .ok_or_else(|| RuntimeOpenError::not_started("Grok Build home is not UTF-8"))?
+      .into(),
+  );
+  let adapter = tokn_grok_adapter::GrokAdapter::launch_with_web_policy_and_cleanup(
+    tokn_grok_adapter::LaunchOptions {
+      runtime_id: id.into(),
+      executable: path(profile).map_err(RuntimeOpenError::not_started)?,
+      arguments: profile.profile.arguments.clone(),
+      directory: directory.clone(),
+      environment,
+    },
+    profile.profile.grok_web_policy,
+  )
+  .await
+  .map_err(|error| RuntimeOpenError {
+    message: error.error.message,
+    cleanup_confirmed: error.cleanup_confirmed,
+  })?;
+  Ok(Handle::Grok {
+    adapter: Arc::new(adapter),
+    history_root,
+    directory,
+    mcp_directory,
+  })
 }
 
 fn qoder_environment(profile: &RpcResolvedProfile, history_root: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -724,8 +760,7 @@ impl Host {
     let Some(lease) = lease.map(Arc::new) else {
       return open(runtime_id, profile, reviewer, self.grok_mcp_directory.clone())
         .await
-        .map(|handle| Arc::new(handle) as Arc<dyn RuntimeHandle>)
-        .map_err(RuntimeOpenError::unconfirmed);
+        .map(|handle| Arc::new(handle) as Arc<dyn RuntimeHandle>);
     };
 
     let id = runtime_id.to_owned();
@@ -757,8 +792,10 @@ impl Host {
           }
         }
         Err(error) => {
-          retain();
-          let _ = send.send(Err(RuntimeOpenError::unconfirmed(error)));
+          if !error.cleanup_confirmed {
+            retain();
+          }
+          let _ = send.send(Err(error));
         }
       }
     });
@@ -898,6 +935,7 @@ mod tests {
         endpoint: None,
         environment_keys: Vec::new(),
         credential_kind: None,
+        grok_web_policy: GrokWebPolicy::Inherit,
         is_default: false,
       },
       environment: BTreeMap::new(),

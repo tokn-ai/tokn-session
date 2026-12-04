@@ -15,6 +15,7 @@ pub const TESTED_QUEUE_VERSION: &str = "1.0.96";
 pub const SESSION_PLUGIN_DIRS_CAPABILITY: &str = "x.ai/pluginDirs";
 pub const LIST_PLUGINS_METHOD: &str = "_x.ai/plugins/list";
 pub const TESTED_SESSION_PLUGIN_VERSION: &str = "1.0.96";
+pub const TESTED_WEB_POLICY_VERSION: &str = "1.0.96";
 
 #[derive(Deserialize)]
 pub struct SessionPluginCatalog {

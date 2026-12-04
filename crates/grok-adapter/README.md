@@ -7,6 +7,11 @@ to one absolute JavaScript launcher file. Native flags and subcommands cannot
 override storage, project, transport, authentication or permission policy.
 The host must pin `GROK_HOME` to its historical source namespace.
 
+`launch_with_web_policy` can disable native web search and fetch for the whole
+process using Grok Build 1.0.96's `--disable-web-search` flag. A requested
+policy requires a compatible shell handshake before the adapter can create
+or attach to a session. MCP tools follow their own provider configuration.
+
 `create_session(model)` confirms the native ID; an optional model is validated
 against the new session's standard `configOptions` and selected through
 `session/set_config_option`, confirming the returned complete state.

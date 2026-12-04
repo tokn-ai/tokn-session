@@ -204,6 +204,22 @@ session override. An equal current value can be retried safely. This change
 takes effect when a new runtime attaches and leaves the active provider and
 model untouched.
 
+### Grok web tools
+
+For a managed Grok Build 1.0.96 runtime, pass
+`grok::GrokWebPolicy::DisableSearchAndFetch` to `client.save_grok_runtime_profile`
+to save the profile and disable Grok's built-in web search and fetch together.
+Prepare the session using that profile and supply your replacement MCP server
+with `launch.with_initial_mcp_servers(servers)?`. The replacement uses its own
+native MCP name and follows Grok's ordinary tool permission flow.
+
+Use `client.set_grok_web_policy(revision, profile_id, policy)` to update an
+existing profile. `GrokWebPolicy::Inherit` restores Grok's own configuration for
+the next process. A running instance keeps the policy it started with. Close
+that exact instance and start at the new revision to apply the change. After
+an interrupted write, `runtime_profiles()` reports each saved profile's
+`grok_web_policy` and the catalog revision.
+
 ### Grok subagents
 
 Use `session.subagents()` to inspect the active children of a live native
@@ -212,11 +228,16 @@ session. Pass the observed list and the selected child ID to
 child session before cancelling.
 
 On Grok Build 1.0.96, use `grok::GrokSubagent::new` and
-`launch.with_initial_grok_subagents(agents)?` to install custom subagents
+`launch.with_initial_grok_subagents(agents)?` to register custom definitions
 before the first prompt. The daemon supplies a private, Markdown-only plugin
 for that session. Grok exposes the agents as `tokn-session:<name>`. A prepared
 launch includes the complete definitions in its receipt fingerprint. Keep
 the serialized launch private for exact recovery.
+
+Grok Build 1.0.96 can advertise these session-only definitions and then report
+`Unknown subagent type` when spawning one. Its spawn lookup uses the process
+plugin registry. A native `--plugin-dir` launch can run the same definitions.
+SDK-managed runtime isolation for that launch path is still pending.
 
 Use `session.grok_subagent_configuration()` to read the saved revision and
 qualified names. Call `session.set_grok_subagent_configuration(&observed, agents)`

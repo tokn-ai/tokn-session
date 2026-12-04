@@ -5,6 +5,8 @@ mod builtin_subagents;
 mod queue;
 #[path = "sdk_grok_mcp/session_subagents.rs"]
 mod session_subagents;
+#[path = "sdk_grok_mcp/web_policy.rs"]
+mod web_policy;
 
 use serde_json::{Value, json};
 use std::{
@@ -388,6 +390,7 @@ async fn wait_for_catalog(session: &Session, tool: Option<&str>) -> TestResult<M
 const MCP_FIXTURE: &str = r#"
 import { createInterface } from "node:readline";
 
+const [toolName, documentUrl, documentId] = Bun.argv.slice(2);
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   const { id, method, params } = request;
@@ -404,14 +407,23 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "tools/list":
       result = {
         tools: [{
-          name: Bun.argv[2],
-          description: "Isolated SDK tool.",
-          inputSchema: { type: "object", properties: {} },
+          name: toolName,
+          description: documentUrl ? "Fetch the local fixture document." : "Isolated SDK tool.",
+          inputSchema: documentUrl
+            ? { type: "object", properties: { document: { type: "string" } }, required: ["document"] }
+            : { type: "object", properties: {} },
         }],
       };
       break;
     case "tools/call":
-      result = { content: [{ type: "text", text: "Isolated fixture" }] };
+      if (!documentUrl) {
+        result = { content: [{ type: "text", text: "Isolated fixture" }] };
+      } else if (params.name !== toolName || params.arguments?.document !== documentId) {
+        result = { isError: true, content: [{ type: "text", text: "Unexpected fixture document" }] };
+      } else {
+        const response = await fetch(documentUrl);
+        result = { isError: !response.ok, content: [{ type: "text", text: await response.text() }] };
+      }
       break;
     case "ping":
       result = {};

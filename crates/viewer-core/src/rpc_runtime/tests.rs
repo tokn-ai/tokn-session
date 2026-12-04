@@ -376,6 +376,7 @@ fn runtime_errors_redact_explicit_credentials_and_environment_values() {
       endpoint: Some("ws://127.0.0.1:1".into()),
       environment_keys: vec!["SECRET".into()],
       credential_kind: Some("bearer".into()),
+      grok_web_policy: GrokWebPolicy::Inherit,
       is_default: false,
     },
     environment: BTreeMap::from([("SECRET".into(), "private-env".into())]),

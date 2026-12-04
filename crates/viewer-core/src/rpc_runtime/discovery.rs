@@ -105,6 +105,7 @@ pub(super) fn builtin_profile(
       endpoint: None,
       environment_keys: Vec::new(),
       credential_kind: None,
+      grok_web_policy: GrokWebPolicy::Inherit,
       is_default: false,
     },
     environment: BTreeMap::new(),
@@ -118,6 +119,9 @@ pub(super) fn builtin_profile(
 /// Discovered profiles are immutable executable/configuration snapshots. A
 /// replaced binary must not silently take over an already verified catalog.
 pub(super) fn validate_builtin(profile: &RpcResolvedProfile) -> Result<(), String> {
+  if !profile.profile.grok_web_policy.is_inherited() {
+    return Err("The Grok web policy requires a saved managed Grok runtime profile".into());
+  }
   profile.validate_launch_ready()?;
   if configuration_id(profile)? != profile.profile.profile_id {
     return Err("The discovered executable changed; refresh the runtime or model selection".into());

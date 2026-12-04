@@ -1,18 +1,80 @@
-//! Author and manage Grok Build subagent definitions.
+//! Configure Grok Build web tools and managed subagent definitions.
 
-use crate::{Error, Session};
+use crate::{Client, Error, Provider, RuntimeMode, RuntimeProfileInput, RuntimeProfiles, Session};
 use tokn_grok_protocol::subagents::{
   GrokSubagent as NativeDefinition, SESSION_SUBAGENT_PLUGIN_NAME, SubagentError, validate_session_subagents,
 };
 use tokn_viewer_core::{
+  rpc_profiles::{RpcSaveGrokProfileRequest, RpcSetGrokWebPolicyRequest},
   service::{CompareSessionGrokSubagentsRequest, SetSessionGrokSubagentsRequest},
   session_supervisor::SessionControlRequest,
 };
 
+pub use tokn_grok_protocol::GrokWebPolicy;
 pub use tokn_grok_protocol::subagents::{
   GrokBuiltinSubagent, GrokMcpInheritance, GrokPromptMode, GrokSubagentArtifact,
 };
 pub use tokn_viewer_core::service::{SessionGrokSubagentConfiguration, SessionGrokSubagentConfigurationMatch};
+
+impl Client {
+  /// Save a managed Grok runtime profile and its web tool policy in one update.
+  /// Use the returned revision when preparing a launch or starting the profile.
+  pub async fn save_grok_runtime_profile(
+    &self,
+    expected_revision: u64,
+    profile: RuntimeProfileInput,
+    web_policy: GrokWebPolicy,
+  ) -> Result<RuntimeProfiles, Error> {
+    if profile.provider != Provider::Grok || profile.mode != RuntimeMode::Managed {
+      return Err(Error::InvalidRequest(
+        "Grok web policy requires a managed Grok runtime profile.".into(),
+      ));
+    }
+    self
+      .request(
+        "save_grok_runtime_profile",
+        RpcSaveGrokProfileRequest {
+          expected_revision,
+          profile,
+          web_policy,
+        },
+      )
+      .await
+  }
+
+  /// Change a saved Grok profile's web tool policy. This takes effect when a
+  /// new runtime starts. After an interrupted save, read `runtime_profiles`
+  /// and check the exact profile's `grok_web_policy` and the saved revision.
+  pub async fn set_grok_web_policy(
+    &self,
+    expected_revision: u64,
+    profile_id: &str,
+    web_policy: GrokWebPolicy,
+  ) -> Result<RuntimeProfiles, Error> {
+    let saved: RuntimeProfiles = self
+      .request(
+        "set_grok_web_policy",
+        RpcSetGrokWebPolicyRequest {
+          expected_revision,
+          profile_id: profile_id.into(),
+          web_policy,
+        },
+      )
+      .await?;
+    let matched = saved.profiles.iter().any(|profile| {
+      profile.profile_id == profile_id
+        && profile.provider == Provider::Grok
+        && profile.mode == RuntimeMode::Managed
+        && profile.grok_web_policy == web_policy
+    });
+    if !matched || expected_revision.checked_add(1) != Some(saved.revision) {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a different Grok profile, web policy, or revision.".into(),
+      ));
+    }
+    Ok(saved)
+  }
+}
 
 /// A named Grok definition that can be rendered for a project or installed as
 /// a qualified custom subagent for a managed session.

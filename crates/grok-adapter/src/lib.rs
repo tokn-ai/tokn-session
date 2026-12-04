@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
   collections::BTreeMap,
+  fmt,
   path::PathBuf,
   sync::{
     Arc, Mutex, Weak,
@@ -21,7 +22,7 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_acp_protocol as acp;
-use tokn_grok_protocol::{acp as grok_acp, subagents::GrokSubagent};
+use tokn_grok_protocol::{GrokWebPolicy, acp as grok_acp, subagents::GrokSubagent};
 use tokn_interaction_core::*;
 
 pub struct LaunchOptions {
@@ -30,6 +31,35 @@ pub struct LaunchOptions {
   pub arguments: Vec<String>,
   pub directory: PathBuf,
   pub environment: BTreeMap<String, String>,
+}
+
+/// A startup failure with evidence that the runtime slot can be released.
+#[derive(Debug)]
+pub struct GrokLaunchError {
+  pub error: InteractionError,
+  /// The launch stopped before spawning, or the spawned child was reaped.
+  pub cleanup_confirmed: bool,
+}
+
+impl GrokLaunchError {
+  fn not_started(error: InteractionError) -> Self {
+    Self {
+      error,
+      cleanup_confirmed: true,
+    }
+  }
+}
+
+impl fmt::Display for GrokLaunchError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.error.fmt(formatter)
+  }
+}
+
+impl std::error::Error for GrokLaunchError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    Some(&self.error)
+  }
 }
 
 #[derive(Clone, Debug)]
@@ -85,15 +115,38 @@ struct Inner {
 
 impl GrokAdapter {
   pub async fn launch(options: LaunchOptions) -> Result<Self, InteractionError> {
+    Self::launch_with_web_policy(options, GrokWebPolicy::Inherit).await
+  }
+
+  /// Start an owned Grok process with the requested native web tool policy.
+  /// A non-default policy requires a verified Grok shell version.
+  pub async fn launch_with_web_policy(
+    options: LaunchOptions,
+    web_policy: GrokWebPolicy,
+  ) -> Result<Self, InteractionError> {
+    Self::launch_with_web_policy_and_cleanup(options, web_policy)
+      .await
+      .map_err(|failure| failure.error)
+  }
+
+  /// Start an owned Grok process and report whether cleanup was confirmed on failure.
+  pub async fn launch_with_web_policy_and_cleanup(
+    options: LaunchOptions,
+    web_policy: GrokWebPolicy,
+  ) -> Result<Self, GrokLaunchError> {
     if options.runtime_id.is_empty() || !options.directory.is_absolute() || !options.directory.is_dir() {
-      return Err(InteractionError::invalid(
+      return Err(GrokLaunchError::not_started(InteractionError::invalid(
         "Grok requires a runtime ID and absolute project directory",
-      ));
+      )));
     }
-    validate_arguments(&options.arguments)?;
+    validate_arguments(&options.arguments).map_err(GrokLaunchError::not_started)?;
     let directory = std::fs::canonicalize(&options.directory)
-      .map_err(|_| InteractionError::invalid("Grok project directory is unavailable"))?;
-    let (transport, stdout) = transport::Transport::launch(&options)?;
+      .map_err(|_| GrokLaunchError::not_started(InteractionError::invalid("Grok project directory is unavailable")))?;
+    // ACP launch can fail while installing async pipes after spawning.
+    let (transport, stdout) = transport::Transport::launch(&options, web_policy).map_err(|error| GrokLaunchError {
+      error,
+      cleanup_confirmed: false,
+    })?;
     let (events, _) = broadcast::channel(256);
     let inner = Arc::new(Inner {
       descriptor: Mutex::new(RuntimeDescriptor {
@@ -134,27 +187,34 @@ impl GrokAdapter {
       let metadata = grok_acp::ResponseMetadata::from_response(&value);
       grok::verify_directory(metadata, &inner.directory)?;
       let mut result = decode::<acp::InitializeResult>(value.clone(), false)?;
+      if result.protocol_version != acp::PROTOCOL_VERSION {
+        return Err(InteractionError::unsupported(
+          "Grok requires an unsupported ACP version",
+        ));
+      }
       if result.agent_info.is_none() {
         result.agent_info = grok::agent_info(metadata);
       }
       let grok_shell = value["_meta"]["grokShell"] == true;
+      if !web_policy.is_inherited()
+        && !(grok_shell && metadata.agent_version == Some(grok_acp::TESTED_WEB_POLICY_VERSION))
+      {
+        return Err(InteractionError::unsupported(
+          "Disabling Grok's native web tools requires the verified Grok Build 1.0.96 shell",
+        ));
+      }
       let native_queue = queue::supported(grok_shell, metadata.agent_version);
       let session_plugins = plugins::supported(grok_shell, metadata.agent_version, &value);
       Ok((result, grok_shell, native_queue, session_plugins))
     });
     let (initialization, grok_shell, native_queue, session_plugins) = match initialization {
-      Ok((result, grok_shell, native_queue, session_plugins)) if result.protocol_version == acp::PROTOCOL_VERSION => {
-        (result, grok_shell, native_queue, session_plugins)
-      }
-      Ok(_) => {
-        inner.transport.close().await?;
-        return Err(InteractionError::unsupported(
-          "Grok requires an unsupported ACP version",
-        ));
-      }
+      Ok(initialization) => initialization,
       Err(error) => {
-        let _ = inner.transport.close().await;
-        return Err(error);
+        let cleanup_confirmed = inner.transport.close().await.is_ok();
+        return Err(GrokLaunchError {
+          error,
+          cleanup_confirmed,
+        });
       }
     };
     let mut capabilities = Capabilities::default()
@@ -597,6 +657,7 @@ mod tests {
       "--cwd=other",
       "--workspace",
       "--config-dir",
+      "--disable-web-search",
       "--resume",
       "--fork-session",
       "-wother",

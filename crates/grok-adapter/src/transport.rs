@@ -2,6 +2,7 @@
 use super::{Inner, InteractionError, LaunchOptions};
 use serde_json::Value;
 use tokio::process::{ChildStdout, Command};
+use tokn_grok_protocol::GrokWebPolicy;
 use tokn_interaction_core::{
   AdapterFuture,
   acp_stdio::{AcpStdio, FrameHandler},
@@ -15,11 +16,17 @@ impl std::ops::Deref for Transport {
   }
 }
 impl Transport {
-  pub fn launch(options: &LaunchOptions) -> Result<(Self, ChildStdout), InteractionError> {
+  pub fn launch(options: &LaunchOptions, web_policy: GrokWebPolicy) -> Result<(Self, ChildStdout), InteractionError> {
+    let policy_args: &[&str] = match web_policy {
+      GrokWebPolicy::Inherit => &[],
+      GrokWebPolicy::DisableSearchAndFetch => &["--disable-web-search"],
+    };
     let mut command = Command::new(&options.executable);
     command
       .args(&options.arguments)
-      .args(["--no-auto-update", "agent", "--no-leader", "stdio"])
+      .arg("--no-auto-update")
+      .args(policy_args)
+      .args(["agent", "--no-leader", "stdio"])
       .envs(&options.environment)
       .current_dir(&options.directory);
     let (transport, stdout) = AcpStdio::launch(command, native_error)?;

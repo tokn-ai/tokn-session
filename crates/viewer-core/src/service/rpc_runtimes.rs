@@ -37,6 +37,30 @@ impl ViewerService {
     self.sessions.runtimes.changed();
     Ok(snapshot)
   }
+  pub async fn save_grok_runtime_profile(
+    &self,
+    request: RpcSaveGrokProfileRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.save_grok_profile(request))
+      .await
+      .map_err(|_| "Could not save Grok runtime profile")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn set_grok_web_policy(
+    &self,
+    request: RpcSetGrokWebPolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_grok_web_policy(request))
+      .await
+      .map_err(|_| "Could not save the Grok web policy")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
   pub async fn set_opencode_runtime_extensions(
     &self,
     request: RpcSetOpenCodeExtensionsRequest,

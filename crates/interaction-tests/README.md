@@ -134,6 +134,10 @@ The custom subagent scenario checks the model's catalog on the first prompt,
 in a second session from the same project, and after reattaching with replacement
 or cleared definitions. It checks saved revisions while the session is bound
 and verifies that the project's existing Markdown remains intact.
+The Grok web policy scenario compares native model tool catalogs with the web
+tools inherited and disabled, approves one app MCP replacement call to a
+loopback document, and restores inherited tools by reattaching the same session
+after a runtime restart.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

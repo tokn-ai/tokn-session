@@ -128,6 +128,162 @@ fn install_environment(manager: &RpcRuntimeManager, bin: &Path) {
 }
 
 #[test]
+fn saved_grok_web_policy_is_part_of_the_revision_fenced_launch_plan() {
+  let manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  let grok = executable(bin.path(), "grok");
+  install_environment(&manager, bin.path());
+  let project = tempfile::tempdir().unwrap();
+  let discovered = manager.resolve_plan(Provider::Grok, project.path(), None).unwrap();
+  let mut transient = manager
+    .0
+    .resolver
+    .resolve_profile(&discovered.configuration.id, 0)
+    .unwrap();
+  assert_eq!(transient.profile.grok_web_policy, GrokWebPolicy::Inherit);
+  transient.profile.grok_web_policy = GrokWebPolicy::DisableSearchAndFetch;
+  assert!(manager.0.resolver.pin_builtin_profile(transient).is_err());
+
+  let store = manager.profiles().unwrap();
+  let saved = store
+    .save_grok_profile(RpcSaveGrokProfileRequest {
+      expected_revision: 0,
+      profile: RpcRuntimeProfileInput {
+        profile_id: None,
+        name: "Managed Grok".into(),
+        provider: Provider::Grok,
+        mode: RpcRuntimeMode::Managed,
+        executable: Some(grok.to_string_lossy().into_owned()),
+        arguments: Vec::new(),
+        working_directory: Some(project.path().to_string_lossy().into_owned()),
+        endpoint: None,
+        environment: None,
+        credentials: None,
+        is_default: true,
+      },
+      web_policy: GrokWebPolicy::DisableSearchAndFetch,
+    })
+    .unwrap();
+  let policy_plan = manager.resolve_plan(Provider::Grok, project.path(), None).unwrap();
+  assert_eq!(policy_plan.configuration.id, saved.profiles[0].profile_id);
+  assert_eq!(policy_plan.configuration.revision, saved.revision);
+  assert_eq!(
+    store
+      .resolve(&policy_plan.configuration.id)
+      .unwrap()
+      .profile
+      .grok_web_policy,
+    GrokWebPolicy::DisableSearchAndFetch
+  );
+
+  store
+    .set_grok_web_policy(RpcSetGrokWebPolicyRequest {
+      expected_revision: saved.revision,
+      profile_id: policy_plan.configuration.id.clone(),
+      web_policy: GrokWebPolicy::Inherit,
+    })
+    .unwrap();
+  let previous = policy_plan.shared_runtime_selection().unwrap();
+  assert!(
+    manager
+      .resolve_plan(Provider::Grok, project.path(), Some(&previous))
+      .is_err()
+  );
+  let fresh = manager.resolve_plan(Provider::Grok, project.path(), None).unwrap();
+  assert_eq!(fresh.configuration.id, policy_plan.configuration.id);
+  assert_ne!(fresh.fingerprint().unwrap(), policy_plan.fingerprint().unwrap());
+  assert!(manager.inventory().runtimes.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reaped_grok_policy_refusal_allows_a_fresh_profile_revision() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let manager = manager();
+  let fixture = tempfile::tempdir().unwrap();
+  let grok = fixture.path().join("grok");
+  let launches = fixture.path().join("launches");
+  std::fs::write(&grok, br#"#!/bin/sh
+policy=inherit
+for argument in "$@"; do
+  if [ "$argument" = --disable-web-search ]; then policy=disabled; fi
+done
+printf '%s\n' "$policy" >> "$FIXTURE_LAUNCHES"
+while IFS= read -r input; do
+  case "$input" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$input" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":{"grokShell":true,"agentVersion":"1.0.95"}}}\n' "$id" ;;
+  esac
+done
+"#).unwrap();
+  std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+  let store = manager.profiles().unwrap();
+  let saved = store
+    .save_grok_profile(RpcSaveGrokProfileRequest {
+      expected_revision: 0,
+      profile: RpcRuntimeProfileInput {
+        profile_id: None,
+        name: "Grok fixture".into(),
+        provider: Provider::Grok,
+        mode: RpcRuntimeMode::Managed,
+        executable: Some(grok.to_string_lossy().into_owned()),
+        arguments: Vec::new(),
+        working_directory: Some(fixture.path().to_string_lossy().into_owned()),
+        endpoint: None,
+        environment: Some(BTreeMap::from([(
+          "FIXTURE_LAUNCHES".into(),
+          launches.to_string_lossy().into_owned(),
+        )])),
+        credentials: None,
+        is_default: true,
+      },
+      web_policy: GrokWebPolicy::DisableSearchAndFetch,
+    })
+    .unwrap();
+  let profile_id = &saved.profiles[0].profile_id;
+  let start = |expected_revision| RpcStartRuntimeRequest {
+    request_id: uuid::Uuid::new_v4().to_string(),
+    profile_id: profile_id.clone(),
+    expected_revision,
+  };
+  let set = |expected_revision, web_policy| RpcSetGrokWebPolicyRequest {
+    expected_revision,
+    profile_id: profile_id.clone(),
+    web_policy,
+  };
+  let refusal = manager.start(start(saved.revision)).await.unwrap_err();
+  assert!(refusal.contains("requires the verified Grok Build 1.0.96"), "{refusal}");
+  assert!(manager.inventory().runtimes.is_empty());
+
+  let inherited = store
+    .set_grok_web_policy(set(saved.revision, GrokWebPolicy::Inherit))
+    .unwrap();
+  let runtime = manager.start(start(inherited.revision)).await.unwrap();
+  assert_eq!(runtime.profile_revision, inherited.revision);
+  let restricted = store
+    .set_grok_web_policy(set(inherited.revision, GrokWebPolicy::DisableSearchAndFetch))
+    .unwrap();
+  let refusal = manager.start(start(restricted.revision)).await.unwrap_err();
+  assert!(refusal.contains("Close this runtime instance"), "{refusal}");
+  let selected = core_runtime::RuntimeSelection {
+    profile_id: profile_id.clone(),
+    expected_revision: restricted.revision,
+  };
+  assert!(
+    manager
+      .creation_models(Provider::Grok, fixture.path().to_owned(), Some(selected))
+      .await
+      .is_err()
+  );
+  assert_eq!(manager.inventory().runtimes[0].instance_id, runtime.instance_id);
+  assert_eq!(std::fs::read_to_string(launches).unwrap(), "disabled\ninherit\n");
+  manager.close(close_request(&runtime)).await.unwrap();
+}
+
+#[test]
 fn codex_resolves_a_bundled_launcher_without_a_shell_path() {
   let manager = manager();
   let directory = tempfile::tempdir().unwrap();

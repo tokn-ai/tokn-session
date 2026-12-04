@@ -172,6 +172,37 @@ fn plugin_peer(scenario: &str) {
   }
 }
 
+fn web_policy_peer(scenario: &str) {
+  let args: Vec<_> = std::env::args().skip(1).collect();
+  if scenario == "web-policy-inherit" {
+    assert_eq!(args, ["--no-auto-update", "agent", "--no-leader", "stdio"]);
+  } else {
+    assert_eq!(args, ["--no-auto-update", "--disable-web-search", "agent", "--no-leader", "stdio"]);
+  }
+  if scenario == "web-policy-verified" {
+    assert_eq!(std::env::var("GROK_WEB_FETCH").unwrap(), "true");
+    let config = std::env::var_os("GROK_CONFIG_PATH").unwrap();
+    assert_eq!(std::fs::read_to_string(config).unwrap(), "[features]\nweb_fetch = true\n");
+  }
+  let trace = std::env::var_os("ACP_FIXTURE_TRACE").unwrap();
+  let mut trace = std::fs::File::create(trace).unwrap();
+  let mut lines = io::stdin().lock().lines();
+  let initialize = lines.next().unwrap().unwrap();
+  assert_eq!(field(&initialize, "method"), "initialize");
+  writeln!(trace, "initialize").unwrap();
+  let handshake = match scenario {
+    "web-policy-inherit" | "web-policy-missing-version" => r#"{"protocolVersion":1,"_meta":{"grokShell":true}}"#,
+    "web-policy-unknown-version" => r#"{"protocolVersion":1,"_meta":{"grokShell":true,"agentVersion":"1.0.97"}}"#,
+    "web-policy-missing-shell" => r#"{"protocolVersion":1,"_meta":{"agentVersion":"1.0.96"}}"#,
+    "web-policy-incompatible-acp" => r#"{"protocolVersion":2,"_meta":{"grokShell":true,"agentVersion":"1.0.96"}}"#,
+    "web-policy-verified" => r#"{"protocolVersion":1,"_meta":{"grokShell":true,"agentVersion":"1.0.96"}}"#,
+    _ => unreachable!(),
+  };
+  reply(field(&initialize, "id"), handshake);
+  assert!(lines.next().is_none(), "Policy verification runs before any native session request");
+  writeln!(trace, "closed").unwrap();
+}
+
 fn main() {
   let scenario = std::env::var("ACP_FIXTURE_SCENARIO").unwrap_or_default();
   if matches!(scenario.as_str(), "queue" | "queue-no-admission") {
@@ -179,6 +210,9 @@ fn main() {
   }
   if scenario.starts_with("plugins") {
     return plugin_peer(&scenario);
+  }
+  if scenario.starts_with("web-policy") {
+    return web_policy_peer(&scenario);
   }
   let mut prompt = String::new();
   let mut prompt_count = 0;

@@ -264,6 +264,16 @@ Grok Build 1.0.96 with a private Markdown-only session plugin. Revision-fenced
 replacement and exact comparison apply to saved settings. New attachments
 load the saved definitions under the `tokn-session:` namespace. Explicit built-in
 overrides continue to use reviewed project artifacts.
+The pinned binary advertises session-only plugin agents, but native spawning
+returns `Unknown subagent type` because it resolves against the process plugin
+registry. An isolated execution probe verified the same definition runs with
+Grok's native `--plugin-dir` launch option. Runtime isolation for those packages
+and an acceptance case that executes a registered child are open work.
+SDK protocol 9 lets an app save Grok's native web search and fetch switch in a
+managed runtime profile. The policy applies to a new verified Grok Build
+1.0.96 process. A prepared session on that profile can mount an app-supplied
+MCP replacement before the first prompt. Profile reads show the saved policy
+and revision, and existing instances keep the policy they started with.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

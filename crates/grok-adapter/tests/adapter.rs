@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::OnceLock, time::Duration};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tokn_grok_adapter::{GrokAdapter, LaunchOptions};
-use tokn_grok_protocol::subagents::GrokSubagent;
+use tokn_grok_protocol::{GrokWebPolicy, subagents::GrokSubagent};
 use tokn_interaction_core::*;
 
 fn peer() -> &'static PathBuf {
@@ -24,9 +24,9 @@ fn peer() -> &'static PathBuf {
     })
     .1
 }
-async fn launch(scenario: &str) -> (GrokAdapter, TempDir) {
+fn launch_options(scenario: &str) -> (LaunchOptions, TempDir) {
   let directory = tempfile::tempdir().unwrap();
-  let adapter = GrokAdapter::launch(LaunchOptions {
+  let options = LaunchOptions {
     runtime_id: "fixture-runtime".into(),
     executable: peer().clone(),
     arguments: Vec::new(),
@@ -38,9 +38,13 @@ async fn launch(scenario: &str) -> (GrokAdapter, TempDir) {
         directory.path().join("methods.txt").to_string_lossy().into_owned(),
       ),
     ]),
-  })
-  .await
-  .unwrap();
+  };
+  (options, directory)
+}
+
+async fn launch(scenario: &str) -> (GrokAdapter, TempDir) {
+  let (options, directory) = launch_options(scenario);
+  let adapter = GrokAdapter::launch(options).await.unwrap();
   (adapter, directory)
 }
 fn request(target: &SessionTarget, command: Command) -> InteractionRequest {
@@ -61,6 +65,82 @@ fn message(target: &SessionTarget, delivery: DeliveryMode) -> InteractionRequest
       delivery,
     },
   )
+}
+
+#[tokio::test]
+async fn web_policy_sets_the_native_flag_and_preserves_configuration() {
+  let (mut options, project) = launch_options("web-policy-verified");
+  let config = project.path().join("config.toml");
+  let existing = b"[features]\nweb_fetch = true\n";
+  std::fs::write(&config, existing).unwrap();
+  options
+    .environment
+    .insert("GROK_CONFIG_PATH".into(), config.to_str().unwrap().into());
+  options.environment.insert("GROK_WEB_FETCH".into(), "true".into());
+  let adapter = GrokAdapter::launch_with_web_policy(options, GrokWebPolicy::DisableSearchAndFetch)
+    .await
+    .unwrap();
+  adapter.close().await.unwrap();
+  assert_eq!(std::fs::read(&config).unwrap(), existing);
+  assert_eq!(
+    std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+    "initialize\nclosed\n"
+  );
+
+  let (adapter, project) = launch("web-policy-inherit").await;
+  adapter.close().await.unwrap();
+  assert_eq!(
+    std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+    "initialize\nclosed\n"
+  );
+}
+
+#[tokio::test]
+async fn requested_web_policy_reaps_an_unverified_native_peer() {
+  for scenario in [
+    "web-policy-unknown-version",
+    "web-policy-missing-version",
+    "web-policy-missing-shell",
+    "web-policy-incompatible-acp",
+  ] {
+    let (options, project) = launch_options(scenario);
+    let failure = GrokAdapter::launch_with_web_policy_and_cleanup(options, GrokWebPolicy::DisableSearchAndFetch)
+      .await
+      .err()
+      .expect("unverified runtimes cannot accept an explicit web policy");
+    assert_eq!(failure.error.kind, ErrorKind::Unsupported, "{scenario}");
+    assert!(failure.cleanup_confirmed, "{scenario}");
+    assert_eq!(
+      std::fs::read_to_string(project.path().join("methods.txt")).unwrap(),
+      "initialize\nclosed\n",
+      "{scenario}"
+    );
+  }
+}
+
+#[tokio::test]
+async fn grok_launch_cleanup_is_confirmed_for_preflight_errors() {
+  let (mut options, project) = launch_options("web-policy-verified");
+  options.arguments.push("--disable-web-search".into());
+  let failure = GrokAdapter::launch_with_web_policy_and_cleanup(options, GrokWebPolicy::Inherit)
+    .await
+    .err()
+    .expect("native flags must use the typed policy");
+  assert_eq!(failure.error.kind, ErrorKind::InvalidRequest);
+  assert!(failure.cleanup_confirmed);
+  assert!(!project.path().join("methods.txt").exists());
+}
+
+#[tokio::test]
+async fn grok_launch_does_not_claim_cleanup_when_the_transport_cannot_return_a_child() {
+  let (mut options, project) = launch_options("web-policy-verified");
+  options.executable = project.path().join("missing-executable");
+  let failure = GrokAdapter::launch_with_web_policy_and_cleanup(options, GrokWebPolicy::Inherit)
+    .await
+    .err()
+    .expect("the executable must exist");
+  assert_eq!(failure.error.kind, ErrorKind::Unavailable);
+  assert!(!failure.cleanup_confirmed);
 }
 
 #[tokio::test]
