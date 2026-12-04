@@ -578,6 +578,7 @@ async fn cancels_only_the_current_child_from_the_exact_parent_roster() {
       session_id: "fixture-child".into(),
       kind: "explore".into(),
       description: "Read the fixture".into(),
+      codex: None,
     }]
   );
   let cancel = |child_session_id: &str| {

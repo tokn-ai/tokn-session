@@ -811,6 +811,63 @@ fn reply_and_event_session_binding_are_checked_before_authorizing_responses() {
   assert!(entry.cache.lock().unwrap().pending.is_empty());
 }
 
+#[test]
+fn subagent_status_preserves_the_legacy_wire_shape() {
+  let legacy = serde_json::json!({
+    "id": "agent",
+    "session_id": "child",
+    "kind": "explorer",
+    "description": "Review the fixture",
+  });
+  let mut child: Subagent = serde_json::from_value(legacy.clone()).unwrap();
+  assert_eq!(child.codex, None);
+  assert_eq!(serde_json::to_value(&child).unwrap(), legacy);
+  child.codex = Some(CodexChildStatus {
+    nickname: Some("Scout".into()),
+    ephemeral: false,
+    waiting_on_approval: true,
+    waiting_on_user_input: false,
+  });
+  let current = serde_json::to_value(&child).unwrap();
+  assert_eq!(
+    current["codex"],
+    serde_json::json!({
+      "nickname": "Scout",
+      "ephemeral": false,
+      "waiting_on_approval": true,
+      "waiting_on_user_input": false,
+    })
+  );
+  assert_eq!(serde_json::from_value::<Subagent>(current).unwrap(), child);
+}
+
+#[test]
+fn subagent_roster_rejects_unbounded_or_ambiguous_replies() {
+  let request = request("children", Command::ListSubagents);
+  let child = |id: &str, session_id: &str| Subagent {
+    id: id.into(),
+    session_id: session_id.into(),
+    kind: "explorer".into(),
+    description: String::new(),
+    codex: None,
+  };
+  let mut roster = (0..MAX_SUBAGENTS)
+    .map(|index| child(&format!("agent-{index}"), &format!("child-{index}")))
+    .collect::<Vec<_>>();
+  assert!(validate_reply(&request, &Reply::Subagents(roster.clone())).is_ok());
+  roster.push(child("one-more", "one-more-child"));
+  for invalid in [
+    roster,
+    vec![child("agent", "first-child"), child("agent", "second-child")],
+    vec![child(" agent", "child")],
+    vec![child("agent", "child\n")],
+    vec![child("agent", "session")],
+  ] {
+    let error = validate_reply(&request, &Reply::Subagents(invalid)).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+  }
+}
+
 #[tokio::test]
 async fn shutdown_survives_caller_cancellation_and_reuses_one_completion() {
   let service = InteractionService::default();

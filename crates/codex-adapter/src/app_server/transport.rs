@@ -28,6 +28,26 @@ const MAX_INCOMING: usize = 1024;
 const PRIVATE_RPC_ID_PREFIX: &str = "tokn:private:";
 type CleanupResult = Option<Result<(), InteractionError>>;
 
+#[derive(Clone, Copy)]
+enum ReplyMode {
+  Ordered,
+  PrivateRead,
+  PrivateOrdered,
+}
+
+impl ReplyMode {
+  fn id_prefix(self) -> &'static str {
+    match self {
+      Self::Ordered => "tokn:",
+      Self::PrivateRead | Self::PrivateOrdered => PRIVATE_RPC_ID_PREFIX,
+    }
+  }
+
+  fn reconciles_snapshot(self) -> bool {
+    !matches!(self, Self::PrivateRead)
+  }
+}
+
 pub(super) enum Incoming {
   Notification {
     method: String,
@@ -45,6 +65,7 @@ pub(super) enum Incoming {
     params: Value,
     context: Option<u64>,
     mutation: bool,
+    reconcile_snapshot: bool,
     result: Result<Value, InteractionError>,
     reply: oneshot::Sender<Result<Value, InteractionError>>,
   },
@@ -64,6 +85,7 @@ struct Pending {
   params: Value,
   context: Option<u64>,
   mutation: bool,
+  reply_mode: ReplyMode,
   reply: oneshot::Sender<Result<Value, InteractionError>>,
 }
 
@@ -350,13 +372,15 @@ impl Transport {
     context: Option<u64>,
   ) -> Result<Value, InteractionError> {
     self
-      .rpc_with_id_prefix(method, params, mutation, context, "tokn:")
+      .rpc_with_reply_mode(method, params, mutation, context, ReplyMode::Ordered)
       .await
   }
 
-  /// Do not publish a sensitive reply once its original caller is gone.
+  /// Deliver private reads in wire order without reconciling the session cache.
   pub(super) async fn rpc_private(&self, method: &str, params: Value) -> Result<Value, InteractionError> {
-    self.rpc_private_with_context(method, params, false, None).await
+    self
+      .rpc_with_reply_mode(method, params, false, None, ReplyMode::PrivateRead)
+      .await
   }
 
   pub(super) async fn rpc_private_with_context(
@@ -367,17 +391,17 @@ impl Transport {
     context: Option<u64>,
   ) -> Result<Value, InteractionError> {
     self
-      .rpc_with_id_prefix(method, params, mutation, context, PRIVATE_RPC_ID_PREFIX)
+      .rpc_with_reply_mode(method, params, mutation, context, ReplyMode::PrivateOrdered)
       .await
   }
 
-  async fn rpc_with_id_prefix(
+  async fn rpc_with_reply_mode(
     &self,
     method: &str,
     params: Value,
     mutation: bool,
     context: Option<u64>,
-    id_prefix: &str,
+    reply_mode: ReplyMode,
   ) -> Result<Value, InteractionError> {
     let mut number = self.sequence.load(Ordering::Relaxed);
     loop {
@@ -392,7 +416,7 @@ impl Transport {
         Err(current) => number = current,
       }
     }
-    let id = RpcId::String(format!("{id_prefix}{number}"));
+    let id = RpcId::String(format!("{}{number}", reply_mode.id_prefix()));
     let (reply, receive) = oneshot::channel();
     {
       let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
@@ -409,6 +433,7 @@ impl Transport {
           params: params.clone(),
           context,
           mutation,
+          reply_mode,
           reply,
         },
       );
@@ -549,6 +574,7 @@ impl Transport {
             params: pending.params,
             context: pending.context,
             mutation: pending.mutation,
+            reconcile_snapshot: pending.reply_mode.reconciles_snapshot(),
             result: Ok(response.result),
             reply: pending.reply,
           })
@@ -574,6 +600,7 @@ impl Transport {
             params: pending.params,
             context: pending.context,
             mutation: pending.mutation,
+            reconcile_snapshot: pending.reply_mode.reconciles_snapshot(),
             result: Err(InteractionError::new(
               ErrorKind::Rejected,
               format!("Codex RPC {}: {message}", error.error.code),

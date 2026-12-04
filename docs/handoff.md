@@ -324,6 +324,10 @@ The active instance retains its launch definitions, while profile reads expose
 only names and equality comparisons report the saved revision.
 First-input admission retries a raced state or pending-interaction baseline
 read on the same connected runtime before dispatching the prompt.
+SDK protocol 20 adds active Codex children to the live subagent roster. A
+bounded native loaded-thread scan projects verified direct children of the
+same bound parent and runtime. Ephemeral children and native waiting flags
+are visible. The roster advertises the provider's cancellation capability.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

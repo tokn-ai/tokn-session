@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tokn_grok_protocol::subagents::{GrokSubagent, SESSION_SUBAGENT_PLUGIN_NAME};
 use tokn_interaction_core::{
   CodexMcpServerState, Command, ErrorKind, InteractionError, McpReplacementReceiptStatus, McpServer, McpServerCatalog,
-  Reply, Subagent, validate_codex_mcp_server_name,
+  Operation, Reply, Subagent, validate_codex_mcp_server_name,
 };
 use uuid::Uuid;
 
@@ -130,7 +130,9 @@ pub struct SessionMcpReplacementReceipt {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SessionSubagents {
+  pub session_key: String,
   pub instance_id: String,
+  pub can_cancel: bool,
   pub subagents: Vec<Subagent>,
 }
 
@@ -470,12 +472,46 @@ impl ViewerService {
     &self,
     request: SessionControlRequest,
   ) -> Result<SessionSubagents, InteractionError> {
-    let (binding, reply) = self
-      .execute_session_extension(request.session_key, None, Uuid::new_v4(), Command::ListSubagents)
-      .await?;
-    match reply {
+    let target = self
+      .control_target(request.session_key.clone())
+      .await
+      .map_err(InteractionError::unavailable)?;
+    if target.session_key != request.session_key {
+      return Err(InteractionError::invalid(
+        "Use the exact session key reported by the daemon",
+      ));
+    }
+    if self
+      .sessions
+      .transport(&target)
+      .await
+      .map_err(InteractionError::unavailable)?
+      != SessionTransport::Rpc
+    {
+      return Err(InteractionError::unsupported(
+        "Subagent inspection requires a native RPC connection",
+      ));
+    }
+
+    let manager = &self.sessions.runtimes;
+    let binding = live_binding(manager, &target.session_key, None)?;
+    let stale = || InteractionError::new(ErrorKind::StaleTarget, "The observed parent session binding changed");
+    if binding.target.session_id.as_deref() != Some(target.input.session_id.as_str()) {
+      return Err(stale());
+    }
+    // Inspection can run while a child or parent is awaiting a user interaction.
+    let reply = manager
+      .execute_binding(&binding, Uuid::new_v4().to_string(), Command::ListSubagents)
+      .await;
+    let current = live_binding(manager, &target.session_key, Some(&binding.target.instance_id))?;
+    if current.target != binding.target || current.profile_id != binding.profile_id {
+      return Err(stale());
+    }
+    match reply? {
       Reply::Subagents(subagents) => Ok(SessionSubagents {
-        instance_id: binding.target.instance_id,
+        session_key: current.session_key,
+        instance_id: current.target.instance_id,
+        can_cancel: current.capabilities.supports(Operation::CancelSubagent),
         subagents,
       }),
       _ => Err(InteractionError::unavailable(
@@ -569,7 +605,7 @@ fn live_binding(
   {
     return Err(InteractionError::new(
       ErrorKind::StaleTarget,
-      "The runtime instance changed. Refresh its state before making a change.",
+      "The runtime instance changed. Refresh its status.",
     ));
   }
   let binding = binding.ok_or_else(|| InteractionError::unavailable("This session has no live RPC binding"))?;

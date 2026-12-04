@@ -151,9 +151,14 @@ impl Inner {
         result,
         reply,
         context,
+        reconcile_snapshot,
         ..
       } => {
-        let result = result.and_then(|value| self.accept_response(&method, &params, value, context));
+        let result = if reconcile_snapshot {
+          result.and_then(|value| self.accept_response(&method, &params, value, context))
+        } else {
+          result
+        };
         let _ = reply.send(result);
       }
       Incoming::Disconnected { reason } => self.disconnect(reason),

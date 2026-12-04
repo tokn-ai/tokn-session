@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, watch};
 const MAX_RUNTIMES: usize = 64;
 const MAX_SESSIONS: usize = 1024;
 const MAX_INTERACTIONS: usize = 256;
+const MAX_SUBAGENTS: usize = 512;
 
 type Outcome = Result<Reply, InteractionError>;
 type InteractionKey = (Option<String>, String);
@@ -642,9 +643,16 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
     (Command::Metadata, Reply::Metadata(_))
     | (Command::Models, Reply::Models(_))
     | (Command::ListMcpServers, Reply::McpServers(_)) => true,
-    (Command::ListSubagents, Reply::Subagents(children)) => children
-      .iter()
-      .all(|child| validate_id(&child.id).is_ok() && validate_id(&child.session_id).is_ok()),
+    (Command::ListSubagents, Reply::Subagents(children)) => {
+      let mut ids = HashSet::new();
+      children.len() <= MAX_SUBAGENTS
+        && children.iter().all(|child| {
+          validate_id(&child.id).is_ok()
+            && validate_id(&child.session_id).is_ok()
+            && request.target.session_id.as_deref() != Some(child.session_id.as_str())
+            && ids.insert(child.id.as_str())
+        })
+    }
     (Command::State, Reply::State(state)) => {
       request.target.session_id.is_none() || state.session_id == request.target.session_id
     }

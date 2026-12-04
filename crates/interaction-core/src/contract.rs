@@ -134,6 +134,17 @@ pub struct Subagent {
   pub session_id: String,
   pub kind: String,
   pub description: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub codex: Option<CodexChildStatus>,
+}
+
+/// Native status details for an active Codex child thread.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CodexChildStatus {
+  pub nickname: Option<String>,
+  pub ephemeral: bool,
+  pub waiting_on_approval: bool,
+  pub waiting_on_user_input: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

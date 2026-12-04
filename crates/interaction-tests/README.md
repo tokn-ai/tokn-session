@@ -211,6 +211,13 @@ the saved roles restores the stock explorer on a fresh instance. The
 fixture also verifies revision fences and preserves caller config, role,
 and project files.
 
+The live child inspection case holds two native Codex children under separate
+parents on the same runtime. Each SDK parent sees its own active child and
+its native role and status. Releasing one child removes it from the roster
+while the other stays active. A cancellation request is rejected without
+changing the child, and inspecting a retired instance leaves Codex stopped
+without sending model input.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \

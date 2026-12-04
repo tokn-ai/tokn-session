@@ -1,4 +1,6 @@
 //! Exercise the public SDK against pinned Codex in the offline Linux runner.
+#[path = "sdk_codex/live_subagents.rs"]
+mod live_subagents;
 #[path = "sdk_codex/mcp_overlay.rs"]
 mod mcp_overlay;
 #[path = "sdk_codex/subagents.rs"]
@@ -311,6 +313,27 @@ fn has_current_prompt(request: &Value, prompt: &str) -> bool {
     .and_then(|items| items.iter().rev().find(|item| item["role"] == "user"))
     .and_then(|item| item["content"].as_array())
     .is_some_and(|parts| parts.iter().any(|part| part["text"] == prompt))
+}
+
+fn is_child_request(request: &Value, prompt: &str) -> bool {
+  request["input"].as_array().is_some_and(|items| {
+    items
+      .iter()
+      .any(|item| item["type"] == "agent_message" && item.to_string().contains(prompt))
+  })
+}
+
+fn spawn_agent_step(task_name: &str, role: &str, prompt: &str) -> ModelStep {
+  ModelStep::responses_tool_call(
+    "collaboration",
+    "spawn_agent",
+    json!({
+      "message": prompt,
+      "task_name": task_name,
+      "agent_type": role,
+      "fork_turns": "none",
+    }),
+  )
 }
 
 fn has_mcp_tool(tools: &[Value], server: &str, name: &str) -> bool {

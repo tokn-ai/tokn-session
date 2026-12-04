@@ -177,6 +177,263 @@ async fn bind_test_thread(adapter: &CodexAdapter, peer: &mut Peer) -> SessionTar
 
 const NAMED_MCP_USER_AGENT: &str = "Codex Desktop/0.163.0-alpha.11 (Linux; arm64)";
 
+const ROSTER_PARENT: &str = "00000000-0000-7000-8000-000000000001";
+const ROSTER_ACTIVE_CHILD: &str = "00000000-0000-7000-8000-000000000002";
+const ROSTER_IDLE_CHILD: &str = "00000000-0000-7000-8000-000000000003";
+const ROSTER_OTHER_PARENT: &str = "00000000-0000-7000-8000-000000000004";
+const ROSTER_OTHER_CHILD: &str = "00000000-0000-7000-8000-000000000005";
+
+async fn bound_roster_fixture() -> (CodexAdapter, Peer, SessionTarget) {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  let copy = adapter.clone();
+  let bind = tokio::spawn(async move { copy.resume_thread(ROSTER_PARENT).await });
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/resume");
+  peer
+    .answer(&request, json!({"thread":thread(ROSTER_PARENT,"idle")}))
+    .await;
+  (adapter, peer, bind.await.unwrap().unwrap())
+}
+
+fn request_roster(adapter: &CodexAdapter, target: &SessionTarget) -> JoinHandle<Result<Reply, InteractionError>> {
+  let adapter = adapter.clone();
+  let target = target.clone();
+  tokio::spawn(async move {
+    adapter
+      .execute(InteractionRequest {
+        request_id: "fixture-codex-roster".into(),
+        target,
+        command: Command::ListSubagents,
+      })
+      .await
+  })
+}
+
+async fn roster_page(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::THREAD_LOADED_LIST);
+  assert_eq!(request["params"]["limit"], 16);
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+fn roster_thread(id: &str, parent: Option<&str>, status: Value) -> Value {
+  json!({
+    "thread": {
+      "id":id,"parentThreadId":parent,"status":status,"ephemeral":true,
+      "agentNickname":"Fixture","agentRole":"explorer","preview":"PRIVATE_FIXTURE",
+      "cwd":"/private/fixture","turns":[{"input":"PRIVATE_FIXTURE"}]
+    }
+  })
+}
+
+async fn roster_read(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/read");
+  assert_eq!(request["params"]["includeTurns"], false);
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+#[tokio::test]
+async fn codex_roster_reads_only_loaded_native_metadata_and_projects_active_exact_children() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  let operations = adapter.descriptor().capabilities;
+  assert!(operations.supports(Operation::ListSubagents));
+  assert!(!operations.supports(Operation::CancelSubagent));
+  let mut events = adapter.subscribe();
+  let roster = request_roster(&adapter, &target);
+  let first = roster_page(&mut peer).await;
+  assert!(first["params"].get("cursor").is_none());
+  peer
+    .answer(
+      &first,
+      json!({"data":[ROSTER_PARENT,ROSTER_ACTIVE_CHILD], "nextCursor":ROSTER_ACTIVE_CHILD}),
+    )
+    .await;
+  let second = roster_page(&mut peer).await;
+  assert_eq!(second["params"]["cursor"], ROSTER_ACTIVE_CHILD);
+  peer
+    .answer(
+      &second,
+      json!({"data":[ROSTER_IDLE_CHILD,ROSTER_OTHER_PARENT,ROSTER_OTHER_CHILD], "nextCursor":null}),
+    )
+    .await;
+  let mut expected = BTreeMap::from([
+    (
+      ROSTER_ACTIVE_CHILD,
+      (
+        Some(ROSTER_PARENT),
+        json!({"type":"active","activeFlags":["waitingOnUserInput","waitingOnApproval"]}),
+      ),
+    ),
+    (ROSTER_IDLE_CHILD, (Some(ROSTER_PARENT), json!({"type":"idle"}))),
+    (ROSTER_OTHER_PARENT, (None, json!({"type":"idle"}))),
+    (
+      ROSTER_OTHER_CHILD,
+      (Some(ROSTER_OTHER_PARENT), json!({"type":"active","activeFlags":[]})),
+    ),
+  ]);
+  for _ in 0..expected.len() {
+    let request = roster_read(&mut peer).await;
+    let id = request["params"]["threadId"].as_str().unwrap();
+    let (parent, status) = expected.remove(id).expect("exact listed candidate");
+    peer.answer(&request, roster_thread(id, parent, status)).await;
+  }
+  let parent = roster_read(&mut peer).await;
+  assert_eq!(parent["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .answer(&parent, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  let Reply::Subagents(children) = roster.await.unwrap().unwrap() else {
+    panic!("expected Codex child projection");
+  };
+  assert_eq!(
+    children,
+    [Subagent {
+      id: ROSTER_ACTIVE_CHILD.into(),
+      session_id: ROSTER_ACTIVE_CHILD.into(),
+      kind: "explorer".into(),
+      description: String::new(),
+      codex: Some(CodexChildStatus {
+        nickname: Some("Fixture".into()),
+        ephemeral: true,
+        waiting_on_approval: true,
+        waiting_on_user_input: true,
+      }),
+    }]
+  );
+  assert_eq!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .sessions
+      .keys()
+      .map(String::as_str)
+      .collect::<Vec<_>>(),
+    [ROSTER_PARENT]
+  );
+  assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn codex_roster_rejects_an_unbound_target_and_unsupported_versions_without_native_reads() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  let target = SessionTarget {
+    runtime_id: adapter.descriptor().runtime_id,
+    instance_id: adapter.descriptor().instance_id,
+    session_id: Some(ROSTER_PARENT.into()),
+  };
+  assert_eq!(
+    request_roster(&adapter, &target).await.unwrap().unwrap_err().kind,
+    ErrorKind::StaleTarget
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+
+  for user_agent in ["codex/0.162.0 (Linux)", "unnegotiated"] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, user_agent).await;
+    let descriptor = adapter.descriptor();
+    assert!(!descriptor.capabilities.supports(Operation::ListSubagents));
+    let target = SessionTarget {
+      runtime_id: descriptor.runtime_id,
+      instance_id: descriptor.instance_id,
+      ..target.clone()
+    };
+    assert_eq!(
+      request_roster(&adapter, &target).await.unwrap().unwrap_err().kind,
+      ErrorKind::Unsupported
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn codex_roster_fails_closed_on_repeated_or_exhausted_loaded_pages() {
+  for repeat in [true, false] {
+    let (adapter, mut peer, target) = bound_roster_fixture().await;
+    let roster = request_roster(&adapter, &target);
+    let page_count = if repeat { 2 } else { 8 };
+    let mut cursor = Value::Null;
+    for index in 0..page_count {
+      let request = roster_page(&mut peer).await;
+      assert_eq!(request["params"]["cursor"], cursor);
+      let id = if repeat {
+        ROSTER_PARENT.to_owned()
+      } else {
+        format!("00000000-0000-7000-8000-{:012x}", index + 1)
+      };
+      cursor = json!(id);
+      peer.answer(&request, json!({"data":[id],"nextCursor":id})).await;
+    }
+    let error = roster.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(error.message.contains("exceeds"), !repeat);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn codex_roster_rejects_inconsistent_metadata_or_a_parent_that_closes_during_read() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  let mut unknown_parent = roster_thread(ROSTER_ACTIVE_CHILD, Some(ROSTER_PARENT), json!({"type":"idle"}));
+  unknown_parent["thread"]
+    .as_object_mut()
+    .unwrap()
+    .remove("parentThreadId");
+  for reply in [
+    unknown_parent,
+    roster_thread(
+      ROSTER_IDLE_CHILD,
+      Some(ROSTER_PARENT),
+      json!({"type":"active","activeFlags":[]}),
+    ),
+    roster_thread(ROSTER_ACTIVE_CHILD, Some(ROSTER_PARENT), json!({"type":"notLoaded"})),
+  ] {
+    let roster = request_roster(&adapter, &target);
+    let page = roster_page(&mut peer).await;
+    peer
+      .answer(
+        &page,
+        json!({"data":[ROSTER_PARENT,ROSTER_ACTIVE_CHILD],"nextCursor":null}),
+      )
+      .await;
+    let read = roster_read(&mut peer).await;
+    assert_eq!(read["params"]["threadId"], ROSTER_ACTIVE_CHILD);
+    peer.answer(&read, reply).await;
+    let error = roster.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(!error.message.contains("PRIVATE_FIXTURE"));
+  }
+  let roster = request_roster(&adapter, &target);
+  let page = roster_page(&mut peer).await;
+  peer
+    .answer(&page, json!({"data":[ROSTER_PARENT],"nextCursor":null}))
+    .await;
+  let read = roster_read(&mut peer).await;
+  assert_eq!(read["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":ROSTER_PARENT}}))
+    .await;
+  peer
+    .answer(&read, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  assert_eq!(roster.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+}
+
 async fn named_mcp_fixture() -> (CodexAdapter, Peer, SessionTarget) {
   let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
   let target = bind_test_thread(&adapter, &mut peer).await;

@@ -269,6 +269,7 @@ if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
       run_case web_policy::sdk_controls_native_codex_web_search codex || result=1
       run_case mcp_overlay::sdk_manages_codex_profile_mcp_servers codex || result=1
       run_case subagents::sdk_manages_codex_profile_subagent_roles codex || result=1
+      run_case live_subagents::sdk_reads_active_codex_children_for_the_exact_parent codex || result=1
     fi
     exit "$result"
   ' sh "$opencode_test" "$grok_test" "$codex_test" 2>&1 | tee "$evidence_dir/acceptance.log"

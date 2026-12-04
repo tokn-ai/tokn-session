@@ -1,4 +1,7 @@
-use super::{MODEL, has_current_prompt, launch, model_config, only_runtime, profile_input, send_probe, wait_idle};
+use super::{
+  MODEL, has_current_prompt, is_child_request, launch, model_config, only_runtime, profile_input, send_probe,
+  spawn_agent_step, wait_idle,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, env, fs, path::PathBuf, sync::Mutex};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
@@ -247,12 +250,7 @@ impl Probe {
   }
 
   fn is_child_request(self, request: &Value) -> bool {
-    let prompt = self.child_prompt();
-    request["input"].as_array().is_some_and(|items| {
-      items
-        .iter()
-        .any(|item| item["type"] == "agent_message" && item.to_string().contains(&prompt))
-    })
+    is_child_request(request, &self.child_prompt())
   }
 }
 
@@ -266,15 +264,10 @@ async fn scripted_model() -> TestResult<ModelServer> {
       .iter()
       .find(|probe| has_current_prompt(request, &probe.prompt()))?;
     if spawned.lock().unwrap().insert(probe.task) {
-      return Some(ModelStep::responses_tool_call(
-        "collaboration",
-        "spawn_agent",
-        json!({
-          "message": probe.child_prompt(),
-          "task_name": format!("fixture_{}", probe.task),
-          "agent_type": probe.role,
-          "fork_turns": "none",
-        }),
+      return Some(spawn_agent_step(
+        &format!("fixture_{}", probe.task),
+        probe.role,
+        &probe.child_prompt(),
       ));
     }
     Some(ModelStep::text("A harmless local parent reply."))

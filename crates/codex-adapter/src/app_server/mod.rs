@@ -3,6 +3,7 @@ mod framing;
 mod human;
 mod mapping;
 mod mcp;
+mod roster;
 mod state;
 mod subagents;
 mod transport;
@@ -1059,8 +1060,9 @@ impl CodexAdapter {
       Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
         "This adapter does not expose MCP configuration for a single session",
       )),
-      Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
-        "This adapter does not expose live subagent management",
+      Command::ListSubagents => self.list_subagents(&request.target).await.map(Reply::Subagents),
+      Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose native Codex subagent cancellation",
       )),
       Command::CancelTurn => {
         let id =
@@ -1279,7 +1281,11 @@ fn capabilities() -> Capabilities {
 }
 impl InteractionAdapter for CodexAdapter {
   fn descriptor(&self) -> RuntimeDescriptor {
-    self.inner.descriptor.clone()
+    let mut descriptor = self.inner.descriptor.clone();
+    if self.native_roster_supported() {
+      descriptor.capabilities = descriptor.capabilities.with(Operation::ListSubagents);
+    }
+    descriptor
   }
   fn execute(&self, request: InteractionRequest) -> AdapterFuture<'_, Result<Reply, InteractionError>> {
     Box::pin(self.execute_request(request))

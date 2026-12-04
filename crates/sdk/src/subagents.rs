@@ -4,7 +4,7 @@ use tokn_viewer_core::{
   session_supervisor::SessionControlRequest,
 };
 
-pub use tokn_interaction_core::Subagent;
+pub use tokn_interaction_core::{CodexChildStatus, Subagent};
 
 /// The active children observed for one native parent on one runtime instance.
 #[derive(Clone, Debug)]
@@ -12,18 +12,24 @@ pub struct Subagents {
   children: Vec<Subagent>,
   session_key: String,
   instance_id: String,
+  can_cancel: bool,
 }
 
 impl Subagents {
   pub fn active(&self) -> &[Subagent] {
     &self.children
   }
+
+  /// Whether the observed runtime supports exact child cancellation.
+  pub fn can_cancel(&self) -> bool {
+    self.can_cancel
+  }
 }
 
 impl Session {
-  /// List active native children of this session. This does not resume a stopped runtime.
+  /// List active native children using the session's current live binding.
   pub async fn subagents(&self) -> Result<Subagents, Error> {
-    let session_key = self.session_key().await?;
+    let session_key = self.published_session_key().await?;
     let result: Result<SessionSubagents, InteractionError> = self
       .client
       .request(
@@ -34,10 +40,16 @@ impl Session {
       )
       .await?;
     let observed = result?;
+    if observed.session_key != session_key || observed.instance_id.is_empty() {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a child roster for a different or unverified parent session".into(),
+      ));
+    }
     Ok(Subagents {
       children: observed.subagents,
       session_key,
       instance_id: observed.instance_id,
+      can_cancel: observed.can_cancel,
     })
   }
 

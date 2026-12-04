@@ -253,6 +253,20 @@ Profile reads expose only the role names. After a lost save response, use
 `client.compare_codex_subagents(profile_id, &subagents)` to check the full
 ordered definitions at the returned revision without starting Codex.
 
+### Live child inspection
+
+Use `session.subagents()` and `observed.active()` to inspect running children
+of an already bound Codex or Grok session. Codex app-server 0.163.0-alpha.11
+or later supplies each loaded child's native ID and role. This includes
+ephemeral children. The `codex` field also reports its nickname, ephemeral
+state, and native waiting flags. Question and permission replies remain scoped
+to their exact session binding. An oversized or interrupted native scan
+returns an error, and a later read can observe a fresh roster.
+
+When `observed.can_cancel()` is true, pass that observation and the selected
+child ID to `session.cancel_subagent()`. Grok's native cancellation verifies
+the runtime instance, parent, and child before applying the request.
+
 ### Grok MCP configuration
 
 For a new Grok session, prepare the launch with `Provider::Grok` and call
@@ -326,11 +340,6 @@ an interrupted write, `runtime_profiles()` reports each saved profile's
 `grok_web_policy` and the catalog revision.
 
 ### Grok subagents
-
-Use `session.subagents()` to inspect the active children of a live native
-session. Pass the observed list and the selected child ID to
-`session.cancel_subagent()`. It verifies the runtime instance, parent, and
-child session before cancelling.
 
 On Grok Build 1.0.96, use `grok::GrokSubagent::new` and
 `launch.with_initial_grok_subagents(agents)?` to register custom definitions
