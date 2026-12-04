@@ -112,6 +112,10 @@ async fn stalled_unix_upgrade_times_out_and_releases_the_connection() {
 }
 
 async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
+  peer_with_user_agent(ownership, "test-codex/1.0").await
+}
+
+async fn peer_with_user_agent(ownership: Ownership, user_agent: &str) -> (CodexAdapter, Peer) {
   let (adapter, native) = tokio::io::duplex(1024 * 1024);
   let (reader, writer) = tokio::io::split(adapter);
   let (native_reader, native_writer) = tokio::io::split(native);
@@ -133,7 +137,7 @@ async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
   assert_eq!(request["params"]["clientInfo"]["name"], "tokn_session");
   assert_eq!(request["params"]["capabilities"]["experimentalApi"], true);
   peer
-    .answer(&request, json!({"userAgent":"test-codex/1.0","future":"preserved"}))
+    .answer(&request, json!({"userAgent":user_agent,"future":"preserved"}))
     .await;
   let initialized = peer.next().await;
   assert_eq!(initialized["method"], "initialized");
@@ -146,6 +150,11 @@ async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
 
 async fn attach_bound() -> (CodexAdapter, Peer) {
   let (adapter, mut peer) = attach().await;
+  bind_test_thread(&adapter, &mut peer).await;
+  (adapter, peer)
+}
+
+async fn bind_test_thread(adapter: &CodexAdapter, peer: &mut Peer) -> SessionTarget {
   let copy = adapter.clone();
   let resume = tokio::spawn(async move { copy.resume_thread("thread-one").await });
   let request = peer.next().await;
@@ -157,8 +166,175 @@ async fn attach_bound() -> (CodexAdapter, Peer) {
       json!({"thread":thread("thread-one","idle"),"model":"native-model","modelProvider":"local"}),
     )
     .await;
-  assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
-  (adapter, peer)
+  let target = resume.await.unwrap().unwrap();
+  assert_eq!(target.session_id.as_deref(), Some("thread-one"));
+  target
+}
+
+const NAMED_MCP_USER_AGENT: &str = "Codex Desktop/0.163.0-alpha.11 (Linux; arm64)";
+
+async fn named_mcp_fixture() -> (CodexAdapter, Peer, SessionTarget) {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  (adapter, peer, target)
+}
+
+fn request_named_mcp(
+  adapter: &CodexAdapter,
+  target: &SessionTarget,
+) -> JoinHandle<Result<CodexMcpServerState, InteractionError>> {
+  let adapter = adapter.clone();
+  let target = target.clone();
+  tokio::spawn(async move { adapter.codex_mcp_server_status(&target, "fixture").await })
+}
+
+async fn named_mcp_rpc(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::MCP_SERVER_STATUS_LIST);
+  assert_eq!(
+    request["params"],
+    json!({"threadId":"thread-one","serverName":"fixture","detail":"toolsAndAuthOnly","limit":1})
+  );
+  request
+}
+
+#[tokio::test]
+async fn named_mcp_status_projects_only_exact_runtime_connection_states() {
+  let (adapter, mut peer, target) = named_mcp_fixture().await;
+  for (native, expected) in [
+    (Some("notStarted"), CodexMcpServerState::NotStarted),
+    (Some("starting"), CodexMcpServerState::Starting),
+    (Some("connected"), CodexMcpServerState::Connected),
+    (
+      Some("authenticationRequired"),
+      CodexMcpServerState::AuthenticationRequired,
+    ),
+    (Some("failed"), CodexMcpServerState::Failed),
+    (Some("cancelled"), CodexMcpServerState::Cancelled),
+    (Some("disabled"), CodexMcpServerState::Disabled),
+    (Some("futureStatus"), CodexMcpServerState::Unknown),
+    (None, CodexMcpServerState::Unknown),
+  ] {
+    let read = request_named_mcp(&adapter, &target);
+    let rpc = named_mcp_rpc(&mut peer).await;
+    peer
+      .answer(
+        &rpc,
+        json!({
+          "data": [{
+            "name":"fixture","runtimeStatus":native,"authStatus":"oAuth",
+            "tools":{"private_tool":{}},
+            "httpOrigin":"https://example.test",
+            "toolsError":"private diagnostic"
+          }],
+          "nextCursor":null
+        }),
+      )
+      .await;
+    assert_eq!(read.await.unwrap().unwrap(), expected);
+  }
+
+  let read = request_named_mcp(&adapter, &target);
+  let rpc = named_mcp_rpc(&mut peer).await;
+  peer.answer(&rpc, json!({"data":[],"nextCursor":null})).await;
+  assert_eq!(read.await.unwrap().unwrap(), CodexMcpServerState::NotReported);
+}
+
+#[tokio::test]
+async fn named_mcp_status_requires_versioned_support_and_exact_binding_before_writing() {
+  for user_agent in ["codex/0.158.0 (Linux)", "codex/not-a-version (Linux)", "unknown"] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, user_agent).await;
+    let target = bind_test_thread(&adapter, &mut peer).await;
+    assert_eq!(
+      adapter
+        .codex_mcp_server_status(&target, "fixture")
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+
+  let (adapter, mut peer, target) = named_mcp_fixture().await;
+  for wrong in [
+    SessionTarget {
+      runtime_id: "other-runtime".into(),
+      ..target.clone()
+    },
+    SessionTarget {
+      instance_id: "other-instance".into(),
+      ..target.clone()
+    },
+    SessionTarget {
+      session_id: Some("unbound-thread".into()),
+      ..target.clone()
+    },
+  ] {
+    assert_eq!(
+      adapter
+        .codex_mcp_server_status(&wrong, "fixture")
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::StaleTarget
+    );
+  }
+  assert_eq!(
+    adapter
+      .codex_mcp_server_status(&target, "fixture\n")
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::InvalidRequest
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn named_mcp_status_sanitizes_native_errors_and_discards_a_closed_thread_reply() {
+  let (adapter, mut peer, target) = named_mcp_fixture().await;
+  let row = json!({"name":"fixture","runtimeStatus":"connected"});
+  for invalid in [
+    json!({"data":[{"name":"other","runtimeStatus":"connected"}],"nextCursor":null}),
+    json!({"data":[row.clone(),row.clone()],"nextCursor":null}),
+    json!({"data":[row.clone()],"nextCursor":"private cursor"}),
+    json!({"data":[{"name":"fixture","runtimeStatus":1234}],"nextCursor":null}),
+  ] {
+    let read = request_named_mcp(&adapter, &target);
+    let rpc = named_mcp_rpc(&mut peer).await;
+    peer.answer(&rpc, invalid).await;
+    let error = read.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(
+      error.message,
+      "Codex returned an incompatible named MCP status response"
+    );
+  }
+  let read = request_named_mcp(&adapter, &target);
+  let rpc = named_mcp_rpc(&mut peer).await;
+  peer
+    .send(json!({"id":rpc["id"],"error":{"code":-32601,"message":"private native diagnostic"}}))
+    .await;
+  let error = read.await.unwrap().unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unsupported);
+  assert!(!error.message.contains("private"));
+
+  let read = request_named_mcp(&adapter, &target);
+  let rpc = named_mcp_rpc(&mut peer).await;
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+    .await;
+  peer.answer(&rpc, json!({"data":[row],"nextCursor":null})).await;
+  assert_eq!(read.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
 }
 
 #[test]

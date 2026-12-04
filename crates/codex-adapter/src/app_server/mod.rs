@@ -2,6 +2,7 @@
 mod framing;
 mod human;
 mod mapping;
+mod mcp;
 mod state;
 mod transport;
 
@@ -1001,6 +1002,13 @@ impl InteractionAdapter for CodexAdapter {
   }
   fn execute(&self, request: InteractionRequest) -> AdapterFuture<'_, Result<Reply, InteractionError>> {
     Box::pin(self.execute_request(request))
+  }
+  fn codex_mcp_server_status<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    server_name: &'a str,
+  ) -> AdapterFuture<'a, Result<CodexMcpServerState, InteractionError>> {
+    Box::pin(self.named_mcp_server_status(target, server_name))
   }
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.inner.events.subscribe()

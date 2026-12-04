@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 15;
+pub const SDK_PROTOCOL_VERSION: u32 = 16;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -186,6 +186,7 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
       .map_err(invalid)
       .and_then(encode),
     "list_session_mcp_servers" => encode(state.service.list_session_mcp_servers(request!("request")).await),
+    "get_codex_mcp_server_status" => encode(state.service.get_codex_mcp_server_status(request!("request")).await),
     "session_mcp_configuration" => encode(state.service.session_mcp_configuration(request!("request")).await),
     "set_session_mcp_configuration" => encode(state.service.set_session_mcp_configuration(request!("request")).await),
     "compare_session_mcp_configuration" => encode(

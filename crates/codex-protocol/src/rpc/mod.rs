@@ -4,7 +4,9 @@
 //! methods, and notification payloads remain available for inspection.
 
 mod envelope;
+mod mcp;
 mod types;
 
 pub use envelope::*;
+pub use mcp::*;
 pub use types::*;

@@ -179,6 +179,22 @@ question replies and serialized handles in private application state.
 
 ## Session extensions
 
+### Codex MCP status
+
+After an explicit `session.attach()`, pass the returned `SessionAttachment` to
+`session.codex_mcp_server_status(&attachment, server_name)`. The daemon reads one
+named server on that exact Codex instance and thread. `NotReported` means Codex
+returned no matching server. `Unknown` means Codex returned the server without
+a recognized runtime state. Readiness describes the native connection. Tool
+availability also depends on the session's tool policy.
+
+This read sends no model input and performs no thread startup or resume. Codex
+can apply an already-pending MCP configuration refresh during the lookup.
+Retired bindings return `StaleTarget`. App-server versions without named status
+support return `Unsupported`.
+
+### Grok MCP configuration
+
 For a new Grok session, prepare the launch with `Provider::Grok` and call
 `launch.with_initial_mcp_servers(servers)?` before `client.create_session(&launch)`.
 Tokn applies these servers before dispatching the first prompt. Store the prepared

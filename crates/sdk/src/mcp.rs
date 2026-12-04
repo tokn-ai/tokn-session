@@ -2,18 +2,19 @@ use super::*;
 use serde::Deserialize;
 use tokn_viewer_core::{
   service::{
-    CompareSessionMcpConfigurationRequest, ReplaceSessionMcpServersRequest, SessionMcpCatalog,
-    SetSessionMcpConfigurationRequest,
+    CodexMcpServerStatusRequest, CompareSessionMcpConfigurationRequest, ReplaceSessionMcpServersRequest,
+    SessionMcpCatalog, SetSessionMcpConfigurationRequest,
   },
   session_supervisor::SessionControlRequest,
 };
 
 pub use tokn_interaction_core::{
-  McpReplacementReceiptStatus, McpServer, McpServerCatalog, McpServerState, McpServerStatus, McpToolStatus,
-  McpTransport,
+  CodexMcpServerState, McpReplacementReceiptStatus, McpServer, McpServerCatalog, McpServerState, McpServerStatus,
+  McpToolStatus, McpTransport,
 };
 pub use tokn_viewer_core::service::{
-  SessionAttachment, SessionMcpConfiguration, SessionMcpConfigurationMatch, SessionMcpReplacementReceipt,
+  CodexMcpServerStatus, SessionAttachment, SessionMcpConfiguration, SessionMcpConfigurationMatch,
+  SessionMcpReplacementReceipt,
 };
 
 /// Observed server state from one native session and runtime instance.
@@ -52,6 +53,44 @@ impl Session {
       ));
     }
     Ok(attached)
+  }
+
+  /// Query one named MCP server on an already bound Codex thread.
+  /// Codex may apply a pending native MCP configuration refresh. Tokn never
+  /// opens or resumes a thread or sends model input on this path.
+  pub async fn codex_mcp_server_status(
+    &self,
+    observed: &SessionAttachment,
+    server_name: &str,
+  ) -> Result<CodexMcpServerStatus, Error> {
+    tokn_interaction_core::validate_codex_mcp_server_name(server_name)?;
+    let session_key = self.published_session_key().await?;
+    if session_key != observed.session_key {
+      return Err(Error::InvalidRequest(
+        "This attachment belongs to a different session.".into(),
+      ));
+    }
+    let result: Result<CodexMcpServerStatus, InteractionError> = self
+      .client
+      .request(
+        "get_codex_mcp_server_status",
+        CodexMcpServerStatusRequest {
+          session_key,
+          instance_id: observed.instance_id.clone(),
+          server_name: server_name.into(),
+        },
+      )
+      .await?;
+    let status = result?;
+    if status.session_key != observed.session_key
+      || status.instance_id != observed.instance_id
+      || status.server_name != server_name
+    {
+      return Err(Error::InvalidResponse(
+        "The daemon returned MCP status for a different Codex thread or server.".into(),
+      ));
+    }
+    Ok(status)
   }
 
   /// Read MCP servers from an already bound native runtime.

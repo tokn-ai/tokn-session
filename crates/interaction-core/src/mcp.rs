@@ -21,6 +21,35 @@ pub enum McpReplacementReceiptStatus {
   Unknown,
 }
 
+/// Codex's connection state for one named server on a live native thread.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexMcpServerState {
+  NotStarted,
+  Starting,
+  Connected,
+  AuthenticationRequired,
+  Failed,
+  Cancelled,
+  Disabled,
+  /// Codex returned the server without a recognized connection state.
+  Unknown,
+  /// Codex did not return an entry for the requested server.
+  NotReported,
+}
+
+/// Keep the exact native server name while bounding the selector on the wire.
+pub fn validate_codex_mcp_server_name(server_name: &str) -> Result<(), InteractionError> {
+  if server_name.is_empty()
+    || server_name.len() > 512
+    || server_name.trim() != server_name
+    || server_name.chars().any(char::is_control)
+  {
+    return Err(InteractionError::invalid("Invalid Codex MCP server name"));
+  }
+  Ok(())
+}
+
 /// One server supplied by the caller. An existing native configuration with
 /// this name is subject to the provider's precedence and permissions.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -52,6 +52,18 @@ impl RpcRuntimeManager {
     self.0.runtimes.binding_snapshot(key)
   }
 
+  pub(crate) async fn codex_mcp_server_status(
+    &self,
+    binding: &RpcSessionBinding,
+    server_name: &str,
+  ) -> Result<CodexMcpServerState, InteractionError> {
+    self
+      .0
+      .runtimes
+      .codex_mcp_server_status(&binding.into(), server_name)
+      .await
+  }
+
   /// The viewer has already verified that this native ID belongs to the
   /// requested Grok history. Use the identified owner even after a disconnect.
   pub(crate) fn mcp_replacement_receipt(

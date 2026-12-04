@@ -1,4 +1,4 @@
-use crate::{McpServer, McpServerCatalog, RuntimeMcpStatus};
+use crate::{CodexMcpServerState, McpServer, McpServerCatalog, RuntimeMcpStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin};
@@ -485,6 +485,19 @@ pub trait InteractionAdapter: Send + Sync + 'static {
     Box::pin(async {
       Err(InteractionError::unsupported(
         "This runtime cannot inspect MCP server status",
+      ))
+    })
+  }
+  /// Read one server's native connection state from an already bound Codex
+  /// thread. Codex may refresh its MCP connections while serving the query.
+  fn codex_mcp_server_status<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+    _server_name: &'a str,
+  ) -> AdapterFuture<'a, Result<CodexMcpServerState, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot inspect Codex thread MCP server status",
       ))
     })
   }

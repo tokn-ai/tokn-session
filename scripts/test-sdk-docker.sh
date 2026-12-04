@@ -11,6 +11,8 @@ Requires OpenCode 2.3.2 for the cached builder image's architecture, jq, and
 Docker. Prepull docker.io/library/rust:1.99.0-trixie or set SDK_DOCKER_IMAGE.
 Set both TOKN_SDK_GROK_BIN and TOKN_SDK_BUN_BIN to matching Linux executables
 to also test Grok Build 1.0.96 and Bun 1.3.13.
+Set TOKN_SDK_CODEX_PACKAGE to the official Codex 0.163.0-alpha.11
+Linux musl package tarball for the builder architecture (ARM64 or AMD64).
 Set SDK_DOCKER_ENGINE=podman to use Podman.
 Set SDK_CARGO_VENDOR to an existing Cargo vendor directory with config.toml
 for an offline build. The actual test always runs with networking disabled.
@@ -23,6 +25,7 @@ fi
 : "${TOKN_SDK_OPENCODE_BIN:?Set TOKN_SDK_OPENCODE_BIN to an OpenCode Linux executable}"
 grok_bin=${TOKN_SDK_GROK_BIN:-}
 bun_bin=${TOKN_SDK_BUN_BIN:-}
+codex_package=${TOKN_SDK_CODEX_PACKAGE:-}
 if [[ -n "$grok_bin$bun_bin" && ( -z "$grok_bin" || -z "$bun_bin" ) ]]; then
   echo 'Set both TOKN_SDK_GROK_BIN and TOKN_SDK_BUN_BIN to enable the Grok fixture.' >&2
   exit 2
@@ -75,7 +78,7 @@ trap 'exit 143' TERM
   cd "$root"
   {
     git ls-files --cached -z
-    git ls-files --others --exclude-standard -z -- crates/sdk \
+    git ls-files --others --exclude-standard -z -- crates/sdk crates/interaction-tests/tests/sdk_codex.rs \
       crates/interaction-tests/tests/sdk_opencode.rs crates/interaction-tests/tests/sdk_opencode/ \
       crates/interaction-tests/tests/sdk_grok_mcp.rs crates/interaction-tests/tests/sdk_grok_mcp/
   } | while IFS= read -r -d '' file; do
@@ -94,6 +97,24 @@ if [[ -n "$grok_bin" ]]; then
   printf 'grok_sha256 %s\nbun_sha256 %s\n' "$(digest "$source_dir/grok")" \
     "$(digest "$source_dir/bun")" >> "$evidence_dir/provenance.txt"
   fixture_mounts+=(--volume "$source_dir/grok:/fixtures/grok:ro" --volume "$source_dir/bun:/fixtures/bun:ro")
+fi
+if [[ -n "$codex_package" ]]; then
+  case "$image_platform" in
+    linux/arm64) expected_codex_sha256=3f49a7fa1f4156c98d61080bcd9be48dc83b6071d9af6672432ef70e653149a3 ;;
+    linux/amd64) expected_codex_sha256=82cd812737404747562f9231a17d55e55a75647715dfe936b95fc067653f80c1 ;;
+    *)
+      printf 'The pinned Codex package requires a Linux ARM64 or AMD64 builder, got %s.\n' "$image_platform" >&2
+      exit 2
+      ;;
+  esac
+  install -m 644 "$codex_package" "$source_dir/codex-package.tar.gz"
+  codex_sha256=$(digest "$source_dir/codex-package.tar.gz")
+  if [[ "$codex_sha256" != "$expected_codex_sha256" ]]; then
+    printf 'Codex package SHA-256 does not match the pinned 0.163.0-alpha.11 package for %s.\n' "$image_platform" >&2
+    exit 2
+  fi
+  printf 'codex_package_sha256 %s\n' "$codex_sha256" >> "$evidence_dir/provenance.txt"
+  fixture_mounts+=(--volume "$source_dir/codex-package.tar.gz:/fixtures/codex-package.tar.gz:ro")
 fi
 
 volume=${SDK_DOCKER_BUILD_VOLUME:-}
@@ -114,7 +135,8 @@ build=(
   --env CARGO_PROFILE_DEV_DEBUG=0
   --env CARGO_PROFILE_TEST_DEBUG=0
   --env CARGO_INCREMENTAL=0
-  --env "SDK_INCLUDE_GROK=${grok_bin:+yes}")
+  --env "SDK_INCLUDE_GROK=${grok_bin:+yes}"
+  --env "SDK_INCLUDE_CODEX=${codex_package:+yes}")
 cargo_args=(--locked --jobs "${SDK_DOCKER_JOBS:-5}")
 if [[ -n ${SDK_CARGO_VENDOR:-} ]]; then
   vendor=$(cd "$SDK_CARGO_VENDOR" && pwd -P)
@@ -136,11 +158,12 @@ fi
   cargo build "$@" -p tokn-session-cli 2>&1 | tee /evidence/build.log
   targets=(--test sdk_opencode)
   if [[ -n "$SDK_INCLUDE_GROK" ]]; then targets+=(--test sdk_grok_mcp); fi
+  if [[ -n "$SDK_INCLUDE_CODEX" ]]; then targets+=(--test sdk_codex); fi
   cargo test "$@" -p tokn-interaction-tests "${targets[@]}" --no-run --message-format=json-render-diagnostics \
     > /evidence/test-build.jsonl 2> >(tee /evidence/test-build.log >&2)
   install -m 755 /build/target/debug/tokn-session /artifacts/tokn-session
   find /build/target/debug/deps -maxdepth 1 -type f -perm /111 \
-    \( -name "sdk_opencode-*" -o -name "sdk_grok_mcp-*" \) \
+    \( -name "sdk_opencode-*" -o -name "sdk_grok_mcp-*" -o -name "sdk_codex-*" \) \
     -exec install -m 755 -t /artifacts -- {} +
 ' sdk-build "${cargo_args[@]}"
 test_suite() {
@@ -157,6 +180,8 @@ test_suite() {
 opencode_test=$(test_suite sdk_opencode)
 grok_test=
 if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
+codex_test=
+if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
 
 "$engine" run "${common[@]}" --init --network none "${fixture_mounts[@]}" \
   --volume "$artifact_volume:/artifacts:ro" --workdir /tmp \
@@ -166,6 +191,7 @@ if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
     printf "Executable SHA-256\n"
     sha256sum "$TOKN_SDK_TEST_CLI" "$suite"
     if [ -n "$2" ]; then sha256sum "$2"; fi
+    if [ -n "$3" ]; then sha256sum "$3"; fi
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
     # Keep native executable paging off the host bind mount during the
     # adapters’ startup deadlines, especially on Docker Desktop and Podman VM.
@@ -189,6 +215,7 @@ if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
       export OPENCODE_TEST_HOME="$HOME" OPENCODE_CONFIG="$fixture/opencode.json"
       export OPENCODE_MODELS_PATH="$fixture/models.json"
       export GROK_HOME="$fixture/grok"
+      if [ "${2:-}" = codex ]; then export CODEX_HOME="$fixture/codex"; fi
       mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" || exit
       trap "\$TOKN_SDK_TEST_CLI daemon stop" EXIT
       if ! "$suite" --ignored --list | grep -Fx "$1: test" >/dev/null; then
@@ -225,6 +252,20 @@ if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
       run_case web_policy::sdk_controls_native_grok_web_tools || result=1
       run_case managed_builtin_subagents::sdk_manages_grok_builtin_subagent_lifecycle || result=1
     fi
+    if [ -n "$3" ]; then
+      suite=$3
+      codex_dir="$binaries/codex-package"
+      mkdir "$codex_dir"
+      tar --no-same-owner --no-same-permissions -xzf /fixtures/codex-package.tar.gz -C "$codex_dir"
+      export TOKN_SESSION_CODEX_EXECUTABLE="$codex_dir/bin/codex"
+      version=$("$TOKN_SESSION_CODEX_EXECUTABLE" --version)
+      if [ "$version" != "codex-cli 0.163.0-alpha.11" ]; then
+        printf "Expected Codex CLI 0.163.0-alpha.11, got %s\n" "$version" >&2
+        exit 1
+      fi
+      printf "Testing %s\n" "$version"
+      run_case sdk_reads_codex_named_mcp_status_on_the_observed_instance codex || result=1
+    fi
     exit "$result"
-  ' sh "$opencode_test" "$grok_test" 2>&1 | tee "$evidence_dir/acceptance.log"
+  ' sh "$opencode_test" "$grok_test" "$codex_test" 2>&1 | tee "$evidence_dir/acceptance.log"
 printf 'SDK Docker acceptance passed. Evidence: %s\n' "$evidence_dir"

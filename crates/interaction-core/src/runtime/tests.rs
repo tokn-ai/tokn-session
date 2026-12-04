@@ -218,6 +218,120 @@ async fn runtime_mcp_status_discards_an_in_flight_reply_from_a_replaced_runtime(
 }
 
 #[tokio::test]
+async fn codex_mcp_status_requires_the_exact_bound_thread_and_redacts_provider_errors() {
+  let (runtime, shared) = fixture();
+  let binding = runtime
+    .ensure_session(
+      &uuid::Uuid::new_v4().to_string(),
+      "opaque-key",
+      Provider::Codex,
+      "native-id",
+      &std::env::temp_dir(),
+    )
+    .await
+    .unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let mut foreign = binding.clone();
+  foreign.target.session_id = Some("another-thread".into());
+  assert_eq!(
+    runtime
+      .codex_mcp_server_status(&foreign, "reference")
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::StaleTarget,
+  );
+  foreign.target = binding.target.clone();
+  foreign.target.instance_id = "stale-instance".into();
+  assert_eq!(
+    runtime
+      .codex_mcp_server_status(&foreign, "reference")
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::StaleTarget,
+  );
+  assert_eq!(
+    runtime
+      .codex_mcp_server_status(&binding, " reference")
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::InvalidRequest,
+  );
+  assert_eq!(adapter.mcp_queries.load(Ordering::SeqCst), 0);
+  assert_eq!(
+    runtime.codex_mcp_server_status(&binding, "reference").await.unwrap(),
+    CodexMcpServerState::Connected,
+  );
+  *adapter.codex_mcp_error.lock().unwrap() = Some(InteractionError::unsupported("Private provider response"));
+  assert_eq!(
+    runtime
+      .codex_mcp_server_status(&binding, "reference")
+      .await
+      .unwrap_err(),
+    InteractionError::unsupported("This runtime cannot inspect MCP server status"),
+  );
+  *adapter.codex_mcp_error.lock().unwrap() = Some(InteractionError::unavailable("Private connection details"));
+  assert_eq!(
+    runtime
+      .codex_mcp_server_status(&binding, "reference")
+      .await
+      .unwrap_err(),
+    InteractionError::unavailable("Could not read MCP server status from the runtime"),
+  );
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_mcp_status_discards_a_reply_after_the_bound_runtime_is_replaced() {
+  let (runtime, shared) = fixture();
+  let bind = || async {
+    runtime
+      .ensure_session(
+        &uuid::Uuid::new_v4().to_string(),
+        "opaque-key",
+        Provider::Codex,
+        "native-id",
+        &std::env::temp_dir(),
+      )
+      .await
+      .unwrap()
+  };
+  let binding = bind().await;
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let (release, wait) = oneshot::channel();
+  *adapter.mcp_wait.lock().unwrap() = Some(wait);
+  let query = tokio::spawn({
+    let runtime = runtime.clone();
+    let binding = binding.clone();
+    async move { runtime.codex_mcp_server_status(&binding, "reference").await }
+  });
+  wait_until(|| adapter.mcp_queries.load(Ordering::SeqCst) == 1).await;
+
+  runtime
+    .close(CloseRuntimeRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      runtime_id: binding.target.runtime_id.clone(),
+      expected_instance_id: binding.target.instance_id.clone(),
+    })
+    .await
+    .unwrap();
+  let replacement = bind().await;
+  assert_eq!(replacement.target.runtime_id, binding.target.runtime_id);
+  assert_ne!(replacement.target.instance_id, binding.target.instance_id);
+  release.send(()).unwrap();
+  assert_eq!(query.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  let replacement_adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  assert_eq!(replacement_adapter.mcp_queries.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn draft_catalog_failed_cleanup_reserves_profile_without_starting_a_second_probe() {
   let (runtime, shared) = fixture();
   shared.fail_close.store(true, Ordering::SeqCst);
@@ -802,6 +916,7 @@ impl FakeHost {
       model_queries: AtomicUsize::new(0),
       mcp_queries: AtomicUsize::new(0),
       mcp_wait: Mutex::new(None),
+      codex_mcp_error: Mutex::new(None),
       fail_models: AtomicBool::new(false),
       fail_close: AtomicBool::new(self.shared.fail_close.load(Ordering::SeqCst)),
       uncertain_create: AtomicBool::new(false),
@@ -886,6 +1001,7 @@ struct FakeAdapter {
   model_queries: AtomicUsize,
   mcp_queries: AtomicUsize,
   mcp_wait: Mutex<Option<oneshot::Receiver<()>>>,
+  codex_mcp_error: Mutex<Option<InteractionError>>,
   fail_models: AtomicBool,
   fail_close: AtomicBool,
   uncertain_create: AtomicBool,
@@ -979,6 +1095,31 @@ impl InteractionAdapter for FakeAdapter {
           state: McpServerState::Ready,
         }],
       })
+    })
+  }
+
+  fn codex_mcp_server_status<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    server_name: &'a str,
+  ) -> AdapterFuture<'a, Result<CodexMcpServerState, InteractionError>> {
+    Box::pin(async move {
+      assert_eq!(self.descriptor.provider, Provider::Codex);
+      assert_eq!(target.runtime_id, self.descriptor.runtime_id);
+      assert_eq!(target.instance_id, self.descriptor.instance_id);
+      assert_eq!(target.session_id.as_deref(), Some("native-id"));
+      assert_eq!(server_name, "reference");
+      self.mcp_queries.fetch_add(1, Ordering::SeqCst);
+      let wait = self.mcp_wait.lock().unwrap().take();
+      if let Some(wait) = wait {
+        wait.await.unwrap();
+      }
+      self
+        .codex_mcp_error
+        .lock()
+        .unwrap()
+        .clone()
+        .map_or(Ok(CodexMcpServerState::Connected), Err)
     })
   }
 

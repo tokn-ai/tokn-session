@@ -177,6 +177,21 @@ TOKN_SDK_GROK_BIN=/path/to/linux/grok TOKN_SDK_BUN_BIN=/path/to/linux/bun \
   scripts/test-sdk-docker.sh
 ```
 
+To add the Codex named MCP status scenario, supply the official Codex
+0.163.0-alpha.11 Linux musl archive for the builder architecture. The runner
+checks the pinned SHA-256 for ARM64 or AMD64 and extracts the complete package
+with its resource directories. The case checks an explicitly attached thread
+with connected, disabled, and unreported MCP server names. It verifies that a
+stale lookup leaves the closed runtime inactive, and that an explicit attach
+recovers the same native thread on a fresh instance. Status reads send no model
+requests.
+
+```sh
+TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
+TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \
+  scripts/test-sdk-docker.sh
+```
+
 See `scripts/test-sdk-docker.sh --help` for offline builds and Podman support.
 The runner records the source archive, builder image, native fixture and
 compiled executable identities under `target/sdk-docker`, with readable build

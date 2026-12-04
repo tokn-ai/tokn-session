@@ -302,6 +302,10 @@ SDK protocol 15 reads the retained outcome of a live Grok MCP replacement on
 its exact native session and runtime instance. Use the original request UUID
 and server list. The read can observe an in-flight operation and never
 resubmits it. Acknowledgment records Grok's reply for that operation.
+SDK protocol 16 reads one named MCP server's native connection state on an
+already bound Codex thread. The daemon fences the exact thread and runtime
+instance, projects the status without native tool or authentication details,
+and sends no prompt or resume. Codex may apply a pending native MCP refresh.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

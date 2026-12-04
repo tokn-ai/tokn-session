@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokn_grok_protocol::subagents::{GrokSubagent, SESSION_SUBAGENT_PLUGIN_NAME};
 use tokn_interaction_core::{
-  Command, ErrorKind, InteractionError, McpReplacementReceiptStatus, McpServer, McpServerCatalog, Reply, Subagent,
+  CodexMcpServerState, Command, ErrorKind, InteractionError, McpReplacementReceiptStatus, McpServer, McpServerCatalog,
+  Reply, Subagent, validate_codex_mcp_server_name,
 };
 use uuid::Uuid;
 
@@ -14,6 +15,22 @@ use uuid::Uuid;
 pub struct SessionAttachment {
   pub session_key: String,
   pub instance_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexMcpServerStatusRequest {
+  pub session_key: String,
+  pub instance_id: String,
+  pub server_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CodexMcpServerStatus {
+  pub session_key: String,
+  pub instance_id: String,
+  pub server_name: String,
+  pub state: CodexMcpServerState,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -192,6 +209,44 @@ impl ViewerService {
         "The provider returned an unexpected MCP catalog response",
       )),
     }
+  }
+
+  /// Read one named server from the exact live binding, without activating Codex.
+  pub async fn get_codex_mcp_server_status(
+    &self,
+    request: CodexMcpServerStatusRequest,
+  ) -> Result<CodexMcpServerStatus, InteractionError> {
+    validate_codex_mcp_server_name(&request.server_name)?;
+    let locator = decode_session_key(&request.session_key).map_err(InteractionError::invalid)?;
+    if locator.provider != ViewerProvider::Codex {
+      return Err(InteractionError::unsupported(
+        "Named Codex MCP status is available for Codex sessions",
+      ));
+    }
+    let target = self
+      .control_target(request.session_key.clone())
+      .await
+      .map_err(|_| InteractionError::unavailable("Could not verify the Codex session history"))?;
+    if target.session_key != request.session_key {
+      return Err(InteractionError::invalid(
+        "Use the exact session key reported by the daemon",
+      ));
+    }
+    let runtimes = &self.sessions.runtimes;
+    let binding = runtimes
+      .binding(&target.session_key)
+      .filter(|binding| {
+        binding.target.instance_id == request.instance_id
+          && binding.target.session_id.as_deref() == Some(target.input.session_id.as_str())
+      })
+      .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "The selected Codex thread binding changed"))?;
+    let state = runtimes.codex_mcp_server_status(&binding, &request.server_name).await?;
+    Ok(CodexMcpServerStatus {
+      session_key: binding.session_key,
+      instance_id: binding.target.instance_id,
+      server_name: request.server_name,
+      state,
+    })
   }
 
   pub async fn session_mcp_configuration(
