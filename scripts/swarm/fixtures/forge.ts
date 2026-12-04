@@ -9,6 +9,7 @@ const pullRoute = `${pullsRoute}/7`;
 const pullSearch = `${pullsRoute}?state=all&head=${encodeURIComponent("fixture-owner:export-a")}&per_page=100`;
 const reviewUrl = `https://github.com/${slug}/pull/7`;
 const mergeRoute = `${pullRoute}/merge-async`;
+const gitCommitRoute = `${repoRoute}/git/commits/`;
 const pullTitle = "Verify the native export revision";
 const pullBody = "Synthetic worker review body supplied by the pilot.";
 const origin = "http://127.0.0.1:7671";
@@ -29,6 +30,7 @@ type ApiRequest = {
 
 type ApiResponse = { status: number; body: unknown; raw?: boolean; lost?: boolean };
 type OpenedPull = { actor: string; number: number; base: string; head: string; request_id: string; body: string };
+type MergeCase = "exact" | "base_moved" | "readback_failure" | "poll_failure";
 
 function git(path: string, ...args: string[]): string {
   const output = Bun.spawnSync([
@@ -51,7 +53,7 @@ function conclusion(head: string): "failure" | "success" {
   return git(remote, "show", `${head}:fixture.txt`) === "PASS\n" ? "success" : "failure";
 }
 
-function serve(checkout: string) {
+function serve(checkout: string, merge_case: MergeCase) {
   assert.equal(realpathSync(checkout), worker);
   assert.equal(realpathSync(primary), primary);
   const commonDirectory = (path: string) => git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
@@ -66,6 +68,8 @@ function serve(checkout: string) {
 
   const requests: ApiRequest[] = [];
   const checks: { head_sha: string; conclusion: string }[] = [];
+  const git_commit_reads: { actor: string; sha: string; status: number }[] = [];
+  const merge_polls: { actor: string; uuid: string; status: number }[] = [];
   const pullAttempts: { actor: string; status: number }[] = [];
   let opened: OpenedPull | undefined;
   let lostCreateResponses = 0;
@@ -73,6 +77,7 @@ function serve(checkout: string) {
   let approval: { actor: string; commit_id: string; state: string; id: number; body: string | null; html_url: string } | undefined;
   let pending: { uuid: string; base: string; head: string; actor: string } | undefined;
   let merge: { sha: string; base: string; head: string; actor: string } | undefined;
+  let moved_base: string | undefined;
 
   function describePull() {
     assert(opened);
@@ -136,6 +141,20 @@ function serve(checkout: string) {
     if (method === "GET" && endpoint === `${pullRoute}/reviews?per_page=100`) {
       return pages(approval ? [approval] : []);
     }
+    if (method === "GET" && endpoint.startsWith(gitCommitRoute)) {
+      const sha = endpoint.slice(gitCommitRoute.length);
+      assert(!paginate && !include, "Git commit lookup must use an ordinary read");
+      assert.match(sha, shaPattern);
+      assert(merge && sha === merge.sha, "Requested Git data for a different commit from the squash");
+      if (merge_case === "readback_failure" && git_commit_reads.length === 0) {
+        git_commit_reads.push({ actor, sha, status: 503 });
+        return response({ message: "Temporary fixture Git data outage" }, 503);
+      }
+      git_commit_reads.push({ actor, sha, status: 200 });
+      const [actual, ...parents] = git(remote, "rev-list", "--parents", "-n", "1", sha).trim().split(" ");
+      assert.equal(actual, sha);
+      return response({ sha, parents: parents.map((parent) => ({ sha: parent })) });
+    }
     const commitRoute = /^commits\/([0-9a-f]{40})\/(check-runs\?per_page=100&filter=latest|status\?per_page=100)$/.exec(endpoint.slice(repoRoute.length + 1));
     if (method === "GET" && endpoint.startsWith(`${repoRoute}/`) && commitRoute) {
       const [, selected, route] = commitRoute;
@@ -171,7 +190,15 @@ function serve(checkout: string) {
       assert(approval?.commit_id === head && conclusion(head) === "success", "Merge missed exact passing approval");
       assert.deepEqual(input, { sha: head, merge_method: "squash", merge_action: "direct_merge", bypass_rules: false });
       assert.equal(base, original.base, "The fixture base moved before merge admission");
-      pending = { uuid: crypto.randomUUID(), base, head, actor };
+      if (merge_case === "base_moved") {
+        assert.equal(ref(primary, "refs/heads/dev"), base);
+        git(primary, "commit", "--allow-empty", "-m", "test: advance dev after review preflight");
+        moved_base = ref(primary, "refs/heads/dev");
+        assert.notEqual(moved_base, base);
+        git(primary, "push", "--quiet", remote, moved_base + ":refs/heads/dev");
+        assert.equal(ref(remote, "refs/heads/export-a"), head);
+      }
+      pending = { uuid: crypto.randomUUID(), base: moved_base ?? base, head, actor };
       return response({ status: "pending", details: { uuid: pending.uuid, expected_head_sha: head,
         merge_method: "squash", merge_action: "direct_merge", bypass_rules: false } }, 202);
     }
@@ -181,7 +208,8 @@ function serve(checkout: string) {
         assert(head === pending.head && base === pending.base, "Git refs changed after merge admission");
         assert.equal(git(primary, "symbolic-ref", "HEAD").trim(), "refs/heads/dev");
         assert.equal(git(primary, "status", "--porcelain"), "", "Disposable primary checkout must be clean");
-        git(primary, "merge-base", "--is-ancestor", base, head);
+        git(primary, "merge-base", "--is-ancestor", original.base, head);
+        git(primary, "merge-base", "--is-ancestor", original.base, base);
         git(primary, "merge", "--squash", "--no-commit", head);
         git(primary, "commit", "-m", "test: squash revised export fixture");
         const sha = ref(primary, "refs/heads/dev");
@@ -192,6 +220,11 @@ function serve(checkout: string) {
         assert.equal(ref(remote, "refs/heads/dev"), sha);
         merge = { sha, base, head, actor };
       }
+      if (merge_case === "poll_failure" && merge_polls.length === 0) {
+        merge_polls.push({ actor, uuid: pending.uuid, status: 503 });
+        return response({ message: "Temporary fixture merge status outage" }, 503);
+      }
+      merge_polls.push({ actor, uuid: pending.uuid, status: 200 });
       return response({ status: "merged", details: { sha: merge.sha } });
     }
     assert.fail(`Unexpected fixture forge operation ${method} ${endpoint}`);
@@ -207,7 +240,9 @@ function serve(checkout: string) {
           lost_create_responses: lostCreateResponses, stale_pull_readbacks: stalePullReadbacks,
           request_count: requests.length,
           reads: requests.filter(({ method }) => method === "GET").map(({ actor, endpoint }) => ({ actor, endpoint })),
-          approval, merge, checks, writes: requests.filter(({ method }) => method !== "GET") });
+          approval, merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
+          merge_polls, merge_admission: pending?.uuid ?? null,
+          writes: requests.filter(({ method }) => method !== "GET") });
       }
       if (request.method !== "POST" || path !== "/gh") return new Response(null, { status: 404 });
       try {
@@ -249,8 +284,11 @@ async function cli(argv: string[]) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--serve") {
-  assert.equal(args.length, 2);
-  serve(args[1]);
+  const [, checkout, merge_case] = args;
+  assert.equal(args.length, 3);
+  assert(merge_case === "exact" || merge_case === "base_moved" || merge_case === "readback_failure" ||
+    merge_case === "poll_failure");
+  serve(checkout, merge_case);
 } else {
   await cli(args);
 }

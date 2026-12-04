@@ -536,9 +536,22 @@ tokn-swarm project --profile ~/.tokn/swarm/profiles/river merge "$job_id" \
 ```
 
 GitHub applies the repository's rules to the local account that requests
-review or merge. The project stores the shared PR link, the observed CI
-summary, and feedback teammates explicitly submit. Full diffs, GitHub reviews
-and credentials are handled by each reviewer client.
+review or merge. After GitHub reports the merge, Swarm reads the resulting
+commit and checks that its only parent matches the selected base. If the base
+advanced before GitHub merged, the command reports the merge commit and its
+actual parent. The project can still show that GitHub merged the PR. JSON
+success includes the reviewed commits, verified merge parent, and whether
+the shared review was updated.
+
+Repeat the command with the same base and head if readback was interrupted.
+The client uses its saved GitHub request ID or the linked PR to resume
+verification. If receipt of the original request is uncertain, it checks for
+a reported merge before it can confirm the result. For a queued PR, rerun the
+command when GitHub shows the merge. A merge performed outside this client
+can be verified against the same head and parent.
+
+The project stores the shared PR link, observed CI, and teammate feedback.
+Full diffs, GitHub reviews, and credentials are handled by the reviewer client.
 
 ### Follow CI in project attention
 

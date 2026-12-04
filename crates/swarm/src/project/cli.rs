@@ -219,7 +219,7 @@ enum ProjectCommand {
     #[arg(long)]
     note: Option<String>,
   },
-  /// Ask GitHub to squash-merge the inspected commit under the repository's rules.
+  /// Request a squash or verify the result of an earlier merge against the selected base and head.
   Merge {
     job: Uuid,
     #[arg(long)]
@@ -675,11 +675,19 @@ impl ProjectArgs {
         expect_head,
         expect_base,
       } => {
-        let merge_commit = reviews.merge(job, &expect_base, &expect_head).await?;
+        let receipt = reviews
+          .merge(&local_state_dir(state_dir)?, job, &expect_base, &expect_head)
+          .await?;
         return if json {
-          print_json(&serde_json::json!({ "reviewed_head": expect_head, "merge_commit": merge_commit }))
+          print_json(&receipt)
         } else {
-          print_line(format_args!("Merged reviewed head {expect_head} as {merge_commit}"))
+          print_line(format_args!(
+            "{} at {}  head {}  parent {}",
+            receipt.outcome.label(),
+            receipt.merge_commit,
+            receipt.reviewed_head,
+            receipt.merge_parent,
+          ))
         };
       }
       ProjectCommand::Coordinator(command) => {
@@ -911,8 +919,8 @@ fn display(snapshot: &ProjectSnapshot) -> Result<()> {
 fn display_review_summary(review: &ReviewSummary) -> Result<()> {
   let status = match &review.evidence {
     Some(evidence) if evidence.merged => match &evidence.merge_commit {
-      Some(commit) => format!("reviewed {}  merged as {commit}", evidence.head_sha),
-      None => format!("reviewed {}  merged", evidence.head_sha),
+      Some(commit) => format!("head {}  merged as {commit}", evidence.head_sha),
+      None => format!("head {}  merged", evidence.head_sha),
     },
     Some(evidence) => format!("HEAD {}  CI {:?}", evidence.head_sha, evidence.ci),
     None => "awaiting review evidence".into(),

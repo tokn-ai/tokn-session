@@ -41,6 +41,11 @@ revision from shared progress. The shared review stores its PR link, CI summary
 and explicit feedback. Base or head changes leave older feedback in its own
 review epoch. Feedback, GitHub reviews and squash requests require the
 selected base and head. Teammates use their own GitHub CLI authorization.
+The squash command verifies the resulting Git commit's sole parent against
+the selected base. A private local receipt resumes the original GitHub
+request after interruption. A merge onto a different parent is reported as
+a completed remote merge with different ancestry. Shared review evidence
+tracks the PR that GitHub reports.
 An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Project and

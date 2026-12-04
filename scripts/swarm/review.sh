@@ -30,6 +30,44 @@ run_swarm_review() (
     ' "$1"
   }
 
+  verify_squash() {
+    local parent=$1 commit=$2
+    test "$commit" != "$revised"
+    test "$(bare_git rev-parse refs/heads/dev)" = "$commit"
+    test "$(bare_git rev-list --parents -n 1 "$commit")" = "$commit $parent"
+    test "$(bare_git rev-parse "$feature_ref")" = "$revised"
+    test "$(bare_git rev-parse "$commit^{tree}")" = "$(bare_git rev-parse "$revised^{tree}")"
+  }
+
+  verify_merge_requests() {
+    local audit=$1 parent=$2 commit=$3 statuses=$4
+    jq -e --arg case "$merge_case" --arg head "$revised" --arg parent "$parent" --arg commit "$commit" \
+      --argjson statuses "$statuses" '
+      .merge_case == $case and .merge == {sha:$commit,base:$parent,head:$head,actor:"reviewer"} and
+      (.git_commit_reads | all(.[]; .actor == "reviewer" and .sha == $commit) and map(.status) == $statuses) and
+      ([.writes[] | select(.method == "PUT") | [.actor,.endpoint]] ==
+        [["reviewer","repos/fixture-owner/swarm-reviews/pulls/7/merge-async"]])
+    ' "$audit" >/dev/null
+  }
+
+  expect_unverified_squash() {
+    local label=$1 actual_tip
+    if as_reviewer "${selected_merge[@]}" >"$evidence_dir/$label.json" 2>"$evidence_dir/$label.log"; then
+      fail "Swarm reported a successful merge without verifying the selected squash parent."
+    fi
+    test ! -s "$evidence_dir/$label.json"
+    actual_tip=$(bare_git rev-parse refs/heads/dev)
+    as_reviewer job "$job" >"$evidence_dir/$label-shared.json"
+    jq -e --arg base "$base" --arg head "$revised" --arg tip "$actual_tip" '
+      .review.evidence | .head_sha == $head and
+        (if .merged then
+          (.open | not) and .base_sha == $tip and .merge_commit == $tip and .ci == "unknown"
+        else
+          .open and .base_sha == $base
+        end)
+    ' "$evidence_dir/$label-shared.json" >/dev/null
+  }
+
   reject() {
     local output="$1" expected="$2"
     shift 2
@@ -226,8 +264,8 @@ run_swarm_review() (
   }
 
   docker exec -d "$owner" sh -c '
-    exec /fixture/out/bun /fixture/out/forge.ts --serve "$1" >/tmp/swarm-forge.log 2>&1
-  ' sh "$checkout"
+    exec /fixture/out/bun /fixture/out/forge.ts --serve "$@" >/tmp/swarm-forge.log 2>&1
+  ' sh "$checkout" "$merge_case"
   wait_for 'synthetic GitHub API' 40 0.25 forge_json ready >/dev/null
 
   base=$(worker_git rev-parse refs/heads/dev)
@@ -504,13 +542,79 @@ run_swarm_review() (
   exercise_watcher_recovery
   as_reviewer review-action "$job" --expect-base "$base" --expect-head "$revised" --event approve |
     jq -e --arg revised "$revised" '.commit_id == $revised and .state == "APPROVED"' >/dev/null
-  as_reviewer merge "$job" --expect-base "$base" --expect-head "$revised" >"$evidence_dir/merge.json"
-  merged=$(jq -er --arg revised "$revised" 'select(.reviewed_head == $revised) | .merge_commit' "$evidence_dir/merge.json")
-  test "$merged" != "$revised"
-  test "$(bare_git rev-parse refs/heads/dev)" = "$merged"
-  test "$(bare_git rev-list --parents -n 1 "$merged")" = "$merged $base"
-  test "$(bare_git rev-parse "$feature_ref")" = "$revised"
-  test "$(bare_git rev-parse "$merged^{tree}")" = "$(bare_git rev-parse "$revised^{tree}")"
+  selected_merge=(merge "$job" --expect-base "$base" --expect-head "$revised")
+  case $merge_case in
+    base_moved)
+      expect_unverified_squash merge-base-moved
+      forge_json audit >"$evidence_dir/merge-base-moved-audit.json"
+      moved_base=$(jq -er '.moved_base' "$evidence_dir/merge-base-moved-audit.json")
+      merged=$(jq -er '.merge.sha' "$evidence_dir/merge-base-moved-audit.json")
+      test "$moved_base" != "$base"
+      test "$(bare_git rev-list --parents -n 1 "$moved_base")" = "$moved_base $base"
+      verify_squash "$moved_base" "$merged"
+      verify_merge_requests "$evidence_dir/merge-base-moved-audit.json" "$moved_base" "$merged" '[200]'
+      expect_unverified_squash merge-base-moved-retry
+      for attempt in merge-base-moved merge-base-moved-retry; do
+        grep -Fq -- "$merged" "$evidence_dir/$attempt.log"
+        grep -Fq -- "$moved_base" "$evidence_dir/$attempt.log"
+      done
+      forge_json audit >"$evidence_dir/forge-audit.json"
+      jq -es '
+        length == 2 and .[0].writes == .[1].writes and .[0].merge == .[1].merge
+      ' "$evidence_dir/merge-base-moved-audit.json" "$evidence_dir/forge-audit.json" >/dev/null
+      printf '%s\n' 'The remote squash used the intervening dev commit. Swarm rejected the selected base and sent no second merge request.'
+      return 0
+      ;;
+    readback_failure)
+      expect_unverified_squash merge-readback-failure
+      forge_json audit >"$evidence_dir/merge-readback-failure-audit.json"
+      merged=$(jq -er '.merge.sha' "$evidence_dir/merge-readback-failure-audit.json")
+      grep -Fq -- "$merged" "$evidence_dir/merge-readback-failure.log"
+      verify_squash "$base" "$merged"
+      verify_merge_requests "$evidence_dir/merge-readback-failure-audit.json" "$base" "$merged" '[503]'
+      merge_read_statuses='[503,200]'
+      ;;
+    poll_failure)
+      expect_unverified_squash merge-poll-failure
+      forge_json audit >"$evidence_dir/merge-poll-failure-audit.json"
+      merged=$(jq -er '.merge.sha' "$evidence_dir/merge-poll-failure-audit.json")
+      merge_request_id=$(jq -er '
+        .merge_admission as $uuid | select(($uuid | test("^[a-f0-9-]{36}$")) and
+          .merge_polls == [{actor:"reviewer", uuid:$uuid, status:503}]) | $uuid
+      ' "$evidence_dir/merge-poll-failure-audit.json")
+      grep -Fq -- "$merge_request_id" "$evidence_dir/merge-poll-failure.log"
+      verify_squash "$base" "$merged"
+      verify_merge_requests "$evidence_dir/merge-poll-failure-audit.json" "$base" "$merged" '[]'
+      merge_read_statuses='[200]'
+      ;;
+    exact)
+      merge_read_statuses='[200]'
+      ;;
+  esac
+  as_reviewer "${selected_merge[@]}" >"$evidence_dir/merge.json"
+  merged=$(jq -er --arg base "$base" --arg head "$revised" '
+    select(.reviewed_base == $base and .reviewed_head == $head and .merge_parent == $base and .outcome == "squashed"
+      and (.shared_review_published | type == "boolean")) |
+    .merge_commit | select(test("^[a-f0-9]{40}$"))
+  ' "$evidence_dir/merge.json")
+  verify_squash "$base" "$merged"
+  forge_json audit >"$evidence_dir/merge-verification-audit.json"
+  verify_merge_requests "$evidence_dir/merge-verification-audit.json" "$base" "$merged" "$merge_read_statuses"
+  as_reviewer job "$job" >"$evidence_dir/merge-verified-shared.json"
+  jq -e --arg head "$revised" --arg merge "$merged" '
+    .review.evidence | .merged and (.open | not) and
+      .base_sha == $merge and .head_sha == $head and .merge_commit == $merge and .ci == "unknown"
+  ' "$evidence_dir/merge-verified-shared.json" >/dev/null
+  if [[ $merge_case == readback_failure ]]; then
+    printf '%s\n' 'After Git data recovered, the same merge command verified the original squash without sending another request.'
+  fi
+  if [[ $merge_case == poll_failure ]]; then
+    jq -e --arg uuid "$merge_request_id" '
+      .merge_admission == $uuid and .merge_polls ==
+        [{actor:"reviewer", uuid:$uuid, status:503}, {actor:"reviewer", uuid:$uuid, status:200}]
+    ' "$evidence_dir/merge-verification-audit.json" >/dev/null
+    printf '%s\n' 'After the merge status outage, the same command polled the original admission and verified the squash.'
+  fi
   as_reviewer review "$job" --expect-head "$revised" |
     jq -e '.shared.evidence.merged and (.shared.evidence.open | not)' >/dev/null
 
