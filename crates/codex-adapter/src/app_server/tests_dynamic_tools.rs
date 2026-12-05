@@ -144,23 +144,52 @@ async fn open_tool_turn(peer: &mut Peer) {
     .await;
 }
 
-async fn drain_to_barrier(peer: &mut Peer, events: &mut broadcast::Receiver<RuntimeEvent>) -> Vec<Value> {
+async fn drain_runtime_events(peer: &mut Peer, events: &mut broadcast::Receiver<RuntimeEvent>) -> Vec<RuntimeEvent> {
   peer
     .send(json!({"method":"fixture/barrier","params":{"threadId":ROOT}}))
     .await;
   tokio::time::timeout(Duration::from_secs(3), async {
-    let mut native_events = Vec::new();
+    let mut received = Vec::new();
     loop {
-      if let RuntimeEventKind::Native(native) = events.recv().await.unwrap().kind {
-        if native["method"] == "fixture/barrier" {
-          return native_events;
-        }
-        native_events.push(native);
+      let event = events.recv().await.unwrap();
+      if matches!(&event.kind, RuntimeEventKind::Native(native) if native["method"] == "fixture/barrier") {
+        return received;
       }
+      received.push(event);
     }
   })
   .await
   .unwrap()
+}
+
+async fn drain_to_barrier(peer: &mut Peer, events: &mut broadcast::Receiver<RuntimeEvent>) -> Vec<Value> {
+  drain_runtime_events(peer, events)
+    .await
+    .into_iter()
+    .filter_map(|event| match event.kind {
+      RuntimeEventKind::Native(native) => Some(native),
+      _ => None,
+    })
+    .collect()
+}
+
+fn app_tool_change_sequences(events: &[RuntimeEvent], target: &SessionTarget) -> Vec<u64> {
+  events
+    .iter()
+    .filter_map(|event| {
+      if !matches!(event.kind, RuntimeEventKind::AppToolCallsChanged) {
+        return None;
+      }
+      assert_eq!(event.runtime_id, target.runtime_id);
+      assert_eq!(event.instance_id, target.instance_id);
+      assert_eq!(event.session_id, target.session_id);
+      assert_eq!(
+        serde_json::to_value(&event.kind).unwrap(),
+        json!({"type":"app_tool_calls_changed"})
+      );
+      Some(event.sequence)
+    })
+    .collect()
 }
 
 #[tokio::test]
@@ -174,7 +203,16 @@ async fn managed_dynamic_tool_matches_native_envelope_and_replays_only_the_recei
   peer.send(request.clone()).await;
   peer.send(request).await;
   peer.send(json!({"method":"fixture/unrelated","params":{"item":{"type":"dynamicToolCall","arguments":"unrelated synthetic data"}}})).await;
-  let events_seen = drain_to_barrier(&mut peer, &mut events).await;
+  let received = drain_runtime_events(&mut peer, &mut events).await;
+  let opened = app_tool_change_sequences(&received, &target);
+  assert_eq!(opened.len(), 1);
+  let events_seen = received
+    .into_iter()
+    .filter_map(|event| match event.kind {
+      RuntimeEventKind::Native(native) => Some(native),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
   assert!(
     events_seen
       .iter()
@@ -267,6 +305,9 @@ async fn managed_dynamic_tool_matches_native_envelope_and_replays_only_the_recei
       .kind,
     ErrorKind::StaleTarget
   );
+  let closed = app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target);
+  assert_eq!(closed.len(), 1);
+  assert!(closed[0] > opened[0]);
   assert!(
     tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
       .await
@@ -296,6 +337,7 @@ async fn managed_dynamic_tool_requires_root_turn_witness_and_retires_on_native_r
       json!({"id":id,"result":wire::dynamic_tool_text_result(false,"The application tool is unavailable")})
     );
   }
+  assert!(app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target).is_empty());
   peer.send(callback(json!(44), ROOT, TURN, CALL, "expected")).await;
   peer
     .send(json!({"method":"serverRequest/resolved","params":{"threadId":"a-child","requestId":44}}))
@@ -303,12 +345,15 @@ async fn managed_dynamic_tool_requires_root_turn_witness_and_retires_on_native_r
   peer
     .send(json!({"method":"turn/completed","params":{"threadId":ROOT,"turn":{"id":"old-turn"}}}))
     .await;
-  drain_to_barrier(&mut peer, &mut events).await;
+  let opened = app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target);
+  assert_eq!(opened.len(), 1);
   assert_eq!(adapter.pending_app_tool_calls(&target).await.unwrap().len(), 1);
   peer
     .send(json!({"method":"serverRequest/resolved","params":{"threadId":ROOT,"requestId":44}}))
     .await;
-  drain_to_barrier(&mut peer, &mut events).await;
+  let closed = app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target);
+  assert_eq!(closed.len(), 1);
+  assert!(closed[0] > opened[0]);
   assert!(adapter.pending_app_tool_calls(&target).await.unwrap().is_empty());
   let result = AppToolResult {
     success: true,
@@ -322,6 +367,103 @@ async fn managed_dynamic_tool_requires_root_turn_witness_and_retires_on_native_r
       .kind,
     ErrorKind::StaleTarget
   );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_dynamic_tool_roster_retires_on_exact_native_terminal_events() {
+  for terminal in [
+    item("item/completed", ROOT, TURN, CALL, "fixture"),
+    json!({"method":"turn/completed","params":{"threadId":ROOT,"turn":{"id":TURN,"status":"interrupted"}}}),
+    json!({"method":"thread/status/changed","params":{"threadId":ROOT,"status":{"type":"idle"}}}),
+    json!({"method":"thread/closed","params":{"threadId":ROOT}}),
+  ] {
+    let (adapter, mut peer, target) = dynamic_fixture().await;
+    let mut events = adapter.subscribe();
+    open_tool_turn(&mut peer).await;
+    peer.send(item("item/started", ROOT, TURN, CALL, "fixture")).await;
+    peer.send(callback(json!(51), ROOT, TURN, CALL, "fixture")).await;
+    let opened = app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target);
+    assert_eq!(opened.len(), 1);
+    peer.send(terminal.clone()).await;
+    peer.send(terminal).await;
+    let closed = app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target);
+    assert_eq!(closed.len(), 1);
+    assert!(closed[0] > opened[0]);
+    let result = AppToolResult {
+      success: false,
+      text: "No longer pending".into(),
+    };
+    assert_eq!(
+      adapter
+        .respond_to_app_tool_call(&target, CALL, REQUEST, &result)
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::StaleTarget
+    );
+    adapter.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn managed_dynamic_tool_reservation_signals_roster_before_waiting_for_writer() {
+  let (adapter, mut peer, target) = dynamic_fixture().await;
+  let mut events = adapter.subscribe();
+  open_tool_turn(&mut peer).await;
+  peer.send(item("item/started", ROOT, TURN, CALL, "fixture")).await;
+  peer.send(callback(json!(58), ROOT, TURN, CALL, "fixture")).await;
+  let opened = app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target);
+  assert_eq!(opened.len(), 1);
+
+  let release_writer = adapter.inner.transport.hold_writer().await;
+  let result = AppToolResult {
+    success: true,
+    text: "Synthetic result".into(),
+  };
+  let response = {
+    let (adapter, target, result) = (adapter.clone(), target.clone(), result.clone());
+    tokio::spawn(async move { adapter.respond_to_app_tool_call(&target, CALL, REQUEST, &result).await })
+  };
+  let reserved = tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let event = events.recv().await.unwrap();
+      if matches!(event.kind, RuntimeEventKind::AppToolCallsChanged) {
+        break event;
+      }
+    }
+  })
+  .await
+  .unwrap();
+  let reserved = app_tool_change_sequences(&[reserved], &target);
+  assert!(reserved[0] > opened[0]);
+  assert!(adapter.pending_app_tool_calls(&target).await.unwrap().is_empty());
+  assert_eq!(
+    adapter.app_tool_receipt(&target, CALL, REQUEST, &result).await.unwrap(),
+    AppToolReceiptStatus::Pending
+  );
+  assert_eq!(
+    adapter
+      .respond_to_app_tool_call(&target, CALL, REQUEST, &result)
+      .await
+      .unwrap(),
+    AppToolReceiptStatus::Pending
+  );
+
+  // Resolution of the now hidden call fences the waiting write without
+  // announcing another change to the visible roster.
+  peer
+    .send(json!({"method":"serverRequest/resolved","params":{"threadId":ROOT,"requestId":58}}))
+    .await;
+  assert!(app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target).is_empty());
+  release_writer();
+  assert_eq!(response.await.unwrap().unwrap(), AppToolReceiptStatus::Unknown);
+  assert!(app_tool_change_sequences(&drain_runtime_events(&mut peer, &mut events).await, &target).is_empty());
   assert!(
     tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
       .await

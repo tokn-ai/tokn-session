@@ -2,10 +2,38 @@
 use super::*;
 use crate::app_tools::{AppToolCall, AppToolReceiptStatus, AppToolResult, validate_response, validate_roster};
 use std::time::Duration;
+use tokio::sync::watch;
 
 const APP_TOOL_TIMEOUT: Duration = Duration::from_secs(25);
 
 impl<H: RuntimeHost> RuntimeCoordinator<H> {
+  pub fn subscribe_app_tool_invalidations(&self) -> watch::Receiver<()> {
+    self.0.interactions.subscribe_app_tool_invalidations()
+  }
+
+  /// Resolve a validated hint to published keys on the exact managed Codex thread.
+  pub fn app_tool_notification_keys(&self, event: &RuntimeEvent) -> Vec<String> {
+    let RuntimeEventKind::AppToolCallsChanged = event.kind else {
+      return Vec::new();
+    };
+    let Some(native_id) = event.session_id.as_deref() else {
+      return Vec::new();
+    };
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    let current = state.runtimes.get(&event.runtime_id).is_some_and(|record| {
+      record.info.instance_id == event.instance_id
+        && record.info.provider == Provider::Codex
+        && record.info.ownership == Ownership::Managed
+        && record.info.status == "connected"
+    });
+    if !current {
+      return Vec::new();
+    }
+    state.runtime_session_keys(&event.runtime_id, &event.instance_id, |binding| {
+      binding.target.session_id.as_deref() == Some(native_id)
+    })
+  }
+
   pub async fn pending_app_tool_calls(&self, binding: &SessionBinding) -> Result<Vec<AppToolCall>, InteractionError> {
     let adapter = self.app_tool_adapter(binding, true)?;
     let calls = tokio::time::timeout(APP_TOOL_TIMEOUT, adapter.pending_app_tool_calls(&binding.target)).await;

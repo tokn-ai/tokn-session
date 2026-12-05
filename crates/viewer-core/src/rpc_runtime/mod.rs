@@ -18,7 +18,7 @@ use std::{
   path::PathBuf,
   sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokn_interaction_core::runtime as core_runtime;
 use tokn_interaction_core::*;
 
@@ -330,6 +330,14 @@ impl RpcRuntimeManager {
 
   pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.0.runtimes.subscribe_events()
+  }
+
+  pub(crate) fn subscribe_app_tool_invalidations(&self) -> watch::Receiver<()> {
+    self.0.runtimes.subscribe_app_tool_invalidations()
+  }
+
+  pub(crate) fn app_tool_notification_keys(&self, event: &RuntimeEvent) -> Vec<String> {
+    self.0.runtimes.app_tool_notification_keys(event)
   }
 
   pub(crate) fn interaction_notification_keys(&self, event: &RuntimeEvent) -> Vec<String> {

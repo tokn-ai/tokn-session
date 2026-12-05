@@ -90,7 +90,7 @@ impl Default for DynamicTools {
 }
 
 enum CallAdmission {
-  Accepted,
+  Accepted(String),
   Duplicate,
   Unavailable,
   UnsafeEnvelope,
@@ -158,6 +158,7 @@ impl DynamicTools {
     {
       return CallAdmission::Unavailable;
     }
+    let thread = key.0.clone();
     self.pending_bytes += bytes;
     self.pending.insert(
       key,
@@ -175,22 +176,24 @@ impl DynamicTools {
         live: watch::channel(false).0,
       },
     );
-    CallAdmission::Accepted
+    CallAdmission::Accepted(thread)
   }
 
-  fn remove_call(&mut self, key: &CallKey) {
-    if let Some(call) = self.pending.remove(key) {
-      self.pending_bytes -= call.bytes;
-      // Dropping the writer fence cancels any response still waiting to write.
-    }
+  fn remove_call(&mut self, key: &CallKey) -> bool {
+    let Some(call) = self.pending.remove(key) else {
+      return false;
+    };
+    self.pending_bytes -= call.bytes;
+    // Dropping the writer fence cancels any response still waiting to write.
+    !call.responding
   }
 
-  pub(super) fn retire_thread(&mut self, id: &str) {
+  pub(super) fn retire_thread(&mut self, id: &str) -> bool {
     self.registrations.remove(id);
-    self.retire_calls(id, |_| true);
+    self.retire_calls(id, |_| true)
   }
 
-  pub(super) fn retire_calls(&mut self, id: &str, retire: impl Fn(&str) -> bool) {
+  pub(super) fn retire_calls(&mut self, id: &str, retire: impl Fn(&str) -> bool) -> bool {
     self
       .witnesses
       .retain(|(thread, _), witness| thread != id || !retire(&witness.turn_id));
@@ -200,20 +203,20 @@ impl DynamicTools {
       .filter(|((thread, _), record)| thread == id && retire(&record.call.turn_id))
       .map(|(key, _)| key.clone())
       .collect();
+    let mut changed = false;
     for key in keys {
-      self.remove_call(&key);
+      changed |= self.remove_call(&key);
     }
+    changed
   }
 
-  pub(super) fn resolve_rpc(&mut self, thread_id: &str, rpc_id: &wire::RpcId) {
+  pub(super) fn resolve_rpc(&mut self, thread_id: &str, rpc_id: &wire::RpcId) -> bool {
     let key = self
       .pending
       .iter()
       .find(|((thread, _), call)| thread == thread_id && &call.rpc_id == rpc_id)
       .map(|(key, _)| key.clone());
-    if let Some(key) = key {
-      self.remove_call(&key);
-    }
+    key.is_some_and(|key| self.remove_call(&key))
   }
 
   pub(super) fn disconnect(&mut self) {
@@ -410,7 +413,8 @@ impl CodexAdapter {
             .pending
             .get_mut(&key)
             .expect("reserved call")
-            .responding = true
+            .responding = true;
+          self.inner.publish_app_tool_calls_changed(id);
         }
         ReceiptAdmission::Replay(status) => return Ok(status),
       }
@@ -440,6 +444,12 @@ impl CodexAdapter {
 }
 
 impl Inner {
+  // Publish while the caller still holds the snapshot lock so competing
+  // reservations and native events cannot reorder changes to the roster.
+  pub(super) fn publish_app_tool_calls_changed(&self, id: &str) {
+    self.publish(Some(id.to_owned()), RuntimeEventKind::AppToolCallsChanged);
+  }
+
   pub(super) async fn receive_dynamic_tool_call(&self, rpc_id: wire::RpcId, params: Value) {
     let human_id = self.human_commands.contains(&rpc_id);
     let outcome = {
@@ -451,11 +461,15 @@ impl Inner {
           .as_str()
           .and_then(|id| snapshot.dynamic_turn(id))
           .map(str::to_owned);
-        snapshot.dynamic_tools.accept(&rpc_id, params, turn.as_deref())
+        let outcome = snapshot.dynamic_tools.accept(&rpc_id, params, turn.as_deref());
+        if let CallAdmission::Accepted(ref thread) = outcome {
+          self.publish_app_tool_calls_changed(thread);
+        }
+        outcome
       }
     };
     match outcome {
-      CallAdmission::Accepted | CallAdmission::Duplicate => {}
+      CallAdmission::Accepted(_) | CallAdmission::Duplicate => {}
       CallAdmission::Unavailable => {
         let _ = self
           .transport
@@ -503,8 +517,9 @@ impl Inner {
         .pending
         .get(&key)
         .is_some_and(|record| record.call.turn_id == turn)
+        && snapshot.dynamic_tools.remove_call(&key)
       {
-        snapshot.dynamic_tools.remove_call(&key);
+        self.publish_app_tool_calls_changed(thread);
       }
       return;
     }

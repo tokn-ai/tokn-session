@@ -330,6 +330,22 @@ struct State {
 }
 
 impl State {
+  fn runtime_session_keys(
+    &self,
+    runtime_id: &str,
+    instance_id: &str,
+    keep: impl Fn(&SessionBinding) -> bool,
+  ) -> Vec<String> {
+    self
+      .bindings
+      .values()
+      .filter(|binding| {
+        binding.target.runtime_id == runtime_id && binding.target.instance_id == instance_id && keep(binding)
+      })
+      .map(|binding| binding.session_key.clone())
+      .collect()
+  }
+
   fn profile_cleanup_unconfirmed(&self, profile_id: &str) -> bool {
     self
       .quarantined
@@ -875,7 +891,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         }
         match event {
           Ok(RuntimeEvent {
-            kind: RuntimeEventKind::Native(_),
+            kind: RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged,
             ..
           }) => continue,
           Ok(RuntimeEvent {
@@ -1075,13 +1091,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .state
       .lock()
       .unwrap_or_else(|error| error.into_inner())
-      .bindings
-      .values()
-      .filter(|binding| {
-        binding.target.runtime_id == runtime_id && binding.target.instance_id == instance_id && keep(binding)
-      })
-      .map(|binding| binding.session_key.clone())
-      .collect()
+      .runtime_session_keys(runtime_id, instance_id, keep)
   }
   /// The owner lease can outlive published history bindings during activation
   /// or recovery. Only the complete absence of an owner permits independent control.

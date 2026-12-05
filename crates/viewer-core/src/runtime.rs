@@ -12,6 +12,8 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+const APP_TOOL_CALLS_CHANGED_EVENT: &str = "session-app-tool-calls-changed";
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ViewerEvent {
   pub event: String,
@@ -34,6 +36,13 @@ impl ViewerEvent {
       payload,
       list_batch: None,
     }
+  }
+
+  fn app_tool_calls_changed(session_key: Option<String>) -> Self {
+    Self::new(
+      APP_TOOL_CALLS_CHANGED_EVENT,
+      serde_json::json!({ "session_key": session_key }),
+    )
   }
 
   /// All routes reading a page from the same cutoff share one broadcast slot.
@@ -68,7 +77,7 @@ impl ViewerEvent {
     let batch = self.list_batch.take();
     let private = matches!(
       self.event.as_str(),
-      "managed-session-changed" | "session-interactions-changed"
+      "managed-session-changed" | "session-interactions-changed" | APP_TOOL_CALLS_CHANGED_EVENT
     );
     let single = (batch.is_none() && (local || !private)).then_some(self);
     let batch = batch.filter(|batch| batch.local == local);
@@ -269,6 +278,7 @@ impl ViewerRuntime {
     }));
     let mut rpc_changes = service.sessions.runtimes.subscribe();
     let mut rpc_output_events = service.sessions.runtimes.subscribe_events();
+    let mut app_tool_invalidations = service.sessions.runtimes.subscribe_app_tool_invalidations();
     let rpc_output = service.sessions.runtimes.clone();
     let interaction_events = events.clone();
     tasks.push(tokio::spawn(async move {
@@ -278,7 +288,21 @@ impl ViewerRuntime {
       tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
         tokio::select! {
+          result = app_tool_invalidations.changed() => {
+            if result.is_err() { return; }
+            let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(None));
+          }
           event = rpc_output_events.recv() => match event {
+            Ok(event) if matches!(event.kind, RuntimeEventKind::AppToolCallsChanged) => {
+              let keys = rpc_output.app_tool_notification_keys(&event);
+              if keys.len() > 32 {
+                let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(None));
+              } else {
+                for key in keys {
+                  let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(Some(key)));
+                }
+              }
+            }
             Ok(event) => {
               if matches!(event.kind, RuntimeEventKind::InteractionRequested(_) | RuntimeEventKind::InteractionResolved { .. }) {
                 let keys = rpc_output.interaction_notification_keys(&event);
@@ -298,6 +322,7 @@ impl ViewerRuntime {
             Err(broadcast::error::RecvError::Lagged(_)) => {
               rpc_output.clear_live_output();
               let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":null}));
+              let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(None));
               changed = true;
             }
             Err(_) => return,
@@ -1214,6 +1239,25 @@ mod tests {
       assert_eq!(
         event.for_local_viewer().next().unwrap().payload["session_key"],
         "private"
+      );
+    }
+  }
+
+  #[test]
+  fn app_tool_roster_hints_only_expose_an_opaque_key_or_reset_to_local_clients() {
+    for (key, payload) in [
+      (
+        Some("opaque".to_owned()),
+        serde_json::json!({ "session_key": "opaque" }),
+      ),
+      (None, serde_json::json!({ "session_key": null })),
+    ] {
+      let hint = super::ViewerEvent::app_tool_calls_changed(key);
+      assert!(hint.clone().for_subscriptions(|_| true).next().is_none());
+      let local = hint.for_local_viewer().next().unwrap();
+      assert_eq!(
+        serde_json::to_value(local).unwrap(),
+        serde_json::json!({ "event": "session-app-tool-calls-changed", "payload": payload })
       );
     }
   }

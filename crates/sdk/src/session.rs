@@ -831,6 +831,11 @@ pub enum Event {
   InteractionsChanged {
     session_key: Option<String>,
   },
+  /// Refresh pending app tool calls for this session. A missing key requests
+  /// a fresh read for every observed app-tool session after event loss.
+  AppToolCallsChanged {
+    session_key: Option<String>,
+  },
   RuntimesChanged,
 }
 
@@ -840,7 +845,7 @@ impl Event {
     match self {
       Self::ManagedSessionChanged(snapshot) => snapshot.session_key.as_deref(),
       Self::SessionNotification(notification) => Some(&notification.session_key),
-      Self::InteractionsChanged { session_key } => session_key.as_deref(),
+      Self::InteractionsChanged { session_key } | Self::AppToolCallsChanged { session_key } => session_key.as_deref(),
       Self::Ready | Self::RuntimesChanged => None,
     }
   }
@@ -893,6 +898,24 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
       let change: InteractionChange = serde_json::from_value(event.payload)
         .map_err(|_| Error::InvalidResponse("Invalid interaction change event.".into()))?;
       Event::InteractionsChanged {
+        session_key: change.session_key,
+      }
+    }
+    "session-app-tool-calls-changed" => {
+      #[derive(Deserialize)]
+      #[serde(deny_unknown_fields)]
+      struct AppToolChange {
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        session_key: Option<String>,
+      }
+      let change: AppToolChange = serde_json::from_value(event.payload)
+        .map_err(|_| Error::InvalidResponse("Invalid app tool change event.".into()))?;
+      if change.session_key.as_ref().is_some_and(String::is_empty) {
+        return Err(Error::InvalidResponse(
+          "Empty session key in app tool change event.".into(),
+        ));
+      }
+      Event::AppToolCallsChanged {
         session_key: change.session_key,
       }
     }
@@ -1372,5 +1395,29 @@ mod tests {
       decode_event(raw("session-interactions-changed", json!({"session_key":null}))).unwrap(),
       Some(Event::InteractionsChanged { session_key: None })
     ));
+  }
+
+  #[test]
+  fn decodes_only_the_exact_app_tool_session_hint_or_explicit_reset() {
+    let decode = |payload| {
+      decode_event(DaemonEvent {
+        event: "session-app-tool-calls-changed".into(),
+        payload,
+      })
+    };
+    let hint = decode(json!({"session_key":"opaque"})).unwrap().unwrap();
+    assert_eq!(hint.session_key(), Some("opaque"));
+    assert!(matches!(hint, Event::AppToolCallsChanged { session_key: Some(_) }));
+    assert!(matches!(
+      decode(json!({"session_key":null})).unwrap(),
+      Some(Event::AppToolCallsChanged { session_key: None })
+    ));
+    for payload in [
+      json!({}),
+      json!({"session_key":""}),
+      json!({"session_key":"opaque","arguments":{"key":"fixture"}}),
+    ] {
+      assert!(matches!(decode(payload), Err(Error::InvalidResponse(_))));
+    }
   }
 }

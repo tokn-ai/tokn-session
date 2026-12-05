@@ -272,9 +272,12 @@ The Codex app tool case registers a namespaced function for one thread. A
 sibling on the same runtime does not see it. The app reconnects, recovers
 the observed call and exact response receipt, and supplies text that reaches
 the model once. After a daemon restart, the same native thread recovers the
-tool, and the retired observation cannot answer its new call. Interrupting
-a later held call removes it without sending more model input. Codex config
-and project files are unchanged.
+tool, and the retired observation cannot answer its new call. The SDK event
+stream identifies the exact thread when a call arrives, is reserved for a
+response, or retires on interruption. The app reads pending calls separately.
+The fixture checks event scope and keeps app callbacks separate from human
+interaction hints. Interrupting a held call sends no further model input.
+Codex config and project files are unchanged.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \

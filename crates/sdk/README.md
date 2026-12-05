@@ -372,10 +372,17 @@ schema. The daemon saves the declarations for the exact thread and reuses
 them on a cold attach. Changing the declaration requires a new thread.
 Save the prepared launch privately to recover the exact creation request.
 
+Subscribe with `client.events()` before submitting a launch or reading an
+attached session's pending calls. `Event::AppToolCallsChanged` tells you when
+to refresh `Session::pending_app_tool_calls` for its session key. A hint with
+a null key asks you to refresh every app-tool session you observe. The first
+call can arrive before the daemon publishes the key. Read the initial roster
+when `ManagedSessionChanged` publishes the key for your launch.
+
 ```rust,no_run
 # async fn example(draft: tokn_session_sdk::CreateSession, client: &tokn_session_sdk::Client)
 #     -> Result<(), tokn_session_sdk::Error> {
-use tokn_session_sdk::{AppToolResult, Uuid, codex::CodexDynamicTool};
+use tokn_session_sdk::{AppToolResult, Event, Uuid, codex::CodexDynamicTool};
 
 let launch = draft.with_codex_dynamic_tools(vec![CodexDynamicTool {
   namespace: "example".into(),
@@ -387,26 +394,41 @@ let launch = draft.with_codex_dynamic_tools(vec![CodexDynamicTool {
     "required": ["key"],
   }),
 }])?;
+let mut events = client.events().await?;
 let session = client.create_session(&launch).await?;
 
-// Poll once the daemon has published the native session key.
-for observed in session.pending_app_tool_calls().await? {
-  let call = observed.call();
-  if call.namespace == "example" && call.name == "lookup" {
-    let result = AppToolResult {
-      success: call.arguments["key"].as_str() == Some("status"),
-      text: match call.arguments["key"].as_str() {
-        Some("status") => "Example status is ready.",
-        _ => "Unknown example key.",
-      }.into(),
-    };
-    let request_id = Uuid::new_v4();
-    session.respond_to_app_tool_call(&observed, request_id, result).await?;
+let mut key = None;
+while let Some(event) = events.next().await? {
+  match event {
+    Event::ManagedSessionChanged(snapshot) if snapshot.request_id == launch.request_id && key.is_none() => {
+      key = snapshot.session_key;
+    }
+    Event::AppToolCallsChanged { session_key } if session_key.is_none() || session_key == key => {}
+    _ => continue,
+  }
+  if key.is_none() {
+    continue;
+  }
+  for observed in session.pending_app_tool_calls().await? {
+    let call = observed.call();
+    if call.namespace == "example" && call.name == "lookup" {
+      let valid_key = call.arguments["key"].as_str() == Some("status");
+      let result = AppToolResult {
+        success: valid_key,
+        text: if valid_key { "Example status is ready." } else { "Unknown example key." }.into(),
+      };
+      session.respond_to_app_tool_call(&observed, Uuid::new_v4(), result).await?;
+    }
   }
 }
 # Ok(())
 # }
 ```
+
+After reconnecting, subscribe again and read a fresh roster for each observed
+session. Refresh after runtime lifecycle changes as well. If the daemon
+reports that the binding is unavailable, read a fresh roster once the
+runtime has recovered and the session is attached again.
 
 After an interrupted reply, reconnect to the same daemon and use
 `session.app_tool_receipt(&observed, request_id, &result)` with the original

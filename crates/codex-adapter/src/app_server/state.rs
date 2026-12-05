@@ -113,7 +113,15 @@ impl Inner {
         .or_else(|| previous.and_then(|record| record.name.clone())),
       turn_id,
     };
+    let turn_changed = previous.is_some_and(|previous| previous.turn_id != record.turn_id);
     snapshot.sessions.insert(id.to_owned(), record.clone());
+    if turn_changed
+      && snapshot
+        .dynamic_tools
+        .retire_calls(id, |active| Some(active) != record.turn_id.as_deref())
+    {
+      self.publish_app_tool_calls_changed(id);
+    }
     Ok(record)
   }
   pub(super) fn publish(&self, session_id: Option<String>, kind: RuntimeEventKind) {
@@ -411,13 +419,24 @@ impl Inner {
         ));
       }
       let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-      if let Some(record) = params["threadId"].as_str().and_then(|id| snapshot.sessions.get_mut(id)) {
-        if context.is_some_and(|epoch| record.generation <= epoch) && record.state.status == ExecutionState::Running {
-          record.turn_id = turns
+      if let Some(id) = params["threadId"].as_str() {
+        if let Some(record) = snapshot.sessions.get_mut(id).filter(|record| {
+          context.is_some_and(|epoch| record.generation <= epoch) && record.state.status == ExecutionState::Running
+        }) {
+          let turn = turns
             .iter()
             .find(|turn| turn.status == "inProgress")
             .map(|turn| turn.id.clone());
-          record.state.revision = record.turn_id.clone();
+          if record.turn_id != turn {
+            record.turn_id = turn.clone();
+            record.state.revision = turn.clone();
+            if snapshot
+              .dynamic_tools
+              .retire_calls(id, |active| Some(active) != turn.as_deref())
+            {
+              self.publish_app_tool_calls_changed(id);
+            }
+          }
         }
       }
     }
@@ -451,14 +470,20 @@ impl Inner {
         for key in &keys {
           snapshot.interactions.remove(key);
         }
-        if method != "turn/completed" {
-          snapshot.dynamic_tools.retire_thread(id);
+        let roster_changed = if method != "turn/completed" {
+          let changed = snapshot.dynamic_tools.retire_thread(id);
           snapshot.bound.remove(id);
           if snapshot.staged_threads.remove(id) {
             snapshot.unverified_policy_opens -= 1;
           }
-        } else if let Some(turn) = params["turn"]["id"].as_str() {
-          snapshot.dynamic_tools.retire_calls(id, |active| active == turn);
+          changed
+        } else {
+          params["turn"]["id"]
+            .as_str()
+            .is_some_and(|turn| snapshot.dynamic_tools.retire_calls(id, |active| active == turn))
+        };
+        if roster_changed {
+          self.publish_app_tool_calls_changed(id);
         }
         keys
       };
@@ -474,7 +499,9 @@ impl Inner {
         let key = mapping::interaction_id(&rpc_id);
         let removed = {
           let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-          snapshot.dynamic_tools.resolve_rpc(id, &rpc_id);
+          if snapshot.dynamic_tools.resolve_rpc(id, &rpc_id) {
+            self.publish_app_tool_calls_changed(id);
+          }
           if snapshot
             .interactions
             .get(&key)
@@ -496,12 +523,14 @@ impl Inner {
     }
     let state = {
       let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-      if method == "turn/started" {
+      let roster_changed = if method == "turn/started" {
         let turn = params["turn"]["id"].as_str();
-        snapshot.dynamic_tools.retire_calls(id, |active| Some(active) != turn);
+        snapshot.dynamic_tools.retire_calls(id, |active| Some(active) != turn)
       } else if method == "thread/status/changed" && mapping::status(&params["status"]) != ExecutionState::Running {
-        snapshot.dynamic_tools.retire_calls(id, |_| true);
-      }
+        snapshot.dynamic_tools.retire_calls(id, |_| true)
+      } else {
+        false
+      };
       snapshot.epoch = snapshot.epoch.saturating_add(1);
       let generation = snapshot.epoch;
       let Some(record) = snapshot.sessions.get_mut(id) else {
@@ -540,7 +569,11 @@ impl Inner {
       }
       record.generation = generation;
       record.state.revision = record.turn_id.clone();
-      record.state.clone()
+      let state = record.state.clone();
+      if roster_changed {
+        self.publish_app_tool_calls_changed(id);
+      }
+      state
     };
     self.publish(Some(id.to_owned()), RuntimeEventKind::State(state));
   }

@@ -1,10 +1,10 @@
 use super::{MODEL, has_current_prompt, launch, model_config, model_tools, only_runtime, profile_input, wait_idle};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf, time::Duration};
-use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
+use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
-  AppToolReceiptStatus, AppToolResult, Client, Error, ErrorKind, InputDeliveryStatus, Message, PendingAppToolCall,
-  Provider, Session, Uuid, codex::CodexDynamicTool,
+  AppToolReceiptStatus, AppToolResult, Client, Error, ErrorKind, Event, Events, InputDeliveryStatus, Message,
+  PendingAppToolCall, Provider, Session, Uuid, codex::CodexDynamicTool,
 };
 
 const PROFILE: &str = "Offline Codex app tool fixture";
@@ -12,6 +12,7 @@ const NAMESPACE: &str = "fixture";
 const LOOKUP: &str = "lookup";
 const DESCRIPTION: &str = "Look up a synthetic fixture note.";
 const PLAIN: &str = "Reply without calling an app tool.";
+const FINISHED: &str = "Offline Codex app tool fixture turn finished.";
 
 struct AppTurn {
   prompt: &'static str,
@@ -47,7 +48,12 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
   let notes = project_dir.join("notes.txt");
   let note_bytes = b"An untouched local fixture project file.\n";
   fs::write(&notes, note_bytes)?;
-  let model = ModelServer::start_with_request_override(Vec::new(), model_step).await?;
+  let cold_continuation = ModelGate::default();
+  let model = ModelServer::start_with_request_override(Vec::new(), {
+    let gate = cold_continuation.clone();
+    move |request| model_step(request, &gate)
+  })
+  .await?;
   fs::create_dir_all(&codex_home)?;
   let config_path = codex_home.join("config.toml");
   let config = model_config(&project_dir, &model, MODEL, "disabled");
@@ -73,7 +79,9 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
   assert!(plain_tools.iter().all(|tool| tool["name"] != NAMESPACE));
   wait_idle(&sibling).await?;
   let runtime = only_runtime(&client, profile_id, profiles.revision).await?;
-  assert_eq!(sibling.attach().await?.instance_id, runtime.instance_id);
+  let sibling_attachment = sibling.attach().await?;
+  assert_eq!(sibling_attachment.instance_id, runtime.instance_id);
+  let sibling_key = sibling_attachment.session_key;
 
   let draft = client
     .prepare_session_using(
@@ -90,9 +98,13 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
       description: DESCRIPTION.into(),
       input_schema: schema(),
     }])?;
+  let mut events = ready_events(&client).await?;
   let session = client.create_session(&draft).await?;
+  let announced_key = wait_for_launch_binding(&mut events, draft.request_id).await?;
   let observed = wait_for_app_turn(&session, &model, 2, &FIRST).await?;
   let key = session.session_key().await?;
+  assert_eq!(announced_key, key);
+  drop(events);
   let first_native_id = session
     .snapshot()
     .await?
@@ -112,11 +124,13 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
   };
   let saved = serde_json::to_vec(&observed)?;
   let client = Client::connect().await?.ok_or("Missing running fixture daemon")?;
+  let events = ready_events(&client).await?;
   let by_key = client.session_by_key(key.clone());
   let observed: PendingAppToolCall = serde_json::from_slice(&saved)?;
   let recovered = by_key.pending_app_tool_calls().await?;
   assert_eq!(recovered.len(), 1);
   assert_eq!(recovered[0].call(), observed.call());
+  drop(events);
   assert_eq!(
     by_key.app_tool_receipt(&observed, request_id, &result).await?,
     AppToolReceiptStatus::Unknown
@@ -195,9 +209,17 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
     Some(first_native_id.as_str())
   );
   assert_eq!(model.requests().len(), 3, "Cold attachment sent model input");
+  let sibling = client.session_by_key(sibling_key.clone());
+  assert_eq!(sibling.attach().await?.instance_id, attached.instance_id);
+  assert_eq!(model.requests().len(), 3, "Cold sibling attachment sent model input");
 
+  let mut events = ready_events(&client).await?;
   begin_app_turn(&session, &COLD).await?;
+  wait_for_tool_hint(&mut events, &key, &sibling_key, "cold call arrival").await?;
   let current = wait_for_app_turn(&session, &model, 4, &COLD).await?;
+  assert!(sibling.pending_app_tool_calls().await?.is_empty());
+  assert!(session.pending_interactions().await?.is_empty());
+  drop(events);
   assert_ne!(observed.call().turn_id, current.call().turn_id);
   assert!(matches!(
     session
@@ -210,19 +232,31 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
     success: true,
     text: "Cold synthetic result supplied by the fixture app.".into(),
   };
+  // Subscribe after the arrival so only a new event can witness removal.
+  let mut events = ready_events(&client).await?;
   assert_eq!(
     session
       .respond_to_app_tool_call(&current, Uuid::new_v4(), result.clone())
       .await?,
     AppToolReceiptStatus::Sent
   );
+  wait_for_tool_hint(&mut events, &key, &sibling_key, "cold call removal").await?;
   assert_model_result(&model, 5, &COLD, &result).await?;
+  assert!(session.pending_app_tool_calls().await?.is_empty());
+  assert_eq!(session.control_status().await?.is_running, Some(true));
+  drop(events);
+  cold_continuation.release();
   wait_idle(&session).await?;
 
+  let mut events = ready_events(&client).await?;
   begin_app_turn(&session, &INTERRUPT).await?;
+  wait_for_tool_hint(&mut events, &key, &sibling_key, "interruptible call arrival").await?;
   let interrupted = wait_for_app_turn(&session, &model, 6, &INTERRUPT).await?;
+  drop(events);
+  let mut events = ready_events(&client).await?;
   let cancel = session.cancel_turn(Uuid::new_v4()).await?;
   assert_eq!(cancel.status, InputDeliveryStatus::Accepted, "{}", cancel.message);
+  wait_for_tool_hint(&mut events, &key, &sibling_key, "interrupted call retirement").await?;
   tokio::time::timeout(Duration::from_secs(25), async {
     loop {
       if session.pending_app_tool_calls().await?.is_empty() && session.control_status().await?.is_running == Some(false)
@@ -234,6 +268,9 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
   })
   .await
   .map_err(|_| "Interrupted Codex app tool call remained pending")??;
+  drop(events);
+  assert!(sibling.pending_app_tool_calls().await?.is_empty());
+  assert!(session.pending_interactions().await?.is_empty());
   assert!(matches!(
     session
       .respond_to_app_tool_call(&interrupted, Uuid::new_v4(), result)
@@ -251,6 +288,74 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
   client.shutdown().await?;
   assert!(Client::connect().await?.is_none());
   Ok(())
+}
+
+async fn ready_events(client: &Client) -> TestResult<Events> {
+  let mut events = client.events().await?;
+  let ready = tokio::time::timeout(Duration::from_secs(20), events.next()).await??;
+  assert!(matches!(ready, Some(Event::Ready)));
+  Ok(events)
+}
+
+async fn wait_for_launch_binding(events: &mut Events, request_id: Uuid) -> TestResult<String> {
+  tokio::time::timeout(Duration::from_secs(30), async {
+    while let Some(event) = events.next().await? {
+      if let Event::ManagedSessionChanged(snapshot) = event
+        && snapshot.request_id == request_id
+        && let Some(key) = snapshot.session_key
+      {
+        return Ok(key);
+      }
+    }
+    Err("The SDK event stream ended before publishing the launch binding".into())
+  })
+  .await
+  .map_err(|_| "The SDK event stream did not publish the launch binding")?
+}
+
+async fn wait_for_tool_hint(events: &mut Events, key: &str, sibling_key: &str, stage: &str) -> TestResult {
+  tokio::time::timeout(Duration::from_secs(25), async {
+    while let Some(event) = events.next().await? {
+      if check_tool_hint(&event, key, sibling_key, stage)? {
+        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+      }
+    }
+    Err(format!("The SDK event stream ended before {stage}").into())
+  })
+  .await
+  .map_err(|_| format!("Missing exact app tool hint for {stage}"))??;
+
+  // Check the rest of this observation window for hints emitted after the
+  // exact hint and before the fixture moves on to the next transition.
+  match tokio::time::timeout(Duration::from_millis(250), async {
+    while let Some(event) = events.next().await? {
+      check_tool_hint(&event, key, sibling_key, stage)?;
+    }
+    Err(format!("The SDK event stream ended during {stage}").into())
+  })
+  .await
+  {
+    Ok(result) => result,
+    Err(_) => Ok(()),
+  }
+}
+
+fn check_tool_hint(event: &Event, key: &str, sibling_key: &str, stage: &str) -> TestResult<bool> {
+  match event {
+    Event::AppToolCallsChanged {
+      session_key: Some(event_key),
+    } => {
+      assert_eq!(event_key, key, "Unexpected app tool event scope during {stage}");
+      assert_eq!(event.session_key(), Some(key));
+      Ok(true)
+    }
+    Event::InteractionsChanged {
+      session_key: Some(event_key),
+    } if event_key == key || event_key == sibling_key => {
+      Err(format!("App tool transition {stage} emitted a human interaction hint").into())
+    }
+    _ => Ok(false),
+  }
 }
 
 async fn begin_app_turn(session: &Session, turn: &AppTurn) -> TestResult {
@@ -328,7 +433,7 @@ async fn assert_model_result(model: &ModelServer, count: usize, turn: &AppTurn, 
   Ok(())
 }
 
-fn model_step(request: &Value) -> Option<ModelStep> {
+fn model_step(request: &Value, cold_continuation: &ModelGate) -> Option<ModelStep> {
   for turn in [&FIRST, &COLD, &INTERRUPT] {
     if has_current_prompt(request, turn.prompt)
       && !request["input"].as_array().is_some_and(|items| {
@@ -345,7 +450,14 @@ fn model_step(request: &Value) -> Option<ModelStep> {
       });
     }
   }
-  Some(ModelStep::text("Offline Codex app tool fixture turn finished."))
+  if has_current_prompt(request, COLD.prompt) {
+    return Some(ModelStep::Text {
+      text: FINISHED.into(),
+      delay: Duration::ZERO,
+      gate: Some(cold_continuation.clone()),
+    });
+  }
+  Some(ModelStep::text(FINISHED))
 }
 
 impl AppTurn {

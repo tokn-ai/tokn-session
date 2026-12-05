@@ -499,6 +499,12 @@ impl Transport {
       .await
   }
 
+  #[cfg(test)]
+  pub(super) async fn hold_writer(&self) -> impl FnOnce() + '_ {
+    let writer = self.writer.lock().await;
+    move || drop(writer)
+  }
+
   pub(super) async fn respond_error(&self, id: &RpcId, code: i64, message: &str) -> Result<(), InteractionError> {
     self
       .write_value(json!({"id":id,"error":{"code":code,"message":message}}), true)

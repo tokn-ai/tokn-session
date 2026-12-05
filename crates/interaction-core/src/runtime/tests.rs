@@ -680,6 +680,58 @@ async fn created_sessions_share_a_runtime_and_adoption_never_resumes_or_stops_it
 }
 
 #[tokio::test]
+async fn app_tool_hints_only_resolve_to_the_exact_current_managed_codex_binding() {
+  let (mut runtime, _) = fixture();
+  Arc::get_mut(&mut runtime.0).unwrap().host.profile.ownership = Ownership::Managed;
+  let mut target = None;
+  for (native_id, key) in [("first-thread", "first-key"), ("sibling-thread", "sibling-key")] {
+    let created = runtime
+      .create_native(
+        Provider::Codex,
+        std::env::temp_dir(),
+        None,
+        Some(native_id.into()),
+        None,
+      )
+      .await
+      .unwrap();
+    runtime.adopt_created(&created, key.into()).await.unwrap();
+    if target.is_none() {
+      target = Some(created.target);
+    }
+  }
+  let target = target.unwrap();
+  let event = RuntimeEvent {
+    runtime_id: target.runtime_id.clone(),
+    instance_id: target.instance_id,
+    session_id: target.session_id,
+    sequence: 1,
+    kind: RuntimeEventKind::AppToolCallsChanged,
+  };
+  assert_eq!(runtime.app_tool_notification_keys(&event), ["first-key"]);
+  for stale in [
+    RuntimeEvent {
+      session_id: None,
+      ..event.clone()
+    },
+    RuntimeEvent {
+      session_id: Some("unbound-thread".into()),
+      ..event.clone()
+    },
+    RuntimeEvent {
+      instance_id: "retired-instance".into(),
+      ..event.clone()
+    },
+  ] {
+    assert!(runtime.app_tool_notification_keys(&stale).is_empty());
+  }
+  runtime.release_binding("first-key").await.unwrap();
+  assert!(runtime.app_tool_notification_keys(&event).is_empty());
+  assert!(runtime.binding("sibling-key").is_some());
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_input_guard_blocks_first_input_followups_and_cold_binding() {
   let (mut runtime, shared) = fixture();
   Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;

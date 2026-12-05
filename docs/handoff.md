@@ -386,6 +386,10 @@ SDK protocol 29 declares namespaced app-owned tools for a new managed Codex
 thread and exposes exact pending calls and typed text results through the
 private daemon. Trusted thread declarations survive cold attach. Pending
 calls and native-write receipts remain scoped to one live runtime instance.
+SDK protocol 30 adds private app-tool roster change hints for the exact
+managed Codex session. A hint contains only the session key, or null after
+event loss. Read the authoritative roster at first key publication and after
+reconnecting. Runtime changes can invalidate the current attachment.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

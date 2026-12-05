@@ -518,9 +518,15 @@ pub struct RuntimeEvent {
 pub enum RuntimeEventKind {
   State(SessionState),
   InteractionRequested(PendingInteraction),
-  InteractionResolved { interaction_id: String },
+  InteractionResolved {
+    interaction_id: String,
+  },
+  /// Re-read the app-owned callback roster for the explicit native session ID.
+  AppToolCallsChanged,
   Native(Value),
-  Disconnected { reason: String },
+  Disconnected {
+    reason: String,
+  },
 }
 
 /// Native admission remains authoritative. A host lock alone cannot fence

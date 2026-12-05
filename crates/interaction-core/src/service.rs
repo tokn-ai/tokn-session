@@ -142,6 +142,7 @@ struct Inner {
   runtimes: Mutex<HashMap<String, Arc<RuntimeEntry>>>,
   admission: Mutex<Admission>,
   events: broadcast::Sender<RuntimeEvent>,
+  app_tool_invalidations: watch::Sender<()>,
   shutdown: Mutex<Option<ShutdownCompletion>>,
 }
 
@@ -161,6 +162,7 @@ impl Default for InteractionService {
         native_queues: HashSet::new(),
       }),
       events: broadcast::channel(256).0,
+      app_tool_invalidations: watch::channel(()).0,
       shutdown: Mutex::new(None),
     }))
   }
@@ -199,6 +201,8 @@ impl InteractionService {
     }
     let weak_entry = Arc::downgrade(&entry);
     let output = self.0.events.clone();
+    let app_tool_invalidations = self.0.app_tool_invalidations.clone();
+    let managed_codex = is_managed_codex(&descriptor);
     let pump = handle.spawn(async move {
       loop {
         match events.recv().await {
@@ -206,7 +210,11 @@ impl InteractionService {
             let Some(entry) = weak_entry.upgrade() else {
               break;
             };
-            if apply_event(&entry, &event) {
+            let effect = apply_event(&entry, &event);
+            if managed_codex && effect.interrupted {
+              app_tool_invalidations.send_replace(());
+            }
+            if effect.forward {
               let _ = output.send(event);
             }
           }
@@ -219,12 +227,20 @@ impl InteractionService {
               .lock()
               .unwrap_or_else(|error| error.into_inner())
               .invalidate();
+            if managed_codex {
+              app_tool_invalidations.send_replace(());
+            }
           }
           Err(broadcast::error::RecvError::Closed) => {
             if let Some(entry) = weak_entry.upgrade() {
-              let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-              cache.invalidate();
-              cache.connected = false;
+              let was_connected = {
+                let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+                cache.invalidate();
+                std::mem::replace(&mut cache.connected, false)
+              };
+              if managed_codex && was_connected {
+                app_tool_invalidations.send_replace(());
+              }
             }
             break;
           }
@@ -237,6 +253,11 @@ impl InteractionService {
 
   pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.0.events.subscribe()
+  }
+
+  /// Coalesced resets for lost managed Codex app-tool hints. These have no adapter sequence number.
+  pub(crate) fn subscribe_app_tool_invalidations(&self) -> watch::Receiver<()> {
+    self.0.app_tool_invalidations.subscribe()
   }
 
   pub fn snapshots(&self) -> Vec<RuntimeSnapshot> {
@@ -811,40 +832,63 @@ fn snapshot(entry: &Arc<RuntimeEntry>) -> RuntimeSnapshot {
   }
 }
 
-fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> bool {
+fn is_managed_codex(descriptor: &RuntimeDescriptor) -> bool {
+  descriptor.provider == Provider::Codex && descriptor.ownership == Ownership::Managed
+}
+
+#[derive(Default)]
+struct EventEffect {
+  forward: bool,
+  interrupted: bool,
+}
+
+fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> EventEffect {
   if event.runtime_id != entry.descriptor.runtime_id || event.instance_id != entry.descriptor.instance_id {
-    return false;
+    return EventEffect::default();
   }
   match &event.kind {
-    RuntimeEventKind::State(state) if state.session_id != event.session_id => return false,
+    RuntimeEventKind::State(state) if state.session_id != event.session_id => return EventEffect::default(),
     RuntimeEventKind::InteractionRequested(item)
       if item.session_id != event.session_id || validate_id(&item.interaction_id).is_err() =>
     {
-      return false;
+      return EventEffect::default();
+    }
+    RuntimeEventKind::AppToolCallsChanged
+      if !is_managed_codex(&entry.descriptor)
+        || !event.session_id.as_deref().is_some_and(|id| validate_id(id).is_ok()) =>
+    {
+      return EventEffect::default();
     }
     _ => {}
   }
   let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
   if cache.last_sequence.is_some_and(|last| event.sequence <= last) {
-    return false;
+    return EventEffect::default();
   }
-  if cache
+  let gap = cache
     .last_sequence
-    .is_some_and(|last| event.sequence > last.saturating_add(1))
-  {
+    .is_some_and(|last| event.sequence > last.saturating_add(1));
+  if gap {
     cache.invalidate();
   }
+  let interrupted = gap || matches!(event.kind, RuntimeEventKind::Disconnected { .. });
   if matches!(
     event.kind,
     RuntimeEventKind::InteractionRequested(_) | RuntimeEventKind::InteractionResolved { .. }
   ) {
     cache.interactions_changed();
-  } else if !matches!(event.kind, RuntimeEventKind::Native(_)) {
+  } else if !matches!(
+    event.kind,
+    RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged
+  ) {
     cache.generation = cache.generation.wrapping_add(1);
   }
   cache.last_sequence = Some(event.sequence);
   if cache.reattach_required {
-    return false;
+    return EventEffect {
+      forward: false,
+      interrupted,
+    };
   }
   match &event.kind {
     RuntimeEventKind::State(state) => {
@@ -871,9 +915,12 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> bool {
       cache.invalidate();
       cache.connected = false;
     }
-    RuntimeEventKind::Native(_) => {}
+    RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged => {}
   }
-  true
+  EventEffect {
+    forward: true,
+    interrupted,
+  }
 }
 
 fn pending_key(item: &PendingInteraction) -> InteractionKey {

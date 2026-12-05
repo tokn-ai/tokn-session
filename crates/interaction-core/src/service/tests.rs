@@ -808,20 +808,106 @@ fn event_gaps_invalidate_pending_proof_and_wrong_instances_never_update_cache() 
     sequence: 1,
     kind: RuntimeEventKind::InteractionRequested(question("q")),
   };
-  assert!(apply_event(&entry, &event));
+  assert!(apply_event(&entry, &event).forward);
   assert_eq!(entry.cache.lock().unwrap().pending.len(), 1);
   let mut wrong = event.clone();
   wrong.instance_id = "other".into();
   wrong.sequence = 2;
-  assert!(!apply_event(&entry, &wrong));
+  assert!(!apply_event(&entry, &wrong).forward);
   assert_eq!(entry.cache.lock().unwrap().pending.len(), 1);
   let mut gap = event;
   gap.sequence = 3;
   gap.kind = RuntimeEventKind::Native(serde_json::json!({"unknown":true}));
-  assert!(apply_event(&entry, &gap));
+  let effect = apply_event(&entry, &gap);
+  assert!(effect.forward && effect.interrupted);
   let cache = entry.cache.lock().unwrap();
   assert!(cache.pending.is_empty());
   assert!(cache.recovery_required);
+}
+
+#[test]
+fn app_tool_hints_require_a_managed_codex_instance_and_leave_human_query_proofs_unchanged() {
+  let mut descriptor = FakeAdapter::new().descriptor();
+  for (provider, ownership) in [
+    (Provider::Codex, Ownership::Managed),
+    (Provider::Codex, Ownership::Attached),
+    (Provider::Pi, Ownership::Managed),
+  ] {
+    descriptor.provider = provider;
+    descriptor.ownership = ownership;
+    let entry = RuntimeEntry {
+      descriptor: descriptor.clone(),
+      closing: AtomicBool::new(false),
+      adapter: FakeAdapter::new(),
+      cache: Mutex::new(Cache::default()),
+      pump: Mutex::new(None),
+    };
+    let mut event = RuntimeEvent {
+      runtime_id: descriptor.runtime_id.clone(),
+      instance_id: "retired-instance".into(),
+      session_id: Some("root".into()),
+      sequence: 1,
+      kind: RuntimeEventKind::AppToolCallsChanged,
+    };
+    assert!(!apply_event(&entry, &event).forward);
+    event.instance_id.clone_from(&descriptor.instance_id);
+    event.session_id = None;
+    assert!(!apply_event(&entry, &event).forward);
+    event.session_id = Some(" invalid ".into());
+    assert!(!apply_event(&entry, &event).forward);
+    event.session_id = Some("root".into());
+    let effect = apply_event(&entry, &event);
+    let supported = provider == Provider::Codex && ownership == Ownership::Managed;
+    assert_eq!(effect.forward, supported);
+    assert!(!effect.interrupted);
+    assert!(!apply_event(&entry, &event).forward);
+    let cache = entry.cache.lock().unwrap();
+    assert_eq!(cache.last_sequence, supported.then_some(1));
+    assert_eq!(cache.generation, 0);
+    assert_eq!(cache.interaction_generation, 0);
+    assert!(cache.pending.is_empty());
+  }
+}
+
+#[tokio::test]
+async fn lag_on_the_managed_codex_adapter_stream_invalidates_app_tool_hints() {
+  let service = InteractionService::default();
+  let mut adapter = FakeAdapter::new();
+  let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+  descriptor.provider = Provider::Codex;
+  descriptor.ownership = Ownership::Managed;
+  service.register(adapter.clone()).unwrap();
+  let mut invalidations = service.subscribe_app_tool_invalidations();
+  let mut events = service.subscribe();
+  // All sends precede the first yield on this current-thread runtime. The
+  // adapter's eight-slot channel will drop the first, app-tool event.
+  for sequence in 1..=16 {
+    let kind = if sequence == 1 {
+      RuntimeEventKind::AppToolCallsChanged
+    } else {
+      RuntimeEventKind::Native(serde_json::Value::Null)
+    };
+    adapter
+      .events
+      .send(RuntimeEvent {
+        runtime_id: "test".into(),
+        instance_id: "instance".into(),
+        session_id: Some("root".into()),
+        sequence,
+        kind,
+      })
+      .unwrap();
+  }
+  tokio::time::timeout(std::time::Duration::from_secs(1), invalidations.changed())
+    .await
+    .unwrap()
+    .unwrap();
+  let first_remaining = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(first_remaining.sequence, 9);
+  assert!(matches!(first_remaining.kind, RuntimeEventKind::Native(_)));
 }
 
 #[tokio::test]
@@ -978,7 +1064,7 @@ fn reply_and_event_session_binding_are_checked_before_authorizing_responses() {
     sequence: 1,
     kind: RuntimeEventKind::InteractionRequested(wrong),
   };
-  assert!(!apply_event(&entry, &event));
+  assert!(!apply_event(&entry, &event).forward);
   assert!(entry.cache.lock().unwrap().pending.is_empty());
 }
 
