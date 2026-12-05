@@ -68,7 +68,7 @@ use crate::board::{MAX_BRIEF_BYTES, Task, validate_slug, validate_text};
 
 // Leave room for the bounded task timeline alongside existing project data.
 const MAX_PROJECT_BYTES: u64 = 5 * 1024 * 1024;
-const STATE_VERSION: u32 = 15;
+const STATE_VERSION: u32 = 16;
 const MAX_MEMBERS: usize = 64;
 const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
@@ -316,6 +316,8 @@ struct ProjectSnapshot {
   tasks: Vec<Task>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   integration_completions: Vec<IntegrationCompletion>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pending_integrations: Vec<IntegrationPin>,
   jobs: Vec<SharedJob>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   prepared_worktrees: Vec<PreparedWorktree>,
@@ -670,6 +672,18 @@ impl State {
 
   fn snapshot(self, peer_pending: PeerPending) -> ProjectSnapshot {
     let board_revision = self.board_revision();
+    let pending_integrations = self
+      .reviews
+      .iter()
+      .filter(|(job, _)| {
+        self
+          .jobs
+          .get(*job)
+          .and_then(|record| self.tasks.get(&record.admission.job.task))
+          .is_some_and(|task| task.completion.is_none())
+      })
+      .flat_map(|(&job, review)| review.pending_integrations(job))
+      .collect();
     let mut blockers: Vec<_> = self.blockers.into_values().collect();
     blockers.sort_unstable_by_key(|blocker| (blocker.reported_at, blocker.id));
     ProjectSnapshot {
@@ -689,6 +703,7 @@ impl State {
         .collect(),
       tasks: self.tasks.into_values().collect(),
       integration_completions: self.integration_completions.into_values().collect(),
+      pending_integrations,
       jobs: self.jobs.into_values().map(|job| job.admission.job).collect(),
       prepared_worktrees: self
         .prepared_worktrees

@@ -426,7 +426,8 @@ another send. A delivery already claimed can still settle, and teammates can
 still handle requests manually.
 
 Open `project attention` for agent input requests, worker interruptions,
-missing worktrees, open reviews, failed checks, and incoming peer requests.
+missing worktrees, open reviews, failed checks, merges awaiting assignee
+verification, and incoming peer requests.
 Use `project attention --watch` to follow the queue or `--watch --after` with
 the last activity revision to resume it. Read an agent's private request on
 the worker client with `project job JOB_ID --local`.
@@ -956,9 +957,14 @@ a reported merge before it can confirm the result. For a queued PR, rerun the
 command when GitHub shows the merge. A merge performed outside this client
 can be verified against the same head and parent.
 
-Once the shared review shows the merge, the current task assignee can close
-the task with its exact integration. Use the job, retained epoch, base, and
-head from `project review-history` and the board revision from `project task`.
+Once the shared review shows the merge, the current task assignee sees
+**Merged PR needs verification** in project and task attention. Each suggested
+command pins the linked job, a retained open review of the merged head, the
+reported merge commit, and the current board revision. If the same head was
+reviewed against multiple bases, select the intended review epoch. When attention
+has only the reported merge, it links to `project review-history` so you can
+inspect the retained pairs. The upgraded project host supplies the retained
+pins to compatible clients.
 
 ```sh
 tokn-swarm project complete-integrated examples --job "$job_id" --epoch "$review_epoch" \
