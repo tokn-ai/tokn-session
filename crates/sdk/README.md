@@ -525,23 +525,30 @@ ordered definitions at the returned revision without starting Codex.
 ### Live child inspection
 
 Use `session.subagents()` and `observed.active()` to inspect running children
-of an already bound Codex, OpenCode, or Grok session. Codex app-server 0.163.0-alpha.11
-or later supplies each loaded child's native ID and role. This includes
+of an already bound Codex, OpenCode, Grok, or managed ZCode session. Codex
+app-server 0.163.0-alpha.11 or later supplies each loaded child's native ID and role. This includes
 ephemeral children. The `codex` field also reports its nickname, ephemeral
 state, and native waiting flags. OpenCode Current V2 reads executing sessions
 from the current process and checks each child's native parent and location.
+Managed ZCode 0.18.0 observes the live parent and the child's exact execution,
+including a child resumed by the parent. The roster read leaves native sessions
+in their current state.
 Question and permission replies remain scoped to their exact session binding.
-An oversized or interrupted native scan
-returns an error, and a later read can observe a fresh roster.
+An oversized or interrupted native scan returns an error, and a later read
+can observe a fresh roster.
 
 When `observed.can_cancel()` is true, pass that observation and the selected
-child ID to `session.cancel_subagent()`. Grok's native cancellation verifies
+entry's `id` to `session.cancel_subagent()`. Grok's native cancellation verifies
 the runtime instance, parent, and child before applying the request.
 OpenCode interrupts the execution current in that child session when the native
 request arrives. It acknowledges dispatch before cleanup, and independent
-background jobs can keep running. Refresh the roster to observe the result.
+background jobs can keep running. ZCode stops the execution captured in the
+observation. A ZCode child may appear before its execution is available to the
+SDK. Refresh that roster before preparing its cancellation. If the child resumes
+with a new execution, prepare a cancellation from the fresh observation with a
+fresh request UUID.
 
-For recovery, create `observed.cancellation(child_id, request_id)` and retain
+For recovery, create `observed.cancellation(&child.id, request_id)` and retain
 that handle privately before calling `session.submit_subagent_cancellation`.
 After reconnecting to the same daemon, reopen the parent using the handle's
 `parent_session_key()` and call `session.subagent_cancellation_receipt(&handle)`.

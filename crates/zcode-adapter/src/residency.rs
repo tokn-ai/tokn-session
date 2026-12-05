@@ -6,8 +6,8 @@ use tokn_zcode_protocol::rpc::SessionLifecycleState;
 const GENERATION_READ_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) enum Subscription {
-  Pending,
-  Bound(Option<NonZeroU64>),
+  Pending(subagents::PendingObservations),
+  Bound(Option<NonZeroU64>, Option<subagents::SharedObservations>),
 }
 
 pub(super) enum BindGeneration {
@@ -53,12 +53,12 @@ impl ZCodeAdapter {
 impl Inner {
   pub(super) fn bound_generation(&self, id: &str) -> Option<Option<NonZeroU64>> {
     match self.sessions.lock().unwrap().get(id) {
-      Some(Subscription::Bound(generation)) => Some(*generation),
+      Some(Subscription::Bound(generation, _)) => Some(*generation),
       _ => None,
     }
   }
 
-  fn recovery_generation(&self, target: &SessionTarget) -> Result<NonZeroU64, InteractionError> {
+  pub(super) fn recovery_generation(&self, target: &SessionTarget) -> Result<NonZeroU64, InteractionError> {
     let id = self.check_target(target)?;
     self.require_confirmed_residency(id)?;
     let generation = self.bound_generation(id).flatten().ok_or_else(|| {
@@ -113,7 +113,7 @@ impl Inner {
       let Entry::Vacant(entry) = sessions.entry(id.to_owned()) else {
         return Err(stale_subscription());
       };
-      entry.insert(Subscription::Pending);
+      entry.insert(Subscription::Pending(subagents::PendingObservations::default()));
     }
     let mut pending = PendingSubscription {
       inner: self,
@@ -146,10 +146,17 @@ impl Inner {
       return Err(InteractionError::unavailable("ZCode app-server is disconnected"));
     }
     let subscription = sessions.get_mut(id).ok_or_else(stale_subscription)?;
-    if !matches!(subscription, Subscription::Pending) {
+    let Subscription::Pending(observations) = subscription else {
       return Err(stale_subscription());
-    }
-    *subscription = Subscription::Bound(generation);
+    };
+    let observations = if generation.is_some()
+      && let Some(sequence) = result["eventSeq"].as_u64()
+    {
+      Some(std::mem::take(observations).confirm(sequence))
+    } else {
+      None
+    };
+    *subscription = Subscription::Bound(generation, observations);
     pending.committed = true;
     Ok(self.created_session(id))
   }

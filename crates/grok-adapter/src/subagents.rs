@@ -15,6 +15,7 @@ impl Inner {
           kind: child.subagent_type.chars().take(128).collect(),
           description: child.description.chars().take(512).collect(),
           codex: None,
+          execution_id: None,
         })
         .collect(),
     )

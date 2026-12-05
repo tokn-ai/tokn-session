@@ -645,6 +645,7 @@ impl InteractionAdapter for GrokAdapter {
         Command::CancelSubagent {
           subagent_id,
           child_session_id,
+          execution_id: None,
         } => {
           self
             .inner
@@ -652,6 +653,7 @@ impl InteractionAdapter for GrokAdapter {
             .await?;
           Ok(Reply::Acknowledged)
         }
+        Command::CancelSubagent { .. } => Err(InteractionError::invalid("Grok does not accept a child execution ID")),
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),
         )),

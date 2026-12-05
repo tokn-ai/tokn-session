@@ -5,6 +5,7 @@ mod interactions;
 mod mcp_apply;
 mod mcp_replace;
 mod residency;
+mod subagents;
 mod tool_visibility;
 mod transport;
 mod turns;
@@ -543,7 +544,7 @@ impl Inner {
       .lock()
       .unwrap()
       .iter()
-      .find_map(|(id, subscription)| matches!(subscription, Subscription::Bound(_)).then(|| id.clone()))
+      .find_map(|(id, subscription)| matches!(subscription, Subscription::Bound(..)).then(|| id.clone()))
       .ok_or_else(|| {
         InteractionError::unsupported("Connect a ZCode session first to read this runtime's model catalog")
       })?;
@@ -608,6 +609,7 @@ impl Inner {
 
   fn disconnect(&self, reason: &str) {
     self.transport.terminate();
+    self.sessions.lock().unwrap().clear();
     self.active_prompts.lock().unwrap().clear();
     self.state_observations.lock().unwrap().clear();
     self.model_catalog.lock().unwrap().take();
@@ -683,6 +685,7 @@ impl Inner {
     {
       if method == "session/event" {
         self.native_interaction_event(id, params);
+        self.observe_subagent_event(id, params);
         if let Some(progress) = turns::native_turn_progress(params) {
           self.publish(Some(id.into()), progress);
         }
@@ -821,6 +824,12 @@ impl InteractionAdapter for ZCodeAdapter {
       descriptor.capabilities = descriptor.capabilities.with(Operation::EditLastMessage);
     }
     let version_verified = self.inner.verified_cli_is_live();
+    if version_verified {
+      descriptor.capabilities = descriptor
+        .capabilities
+        .with(Operation::ListSubagents)
+        .with(Operation::CancelSubagent);
+    }
     descriptor.capabilities.per_input_tool_visibility = version_verified;
     descriptor.capabilities.session_mcp_apply = version_verified;
     descriptor
@@ -847,7 +856,12 @@ impl InteractionAdapter for ZCodeAdapter {
       let id = self.inner.check_target(&request.target)?;
       let mutation_gate = matches!(
         &request.command,
-        Command::Message { .. } | Command::EditLastMessage { .. } | Command::CancelTurn | Command::Respond { .. }
+        Command::Message { .. }
+          | Command::EditLastMessage { .. }
+          | Command::CancelTurn
+          | Command::Respond { .. }
+          | Command::ListSubagents
+          | Command::CancelSubagent { .. }
       )
       .then(|| self.inner.session_mutation_gate(id));
       let _mutation = mutation_gate
@@ -901,9 +915,23 @@ impl InteractionAdapter for ZCodeAdapter {
         Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
           "This adapter does not expose native child interactions",
         )),
-        Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
-          "This adapter does not expose live subagent management",
-        )),
+        Command::ListSubagents => self.inner.list_subagents(&request.target).await.map(Reply::Subagents),
+        Command::CancelSubagent {
+          subagent_id,
+          child_session_id,
+          execution_id,
+        } => {
+          self
+            .inner
+            .stop_subagent(
+              &request.target,
+              &request.request_id,
+              &subagent_id,
+              &child_session_id,
+              execution_id.as_deref(),
+            )
+            .await
+        }
         Command::CancelTurn => self.inner.stop_turn(id, &request.request_id).await,
         Command::PendingInteractions => self.inner.pending_interactions(id).await,
         Command::Respond {
@@ -1090,7 +1118,7 @@ mod tests {
       .sessions
       .lock()
       .unwrap()
-      .insert("sess_fixture".into(), Subscription::Bound(None));
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let target = adapter.inner.target("sess_fixture");
     let edit = |request_id: &str, expected_message_id: &str| InteractionRequest {
       request_id: request_id.into(),
@@ -1140,7 +1168,7 @@ mod tests {
         .sessions
         .lock()
         .unwrap()
-        .insert("sess_fixture".into(), Subscription::Bound(None));
+        .insert("sess_fixture".into(), Subscription::Bound(None, None));
       let failure = adapter
         .execute(InteractionRequest {
           request_id: "must-not-edit".into(),
@@ -1203,7 +1231,7 @@ mod tests {
       .sessions
       .lock()
       .unwrap()
-      .insert("sess_fixture".into(), Subscription::Bound(None));
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let mut events = adapter.subscribe();
     adapter
       .inner
@@ -1279,7 +1307,7 @@ mod tests {
       .sessions
       .lock()
       .unwrap()
-      .insert("sess_fixture".into(), Subscription::Bound(None));
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let mut events = adapter.subscribe();
     adapter
       .inner
@@ -1336,7 +1364,7 @@ mod tests {
       .sessions
       .lock()
       .unwrap()
-      .insert("sess_fixture".into(), Subscription::Bound(None));
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let snapshot: Snapshot = wire::decode(
       json!({
         "protocol": {"name":"ZCode Protocol","version":1},

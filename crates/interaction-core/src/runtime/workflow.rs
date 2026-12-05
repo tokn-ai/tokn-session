@@ -293,11 +293,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     request_id: &str,
     subagent_id: &str,
     child_session_id: &str,
+    execution_id: Option<&str>,
   ) -> Result<MutationReceiptStatus, InteractionError> {
     self
       .0
       .interactions
-      .subagent_cancellation_receipt(target, request_id, subagent_id, child_session_id)
+      .subagent_cancellation_receipt(target, request_id, subagent_id, child_session_id, execution_id)
   }
 
   pub(super) async fn verify_guarded_input(

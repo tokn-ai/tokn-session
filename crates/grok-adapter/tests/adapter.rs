@@ -584,6 +584,7 @@ async fn cancels_only_the_current_child_from_the_exact_parent_roster() {
       kind: "explore".into(),
       description: "Read the fixture".into(),
       codex: None,
+      execution_id: None,
     }]
   );
   let cancel = |child_session_id: &str| {
@@ -592,6 +593,7 @@ async fn cancels_only_the_current_child_from_the_exact_parent_roster() {
       Command::CancelSubagent {
         subagent_id: children[0].id.clone(),
         child_session_id: child_session_id.into(),
+        execution_id: None,
       },
     )
   };
@@ -633,6 +635,7 @@ async fn refuses_to_cancel_a_child_reported_under_a_different_parent() {
     Command::CancelSubagent {
       subagent_id: "fixture-agent".into(),
       child_session_id: "fixture-child".into(),
+      execution_id: None,
     },
   );
   assert_eq!(adapter.execute(cancel).await.unwrap_err().kind, ErrorKind::Unavailable);

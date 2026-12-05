@@ -15,6 +15,7 @@ pub struct Subagents {
   runtime_id: String,
   instance_id: String,
   can_cancel: bool,
+  requires_execution_id: bool,
 }
 
 impl Subagents {
@@ -22,12 +23,14 @@ impl Subagents {
     &self.children
   }
 
-  /// Whether the observed runtime supports cancelling the selected child session.
+  /// Whether the observed runtime offers subagent cancellation.
+  /// Preparing a cancellation still checks the selected child's observation.
   pub fn can_cancel(&self) -> bool {
     self.can_cancel
   }
 
   /// Prepare a cancellation and its receipt identity from this observation.
+  /// On ZCode the handle retains the exact observed child execution.
   pub fn cancellation(&self, subagent_id: &str, request_id: Uuid) -> Result<SubagentCancellation, Error> {
     if !self.can_cancel {
       return Err(InteractionError::unsupported("This runtime does not support cancelling a child session").into());
@@ -40,6 +43,11 @@ impl Subagents {
       .iter()
       .find(|child| child.id == subagent_id)
       .ok_or_else(|| Error::InvalidRequest("The requested subagent is absent from the observed list".into()))?;
+    if self.requires_execution_id && child.execution_id.is_none() {
+      return Err(
+        InteractionError::unavailable("Refresh the roster to observe this child's execution before cancelling").into(),
+      );
+    }
     Ok(SubagentCancellation {
       request: CancelSessionSubagentRequest {
         session_key: self.session_key.clone(),
@@ -48,6 +56,7 @@ impl Subagents {
         request_id,
         subagent_id: child.id.clone(),
         child_session_id: child.session_id.clone(),
+        execution_id: child.execution_id.clone(),
       },
     })
   }
@@ -95,10 +104,12 @@ impl Session {
       runtime_id: observed.runtime_id,
       instance_id: observed.instance_id,
       can_cancel: observed.can_cancel,
+      requires_execution_id: observed.requires_execution_id,
     })
   }
 
   /// Request cancellation of one child on this exact parent and runtime.
+  /// ZCode requires the execution observed in this roster.
   /// OpenCode acknowledges dispatch to the child's current execution.
   pub async fn cancel_subagent(&self, observed: &Subagents, subagent_id: &str, request_id: Uuid) -> Result<(), Error> {
     self
@@ -138,5 +149,80 @@ impl Session {
       ));
     }
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  fn roster(requires_execution_id: bool, execution_id: Option<&str>) -> Subagents {
+    Subagents {
+      children: vec![Subagent {
+        id: "native-task".into(),
+        session_id: "native-child".into(),
+        kind: "worker".into(),
+        description: "A child".into(),
+        codex: None,
+        execution_id: execution_id.map(str::to_owned),
+      }],
+      session_key: "parent-key".into(),
+      runtime_id: "native-runtime".into(),
+      instance_id: "runtime-instance".into(),
+      can_cancel: true,
+      requires_execution_id,
+    }
+  }
+
+  fn legacy_request(request_id: Uuid) -> serde_json::Value {
+    json!({
+      "session_key": "parent-key",
+      "runtime_id": "native-runtime",
+      "instance_id": "runtime-instance",
+      "request_id": request_id,
+      "subagent_id": "native-task",
+      "child_session_id": "native-child",
+    })
+  }
+
+  #[test]
+  fn cancellation_handle_keeps_the_observed_execution_after_child_resumes() {
+    let request_id = Uuid::from_u128(1);
+    let original = roster(true, Some("first-execution"))
+      .cancellation("native-task", request_id)
+      .unwrap();
+    let saved = serde_json::to_value(original).unwrap();
+    let resumed = roster(true, Some("resumed-execution"))
+      .cancellation("native-task", request_id)
+      .unwrap();
+    let restored: SubagentCancellation = serde_json::from_value(saved.clone()).unwrap();
+
+    let mut expected = legacy_request(request_id);
+    expected["execution_id"] = json!("first-execution");
+    assert_eq!(saved, expected);
+    assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+    expected["execution_id"] = json!("resumed-execution");
+    assert_eq!(serde_json::to_value(resumed).unwrap(), expected);
+  }
+
+  #[test]
+  fn legacy_cancellations_keep_the_original_wire_shape() {
+    let request_id = Uuid::from_u128(1);
+    let legacy = legacy_request(request_id);
+    let restored: SubagentCancellation = serde_json::from_value(legacy.clone()).unwrap();
+    let fresh = roster(false, None).cancellation("native-task", request_id).unwrap();
+
+    assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
+    assert_eq!(serde_json::to_value(fresh).unwrap(), legacy);
+  }
+
+  #[test]
+  fn child_is_visible_when_the_required_execution_has_not_been_observed() {
+    let observed = roster(true, None);
+    assert!(observed.can_cancel());
+    assert_eq!(observed.active()[0].id, "native-task");
+    let error = observed.cancellation("native-task", Uuid::from_u128(1)).unwrap_err();
+    assert!(matches!(error, Error::Interaction(error) if error.kind == crate::ErrorKind::Unavailable));
   }
 }

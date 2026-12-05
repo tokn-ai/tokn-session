@@ -49,6 +49,111 @@ pub struct SessionDirectory {
   pub sessions: Vec<NativeSession>,
 }
 
+/// Visible direct children from the passive legacy `session/subagents` read.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSubagents {
+  pub child_session_ids: Vec<String>,
+  pub running: Vec<RunningSubagent>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningSubagent {
+  pub child_session_id: String,
+  pub agent_id: Option<String>,
+  pub tool_call_id: Option<String>,
+  pub subagent_type: String,
+  pub title: String,
+  pub status: RunningSubagentStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunningSubagentStatus {
+  Running,
+  Waiting,
+  Blocked,
+}
+
+/// Scoped facts from the pinned provider's continuous legacy event feed.
+/// Native subagent lifecycle events map to `session.updated` on this wire.
+pub struct SubagentEvent<S> {
+  pub sequence: u64,
+  pub child_session_id: S,
+  pub task_id: S,
+  pub tool_call_id: S,
+  pub change: SubagentChange<S>,
+}
+
+pub enum SubagentChange<S> {
+  Started {
+    execution_id: S,
+    agent_type: S,
+    description: S,
+    resumed: bool,
+  },
+  Stopped {
+    execution_id: S,
+  },
+  BackgroundCompleted,
+}
+
+impl<'a> SubagentEvent<&'a str> {
+  pub fn from_notification(parent: &str, event: &'a Value) -> Option<Self> {
+    if event["type"] != "session.updated"
+      || event["deliveryKind"] != "desktop-continuous"
+      || event["sessionId"] != parent
+    {
+      return None;
+    }
+    let payload = &event["payload"];
+    let (task_id, tool_call_id, change) = match payload["status"].as_str()? {
+      "running" => {
+        let task_id = payload["taskId"].as_str()?;
+        if payload["agentId"] != task_id {
+          return None;
+        }
+        (
+          task_id,
+          payload["parentToolCallId"].as_str()?,
+          SubagentChange::Started {
+            execution_id: payload["executionId"].as_str()?,
+            agent_type: payload["agentType"].as_str()?,
+            description: payload["description"].as_str()?,
+            resumed: payload["resumed"] == true,
+          },
+        )
+      }
+      "completed" | "failed" | "stopped" if payload.get("executionId").is_some() => (
+        // The pinned runner uses agentId as taskId. SubagentStopped omits taskId.
+        payload["agentId"].as_str()?,
+        payload["parentToolCallId"].as_str()?,
+        SubagentChange::Stopped {
+          execution_id: payload["executionId"].as_str()?,
+        },
+      ),
+      "completed" | "failed" | "cancelled" | "lost" | "timed_out" | "spawn_error"
+        if payload["taskKind"] == "subagent" && payload["cancellable"] == false =>
+      {
+        (
+          payload["taskId"].as_str()?,
+          payload["toolCallId"].as_str()?,
+          SubagentChange::BackgroundCompleted,
+        )
+      }
+      _ => return None,
+    };
+    Some(Self {
+      sequence: event["seq"].as_u64()?,
+      child_session_id: payload["childSessionId"].as_str()?,
+      task_id,
+      tool_call_id,
+      change,
+    })
+  }
+}
+
 /// A host-authorized stdio server scoped to one native session.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -169,7 +169,7 @@ async fn discovers_resident_models_without_activation_and_stages_image_only_inpu
     .sessions
     .lock()
     .unwrap()
-    .insert("sess_fixture".into(), Subscription::Bound(None));
+    .insert("sess_fixture".into(), Subscription::Bound(None, None));
   let Reply::Models(cold_models) = adapter.execute(catalog()).await.unwrap() else {
     panic!("expected current-only cold catalog");
   };
@@ -305,7 +305,7 @@ async fn attachment_failure_and_uncertain_commit_never_claim_prompt_admission() 
       .sessions
       .lock()
       .unwrap()
-      .insert("sess_fixture".into(), Subscription::Bound(None));
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let input = MessageInput {
       images: vec![image(&vec![7; CHUNK_BYTES + 1])],
       ..MessageInput::default()

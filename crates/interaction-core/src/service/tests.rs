@@ -196,9 +196,11 @@ async fn child_cancellation_receipt_survives_detach_and_preserves_exact_scope() 
     Command::CancelSubagent {
       subagent_id: "subagent".into(),
       child_session_id: "native-child".into(),
+      execution_id: None,
     },
   );
-  let read = |target, child| service.subagent_cancellation_receipt(target, &original.request_id, "subagent", child);
+  let read =
+    |target, child| service.subagent_cancellation_receipt(target, &original.request_id, "subagent", child, None);
 
   assert_eq!(read(&original.target, "native-child").unwrap(), Unknown);
   for _ in 0..2 {
@@ -225,6 +227,69 @@ async fn child_cancellation_receipt_survives_detach_and_preserves_exact_scope() 
     read(&other_parent, "native-child").unwrap_err().kind,
     ErrorKind::Conflict
   );
+  assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn zcode_child_cancellation_requires_and_retains_the_observed_execution() {
+  use MutationReceiptStatus::Acknowledged;
+
+  let service = InteractionService::default();
+  let mut adapter = FakeAdapter::new();
+  let descriptor = &mut Arc::get_mut(&mut adapter).unwrap().descriptor;
+  descriptor.provider = Provider::ZCode;
+  descriptor.ownership = Ownership::Managed;
+  descriptor.capabilities = descriptor.capabilities.clone().with(Operation::CancelSubagent);
+  service.register(adapter.clone()).unwrap();
+  let cancel = |execution_id: Option<&str>| {
+    request(
+      "stop-child",
+      Command::CancelSubagent {
+        subagent_id: "native-task".into(),
+        child_session_id: "native-child".into(),
+        execution_id: execution_id.map(str::to_owned),
+      },
+    )
+  };
+  let original = cancel(Some("first-execution"));
+  let read = |execution_id| {
+    service.subagent_cancellation_receipt(
+      &original.target,
+      &original.request_id,
+      "native-task",
+      "native-child",
+      execution_id,
+    )
+  };
+  assert_eq!(
+    service.execute(cancel(None)).await.unwrap_err().kind,
+    ErrorKind::InvalidRequest
+  );
+  assert_eq!(
+    service
+      .execute(cancel(Some("invalid execution\n")))
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::InvalidRequest
+  );
+  for _ in 0..2 {
+    assert!(matches!(
+      service.execute(original.clone()).await.unwrap(),
+      Reply::Acknowledged
+    ));
+  }
+  assert_eq!(
+    service.execute(cancel(Some("next-execution"))).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  service
+    .detach(&original.target.runtime_id, &original.target.instance_id)
+    .await
+    .unwrap();
+  assert_eq!(read(Some("first-execution")).unwrap(), Acknowledged);
+  assert_eq!(read(Some("next-execution")).unwrap_err().kind, ErrorKind::Conflict);
+  assert_eq!(read(None).unwrap_err().kind, ErrorKind::Conflict);
   assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -1108,6 +1173,7 @@ fn subagent_roster_rejects_unbounded_or_ambiguous_replies() {
     kind: "explorer".into(),
     description: String::new(),
     codex: None,
+    execution_id: None,
   };
   let mut roster = (0..MAX_SUBAGENTS)
     .map(|index| child(&format!("agent-{index}"), &format!("child-{index}")))
@@ -1120,6 +1186,10 @@ fn subagent_roster_rejects_unbounded_or_ambiguous_replies() {
     vec![child(" agent", "child")],
     vec![child("agent", "child\n")],
     vec![child("agent", "session")],
+    vec![Subagent {
+      execution_id: Some(" execution".into()),
+      ..child("agent", "child")
+    }],
   ] {
     let error = validate_reply(&request, &Reply::Subagents(invalid)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unavailable);

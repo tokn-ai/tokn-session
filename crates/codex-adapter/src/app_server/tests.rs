@@ -424,6 +424,7 @@ async fn codex_roster_reads_only_loaded_native_metadata_and_projects_active_exac
       session_id: ROSTER_ACTIVE_CHILD.into(),
       kind: "explorer".into(),
       description: String::new(),
+      execution_id: None,
       codex: Some(CodexChildStatus {
         nickname: Some("Fixture".into()),
         ephemeral: true,

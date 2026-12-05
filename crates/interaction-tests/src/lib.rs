@@ -7,7 +7,7 @@ mod replay;
 mod trace;
 
 pub use event_rings::SplitEventRings;
-pub use model::{ModelGate, ModelServer, ModelStep};
+pub use model::{ModelGate, ModelServer, ModelStep, ModelToolCall};
 pub use proxy::RecordingProxy;
 pub use replay::ReplayServer;
 pub use trace::{Fixture, Trace, WireRecord};

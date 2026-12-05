@@ -655,6 +655,7 @@ async fn active_subagents_are_exact_direct_children_at_the_parent_location() {
       kind: "explore".into(),
       description: "Inspect this project".into(),
       codex: None,
+      execution_id: None,
     }]
   );
   assert!(
@@ -713,6 +714,7 @@ async fn interrupt_subagent_checks_fresh_parent_and_activity_and_requires_native
       Command::CancelSubagent {
         subagent_id: id.into(),
         child_session_id: child.into(),
+        execution_id: None,
       },
     )
   };

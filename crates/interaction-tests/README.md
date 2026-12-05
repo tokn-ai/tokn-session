@@ -361,6 +361,14 @@ actions. The test verifies that an absent optional value stays absent,
 receipts survive a client reconnect, a sibling cannot answer, and stopping
 the native turn retires the form even if ZCode reannounces it.
 
+The ZCode child control case holds two native background model streams under
+an idle parent and verifies that a separate root cannot see or stop either
+child. After Stop closes the first stream, native `SendMessage` resumes the
+same child under a different execution ID. The test verifies that the old
+receipt replays without stopping the new execution, an unused old observation
+is rejected, and the new exact handle stops only the resumed stream. The
+sibling completes normally on the original runtime and native generation.
+
 The Grok, Codex and ZCode MCP cases also inspect session capabilities before
 and after runtime teardown. The checks verify the provider's available MCP
 operations and confirm that discovery leaves model and MCP traffic unchanged
