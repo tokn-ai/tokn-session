@@ -238,6 +238,132 @@ async fn roster_read(peer: &mut Peer) -> Value {
   request
 }
 
+fn verify_resident_root(adapter: &CodexAdapter, target: &SessionTarget) -> JoinHandle<Result<(), InteractionError>> {
+  let adapter = adapter.clone();
+  let target = target.clone();
+  tokio::spawn(async move { adapter.verify_resident_session(&target).await })
+}
+
+#[tokio::test]
+async fn verifies_an_exact_resident_codex_root_using_only_private_metadata() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  for status in [
+    json!({"type":"idle"}),
+    json!({"type":"active","activeFlags":["waitingOnApproval"]}),
+  ] {
+    let verification = verify_resident_root(&adapter, &target);
+    let request = roster_read(&mut peer).await;
+    assert_eq!(request["params"], json!({"threadId":"thread-one","includeTurns":false}));
+    peer.answer(&request, roster_thread("thread-one", None, status)).await;
+    verification.await.unwrap().unwrap();
+  }
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn refuses_nonresident_or_unproven_codex_roots() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  let mut no_parent_evidence = roster_thread("thread-one", None, json!({"type":"idle"}));
+  no_parent_evidence["thread"]
+    .as_object_mut()
+    .unwrap()
+    .remove("parentThreadId");
+  for (reply, kind) in [
+    (
+      roster_thread("thread-one", None, json!({"type":"notLoaded"})),
+      ErrorKind::StaleTarget,
+    ),
+    (
+      roster_thread("thread-one", None, json!({"type":"systemError"})),
+      ErrorKind::Unavailable,
+    ),
+    (
+      roster_thread("thread-one", Some(ROSTER_PARENT), json!({"type":"idle"})),
+      ErrorKind::StaleTarget,
+    ),
+    (
+      roster_thread("another-thread", None, json!({"type":"idle"})),
+      ErrorKind::Unavailable,
+    ),
+    (
+      roster_thread("thread-one", None, json!({"type":"active"})),
+      ErrorKind::Unavailable,
+    ),
+    (no_parent_evidence, ErrorKind::Unavailable),
+  ] {
+    let verification = verify_resident_root(&adapter, &target);
+    let request = roster_read(&mut peer).await;
+    peer.answer(&request, reply).await;
+    let error = verification.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, kind);
+    assert!(!error.message.contains("PRIVATE_FIXTURE"));
+  }
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn refuses_residency_verification_for_attached_stale_or_unbound_targets_without_rpc() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  for wrong in [
+    SessionTarget {
+      instance_id: "previous-instance".into(),
+      ..target.clone()
+    },
+    SessionTarget {
+      session_id: Some("unbound-thread".into()),
+      ..target.clone()
+    },
+  ] {
+    assert_eq!(
+      adapter.verify_resident_session(&wrong).await.unwrap_err().kind,
+      ErrorKind::StaleTarget
+    );
+  }
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  adapter.close().await.unwrap();
+
+  let (attached, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&attached, &mut peer).await;
+  assert_eq!(
+    attached.verify_resident_session(&target).await.unwrap_err().kind,
+    ErrorKind::Unsupported
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  attached.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_a_codex_root_closed_before_the_residency_reply() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  let verification = verify_resident_root(&adapter, &target);
+  let request = roster_read(&mut peer).await;
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+    .await;
+  peer
+    .answer(&request, roster_thread("thread-one", None, json!({"type":"idle"})))
+    .await;
+  assert_eq!(verification.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  adapter.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn codex_roster_reads_only_loaded_native_metadata_and_projects_active_exact_children() {
   let (adapter, mut peer, target) = bound_roster_fixture().await;

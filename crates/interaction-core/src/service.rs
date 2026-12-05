@@ -36,6 +36,8 @@ struct Cache {
   interaction_generation: u64,
   recovery_epoch: u64,
   connected: bool,
+  terminal: bool,
+  coordinator_suspended: bool,
   recovery_required: bool,
   reattach_required: bool,
   last_sequence: Option<u64>,
@@ -53,6 +55,8 @@ impl Default for Cache {
       interaction_generation: 0,
       recovery_epoch: 0,
       connected: false,
+      terminal: false,
+      coordinator_suspended: false,
       recovery_required: true,
       reattach_required: false,
       last_sequence: None,
@@ -108,6 +112,16 @@ impl Cache {
   fn scope_recovered(&self, scope: &Option<String>) -> bool {
     self.state_baselines.contains(scope)
       && (self.pending_baselines.contains(&None) || self.pending_baselines.contains(scope))
+  }
+
+  fn mark_terminal(&mut self) -> bool {
+    let was_connected = self.connected;
+    if !self.terminal {
+      self.invalidate();
+      self.connected = false;
+      self.terminal = true;
+    }
+    was_connected
   }
 
   fn update_recovery(&mut self) {
@@ -245,8 +259,7 @@ impl InteractionService {
             if let Some(entry) = weak_entry.upgrade() {
               let was_connected = {
                 let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-                cache.invalidate();
-                std::mem::replace(&mut cache.connected, false)
+                cache.mark_terminal()
               };
               if managed_codex && was_connected {
                 app_tool_invalidations.send_replace(());
@@ -295,6 +308,19 @@ impl InteractionService {
   }
 
   pub(crate) fn session_baseline(&self, target: &SessionTarget) -> Result<SessionBaseline, InteractionError> {
+    self.with_session_cache(target, |cache| {
+      Ok(SessionBaseline {
+        epoch: cache.recovery_epoch,
+        recovered: cache.scope_recovered(&target.session_id),
+      })
+    })
+  }
+
+  fn with_session_cache<T>(
+    &self,
+    target: &SessionTarget,
+    access: impl FnOnce(&mut Cache) -> Result<T, InteractionError>,
+  ) -> Result<T, InteractionError> {
     if target.session_id.is_none() {
       return Err(InteractionError::invalid(
         "Baseline recovery requires an exact native session",
@@ -305,15 +331,54 @@ impl InteractionService {
     if entry.descriptor.instance_id != target.instance_id || entry.closing.load(Ordering::Acquire) {
       return Err(stale());
     }
-    let cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+    let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
     if !cache.connected || cache.reattach_required {
       return Err(InteractionError::unavailable(
         "The selected runtime needs reattachment before recovering the session",
       ));
     }
-    Ok(SessionBaseline {
-      epoch: cache.recovery_epoch,
-      recovered: cache.scope_recovered(&target.session_id),
+    access(&mut cache)
+  }
+
+  /// Fence this exact instance even if the interaction event receiver kept up.
+  pub(crate) fn invalidate_coordinator_runtime(&self, runtime_id: &str, instance_id: &str, terminal: bool) {
+    let runtimes = self.0.runtimes.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(entry) = runtimes
+      .get(runtime_id)
+      .filter(|entry| entry.descriptor.instance_id == instance_id)
+    else {
+      return;
+    };
+    {
+      let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+      if terminal {
+        cache.mark_terminal();
+      } else if !cache.terminal {
+        cache.invalidate();
+        cache.coordinator_suspended = true;
+      }
+    }
+    if is_managed_codex(&entry.descriptor) {
+      self.0.app_tool_invalidations.send_replace(());
+    }
+  }
+
+  pub(crate) fn finish_coordinator_recovery(
+    &self,
+    target: &SessionTarget,
+    expected_epoch: u64,
+    all_bindings_restored: bool,
+  ) -> Result<(), InteractionError> {
+    self.with_session_cache(target, |cache| {
+      if cache.recovery_epoch != expected_epoch || !cache.scope_recovered(&target.session_id) {
+        return Err(InteractionError::unavailable(
+          "Live session observations changed during recovery",
+        ));
+      }
+      if all_bindings_restored {
+        cache.coordinator_suspended = false;
+      }
+      Ok(())
     })
   }
 
@@ -556,15 +621,18 @@ impl InteractionService {
       {
         return response;
       }
-      if entry
-        .cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .reattach_required
       {
-        return Err(InteractionError::unavailable(
-          "Runtime recovery exceeded its session bound; detach and attach again before writing",
-        ));
+        let cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.terminal || cache.coordinator_suspended {
+          return Err(InteractionError::unavailable(
+            "Runtime event delivery needs recovery before writing",
+          ));
+        }
+        if cache.reattach_required {
+          return Err(InteractionError::unavailable(
+            "Runtime recovery exceeded its session bound; detach and attach again before writing",
+          ));
+        }
       }
       if message && (admission.native_queues.contains(&scope) || (!native_queue && admission.messages.contains(&scope)))
       {
@@ -895,6 +963,9 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> EventEffect {
     _ => {}
   }
   let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+  if cache.terminal && !matches!(event.kind, RuntimeEventKind::Disconnected { .. }) {
+    return EventEffect::default();
+  }
   if cache.last_sequence.is_some_and(|last| event.sequence <= last) {
     return EventEffect::default();
   }
@@ -917,7 +988,7 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> EventEffect {
     cache.generation = cache.generation.wrapping_add(1);
   }
   cache.last_sequence = Some(event.sequence);
-  if cache.reattach_required {
+  if cache.reattach_required && !matches!(event.kind, RuntimeEventKind::Disconnected { .. }) {
     return EventEffect {
       forward: false,
       interrupted,
@@ -945,8 +1016,7 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> EventEffect {
       cache.claims.remove(&key);
     }
     RuntimeEventKind::Disconnected { .. } => {
-      cache.invalidate();
-      cache.connected = false;
+      cache.mark_terminal();
     }
     RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged => {}
   }
@@ -983,7 +1053,7 @@ fn baseline_reply(reply: &Reply) -> bool {
 }
 
 fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
-  if cache.reattach_required {
+  if cache.reattach_required || cache.terminal {
     return;
   }
   match reply {

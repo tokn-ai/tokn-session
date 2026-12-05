@@ -288,6 +288,13 @@ baseline for each exact binding. Recovering the original thread preserves the
 native callback and delivers its result once without resuming the thread or
 replaying its input. The sibling must recover its own binding separately.
 
+The coordinator overflow case uses separate event queues for the coordinator
+and interaction service. It fills only the coordinator queue in one scheduler
+turn and observes its lag. Both live bindings become unavailable for writes
+while their ownership leases remain held. Recovery verifies the target thread
+is still resident in the same Codex process. Its original callback completes
+once while the sibling remains suspended.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \

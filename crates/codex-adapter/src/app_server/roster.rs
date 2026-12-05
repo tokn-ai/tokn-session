@@ -8,6 +8,36 @@ pub(super) const READ_CONCURRENCY: usize = 8;
 pub(super) const METADATA_QUERY_TIMEOUT: Duration = Duration::from_secs(12);
 
 impl CodexAdapter {
+  /// Verify a previously bound root is still resident on this managed app-server.
+  /// This reads native metadata only and never starts or resumes a thread.
+  pub async fn verify_resident_session(&self, target: &SessionTarget) -> Result<(), InteractionError> {
+    if self.inner.descriptor.ownership != Ownership::Managed {
+      return Err(InteractionError::unsupported(
+        "Codex residency recovery requires a managed runtime",
+      ));
+    }
+    let id = target
+      .session_id
+      .as_deref()
+      .ok_or_else(|| InteractionError::invalid("Codex residency recovery requires an exact thread ID"))?;
+    self.check_roster_parent(target, id)?;
+    let read = tokio::time::timeout(METADATA_QUERY_TIMEOUT, self.read_roster_metadata(id)).await;
+    self.check_roster_parent(target, id)?;
+    let metadata = read
+      .map_err(|_| InteractionError::unavailable("Codex thread residency verification timed out"))?
+      .map_err(|_| InteractionError::unavailable("Could not verify residency of the selected Codex thread"))?;
+    if metadata.parent_thread_id.is_some() {
+      return Err(stale_parent());
+    }
+    match metadata.status {
+      wire::ThreadRosterStatus::Idle | wire::ThreadRosterStatus::Active { .. } => Ok(()),
+      wire::ThreadRosterStatus::NotLoaded => Err(stale_parent()),
+      wire::ThreadRosterStatus::SystemError => Err(InteractionError::unavailable(
+        "The selected Codex thread cannot recover its live state",
+      )),
+    }
+  }
+
   pub(super) fn native_roster_supported(&self) -> bool {
     self
       .inner

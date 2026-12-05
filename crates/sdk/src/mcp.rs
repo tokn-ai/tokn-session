@@ -31,7 +31,9 @@ pub struct McpServers {
 impl Session {
   /// Bind this verified RPC session without sending a message to the model.
   /// On an existing connected binding, this can refresh the same session's
-  /// live observations after an event gap.
+  /// live observations after an event gap. For an already owned managed
+  /// Codex thread withdrawn after event overflow, this can restore its
+  /// attachment on the same runtime after verifying it is still resident.
   pub async fn attach(&self) -> Result<SessionAttachment, Error> {
     let session_key = self.session_key().await?;
     let result: Result<SessionAttachment, InteractionError> = self

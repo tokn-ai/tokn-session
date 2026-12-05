@@ -77,7 +77,7 @@ pub(crate) struct VerifiedSession {
 }
 
 impl VerifiedSession {
-  fn provider(&self) -> Result<Provider, String> {
+  pub(crate) fn provider(&self) -> Result<Provider, String> {
     match self.input.provider {
       ViewerProvider::Codex => Ok(Provider::Codex),
       ViewerProvider::Pi => Ok(Provider::Pi),

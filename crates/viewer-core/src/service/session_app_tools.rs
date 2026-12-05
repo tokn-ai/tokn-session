@@ -38,7 +38,7 @@ impl ViewerService {
     request: SessionControlRequest,
   ) -> Result<SessionAppToolCalls, InteractionError> {
     let target = self.app_tool_target(&request.session_key).await?;
-    let Some(binding) = self.sessions.runtimes.binding(&target.session_key) else {
+    let Some(binding) = self.sessions.runtimes.app_tool_binding(&target.session_key)? else {
       return Ok(SessionAppToolCalls {
         session_key: target.session_key,
         runtime_id: None,
@@ -114,7 +114,7 @@ impl ViewerService {
     self
       .sessions
       .runtimes
-      .binding(&target.session_key)
+      .app_tool_binding(&target.session_key)?
       .filter(|binding| {
         binding.target.runtime_id == request.runtime_id
           && binding.target.instance_id == request.instance_id

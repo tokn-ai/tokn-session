@@ -1,6 +1,7 @@
 use super::*;
 use crate::app_tools::{AppToolCall, AppToolReceiptStatus, AppToolResult};
 use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 fn test_model() -> ModelIdentity {
@@ -842,6 +843,179 @@ async fn exact_binding_recovery_preserves_a_native_app_call_and_leaves_sibling_p
 }
 
 #[tokio::test]
+async fn coordinator_overflow_fences_normal_operations_and_recovers_only_exact_resident_bindings() {
+  let (mut runtime, shared) = fixture();
+  Arc::get_mut(&mut runtime.0).unwrap().host.profile.ownership = Ownership::Managed;
+  let (coordinator_events, receiver) = broadcast::channel(4);
+  *shared.coordinator_events.lock().unwrap() = Some(receiver);
+  let cwd = std::env::temp_dir();
+  let mut bindings = Vec::new();
+  for (native_id, key) in [("first-thread", "first-key"), ("sibling-thread", "sibling-key")] {
+    let created = runtime
+      .create_native(Provider::Codex, cwd.clone(), None, Some(native_id.into()), None)
+      .await
+      .unwrap();
+    bindings.push(runtime.adopt_created(&created, key.into()).await.unwrap());
+  }
+  let [first, sibling] = bindings.as_slice() else {
+    unreachable!()
+  };
+  let target = &first.target;
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let mut invalidations = runtime.subscribe_app_tool_invalidations();
+  let overflow = |start| {
+    // Keep the interaction service's receiver independent and current. Only
+    // this four-slot coordinator receiver can lose these events.
+    for sequence in start..start + 12 {
+      coordinator_events
+        .send(RuntimeEvent {
+          runtime_id: target.runtime_id.clone(),
+          instance_id: target.instance_id.clone(),
+          session_id: target.session_id.clone(),
+          sequence,
+          kind: RuntimeEventKind::Native(serde_json::Value::Null),
+        })
+        .unwrap();
+    }
+  };
+  overflow(1);
+  tokio::time::timeout(Duration::from_secs(2), invalidations.changed())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(runtime.inventory().runtimes[0].status, "recovery_required");
+  assert!(runtime.binding("first-key").is_none());
+  assert_eq!(
+    runtime.app_tool_binding("first-key").unwrap_err().kind,
+    ErrorKind::Unavailable
+  );
+  let snapshot = runtime.0.interactions.snapshot(&target.runtime_id).unwrap();
+  assert_eq!(snapshot.last_sequence, None);
+  assert!(snapshot.connected && snapshot.recovery_required);
+  assert!(runtime.native_bindings(Provider::Codex, "first-thread").is_err());
+  assert!(
+    runtime
+      .recover_suspended_session("wrong-key", Provider::Codex, "first-thread")
+      .await
+      .is_err()
+  );
+  assert!(
+    runtime
+      .recover_suspended_session("first-key", Provider::Codex, "sibling-thread")
+      .await
+      .is_err()
+  );
+  assert!(
+    runtime
+      .ensure_session(
+        &uuid::Uuid::new_v4().to_string(),
+        "first-key",
+        Provider::Codex,
+        "first-thread",
+        &cwd
+      )
+      .await
+      .is_err()
+  );
+  assert!(
+    runtime
+      .create_native(Provider::Codex, cwd, None, Some("new-thread".into()), None)
+      .await
+      .is_err()
+  );
+  assert_eq!(
+    runtime
+      .0
+      .interactions
+      .execute(InteractionRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        target: target.clone(),
+        command: Command::Message {
+          input: MessageInput {
+            text: "fixture".into(),
+            ..Default::default()
+          },
+          delivery: DeliveryMode::StartOrSteer,
+        },
+      })
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Unavailable
+  );
+  assert_eq!(adapter.residency_checks.load(Ordering::SeqCst), 0);
+  adapter.baseline_reads.lock().unwrap().clear();
+
+  for _ in 0..2 {
+    let restored = runtime
+      .recover_suspended_session("first-key", Provider::Codex, "first-thread")
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(restored.target, *target);
+    assert!(runtime.pending_app_tool_calls(first).await.unwrap().is_empty());
+    assert!(runtime.binding("sibling-key").is_none());
+  }
+  assert_eq!(adapter.residency_checks.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 2);
+  assert_eq!(runtime.inventory().runtimes[0].status, "recovery_required");
+
+  let (release, wait) = oneshot::channel();
+  *adapter.residency_wait.lock().unwrap() = Some(wait);
+  let recovering = tokio::spawn({
+    let runtime = runtime.clone();
+    async move {
+      runtime
+        .recover_suspended_session("sibling-key", Provider::Codex, "sibling-thread")
+        .await
+    }
+  });
+  wait_until(|| adapter.residency_wait.lock().unwrap().is_none()).await;
+  assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 4);
+  overflow(13);
+  tokio::time::timeout(Duration::from_secs(2), invalidations.changed())
+    .await
+    .unwrap()
+    .unwrap();
+  release.send(()).unwrap();
+  assert_eq!(recovering.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  assert!(runtime.binding("first-key").is_none());
+  assert!(runtime.binding("sibling-key").is_none());
+  assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 4);
+
+  let (release, wait) = oneshot::channel();
+  *adapter.residency_wait.lock().unwrap() = Some(wait);
+  let recovering = tokio::spawn({
+    let runtime = runtime.clone();
+    async move {
+      runtime
+        .recover_suspended_session("first-key", Provider::Codex, "first-thread")
+        .await
+    }
+  });
+  wait_until(|| adapter.residency_wait.lock().unwrap().is_none()).await;
+  assert_eq!(adapter.baseline_reads.lock().unwrap().len(), 6);
+  drop(coordinator_events);
+  wait_until(|| runtime.inventory().runtimes[0].status == "disconnected").await;
+  release.send(()).unwrap();
+  assert_eq!(recovering.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  assert!(
+    runtime
+      .recover_suspended_session("sibling-key", Provider::Codex, "sibling-thread")
+      .await
+      .is_err()
+  );
+  assert!(!runtime.0.interactions.snapshot(&target.runtime_id).unwrap().connected);
+  assert!(runtime.binding(&sibling.session_key).is_none());
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 2);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.closes.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_input_guard_blocks_first_input_followups_and_cold_binding() {
   let (mut runtime, shared) = fixture();
   Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;
@@ -980,6 +1154,7 @@ struct FakeHost {
 }
 
 struct FakeHostState {
+  coordinator_events: Mutex<Option<broadcast::Receiver<RuntimeEvent>>>,
   opens: AtomicUsize,
   selections: AtomicUsize,
   profile_override: Mutex<Option<ProfileDescriptor>>,
@@ -1157,6 +1332,9 @@ impl FakeHost {
           .with(Operation::Message),
       },
       events: broadcast::channel(8).0,
+      coordinator_events: Mutex::new(self.shared.coordinator_events.lock().unwrap().take()),
+      residency_checks: AtomicUsize::new(0),
+      residency_wait: Mutex::new(None),
       creates: AtomicUsize::new(0),
       created_models: Mutex::new(Vec::new()),
       model_queries: AtomicUsize::new(0),
@@ -1193,6 +1371,23 @@ struct FakeHandle {
 impl RuntimeHandle for FakeHandle {
   fn adapter(&self) -> Arc<dyn InteractionAdapter> {
     self.adapter.clone()
+  }
+
+  fn verify_resident_session<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async move {
+      assert_eq!(target.runtime_id, self.adapter.descriptor.runtime_id);
+      assert_eq!(target.instance_id, self.adapter.descriptor.instance_id);
+      assert!(target.session_id.is_some());
+      self.adapter.residency_checks.fetch_add(1, Ordering::SeqCst);
+      let wait = self.adapter.residency_wait.lock().unwrap().take();
+      if let Some(wait) = wait {
+        wait.await.unwrap();
+      }
+      Ok(())
+    })
   }
 
   fn bind_native<'a>(&'a self, _id: &'a str) -> AdapterFuture<'a, Result<(), String>> {
@@ -1244,6 +1439,9 @@ impl RuntimeHandle for FakeHandle {
 struct FakeAdapter {
   descriptor: RuntimeDescriptor,
   events: broadcast::Sender<RuntimeEvent>,
+  coordinator_events: Mutex<Option<broadcast::Receiver<RuntimeEvent>>>,
+  residency_checks: AtomicUsize,
+  residency_wait: Mutex<Option<oneshot::Receiver<()>>>,
   creates: AtomicUsize,
   created_models: Mutex<Vec<Option<ModelIdentity>>>,
   model_queries: AtomicUsize,
@@ -1412,7 +1610,12 @@ impl InteractionAdapter for FakeAdapter {
   }
 
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
-    self.events.subscribe()
+    self
+      .coordinator_events
+      .lock()
+      .unwrap()
+      .take()
+      .unwrap_or_else(|| self.events.subscribe())
   }
 
   fn close(&self) -> AdapterFuture<'_, Result<(), InteractionError>> {
@@ -1428,6 +1631,7 @@ impl InteractionAdapter for FakeAdapter {
 
 fn fixture() -> (RuntimeCoordinator<FakeHost>, Arc<FakeHostState>) {
   let shared = Arc::new(FakeHostState {
+    coordinator_events: Mutex::new(None),
     opens: AtomicUsize::new(0),
     selections: AtomicUsize::new(0),
     profile_override: Mutex::new(None),

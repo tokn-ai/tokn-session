@@ -173,6 +173,18 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         ));
       }
     }
+    self.ensure_open().map_err(InteractionError::unavailable)?;
+    if !self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .owns_connected_handle(&info, &handle)
+    {
+      return Err(InteractionError::unavailable(
+        "Runtime lost its live connection before native creation",
+      ));
+    }
     let native = handle.create_native(&request).await?;
     drop(guard);
     if !valid_native_id(&native.native_id) {
@@ -348,7 +360,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       }
       return Ok(existing.clone());
     }
-    if state.bindings.len() >= 1024 {
+    if !state.can_publish_binding(&key) {
       return Err(InteractionError::unavailable("Runtime session-binding limit reached"));
     }
     state.bindings.insert(key, binding.clone());

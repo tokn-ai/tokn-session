@@ -2,7 +2,7 @@
 use super::*;
 use crate::runtime_plan::{RuntimePlan, VerifiedSessionDescriptor};
 
-fn public_command_error(error: InteractionError) -> InteractionError {
+pub(super) fn public_command_error(error: InteractionError) -> InteractionError {
   InteractionError::new(
     error.kind,
     match error.kind {
@@ -168,6 +168,16 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     let gate = self.gate(&format!("session:{owner_key}"));
     let _guard = gate.lock().await;
     self.ensure_open()?;
+    if self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .suspended_bindings
+      .contains_key(&key)
+    {
+      return Err("Attach this suspended session to recover its runtime before sending input".into());
+    }
     if let Some(binding) = self.binding(&key) {
       if binding.target.session_id.as_deref() != Some(native_id.as_str()) {
         return Err("This session is bound to another native session".into());
@@ -365,8 +375,15 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
   /// Isolated sessions keep their owner until their runtime is closed.
   pub async fn release_binding(&self, key: &str) -> Result<(), String> {
     self.ensure_open()?;
-    let Some(binding) = self.binding(key) else {
-      return Ok(());
+    let binding = {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      if state.suspended_bindings.contains_key(key) {
+        return Err("Recover or close the suspended runtime before releasing session ownership".into());
+      }
+      let Some(binding) = state.bindings.get(key) else {
+        return Ok(());
+      };
+      binding.clone()
     };
     let provider = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());

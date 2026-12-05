@@ -79,6 +79,14 @@ runtime. Other sessions on a shared runtime retain their own recovery
 requirements. Controls that depend on the shared runtime's state, such as
 Grok queueing, still wait for the required sibling baselines.
 
+If coordinator event overflow withdraws a managed Codex attachment,
+`session.attach()` can restore the original binding after verifying the same
+native thread is still loaded on the same instance. Recover each affected
+session by its original key. A roster read reports that attachment is
+required while the binding is suspended. Its pending app-tool calls become
+available as soon as that session is recovered. Shared runtime controls
+wait for the other suspended bindings.
+
 Call `client.creation_models(&launch)` to present the available first-prompt
 models for the prepared project and runtime. Pass the catalog and the selected
 choice to `launch.with_model(&catalog, choice)` before saving and submitting

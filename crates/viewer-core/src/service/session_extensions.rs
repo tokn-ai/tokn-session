@@ -203,10 +203,20 @@ impl ViewerService {
     tokio::spawn(async move {
       let _guard = guard;
       let key = &target.session_key;
-      let bound = sessions
-        .ensure_rpc_binding(&target, &Uuid::new_v4().to_string())
-        .await?;
-      sessions.runtimes.recover_binding_baseline(&bound).await?;
+      let native_provider = target.provider().map_err(InteractionError::unsupported)?;
+      let bound = if let Some(binding) = sessions
+        .runtimes
+        .recover_suspended_session(key, native_provider, &target.input.session_id)
+        .await?
+      {
+        binding
+      } else {
+        let binding = sessions
+          .ensure_rpc_binding(&target, &Uuid::new_v4().to_string())
+          .await?;
+        sessions.runtimes.recover_binding_baseline(&binding).await?;
+        binding
+      };
       if provider == ViewerProvider::ZCode {
         let binding = live_binding(&sessions.runtimes, key, Some(&bound.target.instance_id))?;
         // Only a binding with verified apply support can carry an uncertain

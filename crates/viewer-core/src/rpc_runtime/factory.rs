@@ -739,6 +739,20 @@ impl core_runtime::RuntimeHandle for Handle {
     Handle::adapter(self)
   }
 
+  fn verify_resident_session<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async move {
+      let Self::Codex { adapter, .. } = self else {
+        return Err(InteractionError::unsupported(
+          "This runtime cannot verify a resident session after event overflow",
+        ));
+      };
+      adapter.verify_resident_session(target).await
+    })
+  }
+
   fn inspect_zcode_mcp_activation<'a>(
     &'a self,
     target: &'a SessionTarget,

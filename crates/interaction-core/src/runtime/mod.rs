@@ -4,6 +4,7 @@ mod app_tools;
 mod creation;
 mod mcp;
 mod models;
+mod suspended;
 #[cfg(test)]
 mod tests;
 mod workflow;
@@ -91,6 +92,17 @@ impl RuntimeOpenError {
 /// Generic state inspection must never invoke `bind_native` implicitly.
 pub trait RuntimeHandle: Send + Sync + 'static {
   fn adapter(&self) -> Arc<dyn InteractionAdapter>;
+  /// Prove the already-active native session on this same connection without resuming it.
+  fn verify_resident_session<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot verify a resident session",
+      ))
+    })
+  }
   fn inspect_zcode_mcp_activation<'a>(
     &'a self,
     _target: &'a SessionTarget,
@@ -323,6 +335,7 @@ struct State {
   runtimes: BTreeMap<String, Record>,
   quarantined: BTreeMap<String, QuarantinedRecord>,
   bindings: BTreeMap<String, SessionBinding>,
+  suspended_bindings: BTreeMap<String, SessionBinding>,
   binding_owners: BTreeMap<String, BindingOwner>,
   gates: BTreeMap<String, Weak<AsyncMutex<()>>>,
   receipts: ReceiptLedger<Result<ActionReply, String>>,
@@ -330,6 +343,19 @@ struct State {
 }
 
 impl State {
+  fn can_publish_binding(&self, key: &str) -> bool {
+    !self.suspended_bindings.contains_key(key)
+      && (self.bindings.contains_key(key) || self.bindings.len() + self.suspended_bindings.len() < 1024)
+  }
+
+  fn owns_connected_handle(&self, info: &RuntimeInfo, handle: &Arc<dyn RuntimeHandle>) -> bool {
+    self.runtimes.get(&info.runtime_id).is_some_and(|record| {
+      record.info.instance_id == info.instance_id
+        && record.info.status == "connected"
+        && Arc::ptr_eq(&record.handle, handle)
+    })
+  }
+
   fn runtime_session_keys(
     &self,
     runtime_id: &str,
@@ -384,6 +410,7 @@ impl Drop for RuntimeLease {
 struct Record {
   info: RuntimeInfo,
   handle: Arc<dyn RuntimeHandle>,
+  suspension_epoch: u64,
   partitioned: bool,
   lease: Option<Arc<RuntimeLease>>,
   pump: tokio::task::JoinHandle<()>,
@@ -458,6 +485,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         runtimes: BTreeMap::new(),
         quarantined: BTreeMap::new(),
         bindings: BTreeMap::new(),
+        suspended_bindings: BTreeMap::new(),
         binding_owners: BTreeMap::new(),
         gates: BTreeMap::new(),
         receipts: ReceiptLedger::new(512),
@@ -525,6 +553,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           info.session_count = state
             .bindings
             .values()
+            .chain(state.suspended_bindings.values())
             .filter(|binding| binding.target.runtime_id == info.runtime_id)
             .count();
           info
@@ -889,7 +918,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         {
           continue;
         }
-        match event {
+        let terminated = match event {
           Ok(RuntimeEvent {
             kind: RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged,
             ..
@@ -897,20 +926,45 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           Ok(RuntimeEvent {
             kind: RuntimeEventKind::Disconnected { .. },
             ..
-          }) => {
+          })
+          | Err(broadcast::error::RecvError::Closed) => {
             record.info.status = "disconnected".into();
             record.info.last_error = Some("RPC connection ended; close this instance before reconnecting".into());
-            state.bindings.retain(|_, binding| binding.target.runtime_id != runtime);
+            state
+              .bindings
+              .retain(|_, binding| binding.target.runtime_id != runtime || binding.target.instance_id != instance);
+            state
+              .suspended_bindings
+              .retain(|_, binding| binding.target.runtime_id != runtime || binding.target.instance_id != instance);
+            inner
+              .interactions
+              .invalidate_coordinator_runtime(&runtime, &instance, true);
+            true
           }
           Err(broadcast::error::RecvError::Lagged(_)) => {
+            record.suspension_epoch = record.suspension_epoch.wrapping_add(1);
             record.info.status = "recovery_required".into();
-            state.bindings.retain(|_, binding| binding.target.runtime_id != runtime);
+            record.info.last_error =
+              Some("RPC event delivery was interrupted; attach an already bound session to recover it".into());
+            let suspended: Vec<_> = state
+              .bindings
+              .extract_if(.., |_, binding| {
+                binding.target.runtime_id == runtime && binding.target.instance_id == instance
+              })
+              .collect();
+            state.suspended_bindings.extend(suspended);
+            inner
+              .interactions
+              .invalidate_coordinator_runtime(&runtime, &instance, false);
+            false
           }
-          Err(_) => return,
-          _ => {}
-        }
+          _ => false,
+        };
         drop(state);
         let _ = inner.changes.send(());
+        if terminated {
+          return;
+        }
       }
     });
     self
@@ -924,6 +978,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         Record {
           info: info.clone(),
           handle,
+          suspension_epoch: 0,
           partitioned: partition.is_some(),
           lease,
           pump,
@@ -1038,6 +1093,9 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .retain(|_, owner| owner.runtime_id != request.runtime_id);
     state
       .bindings
+      .retain(|_, binding| binding.target.runtime_id != request.runtime_id);
+    state
+      .suspended_bindings
       .retain(|_, binding| binding.target.runtime_id != request.runtime_id);
     drop(state);
     self.changed();
@@ -1252,7 +1310,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       if state.binding_owners.len() >= 1024 && !state.binding_owners.contains_key(&owner_key) {
         return Err("Runtime session-owner limit reached".into());
       }
-      if state.bindings.len() >= 1024 && !state.bindings.contains_key(&key) {
+      if !state.can_publish_binding(&key) {
         return Err("Runtime session-binding limit reached".into());
       }
     }
@@ -1287,6 +1345,15 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         );
     }
     self.ensure_open()?;
+    if !self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .owns_connected_handle(&info, &handle)
+    {
+      return Err("Runtime lost its live connection before session activation".into());
+    }
     if let Err(error) = handle.bind_history(&key, &native_id).await {
       if needs_lease && matches!(error, HistoryActivationError::NotActivated(_)) {
         let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -1313,7 +1380,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       capabilities: info.capabilities,
     };
     let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-    if state.bindings.len() >= 1024 && !state.bindings.contains_key(&key) {
+    if !state.can_publish_binding(&key) {
       return Err("Runtime session-binding limit reached".into());
     }
     self.ensure_open()?;
@@ -1410,6 +1477,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     state.runtimes.clear();
     state.quarantined.clear();
     state.bindings.clear();
+    state.suspended_bindings.clear();
     state.binding_owners.clear();
   }
 }

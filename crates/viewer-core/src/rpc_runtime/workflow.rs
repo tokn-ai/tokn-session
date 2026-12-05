@@ -6,6 +6,14 @@ use tokn_interaction_core::app_tools::{AppToolCall, AppToolReceiptStatus, AppToo
 use tokn_interaction_core::runtime::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 
 impl RpcRuntimeManager {
+  pub(crate) fn app_tool_binding(&self, key: &str) -> Result<Option<RpcSessionBinding>, InteractionError> {
+    self
+      .0
+      .runtimes
+      .app_tool_binding(key)
+      .map(|binding| binding.map(Into::into))
+  }
+
   pub(crate) async fn pending_app_tool_calls(
     &self,
     binding: &RpcSessionBinding,
@@ -125,6 +133,20 @@ impl RpcRuntimeManager {
 
   pub(crate) async fn recover_binding_baseline(&self, binding: &RpcSessionBinding) -> Result<(), InteractionError> {
     self.0.runtimes.recover_binding_baseline(&binding.into()).await
+  }
+
+  pub(crate) async fn recover_suspended_session(
+    &self,
+    key: &str,
+    provider: Provider,
+    native_id: &str,
+  ) -> Result<Option<RpcSessionBinding>, InteractionError> {
+    self
+      .0
+      .runtimes
+      .recover_suspended_session(key, provider, native_id)
+      .await
+      .map(|binding| binding.map(Into::into))
   }
 
   pub(crate) fn subagent_cancellation_receipt(
