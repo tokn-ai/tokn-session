@@ -57,6 +57,7 @@ type Review = {
 };
 type MergeCase = "exact" | "base_moved" | "readback_failure" | "poll_failure" | "blocked_ci";
 type MergeAttempt = { uuid: string; actor: string; base: string; head: string; status: 202 };
+type MergeRevalidationHold = { state: "armed" | "waiting" | "released"; base_sha: string; head_sha: string };
 type PinnedCompare = { base_sha: string; head_sha: string; state: "armed" | "waiting" | "released" };
 type CiInspectionHold = "armed" | "waiting" | "released";
 
@@ -101,7 +102,8 @@ function inlineComments(original_head: string, head: string) {
   return [[original, file], [revised]];
 }
 
-function serve(checkout: string, merge_case: MergeCase, reported_review_decisions: boolean, ci_inspection: boolean) {
+function serve(checkout: string, merge_case: MergeCase, reported_review_decisions: boolean, ci_inspection: boolean,
+  merge_revalidation: boolean) {
   assert.equal(realpathSync(checkout), worker);
   assert.equal(realpathSync(primary), primary);
   const commonDirectory = (path: string) => git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
@@ -138,6 +140,8 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
   let inline_comment_race: "armed" | "comments_read" | "revision_changed" | null = null;
   let ci_inspection_hold: CiInspectionHold | null = null;
   let releaseCiInspection: (() => void) | undefined;
+  let merge_revalidation_hold: MergeRevalidationHold | undefined;
+  let releaseMergeRevalidation: (() => void) | undefined;
 
   function describeCheckRun(id: number, selected: string) {
     const duplicate = id === 4;
@@ -172,7 +176,8 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
       : account;
     assert(["GET", "POST", "PUT"].includes(method));
     assert.equal(typeof endpoint, "string");
-    assert(requests.length < (ci_inspection ? 320 : 256), "Exhausted fixture request budget");
+    const requestBudget = 256 + (ci_inspection ? 64 : 0) + (merge_revalidation ? 48 : 0);
+    assert(requests.length < requestBudget, "Exhausted fixture request budget");
     requests.push(request);
     const response = (body: unknown, status = 200): ApiResponse => ({ status, body });
     const pages = (page: unknown) => {
@@ -336,6 +341,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
     }
     if (method === "PUT" && endpoint === mergeRoute) {
       assert.equal(actor, "reviewer", "Only the approving reviewer may request the fixture merge");
+      if (merge_revalidation) assert(using_token, "Merge must use the fixed reviewer credential");
       const previous = merge_attempts.at(-1);
       assert(include && !merge && (!previous || (merge_case === "blocked_ci" &&
         merge_attempts.length === 1 && previous.uuid === rejected_admission)), "Duplicate merge submission");
@@ -359,6 +365,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
     const pending = merge_attempts.find(({ uuid }) => endpoint === `${mergeRoute}/${uuid}`);
     if (method === "GET" && pending) {
       assert(include && actor === pending.actor, "Merge poll missed its exact actor and admission");
+      if (merge_revalidation) assert(using_token, "Recovery must use the fixed originating credential");
       if (merge_case === "blocked_ci" && pending === merge_attempts[0]) {
         if (!rejected_admission) {
           assert(head === pending.head && base === pending.base, "Git refs changed before CI enforcement");
@@ -368,6 +375,12 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
         merge_polls.push({ actor, uuid: pending.uuid, status: 200, decision: "failed" });
         return response({ status: "failed", details: { message: "Required check Export fixture check is failing" } });
       }
+      const firstPollLost = merge_case === "poll_failure" && merge_polls.length === 0;
+      const lostPollResponse = () => {
+        merge_polls.push({ actor, uuid: pending.uuid, status: 503 });
+        return response({ message: "Temporary fixture merge status outage" }, 503);
+      };
+      if (firstPollLost && merge_revalidation) return lostPollResponse();
       if (!merge) {
         assert(head === pending.head && base === pending.base, "Git refs changed after merge admission");
         if (merge_case === "blocked_ci") {
@@ -387,10 +400,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
         assert.equal(ref(remote, "refs/heads/dev"), sha);
         merge = { sha, base, head, actor };
       }
-      if (merge_case === "poll_failure" && merge_polls.length === 0) {
-        merge_polls.push({ actor, uuid: pending.uuid, status: 503 });
-        return response({ message: "Temporary fixture merge status outage" }, 503);
-      }
+      if (firstPollLost) return lostPollResponse();
       merge_polls.push({ actor, uuid: pending.uuid, status: 200, ...(merge_case === "blocked_ci" && { decision: "merged" }) });
       return response({ status: "merged", details: { sha: merge.sha } });
     }
@@ -411,6 +421,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
           merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
           inline_comment_reads, inline_comment_race, pull_diff_reads,
           ci_inspection_reads, ci_inspection_hold,
+          merge_revalidation_hold,
           merge_attempts, merge_polls, merge_admission: merge_attempts.at(-1)?.uuid ?? null,
           pinned_compare: pinnedCompare ?? null,
           writes: requests.filter(({ method }) => method !== "GET") });
@@ -448,6 +459,27 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
         releaseCiInspection = undefined;
         return Response.json({ state: ci_inspection_hold });
       }
+      if (request.method === "POST" && path === "/merge-revalidation/arm") {
+        if (!merge_revalidation || !opened || !approval || merge_attempts.length || merge_revalidation_hold) {
+          return new Response(null, { status: 409 });
+        }
+        const base_sha = ref(remote, "refs/heads/dev");
+        const head_sha = ref(remote, "refs/heads/export-a");
+        if (approval.commit_id !== head_sha || conclusion(head_sha) !== "success") {
+          return new Response(null, { status: 409 });
+        }
+        merge_revalidation_hold = { state: "armed", base_sha, head_sha };
+        return Response.json(merge_revalidation_hold);
+      }
+      if (request.method === "POST" && path === "/merge-revalidation/release") {
+        if (merge_revalidation_hold?.state !== "waiting" || !releaseMergeRevalidation) {
+          return new Response(null, { status: 409 });
+        }
+        merge_revalidation_hold.state = "released";
+        releaseMergeRevalidation();
+        releaseMergeRevalidation = undefined;
+        return Response.json(merge_revalidation_hold);
+      }
       const release = reviewRelease.exec(path);
       if (request.method === "POST" && release) {
         if (!heldReviews.delete(release[1])) return new Response(null, { status: 404 });
@@ -468,6 +500,13 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
           server.timeout(request, 45);
           ci_inspection_hold = "waiting";
           await new Promise<void>(resolve => { releaseCiInspection = resolve; });
+        }
+        if (merge_revalidation_hold?.state === "armed" && call.actor === "reviewer" && call.method === "GET" &&
+            call.endpoint === pullRoute && call.accept !== diffMedia && reply.status === 200) {
+          assert(call.using_token, "Merge preflight must use the fixed reviewer credential");
+          server.timeout(request, 45);
+          merge_revalidation_hold.state = "waiting";
+          await new Promise<void>(resolve => { releaseMergeRevalidation = resolve; });
         }
         return Response.json(reply);
       } catch (error) {
@@ -526,13 +565,14 @@ async function cli(argv: string[]) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--serve") {
-  const [, checkout, merge_case, reported_review_decisions, ci_inspection] = args;
-  assert.equal(args.length, 5);
+  const [, checkout, merge_case, reported_review_decisions, ci_inspection, merge_revalidation] = args;
+  assert.equal(args.length, 6);
   assert(merge_case === "exact" || merge_case === "base_moved" || merge_case === "readback_failure" ||
     merge_case === "poll_failure" || merge_case === "blocked_ci");
   assert(reported_review_decisions === "0" || reported_review_decisions === "1");
   assert(ci_inspection === "0" || ci_inspection === "1");
-  serve(checkout, merge_case, reported_review_decisions === "1", ci_inspection === "1");
+  assert(merge_revalidation === "0" || (merge_revalidation === "1" && merge_case === "poll_failure"));
+  serve(checkout, merge_case, reported_review_decisions === "1", ci_inspection === "1", merge_revalidation === "1");
 } else {
   await cli(args);
 }

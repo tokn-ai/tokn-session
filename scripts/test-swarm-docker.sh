@@ -49,6 +49,9 @@ Set SWARM_FIXTURE_PINNED_REVIEW_HANDOFF=1 to hand off exact PR revisions between
 teammates in the Grok SSH scenario.
 Set SWARM_FIXTURE_MERGE_STATUS=1 to inspect the exact PR merge status without
 changing the forge, shared project, or local merge attempt in the Grok scenario.
+Set SWARM_FIXTURE_MERGE_REVALIDATION=1 to verify authorization before squash
+and recover the original account and commit pair after an interrupted result.
+This Grok scenario uses the poll_failure merge variant.
 Set SWARM_FIXTURE_CI_INSPECTION=1 to read exact check and status details in the
 Grok scenario and verify they remain private after PR updates and revocation.
 
@@ -85,7 +88,16 @@ case $transport_mode in
   ssh) [[ $provider == grok ]] || fail 'SSH transport requires the Grok review scenario.' ;;
   *) fail 'Choose loopback or ssh after --transport.' ;;
 esac
-merge_case=${SWARM_FIXTURE_MERGE_CASE:-exact}
+merge_revalidation=${SWARM_FIXTURE_MERGE_REVALIDATION:-0}
+case $merge_revalidation in
+  0) merge_case=${SWARM_FIXTURE_MERGE_CASE:-exact} ;;
+  1)
+    [[ $provider == grok ]] || fail 'Merge revalidation requires the Grok review scenario.'
+    merge_case=${SWARM_FIXTURE_MERGE_CASE:-poll_failure}
+    [[ $merge_case == poll_failure ]] || fail 'Merge revalidation uses the poll_failure merge variant.'
+    ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_MERGE_REVALIDATION.' ;;
+esac
 case $merge_case in
   exact) ;;
   base_moved|readback_failure|poll_failure|blocked_ci)
@@ -414,6 +426,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
       printf 'verified_integration_close=%s\n' "$verified_integration_close"
       printf 'pinned_review_handoff=%s\n' "$pinned_review_handoff"
       printf 'merge_status=%s\n' "$merge_status_check"
+      printf 'merge_revalidation=%s\n' "$merge_revalidation"
       printf 'ci_inspection=%s\n' "$ci_inspection"
       printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
       printf 'observer_outage=%s\n' "$observer_outage"
@@ -483,7 +496,7 @@ project() {
   local -a command=(/fixture/out/tokn-swarm)
   [[ ${SWARM_FIXTURE_PROJECT_TEXT:-} == 1 ]] || command+=(--json)
   command+=(--workspace /tmp/swarm-board --state-dir /tmp/swarm-service
-    --tokn-session /fixture/out/tokn-session project --profile /tmp/swarm-profile)
+    --tokn-session /fixture/out/tokn-session project --profile "${SWARM_FIXTURE_PROJECT_PROFILE:-/tmp/swarm-profile}")
   if [[ -n ${SWARM_FIXTURE_PROJECT_PID_FILE:-} ]]; then
     command=(sh -eu -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' sh "$SWARM_FIXTURE_PROJECT_PID_FILE" "${command[@]}")
   fi
@@ -552,10 +565,10 @@ stop_project() {
 }
 
 invite() {
-  local name=$1 target=$2 invitation=/tmp/swarm-invite-$1
+  local name=$1 target=$2 profile=${3:-/tmp/swarm-profile} invitation=/tmp/swarm-invite-$1
   project "$owner" invite "$name" --out "$invitation" >/dev/null
   docker exec "$owner" tar -C /tmp -cf - "swarm-invite-$name" | docker exec -i "$target" tar -C /tmp -xf -
-  project "$target" join --invite "$invitation" >/dev/null
+  SWARM_FIXTURE_PROJECT_PROFILE=$profile project "$target" join --invite "$invitation" >/dev/null
 }
 
 transcript() {

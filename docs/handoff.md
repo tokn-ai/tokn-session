@@ -113,15 +113,22 @@ grace period on the first maintenance sweep after upgrade to state format 12.
 The job keeps an empty observation until a report arrives. Confirmed worker
 unavailability also appears in attention. A new report clears the stale flag.
 The squash command verifies the resulting Git commit's sole parent against
-the selected base. A private local receipt resumes the original GitHub
-request after interruption. A merge onto a different parent is reported as
-a completed remote merge with different ancestry. Shared review evidence
-tracks the PR that GitHub reports.
+the selected base. Immediately before a fresh request, it rechecks project
+membership and the exact selected review. One verified GitHub account reads
+the PR, submits the squash, polls GitHub, and verifies the immutable commit.
+A private local receipt binds the request to that account for recovery.
+Teammates and accounts without that binding can verify the linked PR
+independently. Older receipts remain readable with an unknown account.
+A merge onto a different parent is reported as a completed remote merge with
+different ancestry. Shared review evidence tracks the PR that GitHub reports.
+The isolated Grok fixture exercises authorization changes around submission
+and original-account recovery with `SWARM_FIXTURE_MERGE_REVALIDATION=1`.
 `project merge-status JOB --expect-base BASE --expect-head HEAD` reads the
 saved local attempt, any available GitHub request result, and current PR
 evidence for the selected pair. The original profile and state directory
-can show a saved attempt. A teammate can read the linked PR with their own
-GitHub authorization even when their client has no local receipt.
+can show a saved attempt. Reading its saved admission uses the original
+verified account. Each teammate can read the linked PR with their own GitHub
+authorization.
 The current assignee can use `project complete-integrated` with the exact
 job, retained review epoch, base, head, merge commit, and board revision.
 The assignee's client verifies the linked GitHub PR and immutable merge parent.

@@ -7,8 +7,8 @@ use uuid::Uuid;
 use crate::{print_line, terminal_text};
 
 use super::{
-  AttemptFile, GitCommit, MergeOutcome, Outcome, Phase, Pull, ReviewAuth, ReviewJobs, SharedReviewLink, forge_link,
-  merged_commit, reviewed_parent, validate_commit,
+  AttemptFile, GitCommit, MergeOutcome, Outcome, Phase, Pull, ReviewAuth, ReviewJobs, SharedReviewLink, merged_commit,
+  read_merge_pull, resolve_merge_link, reviewed_parent, validate_commit,
 };
 
 #[derive(Serialize)]
@@ -43,6 +43,8 @@ enum Admission {
   Queued,
   ReportedMerged { merge_commit: String },
   Failed,
+  OriginalAccountRequired,
+  OriginalAccountUnknown,
   Unavailable,
 }
 
@@ -81,8 +83,20 @@ enum Verification {
 
 #[derive(Clone, Copy)]
 struct PendingAttempt {
+  author: Option<u64>,
   request_id: Uuid,
   outcome: Outcome,
+}
+
+impl PendingAttempt {
+  fn for_account(self, active_author: Option<u64>) -> std::result::Result<Self, Admission> {
+    match (self.author, active_author) {
+      (None, _) => Err(Admission::OriginalAccountUnknown),
+      (Some(original), Some(active)) if original == active => Ok(self),
+      (Some(_), Some(_)) => Err(Admission::OriginalAccountRequired),
+      (Some(_), None) => Err(Admission::Unavailable),
+    }
+  }
 }
 
 impl ReviewJobs<'_> {
@@ -101,9 +115,7 @@ impl ReviewJobs<'_> {
     let (local_attempt, pending) = AttemptFile::new(state_dir, self.credential, &link, &reviewed_base, &reviewed_head)
       .and_then(|file| local_status(&file))
       .unwrap_or((LocalAttempt::Unavailable, None));
-    let (forge, admission) = observe_forge(&link, &reviewed_base, &reviewed_head, pending)
-      .await
-      .unwrap_or((Verification::Unavailable, pending.map(|_| Admission::Unavailable)));
+    let (forge, admission) = observe_forge(&link, &reviewed_base, &reviewed_head, pending).await;
     ensure!(
       self.current(job).await?.link == link,
       "The linked PR changed while checking merge status"
@@ -139,7 +151,14 @@ fn local_status(file: &AttemptFile<'_>) -> Result<(LocalAttempt, Option<PendingA
     Phase::Submitting => LocalAttempt::SubmissionUnconfirmed,
     Phase::Pending { request_id, outcome } => {
       ensure!(!request_id.is_nil(), "Invalid saved merge request");
-      return Ok((LocalAttempt::Pending, Some(PendingAttempt { request_id, outcome })));
+      return Ok((
+        LocalAttempt::Pending,
+        Some(PendingAttempt {
+          author: attempt.author,
+          request_id,
+          outcome,
+        }),
+      ));
     }
     Phase::Queued => LocalAttempt::Queued,
     Phase::Merged { commit, .. } => {
@@ -156,19 +175,27 @@ async fn observe_forge(
   base: &str,
   head: &str,
   pending: Option<PendingAttempt>,
-) -> Result<(Verification, Option<Admission>)> {
-  let auth = ReviewAuth::connect().await?;
-  let mut link = forge_link(shared);
-  let repository = auth.repository(&link.repository.full_name).await?;
-  ensure!(
-    repository.id == link.repository.id,
-    "The linked GitHub repository identity changed"
-  );
-  link.repository = repository;
-  let pull = auth.pull(&link.repository, link.number).await?;
-  link.verify(&pull)?;
+) -> (Verification, Option<Admission>) {
+  let auth = ReviewAuth::connect().await.ok();
+  let admission_access = pending.map(|attempt| attempt.for_account(auth.as_ref().map(ReviewAuth::author_id)));
+  let checked = async {
+    let auth = auth.as_ref()?;
+    let link = resolve_merge_link(auth, shared).await.ok()?;
+    let pull = read_merge_pull(auth, &link).await.ok()?;
+    Some((auth, link, pull))
+  }
+  .await;
+  let Some((auth, link, pull)) = checked else {
+    return (
+      Verification::Unavailable,
+      admission_access.map(|access| access.err().unwrap_or(Admission::Unavailable)),
+    );
+  };
   let read_admission = async {
-    let attempt = pending?;
+    let attempt = match admission_access? {
+      Ok(attempt) => attempt,
+      Err(blocked) => return Some(blocked),
+    };
     let observed = auth
       .merge_status(
         &link.repository,
@@ -185,10 +212,10 @@ async fn observe_forge(
       Err(_) => Admission::Unavailable,
     })
   };
-  Ok(tokio::join!(
+  tokio::join!(
     verify_pr(pull, base, head, async |sha| auth.commit(&link.repository, sha).await),
     read_admission,
-  ))
+  )
 }
 
 async fn verify_pr(
@@ -280,6 +307,12 @@ impl Status {
           print_line(format_args!("GitHub request  Reported merge {merge_commit}"))
         }
         Admission::Failed => print_line(format_args!("GitHub request  Failed")),
+        Admission::OriginalAccountRequired => print_line(format_args!(
+          "GitHub request  Switch to the original GitHub account to check this request"
+        )),
+        Admission::OriginalAccountUnknown => print_line(format_args!(
+          "GitHub request  Original GitHub account unknown for this saved request"
+        )),
         Admission::Unavailable => print_line(format_args!("GitHub request  Unavailable")),
       }?;
     }
@@ -376,14 +409,17 @@ mod tests {
     assert!(!state_dir.exists());
 
     let request_id = Uuid::new_v4();
-    file.save(Phase::Pending {
-      request_id,
-      outcome: Outcome::Squashed,
-    })?;
+    file.save(
+      71,
+      Phase::Pending {
+        request_id,
+        outcome: Outcome::Squashed,
+      },
+    )?;
     let before = std::fs::read(&file.path)?;
     let (local, pending) = local_status(&file)?;
     assert!(matches!(local, LocalAttempt::Pending));
-    assert_eq!(pending.unwrap().request_id, request_id);
+    assert!(matches!(pending, Some(attempt) if attempt.request_id == request_id && attempt.author == Some(71)));
     let next_head = "c".repeat(40);
     let next = AttemptFile::new(&state_dir, &profile, &link, &base, &next_head)?;
     assert!(matches!(
@@ -392,12 +428,44 @@ mod tests {
     ));
     assert_eq!(std::fs::read(&file.path)?, before);
     assert!(!file.path.with_extension("operation.lock").exists());
-    file.save(Phase::Queued)?;
+    file.save(71, Phase::Queued)?;
     assert!(matches!(local_status(&file)?, (LocalAttempt::Queued, None)));
     let other = Credential::generate(profile.project_id, Uuid::new_v4());
     let other = AttemptFile::new(&state_dir, &other, &link, &base, &head)?;
     assert!(matches!(local_status(&other)?, (LocalAttempt::None, None)));
     assert!(!other.path.parent().unwrap().exists());
+    Ok(())
+  }
+
+  #[test]
+  fn pending_admission_requires_its_saved_github_account() -> Result<()> {
+    let request_id = Uuid::new_v4();
+    let pending = PendingAttempt {
+      author: Some(71),
+      request_id,
+      outcome: Outcome::Squashed,
+    };
+    assert!(matches!(pending.for_account(Some(71)), Ok(attempt) if attempt.request_id == request_id));
+    assert!(matches!(pending.for_account(None), Err(Admission::Unavailable)));
+    let blocked = pending
+      .for_account(Some(72))
+      .err()
+      .expect("another account must be blocked");
+    let legacy = PendingAttempt {
+      author: None,
+      ..pending
+    }
+    .for_account(Some(71))
+    .err()
+    .expect("an attempt without a recorded account must be blocked");
+    assert_eq!(
+      serde_json::to_value(blocked)?,
+      serde_json::json!({"state": "original_account_required"})
+    );
+    assert_eq!(
+      serde_json::to_value(legacy)?,
+      serde_json::json!({"state": "original_account_unknown"})
+    );
     Ok(())
   }
 

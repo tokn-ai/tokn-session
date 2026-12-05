@@ -5,13 +5,12 @@ use serde::{Deserialize, Serialize};
 use tokn_session_storage::{read_private_json, try_acquire_private_lock, update_private_json};
 use uuid::Uuid;
 
-use crate::forge::{
-  GitCommit, GitHub, GitHubCliNotStarted, MergeAdmission, MergeOutcome, Pull, ReviewAuth, validate_commit,
-};
+use crate::forge::{GitCommit, GitHubCliNotStarted, MergeAdmission, MergeOutcome, Pull, ReviewAuth, validate_commit};
 use crate::review::ReviewLink;
 
 use super::super::Credential;
 use super::super::integration_close::IntegrationPin;
+use super::super::review_history::verify_repository;
 use super::{CiState, ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, pull_evidence, selected};
 
 mod status;
@@ -58,7 +57,31 @@ struct Attempt {
   link: SharedReviewLink,
   base: String,
   head: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  author: Option<u64>,
   phase: Phase,
+}
+
+impl Attempt {
+  fn applies_to_open_pull(&self, live_head: &str) -> bool {
+    match self.phase {
+      Phase::Rejected => false,
+      // The unconfirmed request was pinned to its original head.
+      Phase::Submitting => self.head == live_head,
+      _ => true,
+    }
+  }
+
+  fn verify_author(&self, author: u64) -> Result<()> {
+    let original = self
+      .author
+      .context("The original GitHub account for this merge attempt is unknown. Inspect the linked PR on GitHub")?;
+    ensure!(
+      original == author,
+      "Switch to the original GitHub account to recover this merge attempt"
+    );
+    Ok(())
+  }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -107,14 +130,8 @@ impl ReviewJobs<'_> {
     validate_commit(&pin.head_sha).context("Use the full head SHA from the selected PR review")?;
     validate_commit(&pin.merge_commit).context("Use the full merge commit SHA from the selected integration")?;
 
-    let mut link = forge_link(link);
     let auth = ReviewAuth::connect().await?;
-    let repository = auth.repository(&link.repository.full_name).await?;
-    ensure!(
-      repository.id == link.repository.id,
-      "The linked GitHub repository identity changed"
-    );
-    link.repository = repository;
+    let link = resolve_merge_link(&auth, link).await?;
     let pull = auth.pull(&link.repository, link.number).await?;
     let commit = selected_integration_commit(&link, &pull, pin)?;
 
@@ -136,22 +153,41 @@ impl ReviewJobs<'_> {
     let normalized_base = expected_base.to_ascii_lowercase();
     let normalized_head = expected_head.to_ascii_lowercase();
     let (expected_base, expected_head) = (normalized_base.as_str(), normalized_head.as_str());
-    let view = self.current(job).await?;
-    let link = forge_link(&view.link);
-    let file = AttemptFile::new(state_dir, self.credential, &view.link, expected_base, expected_head)?;
+    let mut view = self.current(job).await?;
+    let shared_link = view.link.clone();
+    let file = AttemptFile::new(state_dir, self.credential, &shared_link, expected_base, expected_head)?;
     // Several jobs can link the same PR. Give this client one writer per PR.
     let _lease = try_acquire_private_lock(&file.path.with_extension("operation.lock"))
       .map_err(anyhow::Error::msg)?
       .context("Another local merge is checking this pull request")?;
     let attempt = file.load()?;
-    let pull = link.current().await?;
+    let auth = ReviewAuth::connect().await?;
+    let link = resolve_merge_link(&auth, &shared_link).await?;
+    let pull = read_merge_pull(&auth, &link).await?;
     let (pull, commit, outcome) = if pull.merged {
       let commit = merged_commit(&pull, expected_head)?;
-      let outcome = file.recover(&link, attempt.as_ref(), &commit).await?;
+      let outcome = file.recover(&auth, &link, attempt.as_ref(), &commit).await?;
       (pull, commit, outcome)
     } else {
-      let (commit, outcome) = file.advance(&link, &view, &pull, attempt.as_ref()).await?;
-      let observed = link.current().await.with_context(|| {
+      let (commit, outcome) = if let Some(attempt) = attempt
+        .as_ref()
+        .filter(|attempt| attempt.applies_to_open_pull(&pull.head.sha))
+      {
+        file.resume(&auth, &link, attempt).await?
+      } else {
+        selected(&view, expected_base, expected_head)?;
+        ensure!(
+          pull.base.sha == expected_base && pull.head.sha == expected_head,
+          "The PR base or head changed. Refresh the review before acting"
+        );
+        ensure!(pull.state == "open", "The linked pull request is closed");
+        ensure!(!pull.draft, "Mark the PR ready for review before requesting a merge");
+        let latest = self.current(job).await?;
+        verify_submission_view(&view, &latest, expected_base, expected_head)?;
+        view = latest;
+        file.submit(&auth, &link).await?
+      };
+      let observed = read_merge_pull(&auth, &link).await.with_context(|| {
         format!("GitHub reported merge {commit}. Rerun the same command to verify it against the PR")
       })?;
       ensure!(
@@ -160,7 +196,8 @@ impl ReviewJobs<'_> {
       );
       (observed, commit, outcome)
     };
-    let parent = GitHub::commit(&link.repository, &commit)
+    let parent = auth
+      .commit(&link.repository, &commit)
       .await
       .with_context(|| {
         format!("GitHub merged as {commit}. Its parent is unavailable; rerun the same command to verify it")
@@ -200,6 +237,28 @@ impl ReviewJobs<'_> {
   }
 }
 
+async fn resolve_merge_link(auth: &ReviewAuth, shared: &SharedReviewLink) -> Result<ReviewLink> {
+  let mut link = forge_link(shared);
+  link.repository = verify_repository(shared, auth.repository(&shared.repository).await?)?;
+  Ok(link)
+}
+
+async fn read_merge_pull(auth: &ReviewAuth, link: &ReviewLink) -> Result<Pull> {
+  let pull = auth.pull(&link.repository, link.number).await?;
+  link.verify(&pull)?;
+  Ok(pull)
+}
+
+fn verify_submission_view(initial: &ProjectReview, latest: &ProjectReview, base: &str, head: &str) -> Result<()> {
+  ensure!(
+    latest.link == initial.link && latest.epoch == initial.epoch,
+    "The shared PR review changed. Refresh the review before requesting a merge"
+  );
+  let evidence = selected(latest, base, head)?;
+  ensure!(!evidence.draft, "Refresh the project review after marking the PR ready");
+  Ok(())
+}
+
 impl AttemptFile<'_> {
   fn load(&self) -> Result<Option<Attempt>> {
     let record: Option<Attempt> = read_private_json(&self.path, MAX_ATTEMPT_BYTES).map_err(anyhow::Error::msg)?;
@@ -207,15 +266,20 @@ impl AttemptFile<'_> {
       record.as_ref().is_none_or(|attempt| attempt.link == *self.link),
       "The saved merge attempt refers to a different pull request binding"
     );
+    ensure!(
+      record.as_ref().is_none_or(|attempt| attempt.author != Some(0)),
+      "The saved merge attempt has an invalid GitHub account"
+    );
     Ok(record)
   }
 
-  fn save(&self, phase: Phase) -> Result<()> {
+  fn save(&self, author: u64, phase: Phase) -> Result<()> {
     update_private_json(&self.path, MAX_ATTEMPT_BYTES, |_| {
       Ok(Attempt {
         link: self.link.clone(),
         base: self.base.to_owned(),
         head: self.head.to_owned(),
+        author: Some(author),
         phase,
       })
     })
@@ -227,106 +291,108 @@ impl AttemptFile<'_> {
     attempt.base == self.base && attempt.head == self.head
   }
 
-  async fn advance(
-    &self,
-    link: &ReviewLink,
-    view: &ProjectReview,
-    pull: &Pull,
-    attempt: Option<&Attempt>,
-  ) -> Result<(String, Outcome)> {
-    if let Some(attempt) = attempt.filter(|attempt| match attempt.phase {
-      Phase::Rejected => false,
-      // A pending request on GitHub is pinned to the former head.
-      Phase::Submitting => attempt.head == pull.head.sha,
-      _ => true,
-    }) {
-      ensure!(
-        self.same_review(attempt),
-        "Reconcile the existing merge attempt using its original base {} and head {}",
-        attempt.base,
-        attempt.head
-      );
-      return match &attempt.phase {
-        Phase::Pending { request_id, outcome } => self.wait(link, *request_id, *outcome).await,
-        Phase::Queued => bail!("{QUEUED}"),
-        Phase::Merged { commit, outcome } => Ok((commit.clone(), *outcome)),
-        Phase::Submitting => bail!(concat!(
-          "The earlier GitHub merge request has no confirmed admission. ",
-          "Check the linked PR on GitHub and rerun this command once GitHub reports a merge."
-        )),
-        Phase::Rejected => unreachable!(),
-      };
-    }
-
-    let evidence = selected(view, self.base, self.head)?;
+  async fn resume(&self, auth: &ReviewAuth, link: &ReviewLink, attempt: &Attempt) -> Result<(String, Outcome)> {
     ensure!(
-      pull.base.sha == evidence.base_sha && pull.head.sha == evidence.head_sha,
-      "The PR base or head changed. Refresh the review before acting"
+      self.same_review(attempt),
+      "Reconcile the existing merge attempt using its original base {} and head {}",
+      attempt.base,
+      attempt.head
     );
-    ensure!(pull.state == "open", "The linked pull request is closed");
-    ensure!(!pull.draft, "Mark the PR ready for review before requesting a merge");
-    self.save(Phase::Submitting)?;
-    let admission = GitHub::request_squash(&link.repository, link.number, self.head).await;
+    attempt.verify_author(auth.author_id())?;
+    match &attempt.phase {
+      Phase::Pending { request_id, outcome } => self.wait(auth, link, *request_id, *outcome).await,
+      Phase::Queued => bail!("{QUEUED}"),
+      Phase::Merged { commit, outcome } => Ok((commit.clone(), *outcome)),
+      Phase::Submitting => bail!(concat!(
+        "The earlier GitHub merge request has no confirmed admission. ",
+        "Check the linked PR on GitHub and rerun this command once GitHub reports a merge."
+      )),
+      Phase::Rejected => unreachable!(),
+    }
+  }
+
+  async fn submit(&self, auth: &ReviewAuth, link: &ReviewLink) -> Result<(String, Outcome)> {
+    let author = auth.author_id();
+    self.save(author, Phase::Submitting)?;
+    let admission = auth.request_squash(&link.repository, link.number, self.head).await;
     if let Err(error) = &admission
       && error.is::<GitHubCliNotStarted>()
     {
-      self.save(Phase::Rejected)?;
+      self.save(author, Phase::Rejected)?;
     }
     let (request_id, outcome) = match admission
       .context("GitHub did not confirm admission of the squash request. Inspect the linked PR before retrying")?
     {
       MergeAdmission::Pending(request_id) => (request_id, Outcome::Squashed),
       MergeAdmission::ExistingRequest(request_id) => (request_id, Outcome::AlreadyMerged),
-      MergeAdmission::AlreadyMerged(commit) => return self.remember_merged(commit, Outcome::AlreadyMerged),
+      MergeAdmission::AlreadyMerged(commit) => return self.remember_merged(author, commit, Outcome::AlreadyMerged),
       MergeAdmission::Enqueued => {
-        self.save(Phase::Queued)?;
+        self.save(author, Phase::Queued)?;
         bail!("{QUEUED}");
       }
       MergeAdmission::Rejected(status) => {
-        self.save(Phase::Rejected)?;
+        self.save(author, Phase::Rejected)?;
         bail!("GitHub rejected the squash request (HTTP {status}). Inspect the PR before retrying");
       }
     };
     self
-      .save(Phase::Pending { request_id, outcome })
+      .save(author, Phase::Pending { request_id, outcome })
       .with_context(|| format!("Could not save GitHub merge request {request_id}"))?;
-    self.wait(link, request_id, outcome).await
+    self.wait(auth, link, request_id, outcome).await
   }
 
-  async fn wait(&self, link: &ReviewLink, request_id: Uuid, outcome: Outcome) -> Result<(String, Outcome)> {
-    match GitHub::wait_squash(
-      &link.repository,
-      link.number,
-      outcome.expected_head(self.head),
-      request_id,
-    )
-    .await
-    .with_context(|| format!("Rerun the same command to check GitHub merge request {request_id}"))?
+  async fn wait(
+    &self,
+    auth: &ReviewAuth,
+    link: &ReviewLink,
+    request_id: Uuid,
+    outcome: Outcome,
+  ) -> Result<(String, Outcome)> {
+    let author = auth.author_id();
+    match auth
+      .wait_squash(
+        &link.repository,
+        link.number,
+        outcome.expected_head(self.head),
+        request_id,
+      )
+      .await
+      .with_context(|| format!("Rerun the same command to check GitHub merge request {request_id}"))?
     {
-      MergeOutcome::Merged(commit) => self.remember_merged(commit, outcome),
+      MergeOutcome::Merged(commit) => self.remember_merged(author, commit, outcome),
       MergeOutcome::Failed => {
-        self.save(Phase::Rejected)?;
+        self.save(author, Phase::Rejected)?;
         bail!("GitHub could not merge the PR under its current requirements")
       }
       MergeOutcome::Enqueued => {
-        self.save(Phase::Queued)?;
+        self.save(author, Phase::Queued)?;
         bail!("{QUEUED}");
       }
     }
   }
 
-  fn remember_merged(&self, commit: String, outcome: Outcome) -> Result<(String, Outcome)> {
+  fn remember_merged(&self, author: u64, commit: String, outcome: Outcome) -> Result<(String, Outcome)> {
     self
-      .save(Phase::Merged {
-        commit: commit.clone(),
-        outcome,
-      })
+      .save(
+        author,
+        Phase::Merged {
+          commit: commit.clone(),
+          outcome,
+        },
+      )
       .with_context(|| format!("GitHub reported merge {commit}, and saving the local merge receipt failed"))?;
     Ok((commit, outcome))
   }
 
-  async fn recover(&self, link: &ReviewLink, attempt: Option<&Attempt>, observed: &str) -> Result<Outcome> {
-    let Some(attempt) = attempt.filter(|attempt| self.same_review(attempt)) else {
+  async fn recover(
+    &self,
+    auth: &ReviewAuth,
+    link: &ReviewLink,
+    attempt: Option<&Attempt>,
+    observed: &str,
+  ) -> Result<Outcome> {
+    let author = auth.author_id();
+    let Some(attempt) = attempt.filter(|attempt| self.same_review(attempt) && attempt.author == Some(author)) else {
       return Ok(Outcome::AlreadyMerged);
     };
     match &attempt.phase {
@@ -339,20 +405,23 @@ impl AttemptFile<'_> {
       }
       Phase::Pending { request_id, outcome } => {
         // GitHub can expire the async receipt even though the PR remains merged.
-        match GitHub::wait_squash(
-          &link.repository,
-          link.number,
-          outcome.expected_head(self.head),
-          *request_id,
-        )
-        .await
+        match auth
+          .wait_squash(
+            &link.repository,
+            link.number,
+            outcome.expected_head(self.head),
+            *request_id,
+          )
+          .await
         {
           Ok(MergeOutcome::Merged(commit)) => {
             ensure!(
               commit == observed,
               "GitHub reports merge {observed}; the admitted merge returned {commit}"
             );
-            self.remember_merged(commit, *outcome).map(|(_, outcome)| outcome)
+            self
+              .remember_merged(author, commit, *outcome)
+              .map(|(_, outcome)| outcome)
           }
           _ => Ok(Outcome::AlreadyMerged),
         }
@@ -404,6 +473,7 @@ fn reviewed_parent(object: &GitCommit, expected_base: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
   use crate::forge::PullRef;
+  use crate::project::reviews::ReviewEvidence;
 
   use super::*;
 
@@ -502,5 +572,94 @@ mod tests {
       };
       assert_eq!(reviewed_parent(&object, &base).ok(), result);
     }
+  }
+
+  #[test]
+  fn fresh_submission_needs_the_same_open_review_after_forge_preflight() {
+    let (link, pin, _) = integration_fixture();
+    let initial = ProjectReview {
+      link: SharedReviewLink {
+        repository_id: link.repository.id,
+        repository: link.repository.full_name,
+        number: link.number,
+        base_branch: link.base_branch,
+        head_branch: link.head_branch,
+      },
+      revision: 1,
+      epoch: pin.epoch,
+      evidence: Some(ReviewEvidence {
+        base_sha: pin.base_sha.clone(),
+        head_sha: pin.head_sha.clone(),
+        ci: CiState::Pending,
+        failure_diagnostics: None,
+        open: true,
+        draft: false,
+        merged: false,
+        merge_commit: None,
+      }),
+      feedback: Vec::new(),
+    };
+    let check = |latest: &ProjectReview| verify_submission_view(&initial, latest, &pin.base_sha, &pin.head_sha);
+    let mut updated = initial.clone();
+    updated.revision += 1;
+    updated.evidence.as_mut().unwrap().ci = CiState::Passing;
+    check(&updated).unwrap();
+
+    let changes: [fn(&mut ProjectReview); 6] = [
+      |view| view.link.number += 1,
+      |view| view.epoch += 1,
+      |view| view.evidence.as_mut().unwrap().base_sha = "e".repeat(40),
+      |view| view.evidence.as_mut().unwrap().head_sha = "e".repeat(40),
+      |view| view.evidence.as_mut().unwrap().open = false,
+      |view| view.evidence.as_mut().unwrap().draft = true,
+    ];
+    for change in changes {
+      let mut updated = initial.clone();
+      change(&mut updated);
+      assert!(check(&updated).is_err());
+    }
+  }
+
+  #[test]
+  fn legacy_merge_attempt_has_no_account_and_new_attempt_verifies_its_author() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let credential = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    let link = SharedReviewLink {
+      repository_id: 42,
+      repository: "fixture/reviews".into(),
+      number: 7,
+      base_branch: "dev".into(),
+      head_branch: "worker".into(),
+    };
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+    let file = AttemptFile::new(dir.path(), &credential, &link, &base, &head)?;
+    let request_id = Uuid::new_v4();
+    file.save(
+      71,
+      Phase::Pending {
+        request_id,
+        outcome: Outcome::Squashed,
+      },
+    )?;
+    let attempt = file.load()?.unwrap();
+    attempt.verify_author(71)?;
+    assert!(
+      attempt
+        .verify_author(72)
+        .unwrap_err()
+        .to_string()
+        .contains("original GitHub account")
+    );
+
+    let mut legacy = serde_json::to_value(attempt)?;
+    legacy.as_object_mut().unwrap().remove("author");
+    std::fs::write(&file.path, serde_json::to_vec(&legacy)?)?;
+    let attempt = file.load()?.unwrap();
+    assert!(file.same_review(&attempt));
+    assert!(attempt.author.is_none());
+    assert!(attempt.verify_author(71).unwrap_err().to_string().contains("unknown"));
+    assert!(matches!(attempt.phase, Phase::Pending { request_id: id, .. } if id == request_id));
+    Ok(())
   }
 }
