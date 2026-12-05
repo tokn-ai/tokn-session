@@ -1142,7 +1142,7 @@ mod tests {
   async fn native_watcher_targets_an_appended_rollout_file() {
     // The macOS temporary directory can use an alias that FSEvents
     // canonicalizes. The returned path uses the provider's spelling.
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::Builder::new().prefix("tokn-viewer-watch-").tempdir().unwrap();
     let root = directory.path().join("codex-sessions");
     std::fs::create_dir(&root).unwrap();
     let path = root.join("active.jsonl");
@@ -1194,10 +1194,14 @@ mod tests {
   async fn probe_fsevents_delivery(path: &Path) {
     // A busy FSEvents daemon can delay a one-off callback. Keep touching the
     // test-only fence until the bounded raw receive confirms delivery.
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
     loop {
       tokio::time::sleep(Duration::from_millis(500)).await;
-      file.write_all(b".").unwrap();
+      OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b".")
+        .unwrap();
     }
   }
 
