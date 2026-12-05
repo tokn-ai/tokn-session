@@ -1,9 +1,17 @@
 use super::{MODEL, configure_with_models, wait_idle};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, env, fs, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+  collections::BTreeSet,
+  env, fs,
+  path::{Path, PathBuf},
+  sync::Mutex,
+  time::Duration,
+};
 use tokn_interaction_tests::{ModelServer, ModelStep, ModelToolCall, TestResult};
 use tokn_session_sdk::{
-  Client, DeliveryMode, Error, ErrorKind, InputDeliveryStatus, Message, Provider, Session, SessionSnapshot, Uuid,
+  Client, DeliveryMode, Error, ErrorKind, HistoryProvider, InputDeliveryStatus, Message, Provider, RuntimeProfileInput,
+  Session, SessionControlAvailability, SessionControlRuntime, SessionQuery, SessionSnapshot,
+  SessionSubagentCapabilities, Uuid,
   zcode::{
     ZCodeStockSubagentModels, ZCodeSubagentAttachment, ZCodeSubagentConfiguration, ZCodeSubagentModel,
     ZCodeSubagentProfile, ZCodeSubagentSource,
@@ -24,6 +32,8 @@ const EXPLORE_MARKER: &str = "FIXTURE_ZCODE_PROFILE_EXPLORE";
 const DISK_MARKER: &str = "FIXTURE_ZCODE_PROFILE_DISK";
 const DISK_DESCRIPTION: &str = "Native fixture agent";
 const MANAGED_DESCRIPTION: &str = "Managed fixture profile";
+const QODER_ID: &str = "11111111-1111-4111-8111-111111111111";
+const QODER_MESSAGE: &str = "Discover capabilities for this saved Qoder conversation.";
 
 struct Probe {
   label: &'static str,
@@ -148,7 +158,10 @@ async fn sdk_configures_zcode_subagent_profiles_across_recovery() -> TestResult 
     true,
   )?;
   profile.name = PROFILE.into();
-  let native_config = PathBuf::from(env::var("HOME")?).join(".zcode/cli/config.json");
+  let trace = install_capability_trace(&root, &mut profile)?;
+  let home = PathBuf::from(env::var("HOME")?);
+  write_qoder_history(&home, &project_dir)?;
+  let native_config = home.join(".zcode/cli/config.json");
   let native_config_before = fs::read(&native_config)?;
   let original = managed_configuration(INITIAL_MARKER, CUSTOM_MODEL);
   let updated = managed_configuration(UPDATED_MARKER, EXPLORE_MODEL);
@@ -290,6 +303,20 @@ async fn sdk_configures_zcode_subagent_profiles_across_recovery() -> TestResult 
   );
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
   assert_eq!(model.requests().len(), model_requests_before_recovery);
+  let (qoder, qoder_key) = read_qoder_history(&client).await?;
+  let detached = zcode_capabilities(&inherited_binding.key, None);
+  let other = SessionSubagentCapabilities {
+    session_key: qoder_key,
+    runtime: None,
+    saved_configuration: SessionControlAvailability::Unsupported,
+    list_children: SessionControlAvailability::Unsupported,
+    cancel_child: SessionControlAvailability::Unsupported,
+    child_interactions: SessionControlAvailability::Unsupported,
+  };
+  assert_passive_capabilities(&inherited, &detached, &model, &trace).await?;
+  assert_passive_capabilities(&qoder, &other, &model, &trace).await?;
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  let detached_activity = activity(&model, &trace)?;
 
   let managed_attach = managed.attach().await?;
   let fallback_attach = inherited.attach().await?;
@@ -305,6 +332,24 @@ async fn sdk_configures_zcode_subagent_profiles_across_recovery() -> TestResult 
     inherited.zcode_subagent_configuration().await?.attachment,
     attached(fallback.revision, fallback.revision)
   );
+  let old_runtime = client
+    .runtime_inventory()
+    .await?
+    .runtimes
+    .into_iter()
+    .find(|runtime| runtime.instance_id == fallback_attach.instance_id)
+    .ok_or("Missing runtime for the built-in fallback session")?;
+  let attached_activity = activity(&model, &trace)?;
+  assert_eq!(attached_activity.launches, detached_activity.launches + 1);
+  assert!(attached_activity.native_requests > detached_activity.native_requests);
+  let attached_capabilities = zcode_capabilities(
+    &inherited_binding.key,
+    Some(SessionControlRuntime {
+      runtime_id: old_runtime.runtime_id.clone(),
+      instance_id: old_runtime.instance_id.clone(),
+    }),
+  );
+  assert_passive_capabilities(&inherited, &attached_capabilities, &model, &trace).await?;
 
   let recovered = send_and_observe(&managed, &model, &RECOVERED).await?;
   let fallback_snapshot = send_and_observe(&inherited, &model, &FALLBACK).await?;
@@ -334,14 +379,9 @@ async fn sdk_configures_zcode_subagent_profiles_across_recovery() -> TestResult 
   let before_restore = bound_session(&inherited, before_restore).await?;
   assert_eq!(before_restore.native_id, inherited_binding.native_id);
   assert_eq!(before_restore.instance, fallback_attach.instance_id);
-  let old_runtime = client
-    .runtime_inventory()
-    .await?
-    .runtimes
-    .into_iter()
-    .find(|runtime| runtime.instance_id == fallback_attach.instance_id)
-    .ok_or("Missing runtime for the built-in fallback session")?;
   assert!(client.close_runtime(Uuid::new_v4(), &old_runtime).await?);
+  assert_passive_capabilities(&inherited, &detached, &model, &trace).await?;
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
 
   let restored_attach = inherited.attach().await?;
   assert_eq!(restored_attach.session_key, inherited_binding.key);
@@ -367,6 +407,117 @@ async fn sdk_configures_zcode_subagent_profiles_across_recovery() -> TestResult 
   assert_eq!(fs::read(native_config)?, native_config_before);
   assert_eq!(fs::read_to_string(disk_agent)?, disk_definition);
   Ok(())
+}
+
+fn install_capability_trace(root: &Path, profile: &mut RuntimeProfileInput) -> TestResult<PathBuf> {
+  let script = root.join("zcode-subagent-capability-trace.cjs");
+  let trace = root.join("zcode-subagent-capability-trace.txt");
+  fs::write(&script, include_str!("subagent_capability_trace.cjs"))?;
+  fs::write(&trace, [])?;
+  profile
+    .environment
+    .as_mut()
+    .ok_or("Missing ZCode fixture environment")?
+    .extend([
+      ("NODE_OPTIONS".into(), format!("--require=\"{}\"", script.display())),
+      (
+        "TOKN_SDK_ZCODE_CAPABILITY_TRACE".into(),
+        trace.to_string_lossy().into_owned(),
+      ),
+    ]);
+  Ok(trace)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Activity {
+  model_requests: usize,
+  native_requests: usize,
+  launches: usize,
+  version_probes: usize,
+}
+
+fn activity(model: &ModelServer, trace: &Path) -> TestResult<Activity> {
+  let events = fs::read_to_string(trace)?;
+  Ok(Activity {
+    model_requests: model.requests().len(),
+    native_requests: events.lines().filter(|event| event.starts_with("request ")).count(),
+    launches: events.lines().filter(|event| *event == "launch").count(),
+    version_probes: events.lines().filter(|event| *event == "version").count(),
+  })
+}
+
+fn zcode_capabilities(session_key: &str, runtime: Option<SessionControlRuntime>) -> SessionSubagentCapabilities {
+  let live = if runtime.is_some() {
+    SessionControlAvailability::Available
+  } else {
+    SessionControlAvailability::NeedsAttachment
+  };
+  SessionSubagentCapabilities {
+    session_key: session_key.into(),
+    runtime,
+    saved_configuration: SessionControlAvailability::Available,
+    list_children: live,
+    cancel_child: live,
+    child_interactions: SessionControlAvailability::Unsupported,
+  }
+}
+
+async fn assert_passive_capabilities(
+  session: &Session,
+  expected: &SessionSubagentCapabilities,
+  model: &ModelServer,
+  trace: &Path,
+) -> TestResult {
+  let before = activity(model, trace)?;
+  let observed = session.subagent_capabilities().await?;
+  assert_eq!(&observed, expected);
+  assert_eq!(activity(model, trace)?, before);
+  Ok(())
+}
+
+fn write_qoder_history(home: &Path, project: &Path) -> TestResult {
+  let history = home.join(".qoder/projects/subagent-capabilities");
+  fs::create_dir_all(&history)?;
+  let row = json!({
+    "uuid": "synthetic-qoder-user",
+    "parentUuid": null,
+    "isSidechain": false,
+    "cwd": project,
+    "sessionId": QODER_ID,
+    "timestamp": "2026-01-01T00:00:00Z",
+    "type": "user",
+    "message": {"role": "user", "content": QODER_MESSAGE}
+  });
+  fs::write(history.join(format!("{QODER_ID}.jsonl")), format!("{row}\n"))?;
+  Ok(())
+}
+
+async fn read_qoder_history(client: &Client) -> TestResult<(Session, String)> {
+  let query = SessionQuery {
+    providers: vec![HistoryProvider::Qoder],
+    ..Default::default()
+  };
+  let entry = tokio::time::timeout(Duration::from_secs(20), async {
+    loop {
+      let page = client.list_sessions(&query, None, 8).await?;
+      if let Some(entry) = page.sessions.into_iter().find(|entry| entry.session_id == QODER_ID) {
+        return Ok::<_, Error>(entry);
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+  })
+  .await
+  .map_err(|_| "The SDK session index did not register the synthetic Qoder session")??;
+  let session = client.session_by_key(entry.session_key.clone());
+  assert!(
+    session
+      .history(None, 8)
+      .await?
+      .events
+      .iter()
+      .any(|event| event.role.as_deref() == Some("user") && event.summary.contains(QODER_MESSAGE))
+  );
+  Ok((session, entry.session_key))
 }
 
 fn managed_configuration(marker: &str, model: &str) -> ZCodeSubagentConfiguration {

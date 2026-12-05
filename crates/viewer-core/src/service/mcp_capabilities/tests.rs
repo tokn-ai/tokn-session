@@ -1,6 +1,15 @@
+use super::SessionMcpAvailability::{NeedsAttachment, NeedsRecovery};
 use super::*;
-use crate::{repository::ViewerRepository, service::tests::service_with_indexed_headers};
-use std::{path::PathBuf, sync::Arc};
+use crate::{
+  model::{SessionLocator, encode_session_key},
+  repository::ViewerRepository,
+  rpc_runtime::RpcSessionBinding,
+  service::{session_control_support::snapshot_matches_session, tests::service_with_indexed_headers},
+};
+use std::{
+  path::{Path, PathBuf},
+  sync::Arc,
+};
 use tokn_interaction_core::{Capabilities, ErrorKind, ExecutionState, RuntimeDescriptor, SessionState, SessionTarget};
 use tokn_session_core::{LoadedSession, SessionHeader};
 
