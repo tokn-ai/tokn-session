@@ -30,3 +30,4 @@ sha2 = "0.10"
 
 [dev-dependencies]
 tokn-session-sdk.workspace = true
+tokn-zcode-adapter.workspace = true

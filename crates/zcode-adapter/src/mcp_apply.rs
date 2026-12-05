@@ -64,9 +64,8 @@ impl ZCodeAdapter {
       .verify_mcp_generation(id, next_generation)
       .await
       .map_err(|_| unconfirmed_activation())?;
-    inner.bind(id).await.map_err(|_| unconfirmed_activation())?;
     inner
-      .verify_mcp_generation(id, next_generation)
+      .bind(id, BindGeneration::Required(next_generation))
       .await
       .map_err(|_| unconfirmed_activation())?;
     inner.check_target(target).map_err(|_| unconfirmed_activation())?;

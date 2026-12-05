@@ -6720,6 +6720,7 @@ dependencies = [
  "tokn-pi-adapter",
  "tokn-pi-protocol",
  "tokn-session-sdk",
+ "tokn-zcode-adapter",
  "uuid",
 ]
 

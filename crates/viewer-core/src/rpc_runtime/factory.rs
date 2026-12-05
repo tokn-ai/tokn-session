@@ -74,6 +74,13 @@ impl RuntimeHandle for InstalledHandle {
     self.handle.adapter()
   }
 
+  fn verify_resident_session<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    self.handle.verify_resident_session(target)
+  }
+
   fn inspect_zcode_mcp_activation<'a>(
     &'a self,
     target: &'a SessionTarget,
@@ -744,12 +751,13 @@ impl core_runtime::RuntimeHandle for Handle {
     target: &'a SessionTarget,
   ) -> AdapterFuture<'a, Result<(), InteractionError>> {
     Box::pin(async move {
-      let Self::Codex { adapter, .. } = self else {
-        return Err(InteractionError::unsupported(
+      match self {
+        Self::Codex { adapter, .. } => adapter.verify_resident_session(target).await,
+        Self::ZCode { adapter, .. } => adapter.verify_resident_session(target).await,
+        _ => Err(InteractionError::unsupported(
           "This runtime cannot verify a resident session after event overflow",
-        ));
-      };
-      adapter.verify_resident_session(target).await
+        )),
+      }
     })
   }
 

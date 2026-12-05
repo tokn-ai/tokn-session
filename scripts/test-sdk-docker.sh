@@ -5,25 +5,29 @@ umask 077
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
   cat <<'USAGE'
-Usage: TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode scripts/test-sdk-docker.sh
+Usage: TOKN_SDK_ARTIFACTS_DIR=/path/to/linux/sdk-artifacts \
+       TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode scripts/test-sdk-docker.sh
 
-Requires OpenCode 2.3.2 for the cached builder image's architecture, jq, and
-Docker. Prepull docker.io/library/rust:1.99.0-trixie or set SDK_DOCKER_IMAGE.
+Supply prebuilt Linux tokn-session and sdk_opencode executables in
+TOKN_SDK_ARTIFACTS_DIR. Include sdk_grok_mcp, sdk_codex, and sdk_zcode for
+each optional provider enabled below. See the interaction-tests README
+for native host builds and cargo zigbuild.
+
+Requires OpenCode 2.3.2 for the cached test image's architecture and Docker.
+Prepull docker.io/library/rust:1.99.0-trixie or set SDK_DOCKER_IMAGE.
 Set both TOKN_SDK_GROK_BIN and TOKN_SDK_BUN_BIN to matching Linux executables
 to also test Grok Build 1.0.96 and Bun 1.3.13.
 Set TOKN_SDK_CODEX_PACKAGE to the official Codex 0.163.0-alpha.11
-Linux musl package tarball for the builder architecture (ARM64 or AMD64).
+Linux musl package tarball for the test architecture (ARM64 or AMD64).
 Set TOKN_SDK_ZCODE_PACKAGE to a trusted ZCode CLI 0.18.0 Linux ARM64 tarball
 with bin/node (24.14.0) and agent/zcode.cjs. See the interaction-tests README.
 Set SDK_DOCKER_ENGINE=podman to use Podman.
-Set SDK_CARGO_VENDOR to an existing Cargo vendor directory with config.toml
-for an offline build. The actual test always runs with networking disabled.
-Set SDK_DOCKER_BUILD_VOLUME to reuse a local Cargo build volume. Each run
-uses a separate, read-only set of executables for acceptance.
+The runner stages read-only executables and runs with networking disabled.
 USAGE
   exit 0
 fi
 [[ $# == 0 ]] || { echo 'Use --help for supported options.' >&2; exit 2; }
+: "${TOKN_SDK_ARTIFACTS_DIR:?Set TOKN_SDK_ARTIFACTS_DIR to the prebuilt Linux SDK executables directory}"
 : "${TOKN_SDK_OPENCODE_BIN:?Set TOKN_SDK_OPENCODE_BIN to an OpenCode Linux executable}"
 grok_bin=${TOKN_SDK_GROK_BIN:-}
 bun_bin=${TOKN_SDK_BUN_BIN:-}
@@ -36,9 +40,13 @@ fi
 engine=${SDK_DOCKER_ENGINE:-docker}
 image=${SDK_DOCKER_IMAGE:-docker.io/library/rust:1.99.0-trixie}
 command -v "$engine" >/dev/null
-command -v jq >/dev/null
 read -r image_id image_platform <<< "$("$engine" image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image")"
-[[ -n "$image_id" && -n "$image_platform" ]]
+[[ -n "$image_id" ]]
+case "$image_platform" in
+  linux/arm64) elf_machine=b7 ;;
+  linux/amd64) elf_machine=3e ;;
+  *) printf 'Expected a Linux ARM64 or AMD64 test image, got %s.\n' "$image_platform" >&2; exit 2 ;;
+esac
 if command -v sha256sum >/dev/null; then
   hash_command=(sha256sum)
 else
@@ -54,20 +62,10 @@ source_dir=$(mktemp -d "${TMPDIR:-/tmp}/tokn-sdk-source.XXXXXXXX")
 source_dir=$(cd "$source_dir" && pwd -P)
 mkdir -p "$root/target/sdk-docker"
 evidence_dir=$(mktemp -d "$root/target/sdk-docker/acceptance.XXXXXXXX")
-build_evidence="$evidence_dir/build"
-mkdir "$build_evidence"
-temporary_volume=
-artifact_volume=
 
 cleanup() {
   local result=$?
   set +e
-  if [[ -n "$artifact_volume" ]]; then
-    "$engine" volume rm "$artifact_volume" >/dev/null
-  fi
-  if [[ -n "$temporary_volume" ]]; then
-    "$engine" volume rm "$temporary_volume" >/dev/null
-  fi
   rm -rf -- "$source_dir"
   if (( result != 0 )); then printf 'SDK Docker evidence: %s\n' "$evidence_dir" >&2; fi
 }
@@ -75,24 +73,42 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Copy the checkout's tracked files and the SDK harness under development. Do
-# not mount .git, ignored local configuration, or an operator's real home.
-(
-  cd "$root"
-  {
-    git ls-files --cached -z
-    git ls-files --others --exclude-standard -z -- crates/sdk \
-      crates/interaction-tests/tests/sdk_codex.rs crates/interaction-tests/tests/sdk_codex/ \
-      crates/interaction-tests/tests/sdk_opencode.rs crates/interaction-tests/tests/sdk_opencode/ \
-      crates/interaction-tests/tests/sdk_grok_mcp.rs crates/interaction-tests/tests/sdk_grok_mcp/ \
-      crates/interaction-tests/tests/sdk_zcode.rs crates/interaction-tests/tests/sdk_zcode/
-  } | while IFS= read -r -d '' file; do
-    if [[ -e "$file" || -L "$file" ]]; then printf '%s\0' "$file"; fi
-  done | COPYFILE_DISABLE=1 tar --null --no-recursion -cf "$evidence_dir/checkout.tar" -T -
-)
-printf 'checkout_base %s\nbuilder_image %s\nbuilder_id %s\nbuilder_platform %s\nsource_archive_sha256 %s\n' \
-  "$(git -C "$root" rev-parse HEAD)" "$image" "$image_id" "$image_platform" \
-  "$(digest "$evidence_dir/checkout.tar")" > "$evidence_dir/provenance.txt"
+printf 'test_image %s\ntest_image_id %s\ntest_platform %s\n' \
+  "$image" "$image_id" "$image_platform" > "$evidence_dir/provenance.txt"
+
+mkdir "$source_dir/artifacts"
+stage_executable() {
+  local name=$1
+  local staged="$source_dir/artifacts/$name"
+  local -a elf_header
+  install -m 755 "$TOKN_SDK_ARTIFACTS_DIR/$name" "$staged"
+  # The first bytes identify ELF64 little-endian. e_machine is at offset 18.
+  read -r -a elf_header <<< "$(od -An -N20 -v -t x1 "$staged" | tr '\n' ' ')"
+  if [[ "${elf_header[*]:0:6}" != "7f 45 4c 46 02 01" ||
+        "${elf_header[*]:18:2}" != "$elf_machine 00" ]]; then
+    printf 'Expected %s to be a %s ELF executable.\n' "$name" "$image_platform" >&2
+    exit 2
+  fi
+  printf '%s_sha256 %s\n' "$name" "$(digest "$staged")" >> "$evidence_dir/provenance.txt"
+}
+stage_executable tokn-session
+stage_executable sdk_opencode
+grok_test=
+codex_test=
+zcode_test=
+if [[ -n "$grok_bin" ]]; then
+  grok_test=sdk_grok_mcp
+  stage_executable "$grok_test"
+fi
+if [[ -n "$codex_package" ]]; then
+  codex_test=sdk_codex
+  stage_executable "$codex_test"
+fi
+if [[ -n "$zcode_package" ]]; then
+  zcode_test=sdk_zcode
+  stage_executable "$zcode_test"
+fi
+
 install -m 755 "$TOKN_SDK_OPENCODE_BIN" "$source_dir/opencode"
 printf 'opencode_sha256 %s\n' "$(digest "$source_dir/opencode")" >> "$evidence_dir/provenance.txt"
 fixture_mounts=(--volume "$source_dir/opencode:/fixtures/opencode:ro")
@@ -107,10 +123,6 @@ if [[ -n "$codex_package" ]]; then
   case "$image_platform" in
     linux/arm64) expected_codex_sha256=3f49a7fa1f4156c98d61080bcd9be48dc83b6071d9af6672432ef70e653149a3 ;;
     linux/amd64) expected_codex_sha256=82cd812737404747562f9231a17d55e55a75647715dfe936b95fc067653f80c1 ;;
-    *)
-      printf 'The pinned Codex package requires a Linux ARM64 or AMD64 builder, got %s.\n' "$image_platform" >&2
-      exit 2
-      ;;
   esac
   install -m 644 "$codex_package" "$source_dir/codex-package.tar.gz"
   codex_sha256=$(digest "$source_dir/codex-package.tar.gz")
@@ -123,7 +135,7 @@ if [[ -n "$codex_package" ]]; then
 fi
 if [[ -n "$zcode_package" ]]; then
   if [[ "$image_platform" != linux/arm64 ]]; then
-    printf 'The ZCode fixture requires a Linux ARM64 builder, got %s.\n' "$image_platform" >&2
+    printf 'The ZCode fixture requires Linux ARM64, got %s.\n' "$image_platform" >&2
     exit 2
   fi
   install -m 644 "$zcode_package" "$source_dir/zcode-package.tar.gz"
@@ -131,90 +143,23 @@ if [[ -n "$zcode_package" ]]; then
   fixture_mounts+=(--volume "$source_dir/zcode-package.tar.gz:/fixtures/zcode-package.tar.gz:ro")
 fi
 
-volume=${SDK_DOCKER_BUILD_VOLUME:-}
-if [[ -z "$volume" ]]; then
-  temporary_volume=$("$engine" volume create)
-  volume=$temporary_volume
-fi
-artifact_volume=$("$engine" volume create)
-common=(--rm --pull never --cap-drop ALL --security-opt=no-new-privileges)
-build=(
-  --tmpfs /checkout:rw,exec,mode=1777
-  --volume "$evidence_dir/checkout.tar:/source/checkout.tar:ro"
-  --volume "$volume:/build"
-  --volume "$artifact_volume:/artifacts"
-  --volume "$build_evidence:/evidence"
-  --env CARGO_TARGET_DIR=/build/target
-  --env CARGO_HOME=/build/cargo
-  --env CARGO_PROFILE_DEV_DEBUG=0
-  --env CARGO_PROFILE_TEST_DEBUG=0
-  --env CARGO_INCREMENTAL=0
-  --env "SDK_INCLUDE_GROK=${grok_bin:+yes}"
-  --env "SDK_INCLUDE_CODEX=${codex_package:+yes}"
-  --env "SDK_INCLUDE_ZCODE=${zcode_package:+yes}")
-cargo_args=(--locked --jobs "${SDK_DOCKER_JOBS:-5}")
-if [[ -n ${SDK_CARGO_VENDOR:-} ]]; then
-  vendor=$(cd "$SDK_CARGO_VENDOR" && pwd -P)
-  [[ -r "$vendor/config.toml" ]] || { echo 'SDK_CARGO_VENDOR needs config.toml.' >&2; exit 2; }
-  build+=(--network none --volume "$vendor:/vendor:ro")
-  cargo_args+=(--offline --config /vendor/config.toml --config 'source.vendored-sources.directory="/vendor"')
-fi
-
-"$engine" run "${common[@]}" "${build[@]}" "$image_id" bash -euo pipefail -c '
-  # Keep the linked CLI and test binaries in one build generation even when
-  # another invocation is reusing the same Cargo target volume.
-  exec 9>/build/sdk-build.lock
-  flock -x 9
-  cd /checkout
-  tar --no-same-owner --no-same-permissions -xf /source/checkout.tar
-  # Cargo sees each snapshot at /checkout. Refresh source mtimes after
-  # taking the lock so a queued build cannot inherit a different snapshot.
-  find /checkout -type f -exec touch {} +
-  cargo build "$@" -p tokn-session-cli 2>&1 | tee /evidence/build.log
-  targets=(--test sdk_opencode)
-  if [[ -n "$SDK_INCLUDE_GROK" ]]; then targets+=(--test sdk_grok_mcp); fi
-  if [[ -n "$SDK_INCLUDE_CODEX" ]]; then targets+=(--test sdk_codex); fi
-  if [[ -n "$SDK_INCLUDE_ZCODE" ]]; then targets+=(--test sdk_zcode); fi
-  cargo test "$@" -p tokn-interaction-tests "${targets[@]}" --no-run --message-format=json-render-diagnostics \
-    > /evidence/test-build.jsonl 2> >(tee /evidence/test-build.log >&2)
-  install -m 755 /build/target/debug/tokn-session /artifacts/tokn-session
-  find /build/target/debug/deps -maxdepth 1 -type f -perm /111 \
-    \( -name "sdk_opencode-*" -o -name "sdk_grok_mcp-*" -o -name "sdk_codex-*" -o -name "sdk_zcode-*" \) \
-    -exec install -m 755 -t /artifacts -- {} +
-' sdk-build "${cargo_args[@]}"
-test_suite() {
-  local result
-  result=$(jq -r --arg target "$1" \
-    'select(.reason == "compiler-artifact" and .target.name == $target and .executable != null).executable' \
-    "$build_evidence/test-build.jsonl")
-  if [[ "$result" != /build/target/debug/deps/"$1"-* || "$result" == *$'\n'* ]]; then
-    printf 'Cargo did not report one executable for %s.\n' "$1" >&2
-    return 1
-  fi
-  printf '/artifacts/%s\n' "${result##*/}"
-}
-opencode_test=$(test_suite sdk_opencode)
-grok_test=
-if [[ -n "$grok_bin" ]]; then grok_test=$(test_suite sdk_grok_mcp); fi
-codex_test=
-if [[ -n "$codex_package" ]]; then codex_test=$(test_suite sdk_codex); fi
-zcode_test=
-if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
-
-"$engine" run "${common[@]}" --init --network none "${fixture_mounts[@]}" \
-  --volume "$artifact_volume:/artifacts:ro" --workdir /tmp \
-  --env TOKN_SDK_TEST_CLI=/artifacts/tokn-session \
+"$engine" run --rm --pull never --cap-drop ALL --security-opt=no-new-privileges \
+  --init --network none "${fixture_mounts[@]}" \
+  --volume "$source_dir/artifacts:/artifacts:ro" --workdir /tmp \
   "$image_id" sh -eu -c '
-    suite=$1
-    printf "Executable SHA-256\n"
-    sha256sum "$TOKN_SDK_TEST_CLI" "$suite"
-    if [ -n "$2" ]; then sha256sum "$2"; fi
-    if [ -n "$3" ]; then sha256sum "$3"; fi
-    if [ -n "$4" ]; then sha256sum "$4"; fi
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
     # Keep native executable paging off the host bind mount during the
     # adapters’ startup deadlines, especially on Docker Desktop and Podman VM.
     binaries=$(mktemp -d)
+    printf "Executable SHA-256\n"
+    for artifact in tokn-session "$@"; do
+      if [ -n "$artifact" ]; then
+        install -m 755 "/artifacts/$artifact" "$binaries/$artifact"
+        sha256sum "$binaries/$artifact"
+      fi
+    done
+    export TOKN_SDK_TEST_CLI="$binaries/tokn-session"
+    suite="$binaries/$1"
     install -m 755 /fixtures/opencode "$binaries/opencode"
     export TOKN_SESSION_OPENCODE_EXECUTABLE="$binaries/opencode"
     export OPENCODE_DISABLE_CHANNEL_DB=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_DEFAULT_PLUGINS=1
@@ -266,7 +211,7 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
     run_case extensions::sdk_applies_opencode_extensions_to_a_managed_runtime || result=1
     run_case extensions::session_denials::sdk_keeps_opencode_tool_denials_on_one_session || result=1
     if [ -n "$2" ]; then
-      suite=$2
+      suite="$binaries/$2"
       install -m 755 /fixtures/grok "$binaries/grok"
       install -m 755 /fixtures/bun "$binaries/bun"
       version=$("$binaries/grok" --version)
@@ -292,7 +237,7 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
       run_case managed_builtin_subagents::sdk_manages_grok_builtin_subagent_lifecycle || result=1
     fi
     if [ -n "$3" ]; then
-      suite=$3
+      suite="$binaries/$3"
       codex_dir="$binaries/codex-package"
       mkdir "$codex_dir"
       tar --no-same-owner --no-same-permissions -xzf /fixtures/codex-package.tar.gz -C "$codex_dir"
@@ -317,7 +262,7 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
       run_case live_binding_recovery::recovers_one_live_codex_binding_after_coordinator_overflow codex || result=1
     fi
     if [ -n "$4" ]; then
-      suite=$4
+      suite="$binaries/$4"
       zcode_dir="$binaries/zcode-package"
       mkdir "$zcode_dir"
       tar --no-same-owner --no-same-permissions -xzf /fixtures/zcode-package.tar.gz -C "$zcode_dir"
@@ -337,7 +282,8 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
       run_case version_recovery::sdk_recovers_zcode_capabilities_after_version_probe_timeout zcode || result=1
       run_case mcp_isolation::sdk_restores_zcode_mcp_inheritance_on_cold_attach zcode || result=1
       run_case mcp_isolation::live_apply::sdk_applies_saved_mcp_to_one_idle_zcode_session zcode || result=1
+      run_case mcp_isolation::overflow_recovery::recovers_zcode_mcp_generations_after_coordinator_overflow zcode || result=1
     fi
     exit "$result"
-  ' sh "$opencode_test" "$grok_test" "$codex_test" "$zcode_test" 2>&1 | tee "$evidence_dir/acceptance.log"
+  ' sh sdk_opencode "$grok_test" "$codex_test" "$zcode_test" 2>&1 | tee "$evidence_dir/acceptance.log"
 printf 'SDK Docker acceptance passed. Evidence: %s\n' "$evidence_dir"

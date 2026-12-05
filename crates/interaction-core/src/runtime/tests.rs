@@ -1016,6 +1016,96 @@ async fn coordinator_overflow_fences_normal_operations_and_recovers_only_exact_r
 }
 
 #[tokio::test]
+async fn zcode_suspended_recovery_requires_confirmed_activation_and_restores_only_the_selected_binding() {
+  let (mut runtime, shared) = fixture();
+  let profile = &mut Arc::get_mut(&mut runtime.0).unwrap().host.profile;
+  profile.provider = Provider::ZCode;
+  profile.ownership = Ownership::Managed;
+  let (coordinator_events, receiver) = broadcast::channel(4);
+  *shared.coordinator_events.lock().unwrap() = Some(receiver);
+  let mut bindings = Vec::new();
+  for (native_id, key) in [("sess_selected", "selected"), ("sess_sibling", "sibling")] {
+    let created = runtime
+      .create_native(
+        Provider::ZCode,
+        std::env::temp_dir(),
+        None,
+        Some(native_id.into()),
+        None,
+      )
+      .await
+      .unwrap();
+    bindings.push(runtime.adopt_created(&created, key.into()).await.unwrap());
+  }
+  let [selected, sibling] = bindings.as_slice() else {
+    unreachable!()
+  };
+  let target = &selected.target;
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  for sequence in 1..=12 {
+    coordinator_events
+      .send(RuntimeEvent {
+        runtime_id: target.runtime_id.clone(),
+        instance_id: target.instance_id.clone(),
+        session_id: target.session_id.clone(),
+        sequence,
+        kind: RuntimeEventKind::Native(serde_json::Value::Null),
+      })
+      .unwrap();
+  }
+  wait_until(|| runtime.inventory().runtimes[0].status == "recovery_required").await;
+  assert!(runtime.binding_needs_recovery("selected"));
+  assert!(runtime.binding_needs_recovery("sibling"));
+  assert!(!runtime.binding_needs_recovery("unbound"));
+  *adapter.residency_error.lock().unwrap() = Some(InteractionError::uncertain("fixture activation is unconfirmed"));
+  assert_eq!(
+    runtime
+      .recover_suspended_session("selected", Provider::ZCode, "sess_selected")
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Uncertain
+  );
+  assert!(runtime.binding("selected").is_none());
+  assert!(runtime.binding("sibling").is_none());
+  assert!(runtime.native_bindings(Provider::ZCode, "sess_selected").is_err());
+  *adapter.residency_error.lock().unwrap() = None;
+  for _ in 0..2 {
+    let restored = runtime
+      .recover_suspended_session("selected", Provider::ZCode, "sess_selected")
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(restored.target, *target);
+    assert!(runtime.binding("sibling").is_none());
+    assert!(runtime.binding_needs_recovery("selected"));
+    assert_eq!(runtime.inventory().runtimes[0].status, "recovery_required");
+  }
+  assert_eq!(adapter.residency_checks.load(Ordering::SeqCst), 2);
+  assert!(runtime.pending_app_tool_calls(selected).await.is_err());
+  assert!(
+    runtime
+      .execute_binding(selected, uuid::Uuid::new_v4().to_string(), Command::CancelTurn)
+      .await
+      .is_err()
+  );
+  assert_eq!(
+    runtime
+      .recover_suspended_session("sibling", Provider::ZCode, "sess_sibling")
+      .await
+      .unwrap()
+      .unwrap()
+      .target,
+    sibling.target
+  );
+  assert_eq!(runtime.inventory().runtimes[0].status, "connected");
+  assert!(!runtime.binding_needs_recovery("selected"));
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_input_guard_blocks_first_input_followups_and_cold_binding() {
   let (mut runtime, shared) = fixture();
   Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;
@@ -1335,6 +1425,7 @@ impl FakeHost {
       coordinator_events: Mutex::new(self.shared.coordinator_events.lock().unwrap().take()),
       residency_checks: AtomicUsize::new(0),
       residency_wait: Mutex::new(None),
+      residency_error: Mutex::new(None),
       creates: AtomicUsize::new(0),
       created_models: Mutex::new(Vec::new()),
       model_queries: AtomicUsize::new(0),
@@ -1386,7 +1477,7 @@ impl RuntimeHandle for FakeHandle {
       if let Some(wait) = wait {
         wait.await.unwrap();
       }
-      Ok(())
+      self.adapter.residency_error.lock().unwrap().clone().map_or(Ok(()), Err)
     })
   }
 
@@ -1442,6 +1533,7 @@ struct FakeAdapter {
   coordinator_events: Mutex<Option<broadcast::Receiver<RuntimeEvent>>>,
   residency_checks: AtomicUsize,
   residency_wait: Mutex<Option<oneshot::Receiver<()>>>,
+  residency_error: Mutex<Option<InteractionError>>,
   creates: AtomicUsize,
   created_models: Mutex<Vec<Option<ModelIdentity>>>,
   model_queries: AtomicUsize,

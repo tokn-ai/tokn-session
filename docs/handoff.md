@@ -394,14 +394,18 @@ Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls
 can be inspected and answered while sibling scopes recover independently.
-Coordinator event overflow suspends published managed Codex bindings and
-retains ownership. Explicit attachment verifies the exact thread is still
-loaded on the same instance and refreshes its baseline. App-tool calls can
-continue on each restored binding. Generic runtime controls wait for the
-remaining suspended bindings.
+Coordinator event overflow suspends managed bindings and retains ownership.
+Explicit attachment can restore a resident Codex thread or a verified ZCode
+0.18.0 session at its recorded native generation. ZCode keeps its effective
+MCP catalog, including inherited settings after a completed clear. Codex
+app-tool calls can continue on each restored binding. Shared runtime controls
+wait for the remaining suspended bindings.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).
+Prepare Linux acceptance executables on the host with native Cargo or Zig.
+The container runner stages prebuilt executables and fixtures and runs the tests
+with external networking disabled.
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads
 redact environment/credential values. Explicit lifecycle actions use instance
 fences, cross-process profile leases, cancellation-safe receipts, and awaited

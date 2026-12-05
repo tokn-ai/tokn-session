@@ -94,14 +94,29 @@ identified separately; it does not relabel or overwrite a recorded fixture.
 
 ## Run the managed SDK acceptance in Docker
 
-Run the SDK through the Tokn Session daemon and OpenCode 2.3.2 on Linux. Supply
-an OpenCode executable for the cached Docker image's architecture. The runtime
-container has networking disabled. A scripted model and the daemon's
-authenticated endpoints communicate over loopback inside the container.
+Run the SDK through the Tokn Session daemon and OpenCode 2.3.2 on Linux.
+Build the CLI and test harnesses on the host before starting Docker or Podman.
+The host script uses Cargo for a matching native target and Cargo Zigbuild for
+cross-compilation. Install the requested Rust target and Zig for a cross-build.
+The example uses the same Linux ARM64 target as the ZCode fixture. Supply an
+OpenCode executable for the cached test image's architecture.
 
 ```sh
-TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode scripts/test-sdk-docker.sh
+RUSTUP_TOOLCHAIN=1.99.0 scripts/build-sdk-test-artifacts.sh \
+  aarch64-unknown-linux-musl target/sdk-test-artifacts
+TOKN_SDK_ARTIFACTS_DIR=target/sdk-test-artifacts \
+TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
+  scripts/test-sdk-docker.sh
 ```
+
+Set `CARGO_NET_OFFLINE=true` when the host Cargo cache is populated. The runner
+also accepts prebuilt Linux executables from a trusted build.
+Provide `tokn-session` and `sdk_opencode` in the artifact directory, plus
+`sdk_grok_mcp`, `sdk_codex`, and `sdk_zcode` for the enabled providers.
+Use `SDK_DOCKER_ENGINE=podman` to select Podman. The runner mounts private
+read-only copies of the executable inputs and starts one container with
+networking disabled. A scripted model and the daemon's authenticated
+endpoints communicate over loopback.
 
 The first scenario creates a session through the public Rust SDK, receives a
 notification for that session when a native question needs attention, and
@@ -202,13 +217,14 @@ SDK reconnect. A later cancellation returns the native decline result, and an
 exact retry sends no new model input.
 
 ```sh
+TOKN_SDK_ARTIFACTS_DIR=target/sdk-test-artifacts \
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_GROK_BIN=/path/to/linux/grok TOKN_SDK_BUN_BIN=/path/to/linux/bun \
   scripts/test-sdk-docker.sh
 ```
 
 To add the Codex scenarios, supply the official Codex
-0.163.0-alpha.11 Linux musl archive for the builder architecture. The runner
+0.163.0-alpha.11 Linux musl archive for the test image's architecture. The runner
 checks the pinned SHA-256 for ARM64 or AMD64 and extracts the complete package
 with its resource directories. The named MCP status case checks an explicitly
 attached thread with connected, disabled, and unreported MCP server names. It
@@ -296,6 +312,7 @@ is still resident in the same Codex process. Its original callback completes
 once while the sibling remains suspended.
 
 ```sh
+TOKN_SDK_ARTIFACTS_DIR=target/sdk-test-artifacts \
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \
   scripts/test-sdk-docker.sh
@@ -322,6 +339,14 @@ the shared app-server. The target advances one native generation per apply,
 and its sibling keeps its generation and inherited tools. A reconnected SDK
 client recovers and retries the exact receipt without sending a model prompt.
 
+The ZCode coordinator overflow case uses a pinned app-server and the private
+SDK's saved MCP configuration. It overflows only the coordinator's event
+queue, recovers the original loaded generation and catalog with different
+saved settings, and verifies the sibling requires its own recovery. Applying
+an explicit clear creates the inherited generation. A second overflow
+preserves that generation and both inherited servers. Recovery sends no model
+input and starts no further runtime.
+
 The ZCode version recovery case delays the first version probe using a
 test-only launcher. The original pinned app-server starts once and the
 daemon verifies its version again before publishing capabilities. The
@@ -335,8 +360,9 @@ operations and confirm that discovery leaves model and MCP traffic unchanged
 and keeps detached runtimes stopped.
 
 Build the headless fixture from ZCode source revision
-`a4b4445141eb7d3b3e99eada9292775383bfc44e` (`vendor/zcode`) in a separate Linux
-ARM64 directory using Node.js 24.14.0 and pnpm 10.33.2. Use the upstream lockfile.
+`a4b4445141eb7d3b3e99eada9292775383bfc44e` (`vendor/zcode`) on the host using
+Node.js 24.14.0 and pnpm 10.33.2. Copy the source to a
+disposable directory and use the upstream lockfile.
 
 ```sh
 pnpm --filter '@zcode/cli...' install --frozen-lockfile --ignore-scripts
@@ -348,21 +374,23 @@ and `THIRD-PARTY-NOTICES.md` from `apps/zcode-cli/packages/cli/dist/` to `agent/
 in the fixture, alongside the upstream license. Copy `koffi`,
 `playwright-core`, `@napi-rs/keyring`, and `@napi-rs/keyring-linux-arm64-gnu`
 from the installed dependencies into `agent/node_modules/`, preserving scope
-directories and resolving package links. Archive `bin/` and `agent/` at the
+directories and resolving package links. On ARM64 macOS, build the portable JS
+with host dependencies, then extract the four runtime packages from their
+lockfile-pinned tarballs. Verify the Linux ARM64 Node archive and npm tarball
+integrities before packaging. Archive `bin/` and `agent/` at the
 root of a gzip-compressed tarball. The runner checks both version banners and
 records the supplied archive SHA-256 in the run evidence.
 
 ```sh
+TOKN_SDK_ARTIFACTS_DIR=target/sdk-test-artifacts \
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_ZCODE_PACKAGE=/path/to/zcode-app-server-0.18.0-linux-arm64.tar.gz \
   scripts/test-sdk-docker.sh
 ```
 
-See `scripts/test-sdk-docker.sh --help` for offline builds and Podman support.
-The runner records the source archive, builder image, native fixture and
-compiled executable identities under `target/sdk-docker`, with readable build
-logs and Cargo compiler messages. Runs can reuse a Cargo build volume while
-executing their own read-only copies of the compiled binaries.
+See `scripts/test-sdk-docker.sh --help` for fixture and image settings. The
+runner records the test image, native fixture and SDK executable identities
+with the acceptance log under `target/sdk-docker`.
 
 ## Capture and replay
 

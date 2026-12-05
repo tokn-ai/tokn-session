@@ -14,6 +14,8 @@ use tokn_session_sdk::{
 
 #[path = "mcp_live_apply.rs"]
 mod live_apply;
+#[path = "mcp_overflow_recovery.rs"]
+mod overflow_recovery;
 
 const PROFILE: &str = "Offline ZCode session MCP";
 const SIBLING_BOOT: &str = "Initialize the sibling with the inherited tools.";

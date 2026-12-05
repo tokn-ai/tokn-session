@@ -13,6 +13,11 @@ impl SessionSupervisor {
     inspect_images: bool,
   ) -> Result<input::InputCapability, DeliveryError> {
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
+    if self.runtimes.binding_needs_recovery(&target.session_key) {
+      return Err(DeliveryError::not_sent(
+        "RPC event loss paused input. Attach all suspended sessions where supported, or close the runtime.",
+      ));
+    }
     if let Some(binding) = self.runtimes.binding(&target.session_key) {
       let snapshot = self
         .runtimes

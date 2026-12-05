@@ -61,7 +61,7 @@ impl Inner {
       return self.transport.send(decline_callback(id, method)?, false).await;
     };
     let session = callback.view.session_id.as_deref().unwrap_or_default();
-    if !self.sessions.lock().unwrap().contains(session) || self.require_confirmed_residency(session).is_err() {
+    if !self.sessions.lock().unwrap().contains_key(session) || self.require_confirmed_residency(session).is_err() {
       return self.transport.send(decline_callback(id, method)?, false).await;
     }
     let registration = self

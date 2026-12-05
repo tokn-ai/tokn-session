@@ -168,6 +168,7 @@ async fn save_zcode_fixture(
   requests: &Path,
   capabilities: Value,
   snapshot: Option<Value>,
+  lifecycle_file: Option<&Path>,
 ) {
   use sha2::{Digest, Sha256};
   use std::os::unix::fs::PermissionsExt;
@@ -181,8 +182,8 @@ async fn save_zcode_fixture(
       printf '0.18.0\n'
       exit 0
     fi
-    # Change the launch witness before readiness so the pinned banner is unconfirmed.
-    printf '\n# started fixture\n' >> "$0"
+    # Without a lifecycle fixture, intentionally invalidate the launch witness.
+    if [ -z "$FIXTURE_LIFECYCLE" ]; then printf '\n# started fixture\n' >> "$0"; fi
     printf '{"method":"startup/storageState","params":{"databaseKind":"session","phase":"ready","databaseId":"%s"}}\n' "$FIXTURE_DATABASE_ID"
     while IFS= read -r request; do
       printf '%s\n' "$request" >> "$FIXTURE_REQUESTS"
@@ -194,6 +195,9 @@ async fn save_zcode_fixture(
           [ -n "$FIXTURE_SNAPSHOT" ] || exit 2
           result=$(printf '%s' "$FIXTURE_SNAPSHOT" | sed "s/\"sessionId\":\"sess_fixture\"/\"sessionId\":\"$session_id\"/g") ;;
         *'"method":"session/subscribe"'*) result=$(printf '{"sessionId":"%s"}' "$session_id") ;;
+        *'"method":"session/lifecycle/getState"'*)
+          native_state=$(cat "$FIXTURE_LIFECYCLE") || exit 2
+          result=$(printf '{"sessionId":"%s","state":"%s","generation":1,"revision":1}' "$session_id" "$native_state") ;;
         *'"method":"v4/command"'*)
           command_id=$(printf '%s' "$request" | sed -n 's/.*"commandId":"\([^"]*\)".*/\1/p')
           result=$(printf '{"commandId":"%s","status":"accepted","revisionAtDecision":1,"result":{"type":"inputAccepted","delivery":"startNow","inputId":"%s"}}' "$command_id" "$command_id") ;;
@@ -226,6 +230,12 @@ async fn save_zcode_fixture(
             requests.with_extension("version.txt").to_string_lossy().into_owned(),
           ),
           ("FIXTURE_CAPABILITIES".into(), capabilities.to_string()),
+          (
+            "FIXTURE_LIFECYCLE".into(),
+            lifecycle_file
+              .map(|path| path.to_string_lossy().into_owned())
+              .unwrap_or_default(),
+          ),
           (
             "FIXTURE_SNAPSHOT".into(),
             snapshot.map(|value| value.to_string()).unwrap_or_default(),
@@ -1389,6 +1399,7 @@ async fn zcode_draft_catalog_requires_a_resident_session_and_preserves_native_fa
       &requests,
       json!({"sessionLifecycleWorkspace":supported,"sessionWorkspaceRouting":supported}),
       None,
+      None,
     )
     .await;
     let plan = service
@@ -1453,7 +1464,7 @@ async fn zcode_creation_rejects_unqualified_model_identity_before_starting_nativ
   let service = service(ViewerProvider::ZCode, directory.path().join("history.db"));
   let project = project(&service, &directory.path().join("project"));
   let requests = directory.path().join("requests.jsonl");
-  save_zcode_fixture(&service, &project, &requests, json!({}), None).await;
+  save_zcode_fixture(&service, &project, &requests, json!({}), None, None).await;
   let error = service
     .sessions
     .runtimes
@@ -1494,6 +1505,7 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
       &requests,
       json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
       Some(snapshot),
+      None,
     )
     .await;
     // Explicit setup supplies an existing resident; discovery must reuse it.
@@ -1624,6 +1636,7 @@ async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_m
     &requests,
     json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
     Some(snapshot),
+    None,
   )
   .await;
 
@@ -1664,19 +1677,7 @@ async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_m
     .await
     .unwrap();
   assert!(!created.capabilities.session_mcp_apply);
-  let connection = rusqlite::Connection::open(&history).unwrap();
-  connection
-    .execute_batch(include_str!("../../../tests/fixtures/zcode/root_session.sql"))
-    .unwrap();
-  connection
-    .execute("update session set directory = ?1", [&project.folder_path])
-    .unwrap();
-  drop(connection);
-  service.refresh_provider_catalog(ViewerProvider::ZCode).unwrap();
-  let header = tokn_session_zcode::ZCodeSessionSource::new(Some(history))
-    .session_header_exact("sess_zcode")
-    .unwrap();
-  let key = encode_session_key(&locator_for_header(ViewerProvider::ZCode, &header)).unwrap();
+  let key = register_zcode_fixture_history(&service, &project, &history);
   service
     .sessions
     .runtimes
@@ -1693,6 +1694,95 @@ async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_m
   assert_eq!(attachment.session_key, key);
   assert_eq!(attachment.instance_id, created.target.instance_id);
   assert_eq!(std::fs::read(&requests).unwrap(), before);
+  service.sessions.shutdown().await;
+}
+
+#[cfg(unix)]
+fn register_zcode_fixture_history(
+  service: &ViewerService,
+  project: &crate::workspace::RegisteredProject,
+  history: &Path,
+) -> String {
+  let connection = rusqlite::Connection::open(history).unwrap();
+  connection
+    .execute_batch(include_str!("../../../tests/fixtures/zcode/root_session.sql"))
+    .unwrap();
+  connection
+    .execute("update session set directory = ?1", [&project.folder_path])
+    .unwrap();
+  drop(connection);
+  service.refresh_provider_catalog(ViewerProvider::ZCode).unwrap();
+  let header = tokn_session_zcode::ZCodeSessionSource::new(Some(history.to_path_buf()))
+    .session_header_exact("sess_zcode")
+    .unwrap();
+  encode_session_key(&locator_for_header(ViewerProvider::ZCode, &header)).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_zcode_attach_checks_native_mcp_activation_without_reopening_the_session() {
+  let directory = tempfile::tempdir().unwrap();
+  let history = directory.path().join("history.db");
+  let service = service(ViewerProvider::ZCode, history.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let requests = directory.path().join("requests.jsonl");
+  let lifecycle = directory.path().join("lifecycle");
+  std::fs::write(&lifecycle, "ready").unwrap();
+  save_zcode_fixture(
+    &service,
+    &project,
+    &requests,
+    json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
+    Some(zcode_fixture_snapshot(
+      &project,
+      &json!({"providerId":"fixture","modelId":"vision"}),
+      false,
+    )),
+    Some(&lifecycle),
+  )
+  .await;
+  let created = service
+    .sessions
+    .runtimes
+    .create_native_session(
+      LiveProvider::ZCode,
+      project.folder_path.clone().into(),
+      None,
+      Some("sess_zcode".into()),
+      None,
+    )
+    .await
+    .unwrap();
+  assert!(created.capabilities.session_mcp_apply);
+  let key = register_zcode_fixture_history(&service, &project, &history);
+  service
+    .sessions
+    .runtimes
+    .adopt_created(&created, key.clone())
+    .await
+    .unwrap();
+  let before = std::fs::read_to_string(&requests).unwrap().len();
+  let request = || SessionControlRequest {
+    session_key: key.clone(),
+  };
+  let attachment = service.attach_session(request()).await.unwrap();
+  assert_eq!(attachment.instance_id, created.target.instance_id);
+  std::fs::write(&lifecycle, "unloaded").unwrap();
+  assert_eq!(
+    service.attach_session(request()).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  let recorded = std::fs::read_to_string(&requests).unwrap();
+  let checked = recorded[before..]
+    .lines()
+    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+    .collect::<Vec<_>>();
+  assert_eq!(checked.len(), 2);
+  assert!(
+    checked
+      .iter()
+      .all(|call| call["method"] == "session/lifecycle/getState" && call["params"]["sessionId"] == "sess_zcode")
+  );
   service.sessions.shutdown().await;
 }
 

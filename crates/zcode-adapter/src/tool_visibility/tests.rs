@@ -205,7 +205,12 @@ async fn verified_runtime_hides_exact_tools_only_on_the_requested_queue_input() 
   let adapter = ZCodeAdapter::launch(options(&root, "0.18.0", true)).await.unwrap();
   assert!(adapter.descriptor().capabilities.per_input_tool_visibility);
   assert!(adapter.descriptor().capabilities.session_mcp_apply);
-  adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+  adapter
+    .inner
+    .sessions
+    .lock()
+    .unwrap()
+    .insert(SESSION.into(), Subscription::Bound(None));
 
   let hidden = HiddenTools::new(["mcp__fixture__lookup", "Read"]).unwrap();
   let unsupported = adapter
@@ -267,7 +272,12 @@ async fn delayed_pinned_cli_advertises_mcp_apply_and_hides_exact_queued_tools() 
   assert!(adapter.supports_session_mcp_replacement());
   assert_eq!(version_attempts(&root), 1);
 
-  adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+  adapter
+    .inner
+    .sessions
+    .lock()
+    .unwrap()
+    .insert(SESSION.into(), Subscription::Bound(None));
   adapter
     .execute(request(
       &adapter,
@@ -298,7 +308,12 @@ async fn timed_out_version_recovers_once_after_native_readiness() {
   assert!(adapter.descriptor().capabilities.per_input_tool_visibility);
   assert!(adapter.descriptor().capabilities.session_mcp_apply);
   adapter.require_session_mcp_replacement().unwrap();
-  adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+  adapter
+    .inner
+    .sessions
+    .lock()
+    .unwrap()
+    .insert(SESSION.into(), Subscription::Bound(None));
   adapter
     .execute(request(
       &adapter,
@@ -339,7 +354,12 @@ async fn repeated_version_timeout_never_admits_verified_operations() {
     adapter.require_session_mcp_replacement().unwrap_err().kind,
     ErrorKind::Unavailable
   );
-  adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+  adapter
+    .inner
+    .sessions
+    .lock()
+    .unwrap()
+    .insert(SESSION.into(), Subscription::Bound(None));
   let error = adapter
     .execute(request(
       &adapter,
@@ -383,7 +403,12 @@ async fn older_malformed_or_failed_version_keeps_ordinary_queue_available() {
     assert!(!adapter.descriptor().capabilities.per_input_tool_visibility);
     assert!(!adapter.descriptor().capabilities.session_mcp_apply);
     assert_eq!(adapter.require_session_mcp_replacement().unwrap_err().kind, expected);
-    adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+    adapter
+      .inner
+      .sessions
+      .lock()
+      .unwrap()
+      .insert(SESSION.into(), Subscription::Bound(None));
 
     let error = adapter
       .execute(request(

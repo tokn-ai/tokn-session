@@ -204,19 +204,22 @@ impl ViewerService {
       let _guard = guard;
       let key = &target.session_key;
       let native_provider = target.provider().map_err(InteractionError::unsupported)?;
-      let bound = if let Some(binding) = sessions
+      if let Some(binding) = sessions
         .runtimes
         .recover_suspended_session(key, native_provider, &target.input.session_id)
         .await?
       {
-        binding
-      } else {
-        let binding = sessions
-          .ensure_rpc_binding(&target, &Uuid::new_v4().to_string())
-          .await?;
-        sessions.runtimes.recover_binding_baseline(&binding).await?;
-        binding
-      };
+        // Suspended ZCode recovery verifies the native activation before
+        // publishing this binding. Siblings may still require recovery.
+        return Ok(SessionAttachment {
+          session_key: binding.session_key,
+          instance_id: binding.target.instance_id,
+        });
+      }
+      let bound = sessions
+        .ensure_rpc_binding(&target, &Uuid::new_v4().to_string())
+        .await?;
+      sessions.runtimes.recover_binding_baseline(&bound).await?;
       if provider == ViewerProvider::ZCode {
         let binding = live_binding(&sessions.runtimes, key, Some(&bound.target.instance_id))?;
         // Only a binding with verified apply support can carry an uncertain

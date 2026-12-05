@@ -99,7 +99,7 @@ impl ZCodeAdapter {
     let inner = &self.inner;
     let _guard = inner.binding.lock().await;
     inner.check_capacity(session_id)?;
-    let snapshot = match inner.mcp_activation(session_id) {
+    let (snapshot, created) = match inner.mcp_activation(session_id) {
       Some(Activation::Pending) => return Err(unconfirmed_activation()),
       Some(Activation::Confirmed {
         fingerprint,
@@ -109,12 +109,16 @@ impl ZCodeAdapter {
           return Err(resident_configuration_conflict());
         }
         inner.verify_mcp_generation(session_id, generation).await?;
-        inner.snapshot(session_id).await?
+        let snapshot = inner.snapshot(session_id).await?;
+        (
+          snapshot,
+          inner.existing_session(session_id, std::num::NonZeroU64::new(generation))?,
+        )
       }
       None => {
         inner.lookup_session(session_id).await?;
         let before = inner.lifecycle(session_id).await?;
-        if before.state != SessionLifecycleState::Unloaded {
+        if before.state != SessionLifecycleState::Unloaded || inner.bound_generation(session_id).is_some() {
           return Err(resident_configuration_conflict());
         }
         let generation = before
@@ -125,13 +129,14 @@ impl ZCodeAdapter {
         // The provider's legacy response contains the full restored snapshot.
         // Existing frame and time limits apply; never fall back to ensureReady.
         let snapshot = inner.resume_mcp_snapshot(session_id, &configuration).await?;
-        inner
-          .confirm_mcp_activation(session_id, &configuration, generation)
-          .await?;
-        snapshot
+        let created = inner
+          .bind(session_id, BindGeneration::Required(generation))
+          .await
+          .map_err(|_| unconfirmed_activation())?;
+        inner.finish_mcp_activation(session_id, &configuration, generation);
+        (snapshot, created)
       }
     };
-    let created = inner.bind(session_id).await.map_err(|_| unconfirmed_activation())?;
     inner.publish(
       Some(session_id.into()),
       RuntimeEventKind::State(inner.session_state(&snapshot)),
@@ -178,20 +183,6 @@ impl Inner {
         Activation::Confirmed { .. } => Err(resident_configuration_conflict()),
       },
     }
-  }
-
-  pub(super) async fn confirm_mcp_activation(
-    &self,
-    session_id: &str,
-    configuration: &Configuration,
-    generation: u64,
-  ) -> Result<(), InteractionError> {
-    self
-      .verify_mcp_generation(session_id, generation)
-      .await
-      .map_err(|_| unconfirmed_activation())?;
-    self.finish_mcp_activation(session_id, configuration, generation);
-    Ok(())
   }
 
   pub(super) fn finish_mcp_activation(&self, session_id: &str, configuration: &Configuration, generation: u64) {

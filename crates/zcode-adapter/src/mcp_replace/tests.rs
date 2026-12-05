@@ -28,6 +28,7 @@ impl Fixture {
       native_state=unloaded
       generation=0
       revision=0
+      lifecycle_reads=0
       if [ "$FIXTURE_SCENARIO" = already_resident ]; then
         native_state=ready
         generation=1
@@ -44,9 +45,19 @@ impl Fixture {
             printf '{"id":%s,"result":{"sessions":[%s]}}\n' "$id" "$native_session"
             ;;
           *'"method":"session/lifecycle/getState"'*)
+            lifecycle_reads=$((lifecycle_reads + 1))
             callback_session=sess_fixture
-            [ "$FIXTURE_SCENARIO" != wrong_lifecycle_id ] || callback_session=sess_other
-            printf '{"id":%s,"result":{"sessionId":"%s","state":"%s","generation":%s,"revision":%s}}\n' "$id" "$callback_session" "$native_state" "$generation" "$revision"
+            callback_state=$native_state
+            callback_generation=$generation
+            case "$FIXTURE_SCENARIO:$lifecycle_reads" in
+              wrong_lifecycle_id:*|initial_wrong_lifecycle_id:1|later_wrong_lifecycle_id:2) callback_session=sess_other ;;
+              restarted_after_bind:3|later_generation:2) callback_generation=$((generation + 1)) ;;
+              later_unloaded:2) callback_state=unloaded ;;
+              close_during_bind:1|close_during_verification:2)
+                printf '%s\n' '{"method":"session/event","params":{"sessionId":"sess_fixture","type":"session.closed"}}'
+                ;;
+            esac
+            printf '{"id":%s,"result":{"sessionId":"%s","state":"%s","generation":%s,"revision":%s}}\n' "$id" "$callback_session" "$callback_state" "$callback_generation" "$revision"
             ;;
           *'"method":"session/lifecycle/ensureReady"'*)
             native_state=ready
@@ -93,7 +104,6 @@ impl Fixture {
             printf '{"id":%s,"result":{"protocol":{"name":"ZCode Protocol","version":1},"session":%s,"runtime":{"stateRevision":0,"pendingRequestIds":%s},"settings":{"model":{"current":null,"available":[]}},"projection":{"sessionId":"%s","status":"idle","turnCount":1,"target":%s}}}\n' "$id" "$native_session" "$pending" "$projection_session" "$goal"
             ;;
           *'"method":"session/subscribe"'*)
-            [ "$FIXTURE_SCENARIO" != restarted_after_bind ] || generation=2
             printf '{"id":%s,"result":{"sessionId":"sess_fixture"}}\n' "$id"
             ;;
           *) exit 3 ;;
@@ -177,7 +187,7 @@ async fn managed_creation_sends_exact_wire_and_preserves_resident_configuration(
   assert_eq!(frames[1]["params"]["persistence"], "deferred");
   assert_eq!(
     &fixture.methods()[2..],
-    ["session/lifecycle/getState", "session/subscribe"]
+    ["session/subscribe", "session/lifecycle/getState"]
   );
   let resumed = adapter.resume_session_with_mcp(SESSION_ID, &servers()).await.unwrap();
   assert_eq!(resumed.target, created.target);
@@ -210,8 +220,8 @@ async fn cold_resume_verifies_exact_history_lifecycle_and_resident_generation() 
       "session/list",
       "session/lifecycle/getState",
       "session/resume",
-      "session/lifecycle/getState",
       "session/subscribe",
+      "session/lifecycle/getState",
     ]
   );
   assert_eq!(frames[1]["params"]["sessionIds"], json!([SESSION_ID]));
@@ -236,6 +246,95 @@ async fn cold_resume_verifies_exact_history_lifecycle_and_resident_generation() 
   assert_eq!(error.kind, ErrorKind::Conflict);
   assert_eq!(&fixture.methods()[6..], ["session/lifecycle/getState"]);
   adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_create_and_cold_resume_record_a_passive_generation_anchor() {
+  for create in [true, false] {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter("0.18.0", "").await;
+    let target = if create {
+      adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target
+    } else {
+      adapter.resume_session(SESSION_ID).await.unwrap().target
+    };
+    let frames = fixture.frames();
+    let subscription = &frames[frames.len() - 2..];
+    assert_eq!(subscription[0]["method"], "session/subscribe");
+    assert_eq!(subscription[1]["method"], "session/lifecycle/getState");
+    let wrong_instance = SessionTarget {
+      instance_id: "prior-instance".into(),
+      ..target.clone()
+    };
+    assert_eq!(
+      adapter.verify_resident_session(&wrong_instance).await.unwrap_err().kind,
+      ErrorKind::StaleTarget
+    );
+    assert_eq!(fixture.frames(), frames);
+    adapter.verify_resident_session(&target).await.unwrap();
+    let observed = fixture.frames();
+    assert_eq!(observed.len(), frames.len() + 1);
+    assert_eq!(observed.last().unwrap()["method"], "session/lifecycle/getState");
+    assert_eq!(observed.last().unwrap()["params"], json!({ "sessionId": SESSION_ID }));
+    adapter.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn passive_verification_rejects_changed_unloaded_or_closed_native_sessions() {
+  for scenario in [
+    "later_wrong_lifecycle_id",
+    "later_generation",
+    "later_unloaded",
+    "close_during_verification",
+  ] {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter("0.18.0", scenario).await;
+    let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
+    let before = fixture.frames().len();
+    assert_eq!(
+      adapter.verify_resident_session(&target).await.unwrap_err().kind,
+      ErrorKind::StaleTarget,
+      "{scenario}"
+    );
+    assert_eq!(&fixture.methods()[before..], ["session/lifecycle/getState"]);
+    adapter.close().await.unwrap();
+  }
+
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.18.0", "close_during_bind").await;
+  assert_eq!(
+    adapter.create_session_with_id(SESSION_ID, None).await.unwrap_err().kind,
+    ErrorKind::Uncertain
+  );
+  assert!(adapter.inner.bound_generation(SESSION_ID).is_none());
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_sessions_without_an_anchor_stay_usable_and_never_reanchor_on_warm_attach() {
+  for (version, scenario, kind) in [
+    ("0.17.1", "", ErrorKind::Unsupported),
+    ("0.18.0", "initial_wrong_lifecycle_id", ErrorKind::Unavailable),
+  ] {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter(version, scenario).await;
+    let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
+    let original_read_count = usize::from(version == "0.18.0");
+    assert_eq!(adapter.inner.bound_generation(SESSION_ID), Some(None));
+    assert_eq!(adapter.resume_session(SESSION_ID).await.unwrap().target, target);
+    assert_eq!(adapter.verify_resident_session(&target).await.unwrap_err().kind, kind);
+    let methods = fixture.methods();
+    assert_eq!(
+      methods
+        .iter()
+        .filter(|method| method.as_str() == "session/lifecycle/getState")
+        .count(),
+      original_read_count
+    );
+    assert_eq!(adapter.inner.bound_generation(SESSION_ID), Some(None));
+    adapter.close().await.unwrap();
+  }
 }
 
 #[tokio::test]
@@ -330,6 +429,7 @@ async fn applies_and_clears_mcp_on_the_exact_session_with_fresh_subscriptions() 
   let adapter = fixture.adapter("0.18.0", "").await;
   let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
   let mut events = adapter.subscribe();
+  adapter.verify_resident_session(&target).await.unwrap();
   assert_eq!(adapter.inspect_session_mcp_activation(&target).await.unwrap(), 1);
   assert_eq!(
     adapter
@@ -339,12 +439,14 @@ async fn applies_and_clears_mcp_on_the_exact_session_with_fresh_subscriptions() 
     2
   );
   assert_eq!(adapter.inspect_session_mcp_activation(&target).await.unwrap(), 2);
+  adapter.verify_resident_session(&target).await.unwrap();
   assert_eq!(
     adapter.apply_session_mcp_configuration(&target, 2, &[]).await.unwrap(),
     3
   );
   assert_eq!(adapter.inspect_session_mcp_activation(&target).await.unwrap(), 3);
   assert!(adapter.inner.mcp_activation(SESSION_ID).is_none());
+  adapter.verify_resident_session(&target).await.unwrap();
   let states = std::iter::from_fn(|| events.try_recv().ok())
     .filter_map(|event| match event.kind {
       RuntimeEventKind::State(state) => Some(state.status),
@@ -468,6 +570,8 @@ async fn apply_uncertain_stop_or_resume_blocks_old_binding_and_inherited_fallbac
       Some(Activation::Pending)
     ));
     let before = fixture.frames();
+    let error = adapter.verify_resident_session(&target).await.unwrap_err();
+    assert!(matches!(error.kind, ErrorKind::StaleTarget | ErrorKind::Uncertain));
     assert_eq!(
       adapter.resume_session(SESSION_ID).await.unwrap_err().kind,
       ErrorKind::Uncertain

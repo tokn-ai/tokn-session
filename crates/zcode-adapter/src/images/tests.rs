@@ -164,7 +164,12 @@ async fn discovers_resident_models_without_activation_and_stages_image_only_inpu
     adapter.execute(catalog()).await.unwrap_err().kind,
     ErrorKind::Unsupported
   );
-  adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+  adapter
+    .inner
+    .sessions
+    .lock()
+    .unwrap()
+    .insert("sess_fixture".into(), Subscription::Bound(None));
   let Reply::Models(cold_models) = adapter.execute(catalog()).await.unwrap() else {
     panic!("expected current-only cold catalog");
   };
@@ -266,25 +271,26 @@ async fn captured_catalog_survives_model_choices_but_retires_changed_capabilitie
   assert_eq!(snapshot.settings.model.available.len(), 1);
   assert!(adapter.inner.model_catalog.lock().unwrap().is_none());
 
-  adapter.create_session_with_id("sess_fixture", None).await.unwrap();
+  // Native session/create rejects an ID that is already resident or stored.
+  adapter.create_session_with_id("sess_mode_change", None).await.unwrap();
   adapter
     .inner
     .receive(json!({"method":"state.updated","params":{
-      "sessionId":"sess_fixture","reason":"thought_level_changed"
+      "sessionId":"sess_mode_change","reason":"thought_level_changed"
     }}))
     .await
     .unwrap();
   assert!(adapter.inner.model_catalog.lock().unwrap().is_none());
-  adapter.create_session_with_id("sess_fixture", None).await.unwrap();
+  adapter.create_session_with_id("sess_closed", None).await.unwrap();
   adapter
     .inner
     .receive(json!({"method":"session/event","params":{
-      "sessionId":"sess_fixture","type":"session.closed"
+      "sessionId":"sess_closed","type":"session.closed"
     }}))
     .await
     .unwrap();
   assert!(adapter.inner.model_catalog.lock().unwrap().is_none());
-  adapter.create_session_with_id("sess_fixture", None).await.unwrap();
+  adapter.create_session_with_id("sess_disconnect", None).await.unwrap();
   adapter.close().await.unwrap();
   assert!(adapter.inner.model_catalog.lock().unwrap().is_none());
 }
@@ -294,7 +300,12 @@ async fn captured_catalog_survives_model_choices_but_retires_changed_capabilitie
 async fn attachment_failure_and_uncertain_commit_never_claim_prompt_admission() {
   for mode in ["wrong-owner", "disconnect"] {
     let adapter = fixture(mode).await;
-    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    adapter
+      .inner
+      .sessions
+      .lock()
+      .unwrap()
+      .insert("sess_fixture".into(), Subscription::Bound(None));
     let input = MessageInput {
       images: vec![image(&vec![7; CHUNK_BYTES + 1])],
       ..MessageInput::default()

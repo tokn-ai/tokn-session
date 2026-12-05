@@ -260,7 +260,14 @@ async fn wait_for_tools(
   phase: usize,
   prompt: &str,
 ) -> TestResult<BTreeSet<String>> {
-  let observed = tokio::time::timeout(Duration::from_secs(35), async {
+  match wait_for_foreground_tools(model, phase, prompt).await {
+    Ok(tools) => Ok(tools),
+    Err(error) => Err(format!("{error}; session: {:?}", session.snapshot().await?).into()),
+  }
+}
+
+async fn wait_for_foreground_tools(model: &ModelServer, phase: usize, prompt: &str) -> TestResult<BTreeSet<String>> {
+  let request = tokio::time::timeout(Duration::from_secs(35), async {
     loop {
       if let Some(request) = model.requests().into_iter().filter(is_foreground).nth(phase - 1) {
         return request;
@@ -268,19 +275,8 @@ async fn wait_for_tools(
       tokio::time::sleep(Duration::from_millis(50)).await;
     }
   })
-  .await;
-  let request = match observed {
-    Ok(request) => request,
-    Err(_) => {
-      return Err(
-        format!(
-          "No ZCode model turn {phase} ({prompt:?}); session: {:?}",
-          session.snapshot().await?
-        )
-        .into(),
-      );
-    }
-  };
+  .await
+  .map_err(|_| format!("No ZCode model turn {phase} ({prompt:?})"))?;
   let user = request["messages"]
     .as_array()
     .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))

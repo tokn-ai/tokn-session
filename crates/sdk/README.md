@@ -79,13 +79,14 @@ runtime. Other sessions on a shared runtime retain their own recovery
 requirements. Controls that depend on the shared runtime's state, such as
 Grok queueing, still wait for the required sibling baselines.
 
-If coordinator event overflow withdraws a managed Codex attachment,
-`session.attach()` can restore the original binding after verifying the same
-native thread is still loaded on the same instance. Recover each affected
-session by its original key. A roster read reports that attachment is
-required while the binding is suspended. Its pending app-tool calls become
-available as soon as that session is recovered. Shared runtime controls
-wait for the other suspended bindings.
+If coordinator event overflow suspends a managed Codex or verified ZCode
+0.18.0 attachment, call `session.attach()` using the original session key.
+Recovery verifies the same resident session and runtime instance. For ZCode,
+it also verifies the recorded native generation and keeps the effective MCP
+catalog. Saved MCP changes remain available for explicit application or
+a later cold attach. A restored Codex binding can handle its original
+pending app-tool calls. Shared runtime controls wait for the remaining
+suspended bindings.
 
 Call `client.creation_models(&launch)` to present the available first-prompt
 models for the prepared project and runtime. Pass the catalog and the selected

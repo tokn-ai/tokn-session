@@ -58,9 +58,13 @@ impl State {
     }
     match record.info.status.as_str() {
       "connected" if suspended.is_none() => Ok(None),
-      "recovery_required" if provider != Provider::Codex || record.info.ownership != Ownership::Managed => Err(
-        InteractionError::unsupported("Suspended live binding recovery requires a managed Codex runtime"),
-      ),
+      "recovery_required"
+        if !matches!(provider, Provider::Codex | Provider::ZCode) || record.info.ownership != Ownership::Managed =>
+      {
+        Err(InteractionError::unsupported(
+          "Suspended live binding recovery requires a managed Codex or ZCode runtime",
+        ))
+      }
       "recovery_required" => Ok(Some(SuspendedSession {
         binding: binding.clone(),
         info: record.info.clone(),

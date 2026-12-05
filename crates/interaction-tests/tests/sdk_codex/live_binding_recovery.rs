@@ -24,7 +24,7 @@ use tokn_interaction_core::{
   },
   session_ownership::SessionOwnership,
 };
-use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, TestResult};
+use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, SplitEventRings, TestResult};
 use tokn_session_sdk::{Uuid, codex::CodexDynamicTool};
 
 const SIBLING_PROMPT: &str = "Return the held local sibling fixture response.";
@@ -33,7 +33,6 @@ const CALL_ID: &str = "call_app_fixture_recovery";
 const NAMESPACE: &str = "fixture";
 const TOOL: &str = "lookup";
 const RESULT_TEXT: &str = "Original synthetic callback result after live recovery.";
-const EVENT_RING_CAPACITY: usize = 256;
 
 #[tokio::test]
 #[ignore = "requires the pinned Codex CLI package in the network-disabled SDK Docker runner"]
@@ -177,25 +176,7 @@ async fn recovers_one_live_codex_binding_after_coordinator_overflow() -> TestRes
   assert!(before.last_sequence.is_some_and(|sequence| sequence >= hint.sequence));
 
   let mut invalidation = runtime.subscribe_app_tool_invalidations();
-  let mut coordinator_witness = probes.rings.coordinator.subscribe();
-  let mut service_witness = probes.rings.service.subscribe();
-  assert_eq!(probes.rings.coordinator.receiver_count(), 2);
-  assert_eq!(probes.rings.service.receiver_count(), 2);
-  // No await on this current-thread runtime: the raw coordinator cursor is
-  // overrun before its task can run. Only the raw ring receives the burst.
-  for _ in 0..=EVENT_RING_CAPACITY {
-    probes.rings.coordinator.send(hint.clone())?;
-  }
-  assert!(matches!(
-    coordinator_witness.try_recv(),
-    Err(broadcast::error::TryRecvError::Lagged(1))
-  ));
-  assert!(matches!(
-    service_witness.try_recv(),
-    Err(broadcast::error::TryRecvError::Empty)
-  ));
-  drop(coordinator_witness);
-  drop(service_witness);
+  probes.rings.overflow_coordinator(&hint)?;
   tokio::time::timeout(Duration::from_secs(25), invalidation.changed()).await??;
 
   assert_suspended(&runtime, &target).await;
@@ -586,22 +567,7 @@ struct Probes {
   activations: AtomicUsize,
   resident_checks: Mutex<Vec<SessionTarget>>,
   loss: Mutex<Option<LossRequest>>,
-  rings: FixtureEventRings,
-}
-
-#[derive(Clone)]
-struct FixtureEventRings {
-  coordinator: broadcast::Sender<RuntimeEvent>,
-  service: broadcast::Sender<RuntimeEvent>,
-}
-
-impl Default for FixtureEventRings {
-  fn default() -> Self {
-    Self {
-      coordinator: broadcast::channel(EVENT_RING_CAPACITY).0,
-      service: broadcast::channel(EVENT_RING_CAPACITY).0,
-    }
-  }
+  rings: Arc<SplitEventRings>,
 }
 
 struct LossRequest {
@@ -677,7 +643,6 @@ impl RuntimeHost for FixtureHost {
         adapter: Arc::new(FixtureAdapter {
           native,
           rings: self.probes.rings.clone(),
-          subscriptions: AtomicUsize::new(0),
         }),
         probes: self.probes.clone(),
       }) as Arc<dyn RuntimeHandle>)
@@ -752,8 +717,7 @@ impl RuntimeHandle for FixtureHandle {
 
 struct FixtureAdapter {
   native: Arc<CodexAdapter>,
-  rings: FixtureEventRings,
-  subscriptions: AtomicUsize,
+  rings: Arc<SplitEventRings>,
 }
 
 impl InteractionAdapter for FixtureAdapter {
@@ -795,13 +759,7 @@ impl InteractionAdapter for FixtureAdapter {
   }
 
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
-    // RuntimeCoordinator takes the raw subscription before registering the
-    // same adapter with InteractionService. Each gets its own test ring.
-    match self.subscriptions.fetch_add(1, Ordering::Relaxed) {
-      0 => self.rings.coordinator.subscribe(),
-      1 => self.rings.service.subscribe(),
-      _ => panic!("Unexpected subscription to the fixture adapter"),
-    }
+    self.rings.subscribe()
   }
 
   fn close(&self) -> AdapterFuture<'_, Result<(), InteractionError>> {
@@ -831,14 +789,11 @@ async fn forward_events(mut source: broadcast::Receiver<RuntimeEvent>, probes: A
         .omitted
         .send((previous.expect("Missing native event before deliberate gap"), sequence));
       following = Some(omitted.following);
-    } else {
-      let _ = probes.rings.coordinator.send(event.clone());
-      if probes.rings.service.send(event).is_ok() {
-        if let Some(following) = following.take() {
-          let _ = following.send(sequence);
-        }
-        previous = Some(sequence);
+    } else if probes.rings.forward(event) {
+      if let Some(following) = following.take() {
+        let _ = following.send(sequence);
       }
+      previous = Some(sequence);
     }
   }
 }

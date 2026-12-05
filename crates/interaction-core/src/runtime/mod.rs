@@ -1115,6 +1115,17 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .get(key)
       .cloned()
   }
+
+  /// Whether this key still belongs to a runtime whose event delivery needs recovery.
+  pub fn binding_needs_recovery(&self, key: &str) -> bool {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    state.suspended_bindings.contains_key(key)
+      || state.bindings.get(key).is_some_and(|binding| {
+        state.runtimes.get(&binding.target.runtime_id).is_some_and(|record| {
+          record.info.instance_id == binding.target.instance_id && record.info.status == "recovery_required"
+        })
+      })
+  }
   /// Resolve published session keys against the exact event producer. A
   /// runtime-wide event applies only to bindings on that same instance.
   pub fn bound_session_keys(&self, runtime_id: &str, instance_id: &str, native_id: Option<&str>) -> Vec<String> {

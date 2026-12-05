@@ -128,6 +128,19 @@ async fn sdk_applies_saved_mcp_to_one_idle_zcode_session() -> TestResult {
   let saved = target.set_mcp_configuration(&original, replacement.clone()).await?;
   assert_eq!(saved.revision, original.revision + 1);
   assert!(target.compare_mcp_configuration(&replacement).await?.matches_current);
+  let before_warm_attach = (model.requests().len(), fixture.trace()?.len());
+  let warm = target.attach().await?;
+  assert_eq!(warm.session_key, attached.session_key);
+  assert_eq!(warm.instance_id, attached.instance_id);
+  assert_eq!(
+    target
+      .snapshot()
+      .await?
+      .and_then(|snapshot| snapshot.session_id)
+      .as_deref(),
+    Some(native_id)
+  );
+  assert_eq!((model.requests().len(), fixture.trace()?.len()), before_warm_attach);
   let unchanged_before_refusal = fixture.trace()?.len();
   assert_refused(
     target.apply_mcp_configuration(&stale_revision).await,
