@@ -55,13 +55,7 @@ impl ViewerService {
     if input.provider == ViewerProvider::ZCode && !input::zcode_is_directly_controllable(&header) {
       return Err("Control ZCode subagents through their parent session".into());
     }
-    if input.provider == ViewerProvider::Codex
-      && (header.parent_session_id.as_deref().is_some_and(|id| !id.is_empty())
-        || header
-          .agent_path
-          .as_deref()
-          .is_some_and(|path| !path.is_empty() && path != "/root"))
-    {
+    if input.provider == ViewerProvider::Codex && !input::codex_is_directly_controllable(&header) {
       return Err("Control Codex subagents through their parent thread".into());
     }
     let cwd = header

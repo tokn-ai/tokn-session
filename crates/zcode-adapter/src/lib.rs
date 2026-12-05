@@ -752,6 +752,7 @@ impl InteractionAdapter for ZCodeAdapter {
       descriptor.capabilities = descriptor.capabilities.with(Operation::EditLastMessage);
     }
     descriptor.capabilities.per_input_tool_visibility = self.inner.cli_018_verified.load(Ordering::Acquire);
+    descriptor.capabilities.session_mcp_apply = self.supports_session_mcp_replacement();
     descriptor
   }
 

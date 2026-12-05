@@ -286,6 +286,11 @@ the shared app-server. The target advances one native generation per apply,
 and its sibling keeps its generation and inherited tools. A reconnected SDK
 client recovers and retries the exact receipt without sending a model prompt.
 
+The Grok, Codex and ZCode MCP cases also inspect session capabilities before
+and after runtime teardown. The checks verify the provider's available MCP
+operations and confirm that discovery leaves model and MCP traffic unchanged
+and keeps detached runtimes stopped.
+
 Build the headless fixture from ZCode source revision
 `a4b4445141eb7d3b3e99eada9292775383bfc44e` (`vendor/zcode`) in a separate Linux
 ARM64 directory using Node.js 24.14.0 and pnpm 10.33.2. Use the upstream lockfile.

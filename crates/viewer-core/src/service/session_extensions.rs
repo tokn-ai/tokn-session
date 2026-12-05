@@ -723,7 +723,7 @@ impl ViewerService {
   }
 }
 
-fn exact_grok_history(target: &VerifiedSession) -> Result<PathBuf, String> {
+pub(super) fn exact_grok_history(target: &VerifiedSession) -> Result<PathBuf, String> {
   let root = tokn_session_grok::GrokSessionSource::new(None).session_root()?;
   let cwd = target
     .cwd

@@ -1247,6 +1247,7 @@ fn capabilities() -> Capabilities {
 impl InteractionAdapter for CodexAdapter {
   fn descriptor(&self) -> RuntimeDescriptor {
     let mut descriptor = self.inner.descriptor.clone();
+    descriptor.capabilities.named_mcp_server_status = self.supports_named_mcp_server_status();
     if self.native_roster_supported() {
       descriptor.capabilities = descriptor
         .capabilities

@@ -34,7 +34,7 @@ use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
   AgentRuntime, Client, CodexMcpServerState, CreateSession, Error, ErrorKind, InputDeliveryStatus,
   ManagedSessionStatus, Message, Project, Provider, RuntimeMode, RuntimeProfileInput, Session, SessionAttachment,
-  SessionSnapshot, Uuid,
+  SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime, SessionSnapshot, Uuid,
 };
 
 const READY: &str = "fixture_ready";
@@ -104,6 +104,18 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
   assert_eq!(observed.session_key, key);
   assert_eq!(observed.instance_id, runtime.instance_id);
   let by_key = client.session_by_key(key.clone());
+  let bound_capabilities = SessionMcpCapabilities {
+    session_key: key.clone(),
+    runtime: Some(SessionMcpRuntime {
+      runtime_id: runtime.runtime_id.clone(),
+      instance_id: runtime.instance_id.clone(),
+    }),
+    saved_configuration: SessionMcpAvailability::Unsupported,
+    live_catalog: SessionMcpAvailability::Unsupported,
+    live_replacement: SessionMcpAvailability::Unsupported,
+    apply_saved_configuration: SessionMcpAvailability::Unsupported,
+    named_server_status: SessionMcpAvailability::Available,
+  };
   assert_connected(&by_key, &observed, READY).await?;
   assert_named_status(&by_key, &observed, DISABLED, CodexMcpServerState::Disabled).await?;
   assert_named_status(&by_key, &observed, MISSING, CodexMcpServerState::NotReported).await?;
@@ -115,10 +127,24 @@ async fn sdk_reads_codex_named_mcp_status_on_the_observed_instance() -> TestResu
   let first_mcp = mcp.traffic.snapshot();
   assert!(first_mcp.initializations > 0 && first_mcp.tool_lists > 0);
   assert_eq!(first_mcp.disabled_requests, 0);
+  assert_eq!(by_key.mcp_capabilities().await?, bound_capabilities);
+  assert_eq!(mcp.traffic.snapshot(), first_mcp);
+  assert_eq!(model.requests().len(), requests.len());
 
   assert!(client.close_runtime(Uuid::new_v4(), &runtime).await?);
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
   let closed_mcp = mcp.traffic.snapshot();
+  assert_eq!(
+    by_key.mcp_capabilities().await?,
+    SessionMcpCapabilities {
+      runtime: None,
+      named_server_status: SessionMcpAvailability::NeedsAttachment,
+      ..bound_capabilities
+    }
+  );
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(mcp.traffic.snapshot(), closed_mcp);
+  assert_eq!(model.requests().len(), requests.len());
   assert_stale(&by_key, &observed).await?;
   assert!(
     client.runtime_inventory().await?.runtimes.is_empty(),

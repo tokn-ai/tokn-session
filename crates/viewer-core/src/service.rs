@@ -44,6 +44,8 @@ mod grok_project_override;
 mod image_resources;
 mod input;
 mod managed_sessions;
+mod mcp_capabilities;
+pub use mcp_capabilities::{SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime};
 #[cfg(test)]
 mod project_discovery_tests;
 mod session_creation;
@@ -9471,7 +9473,7 @@ mod tests {
   /// Seeds only the durable metadata surface for tests that exercise sidebar
   /// behavior. It deliberately does not call the repository: that mirrors a
   /// fully indexed app startup and makes unexpected provider reads observable.
-  fn service_with_indexed_headers(
+  pub(super) fn service_with_indexed_headers(
     repository: Arc<dyn ViewerRepository>,
     provider_headers: Vec<(ViewerProvider, Vec<SessionHeader>)>,
   ) -> ViewerService {

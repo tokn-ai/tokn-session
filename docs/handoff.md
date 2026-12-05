@@ -368,6 +368,10 @@ generation. Apply fences the exact instance, checks native activity, and
 confirms the next generation of the same session. Sibling sessions stay
 resident. Exact apply receipts are available on the same daemon for passive
 lookup after a client disconnect.
+SDK protocol 27 discovers session-level MCP controls from verified history
+and the exact current binding. Saved settings, catalog, named status, live
+replacement, and in-place apply are reported separately. The lookup sends
+no native commands and starts no runtime.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

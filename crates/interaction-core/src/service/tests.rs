@@ -478,10 +478,14 @@ fn old_runtime_descriptors_do_not_gain_unnegotiated_capabilities() {
   .unwrap();
   assert!(!capabilities.per_input_model);
   assert!(!capabilities.per_input_tool_visibility);
+  assert!(!capabilities.session_mcp_apply);
+  assert!(!capabilities.named_mcp_server_status);
   assert!(!capabilities.image_input);
   let wire = serde_json::to_value(capabilities).unwrap();
   assert!(wire.get("per_input_model").is_none());
   assert!(wire.get("per_input_tool_visibility").is_none());
+  assert!(wire.get("session_mcp_apply").is_none());
+  assert!(wire.get("named_mcp_server_status").is_none());
   assert!(wire.get("image_input").is_none());
 }
 

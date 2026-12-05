@@ -12,6 +12,14 @@ enum InputReply {
   Reservation,
 }
 
+pub(super) fn codex_is_directly_controllable(header: &SessionHeader) -> bool {
+  header.parent_session_id.as_deref().is_none_or(str::is_empty)
+    && header
+      .agent_path
+      .as_deref()
+      .is_none_or(|path| path.is_empty() || path == "/root")
+}
+
 pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
   match header.agent_role.as_deref() {
     // Native forks and workflow parents are independent tasks. Their parent
@@ -346,13 +354,7 @@ impl ViewerService {
         locator.provider
       ));
     }
-    if locator.provider == ViewerProvider::Codex
-      && (header.parent_session_id.as_deref().is_some_and(|id| !id.is_empty())
-        || header
-          .agent_path
-          .as_deref()
-          .is_some_and(|path| !path.is_empty() && path != "/root"))
-    {
+    if locator.provider == ViewerProvider::Codex && !codex_is_directly_controllable(&header) {
       return Err(
         "Codex subagents receive messages through their parent task. Select the parent task to send a message.".into(),
       );

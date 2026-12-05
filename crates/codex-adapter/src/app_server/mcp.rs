@@ -2,6 +2,15 @@
 use super::*;
 
 impl CodexAdapter {
+  pub(super) fn supports_named_mcp_server_status(&self) -> bool {
+    !self.inner.transport.is_closed()
+      && !self.inner.disconnected.load(Ordering::Acquire)
+      && self
+        .inner
+        .server_version()
+        .is_some_and(|version| version >= Version::new(0, 159, 0))
+  }
+
   pub(super) fn validate_managed_mcp(&self, servers: &BTreeMap<String, Value>) -> Result<(), InteractionError> {
     if self.inner.descriptor.ownership != Ownership::Managed {
       return Err(InteractionError::unsupported(
@@ -87,11 +96,8 @@ impl CodexAdapter {
 
     // Older servers can ignore serverName and run a broad discovery request.
     // Check the negotiated app-server version before sending anything.
-    let supports_named_status = self
-      .inner
-      .server_version()
-      .is_some_and(|version| version >= Version::new(0, 159, 0));
-    if !supports_named_status {
+    if !self.supports_named_mcp_server_status() {
+      self.check_mcp_status_thread(target, thread_id)?;
       return Err(unsupported_named_status());
     }
 

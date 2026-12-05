@@ -7,7 +7,7 @@ use std::{env, fs, path::PathBuf};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
   Client, DeliveryMode, Error, ErrorKind, Message, PreparedSessionMcpApply, Provider, SessionMcpApplyReceipt,
-  SessionMcpApplyStatus, Uuid,
+  SessionMcpApplyStatus, SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime, Uuid,
 };
 
 const PROFILE: &str = "Offline ZCode live MCP";
@@ -102,6 +102,28 @@ async fn sdk_applies_saved_mcp_to_one_idle_zcode_session() -> TestResult {
   let stale_revision = target
     .prepare_mcp_configuration_apply(&original, Uuid::new_v4())
     .await?;
+  let before_capabilities = (model.requests().len(), fixture.trace()?.len());
+  let bound = SessionMcpCapabilities {
+    session_key: attached.session_key.clone(),
+    runtime: Some(SessionMcpRuntime {
+      runtime_id: stale_revision.runtime_id.clone(),
+      instance_id: attached.instance_id.clone(),
+    }),
+    saved_configuration: SessionMcpAvailability::Available,
+    live_catalog: SessionMcpAvailability::Unsupported,
+    live_replacement: SessionMcpAvailability::Unsupported,
+    apply_saved_configuration: SessionMcpAvailability::Available,
+    named_server_status: SessionMcpAvailability::Unsupported,
+  };
+  assert_eq!(target.mcp_capabilities().await?, bound);
+  assert_eq!(
+    sibling.mcp_capabilities().await?,
+    SessionMcpCapabilities {
+      session_key: sibling_instance.session_key.clone(),
+      ..bound.clone()
+    }
+  );
+  assert_eq!((model.requests().len(), fixture.trace()?.len()), before_capabilities);
   let replacement = vec![fixture.managed_stdio("changed")];
   let saved = target.set_mcp_configuration(&original, replacement.clone()).await?;
   assert_eq!(saved.revision, original.revision + 1);
@@ -249,6 +271,17 @@ async fn sdk_applies_saved_mcp_to_one_idle_zcode_session() -> TestResult {
   let runtime = &inventory.runtimes[0];
   assert_eq!(runtime.instance_id, attached.instance_id);
   assert!(client.close_runtime(Uuid::new_v4(), runtime).await?);
+  let before_capabilities = (model.requests().len(), fixture.trace()?.len());
+  assert_eq!(
+    recovered.mcp_capabilities().await?,
+    SessionMcpCapabilities {
+      runtime: None,
+      apply_saved_configuration: SessionMcpAvailability::NeedsAttachment,
+      ..bound
+    }
+  );
+  assert_eq!((model.requests().len(), fixture.trace()?.len()), before_capabilities);
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
   let before_stale = fixture.trace()?.len();
   assert_refused(
     recovered.apply_mcp_configuration(&stale_instance).await,

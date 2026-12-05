@@ -218,6 +218,20 @@ before presenting or answering the request.
 
 ## Session extensions
 
+### Discover MCP controls
+
+Call `session.mcp_capabilities()` to discover saved settings, the live server
+catalog, named server status, live replacement, and applying saved settings
+in place. The result
+distinguishes `Available`, `Unsupported`, `NeedsAttachment`, and
+`NeedsRecovery`. Any available live operation is tied to the returned
+runtime and instance. Refresh after attachment or a runtime change.
+
+This lookup sends no provider commands and can run on a verified historical
+session before attachment. Availability describes protocol and daemon support.
+Each operation still checks its current inputs and native readiness when you
+call it. Runtime and profile MCP settings have their own APIs.
+
 ### ZCode tool visibility
 
 After attaching to ZCode CLI 0.18.0, inspect

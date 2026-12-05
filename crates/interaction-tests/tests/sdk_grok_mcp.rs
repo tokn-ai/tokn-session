@@ -25,7 +25,8 @@ use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
 use tokn_session_sdk::{
   Client, Error, ErrorKind, InputDeliveryStatus, InputReceipt, InteractionKind, InteractionResponse,
   ManagedSessionStatus, McpReplacementReceiptStatus, McpServer, McpServerState, McpServers, McpTransport, Message,
-  PendingRequest, PermissionDecision, Provider, ResponseReceipt, Session, Uuid,
+  PendingRequest, PermissionDecision, Provider, ResponseReceipt, Session, SessionMcpAvailability,
+  SessionMcpCapabilities, SessionMcpRuntime, Uuid,
 };
 
 const SERVER: &str = "sdk_fixture";
@@ -36,6 +37,7 @@ const FOLLOW_UP_PROMPT: &str = "Discover the tool after the daemon restart.";
 const SAVED_PROMPT: &str = "Run the replacement from the recovered MCP configuration.";
 const PLAIN_PROMPT: &str = "Start the unrelated Grok fixture session.";
 const FIXTURE_RESULT_ENV: &str = "TOKN_SDK_FIXTURE_RESULT";
+const FIXTURE_TRACE_ENV: &str = "TOKN_SDK_FIXTURE_MCP_TRACE";
 const CANDIDATE_A_RESULT: &str = "Local result from MCP configuration candidate A";
 const CANDIDATE_B_RESULT: &str = "Local result from MCP configuration candidate B";
 // A solid 32×32 PNG, large enough for the native Grok vision input.
@@ -89,6 +91,8 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   let config = configure_model(&grok_home, &model)?;
   let mcp_fixture = root.join("fixture.ts");
   std::fs::write(&mcp_fixture, MCP_FIXTURE)?;
+  let mcp_trace = root.join("mcp-methods.txt");
+  std::fs::write(&mcp_trace, [])?;
   let fixture_server = |tool: &str, result: Option<&str>| McpServer {
     name: SERVER.into(),
     transport: McpTransport::Stdio {
@@ -97,6 +101,7 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
       env: result
         .into_iter()
         .map(|value| (FIXTURE_RESULT_ENV.into(), value.into()))
+        .chain([(FIXTURE_TRACE_ENV.into(), mcp_trace.to_string_lossy().into_owned())])
         .collect(),
     },
   };
@@ -157,6 +162,33 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
   let native = native_id(&session).await?;
   let initial = wait_for_catalog(&session, Some(ORIGINAL)).await?;
   let original_instance = wait_for_idle_instance(&session).await?;
+  let runtime_id = session
+    .control_status()
+    .await?
+    .runtime_id
+    .ok_or("Missing Grok runtime ID")?;
+  let before_capabilities = (model.requests().len(), std::fs::metadata(&mcp_trace)?.len());
+  assert!(
+    before_capabilities.1 > 0,
+    "The MCP trace did not record the native fixture discovery"
+  );
+  let bound_capabilities = SessionMcpCapabilities {
+    session_key: key.clone(),
+    runtime: Some(SessionMcpRuntime {
+      runtime_id,
+      instance_id: original_instance.clone(),
+    }),
+    saved_configuration: SessionMcpAvailability::Available,
+    live_catalog: SessionMcpAvailability::Available,
+    live_replacement: SessionMcpAvailability::Available,
+    apply_saved_configuration: SessionMcpAvailability::Unsupported,
+    named_server_status: SessionMcpAvailability::Unsupported,
+  };
+  assert_eq!(session.mcp_capabilities().await?, bound_capabilities);
+  assert_eq!(
+    (model.requests().len(), std::fs::metadata(&mcp_trace)?.len()),
+    before_capabilities
+  );
   let replace_id = Uuid::new_v4();
   session
     .replace_mcp_servers(&initial, replace_id, candidate_a.clone())
@@ -242,6 +274,23 @@ async fn sdk_replaces_mcp_tools_in_one_grok_session() -> TestResult {
     .ok_or("Missing original session")?;
   assert_eq!(session.session_key().await?, key);
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  let before_capabilities = (model.requests().len(), std::fs::metadata(&mcp_trace)?.len());
+  let cold_capabilities = SessionMcpCapabilities {
+    runtime: None,
+    live_catalog: SessionMcpAvailability::NeedsAttachment,
+    live_replacement: SessionMcpAvailability::NeedsAttachment,
+    ..bound_capabilities
+  };
+  assert_eq!(session.mcp_capabilities().await?, cold_capabilities);
+  assert_eq!(
+    client.session_by_key(key.clone()).mcp_capabilities().await?,
+    cold_capabilities
+  );
+  assert!(client.runtime_inventory().await?.runtimes.is_empty());
+  assert_eq!(
+    (model.requests().len(), std::fs::metadata(&mcp_trace)?.len()),
+    before_capabilities
+  );
   assert_eq!(
     foreground_requests(&model).len(),
     2,
@@ -839,12 +888,15 @@ async fn wait_for_catalog(session: &Session, tool: Option<&str>) -> TestResult<M
 }
 
 const MCP_FIXTURE: &str = r#"
+import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const [toolName, documentUrl, documentId] = Bun.argv.slice(2);
+const trace = Bun.env.TOKN_SDK_FIXTURE_MCP_TRACE;
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   const { id, method, params } = request;
+  if (trace) appendFileSync(trace, method + "\n");
   if (!Object.hasOwn(request, "id")) continue;
   let result;
   switch (method) {

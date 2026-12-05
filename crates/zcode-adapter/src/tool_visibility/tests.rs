@@ -37,6 +37,9 @@ fn options(root: &FixtureDirectory, version: &str, node_prefix: bool) -> LaunchO
     fi
     if [ "$1" = --version ]; then
       [ "$#" = 1 ] || exit 3
+      if [ -n "${FIXTURE_VERSION_DELAY:-}" ]; then
+        sleep "$FIXTURE_VERSION_DELAY" || exit 3
+      fi
       printf '%s\n' "$FIXTURE_VERSION"
       exit "${FIXTURE_VERSION_EXIT:-0}"
     fi
@@ -127,6 +130,7 @@ async fn verified_runtime_hides_exact_tools_only_on_the_requested_queue_input() 
   let root = FixtureDirectory::new();
   let adapter = ZCodeAdapter::launch(options(&root, "0.18.0", true)).await.unwrap();
   assert!(adapter.descriptor().capabilities.per_input_tool_visibility);
+  assert!(adapter.descriptor().capabilities.session_mcp_apply);
   adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
 
   let hidden = HiddenTools::new(["mcp__fixture__lookup", "Read"]).unwrap();
@@ -174,6 +178,35 @@ async fn verified_runtime_hides_exact_tools_only_on_the_requested_queue_input() 
   }
   assert!(frames[3]["params"]["payload"].get("toolDisallowlist").is_none());
   adapter.close().await.unwrap();
+  assert!(!adapter.descriptor().capabilities.session_mcp_apply);
+}
+
+#[tokio::test]
+async fn delayed_pinned_cli_advertises_mcp_apply_and_hides_exact_queued_tools() {
+  let root = FixtureDirectory::new();
+  let mut options = options(&root, "0.18.0", true);
+  options.environment.insert("FIXTURE_VERSION_DELAY".into(), "3".into());
+  let adapter = ZCodeAdapter::launch(options).await.unwrap();
+  let descriptor = adapter.descriptor();
+  assert!(descriptor.capabilities.session_mcp_apply);
+  assert!(descriptor.capabilities.per_input_tool_visibility);
+  assert!(adapter.supports_session_mcp_replacement());
+
+  adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+  adapter
+    .execute(request(
+      &adapter,
+      "idle-hidden",
+      DeliveryMode::Queue,
+      HiddenTools::new(["Read"]).unwrap(),
+    ))
+    .await
+    .unwrap();
+  let frames = reads(&root);
+  assert_eq!(frames.len(), 2);
+  assert_eq!(frames[1]["method"], "v4/command");
+  assert_eq!(frames[1]["params"]["payload"]["toolDisallowlist"], json!(["Read"]));
+  adapter.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -184,6 +217,7 @@ async fn older_malformed_or_failed_version_keeps_ordinary_queue_available() {
     options.environment.insert("FIXTURE_VERSION_EXIT".into(), exit.into());
     let adapter = ZCodeAdapter::launch(options).await.unwrap();
     assert!(!adapter.descriptor().capabilities.per_input_tool_visibility);
+    assert!(!adapter.descriptor().capabilities.session_mcp_apply);
     adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
 
     let error = adapter
@@ -232,6 +266,7 @@ async fn bundle_changed_before_app_server_ready_disables_hidden_tools() {
     .insert("FIXTURE_REPLACE_BUNDLE".into(), "yes".into());
   let adapter = ZCodeAdapter::launch(options).await.unwrap();
   assert!(!adapter.descriptor().capabilities.per_input_tool_visibility);
+  assert!(!adapter.descriptor().capabilities.session_mcp_apply);
   assert!(adapter.descriptor().capabilities.supports(Operation::Queue));
   adapter.close().await.unwrap();
 }

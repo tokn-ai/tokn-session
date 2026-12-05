@@ -9,7 +9,8 @@ use std::{
 use tokio::io::AsyncReadExt;
 use tokn_zcode_protocol::rpc::supports_tool_visibility_banner;
 
-const VERSION_DEADLINE: Duration = Duration::from_secs(2);
+// The launcher may load the bundled Node CLI before it can print the banner.
+const VERSION_DEADLINE: Duration = Duration::from_secs(10);
 const REAP_DEADLINE: Duration = Duration::from_secs(1);
 const MAX_BANNER: u64 = 64;
 

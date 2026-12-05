@@ -80,6 +80,14 @@ pub struct Capabilities {
   /// The runtime can hide exact model-tool names for a queued or idle-starting input.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub per_input_tool_visibility: bool,
+  /// The runtime supports applying saved MCP settings to an idle bound session.
+  /// Session eligibility is verified separately for each apply request.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub session_mcp_apply: bool,
+  /// The runtime supports reading native connection state for one named MCP
+  /// server in an exact bound session.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub named_mcp_server_status: bool,
   /// The runtime negotiated support for image prompt content independently of
   /// a model catalog. This does not assert a particular model's vision support.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]

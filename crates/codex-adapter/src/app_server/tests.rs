@@ -616,6 +616,7 @@ async fn codex_child_callback_cancel_reuses_the_exact_address_without_binding_or
 
 async fn named_mcp_fixture() -> (CodexAdapter, Peer, SessionTarget) {
   let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  assert!(adapter.descriptor().capabilities.named_mcp_server_status);
   let target = bind_test_thread(&adapter, &mut peer).await;
   (adapter, peer, target)
 }
@@ -685,6 +686,7 @@ async fn named_mcp_status_projects_only_exact_runtime_connection_states() {
 async fn named_mcp_status_requires_versioned_support_and_exact_binding_before_writing() {
   for user_agent in ["codex/0.158.0 (Linux)", "codex/not-a-version (Linux)", "unknown"] {
     let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, user_agent).await;
+    assert!(!adapter.descriptor().capabilities.named_mcp_server_status);
     let target = bind_test_thread(&adapter, &mut peer).await;
     assert_eq!(
       adapter
@@ -776,6 +778,9 @@ async fn named_mcp_status_sanitizes_native_errors_and_discards_a_closed_thread_r
     .await;
   peer.answer(&rpc, json!({"data":[row],"nextCursor":null})).await;
   assert_eq!(read.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  assert!(adapter.descriptor().capabilities.named_mcp_server_status);
+  adapter.close().await.unwrap();
+  assert!(!adapter.descriptor().capabilities.named_mcp_server_status);
 }
 
 #[test]

@@ -14,7 +14,8 @@ pub use tokn_interaction_core::{
 };
 pub use tokn_viewer_core::service::{
   CodexMcpServerStatus, PreparedSessionMcpApply, SessionAttachment, SessionMcpApplyReceipt, SessionMcpApplyStatus,
-  SessionMcpConfiguration, SessionMcpConfigurationMatch, SessionMcpReplacementReceipt,
+  SessionMcpAvailability, SessionMcpCapabilities, SessionMcpConfiguration, SessionMcpConfigurationMatch,
+  SessionMcpReplacementReceipt, SessionMcpRuntime,
 };
 
 /// Observed server state from one native session and runtime instance.
@@ -91,6 +92,42 @@ impl Session {
       ));
     }
     Ok(status)
+  }
+
+  /// Discover which MCP configuration and inspection operations this session supports.
+  /// Live support describes the daemon's current binding. This read sends no
+  /// native request and does not open or resume a session.
+  pub async fn mcp_capabilities(&self) -> Result<SessionMcpCapabilities, Error> {
+    let session_key = self.published_session_key().await?;
+    let result: Result<SessionMcpCapabilities, InteractionError> = self
+      .client
+      .request(
+        "session_mcp_capabilities",
+        SessionControlRequest {
+          session_key: session_key.clone(),
+        },
+      )
+      .await?;
+    let capabilities = result?;
+    let live_available = [
+      capabilities.live_catalog,
+      capabilities.named_server_status,
+      capabilities.live_replacement,
+      capabilities.apply_saved_configuration,
+    ]
+    .contains(&SessionMcpAvailability::Available);
+    if capabilities.session_key != session_key
+      || capabilities
+        .runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.runtime_id.is_empty() || runtime.instance_id.is_empty())
+      || (live_available && capabilities.runtime.is_none())
+    {
+      return Err(Error::InvalidResponse(
+        "The daemon returned MCP capabilities for a different session or without a verified binding.".into(),
+      ));
+    }
+    Ok(capabilities)
   }
 
   /// Read MCP servers from an already bound native runtime.
