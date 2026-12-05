@@ -7,6 +7,7 @@ import {
   type SwarmPrivateCoordinator,
 } from "../lib/types";
 import { swarmErrorCode } from "./SwarmWorktreeInspection";
+import { SwarmCoordinatorConversation } from "./SwarmCoordinatorConversation";
 import "./SwarmTaskCoordinator.css";
 
 export const SWARM_COORDINATOR_PROBLEMS = {
@@ -129,6 +130,7 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
   const { target, refresh } = tracker;
   const [outcome, setOutcome] = useState("");
   const [local_problem, setLocalProblem] = useState<SwarmCoordinatorError | null>(null);
+  const [open_conversation, setOpenConversation] = useState<string | null>(null);
   const checked_on_open = useRef<string | null>(null);
   const heading_id = useId();
 
@@ -169,6 +171,8 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
   }, [connection_id, target, attempt]);
 
   const coordinator = target && "coordinator" in target ? target.coordinator : null;
+  const conversation_key = connection_id && coordinator ? JSON.stringify([connection_id, coordinator.coordinator_id]) : null;
+  const conversation_open = conversation_key !== null && open_conversation === conversation_key;
   const awaiting = attempt && (attempt.action !== null || needsStatus(attempt));
   const can_send = Boolean(connection_id && coordinator?.status === "ready" && !awaiting);
   const trimmed = outcome.trim();
@@ -204,6 +208,11 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
       </dl>}
     {connection_id && target && coordinator?.status !== "ready" && <button type="button" className="secondary-button"
       onClick={refresh} disabled={Boolean(attempt?.action)}>Refresh coordinator</button>}
+    {conversation_key && coordinator?.status === "ready" && !conversation_open && <button type="button" className="secondary-button"
+      onClick={() => setOpenConversation(conversation_key)}>Open private conversation</button>}
+    {connection_id && coordinator && conversation_open && <SwarmCoordinatorConversation key={conversation_key}
+      connection_id={connection_id} coordinator_id={coordinator.coordinator_id}
+      on_close={() => setOpenConversation(null)} on_connection_lost={on_connection_lost} />}
     {attempt && <div className="swarm-task-coordinator__receipt">
       <p className="swarm-workspace__muted">Last request for {attempt.task} · Board revision {attempt.board_revision}</p>
       {attempt.action && <p role="status">{attempt.action === "sending" ? "Sending private outcome…" : "Checking delivery status…"}</p>}

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   cancelSwarmReviewRead, closeSwarmWorkspace, inspectSwarmReview, inspectSwarmWorktree, openSwarmWorkspace,
-  getSwarmReviewFeedbackStatus, readSwarmReviewHistory, sendSwarmReviewFeedback, watchSwarmWorkspace,
+  getSwarmReviewFeedbackStatus, readSwarmPrivateCoordinator, readSwarmReviewHistory, sendSwarmReviewFeedback, watchSwarmWorkspace,
 } from "../lib/tauri";
 import type { SwarmLocalWorktree, SwarmReviewDocument, SwarmReviewHistory, SwarmWorkspaceSnapshot } from "../lib/types";
 import { SwarmWorkspace } from "./SwarmWorkspace";
@@ -17,7 +17,7 @@ vi.mock("../lib/tauri", () => ({
   inspectSwarmWorktree: vi.fn(),
   openSwarmWorkspace: vi.fn(),
   previewSwarmCoordinatorStart: vi.fn(),
-  readSwarmPrivateCoordinator: vi.fn().mockResolvedValue(null),
+  readSwarmPrivateCoordinator: vi.fn(),
   readSwarmReviewHistory: vi.fn(),
   sendSwarmReviewFeedback: vi.fn(),
   watchSwarmWorkspace: vi.fn(),
@@ -98,6 +98,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: snapshot() });
   watch.mockImplementation(() => new Promise(() => {}));
+  vi.mocked(readSwarmPrivateCoordinator).mockResolvedValue(null);
   close.mockResolvedValue(undefined);
   cancel_review.mockResolvedValue(undefined);
 });
@@ -371,16 +372,19 @@ it("drops in-flight inspections after switching tasks or profiles and closes on 
 });
 
 it("shows stale data while the host is unavailable and resumes from the last revision", async () => {
+  const resumed = deferred<SwarmWorkspaceSnapshot>();
   open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: snapshot({ tasks: [], jobs: [], reviews: [], artifacts: [] }) });
   watch.mockRejectedValueOnce(new Error("Swarm connection: unavailable"));
-  watch.mockResolvedValueOnce(snapshot({ revision: 6 }));
+  watch.mockImplementationOnce(() => resumed.promise);
   render(<SwarmWorkspace />);
   connect();
 
   expect(await screen.findByText(/Showing the last project update/)).toBeInTheDocument();
   expect(screen.getByText("No tasks yet")).toBeInTheDocument();
-  expect(await screen.findByRole("button", { name: "Set up coordinator" })).toBeInTheDocument();
+  expect(screen.getByText("Reconnect to manage your coordinator.")).toBeInTheDocument();
+  await act(async () => { resumed.resolve(snapshot({ revision: 6 })); });
   expect(await screen.findByRole("region", { name: "publish-export" }, { timeout: 2500 })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Set up coordinator" })).toBeInTheDocument();
   expect(screen.queryByText(/Showing the last project update/)).not.toBeInTheDocument();
   expect(watch.mock.calls.map(([request]) => request.after)).toEqual([5, 5, 6]);
 });

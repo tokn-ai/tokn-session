@@ -3,11 +3,19 @@ import { createUuid } from "./id";
 import { errorMessage } from "./state";
 import { listSessionInteractions, respondSessionInteraction } from "./tauri";
 import { captureTransport, viewerStorageScope } from "./transport";
-import type { SessionInteractionResponse, SessionInteractionsResponse } from "./types";
+import type {
+  RespondSessionInteractionRequest, SessionInteractionResponse, SessionInteractionsResponse, SubmitSessionInputResponse,
+} from "./types";
 
 export interface InteractionSubmission {
   status: "sending" | "accepted" | "uncertain" | "not_sent";
   message: string;
+}
+export interface ScopedSessionInteractions {
+  owner: string;
+  refresh_interval_ms: number;
+  read: () => Promise<SessionInteractionsResponse>;
+  respond: (request: RespondSessionInteractionRequest) => Promise<SubmitSessionInputResponse>;
 }
 interface InteractionView {
   owner: string;
@@ -19,14 +27,16 @@ interface InteractionView {
 const emptyView = (owner: string): InteractionView => ({ owner, snapshot: null, checking: false, error: null, live_error: null });
 
 /** Live callbacks belong to one machine, session and runtime instance. */
-export function useSessionInteractions(session_key: string | null, refresh_key = 0, on_accepted?: (session_key: string) => void) {
+export function useSessionInteractions(session_key: string | null, refresh_key = 0,
+  on_accepted?: (session_key: string) => void, scoped?: ScopedSessionInteractions) {
   const scope = viewerStorageScope();
   const transport = useMemo(captureTransport, [scope]);
-  const owner = JSON.stringify([scope, session_key]);
+  const owner = JSON.stringify([scope, session_key, scoped?.owner]);
   const current_owner = useRef(owner);
   current_owner.current = owner;
   const active = useRef(false);
   const sequence = useRef(0);
+  const scoped_read = useRef<{ owner: string } | null>(null);
   const submissions = useRef(new Map<string, InteractionSubmission>());
   const [view, setView] = useState(() => emptyView(owner));
   const [, render] = useState(0);
@@ -43,10 +53,14 @@ export function useSessionInteractions(session_key: string | null, refresh_key =
   }, [owner]);
   const refresh = useCallback(async () => {
     if (!session_key || !active.current || current_owner.current !== owner) return;
+    if (scoped && (scoped_read.current?.owner === owner
+      || [...submissions.current.values()].some((submission) => submission.status === "sending"))) return;
+    const reading = scoped ? { owner } : null;
+    if (reading) scoped_read.current = reading;
     const read = ++sequence.current;
     update((before) => ({ ...before, checking: true, error: null }));
     try {
-      const snapshot = await listSessionInteractions({ session_key }, transport.invoke);
+      const snapshot = scoped ? await scoped.read() : await listSessionInteractions({ session_key }, transport.invoke);
       if (read !== sequence.current || current_owner.current !== owner) return;
       if (snapshot.session_key !== session_key || snapshot.interactions.length > 0 && (!snapshot.runtime_id || !snapshot.instance_id)) {
         throw new Error("Pending requests identify another session or an unavailable runtime.");
@@ -60,9 +74,13 @@ export function useSessionInteractions(session_key: string | null, refresh_key =
       }
       update((before) => ({ ...before, snapshot, checking: false, error: null }));
     } catch (error) {
-      if (read === sequence.current) update((before) => ({ ...before, checking: false, error: errorMessage(error) }));
+      if (read === sequence.current) update((before) => ({
+        ...before, snapshot: scoped ? null : before.snapshot, checking: false, error: errorMessage(error),
+      }));
+    } finally {
+      if (scoped_read.current === reading) scoped_read.current = null;
     }
-  }, [owner, session_key, transport, update]);
+  }, [owner, scoped, session_key, transport, update]);
 
   useEffect(() => {
     active.current = true;
@@ -90,6 +108,11 @@ export function useSessionInteractions(session_key: string | null, refresh_key =
     return () => { cancelled = true; unlisten?.(); window.removeEventListener("focus", focus); };
   }, [refresh, session_key, transport, update]);
   useEffect(() => { void refresh(); }, [refresh, refresh_key]);
+  useEffect(() => {
+    if (!scoped || !session_key) return;
+    const timer = window.setInterval(() => { void refresh(); }, scoped.refresh_interval_ms);
+    return () => window.clearInterval(timer);
+  }, [refresh, scoped, session_key]);
 
   const interactionKey = (interaction_id: string) => JSON.stringify([
     owner, value.snapshot?.runtime_id, value.snapshot?.instance_id, interaction_id,
@@ -119,9 +142,10 @@ export function useSessionInteractions(session_key: string | null, refresh_key =
     setSubmission({ status: "sending", message: "Submitting response…" });
     let accepted = false;
     try {
-      const result = await respondSessionInteraction({
+      const request: RespondSessionInteractionRequest = {
         session_key, request_id, runtime_id: snapshot.runtime_id, instance_id: snapshot.instance_id, interaction_id, response,
-      }, transport.invoke);
+      };
+      const result = scoped ? await scoped.respond(request) : await respondSessionInteraction(request, transport.invoke);
       if (result.request_id !== request_id || !["accepted", "not_sent"].includes(result.status)) {
         setSubmission({ status: "uncertain", message: "Response delivery is not confirmed. Refresh requests to check its status." });
       } else if (result.status === "accepted") {

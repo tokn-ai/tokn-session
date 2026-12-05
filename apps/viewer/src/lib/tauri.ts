@@ -50,6 +50,7 @@ import type {
   SwarmDispatchPreview, SwarmDispatchPreviewRequest, SwarmDispatchRequest, SwarmDispatchStatus,
   SwarmCoordinatorTaskIntent, SwarmCoordinatorTaskReceipt, SwarmCoordinatorTaskStatusRequest, SwarmPrivateCoordinator,
   SwarmCoordinatorStartIntent, SwarmCoordinatorStartPreview, SwarmCoordinatorStartSelection, SwarmCoordinatorStartStatus,
+  SwarmCoordinatorConversation, SwarmCoordinatorConversationRequest,
 } from "./types";
 
 export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<OpenedSwarmWorkspace> {
@@ -74,6 +75,22 @@ export function getSwarmDispatchStatus(request: SwarmDispatchRequest): Promise<S
 
 export function readSwarmPrivateCoordinator(connection_id: string): Promise<SwarmPrivateCoordinator | null> {
   return invokeHost("swarm_private_coordinator", { request: { connection_id } });
+}
+
+export function readSwarmCoordinatorConversation(request: SwarmCoordinatorConversationRequest): Promise<SwarmCoordinatorConversation | null> {
+  return invokeHost("swarm_coordinator_conversation", { request });
+}
+
+export function readSwarmCoordinatorInteractions(request: SwarmCoordinatorConversationRequest): Promise<SessionInteractionsResponse> {
+  return invokeHost("swarm_coordinator_interactions", { request });
+}
+
+export function respondSwarmCoordinatorInteraction(scope: SwarmCoordinatorConversationRequest,
+  { request_id, runtime_id, instance_id, interaction_id, response }: RespondSessionInteractionRequest,
+): Promise<SubmitSessionInputResponse> {
+  return invokeHost("swarm_respond_coordinator_interaction", {
+    request: { ...scope, request_id, runtime_id, instance_id, interaction_id, response },
+  });
 }
 
 export function previewSwarmCoordinatorStart(connection_id: string, selection: SwarmCoordinatorStartSelection): Promise<SwarmCoordinatorStartPreview> {

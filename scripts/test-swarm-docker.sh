@@ -43,6 +43,10 @@ swarm-workspace-task-intake example executable in DIRECTORY.
 Set SWARM_FIXTURE_WORKSPACE_COORDINATOR_START=1 with Grok or OpenCode
 --artifacts to start both private coordinators through the Viewer API and
 recover a lost startup reply. Include swarm-workspace-coordinator-start in DIRECTORY.
+Set SWARM_FIXTURE_WORKSPACE_COORDINATOR_CONVERSATION=1 with Grok or OpenCode
+--artifacts to open each teammate’s private transcript from the same task, answer
+a native permission, and verify reconnect and isolation. Include
+swarm-workspace-coordinator-conversation in DIRECTORY.
 Set SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1 to interrupt a disposable OpenCode
 runtime before native admission and verify exact worker and coordinator recovery.
 Set SWARM_FIXTURE_OPENCODE_PEER_ROUTE=1 to recover a routed OpenCode peer
@@ -185,6 +189,12 @@ case $workspace_coordinator_start_enabled in
   1) [[ $provider == grok || $provider == opencode ]] || fail 'Workspace coordinator start requires Grok or OpenCode.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_WORKSPACE_COORDINATOR_START.' ;;
 esac
+workspace_coordinator_conversation=${SWARM_FIXTURE_WORKSPACE_COORDINATOR_CONVERSATION:-0}
+case $workspace_coordinator_conversation in
+  0) ;;
+  1) [[ $provider == grok || $provider == opencode ]] || fail 'Workspace coordinator conversations require Grok or OpenCode.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_WORKSPACE_COORDINATOR_CONVERSATION.' ;;
+esac
 case ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} in
   0) ;;
   1) [[ $provider == opencode ]] || fail 'OpenCode send recovery requires the OpenCode scenario.' ;;
@@ -260,6 +270,7 @@ case "${1:-}" in
     [[ $workspace_dispatch == 0 ]] || fail 'Workspace dispatch requires --artifacts with the prebuilt example executable.'
     [[ $workspace_task_intake == 0 ]] || fail 'Workspace task intake requires --artifacts with the prebuilt example executable.'
     [[ $workspace_coordinator_start_enabled == 0 ]] || fail 'Workspace coordinator start requires --artifacts with the prebuilt example executable.'
+    [[ $workspace_coordinator_conversation == 0 ]] || fail 'Workspace coordinator conversations require --artifacts with the prebuilt example executable.'
     : "${SWARM_BUN_BIN:?Set SWARM_BUN_BIN to a Linux Bun executable.}"
     ;;
   *) usage >&2; exit 2 ;;
@@ -412,6 +423,9 @@ if [[ $1 == --artifacts ]]; then
   if [[ $workspace_coordinator_start_enabled == 1 ]]; then
     install_binary "$artifact_dir/swarm-workspace-coordinator-start" swarm-workspace-coordinator-start
   fi
+  if [[ $workspace_coordinator_conversation == 1 ]]; then
+    install_binary "$artifact_dir/swarm-workspace-coordinator-conversation" swarm-workspace-coordinator-conversation
+  fi
 else
   install_binary "$SWARM_BUN_BIN" bun
 fi
@@ -499,6 +513,10 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   printf 'workspace_coordinator_start=%s\n' "$workspace_coordinator_start_enabled"
   if [[ $workspace_coordinator_start_enabled == 1 ]]; then
     docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-coordinator-start'
+  fi
+  printf 'workspace_coordinator_conversation=%s\n' "$workspace_coordinator_conversation"
+  if [[ $workspace_coordinator_conversation == 1 ]]; then
+    docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-coordinator-conversation'
   fi
   printf 'opencode_send_recovery=%s\n' "${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0}"
   printf 'opencode_peer_route=%s\n' "$opencode_peer_route"
@@ -705,6 +723,9 @@ if [[ $workspace_task_intake == 1 ]]; then
 fi
 if [[ $workspace_coordinator_start_enabled == 1 ]]; then
   source "$scenario_dir/workspace-coordinator-start.sh"
+fi
+if [[ $workspace_coordinator_conversation == 1 ]]; then
+  source "$scenario_dir/workspace-coordinator-conversation.sh"
 fi
 if [[ $provider == grok ]]; then
   docker exec -d "$owner" sh -c 'exec /fixture/out/bun /fixture/out/native-peer-model.ts > /tmp/model.log 2>&1'

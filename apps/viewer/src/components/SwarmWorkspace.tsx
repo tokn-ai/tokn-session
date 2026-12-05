@@ -328,6 +328,7 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
   const names = new Map(snapshot.members.map((member) => [member.id, member.name]));
   const is_assignee = names.get(snapshot.member_id) === task.assignee;
   const linked_worker = jobs.find((job) => job.id === prepared?.linked_job && job.preparation_revision === prepared.revision);
+  const scope_key = `${inspection?.connection_id ?? "offline"}-${inspection?.epoch ?? 0}`;
   useLayoutEffect(() => {
     if (navigation?.task !== task.id) return;
     const worker = navigation.job && document.getElementById(workerAnchor(detail_id, navigation.job));
@@ -339,11 +340,11 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
       <p>Assigned to {task.assignee} · {task.completed ? "Completed" : "Open"}</p>
     </div>
     <p className="swarm-workspace__text">{task.prompt}</p>
-    <SwarmTaskCoordinator key={`${inspection?.connection_id ?? "offline"}-${inspection?.epoch ?? 0}`}
+    <SwarmTaskCoordinator key={`coordinator-${scope_key}`}
       project_id={snapshot.project_id} member_id={snapshot.member_id} member_name={names.get(snapshot.member_id) ?? "You"}
       task={task.id} board_revision={snapshot.board_revision} connection_id={inspection?.connection_id}
       on_connection_lost={inspection?.on_connection_lost} />
-    <SwarmTaskDispatch key={`${inspection?.connection_id ?? "offline"}-${inspection?.epoch ?? 0}`}
+    <SwarmTaskDispatch key={`dispatch-${scope_key}`}
       project_id={snapshot.project_id} member_id={snapshot.member_id} task={task.id} assignee={task.assignee}
       connection_id={inspection?.connection_id} board_revision={snapshot.board_revision}
       may_launch={is_assignee && !task.completed}

@@ -25,6 +25,7 @@ tokio-rustls = { version = "0.26", default-features = false }
 tokn-interaction-core.workspace = true
 tokn-session-daemon.workspace = true
 tokn-session-storage.workspace = true
+tokn-viewer-core.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]

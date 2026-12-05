@@ -134,9 +134,13 @@ drive() (
           response: {type: "permission", decision: "allow_once"}
         }
       ')
-      printf '%s' "$response" | project "$who" coordinator answer |
-        jq -e '.status == "accepted" or .status == "pending"' >/dev/null ||
-        fail "Grok did not accept permission for $tool"
+      if [[ ${workspace_coordinator_conversation:-0} == 1 && $who == "$reviewer" && $turn == DOCKER_TOOL_ANSWER ]]; then
+        workspace_coordinator_conversation_answer "$who" export-a "$response" "permission-$expected_count"
+      else
+        printf '%s' "$response" | project "$who" coordinator answer |
+          jq -e '.status == "accepted" or .status == "pending"' >/dev/null ||
+          fail "Grok did not accept permission for $tool"
+      fi
     fi
     attempts=$((attempts + 1))
     if [ "$attempts" -ge 240 ]; then
@@ -424,6 +428,10 @@ reviewer_id=$(printf '%s\n' "$coord_snapshot" | jq -er '.members[] | select(.nam
 drive "$owner" "$pilot_native" "DOCKER_TOOL_PLAN $coord_revision" DOCKER_PLAN_COMPLETE
 project "$owner" status | jq -e '[.tasks[].id] | sort == ["export-a", "export-b"]' >/dev/null
 printf '%s\n' 'The pilot coordinator planned both shared tasks through its scoped tools.'
+if [[ ${workspace_coordinator_conversation:-0} == 1 ]]; then
+  workspace_coordinator_conversation_scope export-a "$pilot_native" "$reviewer_native" \
+    DOCKER_PILOT_LOCAL_INITIAL DOCKER_REVIEWER_LOCAL_INITIAL
+fi
 
 source "$scenario_dir/task-blockers.sh"
 run_task_blockers
@@ -530,6 +538,9 @@ coord_restored=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOC
 [ "$coord_restored" = "$reviewer_native" ] || fail "Daemon restart replaced the reviewer’s native session"
 wait_for 'the same coordinator watch recovers the original daemon receipt' 120 0.25 \
   private_watch_recovered "$reviewer_watch" "$reviewer_watch_checkpoint" disconnected "$reviewer_watch_receipt"
+if [[ ${workspace_coordinator_conversation:-0} == 1 ]]; then
+  workspace_coordinator_conversation_reopen "$reviewer" export-a reviewer DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_PILOT_LOCAL_INITIAL
+fi
 drive "$reviewer" "$reviewer_native" "DOCKER_TOOL_ANSWER $request_id $request_revision" DOCKER_REVIEWER_RESPONSE_COMPLETE 2 "$reviewer_watch"
 kill "$reviewer_watch_pid" 2>/dev/null || true
 wait "$reviewer_watch_pid" 2>/dev/null || true

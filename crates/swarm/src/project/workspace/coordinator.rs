@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tokn_viewer_core::model::SessionSummary;
 use uuid::Uuid;
 
 use crate::managed::{ActionStatus, ControlResult};
@@ -56,6 +57,14 @@ pub enum WorkspaceCoordinatorDelivery {
   NotSent,
   Pending,
   Unknown,
+}
+
+/// The connected owner's exact managed history, for the local Viewer window only.
+#[derive(Serialize)]
+pub struct WorkspaceCoordinatorConversation {
+  pub coordinator_id: Uuid,
+  pub request_id: Uuid,
+  pub session: SessionSummary,
 }
 
 impl WorkspaceConnection {
@@ -162,6 +171,60 @@ impl WorkspaceConnection {
     coordinator::inspect(&path)
       .await
       .map_err(|_| WorkspaceError::CoordinatorUnavailable)
+  }
+
+  /// Resolve the saved coordinator's exact history independently of Viewer list filters.
+  pub async fn coordinator_conversation(
+    &self,
+    coordinator_id: Uuid,
+    state_dir: Option<&Path>,
+  ) -> Result<Option<WorkspaceCoordinatorConversation>, WorkspaceError> {
+    let conversation = self.conversation_binding(coordinator_id, state_dir).await?;
+    self.snapshot().await?;
+    let Some(session) = conversation.resolve().await.map_err(conversation_error)? else {
+      return Ok(None);
+    };
+    let request_id = self
+      .validate_coordinator_conversation(coordinator_id, &session.session_key, state_dir)
+      .await?;
+    Ok(Some(WorkspaceCoordinatorConversation {
+      coordinator_id,
+      request_id,
+      session,
+    }))
+  }
+
+  /// Authorize an operation on the already opened history without consulting the daemon.
+  pub async fn validate_coordinator_conversation(
+    &self,
+    coordinator_id: Uuid,
+    session_key: &str,
+    state_dir: Option<&Path>,
+  ) -> Result<Uuid, WorkspaceError> {
+    self.snapshot().await?;
+    self
+      .conversation_binding(coordinator_id, state_dir)
+      .await?
+      .validate_session_key(session_key)
+      .map_err(conversation_error)
+  }
+
+  async fn conversation_binding(
+    &self,
+    coordinator_id: Uuid,
+    state_dir: Option<&Path>,
+  ) -> Result<coordinator::Conversation, WorkspaceError> {
+    if coordinator_id.is_nil() {
+      return Err(WorkspaceError::CoordinatorChanged);
+    }
+    let (state_root, path) = self.coordinator_scope(state_dir).await?;
+    Ok(coordinator::Conversation {
+      path,
+      coordinator_id,
+      state_root,
+      profile_path: self.coordinator_profile.path.clone(),
+      profile_pin: self.coordinator_profile.pin,
+    })
   }
 
   /// Admit a new private outcome or check its exact original delivery. Both executables must be trusted local binaries.
@@ -288,6 +351,14 @@ fn intake_error(error: anyhow::Error) -> WorkspaceError {
     }
     Some(TaskIntakeError::Unconfirmed) => WorkspaceError::CoordinatorUnconfirmed,
     None => WorkspaceError::from_read(error),
+  }
+}
+
+fn conversation_error(error: anyhow::Error) -> WorkspaceError {
+  match error.downcast_ref::<TaskIntakeError>() {
+    Some(TaskIntakeError::CoordinatorChanged) => WorkspaceError::CoordinatorChanged,
+    Some(TaskIntakeError::ProfileChanged) => WorkspaceError::InvalidProfile,
+    _ => WorkspaceError::CoordinatorUnavailable,
   }
 }
 
