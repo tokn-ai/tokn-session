@@ -11,6 +11,7 @@ swarm_ssh_forward_ports() {
     project) printf '%s\n' '7668' ;;
     fixture) printf '%s\n' '7670 7671' ;;
     dispatch) [[ ${dispatch_recovery:-0} == 1 ]] && printf '%s\n' '7669' ;;
+    feedback) [[ ${workspace_review:-0} == 1 ]] && printf '%s\n' '7669' ;;
     *) printf 'Unsupported fixture SSH scope: %s\n' "$1" >&2; return 1 ;;
   esac
 }
@@ -98,7 +99,7 @@ configure_swarm_ssh_network() {
   local container owner_ns reviewer_ns observer_ns bindings published allowed_key_policy
   local key_policy='restrict,port-forwarding,permitopen="127.0.0.1:7668",permitopen="127.0.0.1:7670",permitopen="127.0.0.1:7671"'
   local permit_open='127.0.0.1:7668 127.0.0.1:7670 127.0.0.1:7671'
-  if [[ ${dispatch_recovery:-0} == 1 ]]; then permit_open+=' 127.0.0.1:7669'; fi
+  if [[ ${dispatch_recovery:-0} == 1 || ${workspace_review:-0} == 1 ]]; then permit_open+=' 127.0.0.1:7669'; fi
   if [[ $(docker network inspect --format '{{.Internal}}' "$network") != true ]]; then
     printf '%s\n' 'The fixture SSH bridge must be internal.' >&2
     return 1
@@ -129,7 +130,7 @@ configure_swarm_ssh_network() {
 
   for container in "$reviewer" "$observer"; do
     allowed_key_policy=$key_policy
-    if [[ ${dispatch_recovery:-0} == 1 && $container == "$reviewer" ]]; then
+    if [[ ( ${dispatch_recovery:-0} == 1 || ${workspace_review:-0} == 1 ) && $container == "$reviewer" ]]; then
       allowed_key_policy+=',permitopen="127.0.0.1:7669"'
     fi
     docker exec "$container" sh -eu -c '

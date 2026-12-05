@@ -24,6 +24,9 @@ run_swarm_review() (
   fi
   source "$scenario_dir/review-comments.sh"
   source "$scenario_dir/review-feedback-receipts.sh"
+  if [[ $workspace_review == 1 ]]; then
+    source "$scenario_dir/workspace-review.sh"
+  fi
   feedback_routed=true
   if [[ $manual_feedback_recovery == 1 ]]; then
     feedback_routed=false
@@ -773,6 +776,9 @@ run_swarm_review() (
   verify_initial_inline_review_comments
   record_first_review_attention sampled
   review_attention as_reviewer ci_failing "$old" failing
+  if [[ $workspace_review == 1 ]]; then
+    record_workspace_failing_review
+  fi
   if [[ $ci_inspection == 1 ]]; then
     verify_initial_ci_inspection
   fi
@@ -823,6 +829,9 @@ run_swarm_review() (
   feedback_queue_flags=(--expect-epoch "$epoch")
   if [[ $feedback_routed == true ]]; then
     feedback_queue_flags+=(--route-to-worker)
+  fi
+  if [[ $workspace_review == 1 ]]; then
+    queue_workspace_feedback
   fi
   queue_feedback as_reviewer "$feedback" "$note" "${feedback_queue_flags[@]}" >"$evidence_dir/feedback.json"
   queue_feedback as_feedback_author_without_forge "$feedback" "$note" "${feedback_queue_flags[@]}" \
@@ -1071,6 +1080,9 @@ run_swarm_review() (
     verify_historical_ci_inspection
   fi
   verify_historical_feedback_receipt
+  if [[ $workspace_review == 1 ]]; then
+    verify_workspace_revised_review
+  fi
   model_counts | jq -e --arg old "$old" '
     .review.heads == [$old] and .review.write_calls == 1 and .review.commit_calls == 1 and .review.replies >= 1
   ' >/dev/null

@@ -2,10 +2,19 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 // The fixture SSH server permits this loopback port only to the disposable reviewer.
-const [gate, project, member, request_id] = process.argv.slice(2);
+const [gate, project, member, request_id, job, epoch_arg, base_sha, head_sha] = process.argv.slice(2);
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 for (const id of [project, member, request_id]) assert.match(id, uuid);
-assert.equal(gate, `/tmp/swarm-project-dispatch-${request_id}`);
+const epoch = Number(epoch_arg);
+if (job) {
+  assert.equal(gate, `/tmp/swarm-workspace-feedback-${request_id}`);
+  assert.match(job, uuid);
+  assert(Number.isSafeInteger(epoch) && epoch > 0);
+  assert.match(base_sha, /^[a-f0-9]{40}$/);
+  assert.match(head_sha, /^[a-f0-9]{40}$/);
+} else {
+  assert.equal(gate, `/tmp/swarm-project-dispatch-${request_id}`);
+}
 const task = "dispatch-recovery";
 const identity = JSON.parse(readFileSync(`/tmp/swarm-service/projects/${project}/host-identity.json`, "utf8"));
 const pem = (kind: string, data: number[]) =>
@@ -34,6 +43,13 @@ function hideResponse(request: Request) {
 
 const upstream = "https://127.0.0.1:7668";
 const command = "/v2/command";
+const auth_prefix = `Bearer ${project.replaceAll("-", "")}.${member.replaceAll("-", "")}.`;
+
+function fixtureReviewer(headers: Headers) {
+  const auth = headers.get("authorization") ?? "";
+  return auth.startsWith(auth_prefix) && /^[a-f0-9]{64}$/.test(auth.slice(auth_prefix.length));
+}
+
 const relay = Bun.serve({
   hostname: "127.0.0.1", port: 7669, tls: { cert, key }, maxRequestBodySize: 1024 * 1024,
   async fetch(request) {
@@ -48,12 +64,30 @@ const relay = Bun.serve({
     const send = (path: string, method: string, payload?: ArrayBuffer | string) =>
       fetch(upstream + path, { method, headers, body: payload, tls: { ca: cert }, redirect: "error" });
 
-    if (input?.command === "admit_job" && input.id === request_id && input.task === task) {
-      const auth_prefix = `Bearer ${project.replaceAll("-", "")}.${member.replaceAll("-", "")}.`;
-      const auth = request.headers.get("authorization") ?? "";
-      if (!auth.startsWith(auth_prefix) || !/^[a-f0-9]{64}$/.test(auth.slice(auth_prefix.length))) {
-        return new Response(null, { status: 403 });
+    if (job && input?.command === "queue_feedback" && input.input?.id === request_id) {
+      if (!fixtureReviewer(headers)) return new Response(null, { status: 403 });
+      assert(input.job === job && input.input.epoch === epoch && input.input.base_sha === base_sha &&
+        input.input.head_sha === head_sha && input.input.route_to_worker === true, "Unexpected fixture feedback pin");
+      transition.requests++;
+      if (transition.requests !== 1) {
+        saveAudit();
+        return new Response(null, { status: 409 });
       }
+      transition.forwarded++;
+      const reply = await send(pathname, request.method, body);
+      const result = reply.ok ? await reply.json() : undefined;
+      const feedback = result?.data;
+      const committed = result?.type === "feedback" && feedback?.id === request_id && feedback.author === member &&
+        feedback.epoch === epoch && feedback.base_sha === base_sha && feedback.head_sha === head_sha &&
+        feedback.route_to_worker === true && feedback.delivery?.status === "pending";
+      transition.state = committed ? "acknowledgement_lost" : "unexpected";
+      saveAudit();
+      // The workspace must read the saved receipt after this failed response.
+      return new Response(null, { status: committed ? 503 : 502 });
+    }
+
+    if (!job && input?.command === "admit_job" && input.id === request_id && input.task === task) {
+      if (!fixtureReviewer(headers)) return new Response(null, { status: 403 });
       // Ask the real project to authenticate the same synthetic caller before holding its write.
       const authenticated = await send(command, "POST", JSON.stringify({ command: "snapshot" }));
       if (!authenticated.ok) return new Response(null, { status: 403 });
