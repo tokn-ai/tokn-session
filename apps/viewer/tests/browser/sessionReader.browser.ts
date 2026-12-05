@@ -85,3 +85,38 @@ test("retains earlier turns across host recovery and new output", async ({ page,
   await expect(page.locator("[data-reading-prompt]")).toHaveCount(count + 4);
   expect(await page.locator("[data-reading-prompt]").evaluateAll(rows => rows.slice(0, -1).map(row => row.getAttribute("data-scroll-key")))).toEqual(earlier);
 });
+
+test("loads earlier prompts across work-only executions without dropping recent history", async ({ page, viewer }) => {
+  for (let i = 1; i <= 8; i++) {
+    await viewer.appendTurn(`History prompt ${i}.`, `History reply ${i}.`);
+    for (let work = 0; work < 4; work++) await viewer.appendWork(`Continuing work ${i}.${work}.`);
+  }
+  await openSession(page, viewer.url);
+  const prompts = page.locator("[data-reading-prompt]");
+  await expect(prompts).toHaveCount(3);
+  const recent = await prompts.evaluateAll(rows => rows.map(row => row.getAttribute("data-scroll-key")));
+  const completedWork = await page.getByRole("button", { name: /^Worked for / }).evaluateAll(buttons => buttons.map(button => ({
+    key: button.closest("[data-scroll-key]")!.getAttribute("data-scroll-key"), label: button.getAttribute("aria-label")!,
+  })));
+  expect(completedWork.length).toBeGreaterThan(0);
+  let appended = false;
+  await page.route("**/api/v1/open_session", async route => {
+    if (!appended && route.request().postDataJSON().request.history_cursor) {
+      appended = true;
+      await viewer.appendWork("Live output arriving during history backfill.");
+    }
+    await route.continue();
+  });
+  const load = page.getByRole("button", { name: "Load earlier turns", exact: true });
+  await load.click();
+  await expect(prompts).toHaveCount(6);
+  expect(await prompts.evaluateAll(rows => rows.slice(-3).map(row => row.getAttribute("data-scroll-key")))).toEqual(recent);
+  await load.click();
+  await expect(prompts).toHaveCount(9);
+  expect(await prompts.evaluateAll(rows => rows.slice(-3).map(row => row.getAttribute("data-scroll-key")))).toEqual(recent);
+  await expect(load).toHaveCount(0);
+  for (const work of completedWork) {
+    await expect(page.locator(`[data-scroll-key=${JSON.stringify(work.key)}]`)
+      .getByRole("button", { name: work.label, exact: true })).toHaveCount(1);
+  }
+});

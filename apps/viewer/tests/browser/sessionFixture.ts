@@ -39,16 +39,26 @@ async function writeSession(home: string) {
     await appendFile(file, records.join("\n") + "\n");
     records.length = 0;
   }
+  async function appendWork(text: string) {
+    const turn_id = randomUUID();
+    record("event_msg", { type: "task_started", turn_id });
+    record("response_item", { type: "message", role: "assistant", phase: "commentary",
+      content: [{ type: "output_text", text }] });
+    record("event_msg", { type: "task_complete", turn_id });
+    await appendFile(file, records.join("\n") + "\n");
+    records.length = 0;
+  }
   record("session_meta", { id, cwd: home, timestamp: now.toISOString() });
   await appendTurn("Review empty inputs. ".repeat(1000) + promptEnd, "The parser accepts empty input. ".repeat(600) + replyEnd);
   await writeFile(join(codex, "session_index.jsonl"),
     JSON.stringify({ id, thread_name: title, updated_at: now.toISOString() }) + "\n");
-  return appendTurn;
+  return { appendTurn, appendWork };
 }
 
 interface ViewerFixture {
   url: string;
   appendTurn: (prompt: string, reply: string) => Promise<void>;
+  appendWork: (text: string) => Promise<void>;
   restart: () => Promise<void>;
 }
 
@@ -96,8 +106,8 @@ export const test = base.extend<{ fixture_home: string; viewer: ViewerFixture; d
     finally { await rm(home, { recursive: true, force: true }); }
   },
   viewer: async ({ fixture_home }, use) => {
-    const appendTurn = await writeSession(fixture_home);
-    await serveFixture(fixture_home, (url, restart) => use({ url, appendTurn, restart }));
+    const session = await writeSession(fixture_home);
+    await serveFixture(fixture_home, (url, restart) => use({ url, ...session, restart }));
   },
   demo_url: async ({ fixture_home }, use) => {
     await installDemoRollout(fixture_home);
