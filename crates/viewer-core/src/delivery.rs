@@ -3,9 +3,9 @@ use crate::{
   ViewerService,
   model::{EventDetail, LoadEventDetailRequest},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionDetailsRequest {
   Tool { request: LoadEventDetailRequest },

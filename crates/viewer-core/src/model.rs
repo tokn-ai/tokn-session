@@ -66,7 +66,7 @@ impl ViewerProvider {
   }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionOrder {
   #[default]
@@ -74,7 +74,7 @@ pub enum SessionOrder {
   Project,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionQuery {
   #[serde(default)]
   pub order: SessionOrder,
@@ -85,7 +85,7 @@ pub struct SessionQuery {
   pub search: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionActivityFilter {
   #[default]
@@ -95,7 +95,7 @@ pub enum SessionActivityFilter {
   Unread,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ListSessionsRequest {
   #[serde(default)]
   pub query: SessionQuery,
@@ -104,7 +104,7 @@ pub struct ListSessionsRequest {
   pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ListSessionsResponse {
   pub sessions: Vec<SessionSummary>,
   pub next_cursor: Option<String>,
@@ -120,7 +120,7 @@ pub struct ListSessionsResponse {
 /// The sidebar loads these on demand rather than materializing an entire
 /// session family in the root listing. That keeps a single unusually broad
 /// delegation tree from making the initial IPC response unbounded.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ListSessionChildrenRequest {
   pub parent_session_key: String,
   pub cursor: Option<String>,
@@ -128,13 +128,13 @@ pub struct ListSessionChildrenRequest {
   pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ListSessionChildrenResponse {
   pub sessions: Vec<SessionSummary>,
   pub next_cursor: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SourceError {
   pub provider: ViewerProvider,
   pub message: String,
@@ -289,7 +289,7 @@ pub struct ProviderBody {
   pub failed_jobs: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionSummary {
   pub session_key: String,
   pub session_id: String,
@@ -331,20 +331,20 @@ pub struct SessionSummary {
   pub question_attention: QuestionAttention,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionAttention {
   pub required_count: u64,
   pub available_count: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct OutstandingQuestion {
   pub event_key: String,
   pub requires_input: bool,
   pub unanswered_count: usize,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryStatus {
   Complete,
@@ -362,7 +362,7 @@ impl From<SessionHistoryStatus> for HistoryStatus {
   }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageDirection {
   #[default]
@@ -370,7 +370,7 @@ pub enum PageDirection {
   Backward,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EventPageRequest {
   pub session_key: String,
   /// Retained windows are paged by user turns in the source cache. Omission
@@ -384,7 +384,7 @@ pub struct EventPageRequest {
   pub limit: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryWindowMode {
   Retained,
@@ -402,19 +402,21 @@ pub struct SessionViewRequest {
   pub candidate_session_keys: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionInputStatusRequest {
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInputStatus {
   pub available: bool,
   pub message: String,
   pub max_length: usize,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub delivery_modes: Option<Vec<tokn_interaction_core::DeliveryMode>>,
-  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub per_input_tool_visibility: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub resume_required: bool,
   pub images_available: bool,
   pub images_stageable: bool,
@@ -674,7 +676,7 @@ pub struct ToolCardSummary {
   pub removed: Option<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LoadEventDetailRequest {
   pub session_key: String,
   pub event_key: String,
@@ -714,7 +716,7 @@ pub struct EventDetail {
   pub tool_output: Option<ToolOutputPreview>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ToolOutputPreview {
   pub sections: Vec<ToolOutputSection>,
   pub truncated: bool,
@@ -722,7 +724,7 @@ pub struct ToolOutputPreview {
   pub source_event_key: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ToolOutputSection {
   pub label: Option<String>,
   pub text: String,
@@ -998,16 +1000,16 @@ mod tests {
   }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionQuestionStatusRequest {
   pub session_key: String,
   pub question_request_id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SessionQuestionStatus {
-  #[serde(skip_serializing_if = "Vec::is_empty")]
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub secret_question_ids: Vec<String>,
   pub available: bool,
   pub message: String,
@@ -1015,7 +1017,7 @@ pub struct SessionQuestionStatus {
   pub max_length: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionQuestionAnswer {
   pub question_id: String,
@@ -1023,7 +1025,7 @@ pub struct SessionQuestionAnswer {
   pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitSessionQuestionAnswersRequest {
   pub session_key: String,

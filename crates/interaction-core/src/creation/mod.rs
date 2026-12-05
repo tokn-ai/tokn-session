@@ -7,16 +7,52 @@ pub use routes::CreationRouteLedger;
 mod tests;
 
 use crate::runtime::{CreatedNativeSession, RuntimeSelection};
+use crate::runtime_plan::VerifiedSessionDescriptor;
 use crate::{AdapterFuture, ErrorKind, InteractionError, MessageInput, ModelIdentity, Provider};
 use persistence::{RequestLease, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
   collections::{BTreeMap, BTreeSet},
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
+
+/// A bounded, host-encoded provider creation configuration. Durable creation
+/// receipts retain its digest, while the host handles typed interpretation.
+#[derive(Clone)]
+pub struct ProviderCreationOptions(Box<[u8]>);
+
+impl ProviderCreationOptions {
+  const MAX_BYTES: usize = 512 * 1024;
+
+  /// Encode a validated provider-specific value in the host's canonical order.
+  pub fn encode<T: Serialize>(value: &T) -> Result<Self, InteractionError> {
+    let bytes =
+      serde_json::to_vec(value).map_err(|_| InteractionError::invalid("Invalid provider creation options"))?;
+    if bytes.len() > Self::MAX_BYTES {
+      return Err(InteractionError::invalid("Provider creation options exceed 512 KiB"));
+    }
+    Ok(Self(bytes.into_boxed_slice()))
+  }
+
+  pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, InteractionError> {
+    serde_json::from_slice(&self.0).map_err(|_| InteractionError::invalid("Invalid provider creation options"))
+  }
+
+  pub(crate) fn as_bytes(&self) -> &[u8] {
+    &self.0
+  }
+}
+
+impl std::fmt::Debug for ProviderCreationOptions {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("ProviderCreationOptions")
+      .finish_non_exhaustive()
+  }
+}
 
 /// Live payload only: never serialized into the ownership catalog.
 #[derive(Clone, Debug)]
@@ -32,6 +68,9 @@ pub struct CreationRequest {
   pub runtime_plan_id: Option<String>,
   /// Creation-time intent, separate from generic model-on-message support.
   pub model: Option<ModelIdentity>,
+  /// Session-scoped servers supplied before the first provider turn.
+  pub initial_mcp_servers: Vec<crate::McpServer>,
+  pub provider_options: Option<ProviderCreationOptions>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -75,6 +114,10 @@ pub struct CreationSnapshot {
   pub revision: u64,
   pub phase: CreationPhase,
   pub planned_native_id: Option<String>,
+  /// Provider-specific evidence needed before admitting input to this exact
+  /// native session, including when the create acknowledgement was lost.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub native_input_guard: Option<[u8; 32]>,
   pub created: Option<CreatedNativeSession>,
   pub first_input: FirstInputState,
   pub session_key: Option<String>,
@@ -83,11 +126,48 @@ pub struct CreationSnapshot {
   pub cancel_requested: bool,
 }
 
+/// Read the base runtime profile recorded for an exact, verified native history.
+///
+/// The host must supply the same source-bound session key it verified with the
+/// descriptor. The published key supplies source identity for older receipts
+/// whose native acknowledgement omitted its history path. Any path separately
+/// recorded in the acknowledgement must also match. The profile can come
+/// from a confirmed native creation or a verified published planned identity
+/// whose create acknowledgement is uncertain. First-input status is separate.
+///
+/// This bounded, blocking read works before initializing a creation manager.
+/// It starts no process, creates no files, and does not replay work. The host
+/// must still resolve and validate the profile's current configuration.
+pub fn retained_session_profile(
+  state_path: &Path,
+  session_key: &str,
+  history: &VerifiedSessionDescriptor,
+) -> Result<Option<String>, String> {
+  persistence::retained_session_profile(state_path, session_key, history)
+}
+
+/// Return an immutable input guard for the exact provider and preallocated
+/// native identity. A guarded session cannot switch profile or history key.
+pub fn retained_native_input_guard(
+  state_path: &Path,
+  provider: Provider,
+  native_id: &str,
+  session_key: Option<&str>,
+  profile_id: &str,
+) -> Result<Option<[u8; 32]>, String> {
+  persistence::retained_native_input_guard(state_path, provider, native_id, session_key, profile_id)
+}
+
 /// Implementations supply host policy and exact-source verification. Only
 /// `create_native` and `send_initial` may activate or mutate a native session.
 /// All methods must use bounded native operations; shutdown drains admitted work.
 pub trait CreationHost: Send + Sync + 'static {
   fn plan_native_id(&self, provider: Provider, request_id: &str) -> Result<Option<String>, String>;
+  /// Compute provider evidence to persist before dispatching native creation.
+  /// A guarded request must already have a host-selected runtime configuration.
+  fn native_input_guard(&self, _request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    Ok(None)
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,
@@ -216,6 +296,31 @@ impl CreationManager {
       .collect()
   }
 
+  /// Read a verified session's profile from this manager's authoritative store.
+  /// A manager without a configured state path uses its temporary receipt store.
+  pub fn retained_session_profile(
+    &self,
+    session_key: &str,
+    history: &VerifiedSessionDescriptor,
+  ) -> Result<Option<String>, String> {
+    self.0.store.retained_session_profile(session_key, history)
+  }
+
+  /// Read a native input guard from this manager's authoritative store,
+  /// including the temporary store used without a configured state path.
+  pub fn retained_native_input_guard(
+    &self,
+    provider: Provider,
+    native_id: &str,
+    session_key: Option<&str>,
+    profile_id: &str,
+  ) -> Result<Option<[u8; 32]>, String> {
+    self
+      .0
+      .store
+      .retained_native_input_guard(provider, native_id, session_key, profile_id)
+  }
+
   /// Checks immutable intent before reading mutable project/configuration state.
   pub fn receipt(&self, request: &CreationRequest) -> Result<Option<CreationSnapshot>, InteractionError> {
     // Accepted staging IDs remain observable after upload bytes are consumed.
@@ -300,6 +405,14 @@ impl CreationManager {
       .host
       .plan_native_id(request.provider, &request.request_id)
       .map_err(InteractionError::invalid)?;
+    let native_input_guard = self.0.host.native_input_guard(request)?;
+    if native_input_guard.is_some()
+      && (planned_native_id.is_none() || (request.runtime_plan.is_none() && request.runtime.is_none()))
+    {
+      return Err(InteractionError::invalid(
+        "Guarded creation requires a reserved native identity and selected runtime",
+      ));
+    }
     let receipt = CreationSnapshot {
       request_id: request.request_id.clone(),
       provider: request.provider,
@@ -313,6 +426,7 @@ impl CreationManager {
       revision: 1,
       phase: CreationPhase::Admitted,
       planned_native_id,
+      native_input_guard,
       created: None,
       first_input: FirstInputState::NotAttempted,
       session_key: None,
@@ -731,6 +845,7 @@ fn validate_request(request: &CreationRequest) -> Result<(), InteractionError> {
 fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
   validate_request_id(&request.request_id).map_err(InteractionError::invalid)?;
   crate::managed_sessions::validate_image_ids(&request.image_ids).map_err(InteractionError::invalid)?;
+  crate::validate_mcp_servers(&request.initial_mcp_servers)?;
   if request.project_id.is_empty()
     || request.project_id.len() > 128
     || request.project_id.chars().any(char::is_control)
@@ -787,7 +902,20 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
     )),
   }
   .map_err(|_| InteractionError::invalid("Invalid creation intent"))?;
-  Ok(format!("{:x}", Sha256::digest(payload)))
+  let mut hash = Sha256::new();
+  hash.update(payload);
+  if !request.initial_mcp_servers.is_empty() {
+    hash.update(b"\0session-mcp-v1\0");
+    hash.update(
+      serde_json::to_vec(&request.initial_mcp_servers)
+        .map_err(|_| InteractionError::invalid("Invalid initial MCP configuration"))?,
+    );
+  }
+  if let Some(options) = &request.provider_options {
+    hash.update(b"\0provider-creation-options-v1\0");
+    hash.update(&options.0);
+  }
+  Ok(format!("{:x}", hash.finalize()))
 }
 fn check_fingerprint(receipt: &CreationSnapshot, fingerprint: &str) -> Result<(), InteractionError> {
   if receipt.fingerprint == fingerprint {

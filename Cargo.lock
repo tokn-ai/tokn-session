@@ -3234,6 +3234,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jsonc-parser"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "362fdb0bfedf94ebd31e4e82ff38ba705b6b82417b3b25f0c4bbb024dd11f552"
+
+[[package]]
 name = "jsonptr"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6544,6 +6550,8 @@ dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
  "futures-util",
+ "semver",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -6552,6 +6560,7 @@ dependencies = [
  "tokn-codex-protocol",
  "tokn-interaction-core",
  "tokn-session-storage",
+ "toml 1.1.4+spec-1.1.0",
  "uuid",
 ]
 
@@ -6676,6 +6685,7 @@ name = "tokn-interaction-core"
 version = "0.1.1"
 dependencies = [
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6683,6 +6693,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tokn-session-storage",
+ "url",
  "uuid",
 ]
 
@@ -6708,6 +6719,8 @@ dependencies = [
  "tokn-opencode-protocol",
  "tokn-pi-adapter",
  "tokn-pi-protocol",
+ "tokn-session-sdk",
+ "tokn-zcode-adapter",
  "uuid",
 ]
 
@@ -6731,6 +6744,7 @@ version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -7051,6 +7065,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokn-session-sdk"
+version = "0.1.1"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "tokn-grok-protocol",
+ "tokn-interaction-core",
+ "tokn-opencode-protocol",
+ "tokn-session-core",
+ "tokn-session-daemon",
+ "tokn-viewer-core",
+ "uuid",
+]
+
+[[package]]
 name = "tokn-session-storage"
 version = "0.1.1"
 dependencies = [
@@ -7194,6 +7224,7 @@ dependencies = [
  "dirs 6.0.0",
  "futures-util",
  "image",
+ "jsonc-parser",
  "libc",
  "notify 7.0.0",
  "notify 8.2.0",
@@ -7207,10 +7238,13 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tokn-codex-adapter",
+ "tokn-codex-protocol",
  "tokn-dsh-adapter",
  "tokn-grok-adapter",
+ "tokn-grok-protocol",
  "tokn-interaction-core",
  "tokn-opencode-adapter",
+ "tokn-opencode-protocol",
  "tokn-pi-adapter",
  "tokn-qoder-adapter",
  "tokn-session-client",

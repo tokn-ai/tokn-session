@@ -2,15 +2,17 @@
 use serde::{Deserialize, Serialize};
 use tokn_interaction_core::{InteractionKind, InteractionResponse, PermissionDecision, QuestionItem};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionInteractionsRequest {
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInteraction {
   pub interaction_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub child_session_id: Option<String>,
   pub kind: InteractionKind,
   pub title: String,
   pub details: Option<String>,
@@ -19,7 +21,7 @@ pub struct SessionInteraction {
   pub response_pending: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInteractions {
   pub session_key: String,
   pub runtime_id: Option<String>,
@@ -27,7 +29,7 @@ pub struct SessionInteractions {
   pub interactions: Vec<SessionInteraction>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RespondSessionInteractionRequest {
   pub session_key: String,
@@ -35,5 +37,7 @@ pub struct RespondSessionInteractionRequest {
   pub runtime_id: String,
   pub instance_id: String,
   pub interaction_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub child_session_id: Option<String>,
   pub response: InteractionResponse,
 }

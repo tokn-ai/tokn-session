@@ -1,11 +1,13 @@
 //! Local project registration and viewer-owned session contracts.
 use serde::{Deserialize, Serialize};
+pub use tokn_codex_protocol::rpc::{CodexDynamicTool, validate_codex_dynamic_tools};
 pub use tokn_interaction_core::managed_sessions::{
   ManagedSessionDialog, ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionStatus,
 };
 
 /// An omitted provider preserves the original Pi creation command.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateProjectSessionRequest {
   pub request_id: String,
   pub project_id: String,
@@ -20,8 +22,46 @@ pub struct CreateProjectSessionRequest {
   pub model: Option<SessionCreationModelSelection>,
 }
 
+/// Authenticated native launch with session-specific MCP configuration.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionWithMcpRequest {
+  pub creation: CreateProjectSessionRequest,
+  pub initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
+}
+
+/// Authenticated native launch with session-scoped provider configuration.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionWithExtensionsRequest {
+  pub creation: CreateProjectSessionRequest,
+  #[serde(default)]
+  pub initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
+  #[serde(default)]
+  pub initial_grok_subagents: Vec<tokn_grok_protocol::subagents::GrokSubagent>,
+  #[serde(
+    default,
+    skip_serializing_if = "tokn_opencode_protocol::rpc::SessionToolDenials::is_empty"
+  )]
+  pub initial_opencode_tool_denials: tokn_opencode_protocol::rpc::SessionToolDenials,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub initial_codex_dynamic_tools: Vec<CodexDynamicTool>,
+}
+
+impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
+  fn from(request: CreateSessionWithMcpRequest) -> Self {
+    Self {
+      creation: request.creation,
+      initial_mcp_servers: request.initial_mcp_servers,
+      initial_grok_subagents: Vec::new(),
+      initial_opencode_tool_denials: Default::default(),
+      initial_codex_dynamic_tools: Vec::new(),
+    }
+  }
+}
+
 /// A draft choice is scoped to a verified catalog, not a live session revision.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionCreationModelSelection {
   pub model_provider: Option<String>,
   pub model_id: String,
@@ -41,7 +81,7 @@ impl SessionCreationModelSelection {
   }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ListSessionCreationModelsRequest {
   pub project_id: String,
   pub provider: tokn_interaction_core::Provider,
@@ -50,7 +90,7 @@ pub struct ListSessionCreationModelsRequest {
   pub runtime_plan_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionCreationModels {
   pub models: Vec<tokn_interaction_core::ModelChoice>,
   pub catalog_revision: Option<String>,
@@ -77,12 +117,12 @@ impl CreateProjectSessionRequest {
   }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionCreationOptionsRequest {
   pub project_id: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCreationRuntime {
   pub profile_id: String,
   pub revision: u64,
@@ -92,7 +132,7 @@ pub struct SessionCreationRuntime {
   pub runtime_plan_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCreationProvider {
   pub provider: tokn_interaction_core::Provider,
   pub available: bool,
@@ -103,20 +143,20 @@ pub struct SessionCreationProvider {
   pub runtime_plan_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionCreationOptions {
   pub project_id: String,
   pub providers: Vec<SessionCreationProvider>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectOrigin {
   Manual,
   Discovered,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectDiscoveryState {
   Present,
@@ -124,7 +164,7 @@ pub enum ProjectDiscoveryState {
   Unknown,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RegisteredProject {
   pub project_id: String,
   pub group_key: String,
@@ -137,14 +177,14 @@ pub struct RegisteredProject {
   pub unavailable_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProjectWorkspaceSnapshot {
   pub available: bool,
   pub unavailable_reason: Option<String>,
   pub projects: Vec<RegisteredProject>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RegisterProjectRequest {
   pub folder_path: String,
   pub name: Option<String>,

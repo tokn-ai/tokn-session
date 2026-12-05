@@ -324,6 +324,15 @@ impl PiAdapter {
       Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
         "Pi adapter does not support editing the last user message",
       )),
+      Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose MCP configuration for a single session",
+      )),
+      Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose native child interactions",
+      )),
+      Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose live subagent management",
+      )),
       Command::CancelTurn => {
         self.inner.cancel_interactions().await?;
         self.inner.rpc(wire::Command::Abort, true).await?;

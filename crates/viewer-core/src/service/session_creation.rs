@@ -6,12 +6,12 @@ use crate::workspace::{
   SessionCreationOptions, SessionCreationOptionsRequest, SessionCreationProvider, SessionCreationRuntime,
 };
 use tokn_interaction_core::creation::{
-  CreationHost, CreationManager, CreationPhase, CreationRequest, CreationSnapshot,
+  CreationHost, CreationManager, CreationPhase, CreationRequest, CreationSnapshot, ProviderCreationOptions,
 };
-use tokn_interaction_core::runtime::{CreatedNativeSession, RuntimeSelection};
+use tokn_interaction_core::runtime::{CreateNativeSessionRequest, CreatedNativeSession, RuntimeSelection};
 use tokn_interaction_core::runtime_plan::RuntimePlan;
 use tokn_interaction_core::{
-  AdapterFuture, Command, ErrorKind, InteractionError, MessageInput, Provider as LiveProvider, Reply,
+  AdapterFuture, Command, ErrorKind, InteractionError, McpServer, MessageInput, Provider as LiveProvider, Reply,
 };
 
 #[derive(Clone)]
@@ -250,7 +250,36 @@ impl ViewerService {
   pub(super) async fn existing_rpc_creation(
     &self,
     request: &crate::workspace::CreateProjectSessionRequest,
+    initial_mcp_servers: &[McpServer],
+    provider_options: Option<&ProviderCreationOptions>,
   ) -> Result<Option<crate::workspace::ManagedSessionSnapshot>, crate::workspace::SessionCreationError> {
+    use crate::workspace::SessionCreationError;
+    let Some(existing) = self.matching_rpc_creation(request, initial_mcp_servers, provider_options)? else {
+      return Ok(None);
+    };
+    self
+      .claim_creation_route(request)
+      .await
+      .map_err(SessionCreationError::not_started)?;
+    let snapshot = self
+      .creation_manager()
+      .map_err(SessionCreationError::uncertain)?
+      .refresh(&request.request_id)
+      .await
+      .map_err(SessionCreationError::uncertain)?
+      .unwrap_or(existing);
+    self
+      .creation_snapshot(snapshot)
+      .map(Some)
+      .map_err(SessionCreationError::uncertain)
+  }
+
+  pub(super) fn matching_rpc_creation(
+    &self,
+    request: &crate::workspace::CreateProjectSessionRequest,
+    initial_mcp_servers: &[McpServer],
+    provider_options: Option<&ProviderCreationOptions>,
+  ) -> Result<Option<CreationSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
     if self
@@ -273,10 +302,6 @@ impl ViewerService {
     else {
       return Ok(None);
     };
-    self
-      .claim_creation_route(request)
-      .await
-      .map_err(SessionCreationError::not_started)?;
     let runtime = creation_runtime(request).map_err(SessionCreationError::not_started)?;
     let intent = CreationRequest {
       request_id: request.request_id.clone(),
@@ -295,19 +320,12 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
+      initial_mcp_servers: initial_mcp_servers.to_vec(),
+      provider_options: provider_options.cloned(),
     };
     manager
       .receipt(&intent)
-      .map_err(|error| SessionCreationError::uncertain(error.message))?;
-    let snapshot = manager
-      .refresh(&request.request_id)
-      .await
-      .map_err(SessionCreationError::uncertain)?
-      .unwrap_or(existing);
-    self
-      .creation_snapshot(snapshot)
-      .map(Some)
-      .map_err(SessionCreationError::uncertain)
+      .map_err(|error| SessionCreationError::uncertain(error.message))
   }
 
   pub(super) async fn preflight_creation_runtime(
@@ -337,6 +355,8 @@ impl ViewerService {
     project: crate::workspace::RegisteredProject,
     images: Vec<crate::images::ResolvedImage>,
     runtime_plan: RuntimePlan,
+    initial_mcp_servers: Vec<McpServer>,
+    provider_options: Option<ProviderCreationOptions>,
   ) -> Result<crate::workspace::ManagedSessionSnapshot, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -367,6 +387,8 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
+      initial_mcp_servers,
+      provider_options,
     };
     let snapshot = manager.create(intent).await.map_err(|error| {
       if error.kind == ErrorKind::Uncertain {
@@ -480,6 +502,19 @@ impl CreationHost for Host {
       LiveProvider::Pi => Err("Pi creation uses its managed-session driver".into()),
     }
   }
+  fn native_input_guard(&self, request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    if request.provider != LiveProvider::OpenCode {
+      return Ok(None);
+    }
+    request
+      .provider_options
+      .as_ref()
+      .map(|options| {
+        let denials: tokn_opencode_protocol::rpc::SessionToolDenials = options.decode()?;
+        Ok(denials.fingerprint())
+      })
+      .transpose()
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,
@@ -503,12 +538,16 @@ impl CreationHost for Host {
           .map_err(InteractionError::unavailable)?;
       self
         .runtimes
-        .create_native_session(
+        .create_native_session_with_options(
           request.provider,
-          request.working_directory.clone(),
           selection,
-          planned_id.map(str::to_owned),
-          request.model.clone(),
+          CreateNativeSessionRequest {
+            working_directory: request.working_directory.clone(),
+            native_id: planned_id.map(str::to_owned),
+            model: request.model.clone(),
+            initial_mcp_servers: request.initial_mcp_servers.clone(),
+            provider_options: request.provider_options.clone(),
+          },
         )
         .await
     })

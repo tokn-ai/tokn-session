@@ -4,17 +4,29 @@ pub(crate) mod codex;
 pub(crate) mod pi;
 
 use crate::images::ResolvedImage;
-use crate::model::{SubmitSessionInputRequest, SubmitSessionInputResponse, ViewerProvider};
+use crate::model::{SessionLocator, SubmitSessionInputRequest, SubmitSessionInputResponse, ViewerProvider};
 use std::{future::Future, path::PathBuf};
 
 pub(crate) use tokn_interaction_core::admission::validate_request;
 pub(crate) use tokn_interaction_core::managed_sessions::MAX_INPUT_LENGTH;
+
+pub(crate) const UNVERIFIED_TOOL_VISIBILITY: &str = "This ZCode runtime has no verified per-input tool visibility.";
 
 #[derive(Clone, Debug)]
 pub(crate) struct InputTarget {
   pub provider: ViewerProvider,
   pub session_id: String,
   pub session_file: PathBuf,
+}
+
+impl From<SessionLocator> for InputTarget {
+  fn from(locator: SessionLocator) -> Self {
+    Self {
+      provider: locator.provider,
+      session_id: locator.session_id,
+      session_file: locator.source_path,
+    }
+  }
 }
 
 impl InputTarget {
@@ -97,12 +109,12 @@ impl InputBroker {
   ) -> Result<tokn_interaction_core::admission::TransportTransition, String> {
     self.0.begin_transition(&target.identity())
   }
-  pub(crate) fn receipt(
+  pub(crate) async fn message_receipt(
     &self,
     target: &InputTarget,
     request: &SubmitSessionInputRequest,
-  ) -> Option<SubmitSessionInputResponse> {
-    self.0.receipt(&target.identity(), request)
+  ) -> Result<Option<SubmitSessionInputResponse>, String> {
+    self.0.message_receipt(&target.identity(), request).await
   }
   pub(crate) fn control_receipt(
     &self,
@@ -110,6 +122,24 @@ impl InputBroker {
     request: &SubmitSessionInputRequest,
   ) -> Option<SubmitSessionInputResponse> {
     self.0.control_receipt(&target.identity(), request)
+  }
+  pub(crate) async fn message_receipt_by_fingerprint(
+    &self,
+    target: &InputTarget,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Result<Option<SubmitSessionInputResponse>, String> {
+    self
+      .0
+      .message_receipt_by_fingerprint(&target.identity(), request_id, fingerprint)
+      .await
+  }
+  pub(crate) fn retained_control_receipt(
+    &self,
+    target: &InputTarget,
+    request: &SubmitSessionInputRequest,
+  ) -> Option<SubmitSessionInputResponse> {
+    self.0.retained_control_receipt(&target.identity(), request)
   }
   pub(crate) async fn submit_custom<F>(
     &self,
@@ -121,6 +151,39 @@ impl InputBroker {
     F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
   {
     self.0.submit_custom(&target.identity(), request, delivery).await
+  }
+  pub(crate) async fn begin_custom<F>(
+    &self,
+    target: &InputTarget,
+    request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self.0.begin_custom(&target.identity(), request, delivery).await
+  }
+  pub(crate) async fn submit_native_queue<F>(
+    &self,
+    target: &InputTarget,
+    request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self.0.submit_native_queue(&target.identity(), request, delivery).await
+  }
+  pub(crate) async fn begin_native_queue<F>(
+    &self,
+    target: &InputTarget,
+    request: SubmitSessionInputRequest,
+    delivery: F,
+  ) -> SubmitSessionInputResponse
+  where
+    F: Future<Output = Result<Admission, DeliveryError>> + Send + 'static,
+  {
+    self.0.begin_native_queue(&target.identity(), request, delivery).await
   }
   pub(crate) async fn submit_control<F>(
     &self,

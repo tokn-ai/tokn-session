@@ -40,9 +40,12 @@ mod agent_activity;
 mod compaction;
 mod event_filter;
 mod goal_projection;
+mod grok_project_override;
 mod image_resources;
 mod input;
 mod managed_sessions;
+mod mcp_capabilities;
+pub use mcp_capabilities::{SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime};
 #[cfg(test)]
 mod project_discovery_tests;
 mod session_creation;
@@ -57,11 +60,25 @@ mod rpc_questions;
 pub use bound_input::BoundInputRequest;
 mod rpc_runtimes;
 mod runtimes;
+mod session_app_tools;
+pub use session_app_tools::{RespondSessionAppToolCallRequest, SessionAppToolCalls};
 mod session_control;
+mod session_extensions;
 mod session_interactions;
+pub use session_extensions::{
+  CancelSessionSubagentRequest, CodexMcpServerStatus, CodexMcpServerStatusRequest, CompareSessionGrokSubagentsRequest,
+  CompareSessionMcpConfigurationRequest, ReplaceSessionMcpServersRequest, SessionAttachment,
+  SessionGrokSubagentConfiguration, SessionGrokSubagentConfigurationMatch, SessionMcpCatalog, SessionMcpConfiguration,
+  SessionMcpConfigurationMatch, SessionMcpReplacementReceipt, SessionSubagents, SetSessionGrokSubagentsRequest,
+  SetSessionMcpConfigurationRequest,
+};
 mod session_models;
 mod trajectory_state;
 mod windows;
+mod zcode_mcp_apply;
+pub use zcode_mcp_apply::{
+  PrepareSessionMcpApplyRequest, PreparedSessionMcpApply, SessionMcpApplyReceipt, SessionMcpApplyStatus,
+};
 
 use agent_activity::{ActivityTargets, agent_activity_card_summary};
 
@@ -763,6 +780,13 @@ impl ViewerService {
         .map_err(|error| error.to_string())?
         .join(session_directory)
     };
+    if owner == crate::runtimes::RuntimeOwnership::Daemon {
+      service.input_broker = crate::input::InputBroker(
+        tokn_interaction_core::admission::InputBroker::with_message_receipt_journal(
+          session_directory.join("input-receipts/receipts.sqlite3"),
+        ),
+      );
+    }
     service.sessions = crate::session_supervisor::SessionSupervisor::new_with_codex_human_command_reviewer(
       Some(session_directory),
       service.interactions.clone(),
@@ -9451,7 +9475,7 @@ mod tests {
   /// Seeds only the durable metadata surface for tests that exercise sidebar
   /// behavior. It deliberately does not call the repository: that mirrors a
   /// fully indexed app startup and makes unexpected provider reads observable.
-  fn service_with_indexed_headers(
+  pub(super) fn service_with_indexed_headers(
     repository: Arc<dyn ViewerRepository>,
     provider_headers: Vec<(ViewerProvider, Vec<SessionHeader>)>,
   ) -> ViewerService {

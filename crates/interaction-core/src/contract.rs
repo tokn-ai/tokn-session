@@ -1,3 +1,4 @@
+use crate::{CodexMcpServerState, HiddenTools, McpServer, McpServerCatalog, RuntimeMcpStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, future::Future, pin::Pin};
@@ -39,6 +40,11 @@ pub enum Operation {
   CancelTurn,
   Respond,
   PendingInteractions,
+  ChildInteractions,
+  ListMcpServers,
+  ReplaceMcpServers,
+  ListSubagents,
+  CancelSubagent,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -71,6 +77,17 @@ pub struct Capabilities {
   /// including guidance and queued work; an in-flight model call is unchanged.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub per_input_model: bool,
+  /// The runtime can hide exact model-tool names for a queued or idle-starting input.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub per_input_tool_visibility: bool,
+  /// The runtime supports applying saved MCP settings to an idle bound session.
+  /// Session eligibility is verified separately for each apply request.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub session_mcp_apply: bool,
+  /// The runtime supports reading native connection state for one named MCP
+  /// server in an exact bound session.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub named_mcp_server_status: bool,
   /// The runtime negotiated support for image prompt content independently of
   /// a model catalog. This does not assert a particular model's vision support.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -98,11 +115,48 @@ pub struct RuntimeDescriptor {
   pub capabilities: Capabilities,
 }
 
+/// A specific connected runtime, independent of any native session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeTarget {
+  pub runtime_id: String,
+  pub expected_instance_id: String,
+  pub provider: Provider,
+}
+
+impl RuntimeTarget {
+  pub fn matches(&self, descriptor: &RuntimeDescriptor) -> bool {
+    self.runtime_id == descriptor.runtime_id
+      && self.expected_instance_id == descriptor.instance_id
+      && self.provider == descriptor.provider
+  }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionTarget {
   pub runtime_id: String,
   pub instance_id: String,
   pub session_id: Option<String>,
+}
+
+/// An observed running child, scoped to the selected parent session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Subagent {
+  pub id: String,
+  pub session_id: String,
+  pub kind: String,
+  pub description: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub codex: Option<CodexChildStatus>,
+}
+
+/// Native status details for an active Codex child thread.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CodexChildStatus {
+  pub nickname: Option<String>,
+  pub ephemeral: bool,
+  pub waiting_on_approval: bool,
+  pub waiting_on_user_input: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -162,6 +216,8 @@ pub struct MessageInput {
   pub images: Vec<ImageInput>,
   pub model: Option<ModelIdentity>,
   pub expected_revision: Option<String>,
+  #[serde(default, skip_serializing_if = "HiddenTools::is_empty")]
+  pub hidden_tools: HiddenTools,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,7 +234,9 @@ pub enum DeliveryMode {
   StartOrSteer,
   /// Advisory current-turn guidance; native admission may start idle or queue a follow-up.
   Guide,
-  /// Native follow-up delivery; execution may begin immediately if already idle.
+  /// Admit input to the provider's native follow-up handling. Execution may
+  /// begin immediately when idle. Grok settings can combine queued prompts or
+  /// promote them into an active turn.
   Queue,
 }
 
@@ -238,6 +296,8 @@ pub enum PermissionDecision {
   AllowOnce,
   AllowAlways,
   Deny,
+  /// Decline the action and cancel its native turn.
+  Cancel,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -278,6 +338,28 @@ pub enum Command {
     interaction_id: String,
     response: InteractionResponse,
   },
+  /// Inspect requests from direct native children of this bound parent.
+  PendingChildInteractions,
+  /// Answer one exact child request. The adapter must verify the live parent,
+  /// child relationship, and the native owner of the pending callback.
+  RespondChild {
+    child_session_id: String,
+    interaction_id: String,
+    response: InteractionResponse,
+  },
+  /// Observe the credential-free catalog of one bound session.
+  ListMcpServers,
+  /// Replace the caller-supplied set for one bound session. Provider-managed
+  /// policy still applies; fetch the catalog to check tool readiness.
+  ReplaceMcpServers {
+    servers: Vec<McpServer>,
+  },
+  ListSubagents,
+  /// Cancel the specific native child seen in the parent session's roster.
+  CancelSubagent {
+    subagent_id: String,
+    child_session_id: String,
+  },
   CancelTurn,
 }
 impl Command {
@@ -302,13 +384,24 @@ impl Command {
       Self::EditLastMessage { .. } => Operation::EditLastMessage,
       Self::PendingInteractions => Operation::PendingInteractions,
       Self::Respond { .. } => Operation::Respond,
+      Self::PendingChildInteractions | Self::RespondChild { .. } => Operation::ChildInteractions,
+      Self::ListMcpServers => Operation::ListMcpServers,
+      Self::ReplaceMcpServers { .. } => Operation::ReplaceMcpServers,
+      Self::ListSubagents => Operation::ListSubagents,
+      Self::CancelSubagent { .. } => Operation::CancelSubagent,
       Self::CancelTurn => Operation::CancelTurn,
     }
   }
   pub fn is_mutation(&self) -> bool {
     matches!(
       self,
-      Self::Message { .. } | Self::EditLastMessage { .. } | Self::Respond { .. } | Self::CancelTurn
+      Self::Message { .. }
+        | Self::EditLastMessage { .. }
+        | Self::Respond { .. }
+        | Self::RespondChild { .. }
+        | Self::ReplaceMcpServers { .. }
+        | Self::CancelSubagent { .. }
+        | Self::CancelTurn
     )
   }
 }
@@ -344,9 +437,25 @@ pub enum Reply {
   State(SessionState),
   Models(Vec<ModelChoice>),
   Interactions(Vec<PendingInteraction>),
+  ChildInteractions(Vec<PendingInteraction>),
+  McpServers(McpServerCatalog),
+  Subagents(Vec<Subagent>),
   Admission(InputReceipt),
   Acknowledged,
   Pending,
+}
+
+/// The daemon's retained outcome for one exact native change. Acknowledgment
+/// describes the provider's reply; later runtime activity has its own state.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationReceiptStatus {
+  Pending,
+  Acknowledged,
+  Uncertain,
+  Failed,
+  /// There is no matching retained admission in this process.
+  Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -409,9 +518,15 @@ pub struct RuntimeEvent {
 pub enum RuntimeEventKind {
   State(SessionState),
   InteractionRequested(PendingInteraction),
-  InteractionResolved { interaction_id: String },
+  InteractionResolved {
+    interaction_id: String,
+  },
+  /// Re-read the app-owned callback roster for the explicit native session ID.
+  AppToolCallsChanged,
   Native(Value),
-  Disconnected { reason: String },
+  Disconnected {
+    reason: String,
+  },
 }
 
 /// Native admission remains authoritative. A host lock alone cannot fence
@@ -419,6 +534,70 @@ pub enum RuntimeEventKind {
 pub trait InteractionAdapter: Send + Sync + 'static {
   fn descriptor(&self) -> RuntimeDescriptor;
   fn execute(&self, request: InteractionRequest) -> AdapterFuture<'_, Result<Reply, InteractionError>>;
+  /// Read names and connection states for the exact existing runtime. This
+  /// must not start, reconnect, authenticate, or activate a session.
+  fn runtime_mcp_status<'a>(
+    &'a self,
+    _target: &'a RuntimeTarget,
+  ) -> AdapterFuture<'a, Result<RuntimeMcpStatus, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot inspect MCP server status",
+      ))
+    })
+  }
+  /// Read one server's native connection state from an already bound Codex
+  /// thread. Codex may refresh its MCP connections while serving the query.
+  fn codex_mcp_server_status<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+    _server_name: &'a str,
+  ) -> AdapterFuture<'a, Result<CodexMcpServerState, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot inspect Codex thread MCP server status",
+      ))
+    })
+  }
+  /// Read current app-owned calls without contacting or activating an agent.
+  fn pending_app_tool_calls<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<Vec<crate::app_tools::AppToolCall>, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime does not expose app-owned tool calls",
+      ))
+    })
+  }
+  /// Respond to one exact provider callback through its original envelope.
+  fn respond_to_app_tool_call<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+    _call_id: &'a str,
+    _request_id: &'a str,
+    _result: &'a crate::app_tools::AppToolResult,
+  ) -> AdapterFuture<'a, Result<crate::app_tools::AppToolReceiptStatus, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime does not accept app-owned tool results",
+      ))
+    })
+  }
+  /// Read a retained exact result receipt without replaying the callback.
+  fn app_tool_receipt<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+    _call_id: &'a str,
+    _request_id: &'a str,
+    _result: &'a crate::app_tools::AppToolResult,
+  ) -> AdapterFuture<'a, Result<crate::app_tools::AppToolReceiptStatus, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime does not retain app-owned tool results",
+      ))
+    })
+  }
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent>;
   /// Detach attached endpoints; terminate only children this adapter owns.
   fn close(&self) -> AdapterFuture<'_, Result<(), InteractionError>>;

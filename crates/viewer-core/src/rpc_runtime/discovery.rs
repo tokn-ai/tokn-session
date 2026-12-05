@@ -105,9 +105,16 @@ pub(super) fn builtin_profile(
       endpoint: None,
       environment_keys: Vec::new(),
       credential_kind: None,
+      grok_web_policy: GrokWebPolicy::Inherit,
+      codex_web_search_policy: CodexWebSearchPolicy::Inherit,
+      codex_view_image_policy: CodexViewImagePolicy::Inherit,
+      codex_mcp_servers: Vec::new(),
+      codex_subagent_names: Vec::new(),
       is_default: false,
     },
     environment: BTreeMap::new(),
+    codex_mcp_servers: BTreeMap::new(),
+    codex_subagents: Vec::new(),
     credentials: RpcCredentials::None,
   };
   profile.profile.profile_id = configuration_id(&profile)?;
@@ -118,6 +125,18 @@ pub(super) fn builtin_profile(
 /// Discovered profiles are immutable executable/configuration snapshots. A
 /// replaced binary must not silently take over an already verified catalog.
 pub(super) fn validate_builtin(profile: &RpcResolvedProfile) -> Result<(), String> {
+  if !profile.profile.grok_web_policy.is_inherited() {
+    return Err("The Grok web policy requires a saved managed Grok runtime profile".into());
+  }
+  if !profile.profile.codex_web_search_policy.is_inherited() {
+    return Err("The Codex web search policy requires a saved managed Codex runtime profile".into());
+  }
+  if !profile.profile.codex_view_image_policy.is_inherited() {
+    return Err("The Codex view_image policy requires a saved managed Codex runtime profile".into());
+  }
+  if !profile.profile.codex_mcp_servers.is_empty() || !profile.codex_mcp_servers.is_empty() {
+    return Err("Codex MCP servers require a saved managed Codex runtime profile".into());
+  }
   profile.validate_launch_ready()?;
   if configuration_id(profile)? != profile.profile.profile_id {
     return Err("The discovered executable changed; refresh the runtime or model selection".into());

@@ -31,6 +31,9 @@ impl Inner {
       ));
     }
     validate_command_id(request_id)?;
+    if input.model.is_some() || !input.images.is_empty() {
+      self.verify_managed_mcp_residency(session_id).await?;
+    }
     let images = images::prepare(input.images)?;
     let selected = if input.model.is_some() || !images.is_empty() {
       Some(
@@ -43,6 +46,9 @@ impl Inner {
       None
     };
     let mut payload = json!({"text":input.text,"requestedDelivery":requested_delivery});
+    if !input.hidden_tools.is_empty() {
+      payload["toolDisallowlist"] = json!(input.hidden_tools.as_slice());
+    }
     if let Some((selection, _)) = &selected {
       // Never submit modelSelectionBasis: native basis mismatch would silently
       // replace the user's explicit intent with a newer session default.
@@ -178,6 +184,9 @@ impl Inner {
     revision: Option<&ConversationRevision>,
   ) -> Result<CommandAck, InteractionError> {
     validate_command_id(command_id)?;
+    if matches!(kind, "sendText" | "editUserQuery") {
+      self.verify_managed_mcp_residency(session_id).await?;
+    }
     let mut params = command_envelope(
       self.workspace(),
       &self.descriptor.instance_id,

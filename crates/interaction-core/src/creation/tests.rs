@@ -41,6 +41,16 @@ impl CreationHost for Host {
   fn plan_native_id(&self, _provider: Provider, id: &str) -> Result<Option<String>, String> {
     Ok(Some(format!("native-{id}")))
   }
+  fn native_input_guard(&self, request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    if request.provider != Provider::OpenCode {
+      return Ok(None);
+    }
+    request
+      .provider_options
+      .as_ref()
+      .map(|options| options.decode())
+      .transpose()
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,
@@ -138,7 +148,307 @@ fn request() -> CreationRequest {
     runtime_plan: None,
     runtime_plan_id: None,
     model: None,
+    initial_mcp_servers: Vec::new(),
+    provider_options: None,
   }
+}
+
+fn published_receipt(path: &Path) -> CreationSnapshot {
+  let request = request();
+  let profile_id = uuid::Uuid::new_v4().to_string();
+  let native_id = "verified-native".to_owned();
+  CreationSnapshot {
+    request_id: request.request_id,
+    provider: Provider::OpenCode,
+    project_id: request.project_id,
+    working_directory: path.to_path_buf(),
+    runtime: None,
+    runtime_plan: None,
+    runtime_plan_id: None,
+    model: None,
+    fingerprint: "0".repeat(64),
+    revision: 1,
+    phase: CreationPhase::Ready,
+    planned_native_id: Some(native_id.clone()),
+    native_input_guard: None,
+    created: Some(CreatedNativeSession {
+      provider: Provider::OpenCode,
+      profile_id,
+      target: SessionTarget {
+        runtime_id: "runtime".into(),
+        instance_id: "instance".into(),
+        session_id: Some(native_id.clone()),
+      },
+      native: NativeSessionDescriptor {
+        native_id,
+        working_directory: path.to_path_buf(),
+        history_path: Some(path.join("verified.db")),
+      },
+      capabilities: Capabilities::default(),
+    }),
+    first_input: FirstInputState::Accepted,
+    session_key: Some("source-bound-key".into()),
+    message: None,
+    cancel_requested: false,
+  }
+}
+
+fn verified(receipt: &CreationSnapshot) -> VerifiedSessionDescriptor {
+  VerifiedSessionDescriptor::from_verified_history(
+    receipt.provider,
+    NativeSessionDescriptor {
+      native_id: receipt.planned_native_id.clone().unwrap(),
+      working_directory: receipt.working_directory.clone(),
+      history_path: Some(receipt.working_directory.join("verified.db")),
+    },
+  )
+  .unwrap()
+}
+
+#[tokio::test]
+async fn native_input_guard_survives_lost_creation_acknowledgement_before_history_publication() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("private").join("creations.json");
+  let host = Arc::new(Host::default());
+  host.uncertain_create.store(true, Ordering::SeqCst);
+  let (release, wait) = oneshot::channel();
+  *host.create_wait.lock().unwrap() = Some(wait);
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let mut request = request();
+  let request_id = request.request_id.clone();
+  let digest = [37_u8; 32];
+  let profile_id = "00000000-0000-8000-8000-000000000001";
+  let renewed_discovery = "00000000-0000-8000-8000-000000000002";
+  request.provider = Provider::OpenCode;
+  request.runtime = Some(RuntimeSelection {
+    profile_id: profile_id.into(),
+    expected_revision: 1,
+  });
+  request.provider_options = Some(ProviderCreationOptions::encode(&digest).unwrap());
+  let admitted = manager.create(request).await.unwrap();
+  let id = admitted.planned_native_id.as_deref().unwrap();
+  host.started.notified().await;
+  assert_eq!(
+    retained_native_input_guard(&path, Provider::OpenCode, id, None, profile_id).unwrap(),
+    Some(digest)
+  );
+  assert_eq!(
+    retained_native_input_guard(&path, Provider::OpenCode, id, None, renewed_discovery).unwrap(),
+    Some(digest)
+  );
+  assert!(retained_native_input_guard(&path, Provider::OpenCode, id, None, &uuid::Uuid::new_v4().to_string()).is_err());
+  assert_eq!(
+    retained_native_input_guard(&path, Provider::Grok, id, None, profile_id).unwrap(),
+    None
+  );
+  release.send(()).unwrap();
+  let uncertain = settled(&manager, &request_id).await;
+  assert_eq!(uncertain.phase, CreationPhase::NativeCreateUncertain);
+  assert!(uncertain.created.is_none() && uncertain.session_key.is_none());
+  assert_eq!(host.sends.load(Ordering::SeqCst), 0);
+  let restarted = CreationManager::new(Some(path.clone()), host).unwrap();
+  assert_eq!(
+    restarted
+      .retained_native_input_guard(Provider::OpenCode, id, None, profile_id)
+      .unwrap(),
+    Some(digest)
+  );
+  assert_eq!(
+    restarted
+      .retained_session_profile("verified-key", &verified(&uncertain))
+      .unwrap()
+      .as_deref(),
+    Some(profile_id)
+  );
+
+  let (store, _) = Store::new(Some(path)).unwrap();
+  let mut changed = uncertain;
+  changed.revision += 1;
+  changed.native_input_guard = None;
+  assert!(store.save(changed).is_err());
+}
+
+#[test]
+fn retained_profile_reads_only_the_exact_verified_history() {
+  let directory = tempfile::tempdir().unwrap();
+  let receipts = directory.path().join("control").join("creations.json");
+  let receipt = published_receipt(directory.path());
+  let history = verified(&receipt);
+  let key = receipt.session_key.as_deref().unwrap();
+  let profile = receipt.created.as_ref().unwrap().profile_id.clone();
+  assert_eq!(retained_session_profile(&receipts, key, &history).unwrap(), None);
+  assert!(!receipts.parent().unwrap().exists());
+  let (store, _) = Store::new(Some(receipts.clone())).unwrap();
+  store.admit(receipt.clone()).unwrap();
+
+  assert_eq!(
+    retained_session_profile(&receipts, key, &history).unwrap(),
+    Some(profile)
+  );
+  assert_eq!(
+    retained_session_profile(&receipts, "other-source-key", &history).unwrap(),
+    None
+  );
+  for (provider, native) in [
+    (Provider::Grok, history.native().clone()),
+    (
+      history.provider(),
+      NativeSessionDescriptor {
+        native_id: "other-native".into(),
+        ..history.native().clone()
+      },
+    ),
+    (
+      history.provider(),
+      NativeSessionDescriptor {
+        working_directory: directory.path().join("different-project"),
+        ..history.native().clone()
+      },
+    ),
+    (
+      history.provider(),
+      NativeSessionDescriptor {
+        history_path: Some(directory.path().join("other-source.db")),
+        ..history.native().clone()
+      },
+    ),
+    (
+      history.provider(),
+      NativeSessionDescriptor {
+        history_path: None,
+        ..history.native().clone()
+      },
+    ),
+  ] {
+    let mismatch = VerifiedSessionDescriptor::from_verified_history(provider, native).unwrap();
+    assert!(retained_session_profile(&receipts, key, &mismatch).is_err());
+  }
+
+  let mut duplicate = receipt;
+  duplicate.request_id = uuid::Uuid::new_v4().to_string();
+  store.admit(duplicate).unwrap();
+  assert!(
+    retained_session_profile(&receipts, "source-bound-key", &history)
+      .unwrap_err()
+      .contains("More than one creation receipt")
+  );
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_profile_requires_real_matching_aliases_without_rewriting_history() {
+  use std::os::unix::fs::symlink;
+  let directory = tempfile::tempdir().unwrap();
+  let working_directory = directory.path().join("project");
+  std::fs::create_dir(&working_directory).unwrap();
+  let source = working_directory.join("verified.db");
+  std::fs::write(&source, []).unwrap();
+  let work_alias = directory.path().join("work-alias");
+  let source_alias = directory.path().join("source-alias");
+  symlink(&working_directory, &work_alias).unwrap();
+  symlink(&source, &source_alias).unwrap();
+  let receipt = published_receipt(&working_directory);
+  let (store, _) = Store::new(None).unwrap();
+  store.admit(receipt.clone()).unwrap();
+  let history = VerifiedSessionDescriptor::from_verified_history(
+    receipt.provider,
+    NativeSessionDescriptor {
+      native_id: receipt.planned_native_id.clone().unwrap(),
+      working_directory: work_alias,
+      history_path: Some(source_alias.clone()),
+    },
+  )
+  .unwrap();
+  let key = receipt.session_key.as_deref().unwrap();
+  assert_eq!(
+    store.retained_session_profile(key, &history).unwrap(),
+    receipt.created.map(|created| created.profile_id)
+  );
+  std::fs::remove_file(&source_alias).unwrap();
+  assert!(store.retained_session_profile(key, &history).is_err());
+  assert_eq!(history.history_path(), Some(source_alias.as_path()));
+}
+
+#[test]
+fn profile_recovery_accepts_confirmed_and_verified_planned_receipts() {
+  use crate::runtime_plan::{RuntimeConfigurationIdentity, RuntimePlan, RuntimeReuseScope, RuntimeStrategy};
+  let (store, _) = Store::new(None).unwrap();
+  let mut receipt = published_receipt(&std::env::temp_dir());
+  let history = verified(&receipt);
+  let key = receipt.session_key.clone().unwrap();
+  let native_profile = receipt.created.as_ref().unwrap().profile_id.clone();
+  receipt.created.as_mut().unwrap().native.history_path = None;
+  receipt.phase = CreationPhase::FirstInputUncertain;
+  receipt.first_input = FirstInputState::Uncertain;
+  store.admit(receipt.clone()).unwrap();
+  assert_eq!(
+    store.retained_session_profile(&key, &history).unwrap(),
+    Some(native_profile.clone())
+  );
+
+  for saved_plan in [true, false] {
+    let (store, _) = Store::new(None).unwrap();
+    let mut planned = receipt.clone();
+    planned.created = None;
+    planned.phase = CreationPhase::NativeCreateUncertain;
+    planned.first_input = FirstInputState::NotAttempted;
+    planned.session_key = None;
+    if saved_plan {
+      planned.runtime_plan = Some(RuntimePlan {
+        provider: planned.provider,
+        configuration: RuntimeConfigurationIdentity {
+          id: native_profile.clone(),
+          revision: 4,
+        },
+        ownership: crate::Ownership::Managed,
+        reuse_scope: RuntimeReuseScope::Project,
+        strategy: RuntimeStrategy::SharedRuntime,
+        working_directory: planned.working_directory.clone(),
+      });
+    } else {
+      planned.runtime = Some(RuntimeSelection {
+        profile_id: native_profile.clone(),
+        expected_revision: 4,
+      });
+    }
+    store.admit(planned.clone()).unwrap();
+    assert_eq!(store.retained_session_profile(&key, &history).unwrap(), None);
+    planned.session_key = Some(key.clone());
+    planned.revision += 1;
+    store.save(planned.clone()).unwrap();
+    assert_eq!(
+      store.retained_session_profile(&key, &history).unwrap(),
+      Some(native_profile.clone())
+    );
+    planned.phase = CreationPhase::Failed;
+    planned.revision += 1;
+    store.save(planned).unwrap();
+    assert_eq!(store.retained_session_profile(&key, &history).unwrap(), None);
+  }
+}
+
+#[test]
+fn manager_profile_lookup_uses_the_store_without_falling_back_to_cached_evidence() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("receipts.json");
+  let manager = CreationManager::new(Some(path.clone()), Arc::new(Host::default())).unwrap();
+  let receipt = published_receipt(directory.path());
+  let key = receipt.session_key.clone().unwrap();
+  let expected = receipt.created.as_ref().map(|created| created.profile_id.clone());
+  let history = verified(&receipt);
+  assert_eq!(manager.retained_session_profile(&key, &history).unwrap(), None);
+  let (other, _) = Store::new(Some(path.clone())).unwrap();
+  other.admit(receipt.clone()).unwrap();
+  assert_eq!(manager.retained_session_profile(&key, &history).unwrap(), expected);
+
+  let cached = CreationManager::new(Some(path.clone()), Arc::new(Host::default())).unwrap();
+  std::fs::remove_file(path).unwrap();
+  assert!(cached.get(&receipt.request_id).unwrap().is_some());
+  assert_eq!(cached.retained_session_profile(&key, &history).unwrap(), None);
+
+  let ephemeral = CreationManager::new(None, Arc::new(Host::default())).unwrap();
+  ephemeral.0.store.admit(receipt).unwrap();
+  assert_eq!(ephemeral.retained_session_profile(&key, &history).unwrap(), expected);
 }
 
 #[tokio::test]
@@ -231,6 +541,47 @@ async fn model_is_part_of_durable_creation_intent_without_changing_message_input
   assert!(manager.receipt(&request).unwrap().is_some());
   request.model = None;
   assert_eq!(manager.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  assert_eq!(host.creates.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn initial_extensions_are_exact_in_the_creation_receipt_without_storing_private_values() {
+  let temporary = tempfile::tempdir().unwrap();
+  let path = temporary.path().join("receipts.json");
+  let host = Arc::new(Host::default());
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let mut request = request();
+  request.provider = Provider::Grok;
+  request.initial_mcp_servers = vec![crate::McpServer::http("fixtures", "https://localhost/test")];
+  let crate::McpTransport::Http { headers, .. } = &mut request.initial_mcp_servers[0].transport else {
+    unreachable!();
+  };
+  headers.insert("Authorization".into(), "Bearer fixture-secret".into());
+  let provider_options = ProviderCreationOptions::encode(&["private-provider-configuration"]).unwrap();
+  assert!(!format!("{provider_options:?}").contains("private-provider-configuration"));
+  request.provider_options = Some(provider_options.clone());
+  manager.create(request.clone()).await.unwrap();
+  manager.shutdown().await;
+  drop(manager);
+  let serialized = std::fs::read_to_string(&path).unwrap();
+  assert!(!serialized.contains("fixture-secret"));
+  assert!(!serialized.contains("private-provider-configuration"));
+
+  let restored = CreationManager::new(Some(path), host.clone()).unwrap();
+  assert!(restored.receipt(&request).unwrap().is_some());
+  restored.create(request.clone()).await.unwrap();
+  request.provider_options = None;
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  request.provider_options = Some(ProviderCreationOptions::encode(&["different configuration"]).unwrap());
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  request.provider_options = Some(provider_options);
+  let crate::McpTransport::Http { headers, .. } = &mut request.initial_mcp_servers[0].transport else {
+    unreachable!();
+  };
+  headers.insert("Authorization".into(), "Bearer changed-fixture-secret".into());
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
+  request.initial_mcp_servers.clear();
+  assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
   assert_eq!(host.creates.load(Ordering::SeqCst), 1);
 }
 

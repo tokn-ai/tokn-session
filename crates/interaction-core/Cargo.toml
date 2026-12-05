@@ -12,14 +12,16 @@ description = "Provider-independent runtime interactions, state, and command adm
 acp-stdio = ["tokio/process"]
 
 [dependencies]
+rusqlite = { version = "0.40", features = ["bundled", "limits"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 sha2 = "0.10"
 tempfile = "3"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokn-session-storage.workspace = true
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

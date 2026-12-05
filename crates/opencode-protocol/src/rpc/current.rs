@@ -50,6 +50,40 @@ pub struct FormRequest {
   pub extra: BTreeMap<String, Value>,
 }
 
+/// An execution in the native server's process-local active session map.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ActiveSession {
+  Running,
+}
+
+/// Native admission of an interrupt, before execution cleanup finishes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInterruptResponse {
+  pub interrupted: bool,
+}
+
+/// Directory-scoped configured server status. Connection details and native
+/// diagnostic text are intentionally outside this projection.
+#[derive(Debug, Deserialize)]
+pub struct McpServerStatus {
+  pub name: String,
+  pub status: McpConnectionStatus,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum McpConnectionStatus {
+  Connected,
+  Pending,
+  Disabled,
+  Failed,
+  NeedsAuth,
+  #[serde(other)]
+  Unknown,
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

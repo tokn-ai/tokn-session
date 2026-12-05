@@ -494,6 +494,15 @@ impl DshAdapter {
       Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
         "DeepSeek Harness adapter does not support editing the last user message",
       )),
+      Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose MCP configuration for a single session",
+      )),
+      Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose native child interactions",
+      )),
+      Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose live subagent management",
+      )),
       Command::CancelTurn => {
         let session_id = require_session(session_id)?;
         inner.ensure_live()?;

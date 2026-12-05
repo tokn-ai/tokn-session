@@ -65,7 +65,13 @@ async fn installed_agent_keeps_its_lease_until_close_and_prelaunch_refusal_can_r
     return;
   }
   let (launcher, generation) = managed_codex_fixture(root.path());
-  let manager = RpcRuntimeManager::new_with_tool_store(None, InteractionService::default(), None, Some(store.clone()));
+  let manager = RpcRuntimeManager::new_with_tool_store(
+    None,
+    InteractionService::default(),
+    None,
+    Some(store.clone()),
+    Weak::new(),
+  );
   let bin = tempfile::tempdir().unwrap();
   executable(bin.path(), "codex");
   install_environment(&manager, bin.path());
@@ -125,6 +131,330 @@ fn install_environment(manager: &RpcRuntimeManager, bin: &Path) {
     path: Some(std::env::join_paths([bin]).unwrap()),
     ..Default::default()
   });
+}
+
+#[test]
+fn discovered_codex_profile_requires_inherited_tool_policies() {
+  let manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  executable(bin.path(), "codex");
+  install_environment(&manager, bin.path());
+  let project = tempfile::tempdir().unwrap();
+  let discovered = manager.resolve_plan(Provider::Codex, project.path(), None).unwrap();
+  let mut profile = manager
+    .0
+    .resolver
+    .resolve_profile(&discovered.configuration.id, discovered.configuration.revision)
+    .unwrap();
+  assert_eq!(profile.profile.codex_web_search_policy, CodexWebSearchPolicy::Inherit);
+  profile.profile.codex_web_search_policy = CodexWebSearchPolicy::Disabled;
+  assert!(manager.0.resolver.pin_builtin_profile(profile.clone()).is_err());
+  profile.profile.codex_web_search_policy = CodexWebSearchPolicy::Inherit;
+  assert_eq!(profile.profile.codex_view_image_policy, CodexViewImagePolicy::Inherit);
+  profile.profile.codex_view_image_policy = CodexViewImagePolicy::Disabled;
+  assert!(manager.0.resolver.pin_builtin_profile(profile).is_err());
+  assert!(manager.inventory().runtimes.is_empty());
+}
+
+#[test]
+fn saved_grok_web_policy_is_part_of_the_revision_fenced_launch_plan() {
+  let manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  let grok = executable(bin.path(), "grok");
+  install_environment(&manager, bin.path());
+  let project = tempfile::tempdir().unwrap();
+  let discovered = manager.resolve_plan(Provider::Grok, project.path(), None).unwrap();
+  let mut transient = manager
+    .0
+    .resolver
+    .resolve_profile(&discovered.configuration.id, 0)
+    .unwrap();
+  assert_eq!(transient.profile.grok_web_policy, GrokWebPolicy::Inherit);
+  transient.profile.grok_web_policy = GrokWebPolicy::DisableSearchAndFetch;
+  assert!(manager.0.resolver.pin_builtin_profile(transient).is_err());
+
+  let store = manager.profiles().unwrap();
+  let saved = store
+    .save_grok_profile(RpcSaveGrokProfileRequest {
+      expected_revision: 0,
+      profile: RpcRuntimeProfileInput {
+        profile_id: None,
+        name: "Managed Grok".into(),
+        provider: Provider::Grok,
+        mode: RpcRuntimeMode::Managed,
+        executable: Some(grok.to_string_lossy().into_owned()),
+        arguments: Vec::new(),
+        working_directory: Some(project.path().to_string_lossy().into_owned()),
+        endpoint: None,
+        environment: None,
+        credentials: None,
+        is_default: true,
+      },
+      web_policy: GrokWebPolicy::DisableSearchAndFetch,
+    })
+    .unwrap();
+  let policy_plan = manager.resolve_plan(Provider::Grok, project.path(), None).unwrap();
+  assert_eq!(policy_plan.configuration.id, saved.profiles[0].profile_id);
+  assert_eq!(policy_plan.configuration.revision, saved.revision);
+  assert_eq!(
+    store
+      .resolve(&policy_plan.configuration.id)
+      .unwrap()
+      .profile
+      .grok_web_policy,
+    GrokWebPolicy::DisableSearchAndFetch
+  );
+
+  store
+    .set_grok_web_policy(RpcSetGrokWebPolicyRequest {
+      expected_revision: saved.revision,
+      profile_id: policy_plan.configuration.id.clone(),
+      web_policy: GrokWebPolicy::Inherit,
+    })
+    .unwrap();
+  let previous = policy_plan.shared_runtime_selection().unwrap();
+  assert!(
+    manager
+      .resolve_plan(Provider::Grok, project.path(), Some(&previous))
+      .is_err()
+  );
+  let fresh = manager.resolve_plan(Provider::Grok, project.path(), None).unwrap();
+  assert_eq!(fresh.configuration.id, policy_plan.configuration.id);
+  assert_ne!(fresh.fingerprint().unwrap(), policy_plan.fingerprint().unwrap());
+  assert!(manager.inventory().runtimes.is_empty());
+}
+
+#[test]
+fn recorded_saved_resume_uses_the_same_profile_at_its_current_revision() {
+  let manager = manager();
+  let project = tempfile::tempdir().unwrap();
+  let other = tempfile::tempdir().unwrap();
+  let grok = executable(project.path(), "grok");
+  let input = RpcRuntimeProfileInput {
+    name: "Restricted Grok".into(),
+    provider: Provider::Grok,
+    mode: RpcRuntimeMode::Managed,
+    executable: Some(grok.to_string_lossy().into_owned()),
+    working_directory: Some(project.path().to_string_lossy().into_owned()),
+    endpoint: None,
+    is_default: false,
+    ..attached_profile("unused".into())
+  };
+  let store = manager.profiles().unwrap();
+  let original = store
+    .save_grok_profile(RpcSaveGrokProfileRequest {
+      expected_revision: 0,
+      profile: input.clone(),
+      web_policy: GrokWebPolicy::DisableSearchAndFetch,
+    })
+    .unwrap();
+  let profile_id = &original.profiles[0].profile_id;
+  let default = save_profile(
+    &manager,
+    RpcRuntimeProfileInput {
+      name: "Default Grok".into(),
+      is_default: true,
+      ..input
+    },
+  );
+  assert_eq!(
+    manager
+      .resolve_resume_plan(Provider::Grok, project.path(), None)
+      .unwrap()
+      .configuration
+      .id,
+    default.profile_id,
+  );
+  let recorded = manager
+    .resolve_resume_plan(Provider::Grok, project.path(), Some(profile_id))
+    .unwrap();
+  assert_eq!(&recorded.configuration.id, profile_id);
+  assert_eq!(recorded.configuration.revision, default.expected_revision);
+  assert!(
+    manager
+      .resolve_resume_plan(Provider::Codex, project.path(), Some(profile_id))
+      .is_err()
+  );
+  assert!(
+    manager
+      .resolve_resume_plan(Provider::Grok, other.path(), Some(profile_id))
+      .is_err()
+  );
+  let edited = store
+    .set_grok_web_policy(RpcSetGrokWebPolicyRequest {
+      expected_revision: default.expected_revision,
+      profile_id: profile_id.clone(),
+      web_policy: GrokWebPolicy::Inherit,
+    })
+    .unwrap();
+  let latest = manager
+    .resolve_resume_plan(Provider::Grok, project.path(), Some(profile_id))
+    .unwrap();
+  assert_eq!(&latest.configuration.id, profile_id);
+  assert_eq!(latest.configuration.revision, edited.revision);
+
+  store
+    .remove(RpcRemoveProfileRequest {
+      expected_revision: edited.revision,
+      profile_id: profile_id.clone(),
+    })
+    .unwrap();
+  assert!(
+    manager
+      .resolve_resume_plan(Provider::Grok, project.path(), Some(profile_id))
+      .unwrap_err()
+      .contains("no longer exists")
+  );
+  assert!(manager.inventory().runtimes.is_empty());
+}
+
+#[test]
+fn recorded_discovery_resumes_with_the_updated_executable() {
+  let first_manager = manager();
+  let bin = tempfile::tempdir().unwrap();
+  let project = tempfile::tempdir().unwrap();
+  let discovered_executable = executable(bin.path(), "grok");
+  install_environment(&first_manager, bin.path());
+  let old = first_manager
+    .resolve_resume_plan(Provider::Grok, project.path(), None)
+    .unwrap();
+  assert_eq!(
+    uuid::Uuid::parse_str(&old.configuration.id).unwrap().get_version(),
+    Some(uuid::Version::Custom)
+  );
+
+  std::fs::write(&discovered_executable, b"replaced auto-discovered executable").unwrap();
+  let restarted = manager();
+  install_environment(&restarted, bin.path());
+  let saved_executable = executable(bin.path(), "saved-grok");
+  let default = save_profile(
+    &restarted,
+    RpcRuntimeProfileInput {
+      name: "Saved Grok runtime".into(),
+      provider: Provider::Grok,
+      mode: RpcRuntimeMode::Managed,
+      executable: Some(saved_executable.to_string_lossy().into_owned()),
+      working_directory: Some(project.path().to_string_lossy().into_owned()),
+      endpoint: None,
+      ..attached_profile("unused".into())
+    },
+  );
+  assert_eq!(
+    restarted
+      .resolve_resume_plan(Provider::Grok, project.path(), None)
+      .unwrap()
+      .configuration
+      .id,
+    default.profile_id,
+  );
+  let plan = restarted
+    .resolve_resume_plan(Provider::Grok, project.path(), Some(&old.configuration.id))
+    .unwrap();
+  assert_ne!(plan.configuration.id, old.configuration.id);
+  assert_ne!(plan.configuration.id, default.profile_id);
+  let selection = plan.shared_runtime_selection().unwrap();
+  let resolved = restarted
+    .0
+    .resolver
+    .resolve_profile(&selection.profile_id, selection.expected_revision)
+    .unwrap();
+  assert_eq!(resolved.profile.executable.as_deref(), discovered_executable.to_str());
+  assert_eq!(selection.expected_revision, 0);
+  std::fs::write(&discovered_executable, b"second executable replacement").unwrap();
+  assert!(
+    restarted
+      .resolve_plan(Provider::Grok, project.path(), Some(&selection))
+      .is_err()
+  );
+  assert!(restarted.inventory().runtimes.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reaped_grok_policy_refusal_allows_a_fresh_profile_revision() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let manager = manager();
+  let fixture = tempfile::tempdir().unwrap();
+  let grok = fixture.path().join("grok");
+  let launches = fixture.path().join("launches");
+  std::fs::write(&grok, br#"#!/bin/sh
+policy=inherit
+for argument in "$@"; do
+  if [ "$argument" = --disable-web-search ]; then policy=disabled; fi
+done
+printf '%s\n' "$policy" >> "$FIXTURE_LAUNCHES"
+while IFS= read -r input; do
+  case "$input" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$input" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":{"grokShell":true,"agentVersion":"1.0.95"}}}\n' "$id" ;;
+  esac
+done
+"#).unwrap();
+  std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+  let store = manager.profiles().unwrap();
+  let saved = store
+    .save_grok_profile(RpcSaveGrokProfileRequest {
+      expected_revision: 0,
+      profile: RpcRuntimeProfileInput {
+        profile_id: None,
+        name: "Grok fixture".into(),
+        provider: Provider::Grok,
+        mode: RpcRuntimeMode::Managed,
+        executable: Some(grok.to_string_lossy().into_owned()),
+        arguments: Vec::new(),
+        working_directory: Some(fixture.path().to_string_lossy().into_owned()),
+        endpoint: None,
+        environment: Some(BTreeMap::from([(
+          "FIXTURE_LAUNCHES".into(),
+          launches.to_string_lossy().into_owned(),
+        )])),
+        credentials: None,
+        is_default: true,
+      },
+      web_policy: GrokWebPolicy::DisableSearchAndFetch,
+    })
+    .unwrap();
+  let profile_id = &saved.profiles[0].profile_id;
+  let start = |expected_revision| RpcStartRuntimeRequest {
+    request_id: uuid::Uuid::new_v4().to_string(),
+    profile_id: profile_id.clone(),
+    expected_revision,
+  };
+  let set = |expected_revision, web_policy| RpcSetGrokWebPolicyRequest {
+    expected_revision,
+    profile_id: profile_id.clone(),
+    web_policy,
+  };
+  let refusal = manager.start(start(saved.revision)).await.unwrap_err();
+  assert!(refusal.contains("requires the verified Grok Build 1.0.96"), "{refusal}");
+  assert!(manager.inventory().runtimes.is_empty());
+
+  let inherited = store
+    .set_grok_web_policy(set(saved.revision, GrokWebPolicy::Inherit))
+    .unwrap();
+  let runtime = manager.start(start(inherited.revision)).await.unwrap();
+  assert_eq!(runtime.profile_revision, inherited.revision);
+  let restricted = store
+    .set_grok_web_policy(set(inherited.revision, GrokWebPolicy::DisableSearchAndFetch))
+    .unwrap();
+  let refusal = manager.start(start(restricted.revision)).await.unwrap_err();
+  assert!(refusal.contains("Close this runtime instance"), "{refusal}");
+  let selected = core_runtime::RuntimeSelection {
+    profile_id: profile_id.clone(),
+    expected_revision: restricted.revision,
+  };
+  assert!(
+    manager
+      .creation_models(Provider::Grok, fixture.path().to_owned(), Some(selected))
+      .await
+      .is_err()
+  );
+  assert_eq!(manager.inventory().runtimes[0].instance_id, runtime.instance_id);
+  assert_eq!(std::fs::read_to_string(launches).unwrap(), "disabled\ninherit\n");
+  manager.close(close_request(&runtime)).await.unwrap();
 }
 
 #[test]
@@ -232,6 +562,9 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
   }
   install_environment(&manager, bin.path());
   let host = Host {
+    creation_path: None,
+    creations: Weak::new(),
+    session_configuration_directory: None,
     resolver: manager.0.resolver.clone(),
     codex_human_command_reviewer: None,
     uncertain_tool_leases: Default::default(),
@@ -259,7 +592,7 @@ async fn all_shared_providers_discover_the_same_plan_for_availability_catalog_an
       manager.creation_selection(provider, &cwd, None).unwrap().is_none(),
       "legacy default receipts remain unpinned"
     );
-    manager.activation_ready(provider, &cwd).await.unwrap();
+    assert_eq!(manager.resolve_resume_plan(provider, &cwd, None).unwrap(), plan);
     assert_eq!(
       core_runtime::RuntimeHost::select_profile(&host, provider, &cwd)
         .await

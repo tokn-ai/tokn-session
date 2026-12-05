@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub mod current;
+mod session_permissions;
 mod sse;
+pub use session_permissions::{SessionCreateWithToolDenialsRequest, SessionToolDenials, SessionToolDenialsError};
 pub use sse::{SseDecoder, SseError};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -48,6 +50,8 @@ pub struct SessionCreateRequest {
 pub struct SessionInfo {
   pub id: String,
   pub location: Location,
+  #[serde(rename = "parentID", default, skip_serializing_if = "Option::is_none")]
+  pub parent_id: Option<String>,
   #[serde(default)]
   pub title: Option<String>,
   #[serde(default)]

@@ -2,6 +2,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The CLI banner for the native sendText schema and tool visibility behavior
+/// tested on the matching pinned release.
+pub const TESTED_TOOL_VISIBILITY_VERSION: &str = "0.18.0";
+
+/// ZCode's --version command returns a bare version on one line.
+pub fn supports_tool_visibility_banner(stdout: &[u8]) -> bool {
+  let banner = stdout.strip_suffix(b"\r\n").or_else(|| stdout.strip_suffix(b"\n"));
+  banner == Some(TESTED_TOOL_VISIBILITY_VERSION.as_bytes())
+}
+
 pub fn is_response(frame: &Value) -> bool {
   frame.is_object()
     && frame.get("method").is_none()
@@ -37,6 +47,83 @@ pub struct NativeSession {
 #[derive(Deserialize)]
 pub struct SessionDirectory {
   pub sessions: Vec<NativeSession>,
+}
+
+/// A host-authorized stdio server scoped to one native session.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StdioMcpServer<'a> {
+  pub name: &'a str,
+  pub scope: McpConfigurationScope,
+  pub command: &'a str,
+  pub args: &'a [String],
+  pub env: Vec<McpEnvEntry<'a>>,
+  pub isolation: McpIsolation,
+  pub protocol_version: McpProtocolVersion,
+  pub always_load: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpConfigurationScope {
+  User,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpIsolation {
+  Session,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpProtocolVersion {
+  Legacy,
+}
+
+#[derive(Serialize)]
+pub struct McpEnvEntry<'a> {
+  pub name: &'a str,
+  pub value: &'a str,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLifecycle {
+  pub session_id: String,
+  pub state: SessionLifecycleState,
+  pub generation: u64,
+  pub revision: u64,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionLifecycleState {
+  Unloaded,
+  Starting,
+  Ready,
+  Stopping,
+  Faulted,
+  #[serde(other)]
+  Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionLifecycleCompletion {
+  pub completed: bool,
+}
+
+/// The activity fields from the native read-only deletion preview. File and
+/// artifact details are intentionally omitted from this projection.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActivityPreview {
+  pub session_id: String,
+  pub session_ids: Vec<String>,
+  pub blocked_reason: Option<String>,
+  pub incomplete: bool,
+  pub completed: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -86,6 +173,14 @@ pub struct Projection {
   pub session_id: String,
   pub status: String,
   pub turn_count: u64,
+  pub target: Option<SessionGoal>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGoal {
+  pub session_id: String,
+  pub status: String,
 }
 
 impl Projection {
@@ -320,6 +415,22 @@ pub struct InputOption {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[test]
+  fn tool_visibility_requires_the_exact_verified_version_banner() {
+    assert!(supports_tool_visibility_banner(b"0.18.0\n"));
+    assert!(supports_tool_visibility_banner(b"0.18.0\r\n"));
+    for unsupported in [
+      b"0.17.1\n".as_slice(),
+      b"0.18.1\n",
+      b"0.18.0-rc.1\n",
+      b"0.18.0\nextra",
+      b"ZCode 0.18.0\n",
+      b"0.18.0",
+    ] {
+      assert!(!supports_tool_visibility_banner(unsupported));
+    }
+  }
 
   #[test]
   fn rpc_response_envelopes_must_be_unambiguous_and_errors_must_be_well_formed() {

@@ -2,7 +2,7 @@
 use super::*;
 use crate::runtime_plan::{RuntimePlan, VerifiedSessionDescriptor};
 
-fn public_command_error(error: InteractionError) -> InteractionError {
+pub(super) fn public_command_error(error: InteractionError) -> InteractionError {
   InteractionError::new(
     error.kind,
     match error.kind {
@@ -164,6 +164,20 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     selection: Option<RuntimeSelection>,
   ) -> Result<SessionBinding, String> {
     self.ensure_open()?;
+    let owner_key = format!("{provider:?}:{native_id}");
+    let gate = self.gate(&format!("session:{owner_key}"));
+    let _guard = gate.lock().await;
+    self.ensure_open()?;
+    if self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .suspended_bindings
+      .contains_key(&key)
+    {
+      return Err("Attach this suspended session to recover its runtime before sending input".into());
+    }
     if let Some(binding) = self.binding(&key) {
       if binding.target.session_id.as_deref() != Some(native_id.as_str()) {
         return Err("This session is bound to another native session".into());
@@ -182,25 +196,53 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           return Err("The session is bound to a different runtime configuration; refresh before sending".into());
         }
       }
+      self
+        .verify_guarded_input(&binding.target, Some(&binding.session_key))
+        .await
+        .map_err(|error| error.message)?;
+      self
+        .check_binding(&binding, Some(provider))
+        .map_err(|error| error.message)?;
       return Ok(binding);
     }
     let (profile_id, revision) = match selection {
       Some(selection) => (selection.profile_id, selection.expected_revision),
       None => self.0.host.select_profile(provider, &cwd).await?,
     };
+    let partition = self
+      .0
+      .host
+      .history_launch_partition(&key, provider, &native_id, &cwd)
+      .await?;
+    let runtime_id = profile_runtime_id(&profile_id, revision, partition.as_ref());
+    {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      if let Some(owner) = state.binding_owners.get(&owner_key) {
+        if owner.runtime_id != runtime_id
+          || !state.runtimes.get(&runtime_id).is_some_and(|runtime| {
+            runtime.info.instance_id == owner.instance_id
+              && runtime.info.profile_revision == revision
+              && runtime.info.provider == provider
+              && runtime.info.status == "connected"
+          })
+        {
+          return Err("This session already has another runtime owner; close its instance before reconnecting".into());
+        }
+      }
+    }
     let info = self
-      .start_inner(StartRuntimeRequest {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        profile_id: profile_id.clone(),
-        expected_revision: revision,
-      })
+      .start_inner(&profile_id, revision, partition.as_ref(), Some(provider))
       .await?;
     self
-      .bind_inner(key, profile_id, info.instance_id, native_id, provider)
+      .bind_owned_session(key, profile_id, info.instance_id, native_id, provider)
       .await
   }
 
-  fn check_binding(&self, binding: &SessionBinding, provider: Option<Provider>) -> Result<(), InteractionError> {
+  pub(super) fn check_binding(
+    &self,
+    binding: &SessionBinding,
+    provider: Option<Provider>,
+  ) -> Result<(), InteractionError> {
     self.ensure_open().map_err(InteractionError::unavailable)?;
     let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
     let current = state.bindings.get(&binding.session_key);
@@ -227,6 +269,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     command: Command,
   ) -> Result<Reply, InteractionError> {
     self.check_binding(binding, None)?;
+    if requires_native_input_guard(&command) {
+      self
+        .verify_guarded_input(&binding.target, Some(&binding.session_key))
+        .await?;
+      self.check_binding(binding, None)?;
+    }
     self
       .0
       .interactions
@@ -239,6 +287,41 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .map_err(public_command_error)
   }
 
+  pub fn subagent_cancellation_receipt(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    subagent_id: &str,
+    child_session_id: &str,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
+    self
+      .0
+      .interactions
+      .subagent_cancellation_receipt(target, request_id, subagent_id, child_session_id)
+  }
+
+  pub(super) async fn verify_guarded_input(
+    &self,
+    target: &SessionTarget,
+    session_key: Option<&str>,
+  ) -> Result<(), InteractionError> {
+    self.ensure_open().map_err(InteractionError::unavailable)?;
+    let (info, handle) = {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      state
+        .runtimes
+        .get(&target.runtime_id)
+        .filter(|record| record.info.instance_id == target.instance_id && record.info.status == "connected")
+        .map(|record| (record.info.clone(), record.handle.clone()))
+        .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "The native runtime changed before input"))?
+    };
+    self
+      .0
+      .host
+      .verify_session_input(&info, handle.as_ref(), target, session_key)
+      .await
+  }
+
   /// Cached runtime state only. A missing binding never creates or resumes work.
   pub fn binding_snapshot(&self, key: &str) -> Option<RuntimeSnapshot> {
     let binding = self.binding(key)?;
@@ -246,21 +329,72 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     self.0.interactions.snapshot(&binding.target.runtime_id)
   }
 
+  /// Restore only this published session's observations on its still-connected
+  /// runtime. Other sessions still need their own baselines after event loss.
+  pub async fn recover_binding_baseline(&self, binding: &SessionBinding) -> Result<(), InteractionError> {
+    let native_id = binding
+      .target
+      .session_id
+      .as_deref()
+      .ok_or_else(|| InteractionError::invalid("Baseline recovery requires an exact native session"))?;
+    let provider = self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .runtimes
+      .get(&binding.target.runtime_id)
+      .filter(|record| record.info.instance_id == binding.target.instance_id)
+      .map(|record| record.info.provider)
+      .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "The selected runtime instance changed"))?;
+    let gate = self.gate(&format!("session:{provider:?}:{native_id}"));
+    let _guard = gate.lock().await;
+    self.check_binding(binding, Some(provider))?;
+    let baseline = self.0.interactions.session_baseline(&binding.target)?;
+    if baseline.recovered {
+      return self.check_binding(binding, Some(provider));
+    }
+    tokio::time::timeout(
+      std::time::Duration::from_secs(25),
+      self.recover_session_baseline(&binding.target, "recover-binding", public_command_error),
+    )
+    .await
+    .map_err(|_| InteractionError::unavailable("Live session baseline recovery timed out"))??;
+    self.check_binding(binding, Some(provider))?;
+    let current = self.0.interactions.session_baseline(&binding.target)?;
+    if current.epoch != baseline.epoch || !current.recovered {
+      return Err(InteractionError::unavailable(
+        "Live session observations changed during recovery; attach again to refresh its baseline",
+      ));
+    }
+    Ok(())
+  }
+
   /// Explicitly relinquish a verified idle binding without stopping a shared
   /// provider server. Failure or uncertain state preserves the ownership lease.
+  /// Isolated sessions keep their owner until their runtime is closed.
   pub async fn release_binding(&self, key: &str) -> Result<(), String> {
     self.ensure_open()?;
-    let Some(binding) = self.binding(key) else {
-      return Ok(());
+    let binding = {
+      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      if state.suspended_bindings.contains_key(key) {
+        return Err("Recover or close the suspended runtime before releasing session ownership".into());
+      }
+      let Some(binding) = state.bindings.get(key) else {
+        return Ok(());
+      };
+      binding.clone()
     };
     let provider = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      state
+      let record = state
         .runtimes
         .get(&binding.target.runtime_id)
-        .ok_or("Runtime is unavailable")?
-        .info
-        .provider
+        .ok_or("Runtime is unavailable")?;
+      if record.partitioned {
+        return Err("Close the isolated runtime before releasing its session ownership".into());
+      }
+      record.info.provider
     };
     let native_id = binding
       .target

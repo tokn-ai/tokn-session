@@ -60,12 +60,8 @@ impl Inner {
     let Some(callback) = Callback::parse(method, params) else {
       return self.transport.send(decline_callback(id, method)?, false).await;
     };
-    if !self
-      .sessions
-      .lock()
-      .unwrap()
-      .contains(callback.view.session_id.as_deref().unwrap_or_default())
-    {
+    let session = callback.view.session_id.as_deref().unwrap_or_default();
+    if !self.sessions.lock().unwrap().contains_key(session) || self.require_confirmed_residency(session).is_err() {
       return self.transport.send(decline_callback(id, method)?, false).await;
     }
     let registration = self
@@ -111,7 +107,7 @@ impl Inner {
     }
   }
 
-  async fn reconcile_interactions(&self, session: &str) -> Result<Snapshot, InteractionError> {
+  pub(super) async fn reconcile_interactions(&self, session: &str) -> Result<Snapshot, InteractionError> {
     let cutoff = self.interactions.lock().unwrap().revision;
     let snapshot = self.snapshot(session).await?;
     if let Some(pending) = &snapshot.runtime.pending_request_ids {
@@ -119,6 +115,16 @@ impl Inner {
       self.publish_retired(retired);
     }
     Ok(snapshot)
+  }
+
+  pub(super) fn has_pending_interactions(&self, session: &str) -> bool {
+    self
+      .interactions
+      .lock()
+      .unwrap()
+      .records
+      .values()
+      .any(|record| record.callback.view.session_id.as_deref() == Some(session))
   }
 
   /// Editing must also respect waits owned by another native client which

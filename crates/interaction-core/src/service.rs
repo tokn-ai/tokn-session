@@ -12,6 +12,8 @@ use tokio::sync::{broadcast, watch};
 const MAX_RUNTIMES: usize = 64;
 const MAX_SESSIONS: usize = 1024;
 const MAX_INTERACTIONS: usize = 256;
+const MAX_SUBAGENTS: usize = 512;
+const CHILD_INTERACTION_READ_RETRIES: usize = 2;
 
 type Outcome = Result<Reply, InteractionError>;
 type InteractionKey = (Option<String>, String);
@@ -31,7 +33,11 @@ pub struct RuntimeSnapshot {
 
 struct Cache {
   generation: u64,
+  interaction_generation: u64,
+  recovery_epoch: u64,
   connected: bool,
+  terminal: bool,
+  coordinator_suspended: bool,
   recovery_required: bool,
   reattach_required: bool,
   last_sequence: Option<u64>,
@@ -46,7 +52,11 @@ impl Default for Cache {
   fn default() -> Self {
     Self {
       generation: 0,
+      interaction_generation: 0,
+      recovery_epoch: 0,
       connected: false,
+      terminal: false,
+      coordinator_suspended: false,
       recovery_required: true,
       reattach_required: false,
       last_sequence: None,
@@ -60,8 +70,22 @@ impl Default for Cache {
   }
 }
 impl Cache {
-  fn invalidate(&mut self) {
+  fn interactions_changed(&mut self) {
     self.generation = self.generation.wrapping_add(1);
+    self.interaction_generation = self.interaction_generation.wrapping_add(1);
+  }
+
+  fn query_generation(&self, child_interactions: bool) -> u64 {
+    if child_interactions {
+      self.interaction_generation
+    } else {
+      self.generation
+    }
+  }
+
+  fn invalidate(&mut self) {
+    self.interactions_changed();
+    self.recovery_epoch = self.recovery_epoch.wrapping_add(1);
     self.recovery_required = true;
     for scope in self
       .states
@@ -84,21 +108,38 @@ impl Cache {
       state.revision = None;
     }
   }
+
+  fn scope_recovered(&self, scope: &Option<String>) -> bool {
+    self.state_baselines.contains(scope)
+      && (self.pending_baselines.contains(&None) || self.pending_baselines.contains(scope))
+  }
+
+  fn mark_terminal(&mut self) -> bool {
+    let was_connected = self.connected;
+    if !self.terminal {
+      self.invalidate();
+      self.connected = false;
+      self.terminal = true;
+    }
+    was_connected
+  }
+
   fn update_recovery(&mut self) {
     if self.reattach_required {
       self.recovery_required = true;
       return;
     }
-    let recovered = |scope: &Option<String>| {
-      self.state_baselines.contains(scope)
-        && (self.pending_baselines.contains(&None) || self.pending_baselines.contains(scope))
-    };
     self.recovery_required = if self.required_scopes.is_empty() {
-      !self.state_baselines.iter().any(recovered)
+      !self.state_baselines.iter().any(|scope| self.scope_recovered(scope))
     } else {
-      !self.required_scopes.iter().all(recovered)
+      !self.required_scopes.iter().all(|scope| self.scope_recovered(scope))
     };
   }
+}
+
+pub(crate) struct SessionBaseline {
+  pub(crate) epoch: u64,
+  pub(crate) recovered: bool,
 }
 
 struct RuntimeEntry {
@@ -118,12 +159,14 @@ impl Drop for RuntimeEntry {
 struct Admission {
   receipts: ReceiptLedger<Outcome>,
   messages: HashSet<String>,
+  native_queues: HashSet<String>,
 }
 struct Inner {
   stopping: AtomicBool,
   runtimes: Mutex<HashMap<String, Arc<RuntimeEntry>>>,
   admission: Mutex<Admission>,
   events: broadcast::Sender<RuntimeEvent>,
+  app_tool_invalidations: watch::Sender<()>,
   shutdown: Mutex<Option<ShutdownCompletion>>,
 }
 
@@ -140,8 +183,10 @@ impl Default for InteractionService {
       admission: Mutex::new(Admission {
         receipts: ReceiptLedger::new(1024),
         messages: HashSet::new(),
+        native_queues: HashSet::new(),
       }),
       events: broadcast::channel(256).0,
+      app_tool_invalidations: watch::channel(()).0,
       shutdown: Mutex::new(None),
     }))
   }
@@ -180,6 +225,8 @@ impl InteractionService {
     }
     let weak_entry = Arc::downgrade(&entry);
     let output = self.0.events.clone();
+    let app_tool_invalidations = self.0.app_tool_invalidations.clone();
+    let managed_codex = is_managed_codex(&descriptor);
     let pump = handle.spawn(async move {
       loop {
         match events.recv().await {
@@ -187,7 +234,11 @@ impl InteractionService {
             let Some(entry) = weak_entry.upgrade() else {
               break;
             };
-            if apply_event(&entry, &event) {
+            let effect = apply_event(&entry, &event);
+            if managed_codex && effect.interrupted {
+              app_tool_invalidations.send_replace(());
+            }
+            if effect.forward {
               let _ = output.send(event);
             }
           }
@@ -200,12 +251,19 @@ impl InteractionService {
               .lock()
               .unwrap_or_else(|error| error.into_inner())
               .invalidate();
+            if managed_codex {
+              app_tool_invalidations.send_replace(());
+            }
           }
           Err(broadcast::error::RecvError::Closed) => {
             if let Some(entry) = weak_entry.upgrade() {
-              let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-              cache.invalidate();
-              cache.connected = false;
+              let was_connected = {
+                let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+                cache.mark_terminal()
+              };
+              if managed_codex && was_connected {
+                app_tool_invalidations.send_replace(());
+              }
             }
             break;
           }
@@ -218,6 +276,11 @@ impl InteractionService {
 
   pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.0.events.subscribe()
+  }
+
+  /// Coalesced resets for lost managed Codex app-tool hints. These have no adapter sequence number.
+  pub(crate) fn subscribe_app_tool_invalidations(&self) -> watch::Receiver<()> {
+    self.0.app_tool_invalidations.subscribe()
   }
 
   pub fn snapshots(&self) -> Vec<RuntimeSnapshot> {
@@ -242,6 +305,81 @@ impl InteractionService {
       .unwrap_or_else(|error| error.into_inner())
       .get(runtime_id)
       .map(snapshot)
+  }
+
+  pub(crate) fn session_baseline(&self, target: &SessionTarget) -> Result<SessionBaseline, InteractionError> {
+    self.with_session_cache(target, |cache| {
+      Ok(SessionBaseline {
+        epoch: cache.recovery_epoch,
+        recovered: cache.scope_recovered(&target.session_id),
+      })
+    })
+  }
+
+  fn with_session_cache<T>(
+    &self,
+    target: &SessionTarget,
+    access: impl FnOnce(&mut Cache) -> Result<T, InteractionError>,
+  ) -> Result<T, InteractionError> {
+    if target.session_id.is_none() {
+      return Err(InteractionError::invalid(
+        "Baseline recovery requires an exact native session",
+      ));
+    }
+    let runtimes = self.0.runtimes.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = runtimes.get(&target.runtime_id).ok_or_else(stale)?;
+    if entry.descriptor.instance_id != target.instance_id || entry.closing.load(Ordering::Acquire) {
+      return Err(stale());
+    }
+    let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+    if !cache.connected || cache.reattach_required {
+      return Err(InteractionError::unavailable(
+        "The selected runtime needs reattachment before recovering the session",
+      ));
+    }
+    access(&mut cache)
+  }
+
+  /// Fence this exact instance even if the interaction event receiver kept up.
+  pub(crate) fn invalidate_coordinator_runtime(&self, runtime_id: &str, instance_id: &str, terminal: bool) {
+    let runtimes = self.0.runtimes.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(entry) = runtimes
+      .get(runtime_id)
+      .filter(|entry| entry.descriptor.instance_id == instance_id)
+    else {
+      return;
+    };
+    {
+      let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+      if terminal {
+        cache.mark_terminal();
+      } else if !cache.terminal {
+        cache.invalidate();
+        cache.coordinator_suspended = true;
+      }
+    }
+    if is_managed_codex(&entry.descriptor) {
+      self.0.app_tool_invalidations.send_replace(());
+    }
+  }
+
+  pub(crate) fn finish_coordinator_recovery(
+    &self,
+    target: &SessionTarget,
+    expected_epoch: u64,
+    all_bindings_restored: bool,
+  ) -> Result<(), InteractionError> {
+    self.with_session_cache(target, |cache| {
+      if cache.recovery_epoch != expected_epoch || !cache.scope_recovered(&target.session_id) {
+        return Err(InteractionError::unavailable(
+          "Live session observations changed during recovery",
+        ));
+      }
+      if all_bindings_restored {
+        cache.coordinator_suspended = false;
+      }
+      Ok(())
+    })
   }
 
   /// Reserve the runtime ID until its owned child has stopped or its endpoint is detached.
@@ -282,12 +420,105 @@ impl InteractionService {
     .unwrap_or_else(|_| Err(InteractionError::uncertain("Runtime detach was interrupted")))
   }
 
+  /// Read a previously admitted MCP replacement without contacting the runtime
+  /// or reserving a request ID. No provider details leave the receipt ledger.
+  pub fn mcp_replacement_receipt(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    servers: &[McpServer],
+  ) -> Result<McpReplacementReceiptStatus, InteractionError> {
+    validate_mcp_servers(servers)?;
+    self.mutation_receipt_status(
+      target,
+      request_id,
+      &Command::ReplaceMcpServers {
+        servers: servers.to_vec(),
+      },
+    )
+  }
+
+  /// Inspect the cancellation from this daemon even after the adapter is gone.
+  pub fn subagent_cancellation_receipt(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    subagent_id: &str,
+    child_session_id: &str,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
+    validate_subagent_cancellation(target, subagent_id, child_session_id)?;
+    self.mutation_receipt_status(
+      target,
+      request_id,
+      &Command::CancelSubagent {
+        subagent_id: subagent_id.into(),
+        child_session_id: child_session_id.into(),
+      },
+    )
+  }
+
+  fn mutation_receipt_status(
+    &self,
+    target: &SessionTarget,
+    request_id: &str,
+    command: &Command,
+  ) -> Result<MutationReceiptStatus, InteractionError> {
+    validate_id(request_id)?;
+    validate_id(&target.runtime_id)?;
+    validate_id(&target.instance_id)?;
+    let native_id = target
+      .session_id
+      .as_deref()
+      .ok_or_else(|| InteractionError::invalid("Native mutation receipts require an explicit session ID"))?;
+    validate_id(native_id)?;
+    let (scope, fingerprint) = mutation_receipt_identity(target, command)?;
+    let outcome = self
+      .0
+      .admission
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .receipts
+      .lookup(request_id, &scope, &fingerprint)
+      .map_err(receipt_error)?;
+    Ok(match outcome {
+      None => MutationReceiptStatus::Unknown,
+      Some(Ok(Reply::Pending)) => MutationReceiptStatus::Pending,
+      Some(Ok(Reply::Acknowledged)) => MutationReceiptStatus::Acknowledged,
+      Some(Err(error)) if error.kind == ErrorKind::Uncertain => MutationReceiptStatus::Uncertain,
+      Some(Err(_)) => MutationReceiptStatus::Failed,
+      Some(Ok(_)) => MutationReceiptStatus::Uncertain,
+    })
+  }
+
   pub async fn execute(&self, request: InteractionRequest) -> Outcome {
     validate_id(&request.request_id)?;
     validate_id(&request.target.runtime_id)?;
     validate_id(&request.target.instance_id)?;
     if let Some(id) = &request.target.session_id {
       validate_id(id)?;
+    }
+    if let Command::ReplaceMcpServers { servers } = &request.command {
+      validate_mcp_servers(servers)?;
+    }
+    if let Command::CancelSubagent {
+      subagent_id,
+      child_session_id,
+    } = &request.command
+    {
+      validate_subagent_cancellation(&request.target, subagent_id, child_session_id)?;
+    }
+    if let Command::RespondChild { child_session_id, .. } = &request.command {
+      validate_id(child_session_id)?;
+      if request.target.session_id.as_ref() == Some(child_session_id) {
+        return Err(InteractionError::invalid(
+          "A child request must name a different session from its parent",
+        ));
+      }
+    }
+    if matches!(request.command, Command::PendingChildInteractions) && request.target.session_id.is_none() {
+      return Err(InteractionError::invalid(
+        "Child interaction discovery requires an explicit native parent",
+      ));
     }
     let entry = self
       .0
@@ -300,12 +531,8 @@ impl InteractionService {
     if entry.descriptor.instance_id != request.target.instance_id {
       return Err(stale());
     }
-    if request.command.is_mutation() {
-      let scope =
-        serde_json::to_string(&request.target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
-      let fingerprint: [u8; 32] =
-        Sha256::digest(serde_json::to_vec(&request.command).map_err(|_| InteractionError::invalid("Invalid command"))?)
-          .into();
+    let mutation_identity = if request.command.is_mutation() {
+      let (scope, fingerprint) = mutation_receipt_identity(&request.target, &request.command)?;
       if let Some(response) = self
         .0
         .admission
@@ -317,7 +544,10 @@ impl InteractionService {
       {
         return response;
       }
-    }
+      Some((scope, fingerprint))
+    } else {
+      None
+    };
     if self.0.stopping.load(Ordering::Acquire) || entry.closing.load(Ordering::Acquire) {
       return Err(InteractionError::unavailable("Runtime is closing"));
     }
@@ -332,9 +562,17 @@ impl InteractionService {
         .unwrap_or_else(|| format!("{operation:?} is unavailable on this runtime"));
       return Err(InteractionError::unsupported(reason));
     }
-    if let Command::Message { input, .. } = &request.command {
+    if let Command::Message { input, delivery } = &request.command {
       if input.text.trim().is_empty() && input.images.is_empty() {
         return Err(InteractionError::invalid("Message cannot be empty"));
+      }
+      input.hidden_tools.validate_delivery(Some(*delivery))?;
+      if !input.hidden_tools.is_empty()
+        && (descriptor.provider != Provider::ZCode || !descriptor.capabilities.per_input_tool_visibility)
+      {
+        return Err(InteractionError::unsupported(
+          "This runtime does not support per-input tool visibility",
+        ));
       }
       if input.model.is_some()
         && !descriptor.capabilities.atomic_model_on_send
@@ -352,33 +590,28 @@ impl InteractionService {
     {
       validate_edit_last_message(text, expected_message_id)?;
     }
-    if !request.command.is_mutation() {
-      let generation = entry.cache.lock().unwrap_or_else(|error| error.into_inner()).generation;
-      let reply = entry.adapter.execute(request.clone()).await?;
-      validate_reply(&request, &reply)?;
-      let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-      if matches!(reply, Reply::State(_) | Reply::Interactions(_)) && cache.generation != generation {
-        return Err(InteractionError::unavailable(
-          "Live state advanced during the query; refresh its baseline",
-        ));
-      }
-      apply_reply(&mut cache, &request, &reply);
-      return Ok(reply);
-    }
+    let Some((scope, fingerprint)) = mutation_identity else {
+      return query_runtime(&entry, &request).await;
+    };
     if request.target.session_id.is_none() {
       return Err(InteractionError::invalid(
         "Mutations require an explicit native session ID",
       ));
     }
-    let scope =
-      serde_json::to_string(&request.target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
-    let fingerprint: [u8; 32] =
-      Sha256::digest(serde_json::to_vec(&request.command).map_err(|_| InteractionError::invalid("Invalid command"))?)
-        .into();
     let message = matches!(
       request.command,
       Command::Message { .. } | Command::EditLastMessage { .. }
     );
+    // Queue support alone does not establish concurrent native admission.
+    let native_queue = descriptor.provider == Provider::Grok
+      && matches!(
+        request.command,
+        Command::Message {
+          delivery: DeliveryMode::Queue,
+          ..
+        }
+      );
+    let response = response_route(&request);
     {
       let mut admission = self.0.admission.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(response) = admission
@@ -388,33 +621,36 @@ impl InteractionService {
       {
         return response;
       }
-      if entry
-        .cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .reattach_required
       {
-        return Err(InteractionError::unavailable(
-          "Runtime recovery exceeded its session bound; detach and attach again before writing",
-        ));
+        let cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.terminal || cache.coordinator_suspended {
+          return Err(InteractionError::unavailable(
+            "Runtime event delivery needs recovery before writing",
+          ));
+        }
+        if cache.reattach_required {
+          return Err(InteractionError::unavailable(
+            "Runtime recovery exceeded its session bound; detach and attach again before writing",
+          ));
+        }
       }
-      if message && admission.messages.contains(&scope) {
+      if message && (admission.native_queues.contains(&scope) || (!native_queue && admission.messages.contains(&scope)))
+      {
         return Err(InteractionError::new(
           ErrorKind::Conflict,
           "A message or edit is already awaiting native admission",
         ));
       }
-      if let Command::Respond { interaction_id, .. } = &request.command {
-        validate_id(interaction_id)?;
+      if let Some((key, _)) = &response {
+        validate_id(&key.1)?;
         let cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let key = (request.target.session_id.clone(), interaction_id.clone());
-        if !cache.pending.contains_key(&key) {
+        if !cache.pending.contains_key(key) {
           return Err(InteractionError::new(
             ErrorKind::StaleTarget,
             "This interaction is no longer known to be pending; refresh live requests",
           ));
         }
-        if cache.claims.contains_key(&key) {
+        if cache.claims.contains_key(key) {
           return Err(InteractionError::new(
             ErrorKind::Conflict,
             "This interaction already has an answer submission",
@@ -430,13 +666,8 @@ impl InteractionService {
           Ok(Reply::Pending),
         )
         .map_err(receipt_error)?;
-      if let Command::Respond {
-        interaction_id,
-        response,
-      } = &request.command
-      {
+      if let Some((key, response)) = response {
         let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let key = (request.target.session_id.clone(), interaction_id.clone());
         let validation = cache
           .pending
           .get(&key)
@@ -448,7 +679,9 @@ impl InteractionService {
         }
         cache.claims.insert(key, request.request_id.clone());
       }
-      if message {
+      if native_queue {
+        admission.native_queues.insert(scope.clone());
+      } else if message {
         admission.messages.insert(scope.clone());
       }
     }
@@ -475,19 +708,21 @@ impl InteractionService {
           reply,
         ),
         Err(error) if error.kind != ErrorKind::Uncertain => {
-          if let Command::Respond { interaction_id, .. } = &request.command {
+          if let Some((key, _)) = response_route(&request) {
             entry
               .cache
               .lock()
               .unwrap_or_else(|error| error.into_inner())
               .claims
-              .remove(&(request.target.session_id.clone(), interaction_id.clone()));
+              .remove(&key);
           }
         }
         _ => {}
       }
       let mut admission = service.0.admission.lock().unwrap_or_else(|error| error.into_inner());
-      if message {
+      if native_queue {
+        admission.native_queues.remove(&scope);
+      } else if message {
         admission.messages.remove(&scope);
       }
       if result.as_ref().is_err_and(|error| error.kind == ErrorKind::Uncertain) {
@@ -575,9 +810,72 @@ fn current_descriptor(entry: &RuntimeEntry) -> Result<RuntimeDescriptor, Interac
   Ok(descriptor)
 }
 
+async fn query_runtime(entry: &RuntimeEntry, request: &InteractionRequest) -> Outcome {
+  let child_interactions = matches!(request.command, Command::PendingChildInteractions);
+  let mut retries = if child_interactions {
+    CHILD_INTERACTION_READ_RETRIES
+  } else {
+    0
+  };
+  loop {
+    if entry.closing.load(Ordering::Acquire) {
+      return Err(InteractionError::unavailable("Runtime is closing"));
+    }
+    let generation = entry
+      .cache
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .query_generation(child_interactions);
+    let reply = entry.adapter.execute(request.clone()).await?;
+    validate_reply(request, &reply)?;
+    let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+    if baseline_reply(&reply) && cache.query_generation(child_interactions) != generation {
+      // Re-read on the same adapter. A racing callback must not be replaced
+      // by an older observation, and this read cannot start or answer one.
+      if retries > 0 {
+        retries -= 1;
+        continue;
+      }
+      return Err(InteractionError::unavailable(
+        "Live state advanced during the query; refresh its baseline",
+      ));
+    }
+    if let Reply::ChildInteractions(items) = &reply {
+      if cache.reattach_required {
+        return Err(InteractionError::unavailable(
+          "The runtime needs reattachment before inspecting child requests",
+        ));
+      }
+      let new_entries = items
+        .iter()
+        .filter(|item| !cache.pending.contains_key(&pending_key(item)))
+        .count();
+      if new_entries > MAX_INTERACTIONS.saturating_sub(cache.pending.len()) {
+        return Err(InteractionError::unavailable(
+          "The runtime cannot retain more child interaction requests",
+        ));
+      }
+    }
+    apply_reply(&mut cache, request, &reply);
+    return Ok(reply);
+  }
+}
+
 fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), InteractionError> {
   let matches = match (&request.command, reply) {
-    (Command::Metadata, Reply::Metadata(_)) | (Command::Models, Reply::Models(_)) => true,
+    (Command::Metadata, Reply::Metadata(_))
+    | (Command::Models, Reply::Models(_))
+    | (Command::ListMcpServers, Reply::McpServers(_)) => true,
+    (Command::ListSubagents, Reply::Subagents(children)) => {
+      let mut ids = HashSet::new();
+      children.len() <= MAX_SUBAGENTS
+        && children.iter().all(|child| {
+          validate_id(&child.id).is_ok()
+            && validate_id(&child.session_id).is_ok()
+            && request.target.session_id.as_deref() != Some(child.session_id.as_str())
+            && ids.insert(child.id.as_str())
+        })
+    }
     (Command::State, Reply::State(state)) => {
       request.target.session_id.is_none() || state.session_id == request.target.session_id
     }
@@ -585,8 +883,28 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
       validate_id(&item.interaction_id).is_ok()
         && (request.target.session_id.is_none() || item.session_id == request.target.session_id)
     }),
+    (Command::PendingChildInteractions, Reply::ChildInteractions(items)) => {
+      let mut keys = HashSet::new();
+      items.len() <= MAX_INTERACTIONS
+        && items.iter().all(|item| {
+          item.session_id.as_deref().is_some_and(|child| {
+            Some(child) != request.target.session_id.as_deref()
+              && validate_id(child).is_ok()
+              && validate_id(&item.interaction_id).is_ok()
+              && keys.insert((child, item.interaction_id.as_str()))
+          })
+        })
+    }
     (Command::Message { .. }, Reply::Admission(_))
-    | (Command::EditLastMessage { .. } | Command::Respond { .. } | Command::CancelTurn, Reply::Acknowledged) => true,
+    | (
+      Command::EditLastMessage { .. }
+      | Command::Respond { .. }
+      | Command::RespondChild { .. }
+      | Command::ReplaceMcpServers { .. }
+      | Command::CancelSubagent { .. }
+      | Command::CancelTurn,
+      Reply::Acknowledged,
+    ) => true,
     _ => false,
   };
   if matches {
@@ -615,35 +933,66 @@ fn snapshot(entry: &Arc<RuntimeEntry>) -> RuntimeSnapshot {
   }
 }
 
-fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> bool {
+fn is_managed_codex(descriptor: &RuntimeDescriptor) -> bool {
+  descriptor.provider == Provider::Codex && descriptor.ownership == Ownership::Managed
+}
+
+#[derive(Default)]
+struct EventEffect {
+  forward: bool,
+  interrupted: bool,
+}
+
+fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> EventEffect {
   if event.runtime_id != entry.descriptor.runtime_id || event.instance_id != entry.descriptor.instance_id {
-    return false;
+    return EventEffect::default();
   }
   match &event.kind {
-    RuntimeEventKind::State(state) if state.session_id != event.session_id => return false,
+    RuntimeEventKind::State(state) if state.session_id != event.session_id => return EventEffect::default(),
     RuntimeEventKind::InteractionRequested(item)
       if item.session_id != event.session_id || validate_id(&item.interaction_id).is_err() =>
     {
-      return false;
+      return EventEffect::default();
+    }
+    RuntimeEventKind::AppToolCallsChanged
+      if !is_managed_codex(&entry.descriptor)
+        || !event.session_id.as_deref().is_some_and(|id| validate_id(id).is_ok()) =>
+    {
+      return EventEffect::default();
     }
     _ => {}
   }
   let mut cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
-  if cache.last_sequence.is_some_and(|last| event.sequence <= last) {
-    return false;
+  if cache.terminal && !matches!(event.kind, RuntimeEventKind::Disconnected { .. }) {
+    return EventEffect::default();
   }
-  if cache
+  if cache.last_sequence.is_some_and(|last| event.sequence <= last) {
+    return EventEffect::default();
+  }
+  let gap = cache
     .last_sequence
-    .is_some_and(|last| event.sequence > last.saturating_add(1))
-  {
+    .is_some_and(|last| event.sequence > last.saturating_add(1));
+  if gap {
     cache.invalidate();
   }
-  if !matches!(event.kind, RuntimeEventKind::Native(_)) {
+  let interrupted = gap || matches!(event.kind, RuntimeEventKind::Disconnected { .. });
+  if matches!(
+    event.kind,
+    RuntimeEventKind::InteractionRequested(_) | RuntimeEventKind::InteractionResolved { .. }
+  ) {
+    cache.interactions_changed();
+  } else if !matches!(
+    event.kind,
+    RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged
+  ) {
     cache.generation = cache.generation.wrapping_add(1);
   }
   cache.last_sequence = Some(event.sequence);
-  if cache.reattach_required {
-    return false;
+  if cache.reattach_required && !matches!(event.kind, RuntimeEventKind::Disconnected { .. }) {
+    return EventEffect {
+      forward: false,
+      interrupted,
+    };
   }
   match &event.kind {
     RuntimeEventKind::State(state) => {
@@ -667,28 +1016,49 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> bool {
       cache.claims.remove(&key);
     }
     RuntimeEventKind::Disconnected { .. } => {
-      cache.invalidate();
-      cache.connected = false;
+      cache.mark_terminal();
     }
-    RuntimeEventKind::Native(_) => {}
+    RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged => {}
   }
-  true
+  EventEffect {
+    forward: true,
+    interrupted,
+  }
+}
+
+fn pending_key(item: &PendingInteraction) -> InteractionKey {
+  (item.session_id.clone(), item.interaction_id.clone())
+}
+
+fn response_route(request: &InteractionRequest) -> Option<(InteractionKey, &InteractionResponse)> {
+  match &request.command {
+    Command::Respond {
+      interaction_id,
+      response,
+    } => Some(((request.target.session_id.clone(), interaction_id.clone()), response)),
+    Command::RespondChild {
+      child_session_id,
+      interaction_id,
+      response,
+    } => Some(((Some(child_session_id.clone()), interaction_id.clone()), response)),
+    _ => None,
+  }
+}
+
+fn baseline_reply(reply: &Reply) -> bool {
+  matches!(
+    reply,
+    Reply::State(_) | Reply::Interactions(_) | Reply::ChildInteractions(_)
+  )
 }
 
 fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
-  if cache.reattach_required {
+  if cache.reattach_required || cache.terminal {
     return;
-  }
-  if matches!(reply, Reply::State(_) | Reply::Interactions(_))
-    || matches!(
-      (&request.command, reply),
-      (Command::Respond { .. }, Reply::Acknowledged)
-    )
-  {
-    cache.generation = cache.generation.wrapping_add(1);
   }
   match reply {
     Reply::State(state) => {
+      cache.generation = cache.generation.wrapping_add(1);
       if cache.states.len() < MAX_SESSIONS || cache.states.contains_key(&state.session_id) {
         cache.states.insert(state.session_id.clone(), state.clone());
         cache.state_baselines.insert(state.session_id.clone());
@@ -697,15 +1067,13 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
       cache.connected = true;
     }
     Reply::Interactions(interactions) => {
+      cache.interactions_changed();
       let in_scope =
         |session: &Option<String>| request.target.session_id.is_none() || session == &request.target.session_id;
       cache.pending.retain(|(session, _), _| !in_scope(session));
       let available = MAX_INTERACTIONS.saturating_sub(cache.pending.len());
       for interaction in interactions.iter().take(available) {
-        cache.pending.insert(
-          (interaction.session_id.clone(), interaction.interaction_id.clone()),
-          interaction.clone(),
-        );
+        cache.pending.insert(pending_key(interaction), interaction.clone());
       }
       let pending_keys = cache.pending.keys().cloned().collect::<HashSet<_>>();
       cache
@@ -720,9 +1088,19 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
       }
       cache.connected = true;
     }
-    Reply::Acknowledged if matches!(request.command, Command::Respond { .. }) => {
-      if let Command::Respond { interaction_id, .. } = &request.command {
-        let key = (request.target.session_id.clone(), interaction_id.clone());
+    Reply::ChildInteractions(items) => {
+      // This is an observation across several children, not an authoritative
+      // baseline for the parent or for other sessions on this runtime.
+      if !items.is_empty() {
+        cache.interactions_changed();
+        cache
+          .pending
+          .extend(items.iter().map(|item| (pending_key(item), item.clone())));
+      }
+    }
+    Reply::Acknowledged => {
+      if let Some((key, _)) = response_route(request) {
+        cache.interactions_changed();
         cache.pending.remove(&key);
         cache.claims.remove(&key);
       }
@@ -805,8 +1183,35 @@ fn validate_id(id: &str) -> Result<(), InteractionError> {
   }
   Ok(())
 }
+
+fn validate_subagent_cancellation(
+  target: &SessionTarget,
+  subagent_id: &str,
+  child_session_id: &str,
+) -> Result<(), InteractionError> {
+  validate_id(subagent_id)?;
+  validate_id(child_session_id)?;
+  if target
+    .session_id
+    .as_deref()
+    .is_none_or(|parent| parent == child_session_id)
+  {
+    return Err(InteractionError::invalid(
+      "Cancellation requires an explicit parent and a distinct child session",
+    ));
+  }
+  Ok(())
+}
 fn stale() -> InteractionError {
   InteractionError::new(ErrorKind::StaleTarget, "Runtime instance changed; refresh its binding")
+}
+fn mutation_receipt_identity(
+  target: &SessionTarget,
+  command: &Command,
+) -> Result<(String, [u8; 32]), InteractionError> {
+  let scope = serde_json::to_string(target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
+  let encoded = serde_json::to_vec(command).map_err(|_| InteractionError::invalid("Invalid command"))?;
+  Ok((scope, Sha256::digest(encoded).into()))
 }
 fn receipt_error(error: ReceiptError) -> InteractionError {
   match error {

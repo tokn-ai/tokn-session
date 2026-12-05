@@ -360,6 +360,15 @@ impl InteractionAdapter for QoderAdapter {
         Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
           "Qoder adapter does not support editing the last user message",
         )),
+        Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose MCP configuration for a single session",
+        )),
+        Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose native child interactions",
+        )),
+        Command::ListSubagents | Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose live subagent management",
+        )),
         Command::CancelTurn => self.inner.cancel(required_session(id)?).await,
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),

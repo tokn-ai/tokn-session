@@ -108,6 +108,54 @@ mod tests {
       StatusCode::FORBIDDEN
     );
     for command in [
+      "sdk_info",
+      "set_opencode_runtime_extensions",
+      "compare_opencode_runtime_extensions",
+      "list_opencode_runtime_mcp_servers",
+      "save_grok_runtime_profile",
+      "set_grok_web_policy",
+      "save_codex_runtime_profile",
+      "set_codex_web_search_policy",
+      "set_codex_view_image_policy",
+      "set_codex_mcp_servers",
+      "compare_codex_mcp_servers",
+      "set_codex_subagents",
+      "compare_codex_subagents",
+      "grok_project_subagent_configuration",
+      "set_grok_project_subagent_configuration",
+      "compare_grok_project_subagent_configuration",
+      "begin_sdk_session_input",
+      "get_session_input_receipt",
+      "lookup_session_input_receipt",
+      "get_prepared_session_receipt",
+      "get_prepared_session_with_extensions_receipt",
+      "get_managed_session_receipt",
+      "list_sdk_session_interactions",
+      "list_sdk_child_interactions",
+      "list_session_app_tool_calls",
+      "respond_session_app_tool_call",
+      "get_session_app_tool_receipt",
+      "respond_sdk_session_interaction",
+      "attach_session",
+      "create_session_with_mcp",
+      "create_session_with_extensions",
+      "list_session_mcp_servers",
+      "get_codex_mcp_server_status",
+      "session_mcp_capabilities",
+      "session_mcp_configuration",
+      "set_session_mcp_configuration",
+      "compare_session_mcp_configuration",
+      "prepare_session_mcp_apply",
+      "apply_session_mcp_configuration",
+      "get_session_mcp_apply_receipt",
+      "replace_session_mcp_servers",
+      "get_session_mcp_replacement_receipt",
+      "get_session_grok_subagents",
+      "set_session_grok_subagents",
+      "compare_session_grok_subagents",
+      "list_session_subagents",
+      "cancel_session_subagent",
+      "get_subagent_cancellation_receipt",
       "get_hosted_endpoint",
       "get_tool_inventory",
       "stop_daemon",
@@ -123,12 +171,72 @@ mod tests {
       ask("unknown", "Bearer test-token", false).await.unwrap().status(),
       StatusCode::NOT_FOUND
     );
+    let info = ask("sdk_info", "Bearer test-token", false).await.unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    let body: crate::daemon::SdkInfo =
+      serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
+    for command in [
+      "list_session_app_tool_calls",
+      "respond_session_app_tool_call",
+      "get_session_app_tool_receipt",
+    ] {
+      assert_eq!(
+        ask(command, "Bearer test-token", false).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+      );
+    }
+    assert_eq!(
+      ask("compare_opencode_runtime_extensions", "Bearer test-token", false)
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::BAD_REQUEST,
+    );
+    let request = Request::post("/api/v1/list_opencode_runtime_mcp_servers")
+      .header(header::CONTENT_TYPE, "application/json")
+      .header(header::AUTHORIZATION, "Bearer test-token")
+      .body(Body::from(
+        r#"{"request":{"runtime_id":"missing-runtime","expected_instance_id":"missing-instance"}}"#,
+      ))
+      .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(response["Err"]["kind"], "stale_target");
+    let attach = Request::post("/api/v1/attach_session")
+      .header(header::CONTENT_TYPE, "application/json")
+      .header(header::AUTHORIZATION, "Bearer test-token")
+      .body(Body::from(r#"{"request":{"session_key":"invalid"}} "#))
+      .unwrap();
+    let attachment = app.clone().oneshot(attach).await.unwrap();
+    assert_eq!(attachment.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&attachment.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["Err"]["kind"], "invalid_request");
     let response = ask("list_rpc_runtimes", "Bearer test-token", false).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
       body,
       serde_json::to_value(service.list_rpc_runtimes().await.unwrap()).unwrap()
+    );
+    let unsupported_launch = Request::post("/api/v1/create_project_session")
+      .header(header::CONTENT_TYPE, "application/json")
+      .header(header::AUTHORIZATION, "Bearer test-token")
+      .body(Body::from(
+        serde_json::json!({"request": {
+          "request_id": "759b28b2-9f61-4bd2-9b40-99cbf365706d",
+          "project_id": "fixture",
+          "provider": "grok",
+          "prompt": "Test admission",
+          "initial_mcp_servers": [],
+        }})
+        .to_string(),
+      ))
+      .unwrap();
+    assert_eq!(
+      app.clone().oneshot(unsupported_launch).await.unwrap().status(),
+      StatusCode::BAD_REQUEST
     );
     let hosted = crate::router(
       service.clone(),
@@ -138,6 +246,54 @@ mod tests {
       shutdown.clone(),
     );
     for command in [
+      "sdk_info",
+      "set_opencode_runtime_extensions",
+      "compare_opencode_runtime_extensions",
+      "list_opencode_runtime_mcp_servers",
+      "save_grok_runtime_profile",
+      "set_grok_web_policy",
+      "save_codex_runtime_profile",
+      "set_codex_web_search_policy",
+      "set_codex_view_image_policy",
+      "set_codex_mcp_servers",
+      "compare_codex_mcp_servers",
+      "set_codex_subagents",
+      "compare_codex_subagents",
+      "grok_project_subagent_configuration",
+      "set_grok_project_subagent_configuration",
+      "compare_grok_project_subagent_configuration",
+      "begin_sdk_session_input",
+      "get_session_input_receipt",
+      "lookup_session_input_receipt",
+      "get_prepared_session_receipt",
+      "get_prepared_session_with_extensions_receipt",
+      "get_managed_session_receipt",
+      "list_sdk_session_interactions",
+      "list_sdk_child_interactions",
+      "list_session_app_tool_calls",
+      "respond_session_app_tool_call",
+      "get_session_app_tool_receipt",
+      "respond_sdk_session_interaction",
+      "attach_session",
+      "create_session_with_mcp",
+      "create_session_with_extensions",
+      "list_session_mcp_servers",
+      "get_codex_mcp_server_status",
+      "session_mcp_capabilities",
+      "session_mcp_configuration",
+      "set_session_mcp_configuration",
+      "compare_session_mcp_configuration",
+      "prepare_session_mcp_apply",
+      "apply_session_mcp_configuration",
+      "get_session_mcp_apply_receipt",
+      "replace_session_mcp_servers",
+      "get_session_mcp_replacement_receipt",
+      "get_session_grok_subagents",
+      "set_session_grok_subagents",
+      "compare_session_grok_subagents",
+      "list_session_subagents",
+      "cancel_session_subagent",
+      "get_subagent_cancellation_receipt",
       "get_hosted_endpoint",
       "get_tool_inventory",
       "register_project",
