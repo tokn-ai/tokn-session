@@ -339,6 +339,23 @@ restart. Check `runtime_profiles()` and the profile's `codex_web_search_policy`
 after an interrupted save. Tokn keeps the override in its own profile store and
 passes it through the private app-server connection.
 
+### Codex image-viewing tool
+
+Call `client.set_codex_view_image_policy(revision, profile_id, policy)`
+on a managed profile with Codex app-server 0.163.0-alpha.11 or later.
+`codex::CodexViewImagePolicy::Disabled`
+removes the stock `view_image` tool from the model's catalog when the
+thread starts or cold-resumes. The daemon checks the effective feature on the
+loaded thread before admitting SDK input. A conflicting required setting
+prevents dispatch.
+
+Use `set_codex_mcp_servers` on the same profile to register your own
+image tool under its assigned MCP name. The stock-tool policy composes with
+existing web search, MCP server, and child role settings. `Inherit`
+uses Codex's native configuration on the next activation. Running instances
+keep their launch profile. After an interrupted save, check the revision and
+`codex_view_image_policy` through `runtime_profiles()`.
+
 ### Managed Codex MCP servers
 
 Call `client.set_codex_mcp_servers(revision, profile_id, servers)` to save the

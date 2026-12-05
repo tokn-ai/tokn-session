@@ -74,6 +74,18 @@ impl ViewerService {
     self.sessions.runtimes.changed();
     Ok(snapshot)
   }
+  pub async fn set_codex_view_image_policy(
+    &self,
+    request: RpcSetCodexViewImagePolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_view_image_policy(request))
+      .await
+      .map_err(|_| "Could not save the Codex view_image policy")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
   pub async fn set_codex_mcp_servers(
     &self,
     request: RpcSetCodexMcpServersRequest,

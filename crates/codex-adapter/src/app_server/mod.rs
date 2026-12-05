@@ -8,6 +8,7 @@ mod roster;
 mod state;
 mod subagents;
 mod transport;
+mod view_image;
 
 pub use human::{HumanCommandApproval, HumanCommandCancellation, HumanCommandDecision, HumanCommandReviewer};
 
@@ -106,6 +107,7 @@ pub struct ThreadOptions {
 #[derive(Clone, Copy, Default)]
 pub struct ManagedThreadConfig<'a> {
   pub web_search_policy: wire::CodexWebSearchPolicy,
+  pub view_image_policy: wire::CodexViewImagePolicy,
   pub mcp_servers: Option<&'a BTreeMap<String, Value>>,
 }
 
@@ -113,7 +115,7 @@ impl From<wire::CodexWebSearchPolicy> for ManagedThreadConfig<'_> {
   fn from(web_search_policy: wire::CodexWebSearchPolicy) -> Self {
     Self {
       web_search_policy,
-      mcp_servers: None,
+      ..Default::default()
     }
   }
 }
@@ -213,6 +215,8 @@ struct Inner {
 struct Snapshot {
   epoch: u64,
   bound: BTreeSet<String>,
+  staged_threads: BTreeSet<String>,
+  unverified_policy_opens: usize,
   sessions: BTreeMap<String, SessionRecord>,
   interactions: BTreeMap<String, PendingRecord>,
   receipts: ReceiptLedger<Result<Reply, InteractionError>>,
@@ -222,6 +226,8 @@ impl Default for Snapshot {
     Self {
       epoch: 0,
       bound: BTreeSet::new(),
+      staged_threads: BTreeSet::new(),
+      unverified_policy_opens: 0,
       sessions: BTreeMap::new(),
       interactions: BTreeMap::new(),
       receipts: ReceiptLedger::new(1024),
@@ -471,7 +477,6 @@ impl CodexAdapter {
     let expected_cwd = options.cwd.clone();
     let expected_ephemeral = options.ephemeral;
     let result = self.start_thread(options, managed).await?;
-    let target = self.bind_thread(result.clone(), None)?;
     let parsed: wire::ThreadStartResponse = serde_json::from_value(result.clone()).map_err(|_| {
       InteractionError::uncertain("Codex may have created a thread, but returned incompatible creation metadata")
     })?;
@@ -509,6 +514,10 @@ impl CodexAdapter {
         "Codex may have created a thread, but returned no absolute history location",
       ));
     }
+    let target = self.bind_thread(result, None)?;
+    if !managed.view_image_policy.is_inherited() {
+      self.verify_disabled_view_image(&target).await?;
+    }
     Ok(CreatedThread {
       target,
       working_directory: cwd,
@@ -527,6 +536,7 @@ impl CodexAdapter {
       return Err(InteractionError::invalid("Codex thread cwd must be absolute"));
     }
     self.apply_web_search_policy(&mut options.config, managed.web_search_policy)?;
+    self.apply_view_image_policy(&mut options.config, managed.view_image_policy)?;
     let roles = self.managed_roles()?;
     if let Some(roles) = &roles {
       let cwd = managed_thread_cwd(options.cwd.as_deref())?;
@@ -563,8 +573,9 @@ impl CodexAdapter {
     if !options.config.is_empty() {
       params["config"] = json!(options.config);
     }
+    self.prepare_view_image_open(managed.view_image_policy).await?;
     self
-      .open_thread_rpc("thread/start", params, roles.is_some(), None)
+      .open_thread_rpc("thread/start", params, roles.is_some(), managed.view_image_policy, None)
       .await
   }
 
@@ -644,6 +655,12 @@ impl CodexAdapter {
     self
       .apply_web_search_policy(&mut config, managed.web_search_policy)
       .map_err(NotActivated)?;
+    self
+      .apply_view_image_policy(&mut config, managed.view_image_policy)
+      .map_err(NotActivated)?;
+    self
+      .require_view_image_resume_scope(session_id, managed.view_image_policy)
+      .map_err(NotActivated)?;
     let servers = managed.mcp_servers.filter(|servers| !servers.is_empty());
     if let Some(servers) = servers {
       self.validate_managed_mcp(servers).map_err(NotActivated)?;
@@ -664,23 +681,57 @@ impl CodexAdapter {
         config.insert("mcp_servers".into(), json!(servers));
       }
       Some(cwd.to_owned())
+    } else if !managed.view_image_policy.is_inherited() {
+      verified_cwd
+        .map(|cwd| managed_thread_cwd(Some(cwd)).map(str::to_owned))
+        .transpose()
+        .map_err(NotActivated)?
     } else {
       None
     };
     let params = serde_json::to_value(wire::ThreadResumeParams {
       thread_id: session_id.into(),
       path: path.map(str::to_owned),
-      cwd,
+      cwd: cwd.clone(),
       config: (!config.is_empty()).then_some(config),
       exclude_turns: true,
       ..Default::default()
     })
     .map_err(|_| NotActivated(InteractionError::invalid("Invalid Codex thread resume configuration")))?;
-    let result = self
-      .open_thread_rpc("thread/resume", params, roles.is_some(), Some(session_id))
+    self
+      .prepare_view_image_open(managed.view_image_policy)
       .await
-      .map_err(Native)?;
-    self.bind_thread(result, Some(session_id)).map_err(Native)
+      .map_err(NotActivated)?;
+    let result = self
+      .open_thread_rpc(
+        "thread/resume",
+        params,
+        roles.is_some(),
+        managed.view_image_policy,
+        Some(session_id),
+      )
+      .await
+      .map_err(|error| {
+        if !managed.view_image_policy.is_inherited() && view_image_open_not_sent(&error) {
+          NotActivated(error)
+        } else {
+          Native(error)
+        }
+      })?;
+    if !managed.view_image_policy.is_inherited()
+      && cwd
+        .as_deref()
+        .is_some_and(|expected| result["thread"]["cwd"].as_str() != Some(expected))
+    {
+      return Err(Native(InteractionError::uncertain(
+        "Codex resumed a thread in an unexpected working directory",
+      )));
+    }
+    let target = self.bind_thread(result, Some(session_id)).map_err(Native)?;
+    if !managed.view_image_policy.is_inherited() {
+      self.verify_disabled_view_image(&target).await.map_err(Native)?;
+    }
+    Ok(target)
   }
 
   fn managed_roles(&self) -> Result<Option<Arc<subagents::RoleOverlay>>, InteractionError> {
@@ -703,11 +754,27 @@ impl CodexAdapter {
     method: &str,
     params: Value,
     has_private_roles: bool,
+    view_image_policy: wire::CodexViewImagePolicy,
     resume_id: Option<&str>,
   ) -> Result<Value, InteractionError> {
     let epoch = Some(self.inner.epoch());
     let transport = &self.inner.transport;
-    if has_private_roles {
+    if !view_image_policy.is_inherited() {
+      transport
+        .stage_thread_open(method, params, epoch)
+        .await
+        .map_err(|error| {
+          if view_image_open_not_sent(&error)
+            || resume_id.is_some_and(|id| classify_thread_resume_failure(id, &error) != ThreadResumeFailure::Other)
+          {
+            self.release_unactivated_view_image_open();
+            return error;
+          }
+          // A generic error from Codex can arrive after it has created or loaded
+          // the thread. Preserve the unresolved reservation and mask diagnostics.
+          InteractionError::uncertain("Codex did not confirm opening the thread with the managed image viewer policy")
+        })
+    } else if has_private_roles {
       transport
         .rpc_private_with_context(method, params, true, epoch)
         .await
@@ -894,16 +961,10 @@ impl CodexAdapter {
   async fn perform(&self, request: &InteractionRequest, scope: ControlScope) -> Result<Reply, InteractionError> {
     self.inner.check_target(&request.target)?;
     let session = request.target.session_id.as_deref();
-    if scope == ControlScope::BoundThread && request.command.is_mutation() {
+    if request.command.is_mutation() {
       let id = session.ok_or_else(|| InteractionError::invalid("Codex mutations require an explicit thread ID"))?;
-      if !self
-        .inner
-        .snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .bound
-        .contains(id)
-      {
+      let snapshot = self.inner.snapshot.lock().unwrap_or_else(|error| error.into_inner());
+      if snapshot.staged_threads.contains(id) || (scope == ControlScope::BoundThread && !snapshot.bound.contains(id)) {
         return Err(InteractionError::new(
           ErrorKind::StaleTarget,
           "Explicitly create or resume this thread before controlling it; inspection does not subscribe to live requests",
@@ -1203,6 +1264,12 @@ fn managed_thread_cwd(path: Option<&Path>) -> Result<&str, InteractionError> {
     .ok_or_else(|| {
       InteractionError::invalid("Managed Codex thread overrides require a verified absolute working directory")
     })
+}
+
+fn view_image_open_not_sent(error: &InteractionError) -> bool {
+  // The staged transport uses these kinds before writing. Partial writes,
+  // missing replies and malformed thread acknowledgments are Uncertain.
+  matches!(error.kind, ErrorKind::InvalidRequest | ErrorKind::Unavailable)
 }
 
 fn no_active_turn() -> InteractionError {

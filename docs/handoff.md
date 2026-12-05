@@ -372,6 +372,11 @@ SDK protocol 27 discovers session-level MCP controls from verified history
 and the exact current binding. Saved settings, catalog, named status, live
 replacement, and in-place apply are reported separately. The lookup sends
 no native commands and starts no runtime.
+SDK protocol 28 adds a revisioned stock `view_image` policy for managed
+Codex profiles. The exact loaded thread must report the feature disabled
+before the daemon admits input under that policy. The override applies to
+creation and cold resume and composes with the profile's web, MCP and child
+role settings. Clear it to use native inheritance on the next runtime.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

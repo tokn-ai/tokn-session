@@ -134,7 +134,7 @@ fn install_environment(manager: &RpcRuntimeManager, bin: &Path) {
 }
 
 #[test]
-fn discovered_codex_profile_requires_inherited_web_search_policy() {
+fn discovered_codex_profile_requires_inherited_tool_policies() {
   let manager = manager();
   let bin = tempfile::tempdir().unwrap();
   executable(bin.path(), "codex");
@@ -148,6 +148,10 @@ fn discovered_codex_profile_requires_inherited_web_search_policy() {
     .unwrap();
   assert_eq!(profile.profile.codex_web_search_policy, CodexWebSearchPolicy::Inherit);
   profile.profile.codex_web_search_policy = CodexWebSearchPolicy::Disabled;
+  assert!(manager.0.resolver.pin_builtin_profile(profile.clone()).is_err());
+  profile.profile.codex_web_search_policy = CodexWebSearchPolicy::Inherit;
+  assert_eq!(profile.profile.codex_view_image_policy, CodexViewImagePolicy::Inherit);
+  profile.profile.codex_view_image_policy = CodexViewImagePolicy::Disabled;
   assert!(manager.0.resolver.pin_builtin_profile(profile).is_err());
   assert!(manager.inventory().runtimes.is_empty());
 }

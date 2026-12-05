@@ -223,6 +223,15 @@ Saving Inherit leaves the live thread restricted until a cold send resumes the
 same native thread on the updated profile. Codex configuration and project files
 keep their original bytes.
 
+The stock `view_image` cases compare inherited and disabled native tool
+catalogs and verify that a qualified app MCP tool can return a synthetic image
+on the same Codex thread after cold attach. Unrelated tools and cached web
+search stay available. Saving Inherit restores the stock tool at the next
+activation, and an enterprise requirement to keep `view_image` enabled
+refuses the conflicting launch before model input. The runner installs the
+enterprise requirement at the container's system configuration path for that
+case and removes it when the case exits.
+
 The managed MCP case verifies that a saved server can share a logical name
 with a user-configured server and still get a distinct native name. The
 loopback endpoints check that each route receives only its own headers. The

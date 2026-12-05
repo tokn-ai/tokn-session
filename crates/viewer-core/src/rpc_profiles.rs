@@ -14,7 +14,9 @@ use std::{
   path::{Path, PathBuf},
   sync::Mutex,
 };
-pub use tokn_codex_protocol::rpc::{CodexSubagent, CodexWebSearchPolicy, validate_codex_subagents};
+pub use tokn_codex_protocol::rpc::{
+  CodexSubagent, CodexViewImagePolicy, CodexWebSearchPolicy, validate_codex_subagents,
+};
 pub use tokn_grok_protocol::GrokWebPolicy;
 use tokn_interaction_core::Provider;
 use tokn_session_storage::{read_private_json, update_private_json};
@@ -26,6 +28,7 @@ const MAX_PROFILES: usize = 32;
 pub const MAX_RUNTIME_ENVIRONMENT_VALUE_BYTES: usize = 16 * 1024;
 const MANAGED_GROK_WEB_POLICY: &str = "The Grok web policy requires a managed Grok runtime profile";
 const MANAGED_CODEX_WEB_SEARCH_POLICY: &str = "The Codex web search policy requires a managed Codex runtime profile";
+const MANAGED_CODEX_VIEW_IMAGE_POLICY: &str = "The Codex view_image policy requires a managed Codex runtime profile";
 const MANAGED_CODEX_MCP: &str = "Codex MCP servers require a managed Codex runtime profile";
 const MANAGED_CODEX_SUBAGENTS: &str = "Codex subagents require a managed Codex runtime profile";
 
@@ -52,6 +55,8 @@ pub struct RpcRuntimeProfile {
   pub grok_web_policy: GrokWebPolicy,
   #[serde(default, skip_serializing_if = "CodexWebSearchPolicy::is_inherited")]
   pub codex_web_search_policy: CodexWebSearchPolicy,
+  #[serde(default, skip_serializing_if = "CodexViewImagePolicy::is_inherited")]
+  pub codex_view_image_policy: CodexViewImagePolicy,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub codex_mcp_servers: Vec<CodexMcpServerInfo>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -149,6 +154,14 @@ pub struct RpcSetCodexWebSearchPolicyRequest {
   pub expected_revision: u64,
   pub profile_id: String,
   pub web_search_policy: CodexWebSearchPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcSetCodexViewImagePolicyRequest {
+  pub expected_revision: u64,
+  pub profile_id: String,
+  pub view_image_policy: CodexViewImagePolicy,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -297,6 +310,8 @@ struct StoredProfile {
   grok_web_policy: GrokWebPolicy,
   #[serde(default, skip_serializing_if = "CodexWebSearchPolicy::is_inherited")]
   codex_web_search_policy: CodexWebSearchPolicy,
+  #[serde(default, skip_serializing_if = "CodexViewImagePolicy::is_inherited")]
+  codex_view_image_policy: CodexViewImagePolicy,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   codex_mcp_servers: Vec<StoredCodexMcpServer>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -320,6 +335,7 @@ impl StoredProfile {
       credential_kind: self.credentials.kind(),
       grok_web_policy: self.grok_web_policy,
       codex_web_search_policy: self.codex_web_search_policy,
+      codex_view_image_policy: self.codex_view_image_policy,
       codex_mcp_servers: self.codex_mcp_servers.iter().map(StoredCodexMcpServer::info).collect(),
       codex_subagent_names: self
         .codex_subagents
@@ -361,18 +377,21 @@ impl StoredProfile {
   }
 }
 
-enum WebPolicyUpdate {
-  Grok(GrokWebPolicy),
-  Codex(CodexWebSearchPolicy),
+enum PolicyUpdate {
+  GrokWeb(GrokWebPolicy),
+  CodexWebSearch(CodexWebSearchPolicy),
+  CodexViewImage(CodexViewImagePolicy),
 }
 
-impl WebPolicyUpdate {
+impl PolicyUpdate {
   fn apply(self, profile: &mut StoredProfile) -> Result<(), String> {
     match self {
-      Self::Grok(policy) if profile.is_managed_grok() => profile.grok_web_policy = policy,
-      Self::Codex(policy) if profile.is_managed_codex() => profile.codex_web_search_policy = policy,
-      Self::Grok(_) => return Err(MANAGED_GROK_WEB_POLICY.into()),
-      Self::Codex(_) => return Err(MANAGED_CODEX_WEB_SEARCH_POLICY.into()),
+      Self::GrokWeb(policy) if profile.is_managed_grok() => profile.grok_web_policy = policy,
+      Self::CodexWebSearch(policy) if profile.is_managed_codex() => profile.codex_web_search_policy = policy,
+      Self::CodexViewImage(policy) if profile.is_managed_codex() => profile.codex_view_image_policy = policy,
+      Self::GrokWeb(_) => return Err(MANAGED_GROK_WEB_POLICY.into()),
+      Self::CodexWebSearch(_) => return Err(MANAGED_CODEX_WEB_SEARCH_POLICY.into()),
+      Self::CodexViewImage(_) => return Err(MANAGED_CODEX_VIEW_IMAGE_POLICY.into()),
     }
     Ok(())
   }
@@ -462,6 +481,14 @@ impl StoredProfiles {
     {
       return Err("Restore the inherited Codex web search policy before changing the runtime provider or mode".into());
     }
+    let codex_view_image_policy = previous
+      .map(|profile| profile.codex_view_image_policy)
+      .unwrap_or_default();
+    if !codex_view_image_policy.is_inherited()
+      && (input.provider != Provider::Codex || input.mode != RpcRuntimeMode::Managed)
+    {
+      return Err("Restore the inherited Codex view_image policy before changing the runtime provider or mode".into());
+    }
     let mut codex_mcp_servers = previous
       .map(|profile| profile.codex_mcp_servers.clone())
       .unwrap_or_default();
@@ -496,6 +523,7 @@ impl StoredProfiles {
       opencode_extensions,
       grok_web_policy,
       codex_web_search_policy,
+      codex_view_image_policy,
       codex_mcp_servers,
       codex_subagents,
       credentials: input
@@ -647,7 +675,7 @@ impl RpcProfileStore {
     self.save_profile(
       request.expected_revision,
       request.profile,
-      Some(WebPolicyUpdate::Grok(request.web_policy)),
+      Some(PolicyUpdate::GrokWeb(request.web_policy)),
     )
   }
 
@@ -656,7 +684,7 @@ impl RpcProfileStore {
     self.save_profile(
       request.expected_revision,
       request.profile,
-      Some(WebPolicyUpdate::Codex(request.web_search_policy)),
+      Some(PolicyUpdate::CodexWebSearch(request.web_search_policy)),
     )
   }
 
@@ -664,11 +692,11 @@ impl RpcProfileStore {
     &self,
     expected_revision: u64,
     input: RpcRuntimeProfileInput,
-    web_policy: Option<WebPolicyUpdate>,
+    policy: Option<PolicyUpdate>,
   ) -> Result<RpcRuntimeProfilesSnapshot, String> {
     self.update(expected_revision, |stored| {
       let mut profile = stored.resolve_input(input)?;
-      if let Some(policy) = web_policy {
+      if let Some(policy) = policy {
         policy.apply(&mut profile)?;
       }
       if !schema_issues(&profile).is_empty() {
@@ -699,10 +727,10 @@ impl RpcProfileStore {
 
   /// Change the policy for the next launch while retaining all other settings.
   pub fn set_grok_web_policy(&self, request: RpcSetGrokWebPolicyRequest) -> Result<RpcRuntimeProfilesSnapshot, String> {
-    self.set_web_policy(
+    self.set_policy(
       request.expected_revision,
       &request.profile_id,
-      WebPolicyUpdate::Grok(request.web_policy),
+      PolicyUpdate::GrokWeb(request.web_policy),
     )
   }
 
@@ -711,18 +739,30 @@ impl RpcProfileStore {
     &self,
     request: RpcSetCodexWebSearchPolicyRequest,
   ) -> Result<RpcRuntimeProfilesSnapshot, String> {
-    self.set_web_policy(
+    self.set_policy(
       request.expected_revision,
       &request.profile_id,
-      WebPolicyUpdate::Codex(request.web_search_policy),
+      PolicyUpdate::CodexWebSearch(request.web_search_policy),
     )
   }
 
-  fn set_web_policy(
+  /// Change the stock image tool policy for the next managed Codex launch.
+  pub fn set_codex_view_image_policy(
+    &self,
+    request: RpcSetCodexViewImagePolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.set_policy(
+      request.expected_revision,
+      &request.profile_id,
+      PolicyUpdate::CodexViewImage(request.view_image_policy),
+    )
+  }
+
+  fn set_policy(
     &self,
     expected_revision: u64,
     profile_id: &str,
-    policy: WebPolicyUpdate,
+    policy: PolicyUpdate,
   ) -> Result<RpcRuntimeProfilesSnapshot, String> {
     self.update(expected_revision, |stored| {
       let profile = stored
@@ -1021,6 +1061,9 @@ fn schema_issues(profile: &StoredProfile) -> Vec<RpcProfileValidationIssue> {
   }
   if !profile.codex_web_search_policy.is_inherited() && !profile.is_managed_codex() {
     issue(&mut issues, "codex_web_search_policy", MANAGED_CODEX_WEB_SEARCH_POLICY);
+  }
+  if !profile.codex_view_image_policy.is_inherited() && !profile.is_managed_codex() {
+    issue(&mut issues, "codex_view_image_policy", MANAGED_CODEX_VIEW_IMAGE_POLICY);
   }
   if !profile.codex_mcp_servers.is_empty() {
     if !profile.is_managed_codex() {
@@ -1535,6 +1578,163 @@ mod tests {
     update_private_json(&path, MAX_BYTES, |current: Option<serde_json::Value>| {
       let mut current = current.unwrap();
       current["profiles"][1]["codex_web_search_policy"] = json!("disabled");
+      Ok(current)
+    })
+    .unwrap();
+    assert!(store.resolve(&saved.profiles[1].profile_id).is_err());
+    assert!(store.snapshot().is_err());
+  }
+
+  #[test]
+  fn codex_view_image_policy_fences_revisions_and_retains_other_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    let mut input = managed(directory.path());
+    input.provider = Provider::Codex;
+    let environment = BTreeMap::from([
+      ("APP_TOKEN".into(), "fixture-private-token".into()),
+      ("LOCAL_OPTION".into(), "fixture-private-setting".into()),
+    ]);
+    input.environment = Some(environment.clone());
+    let legacy = save(&store, input.clone());
+    let observed = &legacy.profiles[0];
+    let profile_id = &observed.profile_id;
+    assert!(
+      !std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("codex_view_image_policy")
+    );
+    let public_wire = serde_json::to_value(observed).unwrap();
+    assert!(public_wire.get("codex_view_image_policy").is_none());
+    let decoded: RpcRuntimeProfile = serde_json::from_value(public_wire).unwrap();
+    assert_eq!(decoded.codex_view_image_policy, CodexViewImagePolicy::Inherit);
+
+    input.profile_id = Some(profile_id.clone());
+    input.environment = None;
+    let reopened = RpcProfileStore::new(Some(path.clone())).unwrap();
+    assert_eq!(
+      reopened.resolve(profile_id).unwrap().profile.codex_view_image_policy,
+      CodexViewImagePolicy::Inherit
+    );
+    let set = |expected_revision, view_image_policy| RpcSetCodexViewImagePolicyRequest {
+      expected_revision,
+      profile_id: profile_id.clone(),
+      view_image_policy,
+    };
+    let disabled = reopened
+      .set_codex_view_image_policy(set(legacy.revision, CodexViewImagePolicy::Disabled))
+      .unwrap();
+    assert_eq!(disabled.revision, legacy.revision + 1);
+    assert_eq!(
+      serde_json::to_value(&disabled.profiles[0]).unwrap()["codex_view_image_policy"],
+      "disabled"
+    );
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+      reopened
+        .set_codex_view_image_policy(set(legacy.revision, CodexViewImagePolicy::Inherit))
+        .is_err()
+    );
+    assert!(reopened.resolve_at_revision(profile_id, legacy.revision).is_err());
+    let attach = RpcRuntimeProfileInput {
+      profile_id: input.profile_id.clone(),
+      ..attached()
+    };
+    let retype = RpcRuntimeProfileInput {
+      provider: Provider::Pi,
+      ..input.clone()
+    };
+    for changed in [attach, retype] {
+      assert!(
+        reopened
+          .save(RpcSaveProfileRequest {
+            expected_revision: disabled.revision,
+            profile: changed
+          })
+          .unwrap_err()
+          .contains("inherited Codex view_image policy")
+      );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let web = reopened
+      .set_codex_web_search_policy(RpcSetCodexWebSearchPolicyRequest {
+        expected_revision: disabled.revision,
+        profile_id: profile_id.clone(),
+        web_search_policy: CodexWebSearchPolicy::Disabled,
+      })
+      .unwrap();
+    let mcp = reopened
+      .set_codex_mcp_servers(RpcSetCodexMcpServersRequest {
+        expected_revision: web.revision,
+        profile_id: profile_id.clone(),
+        servers: codex_mcp_fixture(),
+      })
+      .unwrap();
+    let subagents = codex_subagent_fixture();
+    let configured = reopened
+      .set_codex_subagents(RpcSetCodexSubagentsRequest {
+        expected_revision: mcp.revision,
+        profile_id: profile_id.clone(),
+        subagents: subagents.clone(),
+      })
+      .unwrap();
+    input.name = "Renamed managed Codex".into();
+    let edited = reopened
+      .save(RpcSaveProfileRequest {
+        expected_revision: configured.revision,
+        profile: input,
+      })
+      .unwrap();
+    let launch = reopened.resolve_at_revision(profile_id, edited.revision).unwrap();
+    assert_eq!(launch.profile.codex_view_image_policy, CodexViewImagePolicy::Disabled);
+    assert_eq!(launch.profile.codex_web_search_policy, CodexWebSearchPolicy::Disabled);
+    assert_eq!(launch.profile.codex_mcp_servers, mcp.profiles[0].codex_mcp_servers);
+    assert_eq!(launch.codex_mcp_servers.len(), 2);
+    assert_eq!(launch.codex_subagents, subagents);
+    assert_eq!(launch.environment, environment);
+
+    let cleared = reopened
+      .set_codex_view_image_policy(set(edited.revision, CodexViewImagePolicy::Inherit))
+      .unwrap();
+    let mut unchanged = launch.profile;
+    unchanged.codex_view_image_policy = CodexViewImagePolicy::Inherit;
+    assert_eq!(cleared.profiles[0], unchanged);
+    assert_eq!(cleared.revision, edited.revision + 1);
+    assert!(
+      !std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("codex_view_image_policy")
+    );
+  }
+
+  #[test]
+  fn codex_view_image_policy_rejects_incompatible_profiles_and_invalid_saved_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("profiles.json");
+    let store = RpcProfileStore::new(Some(path.clone())).unwrap();
+    save(&store, managed(directory.path()));
+    let saved = save(&store, attached());
+    for observed in &saved.profiles {
+      for view_image_policy in [CodexViewImagePolicy::Inherit, CodexViewImagePolicy::Disabled] {
+        assert_eq!(
+          store
+            .set_codex_view_image_policy(RpcSetCodexViewImagePolicyRequest {
+              expected_revision: saved.revision,
+              profile_id: observed.profile_id.clone(),
+              view_image_policy,
+            })
+            .unwrap_err(),
+          MANAGED_CODEX_VIEW_IMAGE_POLICY
+        );
+      }
+    }
+    assert_eq!(store.snapshot().unwrap(), saved);
+
+    update_private_json(&path, MAX_BYTES, |current: Option<serde_json::Value>| {
+      let mut current = current.unwrap();
+      current["profiles"][1]["codex_view_image_policy"] = json!("disabled");
       Ok(current)
     })
     .unwrap();

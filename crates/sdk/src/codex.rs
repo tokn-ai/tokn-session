@@ -5,14 +5,15 @@ use tokn_viewer_core::{
   codex_mcp::validate_codex_mcp_servers,
   rpc_profiles::{
     RpcCompareCodexMcpServersRequest, RpcCompareCodexSubagentsRequest, RpcSaveCodexProfileRequest,
-    RpcSetCodexMcpServersRequest, RpcSetCodexSubagentsRequest, RpcSetCodexWebSearchPolicyRequest,
-    validate_codex_subagents,
+    RpcSetCodexMcpServersRequest, RpcSetCodexSubagentsRequest, RpcSetCodexViewImagePolicyRequest,
+    RpcSetCodexWebSearchPolicyRequest, validate_codex_subagents,
   },
 };
 
 pub use tokn_viewer_core::codex_mcp::{CodexMcpServer, CodexMcpServerInfo, CodexMcpTransport};
 pub use tokn_viewer_core::rpc_profiles::{
-  CodexMcpConfigurationMatch, CodexSubagent, CodexSubagentConfigurationMatch, CodexWebSearchPolicy,
+  CodexMcpConfigurationMatch, CodexSubagent, CodexSubagentConfigurationMatch, CodexViewImagePolicy,
+  CodexWebSearchPolicy,
 };
 
 impl Client {
@@ -62,6 +63,38 @@ impl Client {
       )
       .await?;
     checked_codex_policy(saved, expected_revision, Some(profile_id), web_search_policy)
+  }
+
+  /// Save the stock `view_image` policy for future runtimes on this profile.
+  /// Read `runtime_profiles` to verify the saved revision after a lost response.
+  pub async fn set_codex_view_image_policy(
+    &self,
+    expected_revision: u64,
+    profile_id: &str,
+    view_image_policy: CodexViewImagePolicy,
+  ) -> Result<RuntimeProfiles, Error> {
+    let saved: RuntimeProfiles = self
+      .request(
+        "set_codex_view_image_policy",
+        RpcSetCodexViewImagePolicyRequest {
+          expected_revision,
+          profile_id: profile_id.into(),
+          view_image_policy,
+        },
+      )
+      .await?;
+    let matched = saved.profiles.iter().any(|profile| {
+      profile.profile_id == profile_id
+        && profile.provider == Provider::Codex
+        && profile.mode == RuntimeMode::Managed
+        && profile.codex_view_image_policy == view_image_policy
+    });
+    if !matched || expected_revision.checked_add(1) != Some(saved.revision) {
+      return Err(Error::InvalidResponse(
+        "The daemon returned a different Codex profile, view_image policy, or revision.".into(),
+      ));
+    }
+    Ok(saved)
   }
 
   /// Replace the list managed by Tokn for the next runtime. An empty list

@@ -1056,6 +1056,424 @@ async fn managed_web_search_policy_applies_to_both_native_resume_paths() {
   }
 }
 
+fn disabled_view_image() -> ManagedThreadConfig<'static> {
+  ManagedThreadConfig {
+    view_image_policy: wire::CodexViewImagePolicy::Disabled,
+    ..Default::default()
+  }
+}
+
+async fn answer_view_image_requirements(peer: &mut Peer, requirements: Value) {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::CONFIG_REQUIREMENTS_READ);
+  assert_eq!(request["params"], Value::Null);
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  peer.answer(&request, json!({"requirements":requirements})).await;
+}
+
+async fn view_image_feature_request(peer: &mut Peer, id: &str) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::EXPERIMENTAL_FEATURE_LIST);
+  assert_eq!(request["params"], json!({"threadId":id,"limit":256}));
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+fn view_image_feature(enabled: bool) -> Value {
+  json!({"name":"view_image","stage":"stable","enabled":enabled})
+}
+
+async fn assert_unverified_view_image_cannot_send(adapter: &CodexAdapter, id: &str) {
+  let descriptor = adapter.descriptor();
+  let target = SessionTarget {
+    runtime_id: descriptor.runtime_id,
+    instance_id: descriptor.instance_id,
+    session_id: Some(id.into()),
+  };
+  let result = tokio::time::timeout(
+    Duration::from_secs(1),
+    adapter.execute(InteractionRequest {
+      request_id: format!("unverified-{id}"),
+      target,
+      command: Command::Message {
+        input: MessageInput {
+          text: "Fixture".into(),
+          ..Default::default()
+        },
+        delivery: DeliveryMode::Prompt,
+      },
+    }),
+  )
+  .await
+  .expect("unverified thread attempted native input")
+  .unwrap_err();
+  assert_eq!(result.kind, ErrorKind::StaleTarget);
+}
+
+#[tokio::test]
+async fn managed_view_image_policy_checks_effective_state_before_start_binding() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let creation = tokio::spawn(async move {
+    caller
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          ephemeral: Some(false),
+          config: BTreeMap::from([
+            ("features".into(), json!({"memories":true})),
+            ("model_reasoning_effort".into(), json!("low")),
+          ]),
+          ..Default::default()
+        },
+        ManagedThreadConfig {
+          web_search_policy: wire::CodexWebSearchPolicy::Disabled,
+          ..disabled_view_image()
+        },
+      )
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  assert_eq!(
+    request["params"]["config"],
+    json!({
+      "features.view_image":false, "features.memories":true, "model_reasoning_effort":"low", "web_search":"disabled"
+    })
+  );
+  let mut native = thread("view-image-start", "idle");
+  native["cwd"] = json!("/test/project");
+  native["ephemeral"] = json!(false);
+  native["path"] = json!("/test/history/session.jsonl");
+  peer
+    .answer(
+      &request,
+      json!({"thread":native,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  let check = view_image_feature_request(&mut peer, "view-image-start").await;
+  assert_unverified_view_image_cannot_send(&adapter, "view-image-start").await;
+  peer
+    .answer(&check, json!({"data":[view_image_feature(false)],"nextCursor":null}))
+    .await;
+  let thread = creation.await.unwrap().unwrap();
+  assert_eq!(thread.target.session_id.as_deref(), Some("view-image-start"));
+  assert!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .bound
+      .contains("view-image-start")
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 0);
+}
+
+#[tokio::test]
+async fn managed_view_image_policy_checks_both_native_resume_paths() {
+  for path in [None, Some("/test/legacy/session.jsonl")] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let caller = adapter.clone();
+    let resume = tokio::spawn(async move {
+      caller
+        .resume_thread_with_managed_config(
+          "thread-one",
+          Some(Path::new("/test/project")),
+          path.map(Path::new),
+          disabled_view_image(),
+        )
+        .await
+    });
+    answer_view_image_requirements(&mut peer, json!({"featureRequirements":{"shell_tool":true}})).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    assert_eq!(request["params"]["cwd"], "/test/project");
+    assert_eq!(request["params"]["path"].as_str(), path);
+    assert_eq!(request["params"]["config"], json!({"features.view_image":false}));
+    let mut native = thread("thread-one", "idle");
+    native["cwd"] = json!("/test/project");
+    native["path"] = json!(path);
+    peer.answer(&request, json!({"thread":native})).await;
+    let check = view_image_feature_request(&mut peer, "thread-one").await;
+    assert!(!adapter.inner.snapshot.lock().unwrap().bound.contains("thread-one"));
+    peer
+      .answer(&check, json!({"data":[view_image_feature(false)],"nextCursor":null}))
+      .await;
+    assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
+    assert!(adapter.inner.snapshot.lock().unwrap().bound.contains("thread-one"));
+    let warm = adapter
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+      .unwrap_err();
+    assert!(matches!(warm, ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Conflict));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn ambiguous_enabled_or_stale_view_image_readback_never_authorizes_input() {
+  for (page, closed) in [
+    (json!({"data":[view_image_feature(true)],"nextCursor":null}), false),
+    (
+      json!({"data":[view_image_feature(false),view_image_feature(false)],"nextCursor":null}),
+      false,
+    ),
+    (json!({"data":[view_image_feature(false)],"nextCursor":"opaque"}), false),
+    (json!({"data":[],"nextCursor":null}), false),
+    (json!({"data":[view_image_feature(false)],"nextCursor":null}), true),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let caller = adapter.clone();
+    let resume = tokio::spawn(async move {
+      caller
+        .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+        .await
+    });
+    answer_view_image_requirements(&mut peer, Value::Null).await;
+    let request = peer.next().await;
+    peer
+      .answer(&request, json!({"thread":thread("thread-one", "idle")}))
+      .await;
+    let check = view_image_feature_request(&mut peer, "thread-one").await;
+    if closed {
+      peer
+        .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+        .await;
+    }
+    peer.answer(&check, page).await;
+    let error = resume.await.unwrap().unwrap_err();
+    assert!(matches!(error, ManagedThreadResumeError::Native(error) if error.kind == ErrorKind::Uncertain));
+    assert_unverified_view_image_cannot_send(&adapter, "thread-one").await;
+    if !closed {
+      assert_eq!(
+        adapter.resume_thread("thread-one").await.unwrap_err().kind,
+        ErrorKind::Conflict
+      );
+    }
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn view_image_policy_rejects_unverified_or_conflicting_configuration_before_native_open() {
+  for (ownership, user_agent) in [
+    (Ownership::Attached, NAMED_MCP_USER_AGENT),
+    (Ownership::Managed, "codex/0.162.0 (Linux)"),
+    (Ownership::Managed, "unknown"),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(ownership, user_agent).await;
+    assert_eq!(
+      adapter
+        .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    let resume = adapter
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+      .unwrap_err();
+    assert!(matches!(resume, ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Unsupported));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  for (key, value) in [
+    ("features.view_image", json!(true)),
+    ("features.view_image.enabled", json!(true)),
+    ("features", json!({"view_image":false})),
+  ] {
+    let options = ThreadOptions {
+      config: BTreeMap::from([(key.into(), value)]),
+      ..Default::default()
+    };
+    assert_eq!(
+      adapter
+        .create_thread_with_managed_config(options, disabled_view_image())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::InvalidRequest
+    );
+  }
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn view_image_policy_refuses_an_explicit_enterprise_requirement_before_open() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let create = tokio::spawn(async move {
+    caller
+      .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, json!({"featureRequirements":{"view_image":true}})).await;
+  let error = create.await.unwrap().unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Conflict);
+  assert_eq!(
+    error.message,
+    "Codex managed requirements require the stock image viewer"
+  );
+  let caller = adapter.clone();
+  let resume = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, json!({"featureRequirements":{"view_image":true}})).await;
+  assert!(
+    matches!(resume.await.unwrap().unwrap_err(), ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Conflict)
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 0);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn view_image_policy_retains_generic_native_open_errors_as_unconfirmed() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let create = tokio::spawn(async move {
+    caller
+      .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  peer
+    .send(json!({"method":"thread/started","params":{"thread":thread("unconfirmed-open", "idle")}}))
+    .await;
+  peer
+    .send(json!({"id":request["id"],"error":{"code":-32603,"message":"fixture-private error setting client info"}}))
+    .await;
+  let error = create.await.unwrap().unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Uncertain);
+  assert_eq!(
+    error.message,
+    "Codex did not confirm opening the thread with the managed image viewer policy"
+  );
+  assert_unverified_view_image_cannot_send(&adapter, "unconfirmed-open").await;
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 1);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn view_image_policy_bounds_unknown_opens_without_disabling_other_threads() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let rejected = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let rejected_native = peer.next().await;
+  peer
+    .send(
+      json!({"id":rejected_native["id"],"error":{"code":-32600,"message":"no rollout found for thread id thread-one"}}),
+    )
+    .await;
+  let ManagedThreadResumeError::Native(error) = rejected.await.unwrap().unwrap_err() else {
+    panic!("Expected native missing rollout result");
+  };
+  assert_eq!(
+    classify_thread_resume_failure("thread-one", &error),
+    ThreadResumeFailure::RolloutNotFound
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 0);
+
+  let caller = adapter.clone();
+  let staged = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let request = peer.next().await;
+  peer
+    .answer(&request, json!({"thread":thread("thread-one", "idle")}))
+    .await;
+  let check = view_image_feature_request(&mut peer, "thread-one").await;
+  peer
+    .answer(&check, json!({"data":[view_image_feature(true)],"nextCursor":null}))
+    .await;
+  assert!(
+    matches!(staged.await.unwrap().unwrap_err(), ManagedThreadResumeError::Native(error) if error.kind == ErrorKind::Uncertain)
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 1);
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+    .await;
+  tokio::time::timeout(Duration::from_secs(1), async {
+    while adapter.inner.snapshot.lock().unwrap().unverified_policy_opens != 0 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap();
+
+  for _ in 0..view_image::MAX_UNVERIFIED_POLICY_OPENS {
+    let caller = adapter.clone();
+    let create = tokio::spawn(async move {
+      caller
+        .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+        .await
+    });
+    answer_view_image_requirements(&mut peer, Value::Null).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/start");
+    peer.answer(&request, json!({"thread":{"id":null}})).await;
+    assert_eq!(create.await.unwrap().unwrap_err().kind, ErrorKind::Uncertain);
+  }
+  let caller = adapter.clone();
+  let capped = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  assert!(
+    matches!(capped.await.unwrap().unwrap_err(), ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Unavailable)
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  let _target = bind_test_thread(&adapter, &mut peer).await;
+  assert_eq!(
+    adapter.inner.snapshot.lock().unwrap().unverified_policy_opens,
+    view_image::MAX_UNVERIFIED_POLICY_OPENS
+  );
+}
+
 const MANAGED_MCP_NAME: &str = "tokn_123456781234423482341234567890ab";
 
 fn managed_mcp_fixture() -> BTreeMap<String, Value> {
@@ -1069,6 +1487,7 @@ fn managed_mcp_config(servers: &BTreeMap<String, Value>) -> ManagedThreadConfig<
   ManagedThreadConfig {
     web_search_policy: wire::CodexWebSearchPolicy::Disabled,
     mcp_servers: Some(servers),
+    ..Default::default()
   }
 }
 

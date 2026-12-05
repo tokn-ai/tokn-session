@@ -1,3 +1,4 @@
+use super::transport::ReplyMode;
 use super::*;
 
 fn human_frame(native: &Value) -> bool {
@@ -151,11 +152,19 @@ impl Inner {
         result,
         reply,
         context,
-        reconcile_snapshot,
+        reply_mode,
         ..
       } => {
-        let result = if reconcile_snapshot {
-          result.and_then(|value| self.accept_response(&method, &params, value, context))
+        let result = if reply_mode.reconciles_snapshot() {
+          result.and_then(|value| {
+            self.accept_response(
+              &method,
+              &params,
+              value,
+              context,
+              matches!(reply_mode, ReplyMode::PrivateThreadOpen),
+            )
+          })
         } else {
           result
         };
@@ -272,6 +281,7 @@ impl Inner {
     params: &Value,
     mut value: Value,
     context: Option<u64>,
+    stage_thread_open: bool,
   ) -> Result<Value, InteractionError> {
     if matches!(method, "thread/start" | "thread/resume" | "thread/read") {
       let parsed: wire::ThreadReadResponse = serde_json::from_value(value.clone()).map_err(|_| {
@@ -325,7 +335,17 @@ impl Inner {
       })?;
       if method != "thread/read" {
         let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-        snapshot.bound.insert(parsed.thread.id);
+        let id = parsed.thread.id;
+        if snapshot.staged_threads.contains(&id) || (stage_thread_open && snapshot.bound.contains(&id)) {
+          return Err(InteractionError::uncertain(
+            "Codex returned an already controlled or unverified thread",
+          ));
+        }
+        if stage_thread_open {
+          snapshot.staged_threads.insert(id);
+        } else {
+          snapshot.bound.insert(id);
+        }
       }
       value["thread"] = thread;
     }
@@ -379,6 +399,9 @@ impl Inner {
         }
         if method != "turn/completed" {
           snapshot.bound.remove(id);
+          if snapshot.staged_threads.remove(id) {
+            snapshot.unverified_policy_opens -= 1;
+          }
         }
         keys
       };

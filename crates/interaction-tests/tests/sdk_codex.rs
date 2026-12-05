@@ -9,6 +9,8 @@ mod mcp_overlay;
 mod restart_receipts;
 #[path = "sdk_codex/subagents.rs"]
 mod subagents;
+#[path = "sdk_codex/view_image_policy.rs"]
+mod view_image_policy;
 #[path = "sdk_codex/web_policy.rs"]
 mod web_policy;
 
@@ -438,6 +440,7 @@ async fn assert_stale(session: &Session, observed: &SessionAttachment) -> TestRe
 struct McpTrafficSnapshot {
   initializations: usize,
   tool_lists: usize,
+  tool_calls: usize,
   disabled_requests: usize,
 }
 
@@ -445,6 +448,7 @@ struct McpTrafficSnapshot {
 struct McpTraffic {
   initializations: AtomicUsize,
   tool_lists: AtomicUsize,
+  tool_calls: AtomicUsize,
   disabled_requests: AtomicUsize,
 }
 
@@ -453,6 +457,7 @@ impl McpTraffic {
     McpTrafficSnapshot {
       initializations: self.initializations.load(Ordering::SeqCst),
       tool_lists: self.tool_lists.load(Ordering::SeqCst),
+      tool_calls: self.tool_calls.load(Ordering::SeqCst),
       disabled_requests: self.disabled_requests.load(Ordering::SeqCst),
     }
   }
@@ -466,11 +471,23 @@ struct McpFixture {
 
 impl McpFixture {
   async fn start() -> TestResult<Self> {
+    Self::start_with_tool(LOOKUP_TOOL, None).await
+  }
+
+  async fn start_with_tool(tool: &'static str, tool_result: Option<Value>) -> TestResult<Self> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}", listener.local_addr()?);
     let traffic = Arc::new(McpTraffic::default());
     let routes = Router::new()
-      .route("/ready", post(mcp_request))
+      .route(
+        "/ready",
+        post(
+          move |State(traffic): State<Arc<McpTraffic>>, Json(request): Json<Value>| {
+            let tool_result = tool_result.clone();
+            async move { mcp_request(&traffic, &request, tool, tool_result) }
+          },
+        ),
+      )
       .route(
         "/disabled",
         any(|State(traffic): State<Arc<McpTraffic>>| async move {
@@ -494,7 +511,7 @@ impl Drop for McpFixture {
   }
 }
 
-async fn mcp_request(State(traffic): State<Arc<McpTraffic>>, Json(request): Json<Value>) -> Response {
+fn mcp_request(traffic: &McpTraffic, request: &Value, tool: &str, tool_result: Option<Value>) -> Response {
   match request["method"].as_str() {
     Some("initialize") => {
       traffic.initializations.fetch_add(1, Ordering::SeqCst);
@@ -502,9 +519,17 @@ async fn mcp_request(State(traffic): State<Arc<McpTraffic>>, Json(request): Json
     Some("tools/list") => {
       traffic.tool_lists.fetch_add(1, Ordering::SeqCst);
     }
+    Some("tools/call") => {
+      traffic.tool_calls.fetch_add(1, Ordering::SeqCst);
+      if let Some(result) = tool_result
+        && request["params"]["name"] == tool
+      {
+        return Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response();
+      }
+    }
     _ => {}
   }
-  mcp_reply(&request, LOOKUP_TOOL)
+  mcp_reply(request, tool)
 }
 
 fn mcp_reply(request: &Value, tool: &str) -> Response {

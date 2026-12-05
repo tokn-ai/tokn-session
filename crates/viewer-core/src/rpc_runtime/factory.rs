@@ -19,8 +19,7 @@ const CODEX_PAGINATED_ROLLOUT_NOT_FOUND: &str = "Codex could not find this chat 
 pub(super) enum Handle {
   Codex {
     adapter: Arc<CodexAdapter>,
-    web_search_policy: CodexWebSearchPolicy,
-    mcp_servers: Arc<BTreeMap<String, Value>>,
+    thread_settings: CodexThreadSettings,
   },
   Pi(Arc<tokn_pi_adapter::PiAdapter>),
   OpenCode(Arc<tokn_opencode_adapter::OpenCodeAdapter>),
@@ -42,6 +41,23 @@ pub(super) enum Handle {
     mcp_directory: Option<PathBuf>,
   },
   Dsh(Arc<tokn_dsh_adapter::DshAdapter>),
+}
+
+#[derive(Clone)]
+pub(super) struct CodexThreadSettings {
+  web_search_policy: CodexWebSearchPolicy,
+  view_image_policy: CodexViewImagePolicy,
+  mcp_servers: Arc<BTreeMap<String, Value>>,
+}
+
+impl CodexThreadSettings {
+  fn config(&self) -> ManagedThreadConfig<'_> {
+    ManagedThreadConfig {
+      web_search_policy: self.web_search_policy,
+      view_image_policy: self.view_image_policy,
+      mcp_servers: Some(&self.mcp_servers),
+    }
+  }
 }
 
 struct InstalledHandle {
@@ -110,21 +126,12 @@ impl Handle {
   pub(super) async fn bind_native(&self, id: &str) -> Result<(), String> {
     if let Self::Codex {
       adapter,
-      web_search_policy,
-      mcp_servers,
+      thread_settings,
     } = self
     {
-      bind_codex(
-        adapter,
-        id,
-        None,
-        ManagedThreadConfig {
-          web_search_policy: *web_search_policy,
-          mcp_servers: Some(mcp_servers),
-        },
-      )
-      .await
-      .map_err(HistoryActivationError::into_message)?;
+      bind_codex(adapter, id, None, thread_settings.config())
+        .await
+        .map_err(HistoryActivationError::into_message)?;
     }
     Ok(())
   }
@@ -195,8 +202,13 @@ async fn bind_codex(
         "The selected Codex history changed. Refresh the conversation.".into(),
       ));
     }
+    let legacy_cwd = if managed.view_image_policy.is_inherited() {
+      verified_cwd.as_deref()
+    } else {
+      rollout_cwd.as_deref()
+    };
     adapter
-      .resume_thread_with_managed_config(id, verified_cwd.as_deref(), Some(&path), managed)
+      .resume_thread_with_managed_config(id, legacy_cwd, Some(&path), managed)
       .await
       .map_err(|error| match error {
         ManagedThreadResumeError::NotActivated(error) => HistoryActivationError::NotActivated(error.message),
@@ -314,9 +326,16 @@ async fn open_codex(
   reviewer: Option<crate::CodexHumanCommandReviewer>,
 ) -> Result<Handle, RuntimeOpenError> {
   let has_roles = !profile.codex_subagents.is_empty();
+  let has_view_image_policy = !profile.profile.codex_view_image_policy.is_inherited();
+  if has_view_image_policy && profile.profile.mode != RpcRuntimeMode::Managed {
+    return Err(RuntimeOpenError::not_started(
+      "The Codex view_image policy requires a managed Codex runtime profile",
+    ));
+  }
+  let preserves_cleanup = has_roles || has_view_image_policy;
   let preparation_error = |message| RuntimeOpenError {
     message,
-    cleanup_confirmed: has_roles,
+    cleanup_confirmed: preserves_cleanup,
   };
   let options = tokn_codex_adapter::EndpointOptions::new(id);
   let adapter = if profile.profile.mode == RpcRuntimeMode::Managed {
@@ -330,7 +349,7 @@ async fn open_codex(
       .await
       .map_err(|error| RuntimeOpenError {
         message: error.error.to_string(),
-        cleanup_confirmed: has_roles && error.cleanup_confirmed,
+        cleanup_confirmed: preserves_cleanup && error.cleanup_confirmed,
       })?
   } else {
     if has_roles {
@@ -348,8 +367,11 @@ async fn open_codex(
   };
   Ok(Handle::Codex {
     adapter: Arc::new(adapter),
-    web_search_policy: profile.profile.codex_web_search_policy,
-    mcp_servers: Arc::new(profile.codex_mcp_servers.clone()),
+    thread_settings: CodexThreadSettings {
+      web_search_policy: profile.profile.codex_web_search_policy,
+      view_image_policy: profile.profile.codex_view_image_policy,
+      mcp_servers: Arc::new(profile.codex_mcp_servers.clone()),
+    },
   })
 }
 
@@ -699,8 +721,7 @@ impl core_runtime::RuntimeHandle for Handle {
       let (native_id, working_directory, history_path) = match self {
         Self::Codex {
           adapter,
-          web_search_policy,
-          mcp_servers,
+          thread_settings,
         } => {
           let created = adapter
             .create_thread_with_managed_config(
@@ -711,10 +732,7 @@ impl core_runtime::RuntimeHandle for Handle {
                 ephemeral: Some(false),
                 ..Default::default()
               },
-              ManagedThreadConfig {
-                web_search_policy: *web_search_policy,
-                mcp_servers: Some(mcp_servers),
-              },
+              thread_settings.config(),
             )
             .await?;
           (
@@ -907,20 +925,10 @@ impl core_runtime::RuntimeHandle for Handle {
     Box::pin(async move {
       if let Self::Codex {
         adapter,
-        web_search_policy,
-        mcp_servers,
+        thread_settings,
       } = self
       {
-        return bind_codex(
-          adapter,
-          id,
-          Some(key),
-          ManagedThreadConfig {
-            web_search_policy: *web_search_policy,
-            mcp_servers: Some(mcp_servers),
-          },
-        )
-        .await;
+        return bind_codex(adapter, id, Some(key), thread_settings.config()).await;
       }
       if let Self::Qoder {
         adapter,
@@ -1349,6 +1357,7 @@ mod tests {
         credential_kind: None,
         grok_web_policy: GrokWebPolicy::Inherit,
         codex_web_search_policy: CodexWebSearchPolicy::Inherit,
+        codex_view_image_policy: CodexViewImagePolicy::Inherit,
         codex_mcp_servers: Vec::new(),
         codex_subagent_names: Vec::new(),
         is_default: false,
@@ -1379,6 +1388,23 @@ mod tests {
     profile.profile.executable = None;
     let inherited = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
     assert!(!inherited.cleanup_confirmed);
+  }
+
+  #[tokio::test]
+  async fn codex_view_image_policy_requires_owned_launch_and_preserves_cleanup() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile = profile(directory.path());
+    profile.profile.provider = Provider::Codex;
+    profile.profile.codex_view_image_policy = CodexViewImagePolicy::Disabled;
+    profile.profile.mode = RpcRuntimeMode::Attached;
+    let attached = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    assert!(attached.cleanup_confirmed);
+    assert!(attached.message.contains("requires a managed Codex runtime profile"));
+
+    profile.profile.mode = RpcRuntimeMode::Managed;
+    profile.profile.executable = None;
+    let missing_launch_path = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    assert!(missing_launch_path.cleanup_confirmed);
   }
 
   #[test]

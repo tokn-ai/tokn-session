@@ -378,6 +378,7 @@ fn runtime_errors_redact_explicit_credentials_and_environment_values() {
       credential_kind: Some("bearer".into()),
       grok_web_policy: GrokWebPolicy::Inherit,
       codex_web_search_policy: CodexWebSearchPolicy::Inherit,
+      codex_view_image_policy: CodexViewImagePolicy::Inherit,
       codex_mcp_servers: Vec::new(),
       codex_subagent_names: Vec::new(),
       is_default: false,

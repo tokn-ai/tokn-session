@@ -247,6 +247,18 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
       fi
       "$suite" --ignored --exact "$1" --nocapture
     )
+    run_codex_requirement_case() (
+      requirements=/etc/codex/requirements.toml
+      if [ -e "$requirements" ] || [ -L "$requirements" ]; then
+        printf "The isolated Codex enterprise fixture requires an unused system requirements path.\n" >&2
+        exit 1
+      fi
+      mkdir -p /etc/codex || exit
+      (set -C; umask 077; printf "[features]\nview_image = true\n" > "$requirements") || exit
+      trap "rm -f -- /etc/codex/requirements.toml" EXIT
+      export TOKN_SDK_TEST_CODEX_REQUIREMENTS="$requirements"
+      run_case "$1" codex
+    )
     result=0
     run_case sdk_recovers_questions_permissions_and_turns_in_the_original_session || result=1
     run_case child_attention::sdk_answers_child_questions_and_permissions_from_the_exact_parent || result=1
@@ -293,6 +305,8 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
       printf "Testing %s\n" "$version"
       run_case sdk_reads_codex_named_mcp_status_on_the_observed_instance codex || result=1
       run_case web_policy::sdk_controls_native_codex_web_search codex || result=1
+      run_case view_image_policy::sdk_controls_native_codex_view_image codex || result=1
+      run_codex_requirement_case view_image_policy::sdk_refuses_codex_view_image_disable_required_by_enterprise || result=1
       run_case mcp_overlay::sdk_manages_codex_profile_mcp_servers codex || result=1
       run_case subagents::sdk_manages_codex_profile_subagent_roles codex || result=1
       run_case live_subagents::sdk_reads_active_codex_children_for_the_exact_parent codex || result=1

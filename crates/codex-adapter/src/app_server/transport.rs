@@ -29,21 +29,22 @@ const PRIVATE_RPC_ID_PREFIX: &str = "tokn:private:";
 type CleanupResult = Option<Result<(), InteractionError>>;
 
 #[derive(Clone, Copy)]
-enum ReplyMode {
+pub(super) enum ReplyMode {
   Ordered,
   PrivateRead,
   PrivateOrdered,
+  PrivateThreadOpen,
 }
 
 impl ReplyMode {
   fn id_prefix(self) -> &'static str {
     match self {
       Self::Ordered => "tokn:",
-      Self::PrivateRead | Self::PrivateOrdered => PRIVATE_RPC_ID_PREFIX,
+      Self::PrivateRead | Self::PrivateOrdered | Self::PrivateThreadOpen => PRIVATE_RPC_ID_PREFIX,
     }
   }
 
-  fn reconciles_snapshot(self) -> bool {
+  pub(super) fn reconciles_snapshot(self) -> bool {
     !matches!(self, Self::PrivateRead)
   }
 }
@@ -65,7 +66,7 @@ pub(super) enum Incoming {
     params: Value,
     context: Option<u64>,
     mutation: bool,
-    reconcile_snapshot: bool,
+    reply_mode: ReplyMode,
     result: Result<Value, InteractionError>,
     reply: oneshot::Sender<Result<Value, InteractionError>>,
   },
@@ -395,6 +396,17 @@ impl Transport {
       .await
   }
 
+  pub(super) async fn stage_thread_open(
+    &self,
+    method: &str,
+    params: Value,
+    context: Option<u64>,
+  ) -> Result<Value, InteractionError> {
+    self
+      .rpc_with_reply_mode(method, params, true, context, ReplyMode::PrivateThreadOpen)
+      .await
+  }
+
   async fn rpc_with_reply_mode(
     &self,
     method: &str,
@@ -574,7 +586,7 @@ impl Transport {
             params: pending.params,
             context: pending.context,
             mutation: pending.mutation,
-            reconcile_snapshot: pending.reply_mode.reconciles_snapshot(),
+            reply_mode: pending.reply_mode,
             result: Ok(response.result),
             reply: pending.reply,
           })
@@ -600,7 +612,7 @@ impl Transport {
             params: pending.params,
             context: pending.context,
             mutation: pending.mutation,
-            reconcile_snapshot: pending.reply_mode.reconciles_snapshot(),
+            reply_mode: pending.reply_mode,
             result: Err(InteractionError::new(
               ErrorKind::Rejected,
               format!("Codex RPC {}: {message}", error.error.code),
