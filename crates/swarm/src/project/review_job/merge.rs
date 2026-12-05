@@ -10,8 +10,10 @@ use crate::review::ReviewLink;
 
 use super::super::Credential;
 use super::super::integration_close::IntegrationPin;
-use super::super::review_history::verify_repository;
-use super::{CiState, ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, pull_evidence, selected};
+use super::{
+  CiState, ProjectReview, ReviewJobs, SharedReviewLink, cli, pull_evidence, read_review_pull, resolve_review_link,
+  selected, verify_review_selection, verify_selected_pull,
+};
 
 mod status;
 
@@ -131,7 +133,7 @@ impl ReviewJobs<'_> {
     validate_commit(&pin.merge_commit).context("Use the full merge commit SHA from the selected integration")?;
 
     let auth = ReviewAuth::connect().await?;
-    let link = resolve_merge_link(&auth, link).await?;
+    let link = resolve_review_link(&auth, link).await?;
     let pull = auth.pull(&link.repository, link.number).await?;
     let commit = selected_integration_commit(&link, &pull, pin)?;
 
@@ -162,8 +164,8 @@ impl ReviewJobs<'_> {
       .context("Another local merge is checking this pull request")?;
     let attempt = file.load()?;
     let auth = ReviewAuth::connect().await?;
-    let link = resolve_merge_link(&auth, &shared_link).await?;
-    let pull = read_merge_pull(&auth, &link).await?;
+    let link = resolve_review_link(&auth, &shared_link).await?;
+    let pull = read_review_pull(&auth, &link).await?;
     let (pull, commit, outcome) = if pull.merged {
       let commit = merged_commit(&pull, expected_head)?;
       let outcome = file.recover(&auth, &link, attempt.as_ref(), &commit).await?;
@@ -175,19 +177,15 @@ impl ReviewJobs<'_> {
       {
         file.resume(&auth, &link, attempt).await?
       } else {
-        selected(&view, expected_base, expected_head)?;
-        ensure!(
-          pull.base.sha == expected_base && pull.head.sha == expected_head,
-          "The PR base or head changed. Refresh the review before acting"
-        );
-        ensure!(pull.state == "open", "The linked pull request is closed");
+        let evidence = selected(&view, expected_base, expected_head)?;
+        verify_selected_pull(&pull, evidence)?;
         ensure!(!pull.draft, "Mark the PR ready for review before requesting a merge");
         let latest = self.current(job).await?;
         verify_submission_view(&view, &latest, expected_base, expected_head)?;
         view = latest;
         file.submit(&auth, &link).await?
       };
-      let observed = read_merge_pull(&auth, &link).await.with_context(|| {
+      let observed = read_review_pull(&auth, &link).await.with_context(|| {
         format!("GitHub reported merge {commit}. Rerun the same command to verify it against the PR")
       })?;
       ensure!(
@@ -237,24 +235,8 @@ impl ReviewJobs<'_> {
   }
 }
 
-async fn resolve_merge_link(auth: &ReviewAuth, shared: &SharedReviewLink) -> Result<ReviewLink> {
-  let mut link = forge_link(shared);
-  link.repository = verify_repository(shared, auth.repository(&shared.repository).await?)?;
-  Ok(link)
-}
-
-async fn read_merge_pull(auth: &ReviewAuth, link: &ReviewLink) -> Result<Pull> {
-  let pull = auth.pull(&link.repository, link.number).await?;
-  link.verify(&pull)?;
-  Ok(pull)
-}
-
 fn verify_submission_view(initial: &ProjectReview, latest: &ProjectReview, base: &str, head: &str) -> Result<()> {
-  ensure!(
-    latest.link == initial.link && latest.epoch == initial.epoch,
-    "The shared PR review changed. Refresh the review before requesting a merge"
-  );
-  let evidence = selected(latest, base, head)?;
+  let evidence = verify_review_selection(initial, latest, base, head)?;
   ensure!(!evidence.draft, "Refresh the project review after marking the PR ready");
   Ok(())
 }
@@ -473,6 +455,7 @@ fn reviewed_parent(object: &GitCommit, expected_base: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
   use crate::forge::PullRef;
+  use crate::project::review_job::forge_link;
   use crate::project::reviews::ReviewEvidence;
 
   use super::*;
@@ -604,14 +587,16 @@ mod tests {
     updated.revision += 1;
     updated.evidence.as_mut().unwrap().ci = CiState::Passing;
     check(&updated).unwrap();
+    updated.evidence.as_mut().unwrap().draft = true;
+    assert!(verify_review_selection(&initial, &updated, &pin.base_sha, &pin.head_sha).is_ok());
+    assert!(check(&updated).is_err());
 
-    let changes: [fn(&mut ProjectReview); 6] = [
+    let changes: [fn(&mut ProjectReview); 5] = [
       |view| view.link.number += 1,
       |view| view.epoch += 1,
       |view| view.evidence.as_mut().unwrap().base_sha = "e".repeat(40),
       |view| view.evidence.as_mut().unwrap().head_sha = "e".repeat(40),
       |view| view.evidence.as_mut().unwrap().open = false,
-      |view| view.evidence.as_mut().unwrap().draft = true,
     ];
     for change in changes {
       let mut updated = initial.clone();

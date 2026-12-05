@@ -702,7 +702,8 @@ run_swarm_review() (
 
   docker exec -d "$owner" sh -c '
     exec /fixture/out/bun /fixture/out/forge.ts --serve "$@" >/tmp/swarm-forge.log 2>&1
-  ' sh "$checkout" "$merge_case" "$reported_review_decisions" "$ci_inspection" "$merge_revalidation"
+  ' sh "$checkout" "$merge_case" "$reported_review_decisions" "$ci_inspection" \
+    "$merge_revalidation" "$review_revalidation"
   wait_for 'synthetic GitHub API' 40 0.25 forge_json ready >/dev/null
 
   base=$(worker_git rev-parse refs/heads/dev)
@@ -777,6 +778,9 @@ run_swarm_review() (
   fi
   if [[ $pinned_review_handoff == 1 ]]; then
     begin_pinned_review_handoff
+  fi
+  if [[ $review_revalidation == 1 ]]; then
+    verify_revoked_review_preflight
   fi
   historical_review="$evidence_dir/review-action-$historical_review_event"
   begin_lost_review_action "$historical_review" "$old" "$historical_review_event" "$historical_review_note"
@@ -920,8 +924,14 @@ run_swarm_review() (
   worker_git config --unset-all remote.origin.pushurl
 
   docker exec "$owner" sh -c 'printf "%s %s\n" "$1" "$2" >/tmp/swarm-publish-lose-ack' sh "$old" "$revised"
+  if [[ $review_revalidation == 1 ]]; then
+    begin_review_action_preflight "$evidence_dir/review-revalidation-selection"
+  fi
   publish_revision --expect-head "$old" --commit "$revised" >"$evidence_dir/published.json"
   jq -e '.status == "published" and .review == "observed"' "$evidence_dir/published.json" >/dev/null
+  if [[ $review_revalidation == 1 ]]; then
+    verify_changed_review_preflight "$evidence_dir/review-revalidation-selection"
+  fi
   test "$(receive_count)" -eq "$((initial_pushes + 1))"
   test "$(bare_git rev-parse "$feature_ref")" = "$revised"
   test "$(bare_git show "$revised:fixture.txt")" = PASS

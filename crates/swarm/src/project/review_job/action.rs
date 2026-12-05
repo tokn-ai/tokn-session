@@ -20,7 +20,10 @@ use super::super::{
   reviews::{ReportedReviewDecision, ReviewDecision, ReviewDecisionInput},
   transport::retryable_project_read,
 };
-use super::{ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, selected, verify_selected};
+use super::{
+  ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, read_review_pull, resolve_review_link, selected,
+  verify_review_selection, verify_selected_pull,
+};
 
 const VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 8 * 1024;
@@ -230,16 +233,19 @@ impl ReviewJobs<'_> {
 
     let view = self.current(job).await?;
     let evidence = selected(&view, revision.0, revision.1)?;
-    let link = forge_link(&view.link);
-    let _operation = store.lock(id)?;
     let auth = ReviewAuth::connect().await?;
-    verify_selected(&link, evidence).await?;
+    let link = resolve_review_link(&auth, &view.link).await?;
+    let pull = read_review_pull(&auth, &link).await?;
+    verify_selected_pull(&pull, evidence)?;
+    let latest = self.current(job).await?;
+    verify_review_selection(&view, &latest, revision.0, revision.1)?;
+    let _operation = store.lock(id)?;
     let mut record = Intent {
       version: VERSION,
       request_id: id,
       job,
-      link: view.link,
-      epoch: view.epoch,
+      link: latest.link,
+      epoch: latest.epoch,
       base_sha: revision.0.into(),
       head_sha: revision.1.into(),
       event,

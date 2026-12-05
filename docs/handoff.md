@@ -94,12 +94,17 @@ inboxes show the pin and whether the open PR has superseded it.
 authorization. A replay returns the original request without retargeting it.
 Explicit coordinator imports include the same pin. State format 15 retains the
 handoff, and upgraded V2 clients opt in to its private peer response fields.
-Fresh GitHub reviews reserve a private request before submission. Swarm uses
-the same GitHub CLI credential for account verification and submission. The
-original project member and GitHub account can inspect the saved request with
+Fresh approvals, change requests, and comments use one verified GitHub CLI
+credential to check the linked PR and submit the review. After the GitHub
+read, Swarm rechecks project access and the selected open PR, epoch, and
+commit pair before reserving a private request. A same-epoch CI update can
+arrive during the check. The original project member and GitHub account can
+inspect the saved request with
 `project review-action-status` after an interrupted response. Recovery checks
 the original submission by ID and reports whether it covers an older revision
 when the current review can be verified.
+The Grok SSH fixture opt-in `SWARM_FIXTURE_REVIEW_REVALIDATION=1` exercises
+member revocation and a superseded review while the GitHub read is in flight.
 `project share-review-decision JOB --request-id UUID` lets that same member
 and account share a confirmed approval or change request. Teammates see the
 reporter and exact commit pair in task progress, review history, and the
