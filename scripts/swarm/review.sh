@@ -13,8 +13,11 @@ run_swarm_review() (
   if [[ $pinned_review_handoff == 1 ]]; then
     source "$scenario_dir/pinned-review-handoff.sh"
   fi
-  if [[ $merge_status_check == 1 ]]; then
+  if [[ $merge_status_check == 1 || $merge_revalidation == 1 ]]; then
     source "$scenario_dir/merge-status.sh"
+  fi
+  if [[ $merge_revalidation == 1 ]]; then
+    source "$scenario_dir/merge-revalidation.sh"
   fi
   if [[ $ci_inspection == 1 ]]; then
     source "$scenario_dir/ci-inspection.sh"
@@ -699,7 +702,7 @@ run_swarm_review() (
 
   docker exec -d "$owner" sh -c '
     exec /fixture/out/bun /fixture/out/forge.ts --serve "$@" >/tmp/swarm-forge.log 2>&1
-  ' sh "$checkout" "$merge_case" "$reported_review_decisions" "$ci_inspection"
+  ' sh "$checkout" "$merge_case" "$reported_review_decisions" "$ci_inspection" "$merge_revalidation"
   wait_for 'synthetic GitHub API' 40 0.25 forge_json ready >/dev/null
 
   base=$(worker_git rev-parse refs/heads/dev)
@@ -1094,6 +1097,9 @@ run_swarm_review() (
     verify_open_merge_status
   fi
   selected_merge=(merge "$job" --expect-base "$base" --expect-head "$revised")
+  if [[ $merge_revalidation == 1 ]]; then
+    verify_revoked_merge_preflight
+  fi
   merge_puts=1
   case $merge_case in
     base_moved)
@@ -1137,20 +1143,24 @@ run_swarm_review() (
       fi
       ;;
     poll_failure)
-      expect_unverified_squash merge-poll-failure
-      forge_json audit >"$evidence_dir/merge-poll-failure-audit.json"
-      merged=$(jq -er '.merge.sha' "$evidence_dir/merge-poll-failure-audit.json")
-      merge_request_id=$(jq -er '
-        .merge_admission as $uuid | select(($uuid | test("^[a-f0-9-]{36}$")) and
-          .merge_polls == [{actor:"reviewer", uuid:$uuid, status:503}]) | $uuid
-      ' "$evidence_dir/merge-poll-failure-audit.json")
-      grep -Fq -- "$merge_request_id" "$evidence_dir/merge-poll-failure.log"
-      verify_squash "$base" "$merged"
-      verify_merge_requests "$evidence_dir/merge-poll-failure-audit.json" "$base" "$merged" '[]'
       merge_read_statuses='[200]'
-      if [[ $merge_status_check == 1 ]]; then
-        verify_interrupted_merge_status merge-status-lost-poll pending
-        merge_read_statuses='[200,200]'
+      if [[ $merge_revalidation == 1 ]]; then
+        exercise_pending_merge_revalidation
+      else
+        expect_unverified_squash merge-poll-failure
+        forge_json audit >"$evidence_dir/merge-poll-failure-audit.json"
+        merged=$(jq -er '.merge.sha' "$evidence_dir/merge-poll-failure-audit.json")
+        merge_request_id=$(jq -er '
+          .merge_admission as $uuid | select(($uuid | test("^[a-f0-9-]{36}$")) and
+            .merge_polls == [{actor:"reviewer", uuid:$uuid, status:503}]) | $uuid
+        ' "$evidence_dir/merge-poll-failure-audit.json")
+        grep -Fq -- "$merge_request_id" "$evidence_dir/merge-poll-failure.log"
+        verify_squash "$base" "$merged"
+        verify_merge_requests "$evidence_dir/merge-poll-failure-audit.json" "$base" "$merged" '[]'
+        if [[ $merge_status_check == 1 ]]; then
+          verify_interrupted_merge_status merge-status-lost-poll pending
+          merge_read_statuses='[200,200]'
+        fi
       fi
       ;;
     blocked_ci)
@@ -1183,12 +1193,15 @@ run_swarm_review() (
     printf '%s\n' 'After Git data recovered, the same merge command verified the original squash without sending another request.'
   fi
   if [[ $merge_case == poll_failure ]]; then
-    jq -e --arg uuid "$merge_request_id" --argjson status_check "$merge_status_check" '
+    jq -e --arg uuid "$merge_request_id" --argjson status_check "$((merge_status_check && ! merge_revalidation))" '
       .merge_admission == $uuid and .merge_polls ==
         ([{actor:"reviewer", uuid:$uuid, status:503}, {actor:"reviewer", uuid:$uuid, status:200}] +
           (if $status_check == 1 then [{actor:"reviewer", uuid:$uuid, status:200}] else [] end))
     ' "$evidence_dir/merge-verification-audit.json" >/dev/null
     printf '%s\n' 'After the merge status outage, the same command polled the original admission and verified the squash.'
+    if [[ $merge_revalidation == 1 ]]; then
+      verify_alternate_account_existing_merge
+    fi
   fi
   if [[ $merge_case == blocked_ci ]]; then
     jq -es --arg base "$base" --arg head "$revised" '

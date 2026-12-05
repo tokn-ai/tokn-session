@@ -394,10 +394,6 @@ impl GitHub {
     read_pull(Gh::new(OsStr::new("gh")), repository, number).await
   }
 
-  pub(crate) async fn commit(repository: &Repository, sha: &str) -> Result<GitCommit> {
-    read_git_commit(Gh::new(OsStr::new("gh")), repository, sha).await
-  }
-
   pub(crate) async fn create_pull(
     repository: &Repository,
     base_branch: &str,
@@ -428,19 +424,6 @@ impl GitHub {
 
   pub(crate) async fn reviews(repository: &Repository, number: u64) -> Result<Vec<Review>> {
     read_reviews(Gh::new(OsStr::new("gh")), repository, number).await
-  }
-
-  pub(crate) async fn request_squash(repository: &Repository, number: u64, head: &str) -> Result<MergeAdmission> {
-    request_squash(OsStr::new("gh"), repository, number, head).await
-  }
-
-  pub(crate) async fn wait_squash(
-    repository: &Repository,
-    number: u64,
-    head: Option<&str>,
-    uuid: Uuid,
-  ) -> Result<MergeOutcome> {
-    wait_squash(OsStr::new("gh"), repository, number, head, uuid).await
   }
 
   pub(crate) async fn diff(repository: &Repository, base: &str, head: &str) -> Result<String> {
@@ -508,6 +491,25 @@ impl ReviewAuth {
 
   pub(crate) async fn commit(&self, repository: &Repository, sha: &str) -> Result<GitCommit> {
     read_git_commit(self.gh(), repository, sha).await
+  }
+
+  pub(crate) async fn request_squash(
+    &self,
+    repository: &Repository,
+    number: u64,
+    head: &str,
+  ) -> Result<MergeAdmission> {
+    request_squash(self.gh(), repository, number, head).await
+  }
+
+  pub(crate) async fn wait_squash(
+    &self,
+    repository: &Repository,
+    number: u64,
+    head: Option<&str>,
+    uuid: Uuid,
+  ) -> Result<MergeOutcome> {
+    wait_squash(self.gh(), repository, number, head, uuid).await
   }
 
   pub(crate) async fn merge_status(
@@ -688,7 +690,7 @@ async fn submit_review(
   Ok(review)
 }
 
-async fn request_squash(gh: &OsStr, repository: &Repository, number: u64, head: &str) -> Result<MergeAdmission> {
+async fn request_squash(gh: Gh<'_>, repository: &Repository, number: u64, head: &str) -> Result<MergeAdmission> {
   validate_commit(head)?;
   let endpoint = pull_write_endpoint(repository, number, "merge-async")?;
   let payload = serde_json::to_vec(&MergeRequest {
@@ -697,7 +699,7 @@ async fn request_squash(gh: &OsStr, repository: &Repository, number: u64, head: 
     merge_action: DIRECT_MERGE,
     bypass_rules: false,
   })?;
-  let (status, data) = versioned_request(Gh::new(gh), "PUT", &endpoint, Some(&payload)).await?;
+  let (status, data) = versioned_request(gh, "PUT", &endpoint, Some(&payload)).await?;
   let (http_status, body) = split_http_response(&data)?;
   if matches!(http_status, 401 | 403 | 404 | 422) {
     let rejection: ForgeErrorResponse =
@@ -736,14 +738,13 @@ async fn request_squash(gh: &OsStr, repository: &Repository, number: u64, head: 
 }
 
 async fn wait_squash(
-  gh: &OsStr,
+  gh: Gh<'_>,
   repository: &Repository,
   number: u64,
   head: Option<&str>,
   uuid: Uuid,
 ) -> Result<MergeOutcome> {
   let endpoint = merge_status_endpoint(repository, number, head, uuid)?;
-  let gh = Gh::new(gh);
   let poll = async {
     loop {
       if let Some(outcome) = read_merge_status(gh, &endpoint, head, uuid).await? {
@@ -1514,6 +1515,14 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
       (200, json!(null)),
       (200, json!({"sha": merge, "parents": [{"sha": "2".repeat(40)}]})),
       (200, json!({"status": "merged", "details": {"sha": merge}})),
+      (
+        202,
+        json!({"status": "pending", "details": {
+          "uuid": admission, "merge_method": "squash", "merge_action": "direct_merge",
+          "expected_head_sha": head, "bypass_rules": false
+        }}),
+      ),
+      (200, json!({"status": "merged", "details": {"sha": merge}})),
     ])?;
     fs::write(fixture.path().join("7.body"), "current review diff\n")?;
     fs::write(fixture.path().join("8.body"), "retained commit diff\n")?;
@@ -1574,6 +1583,14 @@ exec "$dir/gh" "$@"
       auth.merge_status(&repository, 42, Some(&head), admission).await?,
       Some(MergeOutcome::Merged(merge.clone()))
     );
+    assert_eq!(
+      auth.request_squash(&repository, 42, &head).await?,
+      MergeAdmission::Pending(admission)
+    );
+    assert_eq!(
+      auth.wait_squash(&repository, 42, Some(&head), admission).await?,
+      MergeOutcome::Merged(merge.clone())
+    );
     let commit = fs::read_to_string(fixture.path().join("9.args"))?;
     assert!(commit.contains("--method\nGET\n"));
     assert!(commit.ends_with(&format!("repos/example/repo/git/commits/{merge}\n")));
@@ -1584,10 +1601,22 @@ exec "$dir/gh" "$@"
       "Accept: application/vnd.github.diff\nrepos/example/repo/compare/{}...{head}\n",
       pull.base.sha
     )));
-    for call in 1..=10 {
+    let squash = fs::read_to_string(fixture.path().join("11.args"))?;
+    assert!(squash.contains("--method\nPUT\n"));
+    assert!(squash.ends_with("repos/example/repo/pulls/42/merge-async\n"));
+    assert_eq!(
+      serde_json::from_slice::<serde_json::Value>(&fs::read(fixture.path().join("11.input"))?)?,
+      json!({ "sha": head, "merge_method": "squash", "merge_action": "direct_merge", "bypass_rules": false })
+    );
+    let poll = fs::read_to_string(fixture.path().join("12.args"))?;
+    assert!(poll.contains("--method\nGET\n"));
+    assert!(poll.ends_with(&format!("repos/example/repo/pulls/42/merge-async/{admission}\n")));
+    assert!(fs::read(fixture.path().join("12.input"))?.is_empty());
+    for call in 1..=12 {
       let args = fs::read_to_string(fixture.path().join(format!("{call}.args")))?;
       assert!(!args.contains("synthetic-reviewer-token"));
     }
+    assert!(!fixture.path().join("13.args").exists());
     Ok(())
   }
 
@@ -1670,7 +1699,7 @@ exec "$dir/gh" "$@"
     let merged = json!({"status": "merged", "details": {"sha": merged_sha}});
     let (fixture, gh) = fake_gh(&[(202, pending.clone()), (200, merged.clone())])?;
     assert_eq!(
-      request_squash(gh.as_os_str(), &repository, 42, &head).await?,
+      request_squash(Gh::new(gh.as_os_str()), &repository, 42, &head).await?,
       MergeAdmission::Pending(uuid)
     );
     assert!(!fixture.path().join("2.args").exists());
@@ -1683,7 +1712,7 @@ exec "$dir/gh" "$@"
       json!({"sha": head, "merge_method": "squash", "merge_action": "direct_merge", "bypass_rules": false})
     );
     assert_eq!(
-      wait_squash(gh.as_os_str(), &repository, 42, Some(&head), uuid).await?,
+      wait_squash(Gh::new(gh.as_os_str()), &repository, 42, Some(&head), uuid).await?,
       MergeOutcome::Merged(merged_sha.clone())
     );
     let poll = fs::read_to_string(fixture.path().join("2.args"))?;
@@ -1694,13 +1723,17 @@ exec "$dir/gh" "$@"
     let mut bypass = pending.clone();
     bypass["details"]["bypass_rules"] = json!(true);
     let (fixture, gh) = fake_gh(&[(202, bypass), (200, merged.clone())])?;
-    assert!(request_squash(gh.as_os_str(), &repository, 42, &head).await.is_err());
+    assert!(
+      request_squash(Gh::new(gh.as_os_str()), &repository, 42, &head)
+        .await
+        .is_err()
+    );
     assert!(!fixture.path().join("2.args").exists());
 
     let replacement = Uuid::new_v4();
     let (fixture, gh) = fake_gh(&[(200, pending), (200, merged)])?;
     assert!(
-      wait_squash(gh.as_os_str(), &repository, 42, None, replacement)
+      wait_squash(Gh::new(gh.as_os_str()), &repository, 42, None, replacement)
         .await
         .is_err()
     );
@@ -1802,17 +1835,17 @@ exec "$dir/gh" "$@"
       (200, json!({"status": "merged", "details": {"sha": sha}})),
     ])?;
 
-    let request = || request_squash(gh.as_os_str(), &repository, 42, &head);
+    let request = || request_squash(Gh::new(gh.as_os_str()), &repository, 42, &head);
     assert_eq!(request().await?, MergeAdmission::ExistingRequest(uuid));
     assert_eq!(request().await?, MergeAdmission::ExistingRequest(other));
     assert!(request().await.is_err());
     assert!(
-      wait_squash(gh.as_os_str(), &repository, 42, Some(&head), other)
+      wait_squash(Gh::new(gh.as_os_str()), &repository, 42, Some(&head), other)
         .await
         .is_err()
     );
     assert_eq!(
-      wait_squash(gh.as_os_str(), &repository, 42, None, other).await?,
+      wait_squash(Gh::new(gh.as_os_str()), &repository, 42, None, other).await?,
       MergeOutcome::Merged(sha)
     );
     Ok(())
@@ -1848,7 +1881,7 @@ exec "$dir/gh" "$@"
       (200, enqueued),
       (200, json!({"status": "failed", "details": {}})),
     ])?;
-    let request = || request_squash(gh.as_os_str(), &repository, 42, &head);
+    let request = || request_squash(Gh::new(gh.as_os_str()), &repository, 42, &head);
     assert_eq!(request().await?, MergeAdmission::AlreadyMerged("b".repeat(40)));
     for status in [400, 401, 403, 404, 422] {
       assert_eq!(request().await?, MergeAdmission::Rejected(status));
@@ -1859,7 +1892,7 @@ exec "$dir/gh" "$@"
     }
     assert_eq!(request().await?, MergeAdmission::Enqueued);
     let uuid = Uuid::new_v4();
-    let wait = || wait_squash(gh.as_os_str(), &repository, 42, Some(&head), uuid);
+    let wait = || wait_squash(Gh::new(gh.as_os_str()), &repository, 42, Some(&head), uuid);
     assert_eq!(wait().await?, MergeOutcome::Failed);
     assert_eq!(wait().await?, MergeOutcome::Enqueued);
     assert!(wait().await.is_err());
@@ -1874,7 +1907,7 @@ exec "$dir/gh" "$@"
       full_name: "example/repo".into(),
     };
     let gh = fixture.path().join("missing-gh");
-    let error = request_squash(gh.as_os_str(), &repository, 42, &"a".repeat(40))
+    let error = request_squash(Gh::new(gh.as_os_str()), &repository, 42, &"a".repeat(40))
       .await
       .unwrap_err();
     assert_eq!(error.to_string(), "could not launch GitHub CLI");
