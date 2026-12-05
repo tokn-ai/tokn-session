@@ -15,7 +15,7 @@ use std::{
   collections::{BTreeMap, HashSet},
   path::{Path, PathBuf},
   sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::Duration,
@@ -24,6 +24,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
 pub use tokn_interaction_core::validate_zcode_mcp_servers as validate_mcp_replacement;
 use tokn_interaction_core::*;
 use tokn_zcode_protocol::rpc::{NativeSession, SessionDirectory, Snapshot, is_response};
+use tool_visibility::{LaunchFiles, Probe, Verification};
 use transport::Transport;
 pub use turns::{TurnProgress, TurnResult};
 use wire::SnapshotExt;
@@ -63,7 +64,7 @@ struct Inner {
   sequence: Mutex<u64>,
   disconnected: AtomicBool,
   edit_supported: AtomicBool,
-  cli_018_verified: AtomicBool,
+  cli_018: OnceLock<Verification>,
   // Serialize residency transitions while allowing independent controls.
   binding: AsyncMutex<()>,
   sessions: Mutex<HashSet<String>>,
@@ -89,6 +90,16 @@ pub struct ZCodeAdapter {
 
 impl ZCodeAdapter {
   pub async fn launch(options: LaunchOptions) -> Result<Self, InteractionError> {
+    Self::launch_native(options, Some(tool_visibility::VERSION_DEADLINE)).await
+  }
+
+  /// Start a temporary metadata reader with verified native workspace and storage.
+  /// CLI-version-gated controls remain unavailable on this instance.
+  pub async fn launch_for_metadata(options: LaunchOptions) -> Result<Self, InteractionError> {
+    Self::launch_native(options, None).await
+  }
+
+  async fn launch_native(options: LaunchOptions, probe_deadline: Option<Duration>) -> Result<Self, InteractionError> {
     if options.runtime_id.trim().is_empty()
       || !options.directory.is_absolute()
       || !options.directory.is_dir()
@@ -100,13 +111,20 @@ impl ZCodeAdapter {
         "ZCode requires an existing absolute working directory and an absolute database path",
       ));
     }
-    let verified_cli = tool_visibility::probe(&options).await;
+    let launch_files = probe_deadline.map(|deadline| (LaunchFiles::read(&options), deadline));
+    let initial_probe = match &launch_files {
+      Some((Ok(files), deadline)) => files.probe(&options, *deadline).await,
+      _ => Probe::Complete(Verification::Unconfirmed),
+    };
+    let same_launch = launch_files
+      .as_ref()
+      .is_some_and(|(files, _)| files.as_ref().is_ok_and(LaunchFiles::matches));
     let (transport, stdout) = Transport::launch(&options)?;
     let (events, _) = broadcast::channel(128);
     let (storage, mut verified) = watch::channel(None);
     let inner = Arc::new(Inner {
       descriptor: RuntimeDescriptor {
-        runtime_id: options.runtime_id,
+        runtime_id: options.runtime_id.clone(),
         instance_id: uuid::Uuid::new_v4().to_string(),
         provider: Provider::ZCode,
         ownership: Ownership::Managed,
@@ -124,15 +142,15 @@ impl ZCodeAdapter {
             .with(Operation::Respond)
         },
       },
-      directory: options.directory,
-      history_path: options.history_path,
+      directory: options.directory.clone(),
+      history_path: options.history_path.clone(),
       transport,
       storage,
       events,
       sequence: Mutex::new(0),
       disconnected: AtomicBool::new(false),
       edit_supported: AtomicBool::new(false),
-      cli_018_verified: AtomicBool::new(false),
+      cli_018: OnceLock::new(),
       binding: AsyncMutex::new(()),
       sessions: Mutex::new(HashSet::new()),
       session_mutation_gates: Mutex::new(BTreeMap::new()),
@@ -181,11 +199,6 @@ impl ZCodeAdapter {
           "ZCode app-server disconnected during startup",
         ));
       }
-      // With a Node launcher the script can be opened after spawn returns.
-      // Check the probed entrypoints after this app-server is actually ready.
-      inner
-        .cli_018_verified
-        .store(verified_cli.is_some_and(|files| files.matches()), Ordering::Release);
       Ok(())
     })
     .await
@@ -198,6 +211,26 @@ impl ZCodeAdapter {
       let _ = inner.transport.close().await;
       return Err(error);
     }
+    // Node can open the bundle after spawn returns. Recheck the original
+    // witness after native readiness and before treating any probe as evidence.
+    let version = match launch_files {
+      Some((Ok(files), deadline)) if same_launch && files.matches() => match initial_probe {
+        Probe::TimedOutReaped => files.probe(&options, deadline).await.verification(),
+        Probe::Complete(verification) => verification,
+      },
+      Some((Err(verification), _)) => verification,
+      _ => Verification::Unconfirmed,
+    };
+    if !inner.transport.is_live() {
+      let _ = inner.transport.close().await;
+      return Err(InteractionError::unavailable(
+        "ZCode app-server disconnected during startup",
+      ));
+    }
+    inner
+      .cli_018
+      .set(version)
+      .expect("CLI verification finishes once before publication");
     Ok(Self { inner })
   }
 
@@ -320,6 +353,22 @@ impl ZCodeAdapter {
 }
 
 impl Inner {
+  fn verified_cli_is_live(&self) -> bool {
+    self.cli_018.get() == Some(&Verification::Verified) && self.transport.is_live()
+  }
+
+  fn require_verified_cli(&self, feature: &str) -> Result<(), InteractionError> {
+    if !self.transport.is_live() {
+      return Err(InteractionError::unavailable("ZCode app-server is disconnected"));
+    }
+    self
+      .cli_018
+      .get()
+      .copied()
+      .unwrap_or(Verification::Unconfirmed)
+      .require(feature)
+  }
+
   fn workspace(&self) -> Value {
     json!({"workspaceKey": self.directory, "workspacePath": self.directory})
   }
@@ -722,10 +771,8 @@ impl Inner {
     delivery: DeliveryMode,
   ) -> Result<Reply, InteractionError> {
     input.hidden_tools.validate_delivery(Some(delivery))?;
-    if !input.hidden_tools.is_empty() && !self.cli_018_verified.load(Ordering::Acquire) {
-      return Err(InteractionError::unsupported(
-        "This ZCode runtime does not expose verified per-input tool visibility",
-      ));
+    if !input.hidden_tools.is_empty() {
+      self.require_verified_cli("per-input tool visibility")?;
     }
     if (input.text.trim().is_empty() && input.images.is_empty())
       || input.text.chars().count() > tokn_interaction_core::admission::MAX_INPUT_LENGTH
@@ -751,8 +798,9 @@ impl InteractionAdapter for ZCodeAdapter {
     if self.inner.edit_supported.load(Ordering::Acquire) {
       descriptor.capabilities = descriptor.capabilities.with(Operation::EditLastMessage);
     }
-    descriptor.capabilities.per_input_tool_visibility = self.inner.cli_018_verified.load(Ordering::Acquire);
-    descriptor.capabilities.session_mcp_apply = self.supports_session_mcp_replacement();
+    let version_verified = self.inner.verified_cli_is_live();
+    descriptor.capabilities.per_input_tool_visibility = version_verified;
+    descriptor.capabilities.session_mcp_apply = version_verified;
     descriptor
   }
 

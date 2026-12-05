@@ -295,6 +295,13 @@ the shared app-server. The target advances one native generation per apply,
 and its sibling keeps its generation and inherited tools. A reconnected SDK
 client recovers and retries the exact receipt without sending a model prompt.
 
+The ZCode version recovery case delays the first version probe using a
+test-only launcher. The original pinned app-server starts once and the
+daemon verifies its version again before publishing capabilities. The
+fixture then checks hidden-tool and MCP apply support on that runtime,
+including the exact masked and restored native model catalogs and one
+in-place activation that restores MCP inheritance without sending a prompt.
+
 The Grok, Codex and ZCode MCP cases also inspect session capabilities before
 and after runtime teardown. The checks verify the provider's available MCP
 operations and confirm that discovery leaves model and MCP traffic unchanged

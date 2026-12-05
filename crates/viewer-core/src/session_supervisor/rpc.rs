@@ -118,9 +118,7 @@ impl SessionSupervisor {
         .map_err(|error| DeliveryError::not_sent(error.message))?
     };
     if !request.hidden_tools.is_empty() && !binding.capabilities.per_input_tool_visibility {
-      return Err(DeliveryError::not_sent(
-        "This runtime does not support per-input tool visibility",
-      ));
+      return Err(DeliveryError::not_sent(input::UNVERIFIED_TOOL_VISIBILITY));
     }
     let model = if let Some(selection) = &request.model_selection {
       if !binding.capabilities.per_input_model {

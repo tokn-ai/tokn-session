@@ -10,6 +10,8 @@ use std::{future::Future, path::PathBuf};
 pub(crate) use tokn_interaction_core::admission::validate_request;
 pub(crate) use tokn_interaction_core::managed_sessions::MAX_INPUT_LENGTH;
 
+pub(crate) const UNVERIFIED_TOOL_VISIBILITY: &str = "This ZCode runtime has no verified per-input tool visibility.";
+
 #[derive(Clone, Debug)]
 pub(crate) struct InputTarget {
   pub provider: ViewerProvider,

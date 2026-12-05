@@ -206,7 +206,10 @@ impl ViewerService {
         .ensure_rpc_binding(&target, &Uuid::new_v4().to_string())
         .await?;
       let binding = live_binding(&sessions.runtimes, key, Some(&bound.target.instance_id))?;
-      if provider == ViewerProvider::ZCode {
+      // A runtime can bind ordinary sessions without a verified version
+      // witness. Only an apply-capable binding can carry an uncertain MCP
+      // activation that must be checked before confirming attachment.
+      if provider == ViewerProvider::ZCode && binding.capabilities.session_mcp_apply {
         match sessions.runtimes.inspect_zcode_mcp_activation(&binding).await {
           Ok(_) => {}
           Err(error) if error.kind == ErrorKind::Unsupported => {}

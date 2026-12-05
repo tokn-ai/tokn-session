@@ -10,7 +10,7 @@ impl ZCodeAdapter {
   pub async fn inspect_session_mcp_activation(&self, target: &SessionTarget) -> Result<u64, InteractionError> {
     let inner = &self.inner;
     let id = inner.check_target(target)?;
-    self.require_mcp_apply_support()?;
+    self.require_session_mcp_replacement()?;
     inner.require_confirmed_residency(id)?;
     let lifecycle = inner.lifecycle(id).await?;
     inner.check_target(target)?;
@@ -76,15 +76,6 @@ impl ZCodeAdapter {
       RuntimeEventKind::State(inner.session_state(&snapshot)),
     );
     Ok(next_generation)
-  }
-
-  fn require_mcp_apply_support(&self) -> Result<(), InteractionError> {
-    if !self.supports_session_mcp_replacement() {
-      return Err(InteractionError::unsupported(
-        "This runtime does not support verified ZCode session MCP configuration",
-      ));
-    }
-    Ok(())
   }
 }
 

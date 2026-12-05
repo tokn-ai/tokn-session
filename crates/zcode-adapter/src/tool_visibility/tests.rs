@@ -5,6 +5,7 @@ use std::{
 };
 
 const SESSION: &str = "sess_fixture";
+const TEST_PROBE_DEADLINE: Duration = Duration::from_secs(1);
 
 struct FixtureDirectory(PathBuf);
 
@@ -37,10 +38,29 @@ fn options(root: &FixtureDirectory, version: &str, node_prefix: bool) -> LaunchO
     fi
     if [ "$1" = --version ]; then
       [ "$#" = 1 ] || exit 3
+      retry=no
+      if [ -s "$FIXTURE_VERSION_TRACE" ]; then
+        IFS= read -r previous < "$FIXTURE_VERSION_TRACE"
+        retry=yes
+      fi
+      printf '%s\n' "$$" >> "$FIXTURE_VERSION_TRACE"
+      if [ "$retry" = yes ]; then
+        # Native handshake must precede the retry, and the first child must be gone.
+        [ -s "$FIXTURE_TRACE" ] && ! kill -0 "$previous" 2>/dev/null || exit 7
+      fi
+      case "$FIXTURE_VERSION_TIMEOUT:$retry" in
+        always:* | once:no) exec sleep 15 ;;
+        after_output:no) printf '%s\n' "$FIXTURE_VERSION"; exec sleep 15 ;;
+      esac
       if [ -n "${FIXTURE_VERSION_DELAY:-}" ]; then
         sleep "$FIXTURE_VERSION_DELAY" || exit 3
       fi
-      printf '%s\n' "$FIXTURE_VERSION"
+      if [ -n "$FIXTURE_REPLACE_BUNDLE_DURING_PROBE" ]; then
+        printf '%s\n' 'Bundle changed before native startup' > "$FIXTURE_BUNDLE"
+      fi
+      if [ -n "$FIXTURE_VERSION" ]; then
+        printf '%s\n' "$FIXTURE_VERSION"
+      fi
       exit "${FIXTURE_VERSION_EXIT:-0}"
     fi
     [ "$1" = app-server ] && [ "$2" = --stdio ] && [ "$#" = 2 ] || exit 4
@@ -53,7 +73,7 @@ fn options(root: &FixtureDirectory, version: &str, node_prefix: bool) -> LaunchO
       id=${request#*'"id":'}; id=${id%%,*}
       case "$request" in
         *'"method":"runtime/capabilities"'*)
-          printf '{"id":%s,"result":{"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}}\n' "$id"
+          printf '{"id":%s,"result":{"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":%s}}\n' "$id" "${FIXTURE_WORKSPACE_ROUTING:-true}"
           ;;
         *'"method":"v4/command"'*'"type":"sendText"'*)
           command=${request#*'"commandId":"'}; command=${command%%'"'*}
@@ -87,6 +107,10 @@ fn options(root: &FixtureDirectory, version: &str, node_prefix: bool) -> LaunchO
       (
         "FIXTURE_TRACE".into(),
         directory.join("trace.jsonl").to_str().unwrap().into(),
+      ),
+      (
+        "FIXTURE_VERSION_TRACE".into(),
+        directory.join("version.txt").to_str().unwrap().into(),
       ),
       (
         "FIXTURE_BUNDLE".into(),
@@ -123,6 +147,56 @@ fn reads(root: &FixtureDirectory) -> Vec<Value> {
     .lines()
     .map(|line| serde_json::from_str(line).unwrap())
     .collect()
+}
+
+fn version_attempts(root: &FixtureDirectory) -> usize {
+  fs::read_to_string(root.0.join("version.txt")).unwrap().lines().count()
+}
+
+#[tokio::test]
+async fn metadata_startup_negotiates_native_capabilities_without_running_a_version_probe() {
+  let root = FixtureDirectory::new();
+  let adapter = ZCodeAdapter::launch_for_metadata(options(&root, "0.18.0", true))
+    .await
+    .unwrap();
+  assert!(!root.0.join("version.txt").exists());
+  let descriptor = adapter.descriptor();
+  assert!(descriptor.capabilities.supports(Operation::Metadata));
+  assert!(!descriptor.capabilities.per_input_tool_visibility);
+  assert!(!descriptor.capabilities.session_mcp_apply);
+  assert_eq!(
+    adapter.require_session_mcp_replacement().unwrap_err().kind,
+    ErrorKind::Unavailable
+  );
+  let frames = reads(&root);
+  assert_eq!(frames.len(), 1);
+  assert_eq!(frames[0]["method"], "runtime/capabilities");
+  assert_eq!(
+    frames[0]["params"]["hostCapabilities"],
+    json!({"sessionDirectorySource": true, "sessionWorkspaceRouting": true})
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn metadata_startup_rejects_unverified_native_workspaces_and_storage() {
+  for (setting, value, diagnostic) in [
+    ("FIXTURE_WORKSPACE_ROUTING", "false", "verified workspace activation"),
+    ("FIXTURE_DATABASE_ID", "different-database", "history database"),
+  ] {
+    let root = FixtureDirectory::new();
+    let mut options = options(&root, "0.18.0", true);
+    options.environment.insert(setting.into(), value.into());
+    let Err(error) = ZCodeAdapter::launch_for_metadata(options).await else {
+      panic!("metadata startup accepted an unverifiable native handshake");
+    };
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(error.message.contains(diagnostic));
+    assert!(!root.0.join("version.txt").exists());
+    let frames = reads(&root);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["method"], "runtime/capabilities");
+  }
 }
 
 #[tokio::test]
@@ -191,6 +265,7 @@ async fn delayed_pinned_cli_advertises_mcp_apply_and_hides_exact_queued_tools() 
   assert!(descriptor.capabilities.session_mcp_apply);
   assert!(descriptor.capabilities.per_input_tool_visibility);
   assert!(adapter.supports_session_mcp_replacement());
+  assert_eq!(version_attempts(&root), 1);
 
   adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
   adapter
@@ -210,14 +285,104 @@ async fn delayed_pinned_cli_advertises_mcp_apply_and_hides_exact_queued_tools() 
 }
 
 #[tokio::test]
+async fn timed_out_version_recovers_once_after_native_readiness() {
+  let root = FixtureDirectory::new();
+  let mut options = options(&root, "0.18.0", true);
+  options
+    .environment
+    .insert("FIXTURE_VERSION_TIMEOUT".into(), "once".into());
+  let adapter = ZCodeAdapter::launch_native(options, Some(TEST_PROBE_DEADLINE))
+    .await
+    .unwrap();
+  assert_eq!(version_attempts(&root), 2);
+  assert!(adapter.descriptor().capabilities.per_input_tool_visibility);
+  assert!(adapter.descriptor().capabilities.session_mcp_apply);
+  adapter.require_session_mcp_replacement().unwrap();
+  adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+  adapter
+    .execute(request(
+      &adapter,
+      "idle-hidden",
+      DeliveryMode::Queue,
+      HiddenTools::new(["Read"]).unwrap(),
+    ))
+    .await
+    .unwrap();
+  let frames = reads(&root);
+  assert_eq!(frames.len(), 2);
+  assert_eq!(frames[0]["method"], "runtime/capabilities");
+  assert_eq!(frames[1]["method"], "v4/command");
+  assert_eq!(frames[1]["params"]["payload"]["toolDisallowlist"], json!(["Read"]));
+  adapter.close().await.unwrap();
+  assert!(!adapter.supports_session_mcp_replacement());
+  assert_eq!(
+    adapter.require_session_mcp_replacement().unwrap_err().kind,
+    ErrorKind::Unavailable
+  );
+  assert_eq!(version_attempts(&root), 2);
+}
+
+#[tokio::test]
+async fn repeated_version_timeout_never_admits_verified_operations() {
+  let root = FixtureDirectory::new();
+  let mut options = options(&root, "0.18.0", true);
+  options
+    .environment
+    .insert("FIXTURE_VERSION_TIMEOUT".into(), "always".into());
+  let adapter = ZCodeAdapter::launch_native(options, Some(TEST_PROBE_DEADLINE))
+    .await
+    .unwrap();
+  assert_eq!(version_attempts(&root), 2);
+  assert!(!adapter.descriptor().capabilities.per_input_tool_visibility);
+  assert!(!adapter.descriptor().capabilities.session_mcp_apply);
+  assert_eq!(
+    adapter.require_session_mcp_replacement().unwrap_err().kind,
+    ErrorKind::Unavailable
+  );
+  adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
+  let error = adapter
+    .execute(request(
+      &adapter,
+      "idle-hidden",
+      DeliveryMode::Queue,
+      HiddenTools::new(["Read"]).unwrap(),
+    ))
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unavailable);
+  assert_eq!(reads(&root).len(), 1);
+  adapter
+    .execute(request(
+      &adapter,
+      "ordinary",
+      DeliveryMode::Queue,
+      HiddenTools::default(),
+    ))
+    .await
+    .unwrap();
+  assert_eq!(reads(&root).len(), 2);
+  assert_eq!(version_attempts(&root), 2);
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn older_malformed_or_failed_version_keeps_ordinary_queue_available() {
-  for (version, exit) in [("0.17.1", "0"), ("0.18.0\nextra", "0"), ("0.18.0", "1")] {
+  for (version, exit, expected) in [
+    ("0.17.1", "0", ErrorKind::Unsupported),
+    ("0.18.0\nextra", "0", ErrorKind::Unsupported),
+    (&"x".repeat(65), "0", ErrorKind::Unsupported),
+    ("", "1", ErrorKind::Unavailable),
+    ("0.18.0", "1", ErrorKind::Unavailable),
+    ("0.17.1", "1", ErrorKind::Unavailable),
+  ] {
     let root = FixtureDirectory::new();
     let mut options = options(&root, version, false);
     options.environment.insert("FIXTURE_VERSION_EXIT".into(), exit.into());
     let adapter = ZCodeAdapter::launch(options).await.unwrap();
+    assert_eq!(version_attempts(&root), 1);
     assert!(!adapter.descriptor().capabilities.per_input_tool_visibility);
     assert!(!adapter.descriptor().capabilities.session_mcp_apply);
+    assert_eq!(adapter.require_session_mcp_replacement().unwrap_err().kind, expected);
     adapter.inner.sessions.lock().unwrap().insert(SESSION.into());
 
     let error = adapter
@@ -229,7 +394,7 @@ async fn older_malformed_or_failed_version_keeps_ordinary_queue_available() {
       ))
       .await
       .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.kind, expected);
     assert_eq!(reads(&root).len(), 1, "An unverified runtime must see no hidden send");
     adapter
       .execute(request(
@@ -246,27 +411,63 @@ async fn older_malformed_or_failed_version_keeps_ordinary_queue_available() {
 }
 
 #[tokio::test]
+async fn old_banner_before_version_timeout_is_incompatible_without_retry() {
+  let root = FixtureDirectory::new();
+  let mut options = options(&root, "0.17.1", true);
+  options
+    .environment
+    .insert("FIXTURE_VERSION_TIMEOUT".into(), "after_output".into());
+  let adapter = ZCodeAdapter::launch_native(options, Some(TEST_PROBE_DEADLINE))
+    .await
+    .unwrap();
+  assert_eq!(version_attempts(&root), 1);
+  assert_eq!(
+    adapter.require_session_mcp_replacement().unwrap_err().kind,
+    ErrorKind::Unsupported
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn replaced_launcher_or_bundle_no_longer_matches_the_version_probe() {
   let root = FixtureDirectory::new();
   let mut options = options(&root, "0.18.0", true);
-  let files = super::probe(&options).await.unwrap();
-  assert!(files.matches());
+  let files = LaunchFiles::read(&options).unwrap();
   fs::write(&options.arguments[0], b"replacement entrypoint").unwrap();
   assert!(!files.matches());
+  assert_eq!(
+    files.probe(&options, TEST_PROBE_DEADLINE).await,
+    Probe::Complete(Verification::Unconfirmed)
+  );
+  assert!(!root.0.join("version.txt").exists());
   options.arguments.insert(0, "--require".into());
-  assert!(super::probe(&options).await.is_none());
+  assert!(matches!(LaunchFiles::read(&options), Err(Verification::Incompatible)));
 }
 
 #[tokio::test]
 async fn bundle_changed_before_app_server_ready_disables_hidden_tools() {
-  let root = FixtureDirectory::new();
-  let mut options = options(&root, "0.18.0", true);
-  options
-    .environment
-    .insert("FIXTURE_REPLACE_BUNDLE".into(), "yes".into());
-  let adapter = ZCodeAdapter::launch(options).await.unwrap();
-  assert!(!adapter.descriptor().capabilities.per_input_tool_visibility);
-  assert!(!adapter.descriptor().capabilities.session_mcp_apply);
-  assert!(adapter.descriptor().capabilities.supports(Operation::Queue));
-  adapter.close().await.unwrap();
+  for (setting, timeout) in [
+    ("FIXTURE_REPLACE_BUNDLE_DURING_PROBE", ""),
+    ("FIXTURE_REPLACE_BUNDLE", ""),
+    ("FIXTURE_REPLACE_BUNDLE", "once"),
+  ] {
+    let root = FixtureDirectory::new();
+    let mut options = options(&root, "0.18.0", true);
+    options.environment.insert(setting.into(), "yes".into());
+    options
+      .environment
+      .insert("FIXTURE_VERSION_TIMEOUT".into(), timeout.into());
+    let adapter = ZCodeAdapter::launch_native(options, Some(TEST_PROBE_DEADLINE))
+      .await
+      .unwrap();
+    assert_eq!(version_attempts(&root), 1);
+    assert!(!adapter.descriptor().capabilities.per_input_tool_visibility);
+    assert!(!adapter.descriptor().capabilities.session_mcp_apply);
+    assert!(adapter.descriptor().capabilities.supports(Operation::Queue));
+    assert_eq!(
+      adapter.require_session_mcp_replacement().unwrap_err().kind,
+      ErrorKind::Unavailable
+    );
+    adapter.close().await.unwrap();
+  }
 }

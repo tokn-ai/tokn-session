@@ -22,11 +22,7 @@ impl Configuration {
 
   pub(super) fn for_activation(adapter: &ZCodeAdapter, servers: &[McpServer]) -> Result<Self, InteractionError> {
     validate_mcp_replacement(servers)?;
-    if !adapter.supports_session_mcp_replacement() {
-      return Err(InteractionError::unsupported(
-        "This managed ZCode runtime does not support verified session MCP replacement",
-      ));
-    }
+    adapter.require_session_mcp_replacement()?;
     let mut wire = servers.iter().map(stdio_server).collect::<Result<Vec<_>, _>>()?;
     wire.sort_unstable_by_key(|server| server.name);
     let has_replacement = !wire.is_empty();
@@ -72,7 +68,12 @@ pub(super) enum Activation {
 
 impl ZCodeAdapter {
   pub fn supports_session_mcp_replacement(&self) -> bool {
-    self.inner.cli_018_verified.load(Ordering::Acquire) && self.inner.transport.is_live()
+    self.inner.verified_cli_is_live()
+  }
+
+  /// Check the live app-server's startup evidence without issuing any native requests.
+  pub fn require_session_mcp_replacement(&self) -> Result<(), InteractionError> {
+    self.inner.require_verified_cli("session MCP replacement")
   }
 
   /// Create a deferred session with an explicit, nonempty replacement of native file-backed MCP servers.

@@ -301,10 +301,16 @@ fn bearer(profile: &RpcResolvedProfile) -> Option<&str> {
     None
   }
 }
+
+enum LaunchPurpose {
+  Runtime(Option<crate::CodexHumanCommandReviewer>),
+  Metadata,
+}
+
 async fn open(
   id: &str,
   profile: &RpcResolvedProfile,
-  reviewer: Option<crate::CodexHumanCommandReviewer>,
+  purpose: LaunchPurpose,
   session_configuration_directory: Option<PathBuf>,
   grok_subagents: &[GrokSubagent],
 ) -> Result<Handle, RuntimeOpenError> {
@@ -313,11 +319,20 @@ async fn open(
     return open_grok(id, profile, grok_mcp_directory, grok_subagents).await;
   }
   if profile.profile.provider == Provider::Codex {
+    let reviewer = match purpose {
+      LaunchPurpose::Runtime(reviewer) => reviewer,
+      LaunchPurpose::Metadata => None,
+    };
     return open_codex(id, profile, reviewer).await;
   }
-  open_other_provider(id, profile, session_configuration_directory)
-    .await
-    .map_err(RuntimeOpenError::unconfirmed)
+  open_other_provider(
+    id,
+    profile,
+    session_configuration_directory,
+    matches!(purpose, LaunchPurpose::Metadata),
+  )
+  .await
+  .map_err(RuntimeOpenError::unconfirmed)
 }
 
 async fn open_codex(
@@ -379,6 +394,7 @@ async fn open_other_provider(
   id: &str,
   profile: &RpcResolvedProfile,
   session_configuration_directory: Option<PathBuf>,
+  metadata_only: bool,
 ) -> Result<Handle, String> {
   let owned = profile.profile.mode == RpcRuntimeMode::Managed;
   let result = match profile.profile.provider {
@@ -429,16 +445,20 @@ async fn open_other_provider(
       }
       let history_path = tokn_session_zcode::ZCodeSessionSource::new(None).database_path()?;
       let directory = cwd(profile)?;
-      tokn_zcode_adapter::ZCodeAdapter::launch(tokn_zcode_adapter::LaunchOptions {
+      let options = tokn_zcode_adapter::LaunchOptions {
         runtime_id: id.into(),
         executable: path(profile)?,
         arguments: profile.profile.arguments.clone(),
         directory: directory.clone(),
         environment: profile.environment.clone(),
         history_path: history_path.clone(),
-      })
-      .await
-      .map(|adapter| Handle::ZCode {
+      };
+      let adapter = if metadata_only {
+        tokn_zcode_adapter::ZCodeAdapter::launch_for_metadata(options).await
+      } else {
+        tokn_zcode_adapter::ZCodeAdapter::launch(options).await
+      };
+      adapter.map(|adapter| Handle::ZCode {
         adapter: Arc::new(adapter),
         history_path,
         directory,
@@ -780,11 +800,7 @@ impl core_runtime::RuntimeHandle for Handle {
             adapter.create_session_with_id(id, request.model.clone()).await?
           } else {
             validate_zcode_mcp_servers(&request.initial_mcp_servers)?;
-            if !adapter.supports_session_mcp_replacement() {
-              return Err(InteractionError::unsupported(
-                "This ZCode runtime does not support replacing session MCP servers",
-              ));
-            }
+            adapter.require_session_mcp_replacement()?;
             let storage = configuration_directory.clone().ok_or_else(|| {
               InteractionError::unavailable("ZCode session MCP configuration requires private daemon storage")
             })?;
@@ -1017,7 +1033,7 @@ impl Host {
     &self,
     runtime_id: &str,
     profile: &RpcResolvedProfile,
-    reviewer: Option<crate::CodexHumanCommandReviewer>,
+    purpose: LaunchPurpose,
     grok_subagents: Vec<GrokSubagent>,
   ) -> Result<Arc<dyn RuntimeHandle>, RuntimeOpenError> {
     let lease = match (&self.resolver.tool_store, profile.profile.mode) {
@@ -1036,7 +1052,7 @@ impl Host {
       return open(
         runtime_id,
         profile,
-        reviewer,
+        purpose,
         self.session_configuration_directory.clone(),
         &grok_subagents,
       )
@@ -1059,15 +1075,7 @@ impl Host {
           .unwrap_or_else(|error| error.into_inner())
           .push(lease.clone());
       };
-      match open(
-        &id,
-        &profile,
-        reviewer,
-        session_configuration_directory,
-        &grok_subagents,
-      )
-      .await
-      {
+      match open(&id, &profile, purpose, session_configuration_directory, &grok_subagents).await {
         Ok(handle) => {
           let pinned = Arc::new(InstalledHandle {
             handle,
@@ -1273,7 +1281,7 @@ impl core_runtime::RuntimeHost for Host {
         .open_installed(
           runtime_id,
           profile,
-          self.codex_human_command_reviewer.clone(),
+          LaunchPurpose::Runtime(self.codex_human_command_reviewer.clone()),
           Vec::new(),
         )
         .await
@@ -1288,7 +1296,7 @@ impl core_runtime::RuntimeHost for Host {
   ) -> AdapterFuture<'a, Result<Arc<dyn core_runtime::RuntimeHandle>, String>> {
     Box::pin(async move {
       self
-        .open_installed(runtime_id, profile, None, Vec::new())
+        .open_installed(runtime_id, profile, LaunchPurpose::Metadata, Vec::new())
         .await
         .map_err(|error| error.message)
     })
@@ -1300,12 +1308,12 @@ impl core_runtime::RuntimeHost for Host {
     profile: &'a Self::Profile,
     metadata_only: bool,
   ) -> AdapterFuture<'a, Result<Arc<dyn RuntimeHandle>, RuntimeOpenError>> {
-    let reviewer = if metadata_only {
-      None
+    let purpose = if metadata_only {
+      LaunchPurpose::Metadata
     } else {
-      self.codex_human_command_reviewer.clone()
+      LaunchPurpose::Runtime(self.codex_human_command_reviewer.clone())
     };
-    Box::pin(self.open_installed(runtime_id, profile, reviewer, Vec::new()))
+    Box::pin(self.open_installed(runtime_id, profile, purpose, Vec::new()))
   }
 
   fn open_partitioned_with_cleanup<'a>(
@@ -1328,7 +1336,9 @@ impl core_runtime::RuntimeHost for Host {
           "A private Grok runtime requires subagent definitions",
         ));
       }
-      self.open_installed(runtime_id, profile, None, definitions).await
+      self
+        .open_installed(runtime_id, profile, LaunchPurpose::Runtime(None), definitions)
+        .await
     })
   }
 
@@ -1379,14 +1389,20 @@ mod tests {
       description: "Private fixture description".into(),
       developer_instructions: "Private fixture instructions".into(),
     }];
-    let failure = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    let failure = open("fixture-runtime", &profile, LaunchPurpose::Runtime(None), None, &[])
+      .await
+      .err()
+      .unwrap();
     assert!(failure.cleanup_confirmed);
     assert!(failure.message.contains("role names"));
     assert!(!failure.message.contains("Private fixture"));
 
     profile.codex_subagents.clear();
     profile.profile.executable = None;
-    let inherited = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    let inherited = open("fixture-runtime", &profile, LaunchPurpose::Runtime(None), None, &[])
+      .await
+      .err()
+      .unwrap();
     assert!(!inherited.cleanup_confirmed);
   }
 
@@ -1397,13 +1413,19 @@ mod tests {
     profile.profile.provider = Provider::Codex;
     profile.profile.codex_view_image_policy = CodexViewImagePolicy::Disabled;
     profile.profile.mode = RpcRuntimeMode::Attached;
-    let attached = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    let attached = open("fixture-runtime", &profile, LaunchPurpose::Runtime(None), None, &[])
+      .await
+      .err()
+      .unwrap();
     assert!(attached.cleanup_confirmed);
     assert!(attached.message.contains("requires a managed Codex runtime profile"));
 
     profile.profile.mode = RpcRuntimeMode::Managed;
     profile.profile.executable = None;
-    let missing_launch_path = open("fixture-runtime", &profile, None, None, &[]).await.err().unwrap();
+    let missing_launch_path = open("fixture-runtime", &profile, LaunchPurpose::Runtime(None), None, &[])
+      .await
+      .err()
+      .unwrap();
     assert!(missing_launch_path.cleanup_confirmed);
   }
 

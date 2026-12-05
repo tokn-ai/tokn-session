@@ -2,6 +2,9 @@
 
 #[path = "sdk_zcode/mcp_isolation.rs"]
 mod mcp_isolation;
+#[cfg(unix)]
+#[path = "sdk_zcode/version_recovery.rs"]
+mod version_recovery;
 
 use serde_json::{Value, json};
 use std::{

@@ -357,6 +357,11 @@ SDK protocol 24 lets ZCode follow-up inputs hide exact model-visible tool
 names through native V4 Queue delivery on a verified runtime. The bound
 runtime advertises support through input status. The tool set affects the
 exact receipt fingerprint. Inputs with an empty set keep the existing digest.
+Managed ZCode can retry a timed-out version probe once after verifying
+workspace and storage, before publishing capabilities. The first process
+must be reaped and the original launcher and bundle must still match.
+Temporary draft-model probes keep native startup verification and skip the
+version subprocess. A ZCode catalog requires a resident session.
 SDK protocol 25 accepts absolute stdio MCP servers for a verified ZCode
 CLI 0.18.0 session. A nonempty set replaces native file-backed servers at
 creation and cold activation. Revision-checked saved edits apply on the

@@ -132,11 +132,19 @@ async fn save_zcode_fixture(
   snapshot: Option<Value>,
 ) {
   use sha2::{Digest, Sha256};
+  use std::os::unix::fs::PermissionsExt;
   let history = tokn_session_zcode::ZCodeSessionSource::new(None)
     .database_path()
     .unwrap();
   let database_id = format!("{:x}", Sha256::digest(history.to_str().unwrap().as_bytes()));
-  let script = r#"
+  let script = r#"#!/bin/sh
+    if [ "$1" = --version ]; then
+      printf 'version\n' >> "$FIXTURE_VERSION_PROBES"
+      printf '0.18.0\n'
+      exit 0
+    fi
+    # Change the launch witness before readiness so the pinned banner is unconfirmed.
+    printf '\n# started fixture\n' >> "$0"
     printf '{"method":"startup/storageState","params":{"databaseKind":"session","phase":"ready","databaseId":"%s"}}\n' "$FIXTURE_DATABASE_ID"
     while IFS= read -r request; do
       printf '%s\n' "$request" >> "$FIXTURE_REQUESTS"
@@ -156,6 +164,9 @@ async fn save_zcode_fixture(
       printf '{"id":%s,"result":%s}\n' "$request_id" "$result"
     done
   "#;
+  let executable = requests.with_file_name("zcode-fixture");
+  std::fs::write(&executable, script).unwrap();
+  std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
   let current = service.get_rpc_runtime_profiles().await.unwrap();
   service
     .save_rpc_runtime_profile(RpcSaveProfileRequest {
@@ -165,13 +176,17 @@ async fn save_zcode_fixture(
         name: "ZCode creation fixture".into(),
         provider: LiveProvider::ZCode,
         mode: RpcRuntimeMode::Managed,
-        executable: Some("/bin/sh".into()),
-        arguments: vec!["-c".into(), script.into()],
+        executable: Some(executable.to_string_lossy().into_owned()),
+        arguments: Vec::new(),
         working_directory: Some(project.folder_path.clone()),
         endpoint: None,
         environment: Some(BTreeMap::from([
           ("FIXTURE_DATABASE_ID".into(), database_id),
           ("FIXTURE_REQUESTS".into(), requests.to_string_lossy().into_owned()),
+          (
+            "FIXTURE_VERSION_PROBES".into(),
+            requests.with_extension("version.txt").to_string_lossy().into_owned(),
+          ),
           ("FIXTURE_CAPABILITIES".into(), capabilities.to_string()),
           (
             "FIXTURE_SNAPSHOT".into(),
@@ -184,6 +199,28 @@ async fn save_zcode_fixture(
     })
     .await
     .unwrap();
+}
+
+#[cfg(unix)]
+fn zcode_fixture_snapshot(
+  project: &crate::workspace::RegisteredProject,
+  selection: &Value,
+  supports_images: bool,
+) -> Value {
+  json!({
+    "protocol":{"name":"ZCode Protocol","version":1},
+    "session":{
+      "sessionId":"sess_fixture", "sessionKind":"interactive", "model":selection,
+      "workspace":{"workspaceKey":project.folder_path,"workspacePath":project.folder_path}
+    },
+    "projection":{"sessionId":"unknown","status":"idle","turnCount":0},
+    "runtime":{"stateRevision":0,"pendingRequestIds":[]},
+    "settings":{"model":{"current":selection,"available":[{
+      "ref":{"providerId":"fixture","modelId":"vision"}, "label":"Vision",
+      "properties":{"inputFormat":{"supportsImage":supports_images}},
+      "reasoning":{"levels":[{"value":"low"},{"value":"high"}],"defaultLevel":"high"}
+    }]}}
+  })
 }
 
 struct CodexPeer {
@@ -1332,11 +1369,16 @@ async fn zcode_draft_catalog_requires_a_resident_session_and_preserves_native_fa
         Some(plan.configuration.id.as_str())
       );
     } else {
+      let error = result.unwrap_err();
       assert!(
-        result.is_err(),
-        "native startup errors must not become an empty catalog"
+        error.contains("Could not start or connect ZCode"),
+        "expected a sanitized native startup failure, got: {error}"
       );
     }
+    assert!(
+      !requests.with_extension("version.txt").exists(),
+      "cold model discovery must skip the optional CLI version probe"
+    );
     let native: Vec<Value> = std::fs::read_to_string(&requests)
       .unwrap()
       .lines()
@@ -1396,20 +1438,7 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
     let project = project(&service, &directory.path().join("project"));
     let requests = directory.path().join("requests.jsonl");
     let selection = json!({"providerId":"fixture","modelId":"vision","options":{"reasoningLevel":"low"}});
-    let snapshot = json!({
-      "protocol":{"name":"ZCode Protocol","version":1},
-      "session":{
-        "sessionId":"sess_fixture", "sessionKind":"interactive", "model":selection,
-        "workspace":{"workspaceKey":project.folder_path,"workspacePath":project.folder_path}
-      },
-      "projection":{"sessionId":"unknown","status":"idle","turnCount":0},
-      "runtime":{"stateRevision":0,"pendingRequestIds":[]},
-      "settings":{"model":{"current":selection,"available":[{
-        "ref":{"providerId":"fixture","modelId":"vision"}, "label":"Vision",
-        "properties":{"inputFormat":{"supportsImage":supports_images}},
-        "reasoning":{"levels":[{"value":"low"},{"value":"high"}],"defaultLevel":"high"}
-      }]}}
-    });
+    let snapshot = zcode_fixture_snapshot(&project, &selection, supports_images);
     save_zcode_fixture(
       &service,
       &project,
@@ -1506,6 +1535,17 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
     assert_eq!(creates[1]["params"]["sessionId"], "sess_selected");
     assert_eq!(creates[1]["params"]["model"], selection);
     assert_eq!(creates[1]["params"]["thoughtLevel"], "low");
+    assert_eq!(
+      std::fs::read_to_string(requests.with_extension("version.txt")).unwrap(),
+      "version\n"
+    );
+    assert_eq!(
+      native
+        .iter()
+        .filter(|request| request["method"] == "runtime/capabilities")
+        .count(),
+      1
+    );
     assert!(
       !native
         .iter()
@@ -1515,6 +1555,96 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
     assert_eq!(send["params"]["payload"]["modelSelection"], selection);
     service.sessions.shutdown().await;
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_mcp_before_storage() {
+  use tokn_interaction_core::{McpServer, McpTransport, runtime::CreateNativeSessionRequest};
+
+  let directory = tempfile::tempdir().unwrap();
+  let history = directory.path().join("history.db");
+  let service = service(ViewerProvider::ZCode, history.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let requests = directory.path().join("requests.jsonl");
+  let cwd = PathBuf::from(&project.folder_path);
+  let snapshot = zcode_fixture_snapshot(&project, &json!({"providerId":"fixture","modelId":"vision"}), false);
+  save_zcode_fixture(
+    &service,
+    &project,
+    &requests,
+    json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
+    Some(snapshot),
+  )
+  .await;
+
+  let error = service
+    .sessions
+    .runtimes
+    .create_native_session_with_options(
+      LiveProvider::ZCode,
+      None,
+      CreateNativeSessionRequest {
+        working_directory: cwd.clone(),
+        native_id: Some("sess_blocked".into()),
+        model: None,
+        initial_mcp_servers: vec![McpServer {
+          name: "fixture".into(),
+          transport: McpTransport::Stdio {
+            command: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+          },
+        }],
+        provider_options: None,
+      },
+    )
+    .await
+    .err()
+    .expect("a replacement requires verified version support");
+  assert_eq!(error.kind, ErrorKind::Unavailable);
+  // The fixture Viewer has no private MCP directory. Its version error
+  // must take precedence over the storage error and any native creation.
+  assert!(error.message.contains("Could not verify the ZCode CLI version"));
+  assert!(!std::fs::read_to_string(&requests).unwrap().contains("session/create"));
+
+  let created = service
+    .sessions
+    .runtimes
+    .create_native_session(LiveProvider::ZCode, cwd, None, Some("sess_zcode".into()), None)
+    .await
+    .unwrap();
+  assert!(!created.capabilities.session_mcp_apply);
+  let connection = rusqlite::Connection::open(&history).unwrap();
+  connection
+    .execute_batch(include_str!("../../../tests/fixtures/zcode/root_session.sql"))
+    .unwrap();
+  connection
+    .execute("update session set directory = ?1", [&project.folder_path])
+    .unwrap();
+  drop(connection);
+  service.refresh_provider_catalog(ViewerProvider::ZCode).unwrap();
+  let header = tokn_session_zcode::ZCodeSessionSource::new(Some(history))
+    .session_header_exact("sess_zcode")
+    .unwrap();
+  let key = encode_session_key(&locator_for_header(ViewerProvider::ZCode, &header)).unwrap();
+  service
+    .sessions
+    .runtimes
+    .adopt_created(&created, key.clone())
+    .await
+    .unwrap();
+  let before = std::fs::read(&requests).unwrap();
+  let attachment = service
+    .attach_session(SessionControlRequest {
+      session_key: key.clone(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(attachment.session_key, key);
+  assert_eq!(attachment.instance_id, created.target.instance_id);
+  assert_eq!(std::fs::read(&requests).unwrap(), before);
+  service.sessions.shutdown().await;
 }
 
 #[tokio::test]

@@ -204,7 +204,12 @@ impl ViewerService {
         model_result: None,
         request_id: request.request_id,
         status: InputDeliveryStatus::NotSent,
-        message: "This session does not support per-input tool visibility.".into(),
+        message: if target.input.provider == ViewerProvider::ZCode {
+          input::UNVERIFIED_TOOL_VISIBILITY
+        } else {
+          "This session does not support per-input tool visibility."
+        }
+        .into(),
       });
     }
     let grok_queue = if target.input.provider == ViewerProvider::Grok && request.delivery == Some(DeliveryMode::Queue) {

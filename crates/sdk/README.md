@@ -253,6 +253,12 @@ filters the tools advertised to the model for that turn. ZCode continues to
 apply its native execution permissions. A plain follow-up uses the runtime
 configuration again. The receipt fingerprint binds the exact hidden tool names.
 
+The daemon verifies the exact ZCode launcher before advertising version-gated
+tool controls. After a version probe times out, the daemon can retry once
+when it confirms the first process has exited and the app-server has
+verified its workspace and storage. Ordinary attachment and input remain
+available if the daemon cannot confirm the version.
+
 ### ZCode MCP configuration
 
 For ZCode CLI 0.18.0, call `with_initial_mcp_servers` on a prepared
