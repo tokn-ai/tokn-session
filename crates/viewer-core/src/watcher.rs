@@ -1105,20 +1105,43 @@ mod tests {
     assert!(watcher.take_backend_failure());
   }
 
-  #[tokio::test]
-  async fn native_watcher_targets_an_appended_rollout_file() {
-    #[cfg(target_os = "macos")]
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn macos_watcher_coverage_follows_stream_registration() {
     assert_eq!(
       <notify::RecommendedWatcher as notify::Watcher>::kind(),
       notify::WatcherKind::Fsevent,
-      "the viewer smoke test must exercise FSEvents rather than the relay's Kqueue backend"
+      "the macOS Viewer must use the FSEvents backend"
     );
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("codex-sessions");
+    std::fs::create_dir(&root).unwrap();
+    let mut watcher = SessionFileWatcher::new(vec![(ViewerProvider::Codex, root)])
+      .unwrap_or_else(|_| panic!("native watcher creation failed"));
+    let errors = watcher.take_initial_watch_errors();
+    assert!(
+      errors
+        .iter()
+        .all(|error| matches!(error.kind, notify::ErrorKind::WatchStartFailed)),
+      "unexpected FSEvents registration error"
+    );
+    assert_eq!(
+      watcher.covered_providers().contains(&ViewerProvider::Codex),
+      errors.is_empty()
+    );
+    if !errors.is_empty() {
+      eprintln!("FSEvents startup was rejected and the fixture provider remains uncovered.");
+    }
+  }
 
-    // FSEvents canonicalizes the macOS fixture's /tmp alias through /private.
-    // The returned request must still use the configured provider spelling.
-    #[cfg(target_os = "macos")]
-    let directory = tempfile::tempdir_in("/tmp").unwrap();
-    #[cfg(not(target_os = "macos"))]
+  #[cfg_attr(
+    target_os = "macos",
+    ignore = "run separately on a native host with FSEvents delivery"
+  )]
+  #[tokio::test]
+  async fn native_watcher_targets_an_appended_rollout_file() {
+    // The macOS temporary directory can use an alias that FSEvents
+    // canonicalizes. The returned path uses the provider's spelling.
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("codex-sessions");
     std::fs::create_dir(&root).unwrap();
@@ -1127,16 +1150,6 @@ mod tests {
     let mut watcher = SessionFileWatcher::new(vec![(ViewerProvider::Codex, root.clone())])
       .unwrap_or_else(|_| panic!("native watcher creation failed"));
     let errors = watcher.take_initial_watch_errors();
-    #[cfg(target_os = "macos")]
-    if !errors.is_empty()
-      && errors
-        .iter()
-        .all(|error| matches!(error.kind, notify::ErrorKind::WatchStartFailed))
-    {
-      assert!(!watcher.covered_providers().contains(&ViewerProvider::Codex));
-      eprintln!("FSEvents startup was rejected and the fixture provider remains uncovered.");
-      return;
-    }
     assert!(errors.is_empty(), "native watcher registration failed");
     assert!(watcher.covered_providers().contains(&ViewerProvider::Codex));
 

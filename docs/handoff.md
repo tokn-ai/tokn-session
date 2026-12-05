@@ -1886,7 +1886,10 @@ recovery. The catalog runs in the background after the registration attempt.
 OpenCode, ZCode, WorkBuddy, and DSH retain a ten-second *provider-local*
 catalog cadence, and a Codex/Pi root with no working native registration joins
 that subset. This preserves their update latency without repeatedly discovering
-large watched rollout trees. While eligible rows remain unbaselined, a five-second
+large watched rollout trees. The standard macOS tests cover registration and
+periodic recovery. On a native macOS host, run the strict callback smoke separately
+with `cargo test -p tokn-viewer-core --lib native_watcher_targets_an_appended_rollout_file -- --ignored`.
+While eligible rows remain unbaselined, a five-second
 body-only cadence advances the next batch without rediscovering the whole provider.
 Active Codex/Pi JSONL uses retained incremental readers; cold backfill keeps its
 quiet-period and size limits. A body failure remains visible but is not retried each batch;
