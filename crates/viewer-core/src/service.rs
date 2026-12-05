@@ -63,6 +63,8 @@ mod runtimes;
 mod session_app_tools;
 pub use session_app_tools::{RespondSessionAppToolCallRequest, SessionAppToolCalls};
 mod session_control;
+mod session_control_support;
+pub use session_control_support::{SessionControlAvailability, SessionControlRuntime};
 mod session_extensions;
 mod session_interactions;
 pub use session_extensions::{
@@ -73,6 +75,8 @@ pub use session_extensions::{
   SetSessionMcpConfigurationRequest,
 };
 mod session_models;
+mod subagent_capabilities;
+pub use subagent_capabilities::SessionSubagentCapabilities;
 mod trajectory_state;
 mod windows;
 mod zcode_mcp_apply;

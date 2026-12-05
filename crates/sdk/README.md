@@ -522,6 +522,20 @@ Profile reads expose only the role names. After a lost save response, use
 `client.compare_codex_subagents(profile_id, &subagents)` to check the full
 ordered definitions at the returned revision without starting Codex.
 
+### Discover subagent controls
+
+Call `session.subagent_capabilities()` to check saved session settings, active
+child inspection, cancellation, and child interactions independently. Each
+control reports `Available`, `Unsupported`, `NeedsAttachment`, or
+`NeedsRecovery`. An eligible detached session reports `NeedsAttachment`
+until the provider connects and confirms support. `NeedsRecovery` indicates
+an unresolved history or binding. The lookup uses published history and the
+daemon's current binding and sends no provider requests.
+
+Available live controls refer to the returned runtime and instance. Refresh
+the capabilities after attachment or a runtime change. To cancel a child,
+use a current `session.subagents()` observation to prepare its cancellation.
+
 ### Live child inspection
 
 Use `session.subagents()` and `observed.active()` to inspect running children

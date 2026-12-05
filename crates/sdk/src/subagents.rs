@@ -6,6 +6,7 @@ use tokn_viewer_core::{
 };
 
 pub use tokn_interaction_core::{CodexChildStatus, MutationReceiptStatus, Subagent};
+pub use tokn_viewer_core::service::{SessionControlAvailability, SessionControlRuntime, SessionSubagentCapabilities};
 
 /// The active children observed for one native parent on one runtime instance.
 #[derive(Clone, Debug)]
@@ -80,6 +81,22 @@ impl SubagentCancellation {
 }
 
 impl Session {
+  /// Discover subagent controls for the published session without contacting
+  /// its provider or attaching to a runtime.
+  pub async fn subagent_capabilities(&self) -> Result<SessionSubagentCapabilities, Error> {
+    let session_key = self.published_session_key().await?;
+    let result: Result<SessionSubagentCapabilities, InteractionError> = self
+      .client
+      .request(
+        "session_subagent_capabilities",
+        SessionControlRequest {
+          session_key: session_key.clone(),
+        },
+      )
+      .await?;
+    check_capabilities(&session_key, result?)
+  }
+
   /// List active native children using the session's current live binding.
   pub async fn subagents(&self) -> Result<Subagents, Error> {
     let session_key = self.published_session_key().await?;
@@ -152,10 +169,73 @@ impl Session {
   }
 }
 
+fn check_capabilities(
+  session_key: &str,
+  capabilities: SessionSubagentCapabilities,
+) -> Result<SessionSubagentCapabilities, Error> {
+  let live_available = [
+    capabilities.list_children,
+    capabilities.cancel_child,
+    capabilities.child_interactions,
+  ]
+  .contains(&SessionControlAvailability::Available);
+  if capabilities.session_key != session_key
+    || capabilities
+      .runtime
+      .as_ref()
+      .is_some_and(|runtime| runtime.runtime_id.is_empty() || runtime.instance_id.is_empty())
+    || (live_available && capabilities.runtime.is_none())
+  {
+    return Err(Error::InvalidResponse(
+      "The daemon returned subagent capabilities for a different session or without a verified binding.".into(),
+    ));
+  }
+  Ok(capabilities)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[test]
+  fn capabilities_require_the_exact_session_and_a_live_runtime_pair() {
+    let detached = || SessionSubagentCapabilities {
+      session_key: "parent-key".into(),
+      runtime: None,
+      saved_configuration: SessionControlAvailability::Available,
+      list_children: SessionControlAvailability::NeedsAttachment,
+      cancel_child: SessionControlAvailability::NeedsAttachment,
+      child_interactions: SessionControlAvailability::Unsupported,
+    };
+    assert!(check_capabilities("parent-key", detached()).is_ok());
+    assert!(matches!(
+      check_capabilities("other-parent", detached()),
+      Err(Error::InvalidResponse(_))
+    ));
+    let live = |runtime| SessionSubagentCapabilities {
+      runtime,
+      list_children: SessionControlAvailability::Available,
+      ..detached()
+    };
+    assert!(matches!(
+      check_capabilities("parent-key", live(None)),
+      Err(Error::InvalidResponse(_))
+    ));
+    let missing_instance = SessionControlRuntime {
+      runtime_id: "native-runtime".into(),
+      instance_id: String::new(),
+    };
+    assert!(matches!(
+      check_capabilities("parent-key", live(Some(missing_instance))),
+      Err(Error::InvalidResponse(_))
+    ));
+    let bound = SessionControlRuntime {
+      runtime_id: "native-runtime".into(),
+      instance_id: "runtime-instance".into(),
+    };
+    assert!(check_capabilities("parent-key", live(Some(bound))).is_ok());
+  }
 
   fn roster(requires_execution_id: bool, execution_id: Option<&str>) -> Subagents {
     Subagents {

@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 33;
+pub const SDK_PROTOCOL_VERSION: u32 = 34;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -228,6 +228,7 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
         .compare_session_zcode_subagent_configuration(request!("request"))
         .await,
     ),
+    "session_subagent_capabilities" => encode(state.service.session_subagent_capabilities(request!("request")).await),
     "list_session_subagents" => encode(state.service.list_session_subagents(request!("request")).await),
     "cancel_session_subagent" => encode(state.service.cancel_session_subagent(request!("request")).await),
     "get_subagent_cancellation_receipt" => encode(state.service.get_subagent_cancellation_receipt(request!("request"))),
