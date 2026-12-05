@@ -9,6 +9,7 @@ use crate::{print_json, print_line, terminal_text};
 use super::blockers::Blocker;
 use super::integration_close::IntegrationPin;
 use super::reviews::{CiState, FailureDiagnostics, ReviewEvidence, ReviewSummary};
+use super::workspace::{WorkspaceAttentionItem, WorkspaceAttentionKind, WorkspaceReviewPin};
 use super::{JobStatus, ProjectSnapshot, SharedJob, WorktreeStatus};
 
 #[derive(Serialize)]
@@ -75,6 +76,8 @@ struct JobReference<'a> {
 struct PullReference<'a> {
   repository: &'a str,
   number: u64,
+  #[serde(skip)]
+  epoch: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
   merge_commit: Option<&'a str>,
   #[serde(flatten)]
@@ -99,6 +102,14 @@ struct Action {
 
 pub(super) fn project(snapshot: &ProjectSnapshot, member_id: Uuid) -> AttentionView<'_> {
   scoped(snapshot, member_id, None)
+}
+
+pub(super) fn workspace_items(snapshot: &ProjectSnapshot, member_id: Uuid) -> Vec<WorkspaceAttentionItem> {
+  project(snapshot, member_id)
+    .items
+    .into_iter()
+    .filter_map(Item::into_workspace_item)
+    .collect()
 }
 
 pub(super) fn task<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: &str) -> AttentionView<'a> {
@@ -339,6 +350,7 @@ impl<'a> PullReference<'a> {
     Self {
       repository: &review.link.repository,
       number: review.link.number,
+      epoch: review.epoch,
       merge_commit: evidence.and_then(|evidence| evidence.merge_commit.as_deref()),
       evidence: evidence.map(|evidence| PullEvidence {
         base_sha: &evidence.base_sha,
@@ -352,6 +364,49 @@ impl<'a> PullReference<'a> {
 }
 
 impl<'a> Item<'a> {
+  fn into_workspace_item(self) -> Option<WorkspaceAttentionItem> {
+    let kind = match self.kind {
+      Kind::WorkerNeedsInput => WorkspaceAttentionKind::WorkerNeedsInput,
+      Kind::TaskBlocker => WorkspaceAttentionKind::TaskBlocker,
+      Kind::WorktreeMissing => WorkspaceAttentionKind::WorktreeMissing,
+      Kind::JobFailed => WorkspaceAttentionKind::JobFailed,
+      Kind::JobStopped => WorkspaceAttentionKind::JobStopped,
+      Kind::JobUnavailable => WorkspaceAttentionKind::JobUnavailable,
+      Kind::JobReportStale => WorkspaceAttentionKind::JobReportStale,
+      Kind::CiFailing => WorkspaceAttentionKind::CiFailing,
+      Kind::OpenReview => WorkspaceAttentionKind::OpenReview,
+      Kind::ReviewUnobserved => WorkspaceAttentionKind::ReviewUnobserved,
+      Kind::PeerRequests | Kind::FeedbackNeedsConfirmation | Kind::PendingFeedback | Kind::IntegrationPending => {
+        return None;
+      }
+    };
+    if let Some(blocker) = self.blocker {
+      return Some(WorkspaceAttentionItem {
+        kind,
+        task: blocker.task.clone(),
+        job: None,
+        blocker: Some(blocker.id),
+        review: None,
+      });
+    }
+    let job = self.job?;
+    let review = self.pull_request.and_then(|pull| {
+      let evidence = pull.evidence?;
+      Some(WorkspaceReviewPin {
+        epoch: pull.epoch,
+        base_sha: evidence.base_sha.into(),
+        head_sha: evidence.head_sha.into(),
+      })
+    });
+    Some(WorkspaceAttentionItem {
+      kind,
+      task: job.task.into(),
+      job: Some(job.job_id),
+      blocker: None,
+      review,
+    })
+  }
+
   fn blocker(blocker: &'a Blocker) -> Self {
     Self {
       kind: Kind::TaskBlocker,

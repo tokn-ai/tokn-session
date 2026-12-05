@@ -33,7 +33,7 @@ pub struct WorkspaceReviewRevision {
   pub evidence: WorkspaceReviewEvidence,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceReviewPin {
   pub epoch: u64,
@@ -148,7 +148,7 @@ impl WorkspaceConnection {
   }
 }
 
-async fn workspace_review_auth() -> anyhow::Result<ReviewAuth> {
+pub(super) async fn workspace_review_auth() -> anyhow::Result<ReviewAuth> {
   let executable = tokio::task::spawn_blocking(|| {
     let path = std::env::var_os("PATH");
     let fallbacks: &[&Path] = if cfg!(target_os = "macos") {
@@ -168,7 +168,7 @@ pub(super) fn workspace_gh_executable(search_path: Option<&OsStr>, fallbacks: &[
     .or_else(|| fallbacks.iter().find_map(|path| find_executable(path, None)))
 }
 
-fn review_error(error: anyhow::Error) -> WorkspaceError {
+pub(super) fn review_error(error: anyhow::Error) -> WorkspaceError {
   match error.downcast_ref::<ReviewReadError>() {
     Some(ReviewReadError::Unavailable) => WorkspaceError::ReviewUnavailable,
     Some(ReviewReadError::Changed) => WorkspaceError::ReviewChanged,

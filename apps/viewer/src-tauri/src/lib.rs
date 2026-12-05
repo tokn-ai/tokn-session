@@ -102,6 +102,8 @@ pub fn run() {
       commands::swarm::swarm_inspect_worktree,
       commands::swarm::swarm_review_history,
       commands::swarm::swarm_inspect_review,
+      commands::swarm::swarm_send_review_feedback,
+      commands::swarm::swarm_review_feedback_status,
       commands::swarm::swarm_cancel_review_read,
       commands::swarm::swarm_close,
       commands::local::get_session_creation_options,

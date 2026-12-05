@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   cancelSwarmReviewRead, closeSwarmWorkspace, inspectSwarmReview, inspectSwarmWorktree, openSwarmWorkspace,
-  readSwarmReviewHistory, watchSwarmWorkspace,
+  getSwarmReviewFeedbackStatus, readSwarmReviewHistory, sendSwarmReviewFeedback, watchSwarmWorkspace,
 } from "../lib/tauri";
 import type { SwarmLocalWorktree, SwarmReviewDocument, SwarmReviewHistory, SwarmWorkspaceSnapshot } from "../lib/types";
 import { SwarmWorkspace } from "./SwarmWorkspace";
@@ -10,10 +10,12 @@ import { SwarmWorkspace } from "./SwarmWorkspace";
 vi.mock("../lib/tauri", () => ({
   cancelSwarmReviewRead: vi.fn(),
   closeSwarmWorkspace: vi.fn(),
+  getSwarmReviewFeedbackStatus: vi.fn(),
   inspectSwarmReview: vi.fn(),
   inspectSwarmWorktree: vi.fn(),
   openSwarmWorkspace: vi.fn(),
   readSwarmReviewHistory: vi.fn(),
+  sendSwarmReviewFeedback: vi.fn(),
   watchSwarmWorkspace: vi.fn(),
 }));
 
@@ -69,6 +71,7 @@ function snapshot(overrides: Partial<SwarmWorkspaceSnapshot> = {}): SwarmWorkspa
         },
       },
     }],
+    attention: [],
     artifacts: [{ id: "artifact", task: "publish-export", title: "Export examples", author: "writer", revision: 3,
       latest_decision: { outcome: "accepted" } }],
     ...overrides,
@@ -450,6 +453,87 @@ async function openReview() {
   return screen.getByRole("region", { name: "Pinned PR review" });
 }
 
+it("opens the exact failing review from another task and keeps its open PR after CI passes", async () => {
+  const { current, selected, history, document } = reviewFixture();
+  const pin = { epoch: current.epoch, base_sha, head_sha: review_head };
+  const item = { kind: "ci_failing" as const, task: "publish-export", job: "worker", blocker: null, review: pin };
+  const before = { ...selected, tasks: [selected.tasks[1]!, selected.tasks[0]!], attention: [item] };
+  const update = deferred<SwarmWorkspaceSnapshot>();
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: before });
+  watch.mockReturnValueOnce(update.promise);
+  review_history.mockResolvedValue(history);
+  review_document.mockImplementation(async (request) => document(request.pin.epoch === current.epoch ? 0 : 1));
+  render(<SwarmWorkspace />);
+  connect();
+
+  expect(await screen.findByRole("region", { name: "audit-export" })).toBeInTheDocument();
+  const attention = screen.getByRole("region", { name: "Project attention" });
+  expect(attention).toHaveTextContent("CI failing");
+  expect(within(attention).getByRole("list", { name: "Failed checks" })).toHaveTextContent("Export checks Timed out");
+  const ready_review = within(attention).getByRole("button", { name: "Open review for publish-export" });
+  fireEvent.click(ready_review);
+
+  const details = screen.getByRole("region", { name: "publish-export" });
+  const [worker, parallel] = within(details).getAllByRole("article");
+  expect(worker).toHaveFocus();
+  expect(within(parallel!).queryByRole("region", { name: "Pinned PR review" })).not.toBeInTheDocument();
+  const panel = within(worker!).getByRole("region", { name: "Pinned PR review" });
+  await within(panel).findByRole("region", { name: "Pinned diff" });
+  expect(review_document).toHaveBeenNthCalledWith(1, {
+    connection_id: "reviewer-connection", request_id: expect.any(String), job: "worker", pin,
+  });
+  fireEvent.change(within(panel).getByRole("combobox", { name: "Review revision" }), { target: { value: "1" } });
+  await within(panel).findByText("Retained commit comparison");
+  fireEvent.click(ready_review);
+  await waitFor(() => expect(review_document).toHaveBeenNthCalledWith(3, {
+    connection_id: "reviewer-connection", request_id: expect.any(String), job: "worker", pin,
+  }));
+
+  await act(async () => { update.resolve({
+    ...before, revision: 6,
+    attention: [{ ...item, kind: "open_review" }],
+    reviews: [{ ...current, evidence: { ...current.evidence!, ci: "passing", failure_diagnostics: undefined } }],
+  }); });
+  expect(attention).toHaveTextContent("Open pull request");
+  expect(within(attention).queryByRole("list", { name: "Failed checks" })).not.toBeInTheDocument();
+  expect(attention).not.toHaveTextContent("CI failing");
+  expect(within(worker!).getByRole("region", { name: "Pinned PR review" })).toBeInTheDocument();
+  expect(review_history).toHaveBeenCalledTimes(2);
+});
+
+it("keeps attention navigation available through reconnect without opening a stale or mismatched private review", async () => {
+  const { current, selected } = reviewFixture();
+  const item = { kind: "ci_failing" as const, task: "publish-export", job: "worker", blocker: null,
+    review: { epoch: current.epoch, base_sha, head_sha: review_head } };
+  const before = { ...selected, tasks: [selected.tasks[1]!, selected.tasks[0]!], attention: [item] };
+  const reconnect = deferred<SwarmWorkspaceSnapshot>();
+  const current_snapshot = deferred<SwarmWorkspaceSnapshot>();
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: before });
+  watch.mockRejectedValueOnce("unavailable").mockReturnValueOnce(reconnect.promise).mockReturnValueOnce(current_snapshot.promise);
+  render(<SwarmWorkspace />);
+  connect();
+
+  expect(await screen.findByText(/Showing the last project update/)).toBeInTheDocument();
+  const attention = screen.getByRole("region", { name: "Project attention" });
+  fireEvent.click(within(attention).getByRole("button", { name: "Open worker for publish-export" }));
+  const details = screen.getByRole("region", { name: "publish-export" });
+  expect(within(details).getAllByRole("article")[0]).toHaveFocus();
+  expect(within(details).getByRole("button", { name: "Open PR review" })).toBeDisabled();
+  expect(review_history).not.toHaveBeenCalled();
+
+  await waitFor(() => expect(watch).toHaveBeenCalledTimes(2));
+  await act(async () => { reconnect.resolve({ ...before, revision: 6,
+    attention: [{ ...item, review: { ...item.review, head_sha: checkout_head } }],
+  }); });
+  expect(screen.queryByText(/Showing the last project update/)).not.toBeInTheDocument();
+  expect(within(attention).queryByRole("list", { name: "Failed checks" })).not.toBeInTheDocument();
+  fireEvent.click(within(attention).getByRole("button", { name: "Open worker for publish-export" }));
+  expect(review_history).not.toHaveBeenCalled();
+
+  await act(async () => { current_snapshot.resolve({ ...before, revision: 7, attention: [] }); });
+  expect(attention).toHaveTextContent("No items need attention");
+});
+
 it("opens exact current and retained review revisions with escaped text and retains a pin through CI updates", async () => {
   const { current, selected, history, document } = reviewFixture();
   const history_response = deferred<SwarmReviewHistory>();
@@ -684,4 +768,36 @@ it("shows empty, closed, forge error, and live-pair-change review states without
   const reopened = await openReview();
   expect(await within(reopened).findByRole("alert")).toHaveTextContent("The pull request revision changed");
   expect(screen.queryByText("private late diff")).not.toBeInTheDocument();
+});
+
+it("recovers the original feedback receipt after reconnect when the GitHub diff is unavailable", async () => {
+  const { selected, history, document } = reviewFixture();
+  const send = vi.mocked(sendSwarmReviewFeedback);
+  const status = vi.mocked(getSwarmReviewFeedbackStatus);
+  open.mockResolvedValueOnce({ connection_id: "reviewer-connection", snapshot: selected })
+    .mockResolvedValueOnce({ connection_id: "restored-connection", snapshot: selected });
+  review_history.mockResolvedValue(history);
+  review_document.mockResolvedValueOnce(document(0)).mockRejectedValueOnce("forge_unavailable");
+  send.mockRejectedValueOnce("unavailable");
+  render(<SwarmWorkspace />);
+  connect();
+
+  const first = await openReview();
+  fireEvent.change(await within(first).findByRole("textbox", { name: "Feedback for this revision" }),
+    { target: { value: "Fix the observed check" } });
+  fireEvent.click(within(first).getByRole("button", { name: "Send feedback" }));
+  expect(await within(first).findByRole("alert")).toHaveTextContent("Feedback could not be confirmed");
+  const intent = send.mock.calls[0]![0];
+
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  status.mockResolvedValueOnce({ ...intent.pin, id: intent.request_id, job: intent.job,
+    route_to_worker: false, historical: false, delivery: "delivered" });
+  connect();
+  const restored = await openReview();
+  expect(await within(restored).findByRole("alert")).toHaveTextContent("Check GitHub access and try again");
+  expect(await within(restored).findByText("Delivered to the original worker")).toBeInTheDocument();
+  expect(within(restored).queryByRole("button", { name: "Send feedback" })).not.toBeInTheDocument();
+  expect(status).toHaveBeenCalledExactlyOnceWith({ connection_id: "restored-connection", job: intent.job,
+    request_id: intent.request_id, pin: intent.pin });
+  expect(send).toHaveBeenCalledTimes(1);
 });

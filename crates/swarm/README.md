@@ -52,6 +52,13 @@ retry, routed reviewer feedback, exact Git publication, simulated squash
 merge, and worktree cleanup eligibility.
 Evidence is written to the reported directory under `target/swarm-docker`.
 
+For desktop feedback coverage, build the `swarm-workspace-review` example for
+the same Linux target and add it to the artifact directory. Run with
+`SWARM_FIXTURE_WORKSPACE_REVIEW=1` and `--provider grok --transport ssh`. The
+example reads attention and queues feedback through the desktop workspace API.
+The fixture withholds the queue acknowledgement and verifies one worker
+delivery, a passing revision after reconnect, and exact squash.
+
 To exercise required CI at merge time, run the Grok scenario with
 `SWARM_FIXTURE_MERGE_CASE=blocked_ci`. The fixture fails a required check on
 the approved head after the reviewer sees passing CI. The forge admits the
@@ -221,12 +228,26 @@ authenticates with the saved profile and certificate pin. Select a task to see
 its assignee, each worker and checkout, the linked PR, commit-specific CI, and
 artifact decisions.
 
+**Project attention** lists worker input, blockers, interruptions, failing CI,
+and open reviews across all tasks. Choose an item to open its task and worker.
+A current review item opens the exact displayed revision. During reconnect the
+last reported items still link to their tasks while private review reads wait
+for the connection.
+
 Choose **Open PR review** on a linked worker. Pick a verified current or
 retained revision to see its base and head, diff, and GitHub inline comments.
 The Viewer uses the GitHub CLI account available to the desktop app. It checks
 the current PR patch against the selected commit comparison. If the patches
 differ, the Viewer displays the comparison for those commits. Each comment
 shows whether its position is current, historical, or unavailable.
+
+Write feedback below the current open revision. The Viewer verifies the linked
+PR and queues the note for the selected worker and commit pair. For a Grok
+worker, select **Route to the original worker when its runner allows it** to
+request delivery through the runner's existing authorized route. If the
+response is interrupted, reopen that worker's review in the same workspace
+with the original teammate profile. **Check feedback status** reads the
+original request. A retry uses the same note, worker, revision, and request ID.
 
 The task list follows live project revisions and shows when it is reconnecting.
 Revoking the profile clears its shared view. Private coordinator transcripts,

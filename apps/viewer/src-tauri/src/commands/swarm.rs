@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{Runtime, State, WebviewWindow};
 use tokio_util::sync::CancellationToken;
 use tokn_swarm::workspace::{
-  WorkspaceConnection, WorkspaceError, WorkspaceLocalWorktree, WorkspaceReviewDocument, WorkspaceReviewHistory,
-  WorkspaceReviewPin, WorkspaceSnapshot,
+  WorkspaceConnection, WorkspaceError, WorkspaceFeedbackReceipt, WorkspaceLocalWorktree, WorkspaceReviewDocument,
+  WorkspaceReviewHistory, WorkspaceReviewPin, WorkspaceSnapshot,
 };
 use uuid::Uuid;
 
@@ -34,6 +34,7 @@ struct Connected {
   watch: tokio::sync::Mutex<()>,
   inspection: tokio::sync::Mutex<()>,
   review_reads: ReviewReads,
+  feedback: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -87,6 +88,26 @@ pub(crate) struct InspectReviewRequest {
   connection_id: Uuid,
   request_id: Uuid,
   job: Uuid,
+  pin: WorkspaceReviewPin,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SendReviewFeedbackRequest {
+  connection_id: Uuid,
+  job: Uuid,
+  request_id: Uuid,
+  pin: WorkspaceReviewPin,
+  note: String,
+  route_to_worker: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewFeedbackStatusRequest {
+  connection_id: Uuid,
+  job: Uuid,
+  request_id: Uuid,
   pin: WorkspaceReviewPin,
 }
 
@@ -221,6 +242,7 @@ impl SwarmConnections {
       watch: tokio::sync::Mutex::new(()),
       inspection: tokio::sync::Mutex::new(()),
       review_reads: ReviewReads::default(),
+      feedback: tokio::sync::Mutex::new(()),
     }));
     Ok(())
   }
@@ -266,6 +288,21 @@ impl SwarmConnections {
     self.get(window, connection_id)?;
     if matches!(result, Err("access_revoked")) {
       self.close(window, Some(connection_id));
+    }
+    result
+  }
+
+  async fn feedback<T>(
+    &self,
+    window: &str,
+    id: Uuid,
+    connection: &Connected,
+    request: impl Future<Output = Result<T, WorkspaceError>>,
+  ) -> CommandResult<T> {
+    let _feedback = connection.feedback.try_lock().map_err(|_| "busy")?;
+    let result = self.read(window, id, &connection.cancel, request).await;
+    if matches!(result, Err("access_revoked")) {
+      self.close(window, Some(id));
     }
     result
   }
@@ -415,6 +452,50 @@ pub(crate) async fn swarm_inspect_review<R: Runtime>(
 }
 
 #[tauri::command]
+pub(crate) async fn swarm_send_review_feedback<R: Runtime>(
+  window: WebviewWindow<R>,
+  state: State<'_, SwarmConnections>,
+  request: SendReviewFeedbackRequest,
+) -> CommandResult<WorkspaceFeedbackReceipt> {
+  let label = window.label();
+  let connection = state.get(label, request.connection_id)?;
+  state
+    .feedback(
+      label,
+      request.connection_id,
+      &connection,
+      connection.connection.send_review_feedback(
+        request.job,
+        request.request_id,
+        request.pin,
+        request.note,
+        request.route_to_worker,
+      ),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn swarm_review_feedback_status<R: Runtime>(
+  window: WebviewWindow<R>,
+  state: State<'_, SwarmConnections>,
+  request: ReviewFeedbackStatusRequest,
+) -> CommandResult<Option<WorkspaceFeedbackReceipt>> {
+  let label = window.label();
+  let connection = state.get(label, request.connection_id)?;
+  state
+    .feedback(
+      label,
+      request.connection_id,
+      &connection,
+      connection
+        .connection
+        .review_feedback_status(request.job, request.request_id, request.pin),
+    )
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn swarm_cancel_review_read<R: Runtime>(
   window: WebviewWindow<R>,
   state: State<'_, SwarmConnections>,
@@ -461,6 +542,8 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::ReviewUnavailable => "review_unavailable",
     WorkspaceError::ReviewChanged => "review_changed",
     WorkspaceError::ForgeUnavailable => "forge_unavailable",
+    WorkspaceError::InvalidFeedback => "invalid_feedback",
+    WorkspaceError::FeedbackRejected => "feedback_rejected",
   }
 }
 
@@ -663,6 +746,8 @@ mod tests {
         swarm_inspect_worktree,
         swarm_review_history,
         swarm_inspect_review,
+        swarm_send_review_feedback,
+        swarm_review_feedback_status,
         swarm_cancel_review_read,
         swarm_close
       ])
@@ -753,6 +838,34 @@ mod tests {
     assert_eq!(
       invoke(
         &window,
+        "swarm_send_review_feedback",
+        json!({
+          "connection_id": unknown, "request_id": read_id, "job": job, "pin": pin,
+          "note": "Fixture review note", "route_to_worker": true
+        })
+      ),
+      Err(json!("closed"))
+    );
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_review_feedback_status",
+        json!({ "connection_id": unknown, "request_id": read_id, "job": job, "pin": pin })
+      ),
+      Err(json!("closed"))
+    );
+    let status_with_note = invoke(
+      &window,
+      "swarm_review_feedback_status",
+      json!({
+        "connection_id": unknown, "request_id": read_id, "job": job, "pin": pin, "note": "Unexpected note"
+      }),
+    );
+    assert!(status_with_note.is_err());
+    assert_ne!(status_with_note, Err(json!("closed")));
+    assert_eq!(
+      invoke(
+        &window,
         "swarm_cancel_review_read",
         json!({ "connection_id": unknown, "request_id": read_id })
       ),
@@ -762,6 +875,17 @@ mod tests {
     let state = app.state::<SwarmConnections>();
     let (main_id, main) = state.begin("main").unwrap();
     let (_, peer_cancel) = state.begin("peer").unwrap();
+    assert_eq!(
+      invoke(
+        &peer,
+        "swarm_send_review_feedback",
+        json!({
+          "connection_id": main_id, "request_id": read_id, "job": job, "pin": pin,
+          "note": "Fixture review note", "route_to_worker": true
+        })
+      ),
+      Err(json!("closed"))
+    );
     assert_eq!(
       invoke(
         &peer,

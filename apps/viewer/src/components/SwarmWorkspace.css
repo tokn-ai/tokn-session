@@ -99,6 +99,37 @@
 .swarm-workspace__brief { display: grid; gap: 7px; }
 .swarm-workspace__brief .swarm-workspace__text { color: var(--text-soft); }
 
+.swarm-workspace__attention { display: grid; min-width: 0; gap: 9px; }
+
+.swarm-workspace__attention-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
+  align-items: start;
+  gap: 8px;
+  max-height: 18rem;
+  margin: 0;
+  padding: 2px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.swarm-workspace__attention-card {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.swarm-workspace__attention-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; }
+.swarm-workspace__attention-title h3 { margin: 0; font-size: 13px; }
+.swarm-workspace__attention-pr { display: flex; flex-wrap: wrap; gap: 3px 8px; margin: 0; font-size: 12px; }
+.swarm-workspace__attention-checks { font-size: 12px; }
+.swarm-workspace__attention-card button { justify-self: start; margin-top: 3px; }
+
 .swarm-workspace__layout {
   display: grid;
   grid-template-columns: minmax(160px, 1fr) minmax(0, 3fr);
@@ -217,14 +248,14 @@
 .swarm-workspace__inspection-path code { white-space: pre-wrap; }
 
 .swarm-workspace__ci-failures { grid-column: 1 / -1; }
-.swarm-workspace__ci-failures ul {
+.swarm-workspace__check-list {
   display: grid;
   gap: 4px;
   list-style: none;
   margin: 0;
   padding: 0;
 }
-.swarm-workspace__ci-failures li {
+.swarm-workspace__check-list li {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 8px;
