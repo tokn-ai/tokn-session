@@ -41,6 +41,7 @@ async fn codex_app_tool_launch_refuses_an_attached_profile_before_native_startup
       initial_grok_subagents: Vec::new(),
       initial_opencode_tool_denials: Default::default(),
       initial_zcode_subagent_configuration: None,
+      initial_hidden_tools: Default::default(),
       initial_codex_dynamic_tools: vec![CodexDynamicTool {
         namespace: "fixture_app".into(),
         name: "inspect_item".into(),
@@ -766,6 +767,7 @@ async fn prepared_grok_recovery_matches_canonical_definitions_without_launching(
     initial_opencode_tool_denials: Default::default(),
     initial_codex_dynamic_tools: Vec::new(),
     initial_zcode_subagent_configuration: None,
+    initial_hidden_tools: Default::default(),
   };
   let manager = service.creation_manager().unwrap();
   manager
@@ -1622,6 +1624,62 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unverified_zcode_rejects_masked_first_prompt_before_creating_a_native_session() {
+  use crate::workspace::ManagedSessionStatus;
+
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::ZCode, directory.path().join("history.db"));
+  let project = project(&service, &directory.path().join("project"));
+  let requests = directory.path().join("requests.jsonl");
+  save_zcode_fixture(
+    &service,
+    &project,
+    &requests,
+    json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
+    None,
+    None,
+  )
+  .await;
+  let mut creation = request(&project);
+  creation.provider = LiveProvider::ZCode;
+  let attempt = || {
+    let mut request = CreateSessionWithExtensionsRequest::from(CreateSessionWithMcpRequest {
+      creation: creation.clone(),
+      initial_mcp_servers: Vec::new(),
+    });
+    request.initial_hidden_tools = HiddenTools::new(["WebFetch"]).unwrap();
+    request
+  };
+
+  service.create_session_with_extensions(attempt()).await.unwrap();
+  let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let receipt = service
+        .get_prepared_session_with_extensions_receipt(attempt())
+        .await
+        .unwrap()
+        .unwrap();
+      if receipt.status == ManagedSessionStatus::Failed {
+        break receipt;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("The unsupported launch should settle without starting a session");
+  assert_eq!(recovered.request_id, creation.request_id);
+  assert_eq!(recovered.creation_input_state, Some(FirstInputState::NotAttempted));
+  let reason = recovered.message.unwrap();
+  assert!(reason.contains("no verified per-input tool visibility"), "{reason}");
+  assert!(recovered.session_key.is_none());
+  let native = std::fs::read_to_string(requests).unwrap();
+  assert!(!native.contains("session/create"));
+  assert!(!native.contains("v4/command"));
+  service.sessions.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_mcp_before_storage() {
   use tokn_interaction_core::{McpServer, McpTransport, runtime::CreateNativeSessionRequest};
 
@@ -1661,6 +1719,7 @@ async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_m
           },
         }],
         provider_options: None,
+        requires_per_input_tool_visibility: false,
       },
     )
     .await

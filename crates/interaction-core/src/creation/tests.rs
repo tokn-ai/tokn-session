@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::NativeSessionDescriptor;
-use crate::{Capabilities, ImageInput, SessionTarget};
+use crate::{Capabilities, HiddenTools, ImageInput, SessionTarget};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Host {
@@ -11,6 +11,7 @@ struct Host {
   uncertain_send: AtomicBool,
   reject_model: AtomicBool,
   initial_models: Mutex<Vec<Option<ModelIdentity>>>,
+  initial_hidden_tools: Mutex<Vec<HiddenTools>>,
   history_ready: AtomicBool,
   started: Notify,
   create_wait: Mutex<Option<oneshot::Receiver<()>>>,
@@ -28,6 +29,7 @@ impl Default for Host {
       uncertain_send: AtomicBool::new(false),
       reject_model: AtomicBool::new(false),
       initial_models: Mutex::new(Vec::new()),
+      initial_hidden_tools: Mutex::new(Vec::new()),
       history_ready: AtomicBool::new(false),
       started: Notify::new(),
       create_wait: Mutex::new(None),
@@ -87,11 +89,16 @@ impl CreationHost for Host {
     &'a self,
     _created: &'a CreatedNativeSession,
     _id: &'a str,
-    _input: &'a MessageInput,
+    input: &'a MessageInput,
     model: Option<&'a ModelIdentity>,
   ) -> AdapterFuture<'a, Result<(), InteractionError>> {
     Box::pin(async move {
       self.initial_models.lock().unwrap().push(model.cloned());
+      self
+        .initial_hidden_tools
+        .lock()
+        .unwrap()
+        .push(input.hidden_tools.clone());
       if self.reject_model.load(Ordering::SeqCst) {
         return Err(InteractionError::invalid(
           "The created model differs from the requested model",
@@ -583,6 +590,132 @@ async fn initial_extensions_are_exact_in_the_creation_receipt_without_storing_pr
   request.initial_mcp_servers.clear();
   assert_eq!(restored.receipt(&request).unwrap_err().kind, ErrorKind::Conflict);
   assert_eq!(host.creates.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn empty_first_input_mask_preserves_the_fingerprint_with_all_launch_options() {
+  use crate::runtime_plan::{RuntimeConfigurationIdentity, RuntimePlan, RuntimeReuseScope, RuntimeStrategy};
+
+  let mut request = request();
+  request.provider = Provider::ZCode;
+  let plan = RuntimePlan {
+    provider: request.provider,
+    configuration: RuntimeConfigurationIdentity {
+      id: "64f80e49-1898-462c-8a21-598ad0cd405f".into(),
+      revision: 7,
+    },
+    ownership: crate::Ownership::Managed,
+    reuse_scope: RuntimeReuseScope::Project,
+    strategy: RuntimeStrategy::SharedRuntime,
+    working_directory: request.working_directory.clone(),
+  };
+  request.runtime = Some(plan.shared_runtime_selection().unwrap());
+  request.runtime_plan_id = Some(plan.fingerprint().unwrap());
+  request.runtime_plan = Some(plan);
+  request.model = Some(ModelIdentity {
+    model_provider: Some("fixture".into()),
+    model_id: "fixture-model".into(),
+    display_name: Some("Fixture display name".into()),
+  });
+  request.initial_mcp_servers = vec![crate::McpServer::stdio("fixture", "/fixture/mcp")];
+  let prior_options = serde_json::json!({"kind":"managed","profiles":["fixture-role"]});
+  request.provider_options = Some(ProviderCreationOptions::encode(&prior_options).unwrap());
+  let prior_payload = serde_json::to_vec(&(
+    (
+      request.provider,
+      &request.project_id,
+      &request.working_directory,
+      &request.input.text,
+      &request.image_ids,
+      &request.runtime,
+    ),
+    request.model.as_ref().map(crate::runtime::creation_model_identity),
+    &request.runtime_plan,
+    &request.runtime_plan_id,
+  ))
+  .unwrap();
+  let mut prior = Sha256::new();
+  prior.update(prior_payload);
+  prior.update(b"\0session-mcp-v1\0");
+  prior.update(serde_json::to_vec(&request.initial_mcp_servers).unwrap());
+  prior.update(b"\0provider-creation-options-v1\0");
+  prior.update(serde_json::to_vec(&prior_options).unwrap());
+  let expected = format!("{:x}", prior.finalize());
+  assert_eq!(fingerprint(&request).unwrap(), expected);
+
+  request.input.hidden_tools = HiddenTools::new(["WebSearch", "WebFetch"]).unwrap();
+  assert_ne!(fingerprint(&request).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn first_input_hidden_tools_fence_changed_retries_and_survive_restart() {
+  let temporary = tempfile::tempdir().unwrap();
+  let path = temporary.path().join("receipts.json");
+  let host = Arc::new(Host::default());
+  host.uncertain_send.store(true, Ordering::SeqCst);
+  let manager = CreationManager::new(Some(path.clone()), host.clone()).unwrap();
+  let mut request = request();
+  request.provider = Provider::ZCode;
+  request.input.hidden_tools = HiddenTools::new(["WebSearch", "mcp__fixture__lookup"]).unwrap();
+  let mut reordered = request.clone();
+  reordered.input.hidden_tools = HiddenTools::new(["mcp__fixture__lookup", "WebSearch"]).unwrap();
+  let first = manager.create(request.clone()).await.unwrap();
+  let repeated = manager.create(reordered.clone()).await.unwrap();
+  assert_eq!(first.fingerprint, repeated.fingerprint);
+  let snapshot = settled(&manager, &request.request_id).await;
+  assert_eq!(snapshot.first_input, FirstInputState::Uncertain);
+  assert_eq!(
+    *host.initial_hidden_tools.lock().unwrap(),
+    [request.input.hidden_tools.clone()]
+  );
+  manager.shutdown().await;
+  drop(manager);
+
+  let saved = std::fs::read_to_string(&path).unwrap();
+  assert!(!saved.contains("WebSearch"));
+  assert!(!saved.contains("mcp__fixture__lookup"));
+  let restored = CreationManager::new(Some(path), host.clone()).unwrap();
+  let receipt = restored.receipt(&reordered).unwrap().unwrap();
+  assert_eq!(receipt.first_input, FirstInputState::Uncertain);
+  assert_eq!(restored.create(reordered).await.unwrap().fingerprint, first.fingerprint);
+
+  for tools in [
+    HiddenTools::default(),
+    HiddenTools::new(["WebFetch", "mcp__fixture__lookup"]).unwrap(),
+  ] {
+    let mut changed = request.clone();
+    changed.input.hidden_tools = tools;
+    assert_eq!(restored.receipt(&changed).unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(restored.create(changed).await.unwrap_err().kind, ErrorKind::Conflict);
+  }
+  assert_eq!(host.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(host.sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn first_input_masks_are_rejected_for_other_providers_before_admission_or_receipt_matching() {
+  let host = Arc::new(Host::default());
+  let manager = CreationManager::new(None, host.clone()).unwrap();
+  let mut request = request();
+  request.input.hidden_tools = HiddenTools::new(["WebFetch"]).unwrap();
+  for provider in [
+    Provider::Codex,
+    Provider::Pi,
+    Provider::OpenCode,
+    Provider::Qoder,
+    Provider::Grok,
+    Provider::Dsh,
+  ] {
+    request.provider = provider;
+    assert_eq!(manager.receipt(&request).unwrap_err().kind, ErrorKind::Unsupported);
+    assert_eq!(
+      manager.create(request.clone()).await.unwrap_err().kind,
+      ErrorKind::Unsupported
+    );
+    assert!(manager.get(&request.request_id).unwrap().is_none());
+  }
+  assert_eq!(host.creates.load(Ordering::SeqCst), 0);
+  assert_eq!(host.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

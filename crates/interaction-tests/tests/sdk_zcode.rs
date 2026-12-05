@@ -1,5 +1,7 @@
 //! Exercise the pinned ZCode app-server through the public SDK without egress.
 
+#[path = "sdk_zcode/initial_hidden_tools.rs"]
+mod initial_hidden_tools;
 #[path = "sdk_zcode/live_subagents.rs"]
 mod live_subagents;
 #[path = "sdk_zcode/mcp_form.rs"]
@@ -174,6 +176,29 @@ async fn sdk_hides_zcode_tools_for_one_queued_input() -> TestResult {
 
 fn configure(root: &Path, project_dir: &Path, model: &ModelServer) -> TestResult<RuntimeProfileInput> {
   configure_with_models(root, project_dir, model, &[MODEL], false)
+}
+
+fn install_native_trace(root: &Path, profile: &mut RuntimeProfileInput, record_inputs: bool) -> TestResult<PathBuf> {
+  let script = root.join("zcode-native-trace.cjs");
+  let trace = root.join("zcode-native-trace.txt");
+  fs::write(&script, include_str!("sdk_zcode/native_trace.cjs"))?;
+  fs::write(&trace, [])?;
+  profile
+    .environment
+    .as_mut()
+    .ok_or("Missing ZCode fixture environment")?
+    .extend([
+      ("NODE_OPTIONS".into(), format!("--require=\"{}\"", script.display())),
+      (
+        "TOKN_SDK_ZCODE_NATIVE_TRACE".into(),
+        trace.to_string_lossy().into_owned(),
+      ),
+      (
+        "TOKN_SDK_ZCODE_TRACE_INPUTS".into(),
+        if record_inputs { "1" } else { "0" }.into(),
+      ),
+    ]);
+  Ok(trace)
 }
 
 fn configure_with_models(

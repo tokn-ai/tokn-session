@@ -1867,6 +1867,7 @@ async fn create_scoped(
         model: None,
         initial_mcp_servers: vec![],
         provider_options: Some(ProviderCreationOptions::encode(&partition).unwrap()),
+        requires_per_input_tool_visibility: false,
       },
     )
     .await

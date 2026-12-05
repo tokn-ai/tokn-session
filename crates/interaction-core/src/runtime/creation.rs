@@ -16,6 +16,8 @@ pub struct CreateNativeSessionRequest {
   pub model: Option<ModelIdentity>,
   pub initial_mcp_servers: Vec<crate::McpServer>,
   pub provider_options: Option<crate::creation::ProviderCreationOptions>,
+  /// Require verified per-input visibility before creating a native session.
+  pub requires_per_input_tool_visibility: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -55,6 +57,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           model,
           initial_mcp_servers: Vec::new(),
           provider_options: None,
+          requires_per_input_tool_visibility: false,
         },
       )
       .await
@@ -146,6 +149,13 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .start_inner(&profile_id, revision, partition.as_ref(), Some(provider))
       .await
       .map_err(InteractionError::unavailable)?;
+    if request.requires_per_input_tool_visibility
+      && !(info.capabilities.per_input_tool_visibility && info.capabilities.supports(Operation::Queue))
+    {
+      return Err(InteractionError::unsupported(
+        "The selected runtime has no verified per-input tool visibility for Queue delivery",
+      ));
+    }
     if let Some(id) = native_id {
       self.reserve_created_owner(provider, id, &info).await?;
     }

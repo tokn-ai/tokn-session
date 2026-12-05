@@ -490,6 +490,7 @@ async fn create_binding(
         model: None,
         initial_mcp_servers: Vec::new(),
         provider_options: options,
+        requires_per_input_tool_visibility: false,
       },
     )
     .await?;

@@ -1,3 +1,4 @@
+use super::session_creation::SessionCreationExtensions;
 use super::*;
 use crate::rpc_runtime::zcode_subagent_config;
 use crate::workspace::{
@@ -8,11 +9,26 @@ use tokn_codex_protocol::rpc::validate_codex_dynamic_tools;
 use tokn_grok_protocol::subagents::validate_session_subagents;
 use tokn_interaction_core::creation::ProviderCreationOptions;
 
+fn split_creation_request(
+  request: CreateSessionWithExtensionsRequest,
+) -> Result<(CreateProjectSessionRequest, SessionCreationExtensions), String> {
+  let provider_options = provider_creation_options(&request)?;
+  let extensions = SessionCreationExtensions {
+    provider_options,
+    mcp_servers: request.initial_mcp_servers,
+    hidden_tools: request.initial_hidden_tools,
+  };
+  Ok((request.creation, extensions))
+}
+
 fn provider_creation_options(
   request: &CreateSessionWithExtensionsRequest,
 ) -> Result<Option<ProviderCreationOptions>, String> {
   use tokn_interaction_core::Provider;
 
+  if !request.initial_hidden_tools.is_empty() && request.creation.provider != Provider::ZCode {
+    return Err("Initial hidden tools require a ZCode launch".into());
+  }
   let subagents = &request.initial_grok_subagents;
   match request.creation.provider {
     Provider::Grok => tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers),
@@ -80,7 +96,9 @@ impl ViewerService {
     &self,
     request: CreateProjectSessionRequest,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
-    self.admit_project_session(request, Vec::new(), None).await
+    self
+      .admit_project_session(request, SessionCreationExtensions::default())
+      .await
   }
 
   pub async fn create_session_with_mcp(
@@ -99,17 +117,14 @@ impl ViewerService {
     &self,
     request: CreateSessionWithExtensionsRequest,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
-    let provider_options = provider_creation_options(&request).map_err(SessionCreationError::not_started)?;
-    self
-      .admit_project_session(request.creation, request.initial_mcp_servers, provider_options)
-      .await
+    let (creation, extensions) = split_creation_request(request).map_err(SessionCreationError::not_started)?;
+    self.admit_project_session(creation, extensions).await
   }
 
   async fn admit_project_session(
     &self,
     request: CreateProjectSessionRequest,
-    initial_mcp_servers: Vec<tokn_interaction_core::McpServer>,
-    provider_options: Option<ProviderCreationOptions>,
+    extensions: SessionCreationExtensions,
   ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
     self
       .check_managed_workspace()
@@ -143,10 +158,7 @@ impl ViewerService {
       ));
     }
     if request.provider != tokn_interaction_core::Provider::Pi {
-      if let Some(snapshot) = self
-        .existing_rpc_creation(&request, &initial_mcp_servers, provider_options.as_ref())
-        .await?
-      {
+      if let Some(snapshot) = self.existing_rpc_creation(&request, &extensions).await? {
         return Ok(snapshot);
       }
     } else {
@@ -182,7 +194,7 @@ impl ViewerService {
       .preflight_creation_runtime(&request, &project)
       .await
       .map_err(SessionCreationError::not_started)?;
-    if request.provider == tokn_interaction_core::Provider::Codex && provider_options.is_some() {
+    if request.provider == tokn_interaction_core::Provider::Codex && extensions.provider_options.is_some() {
       if runtime_plan.ownership != tokn_interaction_core::Ownership::Managed {
         return Err(SessionCreationError::not_started(
           "Dynamic app tools require a managed Codex runtime",
@@ -232,14 +244,7 @@ impl ViewerService {
       .map_err(SessionCreationError::not_started)?;
     if request.provider != tokn_interaction_core::Provider::Pi {
       return self
-        .start_rpc_creation(
-          request,
-          project,
-          images,
-          runtime_plan,
-          initial_mcp_servers,
-          provider_options,
-        )
+        .start_rpc_creation(request, project, images, runtime_plan, extensions)
         .await;
     }
     let snapshot = self
@@ -304,20 +309,19 @@ impl ViewerService {
     self.check_managed_workspace()?;
     let service = self.clone();
     tokio::task::spawn_blocking(move || {
-      let creation = &request.creation;
-      validate_creation_command(creation)?;
-      let options = provider_creation_options(&request)?;
+      let (creation, extensions) = split_creation_request(request)?;
+      validate_creation_command(&creation)?;
       if creation.provider == tokn_interaction_core::Provider::Pi {
-        validate_pi_runtime(creation)?;
+        validate_pi_runtime(&creation)?;
         if let Ok(manager) = service.creation_manager()
           && manager.get(&creation.request_id)?.is_some()
         {
           return Err("This creation request ID belongs to another agent".into());
         }
-        return service.sessions.managed.creation_receipt(creation);
+        return service.sessions.managed.creation_receipt(&creation);
       }
       service
-        .matching_rpc_creation(creation, &request.initial_mcp_servers, options.as_ref())
+        .matching_rpc_creation(&creation, &extensions)
         .map_err(|error| error.message)?
         .map(|receipt| service.creation_snapshot(receipt))
         .transpose()

@@ -1,4 +1,4 @@
-use super::{MODEL, configure_with_models, wait_idle};
+use super::{MODEL, configure_with_models, install_native_trace, wait_idle};
 use serde_json::{Value, json};
 use std::{
   collections::BTreeSet,
@@ -9,9 +9,8 @@ use std::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, ModelToolCall, TestResult};
 use tokn_session_sdk::{
-  Client, DeliveryMode, Error, ErrorKind, HistoryProvider, InputDeliveryStatus, Message, Provider, RuntimeProfileInput,
-  Session, SessionControlAvailability, SessionControlRuntime, SessionQuery, SessionSnapshot,
-  SessionSubagentCapabilities, Uuid,
+  Client, DeliveryMode, Error, ErrorKind, HistoryProvider, InputDeliveryStatus, Message, Provider, Session,
+  SessionControlAvailability, SessionControlRuntime, SessionQuery, SessionSnapshot, SessionSubagentCapabilities, Uuid,
   zcode::{
     ZCodeStockSubagentModels, ZCodeSubagentAttachment, ZCodeSubagentConfiguration, ZCodeSubagentModel,
     ZCodeSubagentProfile, ZCodeSubagentSource,
@@ -158,7 +157,7 @@ async fn sdk_configures_zcode_subagent_profiles_across_recovery() -> TestResult 
     true,
   )?;
   profile.name = PROFILE.into();
-  let trace = install_capability_trace(&root, &mut profile)?;
+  let trace = install_native_trace(&root, &mut profile, false)?;
   let home = PathBuf::from(env::var("HOME")?);
   write_qoder_history(&home, &project_dir)?;
   let native_config = home.join(".zcode/cli/config.json");
@@ -407,25 +406,6 @@ async fn sdk_configures_zcode_subagent_profiles_across_recovery() -> TestResult 
   assert_eq!(fs::read(native_config)?, native_config_before);
   assert_eq!(fs::read_to_string(disk_agent)?, disk_definition);
   Ok(())
-}
-
-fn install_capability_trace(root: &Path, profile: &mut RuntimeProfileInput) -> TestResult<PathBuf> {
-  let script = root.join("zcode-subagent-capability-trace.cjs");
-  let trace = root.join("zcode-subagent-capability-trace.txt");
-  fs::write(&script, include_str!("subagent_capability_trace.cjs"))?;
-  fs::write(&trace, [])?;
-  profile
-    .environment
-    .as_mut()
-    .ok_or("Missing ZCode fixture environment")?
-    .extend([
-      ("NODE_OPTIONS".into(), format!("--require=\"{}\"", script.display())),
-      (
-        "TOKN_SDK_ZCODE_CAPABILITY_TRACE".into(),
-        trace.to_string_lossy().into_owned(),
-      ),
-    ]);
-  Ok(trace)
 }
 
 #[derive(Debug, Eq, PartialEq)]

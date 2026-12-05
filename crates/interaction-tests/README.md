@@ -324,7 +324,14 @@ recovery and a same-request conflict with changed tool names. The queued model
 request omits only those two tools, and the next ordinary input sees both again
 on the same native session.
 
-A second ZCode case installs a local stdio MCP replacement when creating a
+A ZCode creation case hides `WebFetch` and `WebSearch` on the first prompt. A
+same-runtime sibling and the new session's child see both tools, and the next
+ordinary parent input sees them again. The fixture verifies the saved native
+`Read` denial by attempting a local read in each scope. It matches the exact
+native Queue admission, restarts the daemon, and recovers the saved receipt
+with the original mask without sending another prompt.
+
+The ZCode MCP creation case installs a local stdio replacement when creating a
 session. Its same-runtime sibling retains both inherited servers. The fixture
 waits for real `tools/list` responses and checks each model's catalog without
 calling an MCP tool. The replacement survives a daemon restart on the same
@@ -332,7 +339,7 @@ native session. Saving inheritance leaves the live catalog intact, then a cold
 attachment restores both configured servers. Native user and project settings
 remain byte-identical.
 
-A third ZCode case explicitly applies the saved MCP configuration to an idle
+The ZCode live MCP case explicitly applies the saved configuration to an idle
 resident session. It refuses a busy target while a turn is held and a follow-up
 is queued, then replaces and restores the target's catalog without restarting
 the shared app-server. The target advances one native generation per apply,
