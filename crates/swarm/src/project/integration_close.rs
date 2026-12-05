@@ -11,7 +11,9 @@ use super::review_history::ReviewHistoryJobs;
 use super::review_job::ReviewJobs;
 use super::reviews::{ReviewHistory, SharedReviewLink};
 use super::transport::Client;
-use super::{Change, Command, Credential, ProjectError, ProjectResult, Reply, State, cli, invalid, unknown_task};
+use super::{
+  Change, Command, Credential, ProjectError, ProjectResult, ProjectSnapshot, Reply, State, cli, invalid, unknown_task,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +33,44 @@ pub(crate) struct IntegrationCompletion {
   pub(crate) completed_by_name: String,
   pub(crate) link: SharedReviewLink,
   pub(crate) integration: IntegrationPin,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum IntegrationCloseError {
+  Changed,
+  NotAssignee,
+  Unavailable,
+  WrongParent,
+}
+
+impl std::fmt::Display for IntegrationCloseError {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str(match self {
+      Self::Changed => "The selected integration or task changed",
+      Self::NotAssignee => "Only the current task assignee can record verified integration",
+      Self::Unavailable => "The selected task integration is unavailable",
+      Self::WrongParent => "The merge parent differs from the reviewed base",
+    })
+  }
+}
+
+impl std::error::Error for IntegrationCloseError {}
+
+pub(super) struct IntegrationClose<'a> {
+  pub(super) client: &'a Client,
+  pub(super) credential: &'a Credential,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct IntegrationSelection<'a> {
+  pub(super) task: &'a str,
+  pub(super) board_revision: u64,
+  pub(super) pin: &'a IntegrationPin,
+}
+
+pub(super) struct CheckedIntegration<'a> {
+  pub(super) link: SharedReviewLink,
+  assignee: &'a str,
 }
 
 #[derive(Args)]
@@ -54,7 +94,7 @@ pub(super) struct CloseIntegratedArgs {
 }
 
 impl IntegrationPin {
-  fn normalized(mut self) -> Result<Self> {
+  pub(super) fn normalized(mut self) -> Result<Self> {
     ensure!(
       !self.job.is_nil() && self.epoch > 0,
       "Select a worker job and review epoch"
@@ -87,6 +127,127 @@ impl IntegrationPin {
       "The shared PR has yet to confirm this merge commit and head. Refresh the project review"
     );
     Ok(())
+  }
+}
+
+impl IntegrationClose<'_> {
+  pub(super) async fn snapshot(&self) -> Result<ProjectSnapshot> {
+    let snapshot = cli::snapshot(self.client, self.credential).await?;
+    self.member(&snapshot)?;
+    Ok(snapshot)
+  }
+
+  pub(super) fn saved<'a>(
+    &self,
+    snapshot: &'a ProjectSnapshot,
+    selection: IntegrationSelection<'_>,
+  ) -> Result<Option<&'a IntegrationCompletion>> {
+    let saved = snapshot
+      .integration_completions
+      .iter()
+      .find(|completion| completion.task == selection.task);
+    ensure!(
+      saved.is_none_or(|completion| &completion.integration == selection.pin),
+      anyhow::anyhow!("Task already has a different verified completion").context(IntegrationCloseError::Changed)
+    );
+    Ok(saved)
+  }
+
+  fn member<'a>(&self, snapshot: &'a ProjectSnapshot) -> Result<&'a str> {
+    ensure!(
+      snapshot.project_id == self.credential.project_id,
+      "The project response does not match this profile"
+    );
+    snapshot
+      .members
+      .iter()
+      .find(|member| member.id == self.credential.member_id)
+      .map(|member| member.name.as_str())
+      .context("The project response does not contain this teammate")
+  }
+
+  fn task<'a>(&self, snapshot: &'a ProjectSnapshot, task: &str) -> Result<&'a crate::board::Task> {
+    snapshot
+      .tasks
+      .iter()
+      .find(|current| current.id == task)
+      .with_context(|| "The project has no task with that ID")
+      .context(IntegrationCloseError::Unavailable)
+  }
+
+  pub(super) fn require_assignee<'a>(&self, snapshot: &'a ProjectSnapshot, task: &str) -> Result<&'a str> {
+    let assignee = self.member(snapshot)?;
+    ensure!(
+      self.task(snapshot, task)?.assignee == assignee,
+      IntegrationCloseError::NotAssignee
+    );
+    Ok(assignee)
+  }
+
+  pub(super) async fn pending<'a>(
+    &self,
+    snapshot: &'a ProjectSnapshot,
+    selection: IntegrationSelection<'_>,
+  ) -> Result<CheckedIntegration<'a>> {
+    let assignee = self.require_assignee(snapshot, selection.task)?;
+    let task = self.task(snapshot, selection.task)?;
+    ensure!(
+      task.completion.is_none(),
+      anyhow::anyhow!("Task is already complete").context(IntegrationCloseError::Changed)
+    );
+    ensure!(
+      snapshot.board_revision == selection.board_revision,
+      anyhow::anyhow!("Project board changed. Read the current board revision and retry")
+        .context(IntegrationCloseError::Changed)
+    );
+    ensure!(
+      snapshot
+        .jobs
+        .iter()
+        .any(|job| job.task == selection.task && job.id == selection.pin.job),
+      anyhow::anyhow!("The selected job does not belong to this task").context(IntegrationCloseError::Changed)
+    );
+    let history = ReviewHistoryJobs::new(self.client, self.credential)
+      .list(selection.pin.job)
+      .await?;
+    selection
+      .pin
+      .verify_shared_review(&history)
+      .context(IntegrationCloseError::Changed)?;
+    Ok(CheckedIntegration {
+      assignee,
+      link: history.link,
+    })
+  }
+
+  pub(super) async fn publish(
+    &self,
+    selection: IntegrationSelection<'_>,
+    checked: &CheckedIntegration<'_>,
+  ) -> Result<IntegrationCompletion> {
+    let reply = self
+      .client
+      .command(
+        Some(self.credential),
+        Command::CompleteIntegrated {
+          task: selection.task.to_owned(),
+          expected_board_revision: selection.board_revision,
+          integration: selection.pin.clone(),
+        },
+      )
+      .await?;
+    let Reply::IntegratedCompletion(completion) = reply else {
+      bail!("Unexpected verified completion response from the Swarm project host");
+    };
+    ensure!(
+      completion.task == selection.task
+        && completion.completed_by == self.credential.member_id
+        && completion.completed_by_name == checked.assignee
+        && completion.link == checked.link
+        && &completion.integration == selection.pin,
+      "The project host returned a different verified completion"
+    );
+    Ok(completion)
   }
 }
 
@@ -166,74 +327,25 @@ impl CloseIntegratedArgs {
       merge_commit: self.expect_merge,
     }
     .normalized()?;
-    let snapshot = cli::snapshot(client, credential).await?;
-    ensure!(
-      snapshot.project_id == credential.project_id,
-      "The project response does not match this profile"
-    );
-    let assignee = snapshot
-      .members
-      .iter()
-      .find(|member| member.id == credential.member_id)
-      .context("The project response does not contain this teammate")?;
-    let task = snapshot
-      .tasks
-      .iter()
-      .find(|task| task.id == self.task)
-      .context("The project has no task with that ID")?;
-    ensure!(
-      task.assignee == assignee.name,
-      "Only the current task assignee can record verified integration"
-    );
-    let link = if let Some(saved) = snapshot
-      .integration_completions
-      .iter()
-      .find(|completion| completion.task == self.task)
-    {
+    let close = IntegrationClose { client, credential };
+    let selection = IntegrationSelection {
+      task: &self.task,
+      board_revision: self.at,
+      pin: &integration,
+    };
+    let snapshot = close.snapshot().await?;
+    close.require_assignee(&snapshot, &self.task)?;
+    let completion = if let Some(saved) = close.saved(&snapshot, selection)? {
       ensure!(
-        saved.completed_by == credential.member_id && saved.integration == integration,
+        saved.completed_by == credential.member_id,
         "Task already has a different verified completion"
       );
-      saved.link.clone()
+      saved.clone()
     } else {
-      ensure!(task.completion.is_none(), "Task is already complete");
-      ensure!(
-        snapshot.board_revision == self.at,
-        "Project board changed. Read the current board revision and retry"
-      );
-      ensure!(
-        snapshot
-          .jobs
-          .iter()
-          .any(|job| job.task == self.task && job.id == integration.job),
-        "The selected job does not belong to this task"
-      );
-      let history = ReviewHistoryJobs::new(client, credential).list(integration.job).await?;
-      integration.verify_shared_review(&history)?;
-      ReviewJobs::verify_integration(&history.link, &integration).await?;
-      history.link
+      let checked = close.pending(&snapshot, selection).await?;
+      ReviewJobs::verify_integration(&checked.link, &integration).await?;
+      close.publish(selection, &checked).await?
     };
-    let reply = client
-      .command(
-        Some(credential),
-        Command::CompleteIntegrated {
-          task: self.task.clone(),
-          expected_board_revision: self.at,
-          integration: integration.clone(),
-        },
-      )
-      .await?;
-    let Reply::IntegratedCompletion(completion) = reply else {
-      bail!("Unexpected verified completion response from the Swarm project host");
-    };
-    ensure!(
-      completion.task == self.task
-        && completion.completed_by == credential.member_id
-        && completion.completed_by_name == assignee.name
-        && completion.link == link
-        && completion.integration == integration,
-      "The project host returned a different verified completion"
-    );
     if json {
       print_json(&completion)
     } else {

@@ -10,6 +10,9 @@ run_swarm_review() (
   if [[ $verified_integration_close == 1 ]]; then
     source "$scenario_dir/verified-integration-close.sh"
   fi
+  if [[ $workspace_integration_close == 1 ]]; then
+    source "$scenario_dir/workspace-integration-close.sh"
+  fi
   if [[ $pinned_review_handoff == 1 ]]; then
     source "$scenario_dir/pinned-review-handoff.sh"
   fi

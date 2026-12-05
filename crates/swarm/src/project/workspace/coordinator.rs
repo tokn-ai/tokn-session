@@ -31,18 +31,24 @@ impl CoordinatorProfile {
     }
   }
 
-  pub(super) async fn review_action_scope(&self) -> Result<[u8; 32], WorkspaceError> {
+  pub(super) async fn verify_saved(&self) -> Result<(), WorkspaceError> {
     let path = self.path.clone();
     let pin = self.pin;
     tokio::task::spawn_blocking(move || {
-      coordinator::load_original_profile(&path, pin).map_err(|_| WorkspaceError::InvalidProfile)?;
-      let mut scope = blake3::Hasher::new_derive_key("tokn swarm workspace review action profile v1");
-      scope.update(pin.as_bytes());
-      scope.update(path.as_os_str().as_encoded_bytes());
-      Ok(*scope.finalize().as_bytes())
+      coordinator::load_original_profile(&path, pin)
+        .map(|_| ())
+        .map_err(|_| WorkspaceError::InvalidProfile)
     })
     .await
     .map_err(|_| WorkspaceError::InvalidProfile)?
+  }
+
+  pub(super) async fn review_action_scope(&self) -> Result<[u8; 32], WorkspaceError> {
+    self.verify_saved().await?;
+    let mut scope = blake3::Hasher::new_derive_key("tokn swarm workspace review action profile v1");
+    scope.update(self.pin.as_bytes());
+    scope.update(self.path.as_os_str().as_encoded_bytes());
+    Ok(*scope.finalize().as_bytes())
   }
 }
 

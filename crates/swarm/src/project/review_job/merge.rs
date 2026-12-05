@@ -9,7 +9,7 @@ use crate::forge::{GitCommit, GitHubCliNotStarted, MergeAdmission, MergeOutcome,
 use crate::review::ReviewLink;
 
 use super::super::Credential;
-use super::super::integration_close::IntegrationPin;
+use super::super::integration_close::{IntegrationCloseError, IntegrationPin};
 use super::{
   CiState, ProjectReview, ReviewActionSelection, ReviewJobs, ReviewReadError, SharedReviewLink, cli, pull_evidence,
   read_review_pull, resolve_review_link, selected, verify_review_selection, verify_selected_pull,
@@ -142,18 +142,34 @@ impl<'a> AttemptFile<'a> {
 
 impl ReviewJobs<'_> {
   pub(in crate::project) async fn verify_integration(link: &SharedReviewLink, pin: &IntegrationPin) -> Result<()> {
+    let auth = ReviewAuth::connect().await?;
+    Self::verify_integration_with_auth(link, pin, &auth).await
+  }
+
+  pub(in crate::project) async fn verify_integration_with_auth(
+    link: &SharedReviewLink,
+    pin: &IntegrationPin,
+    auth: &ReviewAuth,
+  ) -> Result<()> {
     validate_commit(&pin.base_sha).context("Use the full base SHA from the selected PR review")?;
     validate_commit(&pin.head_sha).context("Use the full head SHA from the selected PR review")?;
     validate_commit(&pin.merge_commit).context("Use the full merge commit SHA from the selected integration")?;
 
-    let auth = ReviewAuth::connect().await?;
-    let link = resolve_review_link(&auth, link).await?;
-    let pull = auth.pull(&link.repository, link.number).await?;
-    let commit = selected_integration_commit(&link, &pull, pin)?;
+    let link = resolve_review_link(auth, link)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    let pull = auth
+      .pull(&link.repository, link.number)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    let commit = selected_integration_commit(&link, &pull, pin).context(IntegrationCloseError::Changed)?;
 
     // The PR's current base tip can advance independently of this immutable commit's parent.
-    let object = auth.commit(&link.repository, &commit).await?;
-    reviewed_parent(&object, &pin.base_sha.to_ascii_lowercase())?;
+    let object = auth
+      .commit(&link.repository, &commit)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    reviewed_parent(&object, &pin.base_sha.to_ascii_lowercase()).context(IntegrationCloseError::WrongParent)?;
     Ok(())
   }
 

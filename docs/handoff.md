@@ -205,6 +205,15 @@ Each eligible epoch stays selectable. When the original pair is unavailable,
 the item opens review history. State format 16 remembers which retained epochs
 were observed open and ready for review, including an epoch whose final sample
 is merged. Compatible V2 clients opt in to the pending integration pins.
+The Viewer opens the matching retained revision from the assignee's project
+attention. Preview verifies the immutable squash parent and shows the board
+revision, original commit pair, and worker's shared checkout lineage. The
+assignee confirms to record completion. Any teammate can see the attributed
+completion after reconnecting, including the original review and worker link.
+The exact local checkout remains inspectable by its runner.
+`SWARM_FIXTURE_WORKSPACE_INTEGRATION_CLOSE=1` exercises the Viewer path in the
+isolated Grok SSH fixture. Use `SWARM_FIXTURE_MERGE_CASE=base_moved` to verify
+rejection when the forge actually squashed onto another parent.
 An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Bounded

@@ -17,6 +17,7 @@ use super::*;
 
 mod coordinator;
 mod dispatch;
+mod integration;
 #[cfg(unix)]
 mod review;
 

@@ -57,6 +57,10 @@ Set SWARM_FIXTURE_REPORTED_REVIEW_DECISIONS=1 to share recovered GitHub review
 decisions on the original and revised heads in the Grok scenario.
 Set SWARM_FIXTURE_VERIFIED_INTEGRATION_CLOSE=1 to close the exact reviewed
 squash in the Grok SSH scenario. Combine with base_moved to reject wrong ancestry.
+Set SWARM_FIXTURE_WORKSPACE_INTEGRATION_CLOSE=1 with Grok SSH --artifacts to
+close an exact squash through the Viewer and reopen the saved completion on both
+profiles. Include swarm-workspace-integration-close in DIRECTORY. Use base_moved
+to exercise rejection of a squash onto a different parent.
 Set SWARM_FIXTURE_PINNED_REVIEW_HANDOFF=1 to hand off exact PR revisions between
 teammates in the Grok SSH scenario.
 Set SWARM_FIXTURE_MERGE_STATUS=1 to inspect the exact PR merge status without
@@ -239,6 +243,15 @@ case $verified_integration_close in
   1) [[ $provider == grok && $transport_mode == ssh ]] || fail 'Verified integration close requires the Grok SSH review scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_VERIFIED_INTEGRATION_CLOSE.' ;;
 esac
+workspace_integration_close=${SWARM_FIXTURE_WORKSPACE_INTEGRATION_CLOSE:-0}
+case $workspace_integration_close in
+  0) ;;
+  1)
+    [[ $provider == grok && $transport_mode == ssh ]] || fail 'Workspace integration close requires the Grok SSH scenario.'
+    verified_integration_close=1
+    ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_WORKSPACE_INTEGRATION_CLOSE.' ;;
+esac
 pinned_review_handoff=${SWARM_FIXTURE_PINNED_REVIEW_HANDOFF:-0}
 case $pinned_review_handoff in
   0) ;;
@@ -283,6 +296,7 @@ case "${1:-}" in
     [[ $# == 1 ]] || fail '--build takes no arguments.'
     [[ $workspace_review == 0 ]] || fail 'Workspace review requires --artifacts with the prebuilt example executable.'
     [[ $workspace_review_actions == 0 ]] || fail 'Workspace review actions require --artifacts with the prebuilt example executable.'
+    [[ $workspace_integration_close == 0 ]] || fail 'Workspace integration close requires --artifacts with the prebuilt example executable.'
     [[ $workspace_dispatch == 0 ]] || fail 'Workspace dispatch requires --artifacts with the prebuilt example executable.'
     [[ $workspace_task_intake == 0 ]] || fail 'Workspace task intake requires --artifacts with the prebuilt example executable.'
     [[ $workspace_coordinator_start_enabled == 0 ]] || fail 'Workspace coordinator start requires --artifacts with the prebuilt example executable.'
@@ -433,6 +447,9 @@ if [[ $1 == --artifacts ]]; then
   if [[ $workspace_review_actions == 1 ]]; then
     install_binary "$artifact_dir/swarm-workspace-review-actions" swarm-workspace-review-actions
   fi
+  if [[ $workspace_integration_close == 1 ]]; then
+    install_binary "$artifact_dir/swarm-workspace-integration-close" swarm-workspace-integration-close
+  fi
   if [[ $workspace_dispatch == 1 ]]; then
     install_binary "$artifact_dir/swarm-workspace-dispatch" swarm-workspace-dispatch
   fi
@@ -553,6 +570,10 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
       printf 'merge_case=%s\n' "$merge_case"
       printf 'reported_review_decisions=%s\n' "$reported_review_decisions"
       printf 'verified_integration_close=%s\n' "$verified_integration_close"
+      printf 'workspace_integration_close=%s\n' "$workspace_integration_close"
+      if [[ $workspace_integration_close == 1 ]]; then
+        docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-integration-close'
+      fi
       printf 'pinned_review_handoff=%s\n' "$pinned_review_handoff"
       printf 'merge_status=%s\n' "$merge_status_check"
       printf 'merge_revalidation=%s\n' "$merge_revalidation"

@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub(crate) mod coordinator;
 pub(crate) mod dispatch;
+pub(crate) mod integration_completion;
 pub(crate) mod review_action;
 
 type CommandResult<T> = Result<T, &'static str>;
@@ -40,6 +41,8 @@ struct Connected {
   review_reads: ReviewReads,
   review_action_reads: tokio::sync::Mutex<()>,
   review_action_mutations: tokio::sync::Mutex<()>,
+  integration_reads: tokio::sync::Mutex<()>,
+  integration_mutations: tokio::sync::Mutex<()>,
   feedback: tokio::sync::Mutex<()>,
   dispatch: tokio::sync::Mutex<()>,
   coordinator: tokio::sync::Mutex<()>,
@@ -254,6 +257,8 @@ impl SwarmConnections {
       review_reads: ReviewReads::default(),
       review_action_reads: tokio::sync::Mutex::new(()),
       review_action_mutations: tokio::sync::Mutex::new(()),
+      integration_reads: tokio::sync::Mutex::new(()),
+      integration_mutations: tokio::sync::Mutex::new(()),
       feedback: tokio::sync::Mutex::new(()),
       dispatch: tokio::sync::Mutex::new(()),
       coordinator: tokio::sync::Mutex::new(()),
@@ -564,6 +569,11 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::ReviewActionAccountChanged => "review_action_account_changed",
     WorkspaceError::ReviewActionUnavailable => "review_action_unavailable",
     WorkspaceError::ReviewActionUnconfirmed => "review_action_unconfirmed",
+    WorkspaceError::IntegrationChanged => "integration_changed",
+    WorkspaceError::IntegrationNotAssignee => "integration_not_assignee",
+    WorkspaceError::IntegrationUnavailable => "integration_unavailable",
+    WorkspaceError::IntegrationUnconfirmed => "integration_unconfirmed",
+    WorkspaceError::IntegrationWrongParent => "integration_wrong_parent",
     WorkspaceError::InvalidFeedback => "invalid_feedback",
     WorkspaceError::FeedbackRejected => "feedback_rejected",
     WorkspaceError::DispatchChanged => "dispatch_changed",
@@ -798,6 +808,9 @@ mod tests {
         review_action::swarm_preview_review_action,
         review_action::swarm_confirm_review_action,
         review_action::swarm_review_action_status,
+        integration_completion::swarm_preview_integration_completion,
+        integration_completion::swarm_confirm_integration_completion,
+        integration_completion::swarm_integration_completion_status,
         swarm_send_review_feedback,
         swarm_review_feedback_status,
         swarm_cancel_review_read,
@@ -1084,6 +1097,60 @@ mod tests {
     );
     assert!(invalid_action.is_err());
     assert_ne!(invalid_action, Err(json!("closed")));
+    let completion_selection = json!({
+      "task": "prepare-export", "board_revision": 4, "link": review_link,
+      "pin": {
+        "job": job, "epoch": pin["epoch"], "base_sha": pin["base_sha"],
+        "head_sha": pin["head_sha"], "merge_commit": "c".repeat(40)
+      }
+    });
+    for command in [
+      "swarm_preview_integration_completion",
+      "swarm_integration_completion_status",
+    ] {
+      assert_eq!(
+        invoke(
+          &window,
+          command,
+          json!({ "connection_id": unknown, "selection": completion_selection })
+        ),
+        Err(json!("closed"))
+      );
+      let mut without_merge = completion_selection.clone();
+      without_merge["pin"].as_object_mut().unwrap().remove("merge_commit");
+      let rejected = invoke(
+        &window,
+        command,
+        json!({ "connection_id": unknown, "selection": without_merge }),
+      );
+      assert!(rejected.is_err());
+      assert_ne!(rejected, Err(json!("closed")));
+    }
+    let completion_request = json!({ "selection": completion_selection, "request_id": read_id });
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_confirm_integration_completion",
+        json!({ "connection_id": unknown, "completion_request": completion_request }),
+      ),
+      Err(json!("closed"))
+    );
+    let without_confirmation = invoke(
+      &window,
+      "swarm_confirm_integration_completion",
+      json!({ "connection_id": unknown, "completion_request": { "selection": completion_selection } }),
+    );
+    assert!(without_confirmation.is_err());
+    assert_ne!(without_confirmation, Err(json!("closed")));
+    let mut forged_completion = completion_request.clone();
+    forged_completion["selection"]["completed_by"] = json!(Uuid::new_v4());
+    let forged = invoke(
+      &window,
+      "swarm_confirm_integration_completion",
+      json!({ "connection_id": unknown, "completion_request": forged_completion }),
+    );
+    assert!(forged.is_err());
+    assert_ne!(forged, Err(json!("closed")));
     assert_eq!(
       invoke(
         &window,
@@ -1124,6 +1191,14 @@ mod tests {
     let state = app.state::<SwarmConnections>();
     let (main_id, main) = state.begin("main").unwrap();
     let (_, peer_cancel) = state.begin("peer").unwrap();
+    assert_eq!(
+      invoke(
+        &peer,
+        "swarm_confirm_integration_completion",
+        json!({ "connection_id": main_id, "completion_request": completion_request }),
+      ),
+      Err(json!("closed"))
+    );
     assert_eq!(
       invoke(
         &peer,

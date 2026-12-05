@@ -47,6 +47,7 @@ import type {
   InspectSwarmWorktreeRequest, SwarmLocalWorktree,
   CancelSwarmReviewReadRequest, InspectSwarmReviewRequest, SwarmReviewDocument, SwarmReviewHistory, SwarmReviewHistoryRequest,
   SwarmReviewActionPreview, SwarmReviewActionReceipt, SwarmReviewActionRequest, SwarmReviewActionTarget,
+  SwarmIntegrationCompletion, SwarmIntegrationPreview, SwarmIntegrationRequest, SwarmIntegrationSelection,
   SwarmReviewFeedbackReceipt, SwarmReviewFeedbackStatusRequest, SwarmSendReviewFeedbackRequest,
   SwarmDispatchPreview, SwarmDispatchPreviewRequest, SwarmDispatchRequest, SwarmDispatchStatus,
   SwarmCoordinatorTaskIntent, SwarmCoordinatorTaskReceipt, SwarmCoordinatorTaskStatusRequest, SwarmPrivateCoordinator,
@@ -120,6 +121,18 @@ export function inspectSwarmWorktree(request: InspectSwarmWorktreeRequest): Prom
 
 export function readSwarmReviewHistory(request: SwarmReviewHistoryRequest): Promise<SwarmReviewHistory> {
   return invokeHost("swarm_review_history", { request });
+}
+
+export function previewSwarmIntegrationCompletion(connection_id: string, selection: SwarmIntegrationSelection): Promise<SwarmIntegrationPreview> {
+  return invokeHost("swarm_preview_integration_completion", { request: { connection_id, selection } });
+}
+
+export function confirmSwarmIntegrationCompletion(connection_id: string, completion_request: SwarmIntegrationRequest): Promise<SwarmIntegrationCompletion> {
+  return invokeHost("swarm_confirm_integration_completion", { request: { connection_id, completion_request } });
+}
+
+export function getSwarmIntegrationCompletionStatus(connection_id: string, selection: SwarmIntegrationSelection): Promise<SwarmIntegrationCompletion | null> {
+  return invokeHost("swarm_integration_completion_status", { request: { connection_id, selection } });
 }
 
 export function previewSwarmReviewAction(connection_id: string, target: SwarmReviewActionTarget): Promise<SwarmReviewActionPreview> {
