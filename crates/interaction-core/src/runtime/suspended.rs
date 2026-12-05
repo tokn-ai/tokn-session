@@ -78,6 +78,31 @@ impl State {
 }
 
 impl<H: RuntimeHost> RuntimeCoordinator<H> {
+  pub(super) fn recovered_managed_session_handle(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Option<Arc<dyn RuntimeHandle>>, InteractionError> {
+    self.ensure_open().map_err(InteractionError::unavailable)?;
+    let native_id = binding.target.session_id.as_deref().ok_or_else(stale_recovery)?;
+    let owner_key = format!("{provider:?}:{native_id}");
+    let candidate = self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .suspended_session(&binding.session_key, provider, native_id, &owner_key)?;
+    let Some(candidate) = candidate.filter(|candidate| {
+      !candidate.needs_resident_proof
+        && candidate.binding.target == binding.target
+        && candidate.binding.profile_id == binding.profile_id
+    }) else {
+      return Ok(None);
+    };
+    let baseline = self.0.interactions.session_baseline(&binding.target)?;
+    Ok(baseline.recovered.then_some(candidate.handle))
+  }
+
   /// Revalidate a previously published exact binding after the coordinator missed
   /// adapter events. This operation never opens a runtime or resumes a session.
   pub async fn recover_suspended_session(
@@ -120,8 +145,8 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       }
       Ok(current)
     };
-    if candidate.needs_resident_proof || !baseline.recovered {
-      tokio::time::timeout(Duration::from_secs(25), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
+      if candidate.needs_resident_proof || !baseline.recovered {
         self
           .0
           .host
@@ -145,11 +170,18 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           .handle
           .verify_resident_session(target)
           .await
-          .map_err(public_command_error)
-      })
-      .await
-      .map_err(|_| InteractionError::unavailable("Live session recovery timed out"))??;
-    }
+          .map_err(public_command_error)?;
+      }
+      check_candidate()?;
+      check_epoch()?;
+      candidate
+        .handle
+        .reconcile_recovered_session(&candidate.binding)
+        .await
+        .map_err(public_command_error)
+    })
+    .await
+    .map_err(|_| InteractionError::unavailable("Live session recovery timed out"))??;
     self.ensure_open().map_err(InteractionError::unavailable)?;
     let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
     let exact = state.suspended_session(key, provider, native_id, &owner_key)?;

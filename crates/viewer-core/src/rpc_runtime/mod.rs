@@ -7,7 +7,9 @@ pub(crate) mod session_mcp;
 #[cfg(test)]
 pub(crate) mod tests;
 mod workflow;
+pub(crate) mod zcode_session_identity;
 pub(crate) mod zcode_session_mcp;
+pub(crate) mod zcode_subagent_config;
 
 use crate::rpc_profiles::*;
 use serde::{Deserialize, Serialize};

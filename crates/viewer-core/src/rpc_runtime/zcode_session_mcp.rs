@@ -1,71 +1,12 @@
 //! Private configuration for the next cold activation of a local ZCode session.
+use super::zcode_session_identity::Identity;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokn_interaction_core::{ErrorKind, InteractionError, McpServer, validate_zcode_mcp_servers};
 use tokn_session_storage::{read_private_json, update_private_json};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 const VERSION: u8 = 1;
-
-#[derive(Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Identity {
-  native_id: String,
-  database: PathBuf,
-  directory: PathBuf,
-}
-
-impl Identity {
-  pub(crate) fn verified(native_id: &str, database: &Path, directory: &Path) -> Result<Self, InteractionError> {
-    if native_id.is_empty()
-      || native_id.len() > 1024
-      || native_id.chars().any(char::is_control)
-      || !database.is_absolute()
-      || !directory.is_absolute()
-    {
-      return Err(unavailable());
-    }
-    let database = database.canonicalize().map_err(|_| unavailable())?;
-    let directory = directory.canonicalize().map_err(|_| unavailable())?;
-    if database.to_str().is_none() || !database.is_file() || directory.to_str().is_none() || !directory.is_dir() {
-      return Err(unavailable());
-    }
-    Ok(Self {
-      native_id: native_id.into(),
-      database,
-      directory,
-    })
-  }
-
-  pub(crate) fn verify_database(&self, expected: &Path) -> Result<(), InteractionError> {
-    if !expected.canonicalize().is_ok_and(|expected| expected == self.database) {
-      return Err(InteractionError::new(
-        ErrorKind::StaleTarget,
-        "The selected ZCode session uses a different history database",
-      ));
-    }
-    Ok(())
-  }
-
-  pub(super) fn verify_directory(&self, expected: &Path) -> Result<(), InteractionError> {
-    if !expected.canonicalize().is_ok_and(|expected| expected == self.directory) {
-      return Err(InteractionError::new(
-        ErrorKind::StaleTarget,
-        "The ZCode runtime uses a different working directory",
-      ));
-    }
-    Ok(())
-  }
-
-  fn record_path(&self, storage: &Path) -> Result<PathBuf, InteractionError> {
-    // Keep the working directory in the verified record, so moving a native
-    // session to a different folder cannot silently drop its previous override.
-    let identity = serde_json::to_vec(&(&self.native_id, &self.database)).map_err(|_| unavailable())?;
-    let digest = Sha256::digest(identity);
-    Ok(storage.join("zcode-session-mcp").join(format!("{digest:x}.json")))
-  }
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +31,8 @@ fn unavailable() -> InteractionError {
 }
 
 fn read(storage: &Path, identity: &Identity) -> Result<Option<Config>, InteractionError> {
-  let config = read_private_json::<Config>(&identity.record_path(storage)?, MAX_BYTES).map_err(|_| unavailable())?;
+  let config = read_private_json::<Config>(&identity.record_path(storage, "zcode-session-mcp")?, MAX_BYTES)
+    .map_err(|_| unavailable())?;
   if let Some(config) = &config {
     config.verify(identity).map_err(|_| unavailable())?;
   }
@@ -143,21 +85,25 @@ pub(super) fn save_initial(
       "Initial ZCode MCP replacement requires at least one server",
     ));
   }
-  update_private_json::<Config>(&identity.record_path(storage)?, MAX_BYTES, |existing| {
-    if let Some(config) = existing {
-      config.verify(&identity)?;
-      if config.revision != 0 || config.servers != servers {
-        return Err("The saved ZCode MCP configuration differs from the original launch".into());
+  update_private_json::<Config>(
+    &identity.record_path(storage, "zcode-session-mcp")?,
+    MAX_BYTES,
+    |existing| {
+      if let Some(config) = existing {
+        config.verify(&identity)?;
+        if config.revision != 0 || config.servers != servers {
+          return Err("The saved ZCode MCP configuration differs from the original launch".into());
+        }
+        return Ok(config);
       }
-      return Ok(config);
-    }
-    Ok(Config {
-      version: VERSION,
-      identity,
-      revision: 0,
-      servers,
-    })
-  })
+      Ok(Config {
+        version: VERSION,
+        identity,
+        revision: 0,
+        servers,
+      })
+    },
+  )
   .map(|_| ())
   .map_err(|_| unavailable())
 }
@@ -171,29 +117,33 @@ pub(crate) fn set(
 ) -> Result<(u64, usize), InteractionError> {
   validate_zcode_mcp_servers(&servers)?;
   let mut conflict = false;
-  let result = update_private_json::<Config>(&identity.record_path(storage)?, MAX_BYTES, |existing| {
-    if let Some(config) = &existing {
-      config.verify(&identity)?;
-    }
-    let revision = existing.as_ref().map_or(0, |config| config.revision);
-    if revision != expected_revision {
-      conflict = true;
-      return Err("The saved ZCode MCP configuration revision changed".into());
-    }
-    if let Some(config) = existing
-      && config.servers == servers
-    {
-      return Ok(config);
-    }
-    Ok(Config {
-      version: VERSION,
-      identity,
-      revision: revision
-        .checked_add(1)
-        .ok_or("ZCode MCP configuration revision exhausted")?,
-      servers,
-    })
-  });
+  let result = update_private_json::<Config>(
+    &identity.record_path(storage, "zcode-session-mcp")?,
+    MAX_BYTES,
+    |existing| {
+      if let Some(config) = &existing {
+        config.verify(&identity)?;
+      }
+      let revision = existing.as_ref().map_or(0, |config| config.revision);
+      if revision != expected_revision {
+        conflict = true;
+        return Err("The saved ZCode MCP configuration revision changed".into());
+      }
+      if let Some(config) = existing
+        && config.servers == servers
+      {
+        return Ok(config);
+      }
+      Ok(Config {
+        version: VERSION,
+        identity,
+        revision: revision
+          .checked_add(1)
+          .ok_or("ZCode MCP configuration revision exhausted")?,
+        servers,
+      })
+    },
+  );
   if conflict {
     return Err(InteractionError::new(
       ErrorKind::Conflict,
@@ -279,17 +229,17 @@ mod tests {
       vec![McpServer::stdio("lookup", std::env::current_exe().unwrap())],
     )
     .unwrap();
-    let record = identity().record_path(&storage).unwrap();
+    let record = identity().record_path(&storage, "zcode-session-mcp").unwrap();
     for unrelated in [
       Identity::verified("sess_other", &database, fixture.path()).unwrap(),
       Identity::verified("sess_fixture", &other_database, fixture.path()).unwrap(),
     ] {
-      let other_record = unrelated.record_path(&storage).unwrap();
+      let other_record = unrelated.record_path(&storage, "zcode-session-mcp").unwrap();
       assert_ne!(other_record, record);
       assert_eq!(status(&storage, &unrelated).unwrap(), (0, 0));
     }
     let moved = Identity::verified("sess_fixture", &database, &other_cwd).unwrap();
-    assert_eq!(moved.record_path(&storage).unwrap(), record);
+    assert_eq!(moved.record_path(&storage, "zcode-session-mcp").unwrap(), record);
     assert_eq!(load(&storage, &moved).unwrap_err().kind, ErrorKind::Unavailable);
     assert_eq!(
       identity().verify_database(&other_database).unwrap_err().kind,
@@ -300,7 +250,7 @@ mod tests {
       ErrorKind::StaleTarget
     );
     let unrelated = Identity::verified("sess_other", &database, fixture.path()).unwrap();
-    std::fs::rename(&record, unrelated.record_path(&storage).unwrap()).unwrap();
+    std::fs::rename(&record, unrelated.record_path(&storage, "zcode-session-mcp").unwrap()).unwrap();
     assert_eq!(status(&storage, &unrelated).unwrap_err().kind, ErrorKind::Unavailable);
   }
 }

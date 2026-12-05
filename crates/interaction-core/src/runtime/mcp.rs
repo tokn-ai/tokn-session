@@ -46,13 +46,6 @@ pub enum SessionMcpApplyStatus {
   Unknown,
 }
 
-fn stale_runtime() -> InteractionError {
-  InteractionError::new(
-    ErrorKind::StaleTarget,
-    "The selected runtime instance is no longer connected; refresh its status",
-  )
-}
-
 fn status_result<T>(
   result: Result<Result<T, InteractionError>, tokio::time::error::Elapsed>,
 ) -> Result<T, InteractionError> {
@@ -113,9 +106,9 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
 
   /// Read the native generation from an existing exact binding.
   pub async fn inspect_zcode_mcp_activation(&self, binding: &SessionBinding) -> Result<u64, InteractionError> {
-    let handle = self.connected_zcode_mcp_session(binding)?;
+    let handle = self.connected_managed_session(binding, Provider::ZCode)?;
     let result = tokio::time::timeout(STATUS_TIMEOUT, handle.inspect_zcode_mcp_activation(&binding.target)).await;
-    let current = self.connected_zcode_mcp_session(binding)?;
+    let current = self.connected_managed_session(binding, Provider::ZCode)?;
     if !Arc::ptr_eq(&current, &handle) {
       return Err(stale_runtime());
     }
@@ -137,13 +130,13 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     validate_zcode_mcp_servers(servers)?;
     let gate = self.gate(&binding.profile_id);
     let _guard = gate.lock().await;
-    let handle = self.connected_zcode_mcp_session(binding)?;
+    let handle = self.connected_managed_session(binding, Provider::ZCode)?;
     let verified = handle
       .apply_zcode_mcp_configuration(&binding.target, expected_generation, servers)
       .await?;
     if verified != next_generation
       || !self
-        .connected_zcode_mcp_session(binding)
+        .connected_managed_session(binding, Provider::ZCode)
         .is_ok_and(|current| Arc::ptr_eq(&current, &handle))
     {
       return Err(InteractionError::uncertain(
@@ -151,38 +144,6 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       ));
     }
     Ok(verified)
-  }
-
-  fn connected_zcode_mcp_session(&self, binding: &SessionBinding) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
-    self.check_binding(binding, Some(Provider::ZCode))?;
-    let native_id = binding.target.session_id.as_deref().ok_or_else(stale_runtime)?;
-    let target = RuntimeTarget {
-      runtime_id: binding.target.runtime_id.clone(),
-      expected_instance_id: binding.target.instance_id.clone(),
-      provider: Provider::ZCode,
-    };
-    let handle = self.connected_mcp_runtime(&target)?;
-    let snapshot = self
-      .0
-      .interactions
-      .snapshot(&target.runtime_id)
-      .filter(|snapshot| target.matches(&snapshot.descriptor))
-      .ok_or_else(stale_runtime)?;
-    if snapshot.descriptor.ownership != Ownership::Managed
-      || !snapshot.connected
-      || snapshot.recovery_required
-      || snapshot.reattach_required
-      || !snapshot
-        .states
-        .iter()
-        .any(|state| state.session_id.as_deref() == Some(native_id))
-    {
-      return Err(InteractionError::unavailable(
-        "The ZCode session has no verified live activation",
-      ));
-    }
-    self.check_binding(binding, Some(Provider::ZCode))?;
-    Ok(handle)
   }
 
   /// Inspect the retained receipt for a verified native session on its exact
@@ -233,7 +194,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     if !valid_id(&target.runtime_id) || !valid_id(&target.expected_instance_id) {
       return Err(InteractionError::invalid("Invalid runtime identity"));
     }
-    let handle = self.connected_mcp_runtime(target)?;
+    let handle = self.connected_runtime_handle(target)?;
     let adapter = handle.adapter();
     if !target.matches(&adapter.descriptor()) {
       return Err(stale_runtime());
@@ -241,7 +202,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
 
     let result = tokio::time::timeout(STATUS_TIMEOUT, adapter.runtime_mcp_status(target)).await;
 
-    let current = self.connected_mcp_runtime(target)?;
+    let current = self.connected_runtime_handle(target)?;
     if !Arc::ptr_eq(&current, &handle) || !target.matches(&adapter.descriptor()) {
       return Err(stale_runtime());
     }
@@ -290,7 +251,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     native_id: &str,
   ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
     self.check_binding(binding, Some(Provider::Codex))?;
-    let handle = self.connected_mcp_runtime(target)?;
+    let handle = self.connected_runtime_handle(target)?;
     let snapshot = self
       .0
       .interactions
@@ -311,21 +272,6 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     }
     self.check_binding(binding, Some(Provider::Codex))?;
     Ok(handle)
-  }
-
-  fn connected_mcp_runtime(&self, target: &RuntimeTarget) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
-    self.ensure_open().map_err(InteractionError::unavailable)?;
-    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-    state
-      .runtimes
-      .get(&target.runtime_id)
-      .filter(|record| {
-        record.info.instance_id == target.expected_instance_id
-          && record.info.provider == target.provider
-          && record.info.status == "connected"
-      })
-      .map(|record| record.handle.clone())
-      .ok_or_else(stale_runtime)
   }
 }
 

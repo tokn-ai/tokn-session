@@ -1,7 +1,7 @@
 //! Apply saved settings in place to one exact managed ZCode activation.
 use super::{
   ViewerService,
-  session_extensions::{exact_zcode_mcp_identity, live_binding},
+  session_extensions::{exact_zcode_session_identity, live_binding},
 };
 use crate::{
   model::{ViewerProvider, decode_session_key},
@@ -45,7 +45,7 @@ impl ViewerService {
     let binding = self.zcode_mcp_apply_binding(&target, None)?;
     let expected_revision = request.expected_revision;
     tokio::task::spawn_blocking(move || {
-      let identity = exact_zcode_mcp_identity(&target)?;
+      let identity = exact_zcode_session_identity(&target)?;
       let (revision, _) = zcode_session_mcp::status(&storage, &identity)?;
       if revision != expected_revision {
         return Err(InteractionError::new(
@@ -118,7 +118,7 @@ impl ViewerService {
     let storage = self.zcode_mcp_configuration_storage()?;
     let expected_revision = prepared.expected_revision;
     let servers = tokio::task::spawn_blocking(move || {
-      let identity = exact_zcode_mcp_identity(&target)?;
+      let identity = exact_zcode_session_identity(&target)?;
       zcode_session_mcp::at_revision(&storage, &identity, expected_revision)
     })
     .await

@@ -1,6 +1,8 @@
 use super::ViewerService;
 use crate::model::{ViewerProvider, decode_session_key};
-use crate::rpc_runtime::{RpcRuntimeManager, RpcSessionBinding, session_mcp, zcode_session_mcp};
+use crate::rpc_runtime::{
+  RpcRuntimeManager, RpcSessionBinding, session_mcp, zcode_session_identity, zcode_session_mcp,
+};
 use crate::session_supervisor::{SessionControlRequest, SessionTransport, VerifiedSession};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -25,7 +27,7 @@ enum SavedSessionConfiguration {
   },
   ZCode {
     storage: PathBuf,
-    identity: zcode_session_mcp::Identity,
+    identity: zcode_session_identity::Identity,
   },
 }
 
@@ -203,9 +205,10 @@ impl ViewerService {
         "Explicit session attachment requires the native RPC connection",
       ));
     }
-    let sessions = self.sessions.clone();
+    let service = self.clone();
     tokio::spawn(async move {
       let _guard = guard;
+      let sessions = &service.sessions;
       let key = &target.session_key;
       let native_provider = target.provider().map_err(InteractionError::unsupported)?;
       if let Some(binding) = sessions
@@ -235,6 +238,9 @@ impl ViewerService {
             Err(error) => return Err(error),
           }
         }
+        service
+          .reconcile_attached_zcode_subagent_settings(target, &binding)
+          .await?;
       }
       Ok(SessionAttachment {
         session_key: bound.session_key,
@@ -497,7 +503,7 @@ impl ViewerService {
     tokio::task::spawn_blocking(move || {
       let _guard = guard;
       let location = if zcode {
-        let identity = exact_zcode_mcp_identity(&target)?;
+        let identity = exact_zcode_session_identity(&target)?;
         SavedSessionConfiguration::ZCode { storage, identity }
       } else {
         let history = exact_grok_history(&target).map_err(InteractionError::unavailable)?;
@@ -760,11 +766,11 @@ pub(super) fn exact_grok_history(target: &VerifiedSession) -> Result<PathBuf, St
   tokn_session_grok::session_path(&root, &cwd, id)
 }
 
-pub(super) fn exact_zcode_mcp_identity(
+pub(super) fn exact_zcode_session_identity(
   target: &VerifiedSession,
-) -> Result<zcode_session_mcp::Identity, InteractionError> {
+) -> Result<zcode_session_identity::Identity, InteractionError> {
   let identity =
-    zcode_session_mcp::Identity::verified(&target.input.session_id, &target.input.session_file, &target.cwd)?;
+    zcode_session_identity::Identity::verified(&target.input.session_id, &target.input.session_file, &target.cwd)?;
   let database = tokn_session_zcode::ZCodeSessionSource::new(None)
     .database_path()
     .map_err(|_| InteractionError::unavailable("Could not verify the local ZCode history database"))?;

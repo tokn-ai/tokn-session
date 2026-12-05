@@ -1,5 +1,6 @@
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+  fmt,
   fs::{self, File, OpenOptions},
   io::{Read, Write},
   path::{Path, PathBuf},
@@ -146,8 +147,10 @@ pub(crate) fn private_directory(path: &Path) -> Result<(), String> {
   Ok(())
 }
 
+const STORAGE_IN_USE: &str = "Storage is in use; stop the owning process and retry";
+
 pub(crate) fn acquire_lock(path: &Path) -> Result<File, String> {
-  try_acquire_lock(path)?.ok_or_else(|| "Storage is in use; stop the owning process and retry".into())
+  try_acquire_lock(path)?.ok_or_else(|| STORAGE_IN_USE.into())
 }
 
 pub(crate) fn try_acquire_lock(path: &Path) -> Result<Option<File>, String> {
@@ -210,16 +213,54 @@ pub fn update_private_json<T: Serialize + DeserializeOwned>(
   max_bytes: u64,
   update: impl FnOnce(Option<T>) -> Result<T, String>,
 ) -> Result<T, String> {
+  try_update_private_json(path, max_bytes, update).map_err(|error| match error {
+    PrivateJsonUpdateError::Busy => STORAGE_IN_USE.into(),
+    PrivateJsonUpdateError::Other(message) => message,
+  })
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PrivateJsonUpdateError {
+  /// Another owner holds the lock. The update callback was skipped.
+  Busy,
+  Other(String),
+}
+
+impl fmt::Display for PrivateJsonUpdateError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(match self {
+      Self::Busy => STORAGE_IN_USE,
+      Self::Other(message) => message,
+    })
+  }
+}
+
+impl std::error::Error for PrivateJsonUpdateError {}
+
+impl From<String> for PrivateJsonUpdateError {
+  fn from(message: String) -> Self {
+    Self::Other(message)
+  }
+}
+
+/// Validate and update bounded JSON, returning `Busy` if the lock is held.
+pub fn try_update_private_json<T: Serialize + DeserializeOwned>(
+  path: &Path,
+  max_bytes: u64,
+  update: impl FnOnce(Option<T>) -> Result<T, String>,
+) -> Result<T, PrivateJsonUpdateError> {
   let parent = path
     .parent()
     .filter(|parent| !parent.as_os_str().is_empty())
-    .ok_or("Private JSON needs a parent")?;
+    .ok_or_else(|| "Private JSON needs a parent".to_owned())?;
   private_directory(parent)?;
-  let _lock = TransactionLock(acquire_lock(&lock_path(path))?);
+  let _lock = TransactionLock(try_acquire_lock(&lock_path(path))?.ok_or(PrivateJsonUpdateError::Busy)?);
   let value = update(read_private_json(path, max_bytes)?)?;
   let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
   if bytes.len() as u64 > max_bytes {
-    return Err("Updated private JSON exceeds its size limit".into());
+    return Err(PrivateJsonUpdateError::Other(
+      "Updated private JSON exceeds its size limit".into(),
+    ));
   }
   let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
   temporary
@@ -415,6 +456,29 @@ mod tests {
     })
     .unwrap();
     assert_eq!(value, vec![1, 2]);
+  }
+
+  #[test]
+  fn busy_private_json_update_skips_the_callback() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("preferences.json");
+    update_private_json(&path, 128, |_: Option<u32>| Ok(1)).unwrap();
+    let lock = TransactionLock(acquire_lock(&lock_path(&path)).unwrap());
+    let update = |_: Option<u32>| -> Result<u32, String> { panic!("the lock must be held before reading state") };
+
+    assert_eq!(
+      try_update_private_json(&path, 128, update),
+      Err(PrivateJsonUpdateError::Busy)
+    );
+    assert_eq!(
+      update_private_json(&path, 128, update).unwrap_err(),
+      "Storage is in use; stop the owning process and retry",
+    );
+    assert_eq!(read_private_json::<u32>(&path, 128).unwrap(), Some(1));
+    drop(lock);
+
+    let updated = try_update_private_json(&path, 128, |previous: Option<u32>| Ok(previous.unwrap() + 1));
+    assert_eq!(updated.unwrap(), 2);
   }
 
   #[test]

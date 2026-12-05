@@ -399,6 +399,15 @@ session. Native child events supply exact execution IDs, including when
 SendMessage resumes an existing child. A Stop handle retains the observed
 execution and its receipt identity. Children without a verified execution
 remain available for inspection.
+SDK protocol 33 saves revisioned subagent profiles and stock model
+overrides for a managed ZCode 0.18.0 session. The first prompt and cold
+attachment use the saved configuration. An opted-in runtime reads warm
+edits on its next native callback. Restoring native inheritance or opting
+in from inheritance takes effect on cold attachment. Built-in-only mode
+skips disk and plugin profiles. Recovering an exact resident binding
+refreshes compatible saved revisions before admitting new input. Saved
+reads expose names and revisions, and compare checks full definitions
+without returning prompts.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

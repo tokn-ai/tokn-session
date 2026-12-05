@@ -280,6 +280,7 @@ fi
       printf "Testing ZCode CLI %s\n" "$version"
       run_case sdk_hides_zcode_tools_for_one_queued_input zcode || result=1
       run_case live_subagents::sdk_stops_only_the_observed_zcode_child_execution zcode || result=1
+      run_case subagent_profiles::sdk_configures_zcode_subagent_profiles_across_recovery zcode || result=1
       run_case mcp_form::sdk_answers_zcode_mcp_forms_in_the_exact_session zcode || result=1
       run_case version_recovery::sdk_recovers_zcode_capabilities_after_version_probe_timeout zcode || result=1
       run_case mcp_isolation::sdk_restores_zcode_mcp_inheritance_on_cold_attach zcode || result=1

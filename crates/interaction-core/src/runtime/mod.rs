@@ -18,6 +18,7 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+  any::Any,
   collections::BTreeMap,
   fs::File,
   path::{Path, PathBuf},
@@ -27,6 +28,13 @@ use std::{
   },
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
+
+fn stale_runtime() -> InteractionError {
+  InteractionError::new(
+    ErrorKind::StaleTarget,
+    "The selected runtime instance is no longer connected; refresh its status",
+  )
+}
 
 /// Public configuration metadata; executable paths and credentials stay opaque.
 #[derive(Clone, Debug)]
@@ -90,8 +98,16 @@ impl RuntimeOpenError {
 
 /// A concrete provider adapter plus its explicit native-session activation.
 /// Generic state inspection must never invoke `bind_native` implicitly.
-pub trait RuntimeHandle: Send + Sync + 'static {
+pub trait RuntimeHandle: Any + Send + Sync {
   fn adapter(&self) -> Arc<dyn InteractionAdapter>;
+  /// Reconcile saved host settings on an exact resident session before its
+  /// recovered binding is published. This does not activate the session.
+  fn reconcile_recovered_session<'a>(
+    &'a self,
+    _binding: &'a SessionBinding,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async { Ok(()) })
+  }
   /// Prove the already-active native session on this same connection without resuming it.
   fn verify_resident_session<'a>(
     &'a self,
@@ -1105,6 +1121,85 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       closed: true,
     })
   }
+  /// Run a synchronous host-owned settings operation on the exact verified
+  /// managed connection. The profile gate excludes an explicit close or bind.
+  /// Only cached settings are available here. A recovered binding can access
+  /// them while other sessions on the runtime are still recovering.
+  pub async fn with_managed_session<T>(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+    operation: impl FnOnce(&dyn RuntimeHandle) -> Result<T, InteractionError>,
+  ) -> Result<T, InteractionError> {
+    let gate = self.gate(&binding.profile_id);
+    let _guard = gate.lock().await;
+    let exact_handle = || {
+      self.connected_managed_session(binding, provider).or_else(|error| {
+        self
+          .recovered_managed_session_handle(binding, provider)
+          .and_then(|recovered| recovered.ok_or(error))
+      })
+    };
+    let handle = exact_handle()?;
+    let result = operation(handle.as_ref());
+    let current = exact_handle()?;
+    if !Arc::ptr_eq(&current, &handle) {
+      return Err(stale_runtime());
+    }
+    result
+  }
+
+  fn connected_managed_session(
+    &self,
+    binding: &SessionBinding,
+    provider: Provider,
+  ) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    self.check_binding(binding, Some(provider))?;
+    let native_id = binding.target.session_id.as_deref().ok_or_else(stale_runtime)?;
+    let target = RuntimeTarget {
+      runtime_id: binding.target.runtime_id.clone(),
+      expected_instance_id: binding.target.instance_id.clone(),
+      provider,
+    };
+    let handle = self.connected_runtime_handle(&target)?;
+    let snapshot = self
+      .0
+      .interactions
+      .snapshot(&target.runtime_id)
+      .filter(|snapshot| target.matches(&snapshot.descriptor))
+      .ok_or_else(stale_runtime)?;
+    if snapshot.descriptor.ownership != Ownership::Managed
+      || !snapshot.connected
+      || snapshot.recovery_required
+      || snapshot.reattach_required
+      || !snapshot
+        .states
+        .iter()
+        .any(|state| state.session_id.as_deref() == Some(native_id))
+    {
+      return Err(InteractionError::unavailable(
+        "The session has no verified managed activation",
+      ));
+    }
+    self.check_binding(binding, Some(provider))?;
+    Ok(handle)
+  }
+
+  fn connected_runtime_handle(&self, target: &RuntimeTarget) -> Result<Arc<dyn RuntimeHandle>, InteractionError> {
+    self.ensure_open().map_err(InteractionError::unavailable)?;
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    state
+      .runtimes
+      .get(&target.runtime_id)
+      .filter(|record| {
+        record.info.instance_id == target.expected_instance_id
+          && record.info.provider == target.provider
+          && record.info.status == "connected"
+      })
+      .map(|record| record.handle.clone())
+      .ok_or_else(stale_runtime)
+  }
+
   pub fn binding(&self, key: &str) -> Option<SessionBinding> {
     self
       .0

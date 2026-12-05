@@ -15,6 +15,7 @@ mod receipt;
 mod runtime;
 mod session;
 mod subagents;
+pub mod zcode;
 
 use std::{fmt, path::Path};
 

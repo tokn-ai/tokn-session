@@ -1,4 +1,5 @@
 use super::*;
+use crate::rpc_runtime::zcode_subagent_config;
 use crate::workspace::{
   CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, CreateSessionWithMcpRequest,
   ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionSnapshot, SessionCreationError,
@@ -28,10 +29,21 @@ fn provider_creation_options(
   if !request.initial_opencode_tool_denials.is_empty() && request.creation.provider != Provider::OpenCode {
     return Err("OpenCode tool denials require an OpenCode launch".into());
   }
-  if !request.initial_codex_dynamic_tools.is_empty() {
-    if request.creation.provider != Provider::Codex {
-      return Err("Dynamic app tools require a managed Codex launch".into());
+  if !request.initial_codex_dynamic_tools.is_empty() && request.creation.provider != Provider::Codex {
+    return Err("Dynamic app tools require a managed Codex launch".into());
+  }
+  if request.initial_zcode_subagent_configuration.is_some() && request.creation.provider != Provider::ZCode {
+    return Err("Initial ZCode subagent profiles require a ZCode launch".into());
+  }
+  if let Some(configuration) = &request.initial_zcode_subagent_configuration {
+    let configuration = zcode_subagent_config::canonicalize(configuration.clone()).map_err(|error| error.message)?;
+    if configuration != tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration::Inherit {
+      return ProviderCreationOptions::encode(&configuration)
+        .map(Some)
+        .map_err(|error| error.message);
     }
+  }
+  if !request.initial_codex_dynamic_tools.is_empty() {
     validate_codex_dynamic_tools(&request.initial_codex_dynamic_tools)?;
     return ProviderCreationOptions::encode(&request.initial_codex_dynamic_tools)
       .map(Some)
@@ -523,6 +535,45 @@ fn validate_pi_runtime(request: &CreateProjectSessionRequest) -> Result<(), Stri
 mod tests {
   use super::*;
   use crate::workspace::RegisterProjectRequest;
+
+  #[test]
+  fn initial_zcode_configuration_cannot_hide_another_providers_launch_options() {
+    use tokn_interaction_core::Provider;
+    use tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration;
+
+    let mut request = CreateSessionWithExtensionsRequest::from(CreateSessionWithMcpRequest {
+      creation: CreateProjectSessionRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        project_id: "fixture".into(),
+        prompt: "Read the fixture.".into(),
+        image_ids: Vec::new(),
+        provider: Provider::ZCode,
+        runtime_profile_id: None,
+        runtime_revision: None,
+        runtime_plan_id: None,
+        model: None,
+      },
+      initial_mcp_servers: Vec::new(),
+    });
+    request.initial_zcode_subagent_configuration = Some(ZCodeSubagentConfiguration::BuiltInOnly);
+    let options = provider_creation_options(&request).unwrap().unwrap();
+    assert_eq!(
+      options.decode::<ZCodeSubagentConfiguration>().unwrap(),
+      ZCodeSubagentConfiguration::BuiltInOnly
+    );
+
+    request
+      .initial_codex_dynamic_tools
+      .push(crate::workspace::CodexDynamicTool {
+        namespace: "fixture".into(),
+        name: "inspect".into(),
+        description: "Read the fixture".into(),
+        input_schema: json!({"type": "object"}),
+      });
+    assert!(provider_creation_options(&request).unwrap_err().contains("Codex"));
+    request.creation.provider = Provider::Codex;
+    assert!(provider_creation_options(&request).unwrap_err().contains("ZCode"));
+  }
 
   fn fixture() -> (
     tempfile::TempDir,

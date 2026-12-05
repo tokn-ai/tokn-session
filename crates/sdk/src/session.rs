@@ -1,6 +1,7 @@
 use super::*;
 use crate::codex::CodexDynamicTool;
 use crate::grok::{GrokSubagent, session_definitions};
+use crate::zcode::{ZCodeSubagentConfiguration, ZCodeSubagentSource};
 use serde::Deserialize;
 use tokn_grok_protocol::subagents::{GrokSubagent as NativeDefinition, validate_session_subagents};
 use tokn_interaction_core::{
@@ -47,6 +48,8 @@ pub struct CreateSession {
   initial_opencode_tool_denials: SessionToolDenials,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   initial_codex_dynamic_tools: Vec<CodexDynamicTool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  initial_zcode_subagent_configuration: Option<ZCodeSubagentConfiguration>,
   #[serde(flatten)]
   request: Launch,
 }
@@ -197,6 +200,18 @@ impl CreateSession {
     Ok(self)
   }
 
+  /// Configure ZCode subagents before the first prompt and retain the
+  /// configuration for later cold attachments. Persist this launch privately.
+  pub fn with_initial_zcode_subagent_configuration(
+    mut self,
+    configuration: ZCodeSubagentConfiguration,
+  ) -> Result<Self, Error> {
+    validate_initial_zcode_subagent_configuration(self.provider(), Some(&configuration))?;
+    self.initial_zcode_subagent_configuration =
+      (configuration.source() != ZCodeSubagentSource::Inherit).then_some(configuration);
+    Ok(self)
+  }
+
   /// Deny exact native OpenCode tool actions for this new session. The policy
   /// is part of the prepared launch and is verified before the first prompt.
   pub fn with_opencode_tool_denials(
@@ -258,6 +273,7 @@ impl CreateSession {
       initial_grok_subagents: self.initial_grok_subagents.clone(),
       initial_opencode_tool_denials: self.initial_opencode_tool_denials.clone(),
       initial_codex_dynamic_tools: self.initial_codex_dynamic_tools.clone(),
+      initial_zcode_subagent_configuration: self.initial_zcode_subagent_configuration.clone(),
     }
   }
 
@@ -265,6 +281,7 @@ impl CreateSession {
     validate_initial_mcp_servers(self.provider(), &self.initial_mcp_servers)?;
     validate_initial_grok_subagents(self.provider(), &self.initial_grok_subagents)?;
     validate_initial_codex_dynamic_tools(self.provider(), &self.initial_codex_dynamic_tools)?;
+    validate_initial_zcode_subagent_configuration(self.provider(), self.initial_zcode_subagent_configuration.as_ref())?;
     self.validate_opencode_tool_denials()
   }
 
@@ -325,6 +342,7 @@ impl Client {
       && launch.initial_grok_subagents.is_empty()
       && launch.initial_opencode_tool_denials.is_empty()
       && launch.initial_codex_dynamic_tools.is_empty()
+      && launch.initial_zcode_subagent_configuration.is_none()
     {
       self.request("create_project_session", launch.wire_request()).await?
     } else {
@@ -434,6 +452,7 @@ fn prepare(
     initial_grok_subagents: Vec::new(),
     initial_opencode_tool_denials: SessionToolDenials::default(),
     initial_codex_dynamic_tools: Vec::new(),
+    initial_zcode_subagent_configuration: None,
     request: Launch {
       project_id: options.project_id.clone(),
       provider,
@@ -466,6 +485,21 @@ fn validate_initial_grok_subagents(provider: Provider, agents: &[NativeDefinitio
     ));
   }
   Ok(validate_session_subagents(agents)?)
+}
+
+fn validate_initial_zcode_subagent_configuration(
+  provider: Provider,
+  configuration: Option<&ZCodeSubagentConfiguration>,
+) -> Result<(), Error> {
+  let Some(configuration) = configuration else {
+    return Ok(());
+  };
+  if provider != Provider::ZCode {
+    return Err(Error::InvalidRequest(
+      "Initial ZCode subagent settings require a ZCode session.".into(),
+    ));
+  }
+  configuration.validate().map_err(Error::InvalidRequest)
 }
 
 fn validate_initial_codex_dynamic_tools(provider: Provider, tools: &[CodexDynamicTool]) -> Result<(), Error> {
@@ -1202,6 +1236,59 @@ mod tests {
     let prepared = restored.prepared_request();
     assert_eq!(prepared.creation.request_id, request_id.to_string());
     assert_eq!(prepared.initial_mcp_servers, vec![stdio]);
+  }
+
+  #[test]
+  fn saved_zcode_launch_preserves_subagent_settings_and_the_inheritance_default() {
+    use crate::zcode::{ZCodeStockSubagentModels, ZCodeSubagentModel, ZCodeSubagentProfile};
+
+    let request_id = Uuid::new_v4();
+    let draft = prepare(&launch_options(), Provider::ZCode, None, request_id, "prompt".into()).unwrap();
+    let settings = ZCodeSubagentConfiguration::Managed {
+      profiles: vec![ZCodeSubagentProfile {
+        name: "Explore".into(),
+        description: "Inspect fixture data".into(),
+        instructions: "Inspect fixture paths and report the result.".into(),
+        model: None,
+        tools: Some(vec!["Read".into()]),
+      }],
+      stock_models: ZCodeStockSubagentModels {
+        general_purpose: Some(ZCodeSubagentModel {
+          provider_id: "fixture-provider".into(),
+          model_id: "fixture-model".into(),
+          reasoning_level: None,
+        }),
+        ..Default::default()
+      },
+    };
+    let original = serde_json::to_value(&draft).unwrap();
+    let launch = draft
+      .clone()
+      .with_initial_zcode_subagent_configuration(settings.clone())
+      .unwrap();
+    let serialized = serde_json::to_value(&launch).unwrap();
+    let reloaded: CreateSession = serde_json::from_value(serialized.clone()).unwrap();
+    reloaded.validate_extensions().unwrap();
+    let prepared = reloaded.prepared_request();
+    assert_eq!(prepared.creation.request_id, request_id.to_string());
+    assert_eq!(prepared.initial_zcode_subagent_configuration.as_ref(), Some(&settings));
+
+    let inherited = launch
+      .with_initial_zcode_subagent_configuration(ZCodeSubagentConfiguration::Inherit)
+      .unwrap();
+    assert_eq!(serde_json::to_value(inherited).unwrap(), original);
+    let built_in_only = draft
+      .with_initial_zcode_subagent_configuration(ZCodeSubagentConfiguration::BuiltInOnly)
+      .unwrap();
+    assert_eq!(
+      built_in_only.prepared_request().initial_zcode_subagent_configuration,
+      Some(ZCodeSubagentConfiguration::BuiltInOnly),
+    );
+
+    let mut foreign = serialized;
+    foreign["provider"] = json!("open_code");
+    let foreign: CreateSession = serde_json::from_value(foreign).unwrap();
+    assert!(matches!(foreign.validate_extensions(), Err(Error::InvalidRequest(_))));
   }
 
   #[test]

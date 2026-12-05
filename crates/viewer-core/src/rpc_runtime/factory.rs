@@ -10,6 +10,7 @@ use tokn_grok_protocol::subagents::GrokSubagent;
 use tokn_interaction_core::creation::{ProviderCreationOptions, retained_native_input_guard};
 use tokn_opencode_protocol::rpc::SessionToolDenials;
 use tokn_session_tools::ToolLease;
+use tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration;
 
 const CODEX_ARCHIVED: &str = "This Codex thread is archived. Unarchive it in Codex, then try again.";
 const CODEX_ROLLOUT_NOT_FOUND: &str =
@@ -69,9 +70,31 @@ struct InstalledHandle {
   _lease: Arc<ToolLease>,
 }
 
+pub(super) fn zcode_adapter(handle: &dyn RuntimeHandle) -> Result<&tokn_zcode_adapter::ZCodeAdapter, InteractionError> {
+  let handle = handle as &dyn std::any::Any;
+  let concrete = handle.downcast_ref::<Handle>().or_else(|| {
+    handle
+      .downcast_ref::<InstalledHandle>()
+      .map(|installed| &installed.handle)
+  });
+  match concrete {
+    Some(Handle::ZCode { adapter, .. }) => Ok(adapter),
+    _ => Err(InteractionError::unsupported(
+      "The runtime cannot manage ZCode subagent settings",
+    )),
+  }
+}
+
 impl RuntimeHandle for InstalledHandle {
   fn adapter(&self) -> Arc<dyn InteractionAdapter> {
     self.handle.adapter()
+  }
+
+  fn reconcile_recovered_session<'a>(
+    &'a self,
+    binding: &'a core_runtime::SessionBinding,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    self.handle.reconcile_recovered_session(binding)
   }
 
   fn verify_resident_session<'a>(
@@ -732,6 +755,24 @@ fn verify_qoder_history(path: &Path, root: &Path, directory: &Path, native_id: &
   }
   Ok(())
 }
+
+fn verify_zcode_history_identity(
+  key: &str,
+  native_id: &str,
+  history_path: &Path,
+  directory: &Path,
+) -> Result<zcode_session_identity::Identity, InteractionError> {
+  let locator = crate::model::decode_session_key(key).map_err(InteractionError::invalid)?;
+  if locator.provider != crate::model::ViewerProvider::ZCode || locator.session_id != native_id {
+    return Err(InteractionError::invalid(
+      "The selected history does not match the ZCode session",
+    ));
+  }
+  let identity = zcode_session_identity::Identity::verified(native_id, &locator.source_path, directory)?;
+  identity.verify_database(history_path)?;
+  Ok(identity)
+}
+
 pub(super) fn redact_error(_error: &str, profile: &RpcResolvedProfile) -> String {
   // Native diagnostics can quote encoded credentials or inherited environment
   // values. A public error must not depend on matching literal secret strings.
@@ -744,6 +785,46 @@ pub(super) fn redact_error(_error: &str, profile: &RpcResolvedProfile) -> String
 impl core_runtime::RuntimeHandle for Handle {
   fn adapter(&self) -> Arc<dyn InteractionAdapter> {
     Handle::adapter(self)
+  }
+
+  fn reconcile_recovered_session<'a>(
+    &'a self,
+    binding: &'a core_runtime::SessionBinding,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async move {
+      let Self::ZCode {
+        adapter,
+        history_path,
+        directory,
+        configuration_directory: Some(storage),
+      } = self
+      else {
+        return Ok(());
+      };
+      let native_id = binding
+        .target
+        .session_id
+        .as_ref()
+        .ok_or_else(|| InteractionError::invalid("ZCode recovery requires an exact native session"))?
+        .clone();
+      let key = binding.session_key.clone();
+      let (history_path, directory, storage) = (history_path.clone(), directory.clone(), storage.clone());
+      let saved = tokio::task::spawn_blocking(move || {
+        let identity = verify_zcode_history_identity(&key, &native_id, &history_path, &directory)?;
+        zcode_subagent_config::load(&storage, &identity)
+      })
+      .await
+      .map_err(|_| InteractionError::unavailable("Could not read the saved ZCode subagent settings"))??;
+      let inherited = saved.configuration == ZCodeSubagentConfiguration::Inherit;
+      if saved.revision == 0 && inherited {
+        return Ok(());
+      }
+      match adapter.publish_session_subagent_configuration(&binding.target, saved.revision, &saved.configuration) {
+        Ok(_) => Ok(()),
+        Err(error) if inherited && error.kind == ErrorKind::Unsupported => Ok(()),
+        Err(error) => Err(error),
+      }
+    })
   }
 
   fn verify_resident_session<'a>(
@@ -819,7 +900,10 @@ impl core_runtime::RuntimeHandle for Handle {
         ));
       }
       if request.provider_options.is_some()
-        && !matches!(self, Self::Codex { .. } | Self::OpenCode(_) | Self::Grok { .. })
+        && !matches!(
+          self,
+          Self::Codex { .. } | Self::OpenCode(_) | Self::Grok { .. } | Self::ZCode { .. }
+        )
       {
         return Err(InteractionError::unsupported(
           "This provider does not accept session creation extensions",
@@ -918,30 +1002,55 @@ impl core_runtime::RuntimeHandle for Handle {
             .native_id
             .as_deref()
             .ok_or_else(|| InteractionError::invalid("ZCode creation requires a reserved ID"))?;
-          let created = if request.initial_mcp_servers.is_empty() {
+          let subagents = request
+            .provider_options
+            .as_ref()
+            .map(ProviderCreationOptions::decode::<ZCodeSubagentConfiguration>)
+            .transpose()?
+            .map(zcode_subagent_config::canonicalize)
+            .transpose()?;
+          let created = if request.initial_mcp_servers.is_empty() && subagents.is_none() {
             adapter.create_session_with_id(id, request.model.clone()).await?
           } else {
-            validate_zcode_mcp_servers(&request.initial_mcp_servers)?;
-            adapter.require_session_mcp_replacement()?;
+            if !request.initial_mcp_servers.is_empty() {
+              validate_zcode_mcp_servers(&request.initial_mcp_servers)?;
+              adapter.require_session_mcp_replacement()?;
+            }
+            if subagents.is_some() {
+              adapter.require_session_subagent_configuration()?;
+            }
             let storage = configuration_directory.clone().ok_or_else(|| {
-              InteractionError::unavailable("ZCode session MCP configuration requires private daemon storage")
+              InteractionError::unavailable("ZCode session configuration requires private daemon storage")
             })?;
-            let (native_id, database, cwd, runtime_cwd, servers) = (
+            let (native_id, database, cwd, runtime_cwd, servers, saved_subagents) = (
               id.to_owned(),
               history_path.clone(),
               request.working_directory.clone(),
               directory.clone(),
               request.initial_mcp_servers.clone(),
+              subagents.clone(),
             );
             tokio::task::spawn_blocking(move || {
-              let identity = zcode_session_mcp::Identity::verified(&native_id, &database, &cwd)?;
+              let identity = zcode_session_identity::Identity::verified(&native_id, &database, &cwd)?;
               identity.verify_directory(&runtime_cwd)?;
-              zcode_session_mcp::save_initial(&storage, identity, servers)
+              if !servers.is_empty() {
+                zcode_session_mcp::save_initial(&storage, identity.clone(), servers)?;
+              }
+              if let Some(configuration) = saved_subagents {
+                zcode_subagent_config::save_initial(&storage, identity, configuration)?;
+              }
+              Ok::<_, InteractionError>(())
             })
             .await
-            .map_err(|_| InteractionError::unavailable("Could not save the initial ZCode MCP configuration"))??;
+            .map_err(|_| InteractionError::unavailable("Could not save the initial ZCode session configuration"))??;
             adapter
-              .create_session_with_id_and_mcp(id, request.model.clone(), &request.initial_mcp_servers)
+              .create_session_with_id_and_extensions(
+                id,
+                request.model.clone(),
+                &request.initial_mcp_servers,
+                0,
+                subagents.as_ref().unwrap_or(&ZCodeSubagentConfiguration::Inherit),
+              )
               .await?
           };
           (
@@ -1119,33 +1228,36 @@ impl core_runtime::RuntimeHandle for Handle {
           .await
           .map_err(HistoryActivationError::Unconfirmed);
       };
-      let locator = crate::model::decode_session_key(key)?;
-      if locator.provider != crate::model::ViewerProvider::ZCode || locator.session_id != id {
-        return Err("The selected history does not match the ZCode session".into());
-      }
+      let (key, native_id) = (key.to_owned(), id.to_owned());
       let (history_path, directory, configuration_directory) =
         (history_path.clone(), directory.clone(), configuration_directory.clone());
-      let servers = tokio::task::spawn_blocking(move || {
-        let identity = zcode_session_mcp::Identity::verified(&locator.session_id, &locator.source_path, &directory)?;
-        identity.verify_database(&history_path)?;
+      let (servers, subagents) = tokio::task::spawn_blocking(move || {
+        let identity = verify_zcode_history_identity(&key, &native_id, &history_path, &directory)?;
         match configuration_directory {
-          Some(storage) => zcode_session_mcp::load(&storage, &identity),
-          None => Ok(Vec::new()),
+          Some(storage) => Ok((
+            zcode_session_mcp::load(&storage, &identity)?,
+            zcode_subagent_config::load(&storage, &identity)?,
+          )),
+          None => Ok::<_, InteractionError>((Vec::new(), zcode_subagent_config::Saved::default())),
         }
       })
       .await
       .map_err(|_| HistoryActivationError::NotActivated("Could not verify the ZCode session configuration".into()))?
       .map_err(|error| HistoryActivationError::NotActivated(error.message))?;
-      if servers.is_empty() {
+      if servers.is_empty() && subagents.revision == 0 && subagents.configuration == ZCodeSubagentConfiguration::Inherit
+      {
         adapter.resume_session(id).await.map_err(|error| error.message)?;
       } else {
-        adapter.resume_session_with_mcp(id, &servers).await.map_err(|error| {
-          if error.kind == ErrorKind::Uncertain {
-            HistoryActivationError::Unconfirmed(error.message)
-          } else {
-            HistoryActivationError::NotActivated(error.message)
-          }
-        })?;
+        adapter
+          .resume_session_with_extensions(id, &servers, subagents.revision, &subagents.configuration)
+          .await
+          .map_err(|error| {
+            if error.kind == ErrorKind::Uncertain {
+              HistoryActivationError::Unconfirmed(error.message)
+            } else {
+              HistoryActivationError::NotActivated(error.message)
+            }
+          })?;
       }
       Ok(())
     })
@@ -1284,6 +1396,14 @@ impl core_runtime::RuntimeHost for Host {
   ) -> Result<Option<ProviderCreationOptions>, InteractionError> {
     if matches!(provider, Provider::OpenCode | Provider::Codex) {
       // Native tool denials and app tools belong to individual threads in the shared server.
+      return Ok(None);
+    }
+    if provider == Provider::ZCode {
+      if request.provider_options.is_some() && self.session_configuration_directory.is_none() {
+        return Err(InteractionError::unavailable(
+          "ZCode subagent settings require a private daemon configuration directory",
+        ));
+      }
       return Ok(None);
     }
     if request.provider_options.is_some() && provider != Provider::Grok {

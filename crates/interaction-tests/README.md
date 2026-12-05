@@ -369,6 +369,16 @@ receipt replays without stopping the new execution, an unused old observation
 is rejected, and the new exact handle stops only the resumed stream. The
 sibling completes normally on the original runtime and native generation.
 
+The ZCode profile case launches a custom reviewer and a same-name Explore
+replacement, and checks the independent stock general-purpose model
+override. Two sibling sessions exercise a warm revision, rejection of a
+stale write, and the distinction between native disk inheritance and
+built-in-only mode. After a daemon restart it recovers both original
+sessions without activating them, attaches them, and verifies the saved
+profiles. It then clears built-in-only mode and verifies the original disk
+profile on the same native session after another cold attachment. Native
+files stay unchanged.
+
 The Grok, Codex and ZCode MCP cases also inspect session capabilities before
 and after runtime teardown. The checks verify the provider's available MCP
 operations and confirm that discovery leaves model and MCP traffic unchanged

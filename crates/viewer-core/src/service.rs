@@ -76,8 +76,14 @@ mod session_models;
 mod trajectory_state;
 mod windows;
 mod zcode_mcp_apply;
+mod zcode_subagent_config;
 pub use zcode_mcp_apply::{
   PrepareSessionMcpApplyRequest, PreparedSessionMcpApply, SessionMcpApplyReceipt, SessionMcpApplyStatus,
+};
+pub use zcode_subagent_config::{
+  CompareSessionZCodeSubagentConfigurationRequest, SessionZCodeSubagentConfiguration,
+  SessionZCodeSubagentConfigurationMatch, SetSessionZCodeSubagentConfigurationRequest, ZCodeStockSubagentModels,
+  ZCodeSubagentAttachment, ZCodeSubagentConfiguration, ZCodeSubagentModel, ZCodeSubagentProfile, ZCodeSubagentSource,
 };
 
 use agent_activity::{ActivityTargets, agent_activity_card_summary};

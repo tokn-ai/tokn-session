@@ -90,7 +90,9 @@ impl ZCodeAdapter {
     servers: &[McpServer],
   ) -> Result<CreatedSession, InteractionError> {
     let configuration = Configuration::checked(self, servers)?;
-    self.create_session_native(session_id, model, Some(configuration)).await
+    self
+      .create_session_native(session_id, model, Some(configuration), None)
+      .await
   }
 
   /// Apply a nonempty replacement during an exact cold activation. An already
@@ -100,8 +102,18 @@ impl ZCodeAdapter {
     session_id: &str,
     servers: &[McpServer],
   ) -> Result<CreatedSession, InteractionError> {
+    self
+      .resume_session_with_mcp_native(session_id, Configuration::checked(self, servers)?, None)
+      .await
+  }
+
+  pub(super) async fn resume_session_with_mcp_native(
+    &self,
+    session_id: &str,
+    configuration: Configuration,
+    subagents: Option<subagent_config::Prepared>,
+  ) -> Result<CreatedSession, InteractionError> {
     validate_id(session_id)?;
-    let configuration = Configuration::checked(self, servers)?;
     let inner = &self.inner;
     let _guard = inner.binding.lock().await;
     inner.check_capacity(session_id)?;
@@ -115,6 +127,7 @@ impl ZCodeAdapter {
         if Some(fingerprint) != configuration.fingerprint {
           return Err(resident_configuration_conflict());
         }
+        inner.verify_subagent_configuration(session_id, Some(generation), subagents.as_ref())?;
         inner.verify_mcp_generation(session_id, generation).await?;
         let snapshot = inner.snapshot(session_id).await?;
         (
@@ -132,7 +145,11 @@ impl ZCodeAdapter {
           .generation
           .checked_add(1)
           .ok_or_else(|| InteractionError::unavailable("ZCode returned an invalid native session generation"))?;
+        let profile_activation = inner.begin_subagent_configuration(session_id, generation, subagents)?;
         inner.reserve_mcp_activation(session_id)?;
+        if let Some(activation) = &profile_activation {
+          activation.dispatched();
+        }
         // The provider's legacy response contains the full restored snapshot.
         // Existing frame and time limits apply; never fall back to ensureReady.
         let snapshot = inner.resume_mcp_snapshot(session_id, &configuration).await?;
@@ -140,6 +157,9 @@ impl ZCodeAdapter {
           .bind(session_id, BindGeneration::Required(generation))
           .await
           .map_err(|_| unconfirmed_activation())?;
+        if let Some(activation) = profile_activation {
+          activation.confirm()?;
+        }
         inner.finish_mcp_activation(session_id, &configuration, generation);
         (snapshot, created)
       }

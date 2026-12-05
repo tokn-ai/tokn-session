@@ -40,6 +40,7 @@ async fn codex_app_tool_launch_refuses_an_attached_profile_before_native_startup
       initial_mcp_servers: Vec::new(),
       initial_grok_subagents: Vec::new(),
       initial_opencode_tool_denials: Default::default(),
+      initial_zcode_subagent_configuration: None,
       initial_codex_dynamic_tools: vec![CodexDynamicTool {
         namespace: "fixture_app".into(),
         name: "inspect_item".into(),
@@ -764,6 +765,7 @@ async fn prepared_grok_recovery_matches_canonical_definitions_without_launching(
     initial_grok_subagents,
     initial_opencode_tool_denials: Default::default(),
     initial_codex_dynamic_tools: Vec::new(),
+    initial_zcode_subagent_configuration: None,
   };
   let manager = service.creation_manager().unwrap();
   manager
