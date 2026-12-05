@@ -410,7 +410,7 @@ Bun.serve({
     const intake_reply = payload.stream && user_query ? taskIntakeReply(query, reviewer && !pilot && !observer) : undefined;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const workerAction = payload.stream ? workerActionPrompt.exec(query.trim()) : null;
-    const dispatchRecovery = payload.stream && user_query && query.includes("Task dispatch-recovery for reviewer")
+    const dispatchRecovery = payload.stream && user_query && /^Task (?:dispatch-recovery|workspace-dispatch) for reviewer$/m.test(query)
       ? dispatchRecoveryPrompt.exec(query) : null;
     if (workerAction) {
       assert(!pilot && !reviewer && !observer &&
