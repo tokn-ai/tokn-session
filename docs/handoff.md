@@ -231,10 +231,14 @@ dispatch-to-squash scenario with real Grok processes, separate client state,
 loopback model and forge fixtures, and a real bare Git remote. The reviewer
 picks up a handed-off task, launches a worker from their own approved
 worktree, and returns verification of the exact revision that goes to PR
-review. The `blocked_ci` variant exercises an approved head whose required
-check fails after review. The asynchronous merge fails without changing the
-Git refs. The same reviewer can squash after teammates see CI pass on that
-head. The opt-in Grok `--transport ssh` run uses a local OpenSSH fixture
+review. The reviewer selects the verification request in their peer inbox and
+imports it into the original Grok coordinator. The fixture checks one native
+admission and the original receipt on replay. One authorized worker on the
+reviewer's approved worktree verifies the selected commit. The `blocked_ci`
+variant exercises an approved head whose required check fails after review.
+The asynchronous merge fails without changing the Git refs. The same reviewer
+can squash after teammates see CI pass on that head. The opt-in Grok
+`--transport ssh` run uses a local OpenSSH fixture
 image and separate client network namespaces on an internal Docker bridge.
 With no host ports published, the reviewer sees named CI failures, loses
 the project forward, and resumes the same task watch to see the passing

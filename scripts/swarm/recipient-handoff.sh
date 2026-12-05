@@ -27,6 +27,22 @@ recipient_pilot_receipts() {
   done
 }
 
+run_recipient_import() {
+  local client=$1 peer=$2 revision=$3 output=$4
+  project "$client" coordinator import "$peer" --at "$revision" | tee "$output"
+}
+
+verify_recipient_import_count() {
+  local peer=$1 count=$2 output=$3
+  docker exec "$owner" /fixture/out/bun -e '
+    const response = await fetch("http://127.0.0.1:7670/handoff-import-audit/" + process.argv[1],
+      { signal: AbortSignal.timeout(2000) });
+    if (!response.ok) process.exit(1);
+    console.log(await response.text());
+  ' "$peer" >"$output"
+  jq -e --argjson count "$count" '.imports == $count' "$output" >/dev/null
+}
+
 recipient_interruption_audit() {
   docker exec "${2:-$owner}" /fixture/out/bun -e '
     const response = await fetch("http://127.0.0.1:7670/worker-interruption/" + process.argv[1],
@@ -96,6 +112,7 @@ run_recipient_handoff() {
   local prefix="$evidence_dir/recipient-handoff"
   local base target_head checkpoint request fingerprint worker_job worker_native interaction
   local peer peer_revision worker_reply artifact reply_marker command actor client original restored response
+  local reviewer_creation import_action started_marker
   local interruption= interruption_request= interruption_prompt= send_pid cursor
   local witness_watch_pid= witness_watch_status=0 witness_pid_file witness_prefix witness_process unavailable_task
   local -a interruption_send
@@ -157,7 +174,10 @@ run_recipient_handoff() {
 
   peer=$(new_id)
   drive "$owner" "$pilot_native" "DOCKER_HANDOFF_REQUEST $reviewer_id $peer $target_head" DOCKER_HANDOFF_REQUESTED
-  project "$reviewer" peer show "$peer" >"$prefix-request.json"
+  project "$reviewer" peer inbox >"$prefix-inbox.json"
+  jq -ce --arg peer "$peer" '
+    [.requests[] | select(.id == $peer)] | select(length == 1) | .[0]
+  ' "$prefix-inbox.json" >"$prefix-request.json"
   peer_revision=$(jq -er --arg peer "$peer" --arg owner "$pilot_id" --arg reviewer "$reviewer_id" \
     --arg task "$task" --arg head "$target_head" '
       select(.id == $peer and .sender == $owner and .recipient == $reviewer and .task == $task and
@@ -166,8 +186,23 @@ run_recipient_handoff() {
     ' "$prefix-request.json")
   peer_fixture_reject recipient-handoff-witness-request.log 'No peer request with that ID' \
     project "$observer" peer show "$peer"
+  peer_fixture_reject recipient-handoff-witness-import.log 'No peer request with that ID' \
+    project "$observer" coordinator import "$peer" --at "$peer_revision"
+  peer_fixture_reject recipient-handoff-stale-import.log 'peer request changed' \
+    project "$reviewer" coordinator import "$peer" --at "$((peer_revision + 1))"
+  reviewer_creation=$(project "$reviewer" coordinator status | jq -er --arg native "$reviewer_native" '
+    select(.native_session_id == $native and .tool_access == "enabled") | .request_id
+  ')
+  verify_recipient_import_count "$peer" 0 "$prefix-import-model-before.json"
 
-  drive "$reviewer" "$reviewer_native" "DOCKER_HANDOFF_EXECUTE $peer $peer_revision" "DOCKER_HANDOFF_STARTED $worker_job"
+  started_marker="DOCKER_HANDOFF_STARTED $worker_job"
+  drive "$reviewer" "$reviewer_native" DOCKER_HANDOFF_IMPORT "$started_marker" 1 '' \
+    run_recipient_import "$reviewer" "$peer" "$peer_revision" "$prefix-import.json"
+  import_action=$(jq -er --arg peer "$peer" --argjson revision "$peer_revision" --arg coordinator "$reviewer_creation" '
+    select(.peer_request == $peer and .peer_revision == $revision and .coordinator == $coordinator and .status == "delivered") |
+    .action_id | select(test("^[a-f0-9-]{36}$"))
+  ' "$prefix-import.json")
+  verify_recipient_import_count "$peer" 1 "$prefix-import-model-delivered.json"
   wait_for 'the handed-off worker’s native read-only command permission' 140 0.25 \
     recipient_worker_pending "$worker_job" "$prefix-active.json" "$prefix-permission.json"
   command=$(cat <<'COMMAND'
@@ -272,7 +307,17 @@ COMMAND
   fi
   restored=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_REVIEWER_NATIVE_READY)
   test "$restored" = "$reviewer_native"
-  drive "$reviewer" "$reviewer_native" "DOCKER_HANDOFF_EXECUTE $peer $peer_revision" "DOCKER_HANDOFF_STARTED $worker_job" 2
+  run_recipient_import "$reviewer" "$peer" "$peer_revision" "$prefix-import-replay.json" >/dev/null
+  project "$reviewer" coordinator import-status "$peer" >"$prefix-import-status.json"
+  jq -es 'length == 3 and .[0] == .[1] and .[0] == .[2]' \
+    "$prefix-import.json" "$prefix-import-replay.json" "$prefix-import-status.json" >/dev/null
+  verify_recipient_import_count "$peer" 1 "$prefix-import-model-replayed.json"
+  check_once "$reviewer" "$reviewer_native" "SWARM_HANDOFF_VERIFY_EXPORT_A $target_head"
+  test "$(transcript "$reviewer" "$reviewer_native" | assistant_count "$started_marker")" -eq 1
+  project "$reviewer" recover-watchers >"$prefix-restored-watchers.json"
+  jq -e --arg job "$worker_job" '
+    any(.job_observers[]; .job == $job and (.disposition == "restored" or .disposition == "already_running"))
+  ' "$prefix-restored-watchers.json" >/dev/null
   wait_for 'the replay keeps the accepted reviewer worker' 150 0.25 \
     recipient_worker_ready "$worker_job" "$prefix-worker-replay.json"
   jq -es 'map(.receipt | {request_id,session_id,session_key}) | length == 2 and .[0] == .[1]' \
@@ -400,6 +445,8 @@ COMMAND
       .state.status == "answered" and .state.result.shared_job == $job and
       .state.result.summary == ("SWARM_HANDOFF_VERIFIED_EXPORT_A " + $head + " FAIL")
     ' "$prefix-result.json" >/dev/null
+  project "$reviewer" coordinator import-status "$peer" >"$prefix-import-after-answer.json"
+  cmp "$prefix-import-status.json" "$prefix-import-after-answer.json"
   drive "$owner" "$pilot_native" "DOCKER_HANDOFF_ACK $peer" "DOCKER_HANDOFF_ACCEPTED $worker_job $target_head"
   project "$observer" status >"$prefix-shared.json"
   project "$reviewer" worktree "$worker_job" >"$prefix-worktree.json"
@@ -420,8 +467,10 @@ COMMAND
   peer_fixture_reject recipient-handoff-witness-reply.log 'No peer request with that ID' \
     project "$observer" peer show "$peer"
   jq -e --arg path "$checkout" --arg native "$worker_native" --arg peer "$peer" --arg permission "$interaction" \
+    --arg import "$import_action" --arg coordinator "$reviewer_creation" \
     --arg key "$(jq -er .receipt.session_key "$prefix-worker.json")" --arg action "$(jq -er .receipt.request_id "$prefix-worker.json")" '
       tostring | [contains($path), contains($native), contains($peer), contains($permission), contains($key), contains($action),
+        contains($import), contains($coordinator),
         test("SWARM_HANDOFF_|DOCKER_HANDOFF_")] | any | not
     ' "$prefix-shared.json" >/dev/null
   recipient_pilot_receipts >"$prefix-pilot-after.jsonl"
@@ -431,5 +480,6 @@ COMMAND
       {target_head:$target_head, job:$job, task:$task, owner:$owner, base:$base, peer:$peer, artifact:$artifact,
         observed_value:"FAIL"}
     ' >"$prefix-verification.json"
-  printf '%s\n' 'The reviewer’s Grok coordinator launched its own worker after the handoff. The pilot received the exact export A failure and worker link.'
+  printf '%s\n' 'The reviewer imported the exact inbox request and launched one Grok worker. Replay after restart returned the original import receipt.'
+  printf '%s\n' 'The pilot received the exact export A failure, worker link, and shared verification artifact.'
 }
