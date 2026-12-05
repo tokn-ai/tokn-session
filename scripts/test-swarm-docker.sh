@@ -55,6 +55,8 @@ This Grok scenario uses the poll_failure merge variant.
 Set SWARM_FIXTURE_REVIEW_REVALIDATION=1 to hold a fresh review during project
 revocation or a PR revision change, then verify recovery of existing receipts.
 This requires the Grok SSH scenario.
+Set SWARM_FIXTURE_DISPATCH_RECOVERY=1 to interrupt direct dispatch before
+project admission, after admission, and after native creation over Grok SSH.
 Set SWARM_FIXTURE_CI_INSPECTION=1 to read exact check and status details in the
 Grok scenario and verify they remain private after PR updates and revocation.
 
@@ -113,6 +115,12 @@ case $review_revalidation in
   0) ;;
   1) [[ $provider == grok && $transport_mode == ssh ]] || fail 'Review revalidation requires the Grok SSH scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_REVIEW_REVALIDATION.' ;;
+esac
+dispatch_recovery=${SWARM_FIXTURE_DISPATCH_RECOVERY:-0}
+case $dispatch_recovery in
+  0) ;;
+  1) [[ $provider == grok && $transport_mode == ssh ]] || fail 'Dispatch recovery requires the Grok SSH scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_DISPATCH_RECOVERY.' ;;
 esac
 interrupt_active_worker=${SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER:-0}
 case $interrupt_active_worker in
@@ -384,9 +392,11 @@ case $provider in
     ;;
 esac
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
-  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ]]; then
+  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
+  $dispatch_recovery == 1 ]]; then
   install_fixtures 644 daemon-reply-relay.ts
 fi
+if [[ $dispatch_recovery == 1 ]]; then install_fixtures 644 project-dispatch-relay.ts; fi
 if [[ $1 == --build ]]; then build_tokn; fi
 
 start_runtime() {
@@ -437,6 +447,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
       printf 'merge_status=%s\n' "$merge_status_check"
       printf 'merge_revalidation=%s\n' "$merge_revalidation"
       printf 'review_revalidation=%s\n' "$review_revalidation"
+      printf 'dispatch_recovery=%s\n' "$dispatch_recovery"
       printf 'ci_inspection=%s\n' "$ci_inspection"
       printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
       printf 'observer_outage=%s\n' "$observer_outage"
@@ -507,6 +518,7 @@ project() {
   [[ ${SWARM_FIXTURE_PROJECT_TEXT:-} == 1 ]] || command+=(--json)
   command+=(--workspace /tmp/swarm-board --state-dir /tmp/swarm-service
     --tokn-session /fixture/out/tokn-session project --profile "${SWARM_FIXTURE_PROJECT_PROFILE:-/tmp/swarm-profile}")
+  if [[ -n ${SWARM_FIXTURE_PROJECT_PORT:-} ]]; then command+=(--port "$SWARM_FIXTURE_PROJECT_PORT"); fi
   if [[ -n ${SWARM_FIXTURE_PROJECT_PID_FILE:-} ]]; then
     command=(sh -eu -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' sh "$SWARM_FIXTURE_PROJECT_PID_FILE" "${command[@]}")
   fi
@@ -590,7 +602,8 @@ model_counts() {
 }
 
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
-  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ]]; then
+  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
+  $dispatch_recovery == 1 ]]; then
   source "$scenario_dir/daemon-reply-relay.sh"
 fi
 if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
@@ -619,6 +632,10 @@ if [[ $provider == grok ]]; then
   fi
   source "$scenario_dir/recipient-handoff.sh"
   run_recipient_handoff
+  if [[ $dispatch_recovery == 1 ]]; then
+    source "$scenario_dir/dispatch-recovery.sh"
+    run_dispatch_recovery
+  fi
   if [[ $stop_receipts == 1 ]]; then
     source "$scenario_dir/stop-receipts.sh"
     run_stop_receipts

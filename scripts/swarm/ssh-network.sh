@@ -10,6 +10,7 @@ swarm_ssh_forward_ports() {
   case $1 in
     project) printf '%s\n' '7668' ;;
     fixture) printf '%s\n' '7670 7671' ;;
+    dispatch) [[ ${dispatch_recovery:-0} == 1 ]] && printf '%s\n' '7669' ;;
     *) printf 'Unsupported fixture SSH scope: %s\n' "$1" >&2; return 1 ;;
   esac
 }
@@ -94,8 +95,10 @@ swarm_ssh_server_ready() {
 }
 
 configure_swarm_ssh_network() {
-  local container owner_ns reviewer_ns observer_ns bindings published
+  local container owner_ns reviewer_ns observer_ns bindings published allowed_key_policy
   local key_policy='restrict,port-forwarding,permitopen="127.0.0.1:7668",permitopen="127.0.0.1:7670",permitopen="127.0.0.1:7671"'
+  local permit_open='127.0.0.1:7668 127.0.0.1:7670 127.0.0.1:7671'
+  if [[ ${dispatch_recovery:-0} == 1 ]]; then permit_open+=' 127.0.0.1:7669'; fi
   if [[ $(docker network inspect --format '{{.Internal}}' "$network") != true ]]; then
     printf '%s\n' 'The fixture SSH bridge must be internal.' >&2
     return 1
@@ -125,6 +128,10 @@ configure_swarm_ssh_network() {
   ' || return
 
   for container in "$reviewer" "$observer"; do
+    allowed_key_policy=$key_policy
+    if [[ ${dispatch_recovery:-0} == 1 && $container == "$reviewer" ]]; then
+      allowed_key_policy+=',permitopen="127.0.0.1:7669"'
+    fi
     docker exec "$container" sh -eu -c '
       install -d -m 0700 /tmp/swarm-ssh
       /usr/bin/ssh-keygen -q -t ed25519 -N "" -f /tmp/swarm-ssh/client
@@ -132,7 +139,7 @@ configure_swarm_ssh_network() {
     docker exec "$container" cat /tmp/swarm-ssh/client.pub |
       docker exec -i "$owner" sh -eu -c '
         { printf "%s " "$1"; cat; } >>/var/lib/swarm-ssh/authorized_keys
-      ' sh "$key_policy" || return
+      ' sh "$allowed_key_policy" || return
     docker exec "$owner" cat /var/lib/swarm-ssh/host.pub |
       docker exec -i "$container" sh -eu -c '
         umask 077
@@ -143,7 +150,7 @@ configure_swarm_ssh_network() {
   docker exec -i "$owner" sh -eu -c '
     cat >/var/lib/swarm-ssh/sshd_config
     /usr/sbin/sshd -t -f /var/lib/swarm-ssh/sshd_config
-  ' <<'SSHD' || return
+  ' <<SSHD || return
 Port 2222
 AddressFamily inet
 HostKey /var/lib/swarm-ssh/host
@@ -156,7 +163,7 @@ PubkeyAuthentication yes
 AuthenticationMethods publickey
 UsePAM no
 AllowTcpForwarding local
-PermitOpen 127.0.0.1:7668 127.0.0.1:7670 127.0.0.1:7671
+PermitOpen $permit_open
 AllowStreamLocalForwarding no
 AllowAgentForwarding no
 PermitTTY no

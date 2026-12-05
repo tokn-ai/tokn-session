@@ -31,6 +31,9 @@ const inputAudits = {
 const workerActionPrompt = new RegExp(`^SWARM_HANDOFF_(INTERRUPT|RESUMED) ${uuid}$`);
 const workerInterruptionPath = new RegExp(`^/worker-interruption/${uuid}$`);
 const workerInterruptions = new Map<string, number>();
+const dispatchRecoveryPrompt = new RegExp(`\\bDOCKER_DISPATCH_RECOVERY ${uuid}\\b`);
+const dispatchRecoveryAudit = new RegExp(`^/dispatch-recovery-audit/${uuid}$`);
+const dispatchRecoveryTurns = new Map<string, number>();
 const commitSha = "([0-9a-f]{40})";
 const handoffRequest = new RegExp(`^DOCKER_HANDOFF_REQUEST ${uuid} ${uuid} ${commitSha}$`);
 const handoffReport = new RegExp(`^DOCKER_HANDOFF_REPORT ${uuid} ${uuid}$`);
@@ -362,6 +365,10 @@ Bun.serve({
     if (request.method === "GET" && workerAudit) {
       return Response.json({ requests: workerInterruptions.get(workerAudit[1]) ?? 0 });
     }
+    const dispatchAudit = dispatchRecoveryAudit.exec(path);
+    if (request.method === "GET" && dispatchAudit) {
+      return Response.json({ turns: dispatchRecoveryTurns.get(dispatchAudit[1]) ?? 0 });
+    }
     const handoffAudit = handoffImportAuditPath.exec(path);
     if (request.method === "GET" && handoffAudit) {
       return Response.json({ imports: handoffRuns.get(handoffAudit[1])?.imports ?? 0 });
@@ -403,6 +410,8 @@ Bun.serve({
     const intake_reply = payload.stream && user_query ? taskIntakeReply(query, reviewer && !pilot && !observer) : undefined;
     console.log(JSON.stringify({ path, input, pilot, reviewer, stream: payload.stream }));
     const workerAction = payload.stream ? workerActionPrompt.exec(query.trim()) : null;
+    const dispatchRecovery = payload.stream && query.includes("Task dispatch-recovery for reviewer")
+      ? dispatchRecoveryPrompt.exec(query) : null;
     if (workerAction) {
       assert(!pilot && !reviewer && !observer &&
         all.includes("Task export-b for reviewer") && all.includes(handoffCapability) &&
@@ -447,6 +456,11 @@ Bun.serve({
     const accepted = decisionRead ? { id: decisionRead[2], actor: decisionRead[3] } : undefined;
     if (intake_reply) {
       output = intake_reply;
+    } else if (dispatchRecovery) {
+      assert(!pilot && !reviewer && !observer, "Direct dispatch inherited a private coordinator context");
+      const id = dispatchRecovery[1];
+      dispatchRecoveryTurns.set(id, (dispatchRecoveryTurns.get(id) ?? 0) + 1);
+      output = `DOCKER_DISPATCH_RECOVERY_DONE ${id}`;
     } else if (workerAction) {
       output = "DOCKER_HANDOFF_RECONNECTED " + workerAction[2];
     } else if (handoff) {

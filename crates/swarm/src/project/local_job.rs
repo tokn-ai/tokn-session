@@ -20,6 +20,7 @@ use crate::{print_json, print_json_line, print_line, target_text};
 use super::transport::{Client, retryable_project_read};
 use super::{Command, Credential, JobAdmission, ProjectSnapshot, Reply, SharedJob, SharedTarget, prepare};
 
+mod dispatch_status;
 #[cfg(test)]
 mod preview_tests;
 
@@ -349,7 +350,7 @@ impl<'a> LocalJobs<'a> {
     start_observer: impl FnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
     self
-      .dispatch_with_grant(args, None, state_dir, json, start_observer)
+      .dispatch_with_grant(args, None, state_dir, json, has_dispatch_receipt, start_observer)
       .await
   }
 
@@ -380,7 +381,7 @@ impl<'a> LocalJobs<'a> {
       prepared: None,
     };
     self
-      .dispatch_with_grant(args, Some(grant), None, true, start_observer)
+      .dispatch_with_grant(args, Some(grant), None, true, has_dispatch_receipt, start_observer)
       .await
   }
 
@@ -390,6 +391,7 @@ impl<'a> LocalJobs<'a> {
     grant: Option<DispatchGrant<'_>>,
     state_dir: Option<&Path>,
     json: bool,
+    receipt_exists: impl AsyncFnOnce(&Run) -> Result<bool>,
     start_observer: impl FnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
     ensure!(
@@ -470,15 +472,14 @@ impl<'a> LocalJobs<'a> {
     } else {
       None
     };
-    let recovered = if (grant.is_some() || pinned_revision.is_some())
-      && let (Some(admission), Some(run)) = (&known, &saved)
-    {
+    let recovered = if let (Some(admission), Some(run)) = (&known, &saved) {
       ensure!(
         admission.job.target == shared,
         "The admitted worker does not match the approved dispatch target"
       );
       self.verify_runner(admission, runner)?;
-      has_dispatch_receipt(run).await?
+      verify_run(admission, run, id)?;
+      receipt_exists(run).await?
     } else {
       false
     };
@@ -564,23 +565,25 @@ impl<'a> LocalJobs<'a> {
       prompt: &prompt,
     };
     dispatch::prepare(&history, &submission)?;
-    if !recovered && let Some(grant) = &grant {
+    if !recovered {
       let snapshot = super::cli::snapshot(self.client, self.credential).await?;
-      assigned_task(&snapshot, self.credential, grant.task)?;
-      ensure!(
-        snapshot.board_revision == grant.revision,
-        "The project board changed after the worker was authorized"
-      );
-      grant.verify_current()?;
-      (grant.record_attempt)()?;
-    }
-    if !recovered && let Some(revision) = pinned_revision {
-      let snapshot = super::cli::snapshot(self.client, self.credential).await?;
+      // Admission survives a handoff. A new native launch still needs the
+      // current open assignment, regardless of how dispatch was confirmed.
       assigned_task(&snapshot, self.credential, &args.task)?;
-      ensure!(
-        snapshot.board_revision == revision,
-        "Project board changed since preview"
-      );
+      if let Some(grant) = &grant {
+        ensure!(
+          snapshot.board_revision == grant.revision,
+          "The project board changed after the worker was authorized"
+        );
+        grant.verify_current()?;
+        (grant.record_attempt)()?;
+      }
+      if let Some(revision) = pinned_revision {
+        ensure!(
+          snapshot.board_revision == revision,
+          "Project board changed since preview"
+        );
+      }
     }
     // Start observation before invoking the daemon so a lost launch response remains observable.
     if let Err(error) = start_observer(id) {

@@ -160,6 +160,12 @@ enum ProjectCommand {
   },
   /// Dispatch an assigned project task to a worker on this client.
   Dispatch(DispatchArgs),
+  /// Check a saved dispatch and its exact receipts on the original client.
+  DispatchStatus {
+    task: String,
+    #[arg(long)]
+    request_id: Uuid,
+  },
   /// Inspect a shared job, or inspect and follow its private native activity on the worker client.
   Job {
     job: Uuid,
@@ -631,6 +637,12 @@ impl ProjectArgs {
         } else {
           display_job(&job, None)
         };
+      }
+      ProjectCommand::DispatchStatus { task, request_id } => {
+        let (_, runs) = worker_control_state()?;
+        return LocalJobReader::new(&client, &credential, &runs)
+          .dispatch_status(&task, request_id, json)
+          .await;
       }
       ProjectCommand::Job {
         job,

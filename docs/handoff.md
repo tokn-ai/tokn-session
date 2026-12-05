@@ -69,6 +69,12 @@ proposed dispatch request ID and target fingerprint pin launch to the preview.
 A recorded native launch can be recovered with the same request after the
 checkout or assignment changes. Readiness uses project state format 10 and
 new wire fields are opt-in for upgraded project clients.
+`project dispatch-status TASK --request-id ID` inspects a saved dispatch on its
+original profile and runner. It distinguishes an unavailable project, an
+absent admission, and a confirmed admission. After verifying an admission,
+it asks the existing daemon for the exact worker receipt. No worker starts
+during inspection. A retry that still needs to launch checks the current
+assignment, including after an interrupted unpinned admission.
 The detached observer shares worker, attention and checkout states across
 client and project-host reconnects. The native receipt, transcript and full
 worktree path live with the launching runner. Board edits have a separate
@@ -271,6 +277,9 @@ through a missed heartbeat and the original observer's recovery.
 `SWARM_FIXTURE_FOLLOW_UP_RECEIPTS=1` tests recovery of a lost Grok
 coordinator reply, an interrupted worker follow-up, and accepted replay
 with the Pi and OpenCode direct workers.
+`SWARM_FIXTURE_DISPATCH_RECOVERY=1` holds one Grok SSH dispatch before
+admission, after admission, and after daemon submission. It checks
+passive status, one native worker on retry, and teammate privacy.
 The two-person acceptance run with real GitHub CI remains a subsequent milestone.
 Swarm's local operator watches follow daemon events for an exact job or private
 coordinator and refresh on reconnect. Use `project job JOB --local --watch`
