@@ -142,6 +142,12 @@ watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Bounded
 failure names and outcomes share the review sample's base and head. Attention,
 task history, and the read-only Viewer render them without forge links or logs.
+Failed task and project attention also show an exact `project ci inspect` action.
+The command reads attempts on that head through one local GitHub CLI account.
+It lists stable check and status IDs, including repeated names, and can read a
+selected attempt's detail. It keeps retained historical epochs inspectable,
+checks project access and PR identity again before showing private details, and
+leaves shared review evidence untouched. Provider links stay on the client.
 Versioned project responses keep older readers compatible. Project and
 attention watches resume their last displayed revision after transient errors.
 `project task TASK` opens the current shared task, including its handoffs,

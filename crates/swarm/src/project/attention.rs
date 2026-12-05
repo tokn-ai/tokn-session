@@ -52,6 +52,8 @@ struct Item<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   count: Option<usize>,
   next_action: Action,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  ci_action: Option<Action>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -147,6 +149,7 @@ fn scoped<'a>(snapshot: &'a ProjectSnapshot, member_id: Uuid, task: Option<&str>
         args: vec!["project".into(), "peer".into(), "inbox".into()],
         runner_only: false,
       },
+      ci_action: None,
     });
   }
 
@@ -361,6 +364,7 @@ impl<'a> Item<'a> {
         args: vec!["project".into(), "task".into(), blocker.task.clone()],
         runner_only: false,
       },
+      ci_action: None,
     }
   }
 
@@ -403,6 +407,7 @@ impl<'a> Item<'a> {
       integration: None,
       count: None,
       next_action,
+      ci_action: None,
     }
   }
 
@@ -436,6 +441,23 @@ impl<'a> Item<'a> {
         args,
         runner_only: false,
       },
+      ci_action: evidence
+        .filter(|_| kind == Kind::CiFailing && review.epoch > 0)
+        .map(|evidence| Action {
+          args: vec![
+            "project".into(),
+            "ci".into(),
+            "inspect".into(),
+            review.job.to_string(),
+            "--epoch".into(),
+            review.epoch.to_string(),
+            "--expect-base".into(),
+            evidence.base_sha.clone(),
+            "--expect-head".into(),
+            evidence.head_sha.clone(),
+          ],
+          runner_only: false,
+        }),
     }
   }
 
@@ -477,6 +499,7 @@ impl<'a> Item<'a> {
         args,
         runner_only: false,
       },
+      ci_action: None,
     }
   }
 
@@ -581,6 +604,12 @@ pub(super) fn display_items(view: &AttentionView<'_>, show_blockers: bool) -> Re
       ))?;
     } else {
       print_line(format_args!("{label}"))?;
+    }
+    if let Some(action) = &item.ci_action {
+      print_line(format_args!(
+        "  Inspect check attempts with `tokn-swarm {}` and this project profile and port",
+        terminal_text(&action.args.join(" ")),
+      ))?;
     }
     let scope = if item.next_action.runner_only {
       "On the job runner, use"
@@ -1019,6 +1048,7 @@ mod tests {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["kind"], "open_review");
     assert_eq!(items[0]["pull_request"]["ci"], "passing");
+    assert!(items[0].get("ci_action").is_none());
 
     snapshot.reviews[0].feedback_needs_confirmation = 1;
     snapshot.reviews[0].evidence.as_mut().unwrap().open = false;
@@ -1037,6 +1067,7 @@ mod tests {
     let legacy = failing_review(first.id);
     let mut enriched = legacy.clone();
     enriched.job = second.id;
+    enriched.epoch = 7;
     enriched.evidence.as_mut().unwrap().failure_diagnostics = Some(FailureDiagnostics {
       checks: vec![CiFailure {
         source: CiFailureSource::CheckRun,
@@ -1055,6 +1086,15 @@ mod tests {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["job"]["job_id"], json!(second.id));
     assert_eq!(items[0]["pull_request"]["base_sha"], "b".repeat(40));
+    assert_eq!(
+      items[0]["ci_action"],
+      json!({
+        "args": ["project", "ci", "inspect", second.id, "--epoch", "7", "--expect-base", "b".repeat(40),
+          "--expect-head", "c".repeat(40)],
+        "runner_only": false,
+      })
+    );
+    assert_eq!(items[0]["next_action"]["args"][1], "review");
     assert_eq!(
       items[0]["pull_request"]["failure_diagnostics"]["checks"][0]["label"],
       "Export checks"

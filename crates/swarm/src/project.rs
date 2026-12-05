@@ -3,6 +3,7 @@ mod artifacts;
 mod attention;
 mod blocker_cli;
 mod blockers;
+mod ci_inspect;
 mod ci_watch;
 mod cli;
 mod coordinator;

@@ -16,6 +16,9 @@ run_swarm_review() (
   if [[ $merge_status_check == 1 ]]; then
     source "$scenario_dir/merge-status.sh"
   fi
+  if [[ $ci_inspection == 1 ]]; then
+    source "$scenario_dir/ci-inspection.sh"
+  fi
   source "$scenario_dir/review-comments.sh"
   source "$scenario_dir/review-feedback-receipts.sh"
   feedback_routed=true
@@ -696,7 +699,7 @@ run_swarm_review() (
 
   docker exec -d "$owner" sh -c '
     exec /fixture/out/bun /fixture/out/forge.ts --serve "$@" >/tmp/swarm-forge.log 2>&1
-  ' sh "$checkout" "$merge_case" "$reported_review_decisions"
+  ' sh "$checkout" "$merge_case" "$reported_review_decisions" "$ci_inspection"
   wait_for 'synthetic GitHub API' 40 0.25 forge_json ready >/dev/null
 
   base=$(worker_git rev-parse refs/heads/dev)
@@ -766,6 +769,9 @@ run_swarm_review() (
   verify_initial_inline_review_comments
   record_first_review_attention sampled
   review_attention as_reviewer ci_failing "$old" failing
+  if [[ $ci_inspection == 1 ]]; then
+    verify_initial_ci_inspection
+  fi
   if [[ $pinned_review_handoff == 1 ]]; then
     begin_pinned_review_handoff
   fi
@@ -1047,6 +1053,9 @@ run_swarm_review() (
   ' "$evidence_dir/passing-review.json" >/dev/null
   if [[ $pinned_review_handoff == 1 ]]; then
     advance_pinned_review_handoff
+  fi
+  if [[ $ci_inspection == 1 ]]; then
+    verify_historical_ci_inspection
   fi
   verify_historical_feedback_receipt
   model_counts | jq -e --arg old "$old" '

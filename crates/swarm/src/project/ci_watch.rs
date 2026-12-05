@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::{print_json, print_line};
 
+use super::ci_inspect::InspectArgs;
 use super::review_job::{ReviewJobs, forge_link};
 use super::reviews::SharedReviewLink;
 use super::transport::{Client, ProjectHttpError};
@@ -32,6 +33,14 @@ const MAX_RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Subcommand)]
 pub(super) enum CiCommand {
+  /// Read check attempts or one attempt's details for an exact PR review.
+  Inspect(InspectArgs),
+  #[command(flatten)]
+  Watch(WatchCommand),
+}
+
+#[derive(Subcommand)]
+pub(super) enum WatchCommand {
   /// Start watching the linked pull request with this client's GitHub access.
   Start { job: Uuid },
   /// Show the local watch state and last successful check.
@@ -153,11 +162,12 @@ enum RecoveryAction {
   Report(Disposition),
 }
 
-pub(super) async fn run(command: CiCommand, context: Context<'_>) -> Result<()> {
+pub(super) async fn run(command: WatchCommand, context: Context<'_>) -> Result<()> {
   let job = match command {
-    CiCommand::Start { job } | CiCommand::Status { job } | CiCommand::Stop { job } | CiCommand::Observe { job, .. } => {
-      job
-    }
+    WatchCommand::Start { job }
+    | WatchCommand::Status { job }
+    | WatchCommand::Stop { job }
+    | WatchCommand::Observe { job, .. } => job,
   };
   ensure!(!job.is_nil(), "Choose a valid linked job ID");
   let files = Files::new(
@@ -170,13 +180,13 @@ pub(super) async fn run(command: CiCommand, context: Context<'_>) -> Result<()> 
   )?;
   let reviews = ReviewJobs::new(context.client, context.credential);
   let view = match command {
-    CiCommand::Start { .. } => start(&files, &reviews, &context).await?,
-    CiCommand::Status { .. } => files.status()?,
-    CiCommand::Stop { .. } => {
+    WatchCommand::Start { .. } => start(&files, &reviews, &context).await?,
+    WatchCommand::Status { .. } => files.status()?,
+    WatchCommand::Stop { .. } => {
       files.stop().await?;
       files.status()?
     }
-    CiCommand::Observe { generation, .. } => return observe(&files, &reviews, generation).await,
+    WatchCommand::Observe { generation, .. } => return observe(&files, &reviews, generation).await,
   };
   if context.json {
     return print_json(&view);

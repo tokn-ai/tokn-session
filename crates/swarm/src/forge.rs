@@ -13,6 +13,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod ci_inspection;
+pub(crate) use ci_inspection::{CiAttempt, CiAttemptDetail, CiAttemptKind, CiAttempts};
+
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DIFF_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WRITE_RESPONSE_BYTES: u64 = 1024 * 1024;

@@ -15,6 +15,7 @@ const reviewMarker = /<!-- tokn-swarm-review:([a-f0-9-]{36}) -->\s*$/;
 const reviewRelease = /^\/review-readback\/([a-f0-9-]{36})\/release$/;
 const mergeRoute = `${pullRoute}/merge-async`;
 const gitCommitRoute = `${repoRoute}/git/commits/`;
+const checkRunRoute = `${repoRoute}/check-runs/`;
 const pullTitle = "Verify the native export revision";
 const pullBody = "Synthetic worker review body supplied by the pilot.";
 const origin = "http://127.0.0.1:7671";
@@ -57,6 +58,7 @@ type Review = {
 type MergeCase = "exact" | "base_moved" | "readback_failure" | "poll_failure" | "blocked_ci";
 type MergeAttempt = { uuid: string; actor: string; base: string; head: string; status: 202 };
 type PinnedCompare = { base_sha: string; head_sha: string; state: "armed" | "waiting" | "released" };
+type CiInspectionHold = "armed" | "waiting" | "released";
 
 function git(path: string, ...args: string[]): string {
   const output = Bun.spawnSync([
@@ -99,7 +101,7 @@ function inlineComments(original_head: string, head: string) {
   return [[original, file], [revised]];
 }
 
-function serve(checkout: string, merge_case: MergeCase, reported_review_decisions: boolean) {
+function serve(checkout: string, merge_case: MergeCase, reported_review_decisions: boolean, ci_inspection: boolean) {
   assert.equal(realpathSync(checkout), worker);
   assert.equal(realpathSync(primary), primary);
   const commonDirectory = (path: string) => git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
@@ -123,6 +125,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
   const lostReviewResponses: string[] = [];
   const inline_comment_reads: { actor: string; head_sha: string; status: number }[] = [];
   const pull_diff_reads: { actor: string; base_sha: string; head_sha: string }[] = [];
+  const ci_inspection_reads: { actor: string; endpoint: string; status: number }[] = [];
   let opened: OpenedPull | undefined;
   let lostCreateResponses = 0;
   let stalePullReadbacks = 0;
@@ -133,6 +136,22 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
   let pinnedCompare: PinnedCompare | undefined;
   let releasePinnedCompare: (() => void) | undefined;
   let inline_comment_race: "armed" | "comments_read" | "revision_changed" | null = null;
+  let ci_inspection_hold: CiInspectionHold | null = null;
+  let releaseCiInspection: (() => void) | undefined;
+
+  function describeCheckRun(id: number, selected: string) {
+    const duplicate = id === 4;
+    return {
+      id, name: "Export fixture check", head_sha: selected, status: "completed", conclusion: conclusion(selected),
+      details_url: duplicate ? `${check_url}_SECOND` : check_url,
+      output: {
+        title: duplicate ? "SWARM_CI_FORGE_ONLY_TITLE_SECOND" : "SWARM_CI_FORGE_ONLY_TITLE",
+        summary: duplicate ? "SWARM_CI_FORGE_ONLY_SUMMARY_SECOND" : "SWARM_CI_FORGE_ONLY_SUMMARY",
+        text: duplicate ? "SWARM_CI_FORGE_ONLY_LOG_SECOND" : "SWARM_CI_FORGE_ONLY_LOG",
+        annotations_url: "https://forge.invalid/SWARM_CI_FORGE_ONLY_ANNOTATIONS",
+      },
+    };
+  }
 
   function describePull() {
     assert(opened);
@@ -153,7 +172,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
       : account;
     assert(["GET", "POST", "PUT"].includes(method));
     assert.equal(typeof endpoint, "string");
-    assert(requests.length < 256, "Exhausted fixture request budget");
+    assert(requests.length < (ci_inspection ? 320 : 256), "Exhausted fixture request budget");
     requests.push(request);
     const response = (body: unknown, status = 200): ApiResponse => ({ status, body });
     const pages = (page: unknown) => {
@@ -234,21 +253,33 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
       assert.equal(actual, sha);
       return response({ sha, parents: parents.map((parent) => ({ sha: parent })) });
     }
-    const commitRoute = /^commits\/([0-9a-f]{40})\/(check-runs\?per_page=100&filter=latest|status\?per_page=100)$/.exec(endpoint.slice(repoRoute.length + 1));
+    if (method === "GET" && endpoint.startsWith(checkRunRoute)) {
+      assert(ci_inspection && using_token && !paginate && !include && input === null,
+        "Check details require the pinned review credential and exact ID");
+      const id = Number(endpoint.slice(checkRunRoute.length));
+      const found = [1, 4].includes(id) || (id === 2 && head !== original.head);
+      const status = actor !== "reviewer" ? 403 : found ? 200 : 404;
+      ci_inspection_reads.push({ actor, endpoint, status });
+      if (status !== 200) return response({ message: "Fixture check details unavailable" }, status);
+      return response(describeCheckRun(id, id === 2 ? head : original.head));
+    }
+    const commitRoute = /^commits\/([0-9a-f]{40})\/(check-runs\?per_page=100&filter=(?:latest|all)|status(?:es)?\?per_page=100)$/.exec(endpoint.slice(repoRoute.length + 1));
     if (method === "GET" && endpoint.startsWith(`${repoRoute}/`) && commitRoute) {
       const [, selected, route] = commitRoute;
       assert([original.head, head].includes(selected), "Requested checks for an unrelated commit");
+      const inspecting = route.endsWith("filter=all") || route.startsWith("statuses?");
+      if (inspecting) {
+        assert(ci_inspection && using_token && input === null, "CI inspection needs the pinned credential");
+        const status = actor === "reviewer" ? 200 : 403;
+        ci_inspection_reads.push({ actor, endpoint, status });
+        if (status !== 200) return response({ message: "Fixture token cannot inspect CI details" }, status);
+      }
       if (route.startsWith("check-runs")) {
-        const state = conclusion(selected);
-        checks.push({ head_sha: selected, conclusion: state });
-        return pages({ total_count: 1, check_runs: [{
-          id: selected === original.head ? 1 : 2, name: "Export fixture check", head_sha: selected,
-          status: "completed", conclusion: state, details_url: check_url,
-          output: {
-            title: "SWARM_CI_FORGE_ONLY_TITLE", summary: "SWARM_CI_FORGE_ONLY_SUMMARY",
-            text: "SWARM_CI_FORGE_ONLY_LOG", annotations_url: "https://forge.invalid/SWARM_CI_FORGE_ONLY_ANNOTATIONS",
-          },
-        }] });
+        const check = describeCheckRun(selected === original.head ? 1 : 2, selected);
+        if (!inspecting) checks.push({ head_sha: selected, conclusion: check.conclusion });
+        const check_runs = inspecting && selected === original.head
+          ? [check, describeCheckRun(4, selected)] : [check];
+        return pages({ total_count: check_runs.length, check_runs });
       }
       const statuses = selected === original.head ? [{
         id: 3,
@@ -257,6 +288,15 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
         target_url: status_url,
         description: "SWARM_CI_FORGE_ONLY_STATUS_DESCRIPTION",
       }] : [];
+      if (inspecting) {
+        const url = `https://api.github.com/${repoRoute}/statuses/${selected}`;
+        const attempts = statuses.length === 0 ? [] : [
+          { ...statuses[0], url, created_at: "2025-01-01T00:01:00Z" },
+          { ...statuses[0], id: 5, state: "success", url, created_at: "2025-01-01T00:00:00Z",
+            description: "SWARM_CI_FORGE_ONLY_PREVIOUS_STATUS" },
+        ];
+        return pages(attempts);
+      }
       return pages({ sha: selected, total_count: statuses.length, statuses });
     }
     const compare = /^compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})$/.exec(endpoint.slice(repoRoute.length + 1));
@@ -370,6 +410,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
           approval, reviews: [...reviews.values()], held_reviews: [...heldReviews], lost_review_responses: lostReviewResponses,
           merge, merge_case, moved_base: moved_base ?? null, checks, git_commit_reads,
           inline_comment_reads, inline_comment_race, pull_diff_reads,
+          ci_inspection_reads, ci_inspection_hold,
           merge_attempts, merge_polls, merge_admission: merge_attempts.at(-1)?.uuid ?? null,
           pinned_compare: pinnedCompare ?? null,
           writes: requests.filter(({ method }) => method !== "GET") });
@@ -395,6 +436,18 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
         inline_comment_race = "armed";
         return Response.json({ state: inline_comment_race });
       }
+      if (request.method === "POST" && path === "/ci-inspection/hold/arm") {
+        if (!ci_inspection || !opened || ci_inspection_hold) return new Response(null, { status: 409 });
+        ci_inspection_hold = "armed";
+        return Response.json({ state: ci_inspection_hold });
+      }
+      if (request.method === "POST" && path === "/ci-inspection/hold/release") {
+        if (ci_inspection_hold !== "waiting" || !releaseCiInspection) return new Response(null, { status: 409 });
+        ci_inspection_hold = "released";
+        releaseCiInspection();
+        releaseCiInspection = undefined;
+        return Response.json({ state: ci_inspection_hold });
+      }
       const release = reviewRelease.exec(path);
       if (request.method === "POST" && release) {
         if (!heldReviews.delete(release[1])) return new Response(null, { status: 404 });
@@ -409,6 +462,12 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
           server.timeout(request, 45);
           pinnedCompare.state = "waiting";
           await new Promise<void>(resolve => { releasePinnedCompare = resolve; });
+        }
+        if (ci_inspection_hold === "armed" && call.actor === "reviewer" && call.method === "GET" &&
+            call.endpoint === `${checkRunRoute}1` && reply.status === 200) {
+          server.timeout(request, 45);
+          ci_inspection_hold = "waiting";
+          await new Promise<void>(resolve => { releaseCiInspection = resolve; });
         }
         return Response.json(reply);
       } catch (error) {
@@ -467,12 +526,13 @@ async function cli(argv: string[]) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--serve") {
-  const [, checkout, merge_case, reported_review_decisions] = args;
-  assert.equal(args.length, 4);
+  const [, checkout, merge_case, reported_review_decisions, ci_inspection] = args;
+  assert.equal(args.length, 5);
   assert(merge_case === "exact" || merge_case === "base_moved" || merge_case === "readback_failure" ||
     merge_case === "poll_failure" || merge_case === "blocked_ci");
   assert(reported_review_decisions === "0" || reported_review_decisions === "1");
-  serve(checkout, merge_case, reported_review_decisions === "1");
+  assert(ci_inspection === "0" || ci_inspection === "1");
+  serve(checkout, merge_case, reported_review_decisions === "1", ci_inspection === "1");
 } else {
   await cli(args);
 }

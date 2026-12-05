@@ -202,7 +202,7 @@ fn detail(
   }
 }
 
-fn verify_repository(link: &SharedReviewLink, repository: Repository) -> Result<Repository> {
+pub(super) fn verify_repository(link: &SharedReviewLink, repository: Repository) -> Result<Repository> {
   ensure!(
     repository.id == link.repository_id,
     "The linked GitHub repository identity changed"
@@ -210,7 +210,7 @@ fn verify_repository(link: &SharedReviewLink, repository: Repository) -> Result<
   Ok(repository)
 }
 
-fn confirm_repository_name(previous: &Repository, current: &Repository) -> Result<()> {
+pub(super) fn confirm_repository_name(previous: &Repository, current: &Repository) -> Result<()> {
   ensure!(
     current.full_name.eq_ignore_ascii_case(&previous.full_name),
     "The GitHub repository name changed while reading the review"

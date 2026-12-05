@@ -563,7 +563,8 @@ impl ProjectArgs {
           result = tokio::signal::ctrl_c() => result.context("Cannot listen for interrupt"),
         };
       }
-      ProjectCommand::Ci(command) => {
+      ProjectCommand::Ci(CiCommand::Inspect(args)) => return args.run(&client, &credential, json).await,
+      ProjectCommand::Ci(CiCommand::Watch(command)) => {
         let profile_dir = profile
           .parent()
           .and_then(Path::parent)
@@ -1733,6 +1734,38 @@ mod tests {
         if task == "fixture" && request_id == request
     ));
     assert!(project_command(&["share-prepared-worktree", "fixture"]).is_err());
+  }
+
+  #[test]
+  fn ci_inspection_requires_a_review_pin_and_preserves_watch_commands() {
+    let job = Uuid::parse_str(JOB).unwrap();
+    let base = "b".repeat(40);
+    let head = "c".repeat(40);
+    let inspect = [
+      "ci",
+      "inspect",
+      JOB,
+      "--epoch",
+      "2",
+      "--expect-base",
+      &base,
+      "--expect-head",
+      &head,
+    ];
+    assert!(matches!(
+      project_command(&inspect).unwrap(),
+      ProjectCommand::Ci(CiCommand::Inspect(_))
+    ));
+    assert!(matches!(
+      project_command(&[inspect.as_slice(), &["--check-run", "4", "--json"]].concat()).unwrap(),
+      ProjectCommand::Ci(CiCommand::Inspect(_))
+    ));
+    assert!(matches!(
+      project_command(&["ci", "status", JOB]).unwrap(),
+      ProjectCommand::Ci(CiCommand::Watch(ci_watch::WatchCommand::Status { job: selected })) if selected == job
+    ));
+    assert!(project_command(&inspect[..7]).is_err());
+    assert!(project_command(&[inspect.as_slice(), &["--check-run", "4", "--status-id", "2"]].concat()).is_err());
   }
 
   #[test]
