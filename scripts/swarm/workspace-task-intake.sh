@@ -27,6 +27,7 @@ workspace_task_intake_broker() {
           project --port "$port" --profile "$profile" coordinator serve-tools "$coordinator")
         ;;
       workspace)
+        state=$(realpath -e -- "$state")
         expected=("$executable" --swarm-coordinator-tool-service \
           "$profile/.tokn-swarm-profile/credential.json" "$port" "$state" "<profile-pin>" "$daemon" "$coordinator")
         fields=(executable entrypoint profile port state pin_format daemon coordinator)
@@ -41,6 +42,10 @@ workspace_task_intake_broker() {
       mapfile -d "" -t args 2>/dev/null <"$process/cmdline" || return 1
       if [[ $mode == workspace ]]; then
         [[ ${args[1]:-} == "${expected[1]}" ]] || return 1
+        # The native path may include a trailing separator for an existing directory.
+        if [[ ${args[4]:-} == /* ]]; then
+          args[4]=$(realpath -e -- "${args[4]}" 2>/dev/null) || args[4]=""
+        fi
         if [[ ${args[5]:-} =~ ^[0-9a-f]{64}$ ]]; then
           args[5]="<profile-pin>"
         fi
