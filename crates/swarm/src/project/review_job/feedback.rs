@@ -1,17 +1,30 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use uuid::Uuid;
 
+use crate::forge::ReviewAuth;
+use crate::project::review_history::ReviewReadError;
 use crate::project::reviews::FeedbackInput;
 use crate::project::transport::retryable_project_read;
 
 use super::super::Command;
 use super::{
   FeedbackDelivery, FeedbackReceipt, FeedbackReceiptDelivery, FeedbackRequest, FeedbackView, ProjectHttpError,
-  ProjectReview, ReviewEvidence, ReviewJobs, ReviewLink, forge_link, selected, verify_selected,
+  ProjectReview, ReviewEvidence, ReviewJobs, ReviewLink, forge_link, selected, verify_selected, verify_selected_pull,
 };
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Debug)]
+pub(in crate::project) struct FeedbackIdConflict;
+
+impl std::fmt::Display for FeedbackIdConflict {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("Feedback ID already belongs to another note")
+  }
+}
+
+impl std::error::Error for FeedbackIdConflict {}
 
 impl ReviewJobs<'_> {
   pub(in crate::project) async fn feedback(&self, job: Uuid, request: FeedbackRequest) -> Result<FeedbackView> {
@@ -19,6 +32,25 @@ impl ReviewJobs<'_> {
       .submit_feedback(job, request, async |link, evidence| {
         verify_selected(link, evidence).await?;
         Ok(())
+      })
+      .await
+  }
+
+  pub(in crate::project) async fn feedback_with_auth(
+    &self,
+    job: Uuid,
+    request: FeedbackRequest,
+    auth: impl Future<Output = Result<ReviewAuth>>,
+  ) -> Result<FeedbackView> {
+    self
+      .submit_feedback(job, request, async |link, evidence| {
+        let auth = auth.await.context(ReviewReadError::ForgeUnavailable)?;
+        let pull = auth
+          .pull(&link.repository, link.number)
+          .await
+          .context(ReviewReadError::ForgeUnavailable)?;
+        link.verify(&pull).context(ReviewReadError::Changed)?;
+        verify_selected_pull(&pull, evidence).context(ReviewReadError::Changed)
       })
       .await
   }
@@ -31,16 +63,23 @@ impl ReviewJobs<'_> {
   ) -> Result<FeedbackView> {
     ensure!(!request.id.is_nil(), "Invalid review feedback ID");
     let author = self.credential.member_id;
-    let view = self.current(job).await?;
+    let view = self
+      .linked(job)
+      .await?
+      .context(ReviewReadError::Unavailable)
+      .context("Link a pull request to this job before opening a review")?;
     if let Some(existing) = request.existing(&view, author)? {
       return Ok(existing.clone());
     }
 
-    ensure!(
-      request.expected_epoch.is_none_or(|epoch| epoch == view.epoch),
-      "The selected review epoch changed. Refresh the review before adding feedback"
-    );
-    let evidence = selected(&view, &request.base_sha, &request.head_sha)?;
+    if request.expected_epoch.is_some_and(|epoch| epoch != view.epoch) {
+      return Err(
+        anyhow::Error::new(ReviewReadError::Changed)
+          .context("The selected review epoch changed. Refresh the review before adding feedback"),
+      );
+    }
+    let evidence = selected(&view, &request.base_sha, &request.head_sha)
+      .map_err(|error| anyhow::Error::new(ReviewReadError::Changed).context(error))?;
     verify_forge(&forge_link(&view.link), evidence).await?;
     // Keep the exact admitted epoch for acknowledgement readback, even when
     // the caller chose the current epoch instead of specifying it explicitly.
@@ -111,7 +150,7 @@ impl FeedbackRequest {
     let item = view.feedback.iter().find(|feedback| feedback.id == self.id);
     ensure!(
       item.is_none_or(|feedback| self.matches(feedback, author)),
-      "Feedback ID already belongs to another note"
+      FeedbackIdConflict
     );
     Ok(item)
   }

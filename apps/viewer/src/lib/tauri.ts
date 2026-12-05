@@ -46,6 +46,7 @@ import type {
   OpenSwarmWorkspaceRequest, OpenedSwarmWorkspace, WatchSwarmWorkspaceRequest, SwarmWorkspaceSnapshot,
   InspectSwarmWorktreeRequest, SwarmLocalWorktree,
   CancelSwarmReviewReadRequest, InspectSwarmReviewRequest, SwarmReviewDocument, SwarmReviewHistory, SwarmReviewHistoryRequest,
+  SwarmReviewFeedbackReceipt, SwarmReviewFeedbackStatusRequest, SwarmSendReviewFeedbackRequest,
 } from "./types";
 
 export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<OpenedSwarmWorkspace> {
@@ -70,6 +71,14 @@ export function inspectSwarmReview(request: InspectSwarmReviewRequest): Promise<
 
 export function cancelSwarmReviewRead(request: CancelSwarmReviewReadRequest): Promise<void> {
   return invokeHost("swarm_cancel_review_read", { request });
+}
+
+export function sendSwarmReviewFeedback(request: SwarmSendReviewFeedbackRequest): Promise<SwarmReviewFeedbackReceipt> {
+  return invokeHost("swarm_send_review_feedback", { request });
+}
+
+export function getSwarmReviewFeedbackStatus(request: SwarmReviewFeedbackStatusRequest): Promise<SwarmReviewFeedbackReceipt | null> {
+  return invokeHost("swarm_review_feedback_status", { request });
 }
 
 export function closeSwarmWorkspace(connection_id: string): Promise<void> {

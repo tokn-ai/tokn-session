@@ -22,6 +22,8 @@ mod feedback;
 mod manual_delivery;
 mod merge;
 
+pub(super) use feedback::FeedbackIdConflict;
+
 #[derive(Serialize)]
 pub(super) struct Detail {
   pub(super) shared: ProjectReview,
@@ -39,21 +41,22 @@ pub(super) struct FeedbackRequest {
   pub(super) route_to_worker: bool,
 }
 
+/// Receipt visible to the authenticated author of an exact feedback request.
 #[derive(Serialize)]
-pub(super) struct FeedbackReceipt {
-  pub(super) job: Uuid,
-  pub(super) id: Uuid,
-  pub(super) epoch: u64,
-  pub(super) base_sha: String,
-  pub(super) head_sha: String,
-  pub(super) route_to_worker: bool,
-  pub(super) historical: bool,
-  pub(super) delivery: FeedbackReceiptDelivery,
+pub struct FeedbackReceipt {
+  pub job: Uuid,
+  pub id: Uuid,
+  pub epoch: u64,
+  pub base_sha: String,
+  pub head_sha: String,
+  pub route_to_worker: bool,
+  pub historical: bool,
+  pub delivery: FeedbackReceiptDelivery,
 }
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum FeedbackReceiptDelivery {
+pub enum FeedbackReceiptDelivery {
   Pending,
   Claimed,
   Delivered,

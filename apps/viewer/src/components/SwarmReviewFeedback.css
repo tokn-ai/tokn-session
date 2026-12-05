@@ -1,0 +1,29 @@
+.swarm-review-feedback, .swarm-review-feedback__form, .swarm-review-feedback__form label {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.swarm-review-feedback {
+  justify-items: start;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.swarm-review-feedback p { margin: 0; overflow-wrap: anywhere; }
+.swarm-review-feedback__form { width: 100%; justify-items: start; }
+.swarm-review-feedback__form label { width: 100%; }
+.swarm-review-feedback__form .swarm-review-feedback__route { grid-template-columns: auto 1fr; align-items: baseline; }
+.swarm-review-feedback__form textarea {
+  min-width: 0;
+  resize: vertical;
+  padding: 8px 10px;
+  color: inherit;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  font: inherit;
+}
+
+.swarm-review-feedback__actions { display: flex; flex-wrap: wrap; gap: 8px; }

@@ -5,6 +5,7 @@ import type {
   SwarmInlineReviewComment, SwarmReviewDocument, SwarmReviewPin, SwarmReviewReadError, SwarmReviewRevision,
   SwarmWorkspaceReview, SwarmWorkspaceReviewEvidence, SwarmWorkspaceReviewLink,
 } from "../lib/types";
+import { SwarmReviewFeedback, type ReviewFeedbackScope } from "./SwarmReviewFeedback";
 import { swarmErrorCode } from "./SwarmWorktreeInspection";
 
 const PROBLEMS = {
@@ -25,6 +26,8 @@ type ConnectionLost = (code: "access_revoked" | "closed") => void;
 type ReviewSelection = {
   connection_id: string;
   review: SwarmWorkspaceReview;
+  feedback_scope: ReviewFeedbackScope;
+  worker_provider: string;
   on_connection_lost: ConnectionLost;
 };
 type ReadState<T> = { kind: "loading" } | { kind: "ready"; value: T } | { kind: "error"; code: SwarmReviewReadError };
@@ -80,9 +83,9 @@ function ReviewReadProblem({ code, retry }: { code: SwarmReviewReadError; retry:
   </>;
 }
 
-export function SwarmReviewPanel({ id, connection_id, review, on_connection_lost }: ReviewSelection & { id: string }) {
+export function SwarmReviewPanel({ id, connection_id, review, feedback_scope, worker_provider, on_connection_lost }: ReviewSelection & { id: string }) {
   // The card remounts this panel when its displayed pin or connection changes.
-  const [selection] = useState(() => ({ connection_id, review, on_connection_lost }));
+  const [selection] = useState(() => ({ connection_id, review, feedback_scope, worker_provider, on_connection_lost }));
   const [attempt, setAttempt] = useState(0);
   const heading_id = useId();
   const readHistory = useCallback(async (request_id: string) => {
@@ -103,14 +106,16 @@ export function SwarmReviewPanel({ id, connection_id, review, on_connection_lost
     {history.kind === "error" && <ReviewReadProblem code={history.code} retry={() => setAttempt((value) => value + 1)} />}
     {history.kind === "ready" && (history.value.revisions.length === 0
       ? <p className="swarm-workspace__muted" role="status">No verified review revisions yet</p>
-      : <ReviewRevisionPicker selection={selection} revisions={history.value.revisions} current_evidence={review.evidence} />)}
+      : <ReviewRevisionPicker selection={selection} revisions={history.value.revisions} current_evidence={review.evidence}
+        pending_feedback={review.pending_feedback} />)}
   </section>;
 }
 
-function ReviewRevisionPicker({ selection, revisions, current_evidence }: {
+function ReviewRevisionPicker({ selection, revisions, current_evidence, pending_feedback }: {
   selection: ReviewSelection;
   revisions: SwarmReviewRevision[];
   current_evidence: SwarmWorkspaceReviewEvidence | null;
+  pending_feedback: number;
 }) {
   const current_epoch = selection.review.epoch;
   const [selected_epoch, setSelectedEpoch] = useState(current_epoch);
@@ -126,15 +131,16 @@ function ReviewRevisionPicker({ selection, revisions, current_evidence }: {
       </select>
     </label>
     {revision && evidence && <PinnedReviewDocument key={selected_epoch} selection={selection} revision={revision}
-      open={evidence.open} merged={evidence.merged} />}
+      open={evidence.open} merged={evidence.merged} pending_feedback={pending_feedback} />}
   </>;
 }
 
-function PinnedReviewDocument({ selection, revision, open, merged }: {
+function PinnedReviewDocument({ selection, revision, open, merged, pending_feedback }: {
   selection: ReviewSelection;
   revision: SwarmReviewRevision;
   open: boolean;
   merged: boolean;
+  pending_feedback: number;
 }) {
   const { base_sha, head_sha } = revision.evidence;
   const { epoch } = revision;
@@ -169,6 +175,10 @@ function PinnedReviewDocument({ selection, revision, open, merged }: {
     {document.kind === "loading" && <p className="swarm-workspace__muted" role="status">Loading pinned diff and comments…</p>}
     {document.kind === "error" && <ReviewReadProblem code={document.code} retry={() => setAttempt((value) => value + 1)} />}
     {document.kind === "ready" && <ReviewContent document={document.value} />}
+    <SwarmReviewFeedback scope={selection.feedback_scope} connection_id={selection.connection_id} job={selection.review.job}
+      pin={{ epoch, base_sha, head_sha }} may_send={document.kind === "ready" && epoch === selection.review.epoch && open && !merged}
+      can_route={selection.worker_provider === "grok"} pending_feedback={pending_feedback}
+      on_connection_lost={selection.on_connection_lost} />
   </>;
 }
 

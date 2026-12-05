@@ -14,16 +14,20 @@ use super::transport::{Client, ProjectHttpError, retryable_project_read};
 use super::worktree_job::{self, PrivateWorktreeStatus};
 use super::{Credential, JobStatus, ProjectSnapshot, SharedTarget, WorktreeStatus};
 
+mod feedback;
 mod review;
 #[cfg(test)]
 mod tests;
 
+pub use super::review_job::{
+  FeedbackReceipt as WorkspaceFeedbackReceipt, FeedbackReceiptDelivery as WorkspaceFeedbackDelivery,
+};
 pub use review::{
   WorkspaceInlineAnchor, WorkspaceInlineComment, WorkspaceInlineDiscussion, WorkspaceReviewDiffSource,
   WorkspaceReviewDocument, WorkspaceReviewHistory, WorkspaceReviewPin, WorkspaceReviewRevision, WorkspaceReviewSide,
 };
 
-/// Read-only access to a live project through a saved local teammate profile.
+/// Access to a live project through a saved local teammate profile.
 pub struct WorkspaceConnection {
   client: Client,
   credential: Credential,
@@ -143,6 +147,8 @@ pub enum WorkspaceError {
   ReviewUnavailable,
   ReviewChanged,
   ForgeUnavailable,
+  InvalidFeedback,
+  FeedbackRejected,
 }
 
 impl WorkspaceError {
@@ -171,6 +177,8 @@ impl fmt::Display for WorkspaceError {
       Self::ReviewUnavailable => "This job has no available pull request review history.",
       Self::ReviewChanged => "The selected review changed. Refresh the review history and try again.",
       Self::ForgeUnavailable => "Could not access the linked pull request through the local GitHub CLI account.",
+      Self::InvalidFeedback => "Enter valid review feedback before sending.",
+      Self::FeedbackRejected => "The project rejected this review feedback.",
     })
   }
 }
@@ -232,6 +240,32 @@ pub struct WorkspaceSnapshot {
   pub jobs: Vec<WorkspaceJob>,
   pub reviews: Vec<WorkspaceReview>,
   pub artifacts: Vec<WorkspaceArtifact>,
+  pub attention: Vec<WorkspaceAttentionItem>,
+}
+
+/// Shared attention references into the same authenticated workspace snapshot.
+#[derive(Serialize)]
+pub struct WorkspaceAttentionItem {
+  pub kind: WorkspaceAttentionKind,
+  pub task: String,
+  pub job: Option<Uuid>,
+  pub blocker: Option<Uuid>,
+  pub review: Option<WorkspaceReviewPin>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAttentionKind {
+  WorkerNeedsInput,
+  TaskBlocker,
+  WorktreeMissing,
+  JobFailed,
+  JobStopped,
+  JobUnavailable,
+  JobReportStale,
+  CiFailing,
+  OpenReview,
+  ReviewUnobserved,
 }
 
 #[derive(Serialize)]
@@ -453,6 +487,7 @@ impl From<DecisionOutcome> for WorkspaceDecisionOutcome {
 
 impl WorkspaceSnapshot {
   fn from_project(snapshot: ProjectSnapshot, member_id: Uuid) -> Self {
+    let attention = super::attention::workspace_items(&snapshot, member_id);
     let stale_job_reports = snapshot.stale_job_reports;
     Self {
       project_id: snapshot.project_id,
@@ -537,6 +572,7 @@ impl WorkspaceSnapshot {
           }),
         })
         .collect(),
+      attention,
     }
   }
 }

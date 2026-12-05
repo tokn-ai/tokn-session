@@ -21,6 +21,7 @@ mod review;
 const TASK: &str = "review-export";
 const BRIEF: &str = "Build and review the export.";
 const PROMPT: &str = "Cover existing date ranges.";
+const BLOCKER_NOTE: &str = "blocker-note-canary";
 const ARTIFACT_BODY: &str = "artifact-content-canary";
 const DECISION_REASON: &str = "decision-reason-canary";
 const FEEDBACK_NOTE: &str = "review-note-canary";
@@ -144,10 +145,28 @@ impl Host {
 
 #[tokio::test]
 async fn two_live_profiles_get_only_shared_workspace_fields() {
-  let project = Project::new();
+  let mut project = Project::new();
   let host = project.serve(0).await;
   let owner_profile = project.profile("owner-profile", &project.owner, &project.identity);
   let (owner, initial) = WorkspaceConnection::open(&owner_profile, host.port).await.unwrap();
+  assert!(initial.attention.is_empty());
+  let other_task = "initial-task";
+  let other_prompt = "Prepare the review inputs.";
+  project
+    .store
+    .command(
+      Some(&project.owner),
+      Command::Update {
+        expected_revision: initial.board_revision,
+        change: Change::Add {
+          task: other_task.into(),
+          assignee: "reviewer".into(),
+          prompt: other_prompt.into(),
+        },
+      },
+    )
+    .unwrap();
+  let after_add = owner.watch(initial.revision).await.unwrap().unwrap();
   let job = Uuid::new_v4();
   let runner = Uuid::new_v4();
   let base = "a".repeat(40);
@@ -160,7 +179,7 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
         id: job,
         runner_id: runner,
         task: TASK.into(),
-        expected_revision: initial.board_revision,
+        expected_revision: after_add.board_revision,
         provider: "pi".into(),
         preparation_revision: None,
         target: SharedTarget {
@@ -215,7 +234,15 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
       },
     )
     .unwrap();
-  project
+  let unobserved = serde_json::to_value(owner.snapshot().await.unwrap()).unwrap();
+  assert_eq!(
+    unobserved["attention"],
+    json!([
+      {"kind": "worker_needs_input", "task": TASK, "job": job, "blocker": null, "review": null},
+      {"kind": "review_unobserved", "task": TASK, "job": job, "blocker": null, "review": null}
+    ])
+  );
+  let Reply::Review(Some(failing_review)) = project
     .store
     .command(
       Some(&project.reviewer),
@@ -241,7 +268,11 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
         },
       },
     )
-    .unwrap();
+    .unwrap()
+  else {
+    panic!("expected current review evidence");
+  };
+  let feedback_id = Uuid::new_v4();
   project
     .store
     .command(
@@ -249,7 +280,7 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
       Command::QueueFeedback {
         job,
         input: FeedbackInput {
-          id: Uuid::new_v4(),
+          id: feedback_id,
           epoch: 1,
           base_sha: base.clone(),
           head_sha: head.clone(),
@@ -259,18 +290,31 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
       },
     )
     .unwrap();
+  let peer_id = Uuid::new_v4();
   project
     .store
     .command(
       Some(&project.owner),
       Command::SendPeer {
         input: PeerRequestInput {
-          id: Uuid::new_v4(),
+          id: peer_id,
           recipient: project.reviewer.member_id,
           task: TASK.into(),
           kind: PeerRequestKind::Review,
           note: PEER_NOTE.into(),
         },
+      },
+    )
+    .unwrap();
+  let blocker = Uuid::new_v4();
+  project
+    .store
+    .command(
+      Some(&project.reviewer),
+      Command::ReportBlocker {
+        task: other_task.into(),
+        id: blocker,
+        note: BLOCKER_NOTE.into(),
       },
     )
     .unwrap();
@@ -312,9 +356,18 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
   let serialized = serde_json::to_value(legacy_shape).unwrap();
   assert!(serialized["data"].get("prepared_worktrees").is_none());
   assert!(serialized["data"]["jobs"][0].get("preparation_revision").is_none());
-  let (_, review_view) = WorkspaceConnection::open(&review_profile, host.port).await.unwrap();
+  let (reviewer_connection, review_view) = WorkspaceConnection::open(&review_profile, host.port).await.unwrap();
+  let review_cursor = review_view.revision;
   let mut reviewer = serde_json::to_value(review_view).unwrap();
   let mut lead = serde_json::to_value(owner.snapshot().await.unwrap()).unwrap();
+  let attention = |review_kind: &str| {
+    json!([
+      {"kind": "worker_needs_input", "task": TASK, "job": job, "blocker": null, "review": null},
+      {"kind": "task_blocker", "task": other_task, "job": null, "blocker": blocker, "review": null},
+      {"kind": review_kind, "task": TASK, "job": job, "blocker": null,
+        "review": {"epoch": failing_review.epoch, "base_sha": base, "head_sha": head}}
+    ])
+  };
   for view in [&reviewer, &lead] {
     let encoded = view.to_string();
     for private_value in [
@@ -322,6 +375,9 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
       project.reviewer.secret.as_str(),
       project.directory.path().to_str().unwrap(),
       &runner.to_string(),
+      &feedback_id.to_string(),
+      &peer_id.to_string(),
+      BLOCKER_NOTE,
       ARTIFACT_BODY,
       DECISION_REASON,
       FEEDBACK_NOTE,
@@ -333,11 +389,15 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
       );
     }
     assert!(view.get("peer_pending").is_none());
+    assert_eq!(view["attention"], attention("ci_failing"));
     assert_eq!(view["project_id"], json!(project.owner.project_id));
     assert_eq!(view["brief"], BRIEF);
     assert_eq!(
       view["tasks"],
-      json!([{ "id": TASK, "assignee": "lead", "prompt": PROMPT, "completed": false }])
+      json!([
+        {"id": other_task, "assignee": "reviewer", "prompt": other_prompt, "completed": false},
+        {"id": TASK, "assignee": "lead", "prompt": PROMPT, "completed": false}
+      ])
     );
     assert_eq!(view["prepared_worktrees"], json!([]));
     assert_eq!(
@@ -385,6 +445,41 @@ async fn two_live_profiles_get_only_shared_workspace_fields() {
     WorkspaceConnection::open(&wrong_pin, host.port).await,
     Err(WorkspaceError::ProtocolError)
   ));
+  let port = host.port;
+  host.stop().await;
+  assert!(matches!(
+    reviewer_connection.watch(review_cursor).await,
+    Err(WorkspaceError::Unavailable)
+  ));
+  project
+    .store
+    .command(
+      Some(&project.owner),
+      Command::PublishReview {
+        job,
+        expected_revision: failing_review.revision,
+        evidence: ReviewEvidence {
+          ci: CiState::Passing,
+          failure_diagnostics: None,
+          ..failing_review.evidence.clone().unwrap()
+        },
+      },
+    )
+    .unwrap();
+  project.store = Store::new(project.store.path.clone());
+  let host = project.serve(port).await;
+  for connection in [&owner, &reviewer_connection] {
+    let resumed = connection.watch(review_cursor).await.unwrap().unwrap();
+    assert_eq!(resumed.board_revision, after_add.board_revision);
+    assert_eq!(resumed.reviews[0].epoch, failing_review.epoch);
+    assert_eq!(
+      serde_json::to_value(&resumed.attention).unwrap(),
+      attention("open_review")
+    );
+    let review = serde_json::to_value(&resumed.reviews[0]).unwrap();
+    assert_eq!(review["evidence"]["ci"], "passing");
+    assert!(review["evidence"].get("failure_diagnostics").is_none());
+  }
   host.stop().await;
 }
 
@@ -504,6 +599,10 @@ async fn prepared_worktree_and_linked_job_are_visible_after_reconnect_without_pr
   assert_eq!(stale.jobs[0].observed_at, Some(reported_at));
   let stale = serde_json::to_value(&stale).unwrap();
   assert_eq!(&stale["jobs"][0]["observation"], expected_observation);
+  assert_eq!(
+    stale["attention"],
+    json!([{"kind": "job_report_stale", "task": TASK, "job": job, "blocker": null, "review": null}])
+  );
   project.store.command(Some(&project.owner), report(2)).unwrap();
   let recovered = reviewer
     .watch(stale["revision"].as_u64().unwrap())
@@ -511,6 +610,7 @@ async fn prepared_worktree_and_linked_job_are_visible_after_reconnect_without_pr
     .unwrap()
     .unwrap();
   assert!(!recovered.jobs[0].report_stale);
+  assert!(recovered.attention.is_empty());
   assert_eq!(
     serde_json::to_value(&recovered.jobs[0].observation).unwrap(),
     *expected_observation

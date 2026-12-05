@@ -55,6 +55,16 @@ export interface SwarmWorkspaceSnapshot {
   prepared_worktrees: SwarmWorkspacePreparedWorktree[];
   reviews: SwarmWorkspaceReview[];
   artifacts: SwarmWorkspaceArtifact[];
+  attention: SwarmWorkspaceAttentionItem[];
+}
+
+export interface SwarmWorkspaceAttentionItem {
+  kind: "worker_needs_input" | "task_blocker" | "worktree_missing" | "job_failed" | "job_stopped"
+    | "job_unavailable" | "job_report_stale" | "ci_failing" | "open_review" | "review_unobserved";
+  task: string;
+  job: string | null;
+  blocker: string | null;
+  review: SwarmReviewPin | null;
 }
 
 export interface SwarmWorkspaceMember {
@@ -151,6 +161,29 @@ export interface SwarmReviewPin {
   epoch: number;
   base_sha: string;
   head_sha: string;
+}
+
+export type SwarmReviewFeedbackError = SwarmWorkspaceError | "invalid_feedback" | "feedback_rejected"
+  | "review_changed" | "review_unavailable" | "forge_unavailable";
+
+export interface SwarmReviewFeedbackStatusRequest {
+  connection_id: string;
+  job: string;
+  request_id: string;
+  pin: SwarmReviewPin;
+}
+
+export interface SwarmSendReviewFeedbackRequest extends SwarmReviewFeedbackStatusRequest {
+  note: string;
+  route_to_worker: boolean;
+}
+
+export interface SwarmReviewFeedbackReceipt extends SwarmReviewPin {
+  job: string;
+  id: string;
+  route_to_worker: boolean;
+  historical: boolean;
+  delivery: "pending" | "claimed" | "delivered" | "not_sent" | "uncertain";
 }
 
 export interface InspectSwarmReviewRequest extends SwarmReviewHistoryRequest {

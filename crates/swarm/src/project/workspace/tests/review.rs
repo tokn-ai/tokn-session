@@ -293,6 +293,128 @@ async fn review_history_and_documents_preserve_the_selected_revision_without_sha
 }
 
 #[tokio::test]
+async fn workspace_feedback_recovers_only_the_exact_author_receipt() -> anyhow::Result<()> {
+  let project = Project::new();
+  let job = publish_review_history(&project);
+  let reviewer_profile = project.profile("reviewer", &project.reviewer, &project.identity);
+  let owner_profile = project.profile("lead", &project.owner, &project.identity);
+  let host = project.serve(0).await;
+  let (reviewer, _) = WorkspaceConnection::open(&reviewer_profile, host.port).await?;
+  let (owner, _) = WorkspaceConnection::open(&owner_profile, host.port).await?;
+  let note = "Address the named check before requesting review again.";
+  let id = Uuid::new_v4();
+
+  let stale = reviewer
+    .send_review_feedback_with_auth(job, id, pin(1, PREVIOUS), note.into(), true, async {
+      panic!("Retained reviews cannot send new feedback")
+    })
+    .await;
+  assert_eq!(stale.err(), Some(WorkspaceError::ReviewChanged));
+  let malformed = reviewer
+    .send_review_feedback_with_auth(job, id, pin(2, CURRENT), "  ".into(), true, async {
+      panic!("Invalid notes cannot open the forge")
+    })
+    .await;
+  assert_eq!(malformed.err(), Some(WorkspaceError::InvalidFeedback));
+
+  let gh = forge_executable(project.directory.path())?;
+  let receipt = reviewer
+    .send_review_feedback_with_auth(
+      job,
+      id,
+      pin(2, CURRENT),
+      note.into(),
+      true,
+      ReviewAuth::connect_using(gh.as_os_str()),
+    )
+    .await?;
+  let receipt = serde_json::to_value(receipt)?;
+  assert_eq!(
+    receipt,
+    json!({
+      "job":job, "id":id, "epoch":2, "base_sha":BASE, "head_sha":CURRENT,
+      "route_to_worker":true, "historical":false, "delivery":"pending",
+    })
+  );
+  assert!(owner.review_feedback_status(job, id, pin(2, CURRENT)).await?.is_none());
+  assert!(
+    reviewer
+      .review_feedback_status(job, id, pin(1, PREVIOUS))
+      .await?
+      .is_none()
+  );
+  let conflicting = reviewer
+    .send_review_feedback_with_auth(job, id, pin(2, CURRENT), note.into(), false, async {
+      panic!("A conflicting request ID cannot open the forge")
+    })
+    .await;
+  assert_eq!(conflicting.err(), Some(WorkspaceError::FeedbackRejected));
+
+  project
+    .store
+    .command(
+      Some(&project.reviewer),
+      Command::PublishReview {
+        job,
+        expected_revision: 3,
+        evidence: ReviewEvidence {
+          base_sha: BASE.into(),
+          head_sha: PREVIOUS.into(),
+          ci: CiState::Passing,
+          failure_diagnostics: None,
+          open: true,
+          draft: false,
+          merged: false,
+          merge_commit: None,
+        },
+      },
+    )
+    .unwrap();
+  let recovered = reviewer
+    .send_review_feedback_with_auth(job, id, pin(2, CURRENT), note.into(), true, async {
+      panic!("An exact existing request must recover without the forge")
+    })
+    .await?;
+  let mut expected = receipt;
+  expected["historical"] = json!(true);
+  assert_eq!(serde_json::to_value(recovered)?, expected);
+  assert_eq!(
+    serde_json::to_value(reviewer.review_feedback_status(job, id, pin(2, CURRENT)).await?)?,
+    expected
+  );
+  let pull_path = project.directory.path().join("pull.json");
+  let mut pull: serde_json::Value = serde_json::from_slice(&fs::read(&pull_path)?)?;
+  pull["head"]["sha"] = json!(PREVIOUS);
+  fs::write(pull_path, serde_json::to_vec(&pull)?)?;
+  let revoked = reviewer
+    .send_review_feedback_with_auth(job, Uuid::new_v4(), pin(3, PREVIOUS), note.into(), true, async {
+      project
+        .store
+        .command(
+          Some(&project.owner),
+          Command::Revoke {
+            name: "reviewer".into(),
+          },
+        )
+        .unwrap();
+      ReviewAuth::connect_using(gh.as_os_str()).await
+    })
+    .await;
+  assert_eq!(revoked.err(), Some(WorkspaceError::AccessRevoked));
+  let Reply::Review(Some(review)) = project
+    .store
+    .command(Some(&project.owner), Command::Review { job })
+    .unwrap()
+  else {
+    panic!("expected the linked review");
+  };
+  assert_eq!(review.feedback.len(), 1);
+  assert_eq!(review.feedback[0].id, id);
+  host.stop().await;
+  Ok(())
+}
+
+#[tokio::test]
 async fn review_rechecks_project_access_after_the_forge_read() -> anyhow::Result<()> {
   let project = Project::new();
   let job = publish_review_history(&project);

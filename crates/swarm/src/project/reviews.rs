@@ -331,16 +331,7 @@ impl State {
     if input.id.is_nil() {
       return Err(invalid_message("Invalid review feedback ID"));
     }
-    validate_text(&input.note, "Shared review feedback", MAX_FEEDBACK_BYTES).map_err(invalid)?;
-    if input
-      .note
-      .chars()
-      .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-    {
-      return Err(invalid_message(
-        "Shared review feedback contains unsupported control characters",
-      ));
-    }
+    validate_feedback_note(&input.note).map_err(invalid)?;
     review.require_current(input.epoch, &input.base_sha, &input.head_sha)?;
     if review.feedback.len() >= MAX_REVIEW_FEEDBACK || project_feedback >= MAX_PROJECT_FEEDBACK {
       return Err(conflict("The review or project reached its feedback limit"));
@@ -662,6 +653,17 @@ impl FeedbackView {
     }
     Ok(())
   }
+}
+
+pub(super) fn validate_feedback_note(note: &str) -> anyhow::Result<()> {
+  validate_text(note, "Shared review feedback", MAX_FEEDBACK_BYTES)?;
+  anyhow::ensure!(
+    !note
+      .chars()
+      .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')),
+    "Shared review feedback contains unsupported control characters"
+  );
+  Ok(())
 }
 
 fn invalid_message(message: &str) -> ProjectError {

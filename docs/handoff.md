@@ -41,6 +41,18 @@ the selected comparison with historical or unavailable anchors. Review content
 stays on the requesting client. The panel closes when the task, profile,
 project connection, or current commit pair changes. Same-pair CI updates
 preserve the selection.
+Project attention uses the same authenticated snapshot and watch. It opens the
+selected task and worker, and the matching current review pin when available.
+During reconnect it keeps the last reported navigation available. The
+projection carries typed worker and review references for input needs,
+blockers, interruptions, failing CI and open reviews.
+The current open review can queue a note for its exact job and commit pair.
+The async native command verifies the linked PR with the local GitHub CLI
+account and reuses the project's existing feedback admission. The author can
+check the same typed receipt with project access alone, including after a new
+head arrives. The Viewer scopes the request to the original project, member,
+and worker while the workspace is open. Grok routing uses the runner's existing
+authorization and native delivery receipt.
 Teammates can publish task artifacts from explicitly selected Markdown, inspect
 their contents, and record attributed decisions against their exact revisions.
 Project watches include artifact titles and the latest decision. Exact reads
@@ -159,7 +171,7 @@ An opted-in teammate can publish updates from a detached, checks-only CI
 watcher on their client. It follows the exact linked PR independently of the
 worker and preserves the last verified evidence on a failed sample. Bounded
 failure names and outcomes share the review sample's base and head. Attention,
-task history, and the read-only Viewer render them without forge links or logs.
+task history, and the Viewer render them without forge links or logs.
 Failed task and project attention also show an exact `project ci inspect` action.
 The command reads attempts on that head through one local GitHub CLI account.
 It lists stable check and status IDs, including repeated names, and can read a
