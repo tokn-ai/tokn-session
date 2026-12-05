@@ -190,13 +190,27 @@ async fn attached_codex_resume_rejections_keep_native_details_and_history_path_p
 async fn explicit_delivery_rejects_other_providers_before_activation() {
   let directory = tempfile::tempdir().unwrap();
   let supervisor = SessionSupervisor::new(Some(directory.path().to_path_buf()), InteractionService::default()).unwrap();
-  for provider in [
-    ViewerProvider::Codex,
-    ViewerProvider::Pi,
-    ViewerProvider::OpenCode,
-    ViewerProvider::Dsh,
+  let common_rejections = &[DeliveryMode::Start, DeliveryMode::Guide, DeliveryMode::Queue][..];
+  for (provider, deliveries) in [
+    (ViewerProvider::Codex, common_rejections),
+    (ViewerProvider::Pi, common_rejections),
+    (
+      ViewerProvider::OpenCode,
+      &[
+        DeliveryMode::Prompt,
+        DeliveryMode::Start,
+        DeliveryMode::Steer,
+        DeliveryMode::StartOrSteer,
+        DeliveryMode::Guide,
+      ][..],
+    ),
+    (
+      ViewerProvider::ZCode,
+      &[DeliveryMode::Start, DeliveryMode::Steer, DeliveryMode::StartOrSteer][..],
+    ),
+    (ViewerProvider::Dsh, common_rejections),
   ] {
-    for delivery in [DeliveryMode::Start, DeliveryMode::Guide, DeliveryMode::Queue] {
+    for &delivery in deliveries {
       let mut target = target(directory.path());
       target.input.provider = provider;
       let mut request = request();
@@ -208,17 +222,7 @@ async fn explicit_delivery_rejects_other_providers_before_activation() {
       assert!(error.message.contains("does not support the requested delivery mode"));
     }
   }
-  for delivery in [DeliveryMode::Start, DeliveryMode::Steer, DeliveryMode::StartOrSteer] {
-    let mut target = target(directory.path());
-    target.input.provider = ViewerProvider::ZCode;
-    let mut request = request();
-    request.delivery = Some(delivery);
-    let error = supervisor
-      .submit(target, request, Vec::new(), SessionTransport::Rpc)
-      .await
-      .unwrap_err();
-    assert!(error.message.contains("does not support the requested delivery mode"));
-  }
+  assert!(supervisor.runtimes.inventory().runtimes.is_empty());
 }
 
 #[test]

@@ -4,12 +4,16 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 // This relay runs inside a disposable client container and forwards only to its local daemon.
 const [gate, lane, first_id, accepted_id] = process.argv.slice(2);
 const uuid_v4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-assert(lane === "answer" || lane === "intake" || lane === "recovery" || lane === "stop" || lane === "dispatch");
+assert(lane === "answer" || lane === "intake" || lane === "recovery" || lane === "stop" || lane === "dispatch" ||
+  lane === "peer-route");
 assert(gate.startsWith(`/tmp/swarm-${lane}-`));
 assert.match(gate.slice(`/tmp/swarm-${lane}-`.length), uuid_v4);
 assert.match(first_id, uuid_v4);
 if (lane === "dispatch") {
   assert.match(accepted_id, /^\/tmp\/swarm-service\/project-workers\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/dispatch-recovery\/1\.json$/);
+} else if (lane === "peer-route") {
+  assert.match(accepted_id, /^\/tmp\/swarm-service\/coordinators\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/peer-import-[a-f0-9-]{36}\.json$/);
+  assert(accepted_id.endsWith(`/peer-import-${first_id}.json`));
 } else if (lane === "recovery") {
   assert.equal(accepted_id, undefined);
 } else {
@@ -24,13 +28,13 @@ assert.equal(registration.version, 2);
 assert(Number.isInteger(registration.port) && registration.port > 0 && registration.port < 65536);
 assert(/^[A-Za-z0-9_-]{43}$/.test(registration.token), "Invalid fixture daemon credential");
 
-function action(name: string, request_id: string) {
+function newAction(name: string, request_id: string) {
   return { name, request_id, requests: 0, forwarded: 0, status: "waiting" };
 }
 
-const actions = new Map(lane === "dispatch" ? [] : lane === "recovery"
-  ? [[first_id, action("recovery", first_id)]]
-  : [[first_id, action("missing", first_id)], [accepted_id, action("accepted", accepted_id)]]);
+const actions = new Map(lane === "dispatch" || lane === "peer-route" ? [] : lane === "recovery"
+  ? [[first_id, newAction("recovery", first_id)]]
+  : [[first_id, newAction("missing", first_id)], [accepted_id, newAction("accepted", accepted_id)]]);
 const daemon = `http://127.0.0.1:${registration.port}`;
 const response_paths = {
   answer: "/api/v1/respond_session_interaction",
@@ -38,6 +42,7 @@ const response_paths = {
   recovery: "/api/v1/submit_session_input",
   stop: "/api/v1/cancel_session_turn",
   dispatch: "/api/v1/create_project_session",
+  "peer-route": "/api/v1/submit_session_input",
 };
 const response_path = response_paths[lane];
 const dispatchLookup = "/api/v1/get_managed_session";
@@ -80,7 +85,31 @@ const relay = Bun.serve({
     const body = request.method === "POST" ? await request.arrayBuffer() : undefined;
     const input = body && (pathname === response_path || (lane === "dispatch" && pathname === dispatchLookup))
       ? JSON.parse(Buffer.from(body).toString()).request : undefined;
-    const action = actions.get(input?.request_id);
+    let gated = actions.get(input?.request_id);
+    if (lane === "peer-route" && input && existsSync(accepted_id) &&
+        request.headers.get("authorization") === `Bearer ${registration.token}`) {
+      const claim = JSON.parse(readFileSync(accepted_id, "utf8"));
+      if (claim.peer_request === first_id && input.request_id === claim.action_id) {
+        assert.match(claim.coordinator, uuid_v4);
+        assert.match(claim.action_id, uuid_v4);
+        assert((gated || claim.status === "claimed") && input.delivery === "queue" &&
+          (gated || (claim.input?.routed === true && claim.input.delivery_mode === "queue" &&
+            input.text === claim.input.prompt)),
+          "Unexpected fixture routed input");
+        const reply = await fetch(daemon + "/api/v1/get_managed_session", {
+          method: "POST", redirect: "error", headers: { "Content-Type": "application/json",
+            Authorization: `Bearer ${registration.token}` },
+          body: JSON.stringify({ request: { request_id: claim.coordinator } }),
+        });
+        const bound = reply.ok ? await reply.json() : null;
+        assert(bound?.request_id === claim.coordinator && bound.provider === "opencode" &&
+          bound.session_key && input.session_key === bound.session_key,
+          "Routed fixture input missed its verified OpenCode coordinator");
+        gated = actions.get(input.request_id) ?? newAction("accepted", input.request_id);
+        actions.set(input.request_id, gated);
+      }
+    }
+    const action = gated;
     let dispatch_create = false;
     if (lane === "dispatch" && input && existsSync(accepted_id) &&
         request.headers.get("authorization") === `Bearer ${registration.token}`) {
@@ -144,8 +173,9 @@ const relay = Bun.serve({
       replace(`${gate}/recovery.json`, JSON.stringify(action));
     } else if (action) {
       const acknowledgement = upstream.ok ? await upstream.json() : undefined;
-      action.status = acknowledgement?.request_id === action.request_id && acknowledgement?.status === "accepted"
-        ? "accepted" : "unexpected";
+      action.status = acknowledgement?.request_id === action.request_id &&
+        (acknowledgement.status === "accepted" || (lane === "peer-route" && acknowledgement.status === "pending"))
+        ? acknowledgement.status : "unexpected";
       replace(`${gate}/${action.name}.json`, JSON.stringify(action));
       return hold(request);
     }

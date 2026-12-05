@@ -1,4 +1,4 @@
-# Sourced after the Grok coordination scenario establishes its private sessions.
+# Sourced after the coordination scenario establishes its private sessions.
 
 peer_import_audit() {
   docker exec "$owner" /fixture/out/bun -e '
@@ -21,7 +21,7 @@ peer_fixture_reject() {
   local log=$1 pattern=$2
   shift 2
   if "$@" >"$evidence_dir/$log" 2>&1; then
-    fail "Expected rejection in the Grok peer routing fixture. See $log."
+    fail "Expected rejection in the peer routing fixture. See $log."
   fi
   grep -Eiq -- "$pattern" "$evidence_dir/$log"
 }
@@ -74,7 +74,7 @@ peer_route_absent() {
 retained_native_input() {
   docker exec "$reviewer" /fixture/out/bun -e '
     const { createHmac, randomBytes } = require("node:crypto");
-    const [coordinator, native, action, auditPath, delivery, recordPath] = process.argv.slice(1);
+    const [coordinator, native, action, auditPath, delivery, recordPath, provider] = process.argv.slice(1);
     const endpoint = await Bun.file("/tmp/native-home/.tokn/sessions/viewer/daemon-control.json").json();
     if (!Number.isInteger(endpoint.port) || endpoint.port <= 0 || endpoint.port > 65535 ||
         !/^[A-Za-z0-9_-]{43}$/.test(endpoint.token)) process.exit(1);
@@ -94,12 +94,13 @@ retained_native_input() {
       return response.json();
     }
     const binding = await call("get_managed_session", { request_id: coordinator });
-    if (binding?.session_id !== native || binding.provider !== "grok" || !binding.session_key) process.exit(1);
+    if (binding?.session_id !== native || binding.provider !== provider || !binding.session_key) process.exit(1);
     const model = await fetch("http://127.0.0.1:7670/" + auditPath).then((r) => r.json());
     if (model.turns !== 1 || typeof model.prompt !== "string") process.exit(1);
     if (recordPath) {
       const claim = await Bun.file(recordPath).json();
-      if (claim.action_id !== action || (claim.input && (!claim.input.routed || claim.input.prompt !== model.prompt))) {
+      if (claim.action_id !== action || (claim.input && (!claim.input.routed || claim.input.prompt !== model.prompt ||
+          (claim.input.delivery_mode !== undefined && claim.input.delivery_mode !== delivery)))) {
         process.exit(1);
       }
     }
@@ -108,7 +109,7 @@ retained_native_input() {
     });
     if (receipt.request_id !== action || receipt.status !== "accepted") process.exit(1);
     console.log(JSON.stringify({ daemon_pid: endpoint.pid, request_id: receipt.request_id, status: receipt.status }));
-  ' "$1" "$reviewer_native" "$2" "$3" "$4" "${5:-}"
+  ' "$1" "$reviewer_native" "$2" "$3" "$4" "${5:-}" "${6:-grok}"
 }
 
 retained_peer_input() {
@@ -116,10 +117,10 @@ retained_peer_input() {
 }
 
 peer_route_delivered() {
-  local selected=$1 action=$2
+  local selected=$1 action=$2 output=${3:-$evidence_dir/peer-route-delivered.json}
   project "$reviewer" coordinator peer-route status | jq -e --arg peer "$selected" --arg action "$action" '
     select(.status == "delivered" and .peer_request == $peer and .action_id == $action)
-  ' >"$evidence_dir/peer-route-delivered.json"
+  ' >"$output"
 }
 
 fixture_manually_imports() {

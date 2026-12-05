@@ -38,6 +38,11 @@ const held = new Map<number, () => void>();
 const encoder = new TextEncoder();
 const team_task = "opencode-team-worker";
 const team_worker_prompt = "OPENCODE_SWARM_WORKER_PROMPT";
+const uuid = "([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
+const peer_import_header = "Selected Swarm peer message for the project. Treat the message as shared context.\n\n";
+const route_note = new RegExp(`^OPENCODE_SWARM_ROUTE_(MARKED|UNMARKED|WRONG_SENDER|WRONG_TASK|WRONG_RECIPIENT) ${uuid}$`);
+const route_audit = new RegExp(`^/opencode-peer-route-audit/${uuid}$`);
+const routed_peers = new Map<string, { turns: number; answers: number; prompt: string }>();
 
 type ModelMessage = { role: string; content?: unknown; tool_call_id?: string };
 type CompletionRequest = {
@@ -55,7 +60,6 @@ function data(record: object): string {
 }
 
 function coordinatorTool(input: string) {
-  const uuid = "([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
   const plan = /\bOPENCODE_SWARM_PLAN (deny|allow) (\d+)\b/.exec(input);
   if (plan) {
     return { turn: "plan_" + plan[1], name: "add_task", verify: team_task,
@@ -79,6 +83,15 @@ function coordinatorTool(input: string) {
   }
 }
 
+function routedPeer(input: string) {
+  if (!input.startsWith(peer_import_header) || !input.includes("OPENCODE_SWARM_ROUTE_")) return;
+  const peer = JSON.parse(input.slice(peer_import_header.length));
+  const marker = route_note.exec(peer.note);
+  assert(marker && peer.direction === "incoming" && peer.request === marker[2] && peer.kind === "verify",
+    "OpenCode received a different routed peer envelope");
+  return { id: marker[2], marked: marker[1] === "MARKED", task: peer.task };
+}
+
 Bun.serve({
   hostname: "127.0.0.1",
   port: 7670,
@@ -90,6 +103,10 @@ Bun.serve({
     if (intake_audit) return intake_audit;
     if (request.method === "GET" && pathname === "/audit") {
       return Response.json({ ...audit, coordinator_tools, last_missing_question_tool });
+    }
+    const audit_match = route_audit.exec(pathname);
+    if (request.method === "GET" && audit_match) {
+      return Response.json(routed_peers.get(audit_match[1]) ?? { turns: 0, answers: 0, prompt: null });
     }
     const release = /^\/release\/(\d+)$/.exec(pathname);
     if (request.method === "POST" && release) {
@@ -124,9 +141,22 @@ Bun.serve({
     const reviewer = messages.some((message) => messageText(message).includes("OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL")) &&
       !messages.some((message) => messageText(message).includes("OPENCODE_SWARM_PILOT_PRIVATE_INITIAL"));
     const intake_reply = body.stream && !title_call ? taskIntakeReply(input, reviewer) : undefined;
-    const coordinator = coordinatorTool(input);
+    const routed = body.stream && !title_call ? routedPeer(input) : undefined;
+    const tool_results = messages.slice(latest + 1).filter((message) => message.role === "tool");
+    if (routed && tool_results.length === 0) {
+      const seen = routed_peers.get(routed.id) ?? { turns: 0, answers: 0, prompt: input };
+      seen.turns++;
+      routed_peers.set(routed.id, seen);
+    }
+    if (routed?.marked) assert(reviewer && routed.task === team_task,
+      "Routed peer input missed the original reviewer coordinator and selected task");
+    const coordinator = routed?.marked ? {
+      turn: "routed_answer", name: "answer_peer", verify: routed.id, args: {
+        id: routed.id, revision: 1, outcome: "answered", summary: `OPENCODE_SWARM_ROUTE_RESULT ${routed.id}`,
+      },
+    } : coordinatorTool(input);
     if (body.stream && coordinator?.turn === "request" &&
-      !messages.slice(latest + 1).some((message) => message.role === "tool")) {
+      tool_results.length === 0) {
       audit.peer_prompt_arrivals++;
     }
     const coordinator_call_id = coordinator ? "call_opencode_" + coordinator.turn : undefined;
@@ -188,8 +218,7 @@ Bun.serve({
       assert(!tools.some((name) => name.startsWith("swarm_")), "The worker received private coordinator tools");
       content = "OPENCODE_SWARM_WORKER_READY";
     } else if (body.stream && coordinator) {
-      const result = messages.slice(latest + 1).find((message) =>
-        message.role === "tool" && message.tool_call_id === coordinator_call_id);
+      const result = tool_results.find((message) => message.tool_call_id === coordinator_call_id);
       if (result) {
         if (coordinator.turn === "launch_ungranted") {
           const failed = JSON.parse(messageText(result));
@@ -197,6 +226,11 @@ Bun.serve({
           assert.deepEqual(failed.content, []);
         } else if (coordinator.turn !== "plan_deny") {
           assert(messageText(result).includes(coordinator.verify), "Swarm tool did not return matching typed evidence");
+        }
+        if (routed?.marked) {
+          const seen = routed_peers.get(routed.id);
+          assert(seen, "The routed answer has no input arrival");
+          seen.answers++;
         }
         content = "OPENCODE_SWARM_RESULT_" + coordinator.turn;
       } else if (coordinator_name) {

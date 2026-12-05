@@ -98,7 +98,7 @@ pub(super) enum CoordinatorCommand {
     #[arg(long, value_enum)]
     outcome: ImportResolution,
   },
-  /// Allow one explicitly routed request into this teammate's existing Grok coordinator.
+  /// Allow one explicitly routed request into this teammate's existing Grok or OpenCode coordinator.
   #[command(subcommand)]
   PeerRoute(peer_route::PeerRouteCommand),
   #[command(hide = true)]

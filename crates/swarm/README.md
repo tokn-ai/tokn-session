@@ -416,14 +416,17 @@ tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator peer-route
 tokn-swarm project --profile ~/.tokn/swarm/profiles/river coordinator peer-route stop
 ```
 
-The route waits for the recipient's original Grok coordinator to be idle and
-uses the same private delivery record as manual import. Rerun the same
-`peer-route start` after an interruption to check or restore that route. If
-the daemon retained the exact delivery receipt, recovery records its outcome
-without submitting again. When the receipt is unavailable, inspect the native
-conversation and use `reconcile-import`. Stopping withdraws permission for
-another send. A delivery already claimed can still settle, and teammates can
-still handle requests manually.
+The route checks that the recipient's original Grok or OpenCode coordinator
+is idle and free of pending input. OpenCode uses its native queue, so a turn
+that starts during admission can finish before the peer request runs. The
+route uses the same private delivery record as manual import and retains
+the selected delivery mode for confirmation. Rerun the same `peer-route start`
+after an interruption to check or restore that route. If the daemon retained
+the exact receipt, recovery records its outcome without submitting again.
+The receipt confirms native admission. Use `peer show` to read the reply.
+When the receipt is unavailable, inspect the native conversation and use
+`reconcile-import`. Stopping withdraws permission for another send. A delivery
+already claimed can still settle, and teammates can handle requests manually.
 
 Open `project attention` for agent input requests, worker interruptions,
 missing worktrees, open reviews, failed checks, merges awaiting assignee

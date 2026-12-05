@@ -39,6 +39,8 @@ Set SWARM_FIXTURE_TASK_INTAKE=1 to verify private selected-task input and
 receipt recovery with native Grok or OpenCode coordinators.
 Set SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1 to interrupt a disposable OpenCode
 runtime before native admission and verify exact worker and coordinator recovery.
+Set SWARM_FIXTURE_OPENCODE_PEER_ROUTE=1 to recover a routed OpenCode peer
+request after losing the native acknowledgement and answer it through its tool.
 Set SWARM_FIXTURE_MANUAL_FEEDBACK_RECOVERY=1 to interrupt a manual Grok feedback
 delivery and recover its original native result after the revised head passes CI.
 Set SWARM_FIXTURE_REPORTED_REVIEW_DECISIONS=1 to share recovered GitHub review
@@ -163,6 +165,12 @@ case ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} in
   0) ;;
   1) [[ $provider == opencode ]] || fail 'OpenCode send recovery requires the OpenCode scenario.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_OPENCODE_SEND_RECOVERY.' ;;
+esac
+opencode_peer_route=${SWARM_FIXTURE_OPENCODE_PEER_ROUTE:-0}
+case $opencode_peer_route in
+  0) ;;
+  1) [[ $provider == opencode ]] || fail 'OpenCode peer routing requires the OpenCode scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_OPENCODE_PEER_ROUTE.' ;;
 esac
 manual_feedback_recovery=${SWARM_FIXTURE_MANUAL_FEEDBACK_RECOVERY:-0}
 case $manual_feedback_recovery in
@@ -393,7 +401,7 @@ case $provider in
 esac
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
   ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
-  $dispatch_recovery == 1 ]]; then
+  $dispatch_recovery == 1 || $opencode_peer_route == 1 ]]; then
   install_fixtures 644 daemon-reply-relay.ts
 fi
 if [[ $dispatch_recovery == 1 ]]; then install_fixtures 644 project-dispatch-relay.ts; fi
@@ -429,6 +437,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   printf 'interactive_answers=%s\n' "${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0}"
   printf 'task_intake=%s\n' "${SWARM_FIXTURE_TASK_INTAKE:-0}"
   printf 'opencode_send_recovery=%s\n' "${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0}"
+  printf 'opencode_peer_route=%s\n' "$opencode_peer_route"
   printf 'manual_feedback_recovery=%s\n' "$manual_feedback_recovery"
   if git -C "$repository_root" diff --quiet HEAD; then
     printf 'tracked_changes=false\n'
@@ -603,7 +612,7 @@ model_counts() {
 
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
   ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
-  $dispatch_recovery == 1 ]]; then
+  $dispatch_recovery == 1 || $opencode_peer_route == 1 ]]; then
   source "$scenario_dir/daemon-reply-relay.sh"
 fi
 if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
@@ -646,6 +655,10 @@ else
   source "$scenario_dir/providers/$provider.sh"
   source "$scenario_dir/direct-dispatch.sh"
   if [[ $provider == opencode ]]; then
+    if [[ $opencode_peer_route == 1 ]]; then
+      source "$scenario_dir/peer-routing.sh"
+      source "$scenario_dir/opencode-peer-route.sh"
+    fi
     source "$scenario_dir/opencode-coordination.sh"
     run_opencode_coordination
   fi

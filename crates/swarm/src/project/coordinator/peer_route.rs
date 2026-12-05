@@ -249,8 +249,8 @@ async fn start(files: &Files, path: &Path, context: &BrokerContext<'_>, from: &s
   let _start = wait_for_lease(&files.directory.join("peer-route-start.lock"), START_WINDOW).await?;
   let binding = load(path)?;
   ensure!(
-    binding.source == "grok",
-    "Automatic peer delivery currently requires a Grok coordinator"
+    peer_import::routed_mode(&binding.source).is_some(),
+    "Automatic peer delivery requires a Grok or OpenCode coordinator"
   );
   let snapshot = cli::snapshot(context.client, context.credential).await?;
   ensure!(
