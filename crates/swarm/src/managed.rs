@@ -170,7 +170,7 @@ impl Managed {
     check: impl AsyncFnOnce(&WorktreeTarget) -> Result<()>,
   ) -> Result<Receipt> {
     self
-      .create_in(request_id, source, &target.worktree, prompt, None, async || {
+      .create_in(request_id, source, &target.worktree, prompt, None, async |_| {
         let current = worktree::inspect(&target.worktree, &target.base_ref).context(DispatchTargetChanged)?;
         ensure!(target.same_anchors(&current), DispatchTargetChanged);
         check(&current).await
@@ -185,10 +185,12 @@ impl Managed {
     cwd: &Path,
     prompt: &str,
     coordinator_tools: Option<Value>,
+    verify_target: impl AsyncFnOnce(&str) -> Result<()>,
   ) -> Result<Receipt> {
     self
-      .create_in(request_id, source, cwd, prompt, coordinator_tools, async || {
-        checked_folder(cwd).map(|_| ())
+      .create_in(request_id, source, cwd, prompt, coordinator_tools, async |project_id| {
+        checked_folder(cwd)?;
+        verify_target(project_id).await
       })
       .await
   }
@@ -200,7 +202,7 @@ impl Managed {
     folder: &Path,
     prompt: &str,
     coordinator_tools: Option<Value>,
-    verify_target: impl AsyncFnOnce() -> Result<()>,
+    verify_target: impl AsyncFnOnce(&str) -> Result<()>,
   ) -> Result<Receipt> {
     let provider = match source {
       "opencode" => "open_code",
@@ -247,7 +249,7 @@ impl Managed {
       );
     }
 
-    verify_target().await?;
+    verify_target(&project.project_id).await?;
     let mut request = json!({
       "request_id": request_id, "project_id": project.project_id, "provider": provider,
       "runtime_plan_id": option.runtime_plan_id, "prompt": prompt,

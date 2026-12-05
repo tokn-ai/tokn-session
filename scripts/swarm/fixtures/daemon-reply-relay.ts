@@ -5,7 +5,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 const [gate, lane, first_id, accepted_id, dispatch_marker] = process.argv.slice(2);
 const uuid_v4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 assert(lane === "answer" || lane === "intake" || lane === "recovery" || lane === "stop" || lane === "dispatch" ||
-  lane === "peer-route");
+  lane === "peer-route" || lane === "coordinator-start");
 assert(gate.startsWith(`/tmp/swarm-${lane}-`));
 assert.match(gate.slice(`/tmp/swarm-${lane}-`.length), uuid_v4);
 assert.match(first_id, uuid_v4);
@@ -18,6 +18,9 @@ if (lane === "dispatch") {
   assert(accepted_id.endsWith(`/peer-import-${first_id}.json`));
 } else if (lane === "recovery") {
   assert.equal(accepted_id, undefined);
+} else if (lane === "coordinator-start") {
+  assert(accepted_id === "grok" || accepted_id === "opencode");
+  assert.equal(dispatch_marker, accepted_id === "grok" ? "DOCKER_REVIEWER_LOCAL_INITIAL" : "OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL");
 } else {
   assert.match(accepted_id, uuid_v4);
   assert.notEqual(first_id, accepted_id);
@@ -36,6 +39,7 @@ function newAction(name: string, request_id: string) {
 
 const actions = new Map(lane === "dispatch" || lane === "peer-route" ? [] : lane === "recovery"
   ? [[first_id, newAction("recovery", first_id)]]
+  : lane === "coordinator-start" ? [[first_id, newAction("accepted", first_id)]]
   : [[first_id, newAction("missing", first_id)], [accepted_id, newAction("accepted", accepted_id)]]);
 const daemon = `http://127.0.0.1:${registration.port}`;
 const response_paths = {
@@ -44,6 +48,7 @@ const response_paths = {
   recovery: "/api/v1/submit_session_input",
   stop: "/api/v1/cancel_session_turn",
   dispatch: "/api/v1/create_project_session",
+  "coordinator-start": "/api/v1/create_project_session",
   "peer-route": "/api/v1/submit_session_input",
 };
 const response_path = response_paths[lane];
@@ -87,6 +92,13 @@ const relay = Bun.serve({
     const body = request.method === "POST" ? await request.arrayBuffer() : undefined;
     const input = body && (pathname === response_path || (lane === "dispatch" && pathname === dispatchLookup))
       ? JSON.parse(Buffer.from(body).toString()).request : undefined;
+    if (lane === "coordinator-start" && pathname === response_path && input?.request_id !== first_id) {
+      const original = actions.get(first_id)!;
+      original.requests++;
+      original.status = "unexpected";
+      replace(`${gate}/${original.name}.json`, JSON.stringify(original));
+      return new Response(null, { status: 409 });
+    }
     let gated = actions.get(input?.request_id);
     if (lane === "peer-route" && input && existsSync(accepted_id) &&
         request.headers.get("authorization") === `Bearer ${registration.token}`) {
@@ -134,6 +146,12 @@ const relay = Bun.serve({
       }
     }
     if (action) {
+      if (lane === "coordinator-start") {
+        assert(request.headers.get("authorization") === `Bearer ${registration.token}` &&
+          input.provider === (accepted_id === "opencode" ? "open_code" : accepted_id) &&
+          typeof input.prompt === "string" && input.prompt.includes(dispatch_marker) &&
+          Number.isInteger(input.coordinator_tools?.port), "Unexpected coordinator creation request");
+      }
       action.requests++;
       if (action.requests > 1) {
         replace(`${gate}/${action.name}.json`, JSON.stringify(action));
@@ -166,6 +184,13 @@ const relay = Bun.serve({
       dispatch.status = acknowledgement?.request_id === dispatch.native_request_id && acknowledgement?.provider === "grok" &&
         acknowledgement.project_id === input.project_id ? "accepted" : "unexpected";
       replace(`${gate}/dispatch.json`, JSON.stringify(dispatch));
+      return hold(request);
+    }
+    if (action && lane === "coordinator-start") {
+      const acknowledgement = upstream.ok ? (await upstream.json()).Ok : undefined;
+      action.status = acknowledgement?.request_id === action.request_id && acknowledgement?.provider === accepted_id &&
+        acknowledgement.project_id === input.project_id ? "accepted" : "unexpected";
+      replace(`${gate}/${action.name}.json`, JSON.stringify(action));
       return hold(request);
     }
     if (action?.name === "recovery") {

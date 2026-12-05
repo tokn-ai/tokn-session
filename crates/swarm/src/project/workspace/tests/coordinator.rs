@@ -1,4 +1,195 @@
+use super::dispatch::{checkout, git};
 use super::*;
+
+#[tokio::test]
+async fn coordinator_start_preview_is_private_and_confirmation_checks_the_exact_checkout_and_board() {
+  let project = Project::new();
+  let checkout = checkout(&project);
+  git(
+    &checkout,
+    &[
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/fixture/private-start.git",
+    ],
+  );
+  let host = project.serve(0).await;
+  let owner_profile = project.profile("owner-profile", &project.owner, &project.identity);
+  let reviewer_profile = project.profile("reviewer-profile", &project.reviewer, &project.identity);
+  let (owner, initial) = WorkspaceConnection::open(&owner_profile, host.port).await.unwrap();
+  let (reviewer, _) = WorkspaceConnection::open(&reviewer_profile, host.port).await.unwrap();
+  let state = project.directory.path().join("local-state");
+  let unused_executable = project.directory.path().join("not-an-executable");
+  let select = || WorkspaceCoordinatorStartSelection {
+    provider: WorkspaceCoordinatorProvider::OpenCode,
+    checkout_path: checkout.clone(),
+    base: "dev".into(),
+    remote: None,
+    tools_enabled: true,
+    board_revision: initial.board_revision,
+  };
+  let start = |request_id| WorkspaceCoordinatorStartRequest {
+    request_id,
+    first_message: "A private coordinator canary.\n".into(),
+  };
+
+  let unavailable = owner
+    .preview_coordinator_start(
+      WorkspaceCoordinatorStartSelection {
+        checkout_path: "relative".into(),
+        ..select()
+      },
+      Some(&state),
+    )
+    .await;
+  assert_eq!(unavailable, Err(WorkspaceError::CoordinatorStartTargetUnavailable));
+  let preview = owner.preview_coordinator_start(select(), Some(&state)).await.unwrap();
+  assert!(!state.exists());
+  assert_eq!(preview.repository.as_deref(), Some("fixture/private-start"));
+  assert_eq!(preview.branch.as_deref(), Some("dev"));
+  assert_eq!(preview.base_ref, "refs/heads/dev");
+  assert_eq!(preview.head, preview.base_head);
+  assert_eq!(preview.provider, WorkspaceCoordinatorProvider::OpenCode);
+  assert!(preview.tools_enabled);
+  assert!(!preview.dirty);
+  let visible = serde_json::to_value(&preview).unwrap();
+  assert!(visible.get("profile_pin").is_none());
+  assert!(visible.get("git_common_dir").is_none());
+  let status = owner
+    .coordinator_start_status(preview.request_id, Some(&state))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(status.status, WorkspaceCoordinatorLaunchState::Previewed);
+  assert_eq!(status.preview, preview);
+  assert_eq!(
+    reviewer
+      .coordinator_start_status(preview.request_id, Some(&state))
+      .await
+      .unwrap(),
+    None
+  );
+  assert_eq!(owner.snapshot().await.unwrap().revision, initial.revision);
+  assert_eq!(owner.private_coordinator(Some(&state)).await.unwrap(), None);
+
+  assert_eq!(
+    reviewer
+      .confirm_coordinator_start(
+        start(preview.request_id),
+        Some(&state),
+        &unused_executable,
+        &unused_executable
+      )
+      .await,
+    Err(WorkspaceError::CoordinatorRequestUnavailable)
+  );
+  std::fs::write(checkout.join("changed"), "new local file").unwrap();
+  assert_eq!(
+    owner
+      .confirm_coordinator_start(
+        start(preview.request_id),
+        Some(&state),
+        &unused_executable,
+        &unused_executable
+      )
+      .await,
+    Err(WorkspaceError::CoordinatorStartChanged)
+  );
+  assert_eq!(owner.private_coordinator(Some(&state)).await.unwrap(), None);
+  std::fs::remove_file(checkout.join("changed")).unwrap();
+  assert_eq!(
+    owner
+      .coordinator_start_status(preview.request_id, Some(&state))
+      .await
+      .unwrap(),
+    None
+  );
+  assert_eq!(
+    owner
+      .confirm_coordinator_start(
+        start(preview.request_id),
+        Some(&state),
+        &unused_executable,
+        &unused_executable
+      )
+      .await,
+    Err(WorkspaceError::CoordinatorRequestUnavailable)
+  );
+  let refreshed = owner.preview_coordinator_start(select(), Some(&state)).await.unwrap();
+  assert_ne!(refreshed.request_id, preview.request_id);
+  project.update_brief(initial.board_revision, "Change the shared project before launch.");
+  assert_eq!(
+    owner
+      .confirm_coordinator_start(
+        start(refreshed.request_id),
+        Some(&state),
+        &unused_executable,
+        &unused_executable
+      )
+      .await,
+    Err(WorkspaceError::CoordinatorStartChanged)
+  );
+  assert_eq!(owner.private_coordinator(Some(&state)).await.unwrap(), None);
+  assert!(owner.snapshot().await.unwrap().jobs.is_empty());
+  host.stop().await;
+}
+
+#[tokio::test]
+async fn coordinator_start_refuses_a_revoked_profile_before_native_admission() {
+  let project = Project::new();
+  let checkout = checkout(&project);
+  let host = project.serve(0).await;
+  let profile = project.profile("reviewer-profile", &project.reviewer, &project.identity);
+  let (reviewer, initial) = WorkspaceConnection::open(&profile, host.port).await.unwrap();
+  let state = project.directory.path().join("local-state");
+  let executable = project.directory.path().join("not-an-executable");
+  let preview = reviewer
+    .preview_coordinator_start(
+      WorkspaceCoordinatorStartSelection {
+        provider: WorkspaceCoordinatorProvider::Grok,
+        checkout_path: checkout,
+        base: "dev".into(),
+        remote: None,
+        tools_enabled: false,
+        board_revision: initial.board_revision,
+      },
+      Some(&state),
+    )
+    .await
+    .unwrap();
+  project
+    .store
+    .command(
+      Some(&project.owner),
+      Command::Revoke {
+        name: "reviewer".into(),
+      },
+    )
+    .unwrap();
+  assert_eq!(
+    reviewer
+      .confirm_coordinator_start(
+        WorkspaceCoordinatorStartRequest {
+          request_id: preview.request_id,
+          first_message: "Start a private conversation.".into(),
+        },
+        Some(&state),
+        &executable,
+        &executable
+      )
+      .await,
+    Err(WorkspaceError::AccessRevoked)
+  );
+  assert_eq!(
+    reviewer
+      .coordinator_start_status(preview.request_id, Some(&state))
+      .await
+      .unwrap(),
+    None
+  );
+  host.stop().await;
+}
 
 #[tokio::test]
 async fn coordinator_intake_rejects_a_stale_board_and_a_revoked_member_without_a_native_session() {

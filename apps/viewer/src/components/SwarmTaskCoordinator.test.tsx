@@ -20,7 +20,7 @@ function receipt(intent: SwarmCoordinatorTaskIntent): SwarmCoordinatorTaskReceip
 }
 
 function Workspace({ connection_id = "original", member_id = "owner", task = "update-export", board_revision = 19 } = {}) {
-  return <SwarmCoordinatorProvider><SwarmTaskCoordinator key={`${member_id}:${connection_id}:${task}`}
+  return <SwarmCoordinatorProvider connection_id={connection_id || undefined}><SwarmTaskCoordinator key={`${member_id}:${connection_id}:${task}`}
     project_id="fixture-project" member_id={member_id} member_name={member_id === "owner" ? "Maya" : "River"}
     task={task} board_revision={board_revision} connection_id={connection_id || undefined} /></SwarmCoordinatorProvider>;
 }

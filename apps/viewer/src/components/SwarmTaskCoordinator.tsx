@@ -9,7 +9,7 @@ import {
 import { swarmErrorCode } from "./SwarmWorktreeInspection";
 import "./SwarmTaskCoordinator.css";
 
-const PROBLEMS = {
+export const SWARM_COORDINATOR_PROBLEMS = {
   invalid_profile: "Reconnect with the original teammate profile.",
   access_revoked: "This profile no longer has access to the Swarm project.",
   unavailable: "Could not reach the project or private coordinator. Try again.",
@@ -45,29 +45,72 @@ type Attempt = Omit<SwarmCoordinatorTaskIntent, "outcome"> & {
   problem?: SwarmCoordinatorError;
 };
 
+type Target = { coordinator: SwarmPrivateCoordinator | null } | { problem: SwarmCoordinatorError } | null;
+
 const Tracker = createContext<{
   attempts: ReadonlyMap<string, Attempt>;
   in_flight: Set<string>;
   save: (key: string, attempt: Attempt) => void;
+  target: Target;
+  refresh: () => void;
 } | null>(null);
 
-export function SwarmCoordinatorProvider({ children }: { children: ReactNode }) {
+export function SwarmCoordinatorProvider({ children, connection_id, on_connection_lost }: {
+  children: ReactNode;
+  connection_id?: string;
+  on_connection_lost?: (problem: "access_revoked" | "closed") => void;
+}) {
   const [attempts, setAttempts] = useState<ReadonlyMap<string, Attempt>>(() => new Map());
   const in_flight = useRef(new Set<string>());
-  return <Tracker.Provider value={{ attempts, in_flight: in_flight.current, save(key, attempt) {
-    setAttempts((current) => new Map(current).set(key, attempt));
-  } }}>{children}</Tracker.Provider>;
+  const [read, setRead] = useState<{ connection_id: string; refresh_id: number; target: Target } | null>(null);
+  const [refresh_id, setRefreshId] = useState(0);
+  const target = read?.connection_id === connection_id && read?.refresh_id === refresh_id ? read.target : null;
+
+  useEffect(() => {
+    if (!connection_id) {
+      setRead(null);
+      return;
+    }
+    const cancellation = new AbortController();
+    void (async () => {
+      try {
+        const coordinator = await readSwarmPrivateCoordinator(connection_id);
+        if (coordinator && !Object.prototype.hasOwnProperty.call(READINESS, coordinator.status)) throw new Error("protocol_error");
+        if (!cancellation.signal.aborted) setRead({ connection_id, refresh_id, target: { coordinator } });
+      } catch (error) {
+        if (cancellation.signal.aborted) return;
+        const problem = swarmErrorCode(error, SWARM_COORDINATOR_PROBLEMS);
+        setRead({ connection_id, refresh_id, target: { problem } });
+        if (problem === "access_revoked" || problem === "closed") on_connection_lost?.(problem);
+      }
+    })();
+    return () => cancellation.abort();
+  }, [connection_id, refresh_id]);
+
+  return <Tracker.Provider value={{ attempts, in_flight: in_flight.current, target,
+    refresh() { setRefreshId((revision) => revision + 1); },
+    save(key, attempt) { setAttempts((current) => new Map(current).set(key, attempt)); },
+  }}>{children}</Tracker.Provider>;
 }
 
-type Target = { coordinator: SwarmPrivateCoordinator | null } | { problem: SwarmCoordinatorError } | null;
+export function useSwarmCoordinator() {
+  const tracker = useContext(Tracker);
+  if (!tracker) throw new Error("Swarm coordinator requires its workspace provider");
+  return tracker;
+}
 
 function needsStatus(attempt: Attempt): boolean {
   return attempt.status === null || attempt.status === "pending" || attempt.status === "unknown";
 }
 
-function displayProvider(provider: string): string {
+export function swarmCoordinatorProviderLabel(provider: string): string {
   const known = PROVIDERS.find((candidate) => candidate === provider);
   return known ? providerLabel(known) : provider;
+}
+
+export function validSwarmCoordinatorMessage(message: string): boolean {
+  return message.trim().length > 0 && Array.from(message).length <= 16_384
+    && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(message);
 }
 
 export function SwarmTaskCoordinator({ project_id, member_id, member_name, task, board_revision, connection_id,
@@ -80,12 +123,10 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
   connection_id?: string;
   on_connection_lost?: (problem: "access_revoked" | "closed") => void;
 }) {
-  const tracker = useContext(Tracker);
-  if (!tracker) throw new Error("Swarm task intake requires its workspace tracker");
+  const tracker = useSwarmCoordinator();
   const scope = JSON.stringify([project_id, member_id]);
   const attempt = tracker.attempts.get(scope);
-  const [target, setTarget] = useState<Target>(null);
-  const [refresh, setRefresh] = useState(0);
+  const { target, refresh } = tracker;
   const [outcome, setOutcome] = useState("");
   const [local_problem, setLocalProblem] = useState<SwarmCoordinatorError | null>(null);
   const checked_on_open = useRef<string | null>(null);
@@ -95,27 +136,8 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
     if (problem === "access_revoked" || problem === "closed") on_connection_lost?.(problem);
   }
 
-  useEffect(() => {
-    if (!connection_id) return;
-    const cancellation = new AbortController();
-    setTarget(null);
-    void (async () => {
-      try {
-        const coordinator = await readSwarmPrivateCoordinator(connection_id);
-        if (coordinator && !Object.prototype.hasOwnProperty.call(READINESS, coordinator.status)) throw new Error("protocol_error");
-        if (!cancellation.signal.aborted) setTarget({ coordinator });
-      } catch (error) {
-        if (cancellation.signal.aborted) return;
-        const problem = swarmErrorCode(error, PROBLEMS);
-        setTarget({ problem });
-        reportConnectionLoss(problem);
-      }
-    })();
-    return () => cancellation.abort();
-  }, [connection_id, refresh]);
-
   async function run(original: Attempt, input?: string) {
-    if (!tracker || !connection_id || tracker.in_flight.has(scope)) return;
+    if (!connection_id || tracker.in_flight.has(scope)) return;
     const { coordinator_id, request_id, task, board_revision } = original;
     tracker.in_flight.add(scope);
     tracker.save(scope, { ...original, action: input === undefined ? "checking" : "sending", problem: undefined });
@@ -127,12 +149,12 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
         || !Object.prototype.hasOwnProperty.call(DELIVERY, receipt.status))) throw new Error("protocol_error");
       tracker.save(scope, { ...original, action: null, status: receipt?.status ?? "missing", problem: undefined });
     } catch (error) {
-      const problem = swarmErrorCode(error, PROBLEMS);
+      const problem = swarmErrorCode(error, SWARM_COORDINATOR_PROBLEMS);
       const rejected = input !== undefined && (problem === "invalid_coordinator_outcome" || problem === "coordinator_changed"
         || problem === "coordinator_task_changed" || problem === "coordinator_unavailable");
       tracker.save(scope, { ...original, action: null, status: rejected ? "not_sent" : original.status, problem });
       if (rejected) setOutcome(input);
-      if (problem === "coordinator_changed" || problem === "coordinator_unavailable") setRefresh((revision) => revision + 1);
+      if (problem === "coordinator_changed" || problem === "coordinator_unavailable") refresh();
       reportConnectionLoss(problem);
     } finally {
       tracker.in_flight.delete(scope);
@@ -150,12 +172,11 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
   const awaiting = attempt && (attempt.action !== null || needsStatus(attempt));
   const can_send = Boolean(connection_id && coordinator?.status === "ready" && !awaiting);
   const trimmed = outcome.trim();
-  const valid = trimmed.length > 0 && Array.from(trimmed).length <= 16_384
-    && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(trimmed);
+  const valid = validSwarmCoordinatorMessage(trimmed);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!coordinator || !can_send || !valid || tracker?.in_flight.has(scope)) return;
+    if (!coordinator || !can_send || !valid || tracker.in_flight.has(scope)) return;
     let request_id: string;
     try {
       request_id = createUuid();
@@ -173,21 +194,21 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
     <h3 id={heading_id}>Private coordinator</h3>
     {!connection_id ? <p className="swarm-workspace__muted" role="status">Reconnect to send an outcome or check its delivery.</p>
       : !target ? <p className="swarm-workspace__muted" role="status">Checking your private coordinator…</p>
-      : "problem" in target ? <p className="swarm-workspace__notice" role="alert">{PROBLEMS[target.problem]}</p>
+      : "problem" in target ? <p className="swarm-workspace__notice" role="alert">{SWARM_COORDINATOR_PROBLEMS[target.problem]}</p>
       : !coordinator ? <p className="swarm-workspace__muted" role="status">Start a private coordinator for this profile to send an outcome.</p>
       : <dl className="swarm-workspace__facts">
-        <div><dt>Recipient</dt><dd>{member_name}’s {displayProvider(coordinator.provider)} coordinator</dd></div>
+        <div><dt>Recipient</dt><dd>{member_name}’s {swarmCoordinatorProviderLabel(coordinator.provider)} coordinator</dd></div>
         <div><dt>Coordinator status</dt><dd>{READINESS[coordinator.status]} · {coordinator.tools_enabled ? "Swarm tools enabled" : "Conversation only"}</dd></div>
         <div><dt>Selected task</dt><dd>{task}</dd></div>
         <div><dt>Board revision</dt><dd>{board_revision}</dd></div>
       </dl>}
     {connection_id && target && coordinator?.status !== "ready" && <button type="button" className="secondary-button"
-      onClick={() => setRefresh((revision) => revision + 1)} disabled={Boolean(attempt?.action)}>Refresh coordinator</button>}
+      onClick={refresh} disabled={Boolean(attempt?.action)}>Refresh coordinator</button>}
     {attempt && <div className="swarm-task-coordinator__receipt">
       <p className="swarm-workspace__muted">Last request for {attempt.task} · Board revision {attempt.board_revision}</p>
       {attempt.action && <p role="status">{attempt.action === "sending" ? "Sending private outcome…" : "Checking delivery status…"}</p>}
       {attempt.status && <p role="status">{attempt.status === "missing" ? "No delivery record was found for this request." : DELIVERY[attempt.status]}</p>}
-      {attempt.problem && <p className="swarm-workspace__notice" role="alert">{PROBLEMS[attempt.problem]}</p>}
+      {attempt.problem && <p className="swarm-workspace__notice" role="alert">{SWARM_COORDINATOR_PROBLEMS[attempt.problem]}</p>}
       {needsStatus(attempt) && <button type="button" className="secondary-button"
         disabled={!connection_id || !target || attempt.action !== null} onClick={() => void run(attempt)}>Check delivery status</button>}
     </div>}
@@ -197,7 +218,7 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
       </label>
       <p className="swarm-workspace__muted">The outcome goes to your private conversation.</p>
       {outcome.length > 0 && !valid && <p className="swarm-workspace__muted">Enter a plain-text outcome that fits with the task context.</p>}
-      {local_problem && <p className="swarm-workspace__notice" role="alert">{PROBLEMS[local_problem]}</p>}
+      {local_problem && <p className="swarm-workspace__notice" role="alert">{SWARM_COORDINATOR_PROBLEMS[local_problem]}</p>}
       <button className="secondary-button" type="submit" disabled={!can_send || !valid}>Send to coordinator</button>
     </form>}
   </section>;

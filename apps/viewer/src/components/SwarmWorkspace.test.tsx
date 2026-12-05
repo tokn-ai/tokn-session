@@ -10,10 +10,13 @@ import { SwarmWorkspace } from "./SwarmWorkspace";
 vi.mock("../lib/tauri", () => ({
   cancelSwarmReviewRead: vi.fn(),
   closeSwarmWorkspace: vi.fn(),
+  confirmSwarmCoordinatorStart: vi.fn(),
+  getSwarmCoordinatorStartStatus: vi.fn(),
   getSwarmReviewFeedbackStatus: vi.fn(),
   inspectSwarmReview: vi.fn(),
   inspectSwarmWorktree: vi.fn(),
   openSwarmWorkspace: vi.fn(),
+  previewSwarmCoordinatorStart: vi.fn(),
   readSwarmPrivateCoordinator: vi.fn().mockResolvedValue(null),
   readSwarmReviewHistory: vi.fn(),
   sendSwarmReviewFeedback: vi.fn(),
@@ -376,6 +379,7 @@ it("shows stale data while the host is unavailable and resumes from the last rev
 
   expect(await screen.findByText(/Showing the last project update/)).toBeInTheDocument();
   expect(screen.getByText("No tasks yet")).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Set up coordinator" })).toBeInTheDocument();
   expect(await screen.findByRole("region", { name: "publish-export" }, { timeout: 2500 })).toBeInTheDocument();
   expect(screen.queryByText(/Showing the last project update/)).not.toBeInTheDocument();
   expect(watch.mock.calls.map(([request]) => request.after)).toEqual([5, 5, 6]);

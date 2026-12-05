@@ -566,6 +566,9 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::InvalidCoordinatorOutcome => "invalid_coordinator_outcome",
     WorkspaceError::CoordinatorRequestUnavailable => "coordinator_request_unavailable",
     WorkspaceError::CoordinatorUnconfirmed => "coordinator_unconfirmed",
+    WorkspaceError::CoordinatorStartConflict => "coordinator_start_conflict",
+    WorkspaceError::CoordinatorStartChanged => "coordinator_start_changed",
+    WorkspaceError::CoordinatorStartTargetUnavailable => "coordinator_start_target_unavailable",
   }
 }
 
@@ -769,6 +772,9 @@ mod tests {
         dispatch::swarm_confirm_dispatch,
         dispatch::swarm_dispatch_status,
         coordinator::swarm_private_coordinator,
+        coordinator::swarm_preview_coordinator_start,
+        coordinator::swarm_confirm_coordinator_start,
+        coordinator::swarm_coordinator_start_status,
         coordinator::swarm_send_coordinator_task,
         coordinator::swarm_coordinator_task_status,
         swarm_inspect_worktree,
@@ -862,6 +868,44 @@ mod tests {
       ),
       Err(json!("closed"))
     );
+    let coordinator_selection = json!({
+      "provider": "grok", "checkout_path": "/fixture/local/checkout",
+      "base": "refs/heads/dev", "tools_enabled": false, "board_revision": 2
+    });
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_preview_coordinator_start",
+        json!({ "connection_id": unknown, "selection": coordinator_selection })
+      ),
+      Err(json!("closed"))
+    );
+    let start_request = json!({ "request_id": job, "first_message": "Plan the export." });
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_confirm_coordinator_start",
+        json!({ "connection_id": unknown, "start_request": start_request })
+      ),
+      Err(json!("closed"))
+    );
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_coordinator_start_status",
+        json!({ "connection_id": unknown, "request_id": job })
+      ),
+      Err(json!("closed"))
+    );
+    let mut forged_start = start_request;
+    forged_start["checkout_path"] = json!("/fixture/another/checkout");
+    let rejected = invoke(
+      &window,
+      "swarm_confirm_coordinator_start",
+      json!({ "connection_id": unknown, "start_request": forged_start }),
+    );
+    assert!(rejected.is_err());
+    assert_ne!(rejected, Err(json!("closed")));
     let task_request = json!({
       "coordinator_id": job, "task": "prepare-export", "board_revision": 2,
       "request_id": Uuid::new_v4(), "outcome": "Review the export flow"
