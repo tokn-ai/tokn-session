@@ -2,6 +2,7 @@
 mod delivery;
 mod images;
 mod interactions;
+mod mcp_apply;
 mod mcp_replace;
 mod tool_visibility;
 mod transport;
@@ -14,12 +15,12 @@ use std::{
   collections::{BTreeMap, HashSet},
   path::{Path, PathBuf},
   sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
 pub use tokn_interaction_core::validate_zcode_mcp_servers as validate_mcp_replacement;
 use tokn_interaction_core::*;
 use tokn_zcode_protocol::rpc::{NativeSession, SessionDirectory, Snapshot, is_response};
@@ -66,10 +67,12 @@ struct Inner {
   // Serialize residency transitions while allowing independent controls.
   binding: AsyncMutex<()>,
   sessions: Mutex<HashSet<String>>,
+  session_mutation_gates: Mutex<BTreeMap<String, Weak<AsyncRwLock<()>>>>,
   mcp_activations: Mutex<BTreeMap<String, mcp_replace::Activation>>,
   model_catalog: Mutex<Option<wire::CapturedCatalog>>,
   active_prompts: Mutex<HashSet<String>>,
   state_observations: Mutex<BTreeMap<String, StateObservation>>,
+  state_observation_clock: AtomicU64,
   interactions: Mutex<interactions::Interactions>,
 }
 
@@ -132,10 +135,12 @@ impl ZCodeAdapter {
       cli_018_verified: AtomicBool::new(false),
       binding: AsyncMutex::new(()),
       sessions: Mutex::new(HashSet::new()),
+      session_mutation_gates: Mutex::new(BTreeMap::new()),
       mcp_activations: Mutex::new(BTreeMap::new()),
       model_catalog: Mutex::new(None),
       active_prompts: Mutex::new(HashSet::new()),
       state_observations: Mutex::new(BTreeMap::new()),
+      state_observation_clock: AtomicU64::new(1),
       interactions: Mutex::new(interactions::Interactions::default()),
     });
     inner.transport.start_reader(stdout, Arc::downgrade(&inner));
@@ -496,6 +501,17 @@ impl Inner {
     })
   }
 
+  fn clear_session_subscription(&self, id: &str) {
+    self.sessions.lock().unwrap().remove(id);
+    self.active_prompts.lock().unwrap().remove(id);
+    self.retire_interactions(id, false);
+    let mut catalog = self.model_catalog.lock().unwrap();
+    if catalog.as_ref().is_some_and(|catalog| catalog.source_session == id) {
+      catalog.take();
+    }
+    self.state_observations.lock().unwrap().remove(id);
+  }
+
   fn check_target<'a>(&self, target: &'a SessionTarget) -> Result<&'a str, InteractionError> {
     if target.runtime_id != self.descriptor.runtime_id || target.instance_id != self.descriptor.instance_id {
       return Err(InteractionError::new(
@@ -622,15 +638,11 @@ impl Inner {
           _ => self.refresh_state(id),
         },
         ("session/event", Some("session.closed")) => {
-          self.retire_interactions(id, false);
-          self.sessions.lock().unwrap().remove(id);
-          self.active_prompts.lock().unwrap().remove(id);
-          let mut catalog = self.model_catalog.lock().unwrap();
-          if catalog.as_ref().is_some_and(|catalog| catalog.source_session == id) {
-            catalog.take();
+          self.clear_session_subscription(id);
+          if self.require_confirmed_residency(id).is_ok() {
+            self.publish_state(id, ExecutionState::Stopped);
+            self.state_observations.lock().unwrap().remove(id);
           }
-          self.publish_state(id, ExecutionState::Stopped);
-          self.state_observations.lock().unwrap().remove(id);
         }
         _ => {}
       }
@@ -641,7 +653,7 @@ impl Inner {
   fn publish_state(&self, id: &str, status: ExecutionState) {
     let mut observations = self.state_observations.lock().unwrap();
     let observation = observations.entry(id.into()).or_default();
-    observation.generation = observation.generation.saturating_add(1);
+    observation.generation = self.state_observation_clock.fetch_add(1, Ordering::Relaxed);
     self.publish(
       Some(id.into()),
       RuntimeEventKind::State(SessionState {
@@ -657,7 +669,7 @@ impl Inner {
   fn refresh_state(self: &Arc<Self>, id: &str) {
     let mut observations = self.state_observations.lock().unwrap();
     let observation = observations.entry(id.into()).or_default();
-    observation.generation = observation.generation.saturating_add(1);
+    observation.generation = self.state_observation_clock.fetch_add(1, Ordering::Relaxed);
     if observation.refreshing {
       return;
     }
@@ -762,6 +774,20 @@ impl InteractionAdapter for ZCodeAdapter {
         }
       }
       let id = self.inner.check_target(&request.target)?;
+      let mutation_gate = matches!(
+        &request.command,
+        Command::Message { .. } | Command::EditLastMessage { .. } | Command::CancelTurn | Command::Respond { .. }
+      )
+      .then(|| self.inner.session_mutation_gate(id));
+      let _mutation = mutation_gate
+        .as_ref()
+        .map(|gate| gate.try_read())
+        .transpose()
+        .map_err(|_| mcp_apply::mcp_apply_in_progress())?;
+      if mutation_gate.is_some() {
+        self.inner.check_target(&request.target)?;
+        self.inner.require_confirmed_residency(id)?;
+      }
       match request.command {
         Command::Metadata => {
           let snapshot = self.inner.snapshot(id).await?;

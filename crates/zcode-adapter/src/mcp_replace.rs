@@ -7,7 +7,7 @@ use tokn_zcode_protocol::rpc::{
 
 pub(super) struct Configuration {
   pub(super) servers: Value,
-  fingerprint: [u8; 32],
+  fingerprint: Option<[u8; 32]>,
 }
 
 impl Configuration {
@@ -17,6 +17,10 @@ impl Configuration {
         "ZCode MCP replacement requires at least one server",
       ));
     }
+    Self::for_activation(adapter, servers)
+  }
+
+  pub(super) fn for_activation(adapter: &ZCodeAdapter, servers: &[McpServer]) -> Result<Self, InteractionError> {
     validate_mcp_replacement(servers)?;
     if !adapter.supports_session_mcp_replacement() {
       return Err(InteractionError::unsupported(
@@ -25,13 +29,14 @@ impl Configuration {
     }
     let mut wire = servers.iter().map(stdio_server).collect::<Result<Vec<_>, _>>()?;
     wire.sort_unstable_by_key(|server| server.name);
+    let has_replacement = !wire.is_empty();
     let servers =
       serde_json::to_value(wire).map_err(|_| InteractionError::invalid("Invalid ZCode MCP configuration"))?;
     let encoded =
       serde_json::to_vec(&servers).map_err(|_| InteractionError::invalid("Invalid ZCode MCP configuration"))?;
     Ok(Self {
       servers,
-      fingerprint: Sha256::digest(encoded).into(),
+      fingerprint: has_replacement.then(|| Sha256::digest(encoded).into()),
     })
   }
 }
@@ -99,7 +104,7 @@ impl ZCodeAdapter {
         fingerprint,
         generation,
       }) => {
-        if fingerprint != configuration.fingerprint {
+        if Some(fingerprint) != configuration.fingerprint {
           return Err(resident_configuration_conflict());
         }
         inner.verify_mcp_generation(session_id, generation).await?;
@@ -118,19 +123,7 @@ impl ZCodeAdapter {
         inner.reserve_mcp_activation(session_id)?;
         // The provider's legacy response contains the full restored snapshot.
         // Existing frame and time limits apply; never fall back to ensureReady.
-        let snapshot = inner
-          .transport
-          .call(
-            "session/resume",
-            json!({"sessionId": session_id, "workspace": inner.workspace(), "mcpServers": configuration.servers}),
-            true,
-          )
-          .await
-          .and_then(|result| wire::decode::<Snapshot>(result, true))
-          .map_err(|_| unconfirmed_activation())?;
-        inner
-          .verify_snapshot(&snapshot, session_id, false)
-          .map_err(|_| unconfirmed_activation())?;
+        let snapshot = inner.resume_mcp_snapshot(session_id, &configuration).await?;
         inner
           .confirm_mcp_activation(session_id, &configuration, generation)
           .await?;
@@ -147,6 +140,27 @@ impl ZCodeAdapter {
 }
 
 impl Inner {
+  pub(super) async fn resume_mcp_snapshot(
+    &self,
+    session_id: &str,
+    configuration: &Configuration,
+  ) -> Result<Snapshot, InteractionError> {
+    let snapshot = self
+      .transport
+      .call(
+        "session/resume",
+        json!({"sessionId": session_id, "workspace": self.workspace(), "mcpServers": configuration.servers}),
+        true,
+      )
+      .await
+      .and_then(|result| wire::decode::<Snapshot>(result, true))
+      .map_err(|_| unconfirmed_activation())?;
+    self
+      .verify_snapshot(&snapshot, session_id, false)
+      .map_err(|_| unconfirmed_activation())?;
+    Ok(snapshot)
+  }
+
   pub(super) fn mcp_activation(&self, session_id: &str) -> Option<Activation> {
     self.mcp_activations.lock().unwrap().get(session_id).copied()
   }
@@ -175,14 +189,23 @@ impl Inner {
       .verify_mcp_generation(session_id, generation)
       .await
       .map_err(|_| unconfirmed_activation())?;
-    self.mcp_activations.lock().unwrap().insert(
-      session_id.into(),
-      Activation::Confirmed {
-        fingerprint: configuration.fingerprint,
-        generation,
-      },
-    );
+    self.finish_mcp_activation(session_id, configuration, generation);
     Ok(())
+  }
+
+  pub(super) fn finish_mcp_activation(&self, session_id: &str, configuration: &Configuration, generation: u64) {
+    let mut activations = self.mcp_activations.lock().unwrap();
+    if let Some(fingerprint) = configuration.fingerprint {
+      activations.insert(
+        session_id.into(),
+        Activation::Confirmed {
+          fingerprint,
+          generation,
+        },
+      );
+    } else {
+      activations.remove(session_id);
+    }
   }
 
   pub(super) fn require_inherited_mcp(&self, session_id: &str) -> Result<(), InteractionError> {
@@ -201,7 +224,7 @@ impl Inner {
     }
   }
 
-  async fn verify_mcp_generation(&self, session_id: &str, generation: u64) -> Result<(), InteractionError> {
+  pub(super) async fn verify_mcp_generation(&self, session_id: &str, generation: u64) -> Result<(), InteractionError> {
     let current = self.lifecycle(session_id).await?;
     if current.state != SessionLifecycleState::Ready || current.generation != generation {
       return Err(InteractionError::new(
@@ -212,7 +235,7 @@ impl Inner {
     Ok(())
   }
 
-  async fn lifecycle(&self, session_id: &str) -> Result<SessionLifecycle, InteractionError> {
+  pub(super) async fn lifecycle(&self, session_id: &str) -> Result<SessionLifecycle, InteractionError> {
     let current: SessionLifecycle = wire::decode(
       self
         .transport

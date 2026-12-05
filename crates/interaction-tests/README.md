@@ -279,6 +279,13 @@ native session. Saving inheritance leaves the live catalog intact, then a cold
 attachment restores both configured servers. Native user and project settings
 remain byte-identical.
 
+A third ZCode case explicitly applies the saved MCP configuration to an idle
+resident session. It refuses a busy target while a turn is held and a follow-up
+is queued, then replaces and restores the target's catalog without restarting
+the shared app-server. The target advances one native generation per apply,
+and its sibling keeps its generation and inherited tools. A reconnected SDK
+client recovers and retries the exact receipt without sending a model prompt.
+
 Build the headless fixture from ZCode source revision
 `a4b4445141eb7d3b3e99eada9292775383bfc44e` (`vendor/zcode`) in a separate Linux
 ARM64 directory using Node.js 24.14.0 and pnpm 10.33.2. Use the upstream lockfile.

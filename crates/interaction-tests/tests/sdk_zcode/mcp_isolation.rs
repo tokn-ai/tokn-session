@@ -12,6 +12,9 @@ use tokn_session_sdk::{
   Client, DeliveryMode, InputDeliveryStatus, McpServer, McpTransport, Message, Provider, Session, Uuid,
 };
 
+#[path = "mcp_live_apply.rs"]
+mod live_apply;
+
 const PROFILE: &str = "Offline ZCode session MCP";
 const SIBLING_BOOT: &str = "Initialize the sibling with the inherited tools.";
 const SIBLING_CATALOG: &str = "Inspect the ready inherited sibling catalog.";
@@ -41,20 +44,7 @@ async fn sdk_restores_zcode_mcp_inheritance_on_cold_attach() -> TestResult {
   let mut profile = configure(&root, &project_dir, &model)?;
   profile.name = PROFILE.into();
   let fixture = McpFixture::new(&root)?;
-  let user = PathBuf::from(env::var("HOME")?).join(".zcode/cli/config.json");
-  let mut native_config: Value = serde_json::from_slice(&fs::read(&user)?)?;
-  native_config["features"]["mcp"] = json!(true);
-  native_config["features"]["computerUse"] = json!(false);
-  native_config["mcp"] = json!({"servers": {
-    "shared": fixture.native_stdio("baseline"),
-    "unrelated": fixture.native_stdio("additional"),
-  }});
-  let user_bytes = serde_json::to_vec(&native_config)?;
-  fs::write(&user, &user_bytes)?;
-  let native_project = project_dir.join(".zcode/config.json");
-  fs::create_dir(project_dir.join(".zcode"))?;
-  let project_bytes = br#"{"hooks":{"enabled":false}}"#;
-  fs::write(&native_project, project_bytes)?;
+  let native_configs = fixture.configure_inherited_mcp(&project_dir)?;
 
   assert!(Client::connect().await?.is_none());
   let client = Client::connect_or_start(&cli).await?;
@@ -203,17 +193,7 @@ async fn sdk_restores_zcode_mcp_inheritance_on_cold_attach() -> TestResult {
   assert_eq!(foreground_count(&model), 8);
   client.shutdown().await?;
   assert!(Client::connect().await?.is_none());
-  let traffic = fixture.trace()?;
-  assert!(
-    traffic.iter().all(|entry| matches!(
-      entry.method.as_str(),
-      "initialize" | "notifications/initialized" | "tools/list" | "ping"
-    )),
-    "The fixture is catalog only: {traffic:?}"
-  );
-  assert_eq!(fs::read(user)?, user_bytes);
-  assert_eq!(fs::read(native_project)?, project_bytes);
-  Ok(())
+  fixture.verify_unchanged(&native_configs)
 }
 
 async fn expect_catalog(
@@ -275,6 +255,48 @@ impl McpFixture {
   fn native_stdio(&self, tool: &str) -> Value {
     json!({"type": "stdio", "command": self.node, "args": self.args(tool),
       "isolation": "session", "protocolVersion": "legacy", "alwaysLoad": true})
+  }
+
+  fn configure_inherited_mcp(&self, project_dir: &Path) -> TestResult<[(PathBuf, Vec<u8>); 2]> {
+    let user = PathBuf::from(env::var("HOME")?).join(".zcode/cli/config.json");
+    let mut native_config: Value = serde_json::from_slice(&fs::read(&user)?)?;
+    native_config["features"]["mcp"] = json!(true);
+    native_config["features"]["computerUse"] = json!(false);
+    native_config["mcp"] = json!({"servers": {
+      "shared": self.native_stdio("baseline"),
+      "unrelated": self.native_stdio("additional"),
+    }});
+    fs::create_dir(project_dir.join(".zcode"))?;
+    let settings = [
+      (user, serde_json::to_vec(&native_config)?),
+      (
+        project_dir.join(".zcode/config.json"),
+        br#"{"hooks":{"enabled":false}}"#.to_vec(),
+      ),
+    ];
+    for (path, bytes) in &settings {
+      fs::write(path, bytes)?;
+    }
+    Ok(settings)
+  }
+
+  fn verify_unchanged(&self, native_configs: &[(PathBuf, Vec<u8>)]) -> TestResult {
+    let traffic = self.trace()?;
+    assert!(
+      traffic.iter().all(|entry| matches!(
+        entry.method.as_str(),
+        "initialize" | "notifications/initialized" | "tools/list" | "ping"
+      )),
+      "The fixture is catalog only: {traffic:?}"
+    );
+    for (path, original) in native_configs {
+      assert_eq!(
+        &fs::read(path)?,
+        original,
+        "Native ZCode configuration changed: {path:?}"
+      );
+    }
+    Ok(())
   }
 
   fn managed_stdio(&self, tool: &str) -> McpServer {

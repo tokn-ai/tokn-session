@@ -2,8 +2,8 @@ use super::*;
 use serde::Deserialize;
 use tokn_viewer_core::{
   service::{
-    CodexMcpServerStatusRequest, CompareSessionMcpConfigurationRequest, ReplaceSessionMcpServersRequest,
-    SessionMcpCatalog, SetSessionMcpConfigurationRequest,
+    CodexMcpServerStatusRequest, CompareSessionMcpConfigurationRequest, PrepareSessionMcpApplyRequest,
+    ReplaceSessionMcpServersRequest, SessionMcpCatalog, SetSessionMcpConfigurationRequest,
   },
   session_supervisor::SessionControlRequest,
 };
@@ -13,8 +13,8 @@ pub use tokn_interaction_core::{
   McpToolStatus, McpTransport,
 };
 pub use tokn_viewer_core::service::{
-  CodexMcpServerStatus, SessionAttachment, SessionMcpConfiguration, SessionMcpConfigurationMatch,
-  SessionMcpReplacementReceipt,
+  CodexMcpServerStatus, PreparedSessionMcpApply, SessionAttachment, SessionMcpApplyReceipt, SessionMcpApplyStatus,
+  SessionMcpConfiguration, SessionMcpConfigurationMatch, SessionMcpReplacementReceipt,
 };
 
 /// Observed server state from one native session and runtime instance.
@@ -187,6 +187,91 @@ impl Session {
       ));
     }
     Ok(saved)
+  }
+
+  /// Observe the exact ZCode session generation for an explicit apply of the
+  /// saved revision. Keep the prepared request for exact receipt lookup.
+  pub async fn prepare_mcp_configuration_apply(
+    &self,
+    expected: &SessionMcpConfiguration,
+    request_id: Uuid,
+  ) -> Result<PreparedSessionMcpApply, Error> {
+    let session_key = self.published_session_key().await?;
+    if session_key != expected.session_key || request_id.is_nil() {
+      return Err(Error::InvalidRequest(
+        "Select this session's saved MCP configuration and a non-nil request ID.".into(),
+      ));
+    }
+    let result: Result<PreparedSessionMcpApply, InteractionError> = self
+      .client
+      .request(
+        "prepare_session_mcp_apply",
+        PrepareSessionMcpApplyRequest {
+          session_key: session_key.clone(),
+          request_id,
+          expected_revision: expected.revision,
+        },
+      )
+      .await?;
+    let prepared = result?;
+    if prepared.session_key != session_key
+      || prepared.request_id != request_id
+      || prepared.expected_revision != expected.revision
+      || prepared.expected_generation == 0
+      || prepared.expected_generation == u64::MAX
+      || prepared.runtime_id.is_empty()
+      || prepared.instance_id.is_empty()
+    {
+      return Err(Error::InvalidResponse(
+        "The daemon returned an MCP apply plan for a different session or revision.".into(),
+      ));
+    }
+    Ok(prepared)
+  }
+
+  /// Apply the saved MCP configuration by reactivating one idle ZCode session
+  /// within its current managed runtime.
+  pub async fn apply_mcp_configuration(
+    &self,
+    prepared: &PreparedSessionMcpApply,
+  ) -> Result<SessionMcpApplyReceipt, Error> {
+    self
+      .mcp_apply_request("apply_session_mcp_configuration", prepared)
+      .await
+  }
+
+  /// Check admission of the exact prepared apply after a client reconnects.
+  pub async fn mcp_configuration_apply_receipt(
+    &self,
+    prepared: &PreparedSessionMcpApply,
+  ) -> Result<SessionMcpApplyReceipt, Error> {
+    self.mcp_apply_request("get_session_mcp_apply_receipt", prepared).await
+  }
+
+  async fn mcp_apply_request(
+    &self,
+    command: &'static str,
+    prepared: &PreparedSessionMcpApply,
+  ) -> Result<SessionMcpApplyReceipt, Error> {
+    if self.published_session_key().await? != prepared.session_key {
+      return Err(Error::InvalidRequest(
+        "This MCP apply plan belongs to a different session.".into(),
+      ));
+    }
+    let result: Result<SessionMcpApplyReceipt, InteractionError> = self.client.request(command, prepared).await?;
+    let receipt = result?;
+    if receipt.prepared != *prepared
+      || matches!(
+        &receipt.status,
+        SessionMcpApplyStatus::Applied { generation }
+          if prepared.expected_generation.checked_add(1) != Some(*generation)
+      )
+    {
+      return Err(Error::InvalidResponse(
+        "The daemon returned an MCP apply receipt for a different request or generation.".into(),
+      ));
+    }
+    Ok(receipt)
   }
 
   /// Replace the session's configured MCP servers against the same observed

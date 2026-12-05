@@ -206,6 +206,13 @@ impl ViewerService {
         .ensure_rpc_binding(&target, &Uuid::new_v4().to_string())
         .await?;
       let binding = live_binding(&sessions.runtimes, key, Some(&bound.target.instance_id))?;
+      if provider == ViewerProvider::ZCode {
+        match sessions.runtimes.inspect_zcode_mcp_activation(&binding).await {
+          Ok(_) => {}
+          Err(error) if error.kind == ErrorKind::Unsupported => {}
+          Err(error) => return Err(error),
+        }
+      }
       Ok(SessionAttachment {
         session_key: binding.session_key,
         instance_id: binding.target.instance_id,
@@ -467,12 +474,7 @@ impl ViewerService {
     tokio::task::spawn_blocking(move || {
       let _guard = guard;
       let location = if zcode {
-        let identity =
-          zcode_session_mcp::Identity::verified(&target.input.session_id, &target.input.session_file, &target.cwd)?;
-        let database = tokn_session_zcode::ZCodeSessionSource::new(None)
-          .database_path()
-          .map_err(|_| InteractionError::unavailable("Could not verify the local ZCode history database"))?;
-        identity.verify_database(&database)?;
+        let identity = exact_zcode_mcp_identity(&target)?;
         SavedSessionConfiguration::ZCode { storage, identity }
       } else {
         let history = exact_grok_history(&target).map_err(InteractionError::unavailable)?;
@@ -732,7 +734,19 @@ fn exact_grok_history(target: &VerifiedSession) -> Result<PathBuf, String> {
   tokn_session_grok::session_path(&root, &cwd, id)
 }
 
-fn live_binding(
+pub(super) fn exact_zcode_mcp_identity(
+  target: &VerifiedSession,
+) -> Result<zcode_session_mcp::Identity, InteractionError> {
+  let identity =
+    zcode_session_mcp::Identity::verified(&target.input.session_id, &target.input.session_file, &target.cwd)?;
+  let database = tokn_session_zcode::ZCodeSessionSource::new(None)
+    .database_path()
+    .map_err(|_| InteractionError::unavailable("Could not verify the local ZCode history database"))?;
+  identity.verify_database(&database)?;
+  Ok(identity)
+}
+
+pub(super) fn live_binding(
   manager: &RpcRuntimeManager,
   key: &str,
   expected_instance: Option<&str>,

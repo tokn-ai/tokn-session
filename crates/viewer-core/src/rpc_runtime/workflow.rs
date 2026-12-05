@@ -2,8 +2,44 @@
 //! never calls this activation path.
 use super::*;
 use std::path::Path;
+use tokn_interaction_core::runtime::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 
 impl RpcRuntimeManager {
+  pub(crate) async fn run_zcode_mcp_apply(
+    &self,
+    prepared: &PreparedSessionMcpApply,
+    operation: impl std::future::Future<Output = SessionMcpApplyStatus> + Send + 'static,
+  ) -> Result<SessionMcpApplyStatus, InteractionError> {
+    self.0.runtimes.run_zcode_mcp_apply(prepared, operation).await
+  }
+
+  pub(crate) fn zcode_mcp_apply_receipt(
+    &self,
+    prepared: &PreparedSessionMcpApply,
+  ) -> Result<SessionMcpApplyStatus, InteractionError> {
+    self.0.runtimes.zcode_mcp_apply_receipt(prepared)
+  }
+
+  pub(crate) async fn inspect_zcode_mcp_activation(
+    &self,
+    binding: &RpcSessionBinding,
+  ) -> Result<u64, InteractionError> {
+    self.0.runtimes.inspect_zcode_mcp_activation(&binding.into()).await
+  }
+
+  pub(crate) async fn apply_zcode_mcp_configuration(
+    &self,
+    binding: &RpcSessionBinding,
+    expected_generation: u64,
+    servers: &[McpServer],
+  ) -> Result<u64, InteractionError> {
+    self
+      .0
+      .runtimes
+      .apply_zcode_mcp_configuration(&binding.into(), expected_generation, servers)
+      .await
+  }
+
   pub(crate) async fn ensure_session(
     &self,
     request_id: &str,

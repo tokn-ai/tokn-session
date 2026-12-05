@@ -7,6 +7,7 @@ mod models;
 mod tests;
 mod workflow;
 pub use creation::{CreateNativeSessionRequest, CreatedNativeSession, NativeSessionDescriptor, RuntimeSelection};
+pub use mcp::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 pub(crate) use models::{creation_model_identity, validate_creation_model};
 
 use crate::creation::ProviderCreationOptions;
@@ -89,6 +90,29 @@ impl RuntimeOpenError {
 /// Generic state inspection must never invoke `bind_native` implicitly.
 pub trait RuntimeHandle: Send + Sync + 'static {
   fn adapter(&self) -> Arc<dyn InteractionAdapter>;
+  fn inspect_zcode_mcp_activation<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<u64, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot inspect a ZCode MCP activation",
+      ))
+    })
+  }
+
+  fn apply_zcode_mcp_configuration<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+    _expected_generation: u64,
+    _servers: &'a [McpServer],
+  ) -> AdapterFuture<'a, Result<u64, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime cannot apply ZCode session MCP configuration",
+      ))
+    })
+  }
   /// Verify a durable host-owned guard against the exact native session.
   /// Implementations must not reset or repair mismatching native settings.
   fn verify_native_input_guard<'a>(
@@ -362,6 +386,23 @@ enum ActionReply {
   Started(RuntimeInfo),
   Closed(CloseRuntimeResponse),
   Bound(SessionBinding),
+  ZCodeMcpApply(SessionMcpApplyStatus),
+}
+
+enum ActionAdmissionError {
+  Conflict,
+  Unavailable(String),
+  Interrupted,
+}
+
+impl ActionAdmissionError {
+  fn into_message(self) -> String {
+    match self {
+      Self::Conflict => "Runtime action ID conflicts".into(),
+      Self::Unavailable(message) => message,
+      Self::Interrupted => "Runtime action was interrupted; inspect status before retrying".into(),
+    }
+  }
 }
 
 struct ActiveAction<H: RuntimeHost> {
@@ -564,25 +605,40 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     fingerprint: [u8; 32],
     operation: impl std::future::Future<Output = Result<ActionReply, String>> + Send + 'static,
   ) -> Result<ActionReply, String> {
+    self
+      .action_with_pending(
+        id,
+        scope,
+        fingerprint,
+        Err("Runtime action is still pending; check status before retrying".into()),
+        operation,
+      )
+      .await
+      .map_err(ActionAdmissionError::into_message)?
+  }
+
+  async fn action_with_pending(
+    &self,
+    id: &str,
+    scope: &str,
+    fingerprint: [u8; 32],
+    pending: Result<ActionReply, String>,
+    operation: impl std::future::Future<Output = Result<ActionReply, String>> + Send + 'static,
+  ) -> Result<Result<ActionReply, String>, ActionAdmissionError> {
     {
       let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(result) = state
         .receipts
         .lookup(id, scope, &fingerprint)
-        .map_err(|_| "Runtime action ID conflicts")?
+        .map_err(|_| ActionAdmissionError::Conflict)?
       {
-        return result;
+        return Ok(result);
       }
-      self.ensure_open()?;
+      self.ensure_open().map_err(ActionAdmissionError::Unavailable)?;
       state
         .receipts
-        .admit(
-          id.to_owned(),
-          scope.to_owned(),
-          fingerprint,
-          Err("Runtime action is still pending; check status before retrying".into()),
-        )
-        .map_err(|_| "Runtime action receipt limit reached")?;
+        .admit(id.to_owned(), scope.to_owned(), fingerprint, pending)
+        .map_err(|_| ActionAdmissionError::Unavailable("Runtime action receipt limit reached".into()))?;
       state.active_actions += 1;
     }
     let manager = self.clone();
@@ -596,7 +652,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       let result = operation.await;
       {
         let mut state = manager.0.state.lock().unwrap_or_else(|error| error.into_inner());
-        if result.is_err() {
+        if result.is_err() || matches!(result, Ok(ActionReply::ZCodeMcpApply(SessionMcpApplyStatus::Unknown))) {
           state.receipts.retain_outcome(&id, result.clone());
         } else {
           state.receipts.complete(&id, result.clone());
@@ -606,7 +662,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       result
     })
     .await
-    .map_err(|_| "Runtime action was interrupted; inspect status before retrying".to_owned())?
+    .map_err(|_| ActionAdmissionError::Interrupted)
   }
   /// The caller must hold the profile gate when acquiring or sharing a lease.
   async fn acquire_profile_lease(&self, profile_id: &str) -> Result<Option<Arc<RuntimeLease>>, String> {

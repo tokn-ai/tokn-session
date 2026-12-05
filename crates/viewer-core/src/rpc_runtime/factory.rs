@@ -54,6 +54,24 @@ impl RuntimeHandle for InstalledHandle {
     self.handle.adapter()
   }
 
+  fn inspect_zcode_mcp_activation<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<u64, InteractionError>> {
+    self.handle.inspect_zcode_mcp_activation(target)
+  }
+
+  fn apply_zcode_mcp_configuration<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    expected_generation: u64,
+    servers: &'a [McpServer],
+  ) -> AdapterFuture<'a, Result<u64, InteractionError>> {
+    self
+      .handle
+      .apply_zcode_mcp_configuration(target, expected_generation, servers)
+  }
+
   fn verify_native_input_guard<'a>(
     &'a self,
     native_id: &'a str,
@@ -614,6 +632,38 @@ pub(super) fn redact_error(_error: &str, profile: &RpcResolvedProfile) -> String
 impl core_runtime::RuntimeHandle for Handle {
   fn adapter(&self) -> Arc<dyn InteractionAdapter> {
     Handle::adapter(self)
+  }
+
+  fn inspect_zcode_mcp_activation<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<u64, InteractionError>> {
+    Box::pin(async move {
+      let Self::ZCode { adapter, .. } = self else {
+        return Err(InteractionError::unsupported(
+          "This runtime cannot inspect a ZCode MCP activation",
+        ));
+      };
+      adapter.inspect_session_mcp_activation(target).await
+    })
+  }
+
+  fn apply_zcode_mcp_configuration<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    expected_generation: u64,
+    servers: &'a [McpServer],
+  ) -> AdapterFuture<'a, Result<u64, InteractionError>> {
+    Box::pin(async move {
+      let Self::ZCode { adapter, .. } = self else {
+        return Err(InteractionError::unsupported(
+          "This runtime cannot apply ZCode session MCP configuration",
+        ));
+      };
+      adapter
+        .apply_session_mcp_configuration(target, expected_generation, servers)
+        .await
+    })
   }
 
   fn verify_native_input_guard<'a>(

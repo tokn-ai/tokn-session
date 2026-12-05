@@ -11,6 +11,90 @@ fn test_model() -> ModelIdentity {
 }
 
 #[tokio::test]
+async fn zcode_mcp_apply_receipts_are_passive_exact_and_survive_a_lost_response() {
+  let (runtime, shared) = fixture();
+  let prepared = PreparedSessionMcpApply {
+    session_key: "session-a".into(),
+    runtime_id: "rpc:test".into(),
+    instance_id: "instance-a".into(),
+    request_id: uuid::Uuid::new_v4(),
+    expected_generation: 2,
+    expected_revision: 7,
+  };
+  assert_eq!(
+    runtime.zcode_mcp_apply_receipt(&prepared).unwrap(),
+    SessionMcpApplyStatus::Unknown
+  );
+  let (started, start) = oneshot::channel();
+  let (finish, release) = oneshot::channel();
+  let caller = {
+    let runtime = runtime.clone();
+    let prepared = prepared.clone();
+    tokio::spawn(async move {
+      runtime
+        .run_zcode_mcp_apply(&prepared, async move {
+          started.send(()).unwrap();
+          release.await.unwrap();
+          SessionMcpApplyStatus::Applied { generation: 3 }
+        })
+        .await
+    })
+  };
+  start.await.unwrap();
+  assert_eq!(
+    runtime.zcode_mcp_apply_receipt(&prepared).unwrap(),
+    SessionMcpApplyStatus::Pending
+  );
+  assert_eq!(
+    runtime
+      .run_zcode_mcp_apply(&prepared, async { panic!("exact retry must not resume again") })
+      .await
+      .unwrap(),
+    SessionMcpApplyStatus::Pending
+  );
+  for changed in [
+    PreparedSessionMcpApply {
+      expected_revision: 8,
+      ..prepared.clone()
+    },
+    PreparedSessionMcpApply {
+      expected_generation: 3,
+      ..prepared.clone()
+    },
+    PreparedSessionMcpApply {
+      instance_id: "instance-b".into(),
+      ..prepared.clone()
+    },
+    PreparedSessionMcpApply {
+      session_key: "session-b".into(),
+      ..prepared.clone()
+    },
+  ] {
+    assert_eq!(
+      runtime.zcode_mcp_apply_receipt(&changed).unwrap_err().kind,
+      ErrorKind::Conflict
+    );
+    assert_eq!(
+      runtime
+        .run_zcode_mcp_apply(&changed, async { panic!("conflicting apply must not dispatch") })
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Conflict
+    );
+  }
+  caller.abort();
+  assert!(caller.await.unwrap_err().is_cancelled());
+  finish.send(()).unwrap();
+  runtime.shutdown().await;
+  assert_eq!(
+    runtime.zcode_mcp_apply_receipt(&prepared).unwrap(),
+    SessionMcpApplyStatus::Applied { generation: 3 }
+  );
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn draft_catalog_closes_temporary_runtime_without_creating_resuming_or_sending() {
   let (runtime, shared) = fixture();
   let models = runtime

@@ -263,13 +263,37 @@ Once the daemon-managed session publishes its verified key,
 attachment. An empty list restores inheritance at that attachment. Use
 `session.compare_mcp_configuration(&servers)` to confirm the exact saved
 list after an interrupted update. The saved snapshot describes configuration.
-Tool availability follows ZCode's native connection and discovery schedule.
-Standalone ZCode CLI edits use the agent's native configuration when they
-launch their own connection.
+To apply a saved revision now, prepare the operation on an already bound,
+idle session and retain the returned handle before submitting it.
 
-Cold activation with a saved replacement uses ZCode's native resume response,
-which includes a legacy session snapshot. The daemon reports an activation
-error if that response exceeds its 16 MiB transport limit.
+```rust,no_run
+# use tokn_session_sdk::{Error, Session, SessionMcpApplyReceipt, Uuid};
+# async fn example(session: &Session) -> Result<SessionMcpApplyReceipt, Error> {
+let saved = session.mcp_configuration().await?;
+let prepared = session.prepare_mcp_configuration_apply(&saved, Uuid::new_v4()).await?;
+session.apply_mcp_configuration(&prepared).await
+# }
+```
+
+`Applied` confirms the next generation of the same native session in the
+same app-server process. Sibling sessions keep their existing configuration.
+The operation sends no model input. ZCode connects to the configured MCP
+servers and discovers tools on its native schedule. Active work, queued
+input, pending interactions, or a changed generation or saved revision can
+prevent the operation.
+
+After a client disconnect, use
+`session.mcp_configuration_apply_receipt(&prepared)` to read the exact
+retained result. An exact retry on the same daemon returns that result while
+the receipt is retained. If the daemon cannot confirm the native transition,
+the result is `Unknown`. An unconfirmed transition can require retiring the
+affected runtime and attaching again to load the saved settings.
+
+Applying a saved revision and cold activation with a saved replacement use
+ZCode's native resume response, which includes a legacy session snapshot.
+The daemon limits that response to 16 MiB. A larger response can disconnect
+the shared app-server. Standalone ZCode CLI edits that launch their own
+connection use the agent's native configuration.
 
 ### Codex MCP status
 

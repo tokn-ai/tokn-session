@@ -318,6 +318,7 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
       printf "Testing ZCode CLI %s\n" "$version"
       run_case sdk_hides_zcode_tools_for_one_queued_input zcode || result=1
       run_case mcp_isolation::sdk_restores_zcode_mcp_inheritance_on_cold_attach zcode || result=1
+      run_case mcp_isolation::live_apply::sdk_applies_saved_mcp_to_one_idle_zcode_session zcode || result=1
     fi
     exit "$result"
   ' sh "$opencode_test" "$grok_test" "$codex_test" "$zcode_test" 2>&1 | tee "$evidence_dir/acceptance.log"

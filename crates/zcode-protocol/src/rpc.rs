@@ -87,12 +87,13 @@ pub struct McpEnvEntry<'a> {
   pub value: &'a str,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionLifecycle {
   pub session_id: String,
   pub state: SessionLifecycleState,
   pub generation: u64,
+  pub revision: u64,
 }
 
 #[derive(Deserialize, Eq, PartialEq)]
@@ -105,6 +106,24 @@ pub enum SessionLifecycleState {
   Faulted,
   #[serde(other)]
   Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionLifecycleCompletion {
+  pub completed: bool,
+}
+
+/// The activity fields from the native read-only deletion preview. File and
+/// artifact details are intentionally omitted from this projection.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActivityPreview {
+  pub session_id: String,
+  pub session_ids: Vec<String>,
+  pub blocked_reason: Option<String>,
+  pub incomplete: bool,
+  pub completed: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -154,6 +173,14 @@ pub struct Projection {
   pub session_id: String,
   pub status: String,
   pub turn_count: u64,
+  pub target: Option<SessionGoal>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGoal {
+  pub session_id: String,
+  pub status: String,
 }
 
 impl Projection {

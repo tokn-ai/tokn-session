@@ -27,6 +27,7 @@ impl Fixture {
       printf '{"method":"startup/storageState","params":{"databaseKind":"session","phase":"ready","databaseId":"%s"}}\n' "$FIXTURE_DATABASE_ID"
       native_state=unloaded
       generation=0
+      revision=0
       if [ "$FIXTURE_SCENARIO" = already_resident ]; then
         native_state=ready
         generation=1
@@ -45,12 +46,30 @@ impl Fixture {
           *'"method":"session/lifecycle/getState"'*)
             callback_session=sess_fixture
             [ "$FIXTURE_SCENARIO" != wrong_lifecycle_id ] || callback_session=sess_other
-            printf '{"id":%s,"result":{"sessionId":"%s","state":"%s","generation":%s}}\n' "$id" "$callback_session" "$native_state" "$generation"
+            printf '{"id":%s,"result":{"sessionId":"%s","state":"%s","generation":%s,"revision":%s}}\n' "$id" "$callback_session" "$native_state" "$generation" "$revision"
             ;;
           *'"method":"session/lifecycle/ensureReady"'*)
             native_state=ready
             generation=1
             printf '{"id":%s,"result":{"completed":true}}\n' "$id"
+            ;;
+          *'"method":"v4/storage/sessionData/deletionPreview"'*)
+            case "$FIXTURE_SCENARIO" in
+              queued_work) blocker=',"blockedReason":"running"' ;;
+              foreign_work) blocker=',"blockedReason":"in-use"' ;;
+              *) blocker='' ;;
+            esac
+            printf '{"id":%s,"result":{"sessionId":"sess_fixture","sessionIds":["sess_fixture"],"incomplete":false,"completed":false%s}}\n' "$id" "$blocker"
+            ;;
+          *'"method":"session/lifecycle/stop"'*)
+            native_state=unloaded
+            revision=$((revision + 2))
+            printf '%s\n' '{"method":"session/event","params":{"sessionId":"sess_fixture","type":"session.closed"}}'
+            if [ "$FIXTURE_SCENARIO" = bad_stop_ack ]; then
+              printf '{"id":%s,"result":{"completed":true,"unexpected":true}}\n' "$id"
+            else
+              printf '{"id":%s,"result":{"completed":true}}\n' "$id"
+            fi
             ;;
           *'"method":"session/create"'*|*'"method":"session/resume"'*|*'"method":"session/read"'*)
             projection_session=sess_fixture
@@ -58,14 +77,20 @@ impl Fixture {
               *'"method":"session/resume"'*)
                 [ "$FIXTURE_SCENARIO" != wrong_resume_id ] || projection_session=sess_other
                 native_state=ready
-                generation=1
+                generation=$((generation + 1))
+                revision=$((revision + 2))
                 ;;
               *'"method":"session/create"'*)
                 native_state=ready
                 generation=1
+                revision=2
                 ;;
             esac
-            printf '{"id":%s,"result":{"protocol":{"name":"ZCode Protocol","version":1},"session":%s,"runtime":{"stateRevision":0},"settings":{"model":{"current":null,"available":[]}},"projection":{"sessionId":"%s","status":"idle","turnCount":1}}}\n' "$id" "$native_session" "$projection_session"
+            pending='[]'
+            [ "$FIXTURE_SCENARIO" != pending_request ] || pending='["request_pending"]'
+            goal='null'
+            [ "$FIXTURE_SCENARIO" != active_goal ] || goal='{"sessionId":"sess_fixture","status":"active"}'
+            printf '{"id":%s,"result":{"protocol":{"name":"ZCode Protocol","version":1},"session":%s,"runtime":{"stateRevision":0,"pendingRequestIds":%s},"settings":{"model":{"current":null,"available":[]}},"projection":{"sessionId":"%s","status":"idle","turnCount":1,"target":%s}}}\n' "$id" "$native_session" "$pending" "$projection_session" "$goal"
             ;;
           *'"method":"session/subscribe"'*)
             [ "$FIXTURE_SCENARIO" != restarted_after_bind ] || generation=2
@@ -297,4 +322,180 @@ async fn uncertain_resume_cannot_retry_or_fall_back_to_inherited_mcp() {
   );
   assert_eq!(fixture.frames(), frames);
   adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn applies_and_clears_mcp_on_the_exact_session_with_fresh_subscriptions() {
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.18.0", "").await;
+  let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
+  let mut events = adapter.subscribe();
+  assert_eq!(adapter.inspect_session_mcp_activation(&target).await.unwrap(), 1);
+  assert_eq!(
+    adapter
+      .apply_session_mcp_configuration(&target, 1, &servers())
+      .await
+      .unwrap(),
+    2
+  );
+  assert_eq!(adapter.inspect_session_mcp_activation(&target).await.unwrap(), 2);
+  assert_eq!(
+    adapter.apply_session_mcp_configuration(&target, 2, &[]).await.unwrap(),
+    3
+  );
+  assert_eq!(adapter.inspect_session_mcp_activation(&target).await.unwrap(), 3);
+  assert!(adapter.inner.mcp_activation(SESSION_ID).is_none());
+  let states = std::iter::from_fn(|| events.try_recv().ok())
+    .filter_map(|event| match event.kind {
+      RuntimeEventKind::State(state) => Some(state.status),
+      _ => None,
+    })
+    .collect::<Vec<_>>();
+  assert_eq!(states, [ExecutionState::Idle, ExecutionState::Idle]);
+
+  let frames = fixture.frames();
+  let applied = frames
+    .iter()
+    .filter(|frame| frame["method"] == "session/resume")
+    .collect::<Vec<_>>();
+  assert_eq!(applied.len(), 2);
+  assert_eq!(applied[0]["params"]["mcpServers"], expected_servers());
+  assert_eq!(applied[1]["params"]["mcpServers"], json!([]));
+  assert!(applied.iter().all(|frame| frame["params"]["sessionId"] == SESSION_ID));
+  let methods = fixture.methods();
+  assert_eq!(
+    methods
+      .iter()
+      .filter(|method| method.as_str() == "session/lifecycle/stop")
+      .count(),
+    2
+  );
+  assert_eq!(
+    methods
+      .iter()
+      .filter(|method| method.as_str() == "session/subscribe")
+      .count(),
+    3
+  );
+  assert!(
+    !methods
+      .iter()
+      .any(|method| matches!(method.as_str(), "v4/command" | "session/lifecycle/ensureReady"))
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn apply_rejects_stale_targets_inflight_input_and_native_activity_before_stop() {
+  for scenario in ["queued_work", "foreign_work", "pending_request", "active_goal"] {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter("0.18.0", scenario).await;
+    let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
+    let gate = adapter.inner.session_mutation_gate(SESSION_ID);
+    let _active_input = gate.try_read().unwrap();
+    let before = fixture.frames().len();
+    assert_eq!(
+      adapter
+        .apply_session_mcp_configuration(&target, 1, &servers())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Conflict
+    );
+    assert_eq!(fixture.frames().len(), before);
+    assert!(adapter.inner.session_mutation_gate("sess_sibling").try_write().is_ok());
+    drop(_active_input);
+    assert_eq!(
+      adapter
+        .apply_session_mcp_configuration(&target, 2, &servers())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Conflict
+    );
+    assert_eq!(
+      adapter
+        .apply_session_mcp_configuration(&target, 1, &servers())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Conflict
+    );
+    let wrong_runtime = SessionTarget {
+      instance_id: "previous-instance".into(),
+      ..target
+    };
+    assert_eq!(
+      adapter
+        .inspect_session_mcp_activation(&wrong_runtime)
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::StaleTarget
+    );
+    assert_eq!(
+      adapter
+        .apply_session_mcp_configuration(&wrong_runtime, 1, &servers())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::StaleTarget
+    );
+    assert!(
+      !fixture
+        .methods()
+        .iter()
+        .any(|method| matches!(method.as_str(), "session/lifecycle/stop" | "session/resume"))
+    );
+    assert!(adapter.inner.mcp_activation(SESSION_ID).is_none());
+    adapter.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn apply_uncertain_stop_or_resume_blocks_old_binding_and_inherited_fallback() {
+  for scenario in ["bad_stop_ack", "wrong_resume_id"] {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter("0.18.0", scenario).await;
+    let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
+    let error = adapter
+      .apply_session_mcp_configuration(&target, 1, &servers())
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Uncertain);
+    assert!(matches!(
+      adapter.inner.mcp_activation(SESSION_ID),
+      Some(Activation::Pending)
+    ));
+    let before = fixture.frames();
+    assert_eq!(
+      adapter.resume_session(SESSION_ID).await.unwrap_err().kind,
+      ErrorKind::Uncertain
+    );
+    assert_eq!(
+      adapter
+        .resume_session_with_mcp(SESSION_ID, &servers())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Uncertain
+    );
+    let error = adapter
+      .execute(InteractionRequest {
+        request_id: "prompt".into(),
+        target,
+        command: Command::Message {
+          input: MessageInput {
+            text: "Fixture".into(),
+            ..Default::default()
+          },
+          delivery: DeliveryMode::Queue,
+        },
+      })
+      .await
+      .unwrap_err();
+    assert!(matches!(error.kind, ErrorKind::StaleTarget | ErrorKind::Uncertain));
+    assert_eq!(fixture.frames(), before);
+    adapter.close().await.unwrap();
+  }
 }

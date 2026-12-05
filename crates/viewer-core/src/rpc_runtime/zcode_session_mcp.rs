@@ -105,6 +105,23 @@ pub(crate) fn status(storage: &Path, identity: &Identity) -> Result<(u64, usize)
   Ok(read(storage, identity)?.map_or((0, 0), |config| (config.revision, config.servers.len())))
 }
 
+/// Read settings only at the session's exact saved revision.
+pub(crate) fn at_revision(
+  storage: &Path,
+  identity: &Identity,
+  expected: u64,
+) -> Result<Vec<McpServer>, InteractionError> {
+  let config = read(storage, identity)?
+    .filter(|config| config.revision == expected)
+    .ok_or_else(|| {
+      InteractionError::new(
+        ErrorKind::Conflict,
+        "The saved ZCode MCP revision is unavailable or changed. Refresh its configuration before applying.",
+      )
+    })?;
+  Ok(config.servers)
+}
+
 pub(crate) fn compare(
   storage: &Path,
   identity: &Identity,
@@ -212,6 +229,10 @@ mod tests {
 
     assert_eq!(status(&storage, &identity()).unwrap(), (0, 0));
     assert_eq!(compare(&storage, &identity(), &[]).unwrap(), (0, false));
+    assert_eq!(
+      at_revision(&storage, &identity(), 0).unwrap_err().kind,
+      ErrorKind::Conflict
+    );
     assert!(!storage.exists());
     save_initial(&storage, identity(), vec![original.clone()]).unwrap();
     assert_eq!(status(&storage, &identity()).unwrap(), (0, 1));
@@ -226,12 +247,18 @@ mod tests {
     assert_eq!(set(&storage, identity(), 0, vec![changed.clone()]).unwrap(), (1, 1));
     assert_eq!(load(&storage, &identity()).unwrap(), [changed.clone()]);
     assert_eq!(
+      at_revision(&storage, &identity(), 0).unwrap_err().kind,
+      ErrorKind::Conflict
+    );
+    assert_eq!(at_revision(&storage, &identity(), 1).unwrap(), [changed.clone()]);
+    assert_eq!(
       set(&storage, identity(), 0, vec![changed]).unwrap_err().kind,
       ErrorKind::Conflict
     );
     assert!(save_initial(&storage, identity(), vec![original]).is_err());
     assert_eq!(set(&storage, identity(), 1, Vec::new()).unwrap(), (2, 0));
     assert!(load(&storage, &identity()).unwrap().is_empty());
+    assert!(at_revision(&storage, &identity(), 2).unwrap().is_empty());
     assert_eq!(compare(&storage, &identity(), &[]).unwrap(), (2, true));
   }
 

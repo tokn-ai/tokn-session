@@ -71,6 +71,10 @@ pub use session_extensions::{
 mod session_models;
 mod trajectory_state;
 mod windows;
+mod zcode_mcp_apply;
+pub use zcode_mcp_apply::{
+  PrepareSessionMcpApplyRequest, PreparedSessionMcpApply, SessionMcpApplyReceipt, SessionMcpApplyStatus,
+};
 
 use agent_activity::{ActivityTargets, agent_activity_card_summary};
 

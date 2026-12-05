@@ -362,6 +362,12 @@ CLI 0.18.0 session. A nonempty set replaces native file-backed servers at
 creation and cold activation. Revision-checked saved edits apply on the
 next cold attach. An empty saved set restores native inheritance. Explicit
 replacement resumes through the bounded native legacy snapshot.
+SDK protocol 26 can apply a saved revision to a bound idle ZCode session in
+its current app-server. Prepare observes the saved revision and native
+generation. Apply fences the exact instance, checks native activity, and
+confirms the next generation of the same session. Sibling sessions stay
+resident. Exact apply receipts are available on the same daemon for passive
+lookup after a client disconnect.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).
