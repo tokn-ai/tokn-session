@@ -8,13 +8,16 @@ watcher_processes() {
     const processes = fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).flatMap((pid) => {
       try {
         const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
-        if (args[0] !== "/fixture/out/tokn-swarm" || !args.includes("project") ||
-            !args.includes("/tmp/swarm-profile")) return [];
-        const match = kind === "task"
+        if (args[0] !== "/fixture/out/tokn-swarm") return [];
+        const workspace_observer = kind === "worker" && args.length === 7 && args[1] === "--swarm-job-observer" &&
+          args[2] === "/tmp/swarm-profile/.tokn-swarm-profile/credential.json" && args[3] === "7668" &&
+          ["/tmp/swarm-service", "/tmp/swarm-service/"].includes(args[4]) && /^[a-f0-9]{64}$/.test(args[5]) && args[6] === reference;
+        const cli_watcher = args.includes("project") && args.includes("/tmp/swarm-profile");
+        const match = workspace_observer || (cli_watcher && (kind === "task"
           ? args.at(-3) === "task" && args.at(-2) === reference && args.at(-1) === "--watch"
           : kind === "ci"
             ? args.at(-4) === "ci" && args.at(-3) === "observe" && args.at(-2) === reference
-            : args.at(-2) === "observe" && args.at(-1) === reference;
+            : args.at(-2) === "observe" && args.at(-1) === reference));
         if (!match) return [];
         const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
         const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
@@ -192,7 +195,7 @@ exercise_watcher_recovery() {
     .session_id == $worker and ([.session_key, .request_id] | all(type == "string" and length > 0))
   ' <<<"$original_receipt" >/dev/null
 
-  watcher_processes "$observer" ci kill >"$evidence_dir/recover-ci-dead.json"
+  watcher_processes "$observer" ci kill >"$evidence_dir/recover-ci-dead.json" || fail 'Could not stop the original CI watcher.'
   wait_for 'the original CI watcher exits' 80 0.25 watcher_count "$observer" ci 0
   as_observer ci status "$job" >"$evidence_dir/recover-ci-inactive.json"
   jq -e '.status == "inactive"' "$evidence_dir/recover-ci-inactive.json" >/dev/null
@@ -202,7 +205,7 @@ exercise_watcher_recovery() {
     disconnect_observer_timeline "$timeline" export-a "$cursor"
     stale_status_reader=as_reviewer
   fi
-  watcher_processes "$owner" worker kill >"$evidence_dir/recover-worker-dead.json"
+  watcher_processes "$owner" worker kill >"$evidence_dir/recover-worker-dead.json" || fail 'Could not stop the original job observer.'
   wait_for 'the original job observer exits' 80 0.25 watcher_count "$owner" worker 0
 
   docker exec "$owner" sh -eu -c '
