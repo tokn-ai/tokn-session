@@ -66,7 +66,15 @@ revision from the task view. Swarm records the original intent and native
 message fingerprints separately, so `coordinator send-status` and exact
 replay can recover the result after a board change. Ordinary private sends
 continue while the host is offline. The Grok and OpenCode fixture opt-in is
-`SWARM_FIXTURE_TASK_INTAKE=1`. Full managed snapshots, including
+`SWARM_FIXTURE_TASK_INTAKE=1`. The Viewer task view can send the selected task
+and a private outcome to the connected teammate's existing coordinator. It
+shows the provider, readiness, and board revision before sending. Reconnecting
+can check the original request while the workspace is open, even after task
+movement. The package can restore the coordinator's local tool broker. Starting
+the coordinator and opening its private transcript still use the CLI.
+`SWARM_FIXTURE_WORKSPACE_TASK_INTAKE=1` exercises the Viewer connection's native
+intake and recovery using separate profiles and real Grok and OpenCode processes.
+Full managed snapshots, including
 pending dialog input, are delivered on the native event stream. Project
 assignees can preview and confirm a new linked Git worktree at a chosen local
 base commit. Preparation returns a private receipt. `project

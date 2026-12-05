@@ -281,5 +281,8 @@ run_opencode_coordination() {
   if [[ ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ]]; then
     run_task_intake "$reviewer" "$reviewer_native"
   fi
+  if [[ $workspace_task_intake == 1 ]]; then
+    run_workspace_task_intake "$reviewer" "$reviewer_native"
+  fi
   printf '%s\n' 'Two private native OpenCode coordinators used scoped Swarm tools, exchanged a peer result, and replayed one human-granted worker after restart.'
 }

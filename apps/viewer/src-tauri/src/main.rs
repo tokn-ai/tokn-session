@@ -13,6 +13,13 @@ fn main() {
       }
       return;
     }
+    if let Some(result) = tokn_swarm::run_workspace_coordinator_if_requested() {
+      if let Err(error) = result {
+        eprintln!("Tokn Swarm coordinator broker could not run: {error}");
+        std::process::exit(1);
+      }
+      return;
+    }
     if std::env::args_os().skip(1).eq(["daemon"]) {
       if let Err(error) = tauri::async_runtime::block_on(tokn_session_daemon::serve_from_desktop()) {
         eprintln!("Tokn daemon could not run: {error}");

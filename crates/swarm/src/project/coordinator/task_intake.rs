@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -11,8 +11,39 @@ use super::MAX_MESSAGE_CHARS;
 const REFERENCE_HEADING: &str = "Selected shared task context (reference material)\n";
 const OUTCOME_HEADING: &str = "\n\nPrivate coordinator outcome\n";
 
+#[derive(Debug)]
+pub(in crate::project) enum TaskIntakeError {
+  CoordinatorUnavailable,
+  CoordinatorChanged,
+  TaskChanged,
+  OutcomeTooLong,
+  ProfileChanged,
+  RequestUnavailable,
+  IntentChanged,
+  Unconfirmed,
+}
+
+impl fmt::Display for TaskIntakeError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(match self {
+      Self::CoordinatorUnavailable => "Could not verify the existing coordinator. Check coordinator status",
+      Self::CoordinatorChanged => "The private coordinator no longer matches this request",
+      Self::TaskChanged => "Project board changed since task selection. Read the current task and its board revision",
+      Self::OutcomeTooLong => "The selected task and private outcome exceed the coordinator's message limit",
+      Self::ProfileChanged => "The original Swarm profile or its certificate changed",
+      Self::RequestUnavailable => "No private task intake matches this request, coordinator, selection, and outcome",
+      Self::IntentChanged => "This follow-up request already has a different task selection or outcome",
+      Self::Unconfirmed => {
+        "Could not confirm the private task intake. Check the original request with coordinator send-status"
+      }
+    })
+  }
+}
+
+impl std::error::Error for TaskIntakeError {}
+
 #[derive(Serialize)]
-pub(super) struct TaskSelection<'a> {
+pub(in crate::project) struct TaskSelection<'a> {
   task_id: &'a str,
   board_revision: u64,
 }
@@ -27,8 +58,8 @@ struct SharedTaskContext<'a> {
 }
 
 impl<'a> TaskSelection<'a> {
-  pub(super) fn new(task_id: &'a str, board_revision: u64) -> Result<Self> {
-    validate_slug(task_id).context("Invalid selected task ID")?;
+  pub(in crate::project) fn new(task_id: &'a str, board_revision: u64) -> Result<Self> {
+    validate_slug(task_id).context(TaskIntakeError::TaskChanged)?;
     Ok(Self {
       task_id,
       board_revision,
@@ -50,13 +81,13 @@ impl<'a> TaskSelection<'a> {
     );
     ensure!(
       snapshot.board_revision == self.board_revision,
-      "Project board changed since task selection. Read the current task and its board revision"
+      TaskIntakeError::TaskChanged
     );
     let task = snapshot
       .tasks
       .iter()
       .find(|candidate| candidate.id == self.task_id)
-      .context("The project has no task with the selected ID")?;
+      .context(TaskIntakeError::TaskChanged)?;
     // Only copy the named task's display fields. Serialize the prompt as data
     // so task text cannot change either section's structure.
     let reference = serde_json::to_string(&SharedTaskContext {
@@ -82,7 +113,7 @@ impl<'a> TaskSelection<'a> {
     prompt.push_str(outcome);
     ensure!(
       prompt.chars().count() <= MAX_MESSAGE_CHARS,
-      "The selected task and private outcome exceed the coordinator's {MAX_MESSAGE_CHARS}-character message limit"
+      TaskIntakeError::OutcomeTooLong
     );
     Ok(prompt)
   }

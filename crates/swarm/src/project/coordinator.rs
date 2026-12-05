@@ -10,8 +10,11 @@ use tokio::time::Instant;
 use tokn_session_storage::{acquire_private_lock, read_private_json, update_private_json};
 use uuid::Uuid;
 
-use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, ReceiptMismatch, SessionStatus};
-use crate::project::cli::StopRequest;
+use crate::managed::{
+  ActionStatus, ControlResult, CreationPhase, FirstInputState, Managed, Receipt, ReceiptMismatch, SessionStatus,
+};
+use crate::project::Credential;
+use crate::project::cli::{self, StopRequest};
 use crate::project::follow_up::{Access, FollowUps, Target};
 use crate::project::stop::{StopTarget, Stops};
 use crate::project::worker_grants::{self, GrantArgs};
@@ -22,8 +25,12 @@ mod peer_route;
 mod task_intake;
 mod tool_broker;
 mod tool_calls;
+mod workspace_broker;
 pub(super) use peer_import::{ImportResolution, import};
+pub(super) use task_intake::{TaskIntakeError, TaskSelection};
 pub(super) use tool_broker::{BrokerContext, serve as serve_tools};
+pub use workspace_broker::run_workspace_coordinator_if_requested;
+pub(super) use workspace_broker::{WorkspaceBroker, load_original_profile};
 
 const VERSION: u32 = 1;
 // Match the daemon's message limit and allow the longest UTF-8 encoding.
@@ -242,36 +249,14 @@ pub(super) async fn run(
     CoordinatorCommand::Send { task, at, request_id } => {
       let message = read_message(io::stdin().lock())?;
       let coordinator = load(&path)?.request_id;
-      // Keep the conversation lock across native submission, but leave readback passive.
-      let mut operation = None;
       let path = path.as_path();
-      let follow_ups = FollowUps::new(context.state_root, context.credential);
       let result = if let Some(task) = &task {
-        let selection = task_intake::TaskSelection::new(task, at.context("Use the selected task's board revision")?)?;
-        let operation_slot = &mut operation;
-        let selected = &selection;
-        let outcome = message.as_str();
-        follow_ups
-          .send_task(
-            coordinator,
-            request_id,
-            selected,
-            outcome,
-            move || async move {
-              let (daemon, receipt) = prepare_follow_up(path, coordinator, context, operation_slot)
-                .await
-                .map_err(|_| anyhow::anyhow!("Could not verify the existing coordinator. Check coordinator status"))?;
-              let prompt = selected
-                .read_prompt(context.client, context.credential, outcome)
-                .await?;
-              Ok((prompt, daemon, receipt))
-            },
-            || follow_up_session(path, coordinator),
-          )
-          .await?
+        let selection = TaskSelection::new(task, at.context("Use the selected task's board revision")?)?;
+        send_task(path, coordinator, request_id, &selection, &message, context).await?
       } else {
+        let mut operation = None;
         let operation_slot = &mut operation;
-        follow_ups
+        FollowUps::new(context.state_root, context.credential)
           .send(
             Target::Coordinator { coordinator },
             request_id,
@@ -400,6 +385,77 @@ pub(super) async fn run(
   }
 }
 
+pub(super) fn conversation_path(state_root: &Path, credential: &Credential) -> Result<PathBuf> {
+  let directory = state_root
+    .join("coordinators")
+    .join(credential.project_id.to_string())
+    .join(credential.member_id.to_string());
+  ensure!(
+    cli::private_path(&directory)? == directory,
+    "The original Swarm coordinator directory moved"
+  );
+  Ok(directory.join("conversation.json"))
+}
+
+pub(super) async fn send_task(
+  path: &Path,
+  coordinator: Uuid,
+  request_id: Option<Uuid>,
+  selection: &TaskSelection<'_>,
+  outcome: &str,
+  context: &BrokerContext<'_>,
+) -> Result<ControlResult> {
+  // Keep the conversation lock across native submission, but leave receipt readback passive.
+  let mut operation = None;
+  let operation_slot = &mut operation;
+  FollowUps::new(context.state_root, context.credential)
+    .send_task(
+      coordinator,
+      request_id,
+      selection,
+      outcome,
+      move || async move {
+        if let Some(workspace) = &context.workspace {
+          load_original_profile(workspace.profile, workspace.pin).map_err(|_| TaskIntakeError::ProfileChanged)?;
+          // Confirm current access and selection before recovering a detached tool broker.
+          selection
+            .read_prompt(context.client, context.credential, outcome)
+            .await?;
+        }
+        let (daemon, receipt) = prepare_follow_up(path, coordinator, context, operation_slot)
+          .await
+          .map_err(|error| {
+            if error.is::<TaskIntakeError>() {
+              error
+            } else {
+              TaskIntakeError::CoordinatorUnavailable.into()
+            }
+          })?;
+        if let Some(workspace) = &context.workspace {
+          load_original_profile(workspace.profile, workspace.pin).map_err(|_| TaskIntakeError::ProfileChanged)?;
+        }
+        let prompt = selection
+          .read_prompt(context.client, context.credential, outcome)
+          .await?;
+        Ok((prompt, daemon, receipt))
+      },
+      || follow_up_session(path, coordinator),
+    )
+    .await
+}
+
+pub(super) async fn task_status(
+  path: &Path,
+  state_root: &Path,
+  credential: &Credential,
+  coordinator: Uuid,
+  request_id: Uuid,
+) -> Result<Option<ControlResult>> {
+  FollowUps::new(state_root, credential)
+    .task_status(coordinator, request_id, || follow_up_session(path, coordinator))
+    .await
+}
+
 pub(super) async fn restore_tools(path: &Path, context: &BrokerContext<'_>) -> Result<()> {
   tool_broker::ensure(path, &load(path)?, context).await?;
   Ok(())
@@ -461,10 +517,14 @@ impl Binding {
 }
 
 fn load(path: &Path) -> Result<Binding> {
-  let binding: Binding = read_private_json(path, MAX_STATE_BYTES)
-    .map_err(anyhow::Error::msg)?
-    .context("Start a private coordinator conversation first")?;
-  binding.validate().map_err(anyhow::Error::msg)?;
+  read_binding(path)?.context("Start a private coordinator conversation first")
+}
+
+fn read_binding(path: &Path) -> Result<Option<Binding>> {
+  let binding: Option<Binding> = read_private_json(path, MAX_STATE_BYTES).map_err(anyhow::Error::msg)?;
+  if let Some(binding) = &binding {
+    binding.validate().map_err(anyhow::Error::msg)?;
+  }
   Ok(binding)
 }
 
@@ -490,11 +550,8 @@ async fn coordinator_stop(action: StopRequest, path: &Path, context: &BrokerCont
 }
 
 fn coordinator_binding(path: &Path, coordinator: Uuid) -> Result<Binding> {
-  let binding = load(path)?;
-  ensure!(
-    binding.request_id == coordinator,
-    "The private coordinator no longer matches this request"
-  );
+  let binding = read_binding(path)?.context(TaskIntakeError::CoordinatorUnavailable)?;
+  ensure!(binding.request_id == coordinator, TaskIntakeError::CoordinatorChanged);
   Ok(binding)
 }
 
@@ -511,7 +568,8 @@ async fn prepare_follow_up(
   context: &BrokerContext<'_>,
   operation: &mut Option<Operation>,
 ) -> Result<(Managed, Receipt)> {
-  *operation = Some(Operation::acquire(path)?);
+  let owned_path = path.to_path_buf();
+  *operation = Some(tokio::task::spawn_blocking(move || Operation::acquire(&owned_path)).await??);
   let binding = coordinator_binding(path, coordinator)?;
   tool_broker::ensure(path, &binding, context).await?;
   let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
@@ -524,7 +582,7 @@ async fn ready_for_follow_up(managed: &Managed, binding: &Binding) -> Result<Rec
   let deadline = Instant::now() + FIRST_INPUT_WAIT;
   loop {
     let receipt = existing_receipt(managed, binding).await?;
-    if receipt.creation_input_state == Some(FirstInputState::Accepted) && receipt.session_key.is_some() {
+    if can_receive_follow_up(&receipt) {
       return Ok(receipt);
     }
     let now = Instant::now();
@@ -539,6 +597,62 @@ async fn ready_for_follow_up(managed: &Managed, binding: &Binding) -> Result<Rec
     );
     tokio::time::sleep_until((now + Duration::from_millis(200)).min(deadline)).await;
   }
+}
+
+fn can_receive_follow_up(receipt: &Receipt) -> bool {
+  receipt.creation_input_state == Some(FirstInputState::Accepted)
+    && receipt.session_key.is_some()
+    && matches!(receipt.status, SessionStatus::Running | SessionStatus::Idle)
+}
+
+/// An owner's local coordinator summary, available through an explicit private read.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkspaceCoordinator {
+  pub coordinator_id: Uuid,
+  pub provider: String,
+  pub status: WorkspaceCoordinatorStatus,
+  pub tools_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceCoordinatorStatus {
+  Pending,
+  Ready,
+  Unavailable,
+}
+
+pub(super) async fn inspect(path: &Path) -> Result<Option<WorkspaceCoordinator>> {
+  let Some(binding) = read_binding(path)? else {
+    return Ok(None);
+  };
+  let receipt = match Managed::existing().await? {
+    Some(managed) => managed.status(binding.request_id).await?,
+    None => None,
+  };
+  let status = if let Some(receipt) = receipt {
+    binding.verify_receipt(&receipt).map_err(anyhow::Error::msg)?;
+    if can_receive_follow_up(&receipt) {
+      WorkspaceCoordinatorStatus::Ready
+    } else if matches!(
+      receipt.status,
+      SessionStatus::Starting | SessionStatus::Running | SessionStatus::Idle
+    ) && receipt.creation_input_state != Some(FirstInputState::Rejected)
+    {
+      WorkspaceCoordinatorStatus::Pending
+    } else {
+      WorkspaceCoordinatorStatus::Unavailable
+    }
+  } else {
+    WorkspaceCoordinatorStatus::Unavailable
+  };
+  let tools_enabled = binding.tools && !tool_broker::revoked(path, &binding)?;
+  Ok(Some(WorkspaceCoordinator {
+    coordinator_id: binding.request_id,
+    provider: binding.source,
+    status,
+    tools_enabled,
+  }))
 }
 
 fn remember_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
@@ -569,6 +683,11 @@ fn read_message(input: impl Read) -> Result<String> {
     "The coordinator message is too long"
   );
   let message = String::from_utf8(bytes).context("The coordinator message must be UTF-8")?;
+  validate_message(&message)?;
+  Ok(message)
+}
+
+pub(super) fn validate_message(message: &str) -> Result<()> {
   ensure!(
     !message.trim().is_empty(),
     "Read a nonempty coordinator message from stdin"
@@ -581,7 +700,7 @@ fn read_message(input: impl Read) -> Result<String> {
     message.chars().all(valid_message_character),
     "The coordinator message contains unsupported control characters"
   );
-  Ok(message)
+  Ok(())
 }
 
 fn valid_message_character(ch: char) -> bool {

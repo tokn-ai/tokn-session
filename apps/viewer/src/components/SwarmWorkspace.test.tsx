@@ -14,6 +14,7 @@ vi.mock("../lib/tauri", () => ({
   inspectSwarmReview: vi.fn(),
   inspectSwarmWorktree: vi.fn(),
   openSwarmWorkspace: vi.fn(),
+  readSwarmPrivateCoordinator: vi.fn().mockResolvedValue(null),
   readSwarmReviewHistory: vi.fn(),
   sendSwarmReviewFeedback: vi.fn(),
   watchSwarmWorkspace: vi.fn(),

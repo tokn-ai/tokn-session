@@ -14,6 +14,7 @@ use tokn_swarm::workspace::{
 };
 use uuid::Uuid;
 
+pub(crate) mod coordinator;
 pub(crate) mod dispatch;
 
 type CommandResult<T> = Result<T, &'static str>;
@@ -38,6 +39,7 @@ struct Connected {
   review_reads: ReviewReads,
   feedback: tokio::sync::Mutex<()>,
   dispatch: tokio::sync::Mutex<()>,
+  coordinator: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -247,6 +249,7 @@ impl SwarmConnections {
       review_reads: ReviewReads::default(),
       feedback: tokio::sync::Mutex::new(()),
       dispatch: tokio::sync::Mutex::new(()),
+      coordinator: tokio::sync::Mutex::new(()),
     }));
     Ok(())
   }
@@ -557,6 +560,12 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::DispatchRequestUnavailable => "dispatch_request_unavailable",
     WorkspaceError::DispatchUnconfirmed => "dispatch_unconfirmed",
     WorkspaceError::DispatchObserverUnavailable => "dispatch_observer_unavailable",
+    WorkspaceError::CoordinatorUnavailable => "coordinator_unavailable",
+    WorkspaceError::CoordinatorChanged => "coordinator_changed",
+    WorkspaceError::CoordinatorTaskChanged => "coordinator_task_changed",
+    WorkspaceError::InvalidCoordinatorOutcome => "invalid_coordinator_outcome",
+    WorkspaceError::CoordinatorRequestUnavailable => "coordinator_request_unavailable",
+    WorkspaceError::CoordinatorUnconfirmed => "coordinator_unconfirmed",
   }
 }
 
@@ -759,6 +768,9 @@ mod tests {
         dispatch::swarm_preview_dispatch,
         dispatch::swarm_confirm_dispatch,
         dispatch::swarm_dispatch_status,
+        coordinator::swarm_private_coordinator,
+        coordinator::swarm_send_coordinator_task,
+        coordinator::swarm_coordinator_task_status,
         swarm_inspect_worktree,
         swarm_review_history,
         swarm_inspect_review,
@@ -839,6 +851,43 @@ mod tests {
         "connection_id": unknown, "task": "prepare-export", "request_id": job,
         "target_fingerprint": "browser cannot supply native proof"
       }),
+    );
+    assert!(rejected.is_err());
+    assert_ne!(rejected, Err(json!("closed")));
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_private_coordinator",
+        json!({ "connection_id": unknown })
+      ),
+      Err(json!("closed"))
+    );
+    let task_request = json!({
+      "coordinator_id": job, "task": "prepare-export", "board_revision": 2,
+      "request_id": Uuid::new_v4(), "outcome": "Review the export flow"
+    });
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_send_coordinator_task",
+        json!({ "connection_id": unknown, "task_request": task_request })
+      ),
+      Err(json!("closed"))
+    );
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_coordinator_task_status",
+        json!({ "connection_id": unknown, "coordinator_id": job, "request_id": job })
+      ),
+      Err(json!("closed"))
+    );
+    let mut forged = task_request;
+    forged["native_session_id"] = json!("arbitrary session");
+    let rejected = invoke(
+      &window,
+      "swarm_send_coordinator_task",
+      json!({ "connection_id": unknown, "task_request": forged }),
     );
     assert!(rejected.is_err());
     assert_ne!(rejected, Err(json!("closed")));

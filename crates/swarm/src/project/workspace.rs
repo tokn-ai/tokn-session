@@ -16,15 +16,18 @@ use super::transport::{Client, ProjectHttpError, retryable_project_read};
 use super::worktree_job::{self, PrivateWorktreeStatus};
 use super::{Credential, JobStatus, ProjectSnapshot, SharedTarget, WorktreeStatus};
 
+mod coordinator;
 mod dispatch;
 mod feedback;
 mod review;
 #[cfg(test)]
 mod tests;
 
+pub use super::coordinator::{WorkspaceCoordinator, WorkspaceCoordinatorStatus};
 pub use super::review_job::{
   FeedbackReceipt as WorkspaceFeedbackReceipt, FeedbackReceiptDelivery as WorkspaceFeedbackDelivery,
 };
+pub use coordinator::{WorkspaceCoordinatorDelivery, WorkspaceCoordinatorTaskReceipt, WorkspaceCoordinatorTaskRequest};
 pub use dispatch::{
   WorkspaceDispatchCheckout, WorkspaceDispatchPreview, WorkspaceDispatchProject, WorkspaceDispatchProvider,
   WorkspaceDispatchSelection, WorkspaceDispatchStatus, WorkspaceDispatchWorker,
@@ -39,6 +42,7 @@ pub struct WorkspaceConnection {
   client: Client,
   credential: Credential,
   observer: WorkspaceObserver,
+  coordinator_profile: coordinator::CoordinatorProfile,
   dispatch_preview: Mutex<Option<dispatch::PendingDispatch>>,
 }
 
@@ -59,7 +63,13 @@ impl WorkspaceConnection {
     .map_err(|_| WorkspaceError::InvalidProfile)?;
     let connection = Self {
       client: Client::new(port, &profile.certificate_der).map_err(|_| WorkspaceError::InvalidProfile)?,
-      observer: WorkspaceObserver::new(profile_path, port, &profile.credential, &profile.certificate_der),
+      observer: WorkspaceObserver::new(
+        profile_path.clone(),
+        port,
+        &profile.credential,
+        &profile.certificate_der,
+      ),
+      coordinator_profile: coordinator::CoordinatorProfile::new(profile_path, port, &profile),
       credential: profile.credential,
       dispatch_preview: Mutex::new(None),
     };
@@ -174,6 +184,12 @@ pub enum WorkspaceError {
   DispatchRequestUnavailable,
   DispatchUnconfirmed,
   DispatchObserverUnavailable,
+  CoordinatorUnavailable,
+  CoordinatorChanged,
+  CoordinatorTaskChanged,
+  InvalidCoordinatorOutcome,
+  CoordinatorRequestUnavailable,
+  CoordinatorUnconfirmed,
 }
 
 impl WorkspaceError {
@@ -212,6 +228,22 @@ impl fmt::Display for WorkspaceError {
       }
       Self::DispatchUnconfirmed => "The launch outcome is unconfirmed. Check the original request before retrying.",
       Self::DispatchObserverUnavailable => "Could not start the detached observer. Check the original launch request.",
+      Self::CoordinatorUnavailable => {
+        "The private coordinator is unavailable on this client. Check the local coordinator."
+      }
+      Self::CoordinatorChanged => "The selected private coordinator changed. Refresh its status before sending.",
+      Self::CoordinatorTaskChanged => {
+        "The selected task or board revision changed. Select the current task before sending."
+      }
+      Self::InvalidCoordinatorOutcome => {
+        "Enter a private outcome that fits with the selected task and uses supported characters."
+      }
+      Self::CoordinatorRequestUnavailable => {
+        "This intake request is unavailable for the original task and coordinator."
+      }
+      Self::CoordinatorUnconfirmed => {
+        "Delivery is unconfirmed. Check the original request before sending another outcome."
+      }
     })
   }
 }
