@@ -4,11 +4,13 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 // This relay runs inside a disposable client container and forwards only to its local daemon.
 const [gate, lane, first_id, accepted_id] = process.argv.slice(2);
 const uuid_v4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-assert(lane === "answer" || lane === "intake" || lane === "recovery" || lane === "stop");
+assert(lane === "answer" || lane === "intake" || lane === "recovery" || lane === "stop" || lane === "dispatch");
 assert(gate.startsWith(`/tmp/swarm-${lane}-`));
 assert.match(gate.slice(`/tmp/swarm-${lane}-`.length), uuid_v4);
 assert.match(first_id, uuid_v4);
-if (lane === "recovery") {
+if (lane === "dispatch") {
+  assert.match(accepted_id, /^\/tmp\/swarm-service\/project-workers\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/dispatch-recovery\/1\.json$/);
+} else if (lane === "recovery") {
   assert.equal(accepted_id, undefined);
 } else {
   assert.match(accepted_id, uuid_v4);
@@ -26,7 +28,7 @@ function action(name: string, request_id: string) {
   return { name, request_id, requests: 0, forwarded: 0, status: "waiting" };
 }
 
-const actions = new Map(lane === "recovery"
+const actions = new Map(lane === "dispatch" ? [] : lane === "recovery"
   ? [[first_id, action("recovery", first_id)]]
   : [[first_id, action("missing", first_id)], [accepted_id, action("accepted", accepted_id)]]);
 const daemon = `http://127.0.0.1:${registration.port}`;
@@ -35,8 +37,12 @@ const response_paths = {
   intake: "/api/v1/submit_session_input",
   recovery: "/api/v1/submit_session_input",
   stop: "/api/v1/cancel_session_turn",
+  dispatch: "/api/v1/create_project_session",
 };
 const response_path = response_paths[lane];
+const dispatchLookup = "/api/v1/get_managed_session";
+const dispatch = { request_id: first_id, native_request_id: null as string | null, status: "waiting",
+  requests: 0, forwarded: 0, lookups: 0 };
 
 function replace(path: string, content: string) {
   const temporary = `${path}.${first_id}.tmp`;
@@ -72,9 +78,30 @@ const relay = Bun.serve({
     if (search || !/^\/(?:daemon\/ready\/[A-Za-z0-9_-]+|api\/v1\/[a-z_]+)$/.test(pathname) ||
         !["GET", "POST"].includes(request.method)) return new Response(null, { status: 404 });
     const body = request.method === "POST" ? await request.arrayBuffer() : undefined;
-    const action = pathname === response_path && body
-      ? actions.get(JSON.parse(Buffer.from(body).toString()).request?.request_id)
-      : undefined;
+    const input = body && (pathname === response_path || (lane === "dispatch" && pathname === dispatchLookup))
+      ? JSON.parse(Buffer.from(body).toString()).request : undefined;
+    const action = actions.get(input?.request_id);
+    let dispatch_create = false;
+    if (lane === "dispatch" && input && existsSync(accepted_id) &&
+        request.headers.get("authorization") === `Bearer ${registration.token}`) {
+      const record = JSON.parse(readFileSync(accepted_id, "utf8"));
+      if (record.task_id === "dispatch-recovery" && record.managed?.request_id === first_id &&
+          record.managed.provider === "grok" && input.request_id === record.managed.daemon_request_id) {
+        assert.match(input.request_id, uuid_v4);
+        dispatch.native_request_id = input.request_id;
+        if (pathname === dispatchLookup) {
+          dispatch.lookups++;
+        } else {
+          assert(input.provider === "grok" && typeof input.prompt === "string" &&
+            input.prompt.includes(`DOCKER_DISPATCH_RECOVERY ${first_id}`) && input.coordinator_tools === undefined,
+            "Unexpected fixture native creation request");
+          dispatch.requests++;
+          dispatch_create = true;
+        }
+        replace(`${gate}/dispatch.json`, JSON.stringify(dispatch));
+        if (dispatch_create && dispatch.requests !== 1) return new Response(null, { status: 409 });
+      }
+    }
     if (action) {
       action.requests++;
       if (action.requests > 1) {
@@ -102,6 +129,14 @@ const relay = Bun.serve({
     headers.delete("connection");
     headers.delete("transfer-encoding");
     const upstream = await fetch(daemon + pathname, { method: request.method, headers, body, redirect: "error" });
+    if (dispatch_create) {
+      const acknowledgement = upstream.ok ? (await upstream.json()).Ok : undefined;
+      dispatch.forwarded++;
+      dispatch.status = acknowledgement?.request_id === dispatch.native_request_id && acknowledgement?.provider === "grok" &&
+        acknowledgement.project_id === input.project_id ? "accepted" : "unexpected";
+      replace(`${gate}/dispatch.json`, JSON.stringify(dispatch));
+      return hold(request);
+    }
     if (action?.name === "recovery") {
       const acknowledgement = upstream.ok ? await upstream.clone().json() : undefined;
       action.status = acknowledgement?.request_id === action.request_id && acknowledgement?.status === "not_sent"
@@ -128,6 +163,7 @@ try {
   assert(readFileSync(endpoint, "utf8") === original, "Fixture daemon registration changed before installing the relay");
   replace(endpoint, redirected);
   installed = true;
+  if (lane === "dispatch") replace(`${gate}/dispatch.json`, JSON.stringify(dispatch));
   writeFileSync(`${gate}/ready`, "", { mode: 0o600, flag: "wx" });
   const deadline = Date.now() + (lane === "recovery" ? 180_000 : 120_000);
   while (!existsSync(`${gate}/stop`) && Date.now() < deadline) await Bun.sleep(100);

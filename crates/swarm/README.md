@@ -637,6 +637,22 @@ Pass a fresh UUID when deliberately starting a new job. Profiles authorize
 access to the shared board. A job's local binding belongs to its launching
 runner, and the public job contains typed observations only.
 
+After an interrupted dispatch, inspect the request from the preview on the
+original profile and runner before deciding whether to retry:
+
+```sh
+tokn-swarm project --profile "$profile" dispatch-status examples --request-id "$request_id" --json
+```
+
+The command shows the saved checkout and whether the project confirms the
+admission. If the host is unreachable, the result contains only the original
+local dispatch and reports that the project is unavailable. With confirmed
+admission, the daemon receipt can show whether native creation is still in
+progress or has an identified session. An unavailable receipt means the
+command could not confirm the native outcome. Retry the same dispatch to
+recover its original request. Launching a worker for the first time requires
+the current task assignment.
+
 Run `project worktree JOB_ID` on the launching client to inspect the saved
 target, the current Git checkout, and whether the checkout is active, changed,
 dirty, missing, ready, or safe to clean up. Cleanup eligibility requires a

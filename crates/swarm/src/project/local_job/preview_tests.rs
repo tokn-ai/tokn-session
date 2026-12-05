@@ -238,3 +238,145 @@ fn checkout_confirmation_rejects_changed_cleanliness_or_repository() -> Result<(
   );
   Ok(())
 }
+
+#[tokio::test]
+async fn unpinned_dispatch_after_handoff_requires_an_existing_receipt() -> Result<()> {
+  use std::net::Ipv4Addr;
+  use tokio::net::TcpListener;
+
+  use crate::board::Task;
+  use crate::project::transport::{TlsListener, router};
+  use crate::project::{Change, Store};
+
+  let directory = tempfile::tempdir()?;
+  let root = directory.path().canonicalize()?;
+  let store = Store::new(root.join("project.json"));
+  let owner = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+  let invitation = Credential::generate(owner.project_id, Uuid::new_v4());
+  let recipient = Credential::generate(invitation.project_id, invitation.member_id);
+  let task = Task::new("fixture", "owner", "Run the isolated task.")?;
+  let brief = "Isolated dispatch fixture.";
+  store.init(&owner, "owner", brief.into(), vec![task.clone()])?;
+  store
+    .command(
+      Some(&owner),
+      Command::Invite {
+        name: "recipient".into(),
+        invitation: Credential::from_bearer(&invitation.bearer()).unwrap(),
+      },
+    )
+    .unwrap();
+  store
+    .command(
+      None,
+      Command::Join {
+        invitation,
+        credential: recipient,
+      },
+    )
+    .unwrap();
+
+  let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+  let port = socket.local_addr()?.port();
+  let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+  let client = Client::new(port, identity.cert.der())?;
+  let listener = TlsListener::new(socket, identity.cert.der().to_vec(), identity.key_pair.serialize_der())?;
+  let app = router(store.clone(), port);
+  let server = tokio::spawn(async move { axum::serve(listener, app).await });
+  let never_launch = root.join("unused-tokn-session");
+  let local = LocalJobs::new(&client, &owner, &never_launch, &root.join("workers"))?;
+
+  // Reproduce a launch interrupted after admission without starting a daemon.
+  let target = WorktreeTarget {
+    worktree: root.join("checkout"),
+    git_common_dir: root.join("checkout/.git"),
+    dirty: true,
+    ..target()
+  };
+  std::fs::create_dir(&target.worktree)?;
+  let job = Uuid::new_v4();
+  let initial_run = dispatch::prepare(
+    &local.runs.lock(&task.id)?,
+    &Submission {
+      task: &task.id,
+      request_id: job,
+      provider: "grok",
+      target: target.clone(),
+      prompt: &crate::compose_prompt(brief, &task, None)?,
+    },
+  )?;
+  let daemon_request = initial_run
+    .managed
+    .context("fixture needs an exact dispatch binding")?
+    .daemon_request_id;
+  store
+    .command(
+      Some(&owner),
+      Command::AdmitJob {
+        id: job,
+        runner_id: local.runs.runner_id()?,
+        task: task.id.clone(),
+        expected_revision: store.read()?.board_revision(),
+        provider: "grok".into(),
+        target: shared_target(&target, None),
+        preparation_revision: None,
+      },
+    )
+    .unwrap();
+  store
+    .command(
+      Some(&owner),
+      Command::Update {
+        expected_revision: store.read()?.board_revision(),
+        change: Change::Handoff {
+          task: task.id.clone(),
+          to: "recipient".into(),
+          note: "Continue on the recipient's runner.".into(),
+        },
+      },
+    )
+    .unwrap();
+
+  let retry = || DispatchArgs {
+    cwd: target.worktree.clone(),
+    request_id: Some(job),
+    preview: false,
+    ..args()
+  };
+  let rejected = local
+    .dispatch_with_grant(
+      retry(),
+      None,
+      None,
+      true,
+      async |run| {
+        assert_eq!(run.managed.as_ref().unwrap().daemon_request_id, daemon_request);
+        Ok(false)
+      },
+      |_| panic!("an unfinished dispatch must not start observing after handoff"),
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(rejected.to_string(), "Task fixture is assigned to recipient");
+
+  let recovered = local
+    .dispatch_with_grant(
+      retry(),
+      None,
+      None,
+      true,
+      async |run| {
+        assert_eq!(run.managed.as_ref().unwrap().daemon_request_id, daemon_request);
+        Ok(true)
+      },
+      |id| {
+        assert_eq!(id, job);
+        Ok(())
+      },
+    )
+    .await?;
+  assert_eq!(recovered.id, job);
+  assert_eq!(recovered.target, shared_target(&target, None));
+  server.abort();
+  Ok(())
+}
