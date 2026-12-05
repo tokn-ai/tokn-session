@@ -1203,9 +1203,11 @@ run_swarm_review() (
       merge_read_statuses='[200]'
       ;;
   esac
+  local merged_ci=unknown
   if [[ $workspace_review_actions == 1 ]]; then
     # The passive Viewer check leaves shared progress alone. Sample the merged PR in the normal project review flow.
     as_reviewer review "$job" --expect-head "$revised" >"$evidence_dir/workspace-squash-shared-refresh.json"
+    merged_ci=passing
   else
     as_reviewer "${selected_merge[@]}" >"$evidence_dir/merge.json"
   fi
@@ -1223,9 +1225,9 @@ run_swarm_review() (
     verify_merge_requests "$evidence_dir/merge-verification-audit.json" "$base" "$merged" "$merge_read_statuses" "$merge_puts"
   fi
   as_reviewer job "$job" >"$evidence_dir/merge-verified-shared.json"
-  jq -e --arg head "$revised" --arg merge "$merged" '
+  jq -e --arg head "$revised" --arg merge "$merged" --arg ci "$merged_ci" '
     .review.evidence | .merged and (.open | not) and
-      .base_sha == $merge and .head_sha == $head and .merge_commit == $merge and .ci == "unknown"
+      .base_sha == $merge and .head_sha == $head and .merge_commit == $merge and .ci == $ci
   ' "$evidence_dir/merge-verified-shared.json" >/dev/null
   if [[ $merge_case == readback_failure ]]; then
     printf '%s\n' 'After Git data recovered, the same merge command verified the original squash without sending another request.'
