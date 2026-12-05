@@ -56,6 +56,15 @@ pub(super) struct Profile {
   pub(super) certificate_der: Vec<u8>,
 }
 
+impl Profile {
+  pub(super) fn coordinator_pin(&self) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new_derive_key("tokn swarm workspace coordinator profile v1");
+    hasher.update(self.credential.digest().as_bytes());
+    hasher.update(&self.certificate_der);
+    hasher.finalize()
+  }
+}
+
 #[derive(Serialize)]
 struct SharedJobDetail<'a> {
   #[serde(flatten)]
@@ -1059,11 +1068,7 @@ impl ProjectArgs {
         } else {
           std::path::absolute(tokn_session)?
         };
-        let directory = state_root
-          .join("coordinators")
-          .join(credential.project_id.to_string())
-          .join(credential.member_id.to_string());
-        let path = private_path(&directory)?.join("conversation.json");
+        let path = coordinator::conversation_path(&state_root, &credential)?;
         if let CoordinatorCommand::ServeTools { request_id } = command {
           return coordinator::serve_tools(
             path,
@@ -1074,6 +1079,7 @@ impl ProjectArgs {
             state_root,
             tokn_session,
             self.port,
+            None,
           )
           .await;
         }
@@ -1095,6 +1101,7 @@ impl ProjectArgs {
           state_root: &state_root,
           tokn_session: &tokn_session,
           project_port: self.port,
+          workspace: None,
         };
         if let CoordinatorCommand::Import { id, at } = command {
           coordinator::restore_tools(&path, &context).await?;

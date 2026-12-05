@@ -135,6 +135,37 @@ export interface SwarmDispatchStatus {
 export type SwarmDispatchError = SwarmWorkspaceError | "not_local_runner" | "invalid_state_dir" | "dispatch_changed" | "dispatch_unassigned"
   | "dispatch_target_unavailable" | "dispatch_request_unavailable" | "dispatch_unconfirmed" | "dispatch_observer_unavailable";
 
+export interface SwarmPrivateCoordinator {
+  coordinator_id: string;
+  provider: string;
+  status: "pending" | "ready" | "unavailable";
+  tools_enabled: boolean;
+}
+
+export interface SwarmCoordinatorTaskIntent {
+  coordinator_id: string;
+  task: string;
+  board_revision: number;
+  request_id: string;
+  outcome: string;
+}
+
+export interface SwarmCoordinatorTaskStatusRequest {
+  connection_id: string;
+  coordinator_id: string;
+  request_id: string;
+}
+
+export interface SwarmCoordinatorTaskReceipt {
+  coordinator_id: string;
+  request_id: string;
+  status: "accepted" | "not_sent" | "pending" | "unknown";
+}
+
+export type SwarmCoordinatorError = SwarmWorkspaceError | "coordinator_unavailable" | "coordinator_changed"
+  | "coordinator_task_changed" | "invalid_coordinator_outcome" | "coordinator_request_unavailable"
+  | "coordinator_unconfirmed" | "invalid_state_dir";
+
 export interface SwarmWorkspaceJob {
   id: string;
   task: string;

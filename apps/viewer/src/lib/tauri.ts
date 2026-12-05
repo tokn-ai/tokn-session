@@ -48,6 +48,7 @@ import type {
   CancelSwarmReviewReadRequest, InspectSwarmReviewRequest, SwarmReviewDocument, SwarmReviewHistory, SwarmReviewHistoryRequest,
   SwarmReviewFeedbackReceipt, SwarmReviewFeedbackStatusRequest, SwarmSendReviewFeedbackRequest,
   SwarmDispatchPreview, SwarmDispatchPreviewRequest, SwarmDispatchRequest, SwarmDispatchStatus,
+  SwarmCoordinatorTaskIntent, SwarmCoordinatorTaskReceipt, SwarmCoordinatorTaskStatusRequest, SwarmPrivateCoordinator,
 } from "./types";
 
 export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<OpenedSwarmWorkspace> {
@@ -68,6 +69,18 @@ export function confirmSwarmDispatch(request: SwarmDispatchRequest): Promise<Swa
 
 export function getSwarmDispatchStatus(request: SwarmDispatchRequest): Promise<SwarmDispatchStatus> {
   return invokeHost("swarm_dispatch_status", { request });
+}
+
+export function readSwarmPrivateCoordinator(connection_id: string): Promise<SwarmPrivateCoordinator | null> {
+  return invokeHost("swarm_private_coordinator", { request: { connection_id } });
+}
+
+export function sendSwarmCoordinatorTask(connection_id: string, task_request: SwarmCoordinatorTaskIntent): Promise<SwarmCoordinatorTaskReceipt> {
+  return invokeHost("swarm_send_coordinator_task", { request: { connection_id, task_request } });
+}
+
+export function getSwarmCoordinatorTaskStatus(request: SwarmCoordinatorTaskStatusRequest): Promise<SwarmCoordinatorTaskReceipt | null> {
+  return invokeHost("swarm_coordinator_task_status", { request });
 }
 
 export function inspectSwarmWorktree(request: InspectSwarmWorktreeRequest): Promise<SwarmLocalWorktree> {

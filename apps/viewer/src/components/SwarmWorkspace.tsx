@@ -9,6 +9,7 @@ import {
 import { PanelIcon } from "./Icons";
 import { SwarmReviewFeedbackProvider } from "./SwarmReviewFeedback";
 import { SwarmReviewPanel } from "./SwarmReviewPanel";
+import { SwarmCoordinatorProvider, SwarmTaskCoordinator } from "./SwarmTaskCoordinator";
 import { SwarmDispatchProvider, SwarmTaskDispatch } from "./SwarmTaskDispatch";
 import { SwarmWorktreeInspection, swarmErrorCode } from "./SwarmWorktreeInspection";
 import "./SwarmWorkspace.css";
@@ -337,6 +338,10 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
       <p>Assigned to {task.assignee} · {task.completed ? "Completed" : "Open"}</p>
     </div>
     <p className="swarm-workspace__text">{task.prompt}</p>
+    <SwarmTaskCoordinator key={`${inspection?.connection_id ?? "offline"}-${inspection?.epoch ?? 0}`}
+      project_id={snapshot.project_id} member_id={snapshot.member_id} member_name={names.get(snapshot.member_id) ?? "You"}
+      task={task.id} board_revision={snapshot.board_revision} connection_id={inspection?.connection_id}
+      on_connection_lost={inspection?.on_connection_lost} />
     <SwarmTaskDispatch key={`${inspection?.connection_id ?? "offline"}-${inspection?.epoch ?? 0}`}
       project_id={snapshot.project_id} member_id={snapshot.member_id} task={task.id} assignee={task.assignee}
       connection_id={inspection?.connection_id} board_revision={snapshot.board_revision}
@@ -457,7 +462,8 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
       if (inspection_epoch.current === view.inspection_epoch) leave(problem);
     },
   } : undefined;
-  return <SwarmReviewFeedbackProvider><SwarmDispatchProvider><main className="conversation swarm-workspace" aria-labelledby={heading_id}>
+  return <SwarmReviewFeedbackProvider><SwarmDispatchProvider><SwarmCoordinatorProvider>
+    <main className="conversation swarm-workspace" aria-labelledby={heading_id}>
     <header className="swarm-workspace__bar" data-tauri-drag-region>
       {on_sidebar_open && <button type="button" aria-label="Open sessions" className="mobile-sidebar-button icon-button" onClick={on_sidebar_open}><PanelIcon /></button>}
       <h1 id={heading_id} ref={heading} tabIndex={-1}>Swarm</h1>
@@ -508,5 +514,5 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
         </form>
       </div>}
     </div>
-  </main></SwarmDispatchProvider></SwarmReviewFeedbackProvider>;
+  </main></SwarmCoordinatorProvider></SwarmDispatchProvider></SwarmReviewFeedbackProvider>;
 }

@@ -155,7 +155,7 @@ pub(super) async fn dispatch(
   path: &Path,
   local: &LocalJobs<'_>,
   task: &str,
-  start_observer: impl FnOnce(Uuid) -> Result<()>,
+  start_observer: impl AsyncFnOnce(Uuid) -> Result<()>,
 ) -> Result<SharedJob> {
   let _task = task_lock(path, task)?;
   let state = load(path)?.context("This coordinator has no authorized workers")?;

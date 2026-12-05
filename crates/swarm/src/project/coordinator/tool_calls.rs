@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::tool_broker::Broker;
+use crate::project::local_job::report_observer_start;
 use crate::project::peer_exchange::{PeerOutcome, PeerRequestInput, PeerRequestKind, PeerResponseInput, PeerState};
 use crate::project::{Change, Command, Reply, cli, peer_cli, publisher, worker_grants};
 
@@ -258,13 +259,21 @@ pub(super) async fn run(broker: &Broker, name: &str, args: Value) -> Result<Valu
         &broker.conversation.with_file_name("worker-grants.json"),
         &local,
         &task,
-        |id| {
-          publisher::spawn(
-            &broker.profile,
-            broker.project_port,
-            &broker.state_root,
-            &broker.tokn_session,
+        async |id| {
+          if let Some(observer) = &broker.observer {
+            return observer
+              .start(&std::env::current_exe()?, &broker.state_root, &local.runs, id)
+              .await;
+          }
+          report_observer_start(
             id,
+            publisher::spawn(
+              &broker.profile,
+              broker.project_port,
+              &broker.state_root,
+              &broker.tokn_session,
+              id,
+            ),
           )
         },
       )

@@ -412,7 +412,7 @@ impl<'a> LocalJobs<'a> {
   pub(super) async fn dispatch_granted(
     &self,
     grant: DispatchGrant<'_>,
-    start_observer: impl FnOnce(Uuid) -> Result<()>,
+    start_observer: impl AsyncFnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
     let args = DispatchArgs {
       task: grant.task.to_owned(),
@@ -428,9 +428,7 @@ impl<'a> LocalJobs<'a> {
       prepared: None,
     };
     self
-      .dispatch_with_grant(args, Some(grant), None, true, has_dispatch_receipt, async |id| {
-        report_observer_start(id, start_observer(id))
-      })
+      .dispatch_with_grant(args, Some(grant), None, true, has_dispatch_receipt, start_observer)
       .await
   }
 
@@ -881,7 +879,7 @@ async fn has_dispatch_receipt(run: &Run) -> Result<bool> {
   Ok(dispatch::current_receipt(&daemon, binding).await?.is_some())
 }
 
-fn report_observer_start(id: Uuid, result: Result<()>) -> Result<()> {
+pub(super) fn report_observer_start(id: Uuid, result: Result<()>) -> Result<()> {
   if let Err(error) = result {
     writeln!(
       io::stderr().lock(),

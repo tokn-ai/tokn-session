@@ -1,0 +1,25 @@
+.swarm-task-coordinator, .swarm-task-coordinator form, .swarm-task-coordinator label, .swarm-task-coordinator__receipt {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.swarm-task-coordinator {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.swarm-task-coordinator p { margin: 0; overflow-wrap: anywhere; }
+.swarm-task-coordinator button { justify-self: start; }
+.swarm-task-coordinator textarea {
+  min-width: 0;
+  resize: vertical;
+  padding: 8px 10px;
+  color: inherit;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  font: inherit;
+}

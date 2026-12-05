@@ -40,6 +40,7 @@ mod worktree_job;
 use artifacts::{Artifact, ArtifactCatalog, ArtifactInput, ArtifactSummary, DecisionInput};
 use blockers::Blocker;
 pub(crate) use cli::ProjectArgs;
+pub use coordinator::run_workspace_coordinator_if_requested;
 use integration_close::{IntegrationCompletion, IntegrationPin};
 use jobs::StoredJob;
 pub(super) use jobs::{JobAdmission, JobObservation, JobStatus, SharedJob, SharedTarget, WorktreeStatus};

@@ -15,7 +15,8 @@ use uuid::Uuid;
 use crate::managed::{ActionStatus, ControlResult, Delivery, Managed, Receipt, follow_up_fingerprint};
 use crate::{print_json, print_line};
 
-use super::Credential;
+use super::coordinator::TaskIntakeError;
+use super::{Credential, cli};
 
 const PLAIN_VERSION: u32 = 1;
 const TASK_INTAKE_VERSION: u32 = 2;
@@ -136,6 +137,14 @@ impl FollowUps {
     }
   }
 
+  pub(super) fn verify_scope(&self) -> Result<()> {
+    ensure!(
+      cli::private_path(&self.directory)? == self.directory,
+      "The original Swarm follow-up directory moved"
+    );
+    Ok(())
+  }
+
   pub(super) async fn send<F>(
     &self,
     target: Target,
@@ -180,26 +189,21 @@ impl FollowUps {
     R: Future<Output = Result<(Managed, Receipt)>>,
   {
     let request_id = request_id.unwrap_or_else(Uuid::new_v4);
-    ensure!(!request_id.is_nil(), "A follow-up request ID cannot be nil");
+    ensure!(!request_id.is_nil(), TaskIntakeError::RequestUnavailable);
     let target = Target::Coordinator { coordinator };
     let task_intake = task_intake_fingerprint(request_id, selector, outcome)?;
-    let _operation = Operation(
-      acquire_private_lock(&self.lock_path(request_id))
-        .map_err(|_| anyhow!("Could not lock the private task intake"))?,
-    );
-    if let Some(record) = self
-      .read(request_id)
-      .map_err(|_| anyhow!("Could not read the private task intake request"))?
-    {
-      record.verify_target(target)?;
-      ensure!(
-        record.task_intake == Some(task_intake),
-        "This follow-up request already has a different task selection or outcome"
-      );
+    let lock_path = self.lock_path(request_id);
+    let _operation = tokio::task::spawn_blocking(move || acquire_private_lock(&lock_path).map(Operation))
+      .await
+      .map_err(|_| TaskIntakeError::Unconfirmed)?
+      .map_err(|_| TaskIntakeError::Unconfirmed)?;
+    if let Some(record) = self.read(request_id).map_err(|_| TaskIntakeError::RequestUnavailable)? {
+      ensure!(record.target == target, TaskIntakeError::RequestUnavailable);
+      ensure!(record.task_intake == Some(task_intake), TaskIntakeError::IntentChanged);
       return self
         .recover(record, recover)
         .await
-        .map_err(|_| anyhow!("Could not retain the task intake receipt. Check coordinator send-status {request_id}"));
+        .map_err(|_| TaskIntakeError::Unconfirmed.into());
     }
 
     let (text, daemon, receipt) = prepare().await?;
@@ -209,7 +213,7 @@ impl FollowUps {
     self
       .submit(&record, &daemon, &receipt, &text, None)
       .await
-      .map_err(|_| anyhow!("Could not confirm task intake {request_id}. Check coordinator send-status {request_id}"))
+      .map_err(|_| TaskIntakeError::Unconfirmed.into())
   }
 
   async fn submit(
@@ -259,25 +263,10 @@ impl FollowUps {
       };
     };
 
-    ensure!(!request_id.is_nil(), "A follow-up request ID cannot be nil");
-    let find = || {
-      let record = self
-        .read(request_id)?
-        .context("No private follow-up matches this request and target")?;
-      record.verify_target(target)?;
-      Ok::<_, anyhow::Error>(record)
-    };
-    let record = find()?;
-    let result = if record.settled() {
-      record.result()
-    } else if let Some(lock) = try_acquire_private_lock(&self.lock_path(request_id)).map_err(anyhow::Error::msg)? {
-      let _operation = Operation(lock);
-      self.recover(find()?, access).await?
-    } else {
-      // The submitting client still owns the record. A status read can show
-      // the last saved result without waiting for that client to finish.
-      record.result()
-    };
+    let result = self
+      .lookup(target, request_id, false, access)
+      .await?
+      .context("No private follow-up matches this request and target")?;
     if json {
       print_json(&result)
     } else {
@@ -286,6 +275,61 @@ impl FollowUps {
         result.request_id, result.status, result.message
       ))
     }
+  }
+
+  pub(super) async fn task_status<F>(
+    &self,
+    coordinator: Uuid,
+    request_id: Uuid,
+    access: impl FnOnce() -> F,
+  ) -> Result<Option<ControlResult>>
+  where
+    F: Future<Output = Result<(Managed, Receipt)>>,
+  {
+    self
+      .lookup(Target::Coordinator { coordinator }, request_id, true, access)
+      .await
+  }
+
+  async fn lookup<F>(
+    &self,
+    target: Target,
+    request_id: Uuid,
+    task_only: bool,
+    access: impl FnOnce() -> F,
+  ) -> Result<Option<ControlResult>>
+  where
+    F: Future<Output = Result<(Managed, Receipt)>>,
+  {
+    ensure!(!request_id.is_nil(), "A follow-up request ID cannot be nil");
+    let find = || {
+      let Some(record) = self.read(request_id)? else {
+        return Ok(None);
+      };
+      if task_only {
+        return Ok((record.target == target && record.task_intake.is_some()).then_some(record));
+      }
+      record.verify_target(target)?;
+      Ok::<_, anyhow::Error>(Some(record))
+    };
+    let record = find()?;
+    if record.as_ref().is_some_and(Record::settled) || (!task_only && record.is_none()) {
+      return Ok(record.as_ref().map(Record::result));
+    }
+    let lock_path = self.lock_path(request_id);
+    if record.is_none() && !lock_path.try_exists()? {
+      return Ok(None);
+    }
+    if let Some(lock) = try_acquire_private_lock(&lock_path).map_err(anyhow::Error::msg)? {
+      let _operation = Operation(lock);
+      return match find()? {
+        Some(record) => self.recover(record, access).await.map(Some),
+        None => Ok(None),
+      };
+    }
+    // Without a ledger record yet, a concurrent submission may still be in preparation.
+    ensure!(record.is_some(), TaskIntakeError::Unconfirmed);
+    Ok(record.as_ref().map(Record::result))
   }
 
   async fn recover<F>(&self, record: Record, access: impl FnOnce() -> F) -> Result<ControlResult>
@@ -626,6 +670,75 @@ mod tests {
     assert_ne!(original, session_identity(&receipt)?);
     receipt.session_key = None;
     assert!(session_identity(&receipt).is_err());
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn task_intake_status_distinguishes_an_active_submission_from_no_private_record() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let credential = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    let other = Credential::generate(credential.project_id, Uuid::new_v4());
+    let ledger = FollowUps::new(root.path(), &credential);
+    let other_ledger = FollowUps::new(root.path(), &other);
+    let coordinator = Uuid::new_v4();
+    let target = Target::Coordinator { coordinator };
+    let mut intake = record(target, ActionStatus::Pending);
+    intake.version = TASK_INTAKE_VERSION;
+    intake.task_intake = Some([1; 32]);
+    let request_id = intake.request_id;
+    let never_connect =
+      || -> std::future::Ready<Result<(Managed, Receipt)>> { panic!("This receipt read must not contact the daemon") };
+
+    let submitter = Operation(acquire_private_lock(&ledger.lock_path(request_id)).map_err(anyhow::Error::msg)?);
+    let error = ledger
+      .task_status(coordinator, request_id, never_connect)
+      .await
+      .err()
+      .unwrap();
+    assert!(matches!(
+      error.downcast_ref::<TaskIntakeError>(),
+      Some(TaskIntakeError::Unconfirmed)
+    ));
+    ledger.save(None, &intake)?;
+    assert_eq!(
+      ledger
+        .task_status(coordinator, request_id, never_connect)
+        .await?
+        .unwrap()
+        .status,
+      ActionStatus::Pending
+    );
+    drop(submitter);
+    ledger.record_status(&intake, ActionStatus::Accepted)?;
+    assert_eq!(
+      ledger
+        .task_status(coordinator, request_id, never_connect)
+        .await?
+        .unwrap()
+        .status,
+      ActionStatus::Accepted
+    );
+    assert!(
+      ledger
+        .task_status(Uuid::new_v4(), request_id, never_connect)
+        .await?
+        .is_none()
+    );
+    assert!(
+      other_ledger
+        .task_status(coordinator, request_id, never_connect)
+        .await?
+        .is_none()
+    );
+
+    let plain = record(target, ActionStatus::Accepted);
+    ledger.save(None, &plain)?;
+    assert!(
+      ledger
+        .task_status(coordinator, plain.request_id, never_connect)
+        .await?
+        .is_none()
+    );
     Ok(())
   }
 }

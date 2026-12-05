@@ -37,6 +37,9 @@ Set SWARM_FIXTURE_INTERACTIVE_ANSWERS=1 to exercise private terminal answers
 from shared attention with native Grok and OpenCode workers.
 Set SWARM_FIXTURE_TASK_INTAKE=1 to verify private selected-task input and
 receipt recovery with native Grok or OpenCode coordinators.
+Set SWARM_FIXTURE_WORKSPACE_TASK_INTAKE=1 with Grok or OpenCode --artifacts
+to exercise desktop task intake and shared handoff. Include the Linux
+swarm-workspace-task-intake example executable in DIRECTORY.
 Set SWARM_FIXTURE_OPENCODE_SEND_RECOVERY=1 to interrupt a disposable OpenCode
 runtime before native admission and verify exact worker and coordinator recovery.
 Set SWARM_FIXTURE_OPENCODE_PEER_ROUTE=1 to recover a routed OpenCode peer
@@ -167,6 +170,12 @@ case ${SWARM_FIXTURE_TASK_INTAKE:-0} in
   1) [[ $provider == grok || $provider == opencode ]] || fail 'Task intake requires Grok or OpenCode.' ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_TASK_INTAKE.' ;;
 esac
+workspace_task_intake=${SWARM_FIXTURE_WORKSPACE_TASK_INTAKE:-0}
+case $workspace_task_intake in
+  0) ;;
+  1) [[ $provider == grok || $provider == opencode ]] || fail 'Workspace task intake requires Grok or OpenCode.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_WORKSPACE_TASK_INTAKE.' ;;
+esac
 case ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} in
   0) ;;
   1) [[ $provider == opencode ]] || fail 'OpenCode send recovery requires the OpenCode scenario.' ;;
@@ -240,6 +249,7 @@ case "${1:-}" in
     [[ $# == 1 ]] || fail '--build takes no arguments.'
     [[ $workspace_review == 0 ]] || fail 'Workspace review requires --artifacts with the prebuilt example executable.'
     [[ $workspace_dispatch == 0 ]] || fail 'Workspace dispatch requires --artifacts with the prebuilt example executable.'
+    [[ $workspace_task_intake == 0 ]] || fail 'Workspace task intake requires --artifacts with the prebuilt example executable.'
     : "${SWARM_BUN_BIN:?Set SWARM_BUN_BIN to a Linux Bun executable.}"
     ;;
   *) usage >&2; exit 2 ;;
@@ -386,6 +396,9 @@ if [[ $1 == --artifacts ]]; then
   if [[ $workspace_dispatch == 1 ]]; then
     install_binary "$artifact_dir/swarm-workspace-dispatch" swarm-workspace-dispatch
   fi
+  if [[ $workspace_task_intake == 1 ]]; then
+    install_binary "$artifact_dir/swarm-workspace-task-intake" swarm-workspace-task-intake
+  fi
 else
   install_binary "$SWARM_BUN_BIN" bun
 fi
@@ -430,7 +443,7 @@ case $provider in
 esac
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
   ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
-  $dispatch_recovery == 1 || $opencode_peer_route == 1 || $workspace_dispatch == 1 ]]; then
+  $dispatch_recovery == 1 || $opencode_peer_route == 1 || $workspace_dispatch == 1 || $workspace_task_intake == 1 ]]; then
   install_fixtures 644 daemon-reply-relay.ts
 fi
 if [[ $dispatch_recovery == 1 || $workspace_review == 1 ]]; then install_fixtures 644 project-dispatch-relay.ts; fi
@@ -465,6 +478,10 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   printf 'answer_receipts=%s\n' "${SWARM_FIXTURE_ANSWER_RECEIPTS:-0}"
   printf 'interactive_answers=%s\n' "${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0}"
   printf 'task_intake=%s\n' "${SWARM_FIXTURE_TASK_INTAKE:-0}"
+  printf 'workspace_task_intake=%s\n' "$workspace_task_intake"
+  if [[ $workspace_task_intake == 1 ]]; then
+    docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-task-intake'
+  fi
   printf 'opencode_send_recovery=%s\n' "${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0}"
   printf 'opencode_peer_route=%s\n' "$opencode_peer_route"
   printf 'manual_feedback_recovery=%s\n' "$manual_feedback_recovery"
@@ -649,7 +666,7 @@ model_counts() {
 
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
   ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
-  $dispatch_recovery == 1 || $opencode_peer_route == 1 || $workspace_dispatch == 1 ]]; then
+  $dispatch_recovery == 1 || $opencode_peer_route == 1 || $workspace_dispatch == 1 || $workspace_task_intake == 1 ]]; then
   source "$scenario_dir/daemon-reply-relay.sh"
 fi
 if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
@@ -661,8 +678,11 @@ fi
 if [[ ${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0} == 1 ]]; then
   source "$scenario_dir/interactive-answers.sh"
 fi
-if [[ ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ]]; then
+if [[ ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 || $workspace_task_intake == 1 ]]; then
   source "$scenario_dir/task-intake.sh"
+fi
+if [[ $workspace_task_intake == 1 ]]; then
+  source "$scenario_dir/workspace-task-intake.sh"
 fi
 if [[ $provider == grok ]]; then
   docker exec -d "$owner" sh -c 'exec /fixture/out/bun /fixture/out/native-peer-model.ts > /tmp/model.log 2>&1'
@@ -675,6 +695,9 @@ if [[ $provider == grok ]]; then
   fi
   if [[ ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ]]; then
     run_task_intake "$reviewer" "$reviewer_native"
+  fi
+  if [[ $workspace_task_intake == 1 ]]; then
+    run_workspace_task_intake "$reviewer" "$reviewer_native"
   fi
   source "$scenario_dir/recipient-handoff.sh"
   run_recipient_handoff

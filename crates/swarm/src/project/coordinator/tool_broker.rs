@@ -16,9 +16,10 @@ use tokio::time::{Instant, sleep};
 use tokn_session_storage::{read_private_json, try_acquire_private_lock, update_private_json};
 use uuid::Uuid;
 
-use super::{Binding, load, tool_calls};
+use super::{Binding, WorkspaceBroker, load, tool_calls};
 use crate::managed::Managed;
 use crate::project::local_job::LocalJobs;
+use crate::project::publisher::WorkspaceObserver;
 use crate::project::transport::{Client, ProjectHttpError, TlsListener};
 use crate::project::{Credential, cli};
 
@@ -35,6 +36,7 @@ pub(in crate::project) struct BrokerContext<'a> {
   pub(in crate::project) state_root: &'a Path,
   pub(in crate::project) tokn_session: &'a Path,
   pub(in crate::project) project_port: u16,
+  pub(in crate::project) workspace: Option<WorkspaceBroker<'a>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,6 +94,7 @@ pub(super) struct Broker {
   pub(super) project_port: u16,
   pub(super) conversation: PathBuf,
   pub(super) request_id: Uuid,
+  pub(super) observer: Option<WorkspaceObserver>,
   endpoint: EndpointRecord,
 }
 
@@ -219,15 +222,21 @@ async fn ready(client: &reqwest::Client, record: &EndpointRecord) -> Option<u16>
 }
 
 fn spawn(context: &BrokerContext<'_>, request_id: Uuid) -> Result<()> {
-  let mut command = Process::new(std::env::current_exe()?);
+  let mut command = if let Some(workspace) = &context.workspace {
+    workspace.command(context, request_id)
+  } else {
+    let mut command = Process::new(std::env::current_exe()?);
+    command
+      .arg("--state-dir")
+      .arg(context.state_root)
+      .arg("--tokn-session")
+      .arg(context.tokn_session)
+      .args(["project", "--port", &context.project_port.to_string(), "--profile"])
+      .arg(context.profile)
+      .args(["coordinator", "serve-tools", &request_id.to_string()]);
+    command
+  };
   command
-    .arg("--state-dir")
-    .arg(context.state_root)
-    .arg("--tokn-session")
-    .arg(context.tokn_session)
-    .args(["project", "--port", &context.project_port.to_string(), "--profile"])
-    .arg(context.profile)
-    .args(["coordinator", "serve-tools", &request_id.to_string()])
     .current_dir(context.state_root)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
@@ -251,6 +260,7 @@ pub(in crate::project) async fn serve(
   state_root: PathBuf,
   tokn_session: PathBuf,
   project_port: u16,
+  observer: Option<WorkspaceObserver>,
 ) -> Result<()> {
   let binding = load(&conversation)?;
   ensure!(
@@ -290,6 +300,7 @@ pub(in crate::project) async fn serve(
     project_port,
     conversation,
     request_id,
+    observer,
     endpoint,
   });
   let service = Router::new()
@@ -438,6 +449,7 @@ mod tests {
       project_port: 7668,
       conversation,
       request_id,
+      observer: None,
       endpoint,
     };
     let mut headers = HeaderMap::new();
