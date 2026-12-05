@@ -256,6 +256,14 @@ on the launching runner or `project coordinator watch` on the coordinator
 client. The worker watch pauses while it cannot verify project access. The
 private coordinator watch also works while the project host is offline.
 Human requests, follow-ups, and Stop reuse the daemon's verified sessions.
+Worker and coordinator Stop reserve a private request ID before submission.
+`stop-status --request-id ID` or replay with the same ID can read back the
+native daemon's exact cancellation acknowledgement and retain it across a
+restart. Recovery binds the original project profile and exact worker runner
+or private coordinator. A saved ID can only recover evidence, so it cannot
+interrupt a later turn. An uncertain creation Stop remains unknown if its
+original response was lost. `SWARM_FIXTURE_STOP_RECEIPTS=1` exercises interrupted
+Grok worker and coordinator requests and same-ID recovery during a later turn.
 During native creation, a startup event can advance the live cache while a
 state or pending-request query is in flight. Swarm's first input waits for
 bounded recovery of those reads on the exact created session. The original

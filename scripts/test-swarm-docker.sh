@@ -29,6 +29,8 @@ Set SWARM_FIXTURE_OBSERVER_OUTAGE=1 to stop a Grok job observer and verify
 that a teammate's task watch shows the stale report and its recovery.
 Set SWARM_FIXTURE_FOLLOW_UP_RECEIPTS=1 to exercise recovery of private
 follow-ups after a lost result and verify that a replay sends no second input.
+Set SWARM_FIXTURE_STOP_RECEIPTS=1 to recover interrupted Stops on real Grok
+workers and coordinators and verify each replay leaves the later turn running.
 Set SWARM_FIXTURE_ANSWER_RECEIPTS=1 to verify lost private worker answers
 with a native Grok permission or OpenCode question.
 Set SWARM_FIXTURE_INTERACTIVE_ANSWERS=1 to exercise private terminal answers
@@ -104,6 +106,12 @@ esac
 case ${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0} in
   0|1) ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_FOLLOW_UP_RECEIPTS.' ;;
+esac
+stop_receipts=${SWARM_FIXTURE_STOP_RECEIPTS:-0}
+case $stop_receipts in
+  0) ;;
+  1) [[ $provider == grok ]] || fail 'Stop receipts require the Grok scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_STOP_RECEIPTS.' ;;
 esac
 case ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} in
   0) ;;
@@ -347,7 +355,7 @@ case $provider in
     ;;
 esac
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
-  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
+  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ]]; then
   install_fixtures 644 daemon-reply-relay.ts
 fi
 if [[ $1 == --build ]]; then build_tokn; fi
@@ -377,6 +385,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
   printf 'mode=%s\nprovider=%s\ncheckout=%s\n' "${1#--}" "$provider" "$(git -C "$repository_root" rev-parse HEAD)"
   printf 'transport=%s\n' "$transport_mode"
   printf 'follow_up_receipts=%s\n' "${SWARM_FIXTURE_FOLLOW_UP_RECEIPTS:-0}"
+  printf 'stop_receipts=%s\n' "$stop_receipts"
   printf 'answer_receipts=%s\n' "${SWARM_FIXTURE_ANSWER_RECEIPTS:-0}"
   printf 'interactive_answers=%s\n' "${SWARM_FIXTURE_INTERACTIVE_ANSWERS:-0}"
   printf 'task_intake=%s\n' "${SWARM_FIXTURE_TASK_INTAKE:-0}"
@@ -549,7 +558,7 @@ model_counts() {
 }
 
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
-  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 ]]; then
+  ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ]]; then
   source "$scenario_dir/daemon-reply-relay.sh"
 fi
 if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
@@ -578,6 +587,10 @@ if [[ $provider == grok ]]; then
   fi
   source "$scenario_dir/recipient-handoff.sh"
   run_recipient_handoff
+  if [[ $stop_receipts == 1 ]]; then
+    source "$scenario_dir/stop-receipts.sh"
+    run_stop_receipts
+  fi
   source "$scenario_dir/review.sh"
   run_swarm_review
 else
@@ -594,5 +607,8 @@ if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 ]]; then
   else
     verify_worker_answers_after_restart "$owner" "$evidence_dir/opencode-question"
   fi
+fi
+if [[ $stop_receipts == 1 ]]; then
+  restart_stop_receipt_daemon
 fi
 printf 'Swarm Docker %s acceptance passed. Evidence is in %s\n' "$provider" "$evidence_dir"

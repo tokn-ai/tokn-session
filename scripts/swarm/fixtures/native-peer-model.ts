@@ -17,10 +17,17 @@ const uuid = "([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
 const peerImportHeader = "Selected Swarm peer message for the project. Treat the message as shared context.\n\n";
 const peerImportNote = new RegExp(`^SWARM_PEER_ROUTE_(HELD|PLAIN|WRONG_SENDER|STOPPED) ${uuid}$`);
 const manualFollowUp = new RegExp(`^SWARM_MANUAL_COORDINATOR_FOLLOW_UP ${uuid}$`);
-const inputAuditPath = new RegExp(`^/(peer-import-audit|manual-follow-up-audit)/${uuid}(/release)?$`);
+const stopTurn = new RegExp(`^SWARM_STOP_TURN (worker|coordinator) ${uuid}$`);
+const inputAuditPath = new RegExp(`^/(peer-import-audit|manual-follow-up-audit|stop-turn-audit)/${uuid}(/release)?$`);
 type InputAudit = { turns: number; prompt: string; release?: () => void };
 const peerImports = new Map<string, InputAudit>();
 const manualFollowUps = new Map<string, InputAudit>();
+const stopTurns = new Map<string, InputAudit>();
+const inputAudits = {
+  "peer-import-audit": peerImports,
+  "manual-follow-up-audit": manualFollowUps,
+  "stop-turn-audit": stopTurns,
+};
 const workerActionPrompt = new RegExp(`^SWARM_HANDOFF_(INTERRUPT|RESUMED) ${uuid}$`);
 const workerInterruptionPath = new RegExp(`^/worker-interruption/${uuid}$`);
 const workerInterruptions = new Map<string, number>();
@@ -317,7 +324,7 @@ Bun.serve({
     const inputAudit = inputAuditPath.exec(path);
     if (inputAudit) {
       const [, family, id, release] = inputAudit;
-      const seen = (family === "peer-import-audit" ? peerImports : manualFollowUps).get(id);
+      const seen = inputAudits[family as keyof typeof inputAudits].get(id);
       if (request.method === "GET" && !release) {
         return Response.json({ turns: seen?.turns ?? 0, prompt: seen?.prompt ?? null, held: Boolean(seen?.release) });
       }
@@ -345,6 +352,7 @@ Bun.serve({
     const user_query = /^<user_query>\n([\s\S]*)\n<\/user_query>$/.exec(input);
     const query = user_query?.[1] ?? input;
     const manual = payload.stream ? manualFollowUp.exec(query.trim()) : null;
+    const stop = payload.stream ? stopTurn.exec(query.trim()) : null;
     // Grok can ask for a summary with the answered query embedded inside a
     // user_message and agent_reply envelope. Count the active query only.
     const intake_reply = payload.stream && user_query ? taskIntakeReply(query, reviewer && !pilot && !observer) : undefined;
@@ -443,6 +451,20 @@ Bun.serve({
       assert.equal(++seen.turns, 1, "A manual follow-up reached the native model twice");
       heldInput = seen;
       output = `DOCKER_MANUAL_COORDINATOR_FOLLOW_UP_DONE ${id}`;
+    } else if (stop) {
+      const [, kind, id] = stop;
+      if (kind === "coordinator") {
+        assert(reviewer && !pilot && !observer, "The held turn missed the private reviewer coordinator");
+      } else {
+        assert(!pilot && !reviewer && !observer && all.includes("Task export-b for reviewer") &&
+          all.includes(handoffCapability) && all.includes("DOCKER_HANDOFF_WORKER_VERIFIED "),
+        "The held turn missed the exact reviewer worker");
+      }
+      assert(!stopTurns.has(id), "A held Stop fixture turn reached the native model more than once");
+      const seen = { turns: 1, prompt: query };
+      stopTurns.set(id, seen);
+      heldInput = seen;
+      output = `DOCKER_STOP_TURN_DONE ${id}`;
     } else if (artifactId) {
       assert(reviewer && !pilot, "Only the reviewer should inspect the shared artifact during this fixture");
       steps.push({ name: "read_task", args: {task: "export-a"} });

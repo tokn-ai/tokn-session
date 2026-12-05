@@ -693,6 +693,23 @@ questions and multiline Pi editor dialogs use the protected JSON input path.
 Follow up or stop the same project worker with `project send JOB` or
 `project stop JOB` on its original runner.
 
+Swarm prints a private Stop request ID before it asks the daemon to stop the
+worker. You can supply the ID in advance and use it to check the original
+request after a lost reply.
+
+```sh
+tokn-swarm project --profile "$profile" stop "$job_id" --request-id "$stop_id"
+tokn-swarm project --profile "$profile" stop-status "$job_id" --request-id "$stop_id"
+```
+
+Use `project coordinator stop` and `project coordinator stop-status` with the
+same flags for the private coordinator. Reusing a saved ID checks its original
+request without stopping another turn. When the native daemon still has the
+exact acknowledgement, Swarm recovers it and keeps the result across daemon
+restart. A missing acknowledgement remains `unknown`. For Stop during managed
+creation, Swarm depends on the original response for confirmation. Use the
+worker or coordinator watch to see when the runtime has settled.
+
 ```sh
 tokn-swarm watch examples --as alex
 tokn-swarm send examples --as alex --prompt 'Check the sample against the brief.'

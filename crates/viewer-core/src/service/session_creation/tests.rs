@@ -277,14 +277,14 @@ impl CodexPeer {
       .count()
   }
 
-  fn notify_turn(&self, method: &str, status: &str) {
+  fn notify_turn(&self, method: &str, id: &str, status: &str) {
     self
       .notifications
       .send(json!({
         "method":method,
         "params":{
           "threadId":"created-codex",
-          "turn":{"id":"test-turn","status":status,"items":[]}
+          "turn":{"id":id,"status":status,"items":[]}
         }
       }))
       .unwrap();
@@ -418,7 +418,7 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
   assert_eq!(peer.count("turn/start"), 2);
   let thread_reads = peer.count("thread/read");
   let model_reads = peer.count("model/list");
-  peer.notify_turn("turn/started", "inProgress");
+  peer.notify_turn("turn/started", "test-turn", "inProgress");
   let running = control_running(&service, &key, true).await;
   assert!(running.available && running.can_cancel);
   assert_eq!(std::fs::read_to_string(history).unwrap().lines().count(), 1);
@@ -432,18 +432,29 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
     model_reads,
     "Stop readiness does not load a model catalog"
   );
-  let cancellation = service
-    .cancel_session_turn(CancelSessionTurnRequest {
-      request_id: uuid::Uuid::new_v4().to_string(),
-      session_key: key.clone(),
-    })
-    .await
-    .unwrap();
+  let selected_stop = CancelSessionTurnRequest {
+    request_id: uuid::Uuid::new_v4().to_string(),
+    session_key: key.clone(),
+  };
+  let cancellation = service.cancel_session_turn(selected_stop.clone()).await.unwrap();
   assert_eq!(cancellation.status, InputDeliveryStatus::Accepted);
   assert_eq!(peer.count("turn/interrupt"), 1);
-  peer.notify_turn("turn/completed", "interrupted");
+  peer.notify_turn("turn/completed", "test-turn", "interrupted");
   let idle = control_running(&service, &key, false).await;
   assert_eq!(idle.instance_id, running.instance_id);
+  peer.notify_turn("turn/started", "later-turn", "inProgress");
+  control_running(&service, &key, true).await;
+  let recovered = service.lookup_session_cancel_receipt(selected_stop).unwrap();
+  assert_eq!(recovered.request_id, cancellation.request_id);
+  assert_eq!(recovered.status, InputDeliveryStatus::Accepted);
+  assert_eq!(
+    peer.count("turn/interrupt"),
+    1,
+    "lookup must leave the later turn alone"
+  );
+  control_running(&service, &key, true).await;
+  peer.notify_turn("turn/completed", "later-turn", "completed");
+  control_running(&service, &key, false).await;
   assert_eq!(
     peer.count("thread/resume"),
     0,

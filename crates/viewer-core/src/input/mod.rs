@@ -139,6 +139,16 @@ impl InputBroker {
       .0
       .retained_interaction_receipt_by_fingerprint(&target.identity(), request_id, fingerprint)
   }
+  pub(crate) fn retained_control_receipt_by_fingerprint(
+    &self,
+    target: &InputTarget,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
+    self
+      .0
+      .retained_control_receipt_by_fingerprint(&target.identity(), request_id, fingerprint)
+  }
   pub(crate) async fn submit_custom<F>(
     &self,
     target: &InputTarget,

@@ -11,7 +11,9 @@ use tokn_session_storage::{acquire_private_lock, read_private_json, update_priva
 use uuid::Uuid;
 
 use crate::managed::{ActionStatus, CreationPhase, FirstInputState, Managed, Receipt, ReceiptMismatch, SessionStatus};
+use crate::project::cli::StopRequest;
 use crate::project::follow_up::{Access, FollowUps, Target};
+use crate::project::stop::{StopTarget, Stops};
 use crate::project::worker_grants::{self, GrantArgs};
 use crate::{print_json, print_line, terminal_text};
 
@@ -64,7 +66,16 @@ pub(super) enum CoordinatorCommand {
   /// Answer an exact pending interaction using a JSON object on stdin.
   Answer,
   /// Stop the coordinator's active turn or managed creation.
-  Stop,
+  Stop {
+    /// Give Stop a known ID so you can recover its original result.
+    #[arg(long)]
+    request_id: Option<Uuid>,
+  },
+  /// Read the private Stop receipt for this coordinator.
+  StopStatus {
+    #[arg(long)]
+    request_id: Uuid,
+  },
   /// Approve one assigned task for launch at the currently inspected checkout.
   AllowWorker(GrantArgs),
   /// Remove a task's worker approval. An existing worker remains available.
@@ -337,11 +348,11 @@ pub(super) async fn run(
       );
       Ok(())
     }
-    CoordinatorCommand::Stop => {
-      let binding = load(&path)?;
-      let daemon = Managed::existing().await?.context("The local Tokn daemon is offline")?;
-      let receipt = existing_receipt(&daemon, &binding).await?;
-      crate::print_control(&daemon.stop(&receipt, Uuid::new_v4()).await?, json)
+    CoordinatorCommand::Stop { request_id } => {
+      coordinator_stop(StopRequest::Submit(request_id), &path, context, json).await
+    }
+    CoordinatorCommand::StopStatus { request_id } => {
+      coordinator_stop(StopRequest::Status(request_id), &path, context, json).await
     }
     CoordinatorCommand::AllowWorker(args) => {
       let binding = load(&path)?;
@@ -466,17 +477,29 @@ async fn existing_receipt(managed: &Managed, binding: &Binding) -> Result<Receip
   Ok(receipt)
 }
 
-fn follow_up_binding(path: &Path, coordinator: Uuid) -> Result<Binding> {
+async fn coordinator_stop(action: StopRequest, path: &Path, context: &BrokerContext<'_>, json: bool) -> Result<()> {
+  let creation = load(path)?.request_id;
+  let stops = Stops::new(context.state_root, context.credential);
+  let target = StopTarget::Coordinator { creation };
+  let recheck = || async { coordinator_binding(path, creation).map(|_| ()) };
+  let result = action
+    .run(&stops, target, || follow_up_session(path, creation), recheck)
+    .await?;
+  recheck().await?;
+  action.display(&result, json)
+}
+
+fn coordinator_binding(path: &Path, coordinator: Uuid) -> Result<Binding> {
   let binding = load(path)?;
   ensure!(
     binding.request_id == coordinator,
-    "The private coordinator changed before this follow-up"
+    "The private coordinator no longer matches this request"
   );
   Ok(binding)
 }
 
 async fn follow_up_session(path: &Path, coordinator: Uuid) -> Result<(Managed, Receipt)> {
-  let binding = follow_up_binding(path, coordinator)?;
+  let binding = coordinator_binding(path, coordinator)?;
   let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
   let receipt = existing_receipt(&managed, &binding).await?;
   Ok((managed, receipt))
@@ -489,7 +512,7 @@ async fn prepare_follow_up(
   operation: &mut Option<Operation>,
 ) -> Result<(Managed, Receipt)> {
   *operation = Some(Operation::acquire(path)?);
-  let binding = follow_up_binding(path, coordinator)?;
+  let binding = coordinator_binding(path, coordinator)?;
   tool_broker::ensure(path, &binding, context).await?;
   let managed = Managed::existing().await?.context("The local Tokn daemon is offline")?;
   let receipt = ready_for_follow_up(&managed, &binding).await?;

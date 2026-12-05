@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use uuid::Uuid;
 
 use crate::board::{Board, validate_slug};
 use crate::forge::ReviewEvent;
-use crate::managed::{ActionResult, ActionStatus, Delivery};
+use crate::managed::{ActionResult, ActionStatus, ControlResult, Delivery, Managed, Receipt};
 use crate::runs::{Runs, absolute_destination};
 use crate::{print_json, print_json_line, print_line};
 
@@ -30,6 +31,7 @@ use super::review_history::{HistoricalReview, ReviewHistoryJobs};
 use super::review_job::{Detail, FeedbackReceiptDelivery, FeedbackRequest, Reconciled, ReviewJobs};
 use super::reviews::{FeedbackDelivery, ReportedReviewDecision, ReviewRevision, ReviewSummary, SharedReviewLink};
 use super::revision::{self, PublishRevisionArgs};
+use super::stop::{StopTarget, Stops};
 use super::transport::{Client, retryable_project_read, serve};
 use super::worker_answer_prompt;
 use super::worker_answers::WorkerAnswers;
@@ -189,7 +191,18 @@ enum ProjectCommand {
   /// Read a private worker follow-up receipt, or list recent sends for this job.
   SendStatus { job: Uuid, request_id: Option<Uuid> },
   /// Stop a job on its worker client.
-  Stop { job: Uuid },
+  Stop {
+    job: Uuid,
+    /// Give Stop a known ID so you can recover its original result.
+    #[arg(long)]
+    request_id: Option<Uuid>,
+  },
+  /// Read the original worker's private Stop receipt without interrupting its current turn.
+  StopStatus {
+    job: Uuid,
+    #[arg(long)]
+    request_id: Uuid,
+  },
   /// Answer an exact pending interaction using JSON on stdin or a terminal prompt.
   ///
   /// Use answer-status with the request ID from that answer to check its outcome.
@@ -471,7 +484,7 @@ impl ProjectArgs {
       let root = private_path(&local_state_dir(state_dir)?.join("project-workers"))?;
       LocalJobs::new(&client, &credential, tokn_session, &root)
     };
-    let worker_answer_state = || {
+    let worker_control_state = || {
       let state_root = local_state_dir(state_dir)
         .and_then(|path| private_path(&path))
         .map_err(|_| anyhow::anyhow!("Could not open private Swarm worker state. Check --state-dir"))?;
@@ -700,13 +713,21 @@ impl ProjectArgs {
           )
           .await;
       }
-      ProjectCommand::Stop { job } => {
-        let (daemon, receipt) = local_jobs()?.active(job).await?;
-        return crate::print_control(&daemon.stop(&receipt, Uuid::new_v4()).await?, json);
+      ProjectCommand::Stop { job, request_id } => {
+        let (state_root, runs) = worker_control_state()?;
+        let local = LocalJobReader::new(&client, &credential, &runs);
+        let stops = Stops::new(&state_root, &credential);
+        return worker_stop(StopRequest::Submit(request_id), &stops, &local, job, json).await;
+      }
+      ProjectCommand::StopStatus { job, request_id } => {
+        let (state_root, runs) = worker_control_state()?;
+        let local = LocalJobReader::new(&client, &credential, &runs);
+        let stops = Stops::new(&state_root, &credential);
+        return worker_stop(StopRequest::Status(request_id), &stops, &local, job, json).await;
       }
       ProjectCommand::Answer { job, interactive } => {
         let scripted = (!interactive).then(crate::read_answer).transpose()?;
-        let (state_root, runs) = worker_answer_state()?;
+        let (state_root, runs) = worker_control_state()?;
         let local = LocalJobReader::new(&client, &credential, &runs);
         let (answer, preview) = if let Some(answer) = scripted {
           (answer, None)
@@ -731,7 +752,7 @@ impl ProjectArgs {
         return Ok(());
       }
       ProjectCommand::AnswerStatus { job, request_id } => {
-        let (state_root, runs) = worker_answer_state()?;
+        let (state_root, runs) = worker_control_state()?;
         let local = LocalJobReader::new(&client, &credential, &runs);
         let result = WorkerAnswers::new(&state_root, &credential)
           .status(&local, job, request_id)
@@ -1364,6 +1385,75 @@ fn display_review_revision(revision: &ReviewRevision, current_epoch: u64) -> Res
   display_failure_diagnostics(evidence.failure_diagnostics.as_ref())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum StopRequest {
+  Submit(Option<Uuid>),
+  Status(Uuid),
+}
+
+impl StopRequest {
+  pub(super) async fn run<F, R>(
+    self,
+    stops: &Stops,
+    target: StopTarget,
+    access: impl FnOnce() -> F,
+    recheck: impl FnOnce() -> R,
+  ) -> Result<ControlResult>
+  where
+    F: Future<Output = Result<(Managed, Receipt)>>,
+    R: Future<Output = Result<()>>,
+  {
+    match self {
+      Self::Submit(request_id) => stops.submit(target, request_id, |_| access(), recheck).await,
+      Self::Status(request_id) => stops.status(target, request_id, access).await,
+    }
+  }
+
+  pub(super) fn display(self, result: &ControlResult, json: bool) -> Result<()> {
+    if json {
+      print_json(result)?;
+    } else {
+      print_line(format_args!(
+        "{:?}  {}  {}",
+        result.status,
+        result.request_id,
+        crate::terminal_text(&result.message)
+      ))?;
+    }
+    ensure!(
+      matches!(self, Self::Status(_)) || matches!(result.status, ActionStatus::Accepted | ActionStatus::Pending),
+      "Use stop-status with --request-id {} to inspect the original Stop",
+      result.request_id,
+    );
+    Ok(())
+  }
+}
+
+async fn worker_stop(
+  action: StopRequest,
+  stops: &Stops,
+  local: &LocalJobReader<'_>,
+  job: Uuid,
+  json: bool,
+) -> Result<()> {
+  let (admission, run) = local.load(job).await?;
+  let target = StopTarget::Worker {
+    job,
+    runner_id: admission.runner_id,
+    creation: run.managed.as_ref().context(NotLocalRunner)?.daemon_request_id,
+  };
+  let result = action
+    .run(
+      stops,
+      target,
+      || LocalJobReader::existing_session(&run),
+      || local.recheck(&run),
+    )
+    .await?;
+  local.recheck(&run).await?;
+  action.display(&result, json)
+}
+
 fn display_worker_answer(result: &ActionResult, json: bool) -> Result<()> {
   if json {
     print_json(result)
@@ -1659,6 +1749,40 @@ mod tests {
     ));
     assert!(project_command(&["send", JOB]).is_err());
     assert!(project_command(&["send", JOB, "--stdin", "--prompt", "worker message"]).is_err());
+  }
+
+  #[test]
+  fn worker_and_coordinator_stop_preserve_old_arguments_and_require_an_exact_lookup_id() {
+    let job = Uuid::parse_str(JOB).unwrap();
+    let request = Uuid::parse_str(REQUEST).unwrap();
+    assert!(matches!(
+      project_command(&["stop", JOB]).unwrap(),
+      ProjectCommand::Stop { job: selected, request_id: None } if selected == job
+    ));
+    assert!(matches!(
+      project_command(&["stop", JOB, "--request-id", REQUEST]).unwrap(),
+      ProjectCommand::Stop { job: selected, request_id: Some(id) } if selected == job && id == request
+    ));
+    assert!(matches!(
+      project_command(&["stop-status", JOB, "--request-id", REQUEST, "--json"]).unwrap(),
+      ProjectCommand::StopStatus { job: selected, request_id } if selected == job && request_id == request
+    ));
+    assert!(matches!(
+      project_command(&["coordinator", "stop"]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::Stop { request_id: None })
+    ));
+    assert!(matches!(
+      project_command(&["coordinator", "stop", "--request-id", REQUEST]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::Stop { request_id: Some(id) }) if id == request
+    ));
+    assert!(matches!(
+      project_command(&["coordinator", "stop-status", "--request-id", REQUEST, "--json"]).unwrap(),
+      ProjectCommand::Coordinator(CoordinatorCommand::StopStatus { request_id }) if request_id == request
+    ));
+    for args in [["stop-status", JOB], ["coordinator", "stop-status"]] {
+      let missing = project_command(&args).err().unwrap();
+      assert_eq!(missing.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
   }
 
   #[test]

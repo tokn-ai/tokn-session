@@ -84,7 +84,7 @@ impl ViewerService {
     Ok(receipt)
   }
 
-  fn retained_input_receipt(
+  pub(super) fn retained_input_receipt(
     &self,
     session_key: &str,
     request_id: String,
