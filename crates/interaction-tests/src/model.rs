@@ -11,7 +11,7 @@ use std::{
   convert::Infallible,
   sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   time::Duration,
 };
@@ -25,6 +25,7 @@ pub struct ModelGate(Arc<Gate>);
 #[derive(Default)]
 struct Gate {
   released: AtomicBool,
+  open_streams: AtomicUsize,
   notify: Notify,
 }
 impl ModelGate {
@@ -32,6 +33,17 @@ impl ModelGate {
     self.0.released.store(true, Ordering::Release);
     self.0.notify.notify_waiters();
   }
+
+  /// Observe whether the provider still holds a gated inference stream.
+  pub fn stream_is_open(&self) -> bool {
+    self.0.open_streams.load(Ordering::Acquire) != 0
+  }
+
+  fn stream(&self) -> OpenModelStream {
+    self.0.open_streams.fetch_add(1, Ordering::AcqRel);
+    OpenModelStream(self.0.clone())
+  }
+
   async fn wait(&self) {
     loop {
       let notified = self.0.notify.notified();
@@ -45,18 +57,36 @@ impl ModelGate {
   }
 }
 
+struct OpenModelStream(Arc<Gate>);
+
+impl Drop for OpenModelStream {
+  fn drop(&mut self) {
+    self.0.open_streams.fetch_sub(1, Ordering::AcqRel);
+  }
+}
+
+pub struct ModelToolCall {
+  pub id: Option<String>,
+  pub namespace: Option<String>,
+  pub name: String,
+  pub arguments: Value,
+}
+
+fn fallback_tool_call_id(request_number: usize, index: usize) -> String {
+  if index == 0 {
+    format!("call_local_fixture_{request_number}")
+  } else {
+    format!("call_local_fixture_{request_number}_{index}")
+  }
+}
+
 pub enum ModelStep {
   Text {
     text: String,
     delay: Duration,
     gate: Option<ModelGate>,
   },
-  ToolCall {
-    id: Option<String>,
-    namespace: Option<String>,
-    name: String,
-    arguments: Value,
-  },
+  ToolCalls(Vec<ModelToolCall>),
   Stall,
 }
 impl ModelStep {
@@ -71,29 +101,29 @@ impl ModelStep {
     }
   }
   pub fn tool_call(name: &str, arguments: Value) -> Self {
-    Self::ToolCall {
+    Self::ToolCalls(vec![ModelToolCall {
       id: None,
       namespace: None,
       name: name.into(),
       arguments,
-    }
+    }])
   }
   /// Supply a native fixture ID to exercise providers that reuse one across sessions.
   pub fn tool_call_with_id(id: &str, name: &str, arguments: Value) -> Self {
-    Self::ToolCall {
+    Self::ToolCalls(vec![ModelToolCall {
       id: Some(id.into()),
       namespace: None,
       name: name.into(),
       arguments,
-    }
+    }])
   }
   pub fn responses_tool_call(namespace: &str, name: &str, arguments: Value) -> Self {
-    Self::ToolCall {
+    Self::ToolCalls(vec![ModelToolCall {
       id: None,
       namespace: Some(namespace.into()),
       name: name.into(),
       arguments,
-    }
+    }])
   }
   pub fn stall() -> Self {
     Self::Stall
@@ -108,6 +138,13 @@ impl ModelStep {
       },
       gate,
     )
+  }
+
+  fn gated_stream(&self) -> Option<OpenModelStream> {
+    match self {
+      Self::Text { gate: Some(gate), .. } => Some(gate.stream()),
+      _ => None,
+    }
   }
 }
 
@@ -229,6 +266,7 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
   };
   let model = request["model"].as_str().unwrap_or("rpc-test-model").to_owned();
   let stream = async_stream::stream! {
+    let _gated_stream = step.gated_stream();
     let event = |delta: Value, finish: Value| Event::default().data(json!({"id":"chatcmpl-local-fixture","object":"chat.completion.chunk","created":0,"model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string());
     yield Ok::<_, Infallible>(event(json!({"role":"assistant"}), Value::Null));
     match step {
@@ -238,9 +276,12 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
         yield Ok(event(json!({"content":text}), Value::Null));
         yield Ok(event(json!({}), json!("stop")));
       }
-      ModelStep::ToolCall { id, name, arguments, .. } => {
-        let id = id.unwrap_or_else(|| format!("call_local_fixture_{request_number}"));
-        yield Ok(event(json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}), Value::Null));
+      ModelStep::ToolCalls(calls) => {
+        let calls: Vec<_> = calls.into_iter().enumerate().map(|(index, call)| {
+          let id = call.id.unwrap_or_else(|| fallback_tool_call_id(request_number, index));
+          json!({"index":index,"id":id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}})
+        }).collect();
+        yield Ok(event(json!({"tool_calls":calls}), Value::Null));
         yield Ok(event(json!({}), json!("tool_calls")));
       }
       ModelStep::Stall => {
@@ -266,6 +307,7 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
       .into_response();
   };
   let stream = async_stream::stream! {
+    let _gated_stream = step.gated_stream();
     let event = |body: Value| Event::default()
       .event(body["type"].as_str().expect("Responses event type"))
       .data(body.to_string());
@@ -286,17 +328,19 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
         yield Ok(event(json!({"type":"response.output_text.delta","item_id":item_id,"output_index":0,"content_index":0,"delta":text})));
         yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[{"type":"output_text","text":output}]}})));
       }
-      ModelStep::ToolCall { id, namespace, name, arguments } => {
-        let mut item = json!({
-          "type": "function_call",
-          "call_id": id.unwrap_or_else(|| format!("call_local_fixture_{request_number}")),
-          "name": name,
-          "arguments": arguments.to_string(),
-        });
-        if let Some(namespace) = namespace {
-          item["namespace"] = json!(namespace);
+      ModelStep::ToolCalls(calls) => {
+        for (index, call) in calls.into_iter().enumerate() {
+          let mut item = json!({
+            "type": "function_call",
+            "call_id": call.id.unwrap_or_else(|| fallback_tool_call_id(request_number, index)),
+            "name": call.name,
+            "arguments": call.arguments.to_string(),
+          });
+          if let Some(namespace) = call.namespace {
+            item["namespace"] = json!(namespace);
+          }
+          yield Ok(event(json!({"type":"response.output_item.done","output_index":index,"item":item})));
         }
-        yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":item})));
       }
       ModelStep::Stall => {
         yield Ok(event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[]}})));

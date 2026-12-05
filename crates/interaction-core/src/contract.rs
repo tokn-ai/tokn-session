@@ -148,6 +148,9 @@ pub struct Subagent {
   pub description: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub codex: Option<CodexChildStatus>,
+  /// Native execution observed for an execution-fenced cancellation.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub execution_id: Option<String>,
 }
 
 /// Native status details for an active Codex child thread.
@@ -365,6 +368,8 @@ pub enum Command {
   CancelSubagent {
     subagent_id: String,
     child_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_id: Option<String>,
   },
   CancelTurn,
 }

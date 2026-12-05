@@ -877,7 +877,11 @@ impl InteractionAdapter for OpenCodeAdapter {
         Command::CancelSubagent {
           subagent_id,
           child_session_id,
+          execution_id: None,
         } => self.interrupt_subagent(session, &subagent_id, &child_session_id).await,
+        Command::CancelSubagent { .. } => Err(InteractionError::invalid(
+          "OpenCode does not accept a child execution ID",
+        )),
         Command::CancelTurn => {
           self.require_v2_session(session).await?;
           self.ensure_open()?;

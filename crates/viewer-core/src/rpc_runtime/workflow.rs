@@ -155,11 +155,12 @@ impl RpcRuntimeManager {
     request_id: &str,
     subagent_id: &str,
     child_session_id: &str,
+    execution_id: Option<&str>,
   ) -> Result<MutationReceiptStatus, InteractionError> {
     self
       .0
       .runtimes
-      .subagent_cancellation_receipt(target, request_id, subagent_id, child_session_id)
+      .subagent_cancellation_receipt(target, request_id, subagent_id, child_session_id, execution_id)
   }
 
   pub(crate) async fn codex_mcp_server_status(

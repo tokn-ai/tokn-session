@@ -24,7 +24,7 @@ use tokn_interaction_core::{
   },
   session_ownership::SessionOwnership,
 };
-use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, SplitEventRings, TestResult};
+use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, ModelToolCall, SplitEventRings, TestResult};
 use tokn_session_sdk::{Uuid, codex::CodexDynamicTool};
 
 const SIBLING_PROMPT: &str = "Return the held local sibling fixture response.";
@@ -549,12 +549,12 @@ fn model_step(request: &Value, sibling_gate: &ModelGate) -> Option<ModelStep> {
     return Some(if answered {
       ModelStep::text("Local fixture turn after recovery.")
     } else {
-      ModelStep::ToolCall {
+      ModelStep::ToolCalls(vec![ModelToolCall {
         id: Some(CALL_ID.into()),
         namespace: Some(NAMESPACE.into()),
         name: TOOL.into(),
         arguments: tool_arguments(),
-      }
+      }])
     });
   }
   None

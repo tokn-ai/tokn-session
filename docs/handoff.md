@@ -394,6 +394,11 @@ SDK protocol 31 exposes typed MCP forms from session-isolated stdio servers
 on verified managed ZCode. The SDK reads and answers forms through the native
 interaction routes, with callbacks scoped to the exact session and active
 turn. Optional fields can be omitted, and decline and cancel stay distinct.
+SDK protocol 32 reads active direct children on a verified managed ZCode
+session. Native child events supply exact execution IDs, including when
+SendMessage resumes an existing child. A Stop handle retains the observed
+execution and its receipt identity. Children without a verified execution
+remain available for inspection.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

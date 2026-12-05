@@ -1,5 +1,7 @@
 //! Exercise the pinned ZCode app-server through the public SDK without egress.
 
+#[path = "sdk_zcode/live_subagents.rs"]
+mod live_subagents;
 #[path = "sdk_zcode/mcp_form.rs"]
 mod mcp_form;
 #[path = "sdk_zcode/mcp_isolation.rs"]

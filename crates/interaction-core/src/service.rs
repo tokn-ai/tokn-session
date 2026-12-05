@@ -445,14 +445,16 @@ impl InteractionService {
     request_id: &str,
     subagent_id: &str,
     child_session_id: &str,
+    execution_id: Option<&str>,
   ) -> Result<MutationReceiptStatus, InteractionError> {
-    validate_subagent_cancellation(target, subagent_id, child_session_id)?;
+    validate_subagent_cancellation(target, subagent_id, child_session_id, execution_id)?;
     self.mutation_receipt_status(
       target,
       request_id,
       &Command::CancelSubagent {
         subagent_id: subagent_id.into(),
         child_session_id: child_session_id.into(),
+        execution_id: execution_id.map(str::to_owned),
       },
     )
   }
@@ -503,9 +505,10 @@ impl InteractionService {
     if let Command::CancelSubagent {
       subagent_id,
       child_session_id,
+      execution_id,
     } = &request.command
     {
-      validate_subagent_cancellation(&request.target, subagent_id, child_session_id)?;
+      validate_subagent_cancellation(&request.target, subagent_id, child_session_id, execution_id.as_deref())?;
     }
     if let Command::RespondChild { child_session_id, .. } = &request.command {
       validate_id(child_session_id)?;
@@ -530,6 +533,27 @@ impl InteractionService {
       .ok_or_else(|| InteractionError::unavailable("Unknown runtime"))?;
     if entry.descriptor.instance_id != request.target.instance_id {
       return Err(stale());
+    }
+    if let Command::CancelSubagent { execution_id, .. } = &request.command {
+      match (entry.descriptor.provider, entry.descriptor.ownership, execution_id) {
+        (Provider::ZCode, Ownership::Managed, Some(_)) => {}
+        (Provider::ZCode, Ownership::Managed, None) => {
+          return Err(InteractionError::invalid(
+            "ZCode cancellation requires the observed child execution ID",
+          ));
+        }
+        (Provider::ZCode, _, _) => {
+          return Err(InteractionError::unsupported(
+            "ZCode child cancellation requires a managed runtime",
+          ));
+        }
+        (_, _, Some(_)) => {
+          return Err(InteractionError::invalid(
+            "This provider does not accept a child execution ID",
+          ));
+        }
+        (_, _, None) => {}
+      }
     }
     let mutation_identity = if request.command.is_mutation() {
       let (scope, fingerprint) = mutation_receipt_identity(&request.target, &request.command)?;
@@ -891,6 +915,7 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
         && children.iter().all(|child| {
           validate_id(&child.id).is_ok()
             && validate_id(&child.session_id).is_ok()
+            && child.execution_id.as_deref().is_none_or(|id| validate_id(id).is_ok())
             && request.target.session_id.as_deref() != Some(child.session_id.as_str())
             && ids.insert(child.id.as_str())
         })
@@ -1227,9 +1252,13 @@ fn validate_subagent_cancellation(
   target: &SessionTarget,
   subagent_id: &str,
   child_session_id: &str,
+  execution_id: Option<&str>,
 ) -> Result<(), InteractionError> {
   validate_id(subagent_id)?;
   validate_id(child_session_id)?;
+  if let Some(execution_id) = execution_id {
+    validate_id(execution_id)?;
+  }
   if target
     .session_id
     .as_deref()

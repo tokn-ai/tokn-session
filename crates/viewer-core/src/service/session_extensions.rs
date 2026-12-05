@@ -152,6 +152,8 @@ pub struct SessionSubagents {
   pub runtime_id: String,
   pub instance_id: String,
   pub can_cancel: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub requires_execution_id: bool,
   pub subagents: Vec<Subagent>,
 }
 
@@ -164,6 +166,8 @@ pub struct CancelSessionSubagentRequest {
   pub request_id: Uuid,
   pub subagent_id: String,
   pub child_session_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub execution_id: Option<String>,
 }
 
 impl ViewerService {
@@ -631,6 +635,7 @@ impl ViewerService {
         runtime_id: current.target.runtime_id,
         instance_id: current.target.instance_id,
         can_cancel: current.capabilities.supports(Operation::CancelSubagent),
+        requires_execution_id: target.input.provider == ViewerProvider::ZCode,
         subagents,
       }),
       _ => Err(InteractionError::unavailable(
@@ -649,6 +654,7 @@ impl ViewerService {
         Command::CancelSubagent {
           subagent_id: request.subagent_id,
           child_session_id: request.child_session_id,
+          execution_id: request.execution_id,
         },
       )
       .await?;
@@ -680,6 +686,7 @@ impl ViewerService {
       &request.request_id.to_string(),
       &request.subagent_id,
       &request.child_session_id,
+      request.execution_id.as_deref(),
     )
   }
 
@@ -779,16 +786,18 @@ pub(super) fn live_binding(
       "The runtime instance changed. Refresh its status.",
     ));
   }
-  let binding = binding.ok_or_else(|| InteractionError::unavailable("This session has no live RPC binding"))?;
-  if !manager.binding_snapshot(key).is_some_and(|snapshot| {
-    snapshot.descriptor.instance_id == binding.target.instance_id
-      && snapshot.connected
-      && !snapshot.recovery_required
-      && !snapshot.reattach_required
-  }) {
-    return Err(InteractionError::unavailable(
-      "The RPC connection needs recovery before this operation",
-    ));
-  }
+  let mut binding = binding.ok_or_else(|| InteractionError::unavailable("This session has no live RPC binding"))?;
+  let snapshot = manager
+    .binding_snapshot(key)
+    .filter(|snapshot| {
+      snapshot.descriptor.runtime_id == binding.target.runtime_id
+        && snapshot.descriptor.instance_id == binding.target.instance_id
+        && snapshot.connected
+        && !snapshot.recovery_required
+        && !snapshot.reattach_required
+    })
+    .ok_or_else(|| InteractionError::unavailable("The RPC connection needs recovery before this operation"))?;
+  // Native capability verification can finish after the binding is published.
+  binding.capabilities = snapshot.descriptor.capabilities;
   Ok(binding)
 }

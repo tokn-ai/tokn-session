@@ -184,6 +184,9 @@ mod tests {
       "list_session_app_tool_calls",
       "respond_session_app_tool_call",
       "get_session_app_tool_receipt",
+      "list_session_subagents",
+      "cancel_session_subagent",
+      "get_subagent_cancellation_receipt",
     ] {
       assert_eq!(
         ask(command, "Bearer test-token", false).await.unwrap().status(),

@@ -1,7 +1,7 @@
 use super::{MODEL, has_current_prompt, launch, model_config, model_tools, only_runtime, profile_input, wait_idle};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf, time::Duration};
-use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, TestResult};
+use tokn_interaction_tests::{ModelGate, ModelServer, ModelStep, ModelToolCall, TestResult};
 use tokn_session_sdk::{
   AppToolReceiptStatus, AppToolResult, Client, Error, ErrorKind, Event, Events, InputDeliveryStatus, Message,
   PendingAppToolCall, Provider, Session, Uuid, codex::CodexDynamicTool,
@@ -461,12 +461,12 @@ fn model_step(request: &Value, cold_continuation: &ModelGate) -> Option<ModelSte
           .any(|item| item["type"] == "function_call_output" && item["call_id"] == turn.call_id)
       })
     {
-      return Some(ModelStep::ToolCall {
+      return Some(ModelStep::ToolCalls(vec![ModelToolCall {
         id: Some(turn.call_id.into()),
         namespace: Some(NAMESPACE.into()),
         name: LOOKUP.into(),
         arguments: turn.arguments(),
-      });
+      }]));
     }
   }
   if has_current_prompt(request, COLD.prompt) {

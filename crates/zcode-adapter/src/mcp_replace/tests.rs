@@ -54,6 +54,12 @@ impl Fixture {
               wrong_lifecycle_id:*|initial_wrong_lifecycle_id:1|later_wrong_lifecycle_id:2) callback_session=sess_other ;;
               restarted_after_bind:3|later_generation:2) callback_generation=$((generation + 1)) ;;
               later_unloaded:2) callback_state=unloaded ;;
+              subagents_during_bind:1|subagents_closed_during_bind:1)
+                printf '%s\n' '{"method":"session/event","params":{"sessionId":"sess_fixture","type":"session.updated","deliveryKind":"desktop-continuous","seq":12,"payload":{"agentId":"task_resumed","taskId":"task_resumed","childSessionId":"sess_resumed","executionId":"execution_resumed","parentToolCallId":"call_resumed","status":"running","agentType":"general-purpose","description":"Resumed during bind","resumed":true}}}'
+                if [ "$FIXTURE_SCENARIO" = subagents_closed_during_bind ]; then
+                  printf '%s\n' '{"method":"session/event","params":{"sessionId":"sess_fixture","type":"session.closed"}}'
+                fi
+                ;;
               close_during_bind:1|close_during_verification:2)
                 printf '%s\n' '{"method":"session/event","params":{"sessionId":"sess_fixture","type":"session.closed"}}'
                 ;;
@@ -122,7 +128,16 @@ impl Fixture {
             fi
             ;;
           *'"method":"session/subscribe"'*)
-            printf '{"id":%s,"result":{"sessionId":"sess_fixture"}}\n' "$id"
+            case "$FIXTURE_SCENARIO" in
+              subagents_*_bind)
+                printf '%s\n' '{"method":"session/event","params":{"sessionId":"sess_fixture","type":"session.updated","deliveryKind":"desktop-continuous","seq":10,"payload":{"agentId":"task_prior","taskId":"task_prior","childSessionId":"sess_prior","executionId":"execution_prior","parentToolCallId":"call_prior","status":"running","agentType":"general-purpose","description":"Before binding","resumed":true}}}'
+                printf '{"id":%s,"result":{"sessionId":"sess_fixture","eventSeq":10}}\n' "$id"
+                ;;
+              *) printf '{"id":%s,"result":{"sessionId":"sess_fixture"}}\n' "$id" ;;
+            esac
+            ;;
+          *'"method":"session/subagents"'*)
+            printf '{"id":%s,"result":{"childSessionIds":["sess_prior","sess_resumed"],"running":[]}}\n' "$id"
             ;;
           *'"id":"server-form"'*'"result":'*) ;;
           *) exit 3 ;;
@@ -439,6 +454,39 @@ async fn passive_verification_rejects_changed_unloaded_or_closed_native_sessions
     ErrorKind::Uncertain
   );
   assert!(adapter.inner.bound_generation(SESSION_ID).is_none());
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn projects_subagent_updates_received_between_subscribe_and_generation_verification() {
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.18.0", "subagents_during_bind").await;
+  let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
+  let Reply::Subagents(roster) = adapter
+    .execute(InteractionRequest {
+      request_id: "subagent-roster".into(),
+      target,
+      command: Command::ListSubagents,
+    })
+    .await
+    .unwrap()
+  else {
+    panic!("expected a ZCode subagent roster");
+  };
+  let [child] = roster.as_slice() else {
+    panic!("expected only the child observed after the subscription sequence: {roster:?}");
+  };
+  assert_eq!(child.session_id, "sess_resumed");
+  assert_eq!(child.execution_id.as_deref(), Some("execution_resumed"));
+  adapter.close().await.unwrap();
+
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.18.0", "subagents_closed_during_bind").await;
+  assert_eq!(
+    adapter.create_session_with_id(SESSION_ID, None).await.unwrap_err().kind,
+    ErrorKind::Uncertain
+  );
+  assert!(!adapter.inner.sessions.lock().unwrap().contains_key(SESSION_ID));
   adapter.close().await.unwrap();
 }
 

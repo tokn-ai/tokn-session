@@ -47,6 +47,7 @@ impl OpenCodeAdapter {
         kind: info.agent.as_deref().unwrap_or("subagent").chars().take(128).collect(),
         description: info.title.as_deref().unwrap_or_default().chars().take(512).collect(),
         codex: None,
+        execution_id: None,
       });
     }
     self.ensure_open()?;

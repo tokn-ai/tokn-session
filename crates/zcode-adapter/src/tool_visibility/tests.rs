@@ -210,7 +210,7 @@ async fn verified_runtime_hides_exact_tools_only_on_the_requested_queue_input() 
     .sessions
     .lock()
     .unwrap()
-    .insert(SESSION.into(), Subscription::Bound(None));
+    .insert(SESSION.into(), Subscription::Bound(None, None));
 
   let hidden = HiddenTools::new(["mcp__fixture__lookup", "Read"]).unwrap();
   let unsupported = adapter
@@ -277,7 +277,7 @@ async fn delayed_pinned_cli_advertises_mcp_apply_and_hides_exact_queued_tools() 
     .sessions
     .lock()
     .unwrap()
-    .insert(SESSION.into(), Subscription::Bound(None));
+    .insert(SESSION.into(), Subscription::Bound(None, None));
   adapter
     .execute(request(
       &adapter,
@@ -313,7 +313,7 @@ async fn timed_out_version_recovers_once_after_native_readiness() {
     .sessions
     .lock()
     .unwrap()
-    .insert(SESSION.into(), Subscription::Bound(None));
+    .insert(SESSION.into(), Subscription::Bound(None, None));
   adapter
     .execute(request(
       &adapter,
@@ -359,7 +359,7 @@ async fn repeated_version_timeout_never_admits_verified_operations() {
     .sessions
     .lock()
     .unwrap()
-    .insert(SESSION.into(), Subscription::Bound(None));
+    .insert(SESSION.into(), Subscription::Bound(None, None));
   let error = adapter
     .execute(request(
       &adapter,
@@ -408,7 +408,7 @@ async fn older_malformed_or_failed_version_keeps_ordinary_queue_available() {
       .sessions
       .lock()
       .unwrap()
-      .insert(SESSION.into(), Subscription::Bound(None));
+      .insert(SESSION.into(), Subscription::Bound(None, None));
 
     let error = adapter
       .execute(request(

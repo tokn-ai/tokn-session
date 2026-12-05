@@ -183,7 +183,7 @@ impl Inner {
     ))
   }
 
-  async fn native_command(
+  pub(super) async fn native_command(
     &self,
     session_id: &str,
     command_id: &str,
@@ -209,6 +209,16 @@ impl Inner {
     }
     // Native V4 returns the CommandAck directly as the RPC result.
     let ack: CommandAck = wire::decode(self.transport.call("v4/command", params, true).await?, true)?;
+    if kind == "stopSubagent"
+      && ack.command_id == command_id
+      && matches!(ack.status.as_str(), "failed" | "rejected")
+      && matches!(
+        ack.reason_code.as_deref(),
+        Some("fault.command.subagentStopRejected.not_found" | "fault.command.subagentStopRejected.not_running")
+      )
+    {
+      return Err(subagents::stale_execution());
+    }
     validate_ack(&ack, command_id)?;
     Ok(ack)
   }

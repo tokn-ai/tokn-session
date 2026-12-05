@@ -191,6 +191,7 @@ fn active_child(metadata: wire::ThreadRosterMetadata, parent: &str) -> Result<Op
     session_id: metadata.id,
     kind: metadata.agent_role.unwrap_or_default(),
     description: String::new(),
+    execution_id: None,
     codex: Some(CodexChildStatus {
       nickname: metadata.agent_nickname,
       ephemeral: metadata.ephemeral,
