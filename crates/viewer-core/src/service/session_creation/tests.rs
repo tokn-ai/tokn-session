@@ -1631,7 +1631,15 @@ async fn unverified_zcode_rejects_masked_first_prompt_before_creating_a_native_s
   let service = service(ViewerProvider::ZCode, directory.path().join("history.db"));
   let project = project(&service, &directory.path().join("project"));
   let requests = directory.path().join("requests.jsonl");
-  save_zcode_fixture(&service, &project, &requests, json!({}), None, None).await;
+  save_zcode_fixture(
+    &service,
+    &project,
+    &requests,
+    json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
+    None,
+    None,
+  )
+  .await;
   let mut creation = request(&project);
   creation.provider = LiveProvider::ZCode;
   let attempt = || {
@@ -1661,12 +1669,8 @@ async fn unverified_zcode_rejects_masked_first_prompt_before_creating_a_native_s
   .expect("The unsupported launch should settle without starting a session");
   assert_eq!(recovered.request_id, creation.request_id);
   assert_eq!(recovered.creation_input_state, Some(FirstInputState::NotAttempted));
-  assert!(
-    recovered
-      .message
-      .unwrap()
-      .contains("no verified per-input tool visibility")
-  );
+  let reason = recovered.message.unwrap();
+  assert!(reason.contains("no verified per-input tool visibility"), "{reason}");
   assert!(recovered.session_key.is_none());
   let native = std::fs::read_to_string(requests).unwrap();
   assert!(!native.contains("session/create"));
