@@ -3,9 +3,12 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+const OPENCODE_SESSION: &str = "ses_viewer_fixture";
+
 pub(super) struct HttpPeer {
   pub endpoint: String,
   pub requests: Arc<Mutex<Vec<String>>>,
+  prompts: Arc<Mutex<Vec<Value>>>,
   task: tokio::task::JoinHandle<()>,
 }
 
@@ -14,7 +17,9 @@ impl HttpPeer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
+    let recorded_prompts = prompts.clone();
     let task = tokio::spawn(async move {
       let mut peers = JoinSet::new();
       loop {
@@ -23,6 +28,7 @@ impl HttpPeer {
         };
         let directory = directory.clone();
         let recorded = recorded.clone();
+        let recorded_prompts = recorded_prompts.clone();
         peers.spawn(async move {
           let mut preview = [0u8; 8192];
           loop {
@@ -144,6 +150,21 @@ impl HttpPeer {
               "/api/model" | "/api/command" | "/api/agent" | "/api/provider" => {
                 json!({"location":{"directory":directory},"data":[]})
               }
+              "/api/session/ses_viewer_fixture" => json!({"data":{
+                "id": OPENCODE_SESSION, "location": {"directory":directory}, "title": "Fixture",
+              }}),
+              "/session/ses_viewer_fixture/message" => json!([]),
+              "/api/session/active" => json!({"data":{}}),
+              "/api/session/ses_viewer_fixture/question" | "/api/session/ses_viewer_fixture/permission" => {
+                json!({"data":[]})
+              }
+              "/api/session/ses_viewer_fixture/prompt" => {
+                recorded_prompts.lock().unwrap().push(request.clone());
+                json!({"data":{
+                  "id": request["id"], "sessionID": OPENCODE_SESSION, "prompt": request["prompt"],
+                  "delivery": request["delivery"], "admittedSeq": 1,
+                }})
+              }
               route => panic!("unexpected OpenCode native route {route}"),
             },
             Provider::Dsh => {
@@ -171,6 +192,7 @@ impl HttpPeer {
     Self {
       endpoint,
       requests,
+      prompts,
       task,
     }
   }
@@ -180,4 +202,63 @@ impl Drop for HttpPeer {
   fn drop(&mut self) {
     self.task.abort();
   }
+}
+
+#[tokio::test]
+async fn opencode_explicit_queue_reaches_the_native_session_and_preserves_the_default() {
+  use crate::{
+    input::{Admission, InputTarget},
+    model::{SubmitSessionInputRequest, ViewerProvider},
+    session_supervisor::{SessionSupervisor, SessionTransport, VerifiedSession},
+  };
+
+  let directory = tempfile::tempdir().unwrap();
+  let cwd = directory.path().canonicalize().unwrap();
+  let native = HttpPeer::start(Provider::OpenCode, cwd.to_string_lossy().into_owned()).await;
+  let supervisor = SessionSupervisor::new(None, InteractionService::default()).unwrap();
+  let mut profile = attached_profile(native.endpoint.clone());
+  profile.name = "OpenCode queue fixture".into();
+  profile.provider = Provider::OpenCode;
+  profile.working_directory = Some(cwd.to_string_lossy().into_owned());
+  save_profile(&supervisor.runtimes, profile);
+
+  for (delivery, expected) in [(Some(DeliveryMode::Queue), "queue"), (None, "steer")] {
+    let target = VerifiedSession {
+      session_key: "verified-opencode-fixture".into(),
+      input: InputTarget {
+        provider: ViewerProvider::OpenCode,
+        session_id: OPENCODE_SESSION.into(),
+        session_file: cwd.join("history.sqlite"),
+      },
+      cwd: cwd.clone(),
+    };
+    let request = SubmitSessionInputRequest {
+      session_key: target.session_key.clone(),
+      request_id: uuid::Uuid::new_v4().to_string(),
+      delivery,
+      text: format!("Fixture input for {expected}"),
+      image_ids: Vec::new(),
+      model_selection: None,
+    };
+    let admission = supervisor
+      .submit(target, request.clone(), Vec::new(), SessionTransport::Rpc)
+      .await
+      .unwrap();
+    assert!(matches!(
+      (delivery, admission),
+      (Some(DeliveryMode::Queue), Admission::Queued) | (None, Admission::Accepted)
+    ));
+    let prompts = native.prompts.lock().unwrap();
+    assert_eq!(
+      prompts.last().unwrap(),
+      &json!({
+        "id": format!("msg_tokn_{}", request.request_id),
+        "prompt": {"text": request.text},
+        "delivery": expected,
+        "resume": true,
+      })
+    );
+  }
+  assert_eq!(native.prompts.lock().unwrap().len(), 2);
+  supervisor.shutdown().await;
 }

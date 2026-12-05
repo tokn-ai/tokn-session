@@ -67,11 +67,31 @@ struct ImportRecord {
 struct ImportInput {
   prompt: String,
   routed: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  delivery_mode: Option<RouteDeliveryMode>,
 }
 
 impl ImportInput {
   fn delivery(&self) -> Option<Delivery> {
-    self.routed.then_some(Delivery::Prompt)
+    self.routed.then_some(match self.delivery_mode {
+      Some(RouteDeliveryMode::Queue) => Delivery::Queue,
+      Some(RouteDeliveryMode::Prompt) | None => Delivery::Prompt,
+    })
+  }
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RouteDeliveryMode {
+  Prompt,
+  Queue,
+}
+
+pub(super) fn routed_mode(provider: &str) -> Option<RouteDeliveryMode> {
+  match provider {
+    "grok" => Some(RouteDeliveryMode::Prompt),
+    "opencode" => Some(RouteDeliveryMode::Queue),
+    _ => None,
   }
 }
 
@@ -134,7 +154,16 @@ pub(crate) async fn import(
     peer_cli::get(client, credential, id).await? == request,
     "The peer request changed before delivery. Open it again before importing"
   );
-  let record = claim(&record_path, &binding, &request, ImportInput { prompt, routed: false })?;
+  let record = claim(
+    &record_path,
+    &binding,
+    &request,
+    ImportInput {
+      prompt,
+      routed: false,
+      delivery_mode: None,
+    },
+  )?;
   let record = submit(&record_path, &managed, &receipt, record).await?;
   display_delivery(&record, json)
 }
@@ -155,13 +184,17 @@ pub(super) async fn deliver_routed<G>(
   );
   let prompt = message(credential.member_id, request)?;
   let _operation = Operation::acquire(path)?;
-  let binding = route_binding(path, coordinator)?;
+  let (binding, mode) = route_binding(path, coordinator)?;
   let record_path = record_path(path, request.id);
   if let Some(mut record) = read(&record_path, coordinator, request.id)? {
     record.match_request(request.revision, &prompt)?;
     if record.status.unresolved() && record.input.is_none() {
       // Legacy records were submitted through manual import with default delivery.
-      record.input = Some(ImportInput { prompt, routed: false });
+      record.input = Some(ImportInput {
+        prompt,
+        routed: false,
+        delivery_mode: None,
+      });
       save(&record_path, &record)?;
     }
     return recover_record(&record_path, &binding, record).await;
@@ -186,7 +219,18 @@ pub(super) async fn deliver_routed<G>(
   );
   let record = {
     let _authorization = authorize()?;
-    claim(&record_path, &binding, request, ImportInput { prompt, routed: true })?
+    // Absent mode is the original on-disk encoding for a Grok routed prompt.
+    let delivery_mode = (mode != RouteDeliveryMode::Prompt).then_some(mode);
+    claim(
+      &record_path,
+      &binding,
+      request,
+      ImportInput {
+        prompt,
+        routed: true,
+        delivery_mode,
+      },
+    )?
   };
   Ok(
     submit(&record_path, &managed, &receipt, record)
@@ -202,7 +246,7 @@ pub(super) async fn recover_routed(
   revision: u64,
 ) -> Result<Option<RoutedDelivery>> {
   let _operation = Operation::acquire(path)?;
-  let binding = route_binding(path, coordinator)?;
+  let (binding, _) = route_binding(path, coordinator)?;
   let record_path = record_path(path, request);
   let Some(record) = read(&record_path, coordinator, request)? else {
     return Ok(None);
@@ -214,18 +258,18 @@ pub(super) async fn recover_routed(
   recover_record(&record_path, &binding, record).await.map(Some)
 }
 
-fn route_binding(path: &Path, coordinator: Uuid) -> Result<Binding> {
+fn route_binding(path: &Path, coordinator: Uuid) -> Result<(Binding, RouteDeliveryMode)> {
   let binding = load(path)?;
   ensure!(
     binding.request_id == coordinator
-      && binding.source == "grok"
       && binding
         .observed
         .as_ref()
         .is_some_and(|identity| identity.session_key_digest.is_some()),
-    "The route requires the original verified Grok coordinator"
+    "The route requires the original verified coordinator"
   );
-  Ok(binding)
+  let mode = routed_mode(&binding.source).context("Automatic peer delivery requires a Grok or OpenCode coordinator")?;
+  Ok((binding, mode))
 }
 
 fn claim(path: &Path, binding: &Binding, request: &PeerRequest, input: ImportInput) -> Result<ImportRecord> {
@@ -352,10 +396,11 @@ fn read(path: &Path, coordinator: Uuid, request: Uuid) -> Result<Option<ImportRe
     ensure!(
       record.peer_revision != 0
         && !record.action_id.is_nil()
-        && record
-          .input
-          .as_ref()
-          .is_none_or(|input| record.status.unresolved() && digest(&input.prompt) == record.message_digest),
+        && record.input.as_ref().is_none_or(|input| {
+          record.status.unresolved()
+            && digest(&input.prompt) == record.message_digest
+            && (input.routed || input.delivery_mode.is_none())
+        }),
       "Invalid private peer import record"
     );
   }
@@ -485,6 +530,7 @@ mod tests {
       ImportInput {
         prompt: prompt.clone(),
         routed: true,
+        delivery_mode: None,
       },
     )?;
     let mut saved = read(&path, binding.request_id, request.id)?.unwrap();
@@ -504,6 +550,58 @@ mod tests {
     assert_eq!(delivered.routed_delivery().status, Status::Delivered);
     assert!(delivered.input.is_none());
     assert!(!std::fs::read_to_string(path)?.contains(&request.note));
+    Ok(())
+  }
+
+  #[test]
+  fn routed_input_readback_preserves_open_code_queue_and_legacy_delivery() -> Result<()> {
+    let action = Uuid::new_v4();
+    let prompt = "Inspect the linked PR";
+    let queued = ImportInput {
+      prompt: prompt.into(),
+      routed: true,
+      delivery_mode: routed_mode("opencode"),
+    };
+    let serialized = serde_json::to_value(&queued)?;
+    assert_eq!(serialized["delivery_mode"], "queue");
+    let recovered: ImportInput = serde_json::from_value(serialized)?;
+    assert!(matches!(recovered.delivery(), Some(Delivery::Queue)));
+    let fingerprint =
+      |input: &ImportInput| crate::managed::follow_up_fingerprint(action, &input.prompt, input.delivery());
+    assert_eq!(fingerprint(&queued)?, fingerprint(&recovered)?);
+
+    let grok: ImportInput = serde_json::from_value(json!({ "prompt": prompt, "routed": true }))?;
+    assert!(matches!(grok.delivery(), Some(Delivery::Prompt)));
+    assert!(matches!(routed_mode("grok"), Some(RouteDeliveryMode::Prompt)));
+    let manual: ImportInput = serde_json::from_value(json!({ "prompt": prompt, "routed": false }))?;
+    assert!(manual.delivery().is_none());
+    assert_ne!(fingerprint(&recovered)?, fingerprint(&grok)?);
+    assert_ne!(fingerprint(&recovered)?, fingerprint(&manual)?);
+    assert!(routed_mode("pi").is_none());
+    Ok(())
+  }
+
+  #[test]
+  fn open_code_route_requires_its_original_verified_coordinator() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let conversation = temp.path().join("conversation.json");
+    let binding = super::super::reserve(&conversation, "opencode", temp.path(), "first message", "brief", false)?;
+    let request = binding.request_id;
+    assert!(route_binding(&conversation, request).is_err());
+    tokn_session_storage::update_private_json(&conversation, MAX_IMPORT_BYTES, |existing: Option<Binding>| {
+      let mut binding = existing.unwrap();
+      binding.observed = Some(super::super::ReceiptIdentity {
+        project_id: "fixture".into(),
+        session_key_digest: Some(digest("fixture coordinator")),
+      });
+      Ok(binding)
+    })
+    .map_err(anyhow::Error::msg)?;
+    assert!(matches!(
+      route_binding(&conversation, request)?,
+      (_, RouteDeliveryMode::Queue)
+    ));
+    assert!(route_binding(&conversation, Uuid::new_v4()).is_err());
     Ok(())
   }
 

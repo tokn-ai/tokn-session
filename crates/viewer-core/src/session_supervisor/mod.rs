@@ -267,6 +267,7 @@ impl SessionSupervisor {
     }
     if let Some(delivery) = request.delivery {
       let supported = match target.input.provider {
+        ViewerProvider::OpenCode => delivery == DeliveryMode::Queue,
         ViewerProvider::ZCode => matches!(delivery, DeliveryMode::Guide | DeliveryMode::Queue),
         ViewerProvider::Qoder | ViewerProvider::Grok => delivery == DeliveryMode::Prompt,
         _ => false,

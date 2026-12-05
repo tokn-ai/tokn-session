@@ -230,9 +230,11 @@ Typed peer requests and results have participant-only views and
 separate revisions. Each member can import a selected peer message into their
 original coordinator with a local delivery record. An active sender can mark
 one pending request for routing. The recipient can opt in to one marked request
-from that teammate and task into the original idle Grok coordinator. The same
-private import ledger lets a restarted listener check the exact daemon receipt
-without sending again. The project attention view
+from that teammate and task into the original idle Grok or OpenCode
+coordinator. OpenCode uses native queue delivery to preserve any turn that
+starts during admission. The private import ledger retains the exact mode,
+so a restarted listener can check the daemon receipt without sending again.
+The project attention view
 groups worker input, job interruptions, failed checks, reviews and incoming
 peer requests. The launching runner can inspect the exact worktree for a job
 and assess cleanup eligibility from live worker state, Git registration and
@@ -267,7 +269,9 @@ IDs stay local. Default runs share isolated
 loopback. The runner also accepts `--provider pi` and `--provider opencode`
 for isolated direct dispatch, exact replay, owner input, follow-up, Stop,
 and teammate privacy checks. OpenCode adds the two-coordinator planning,
-peer and approved-worker scenario. With `SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER=1`,
+peer and approved-worker scenario. `SWARM_FIXTURE_OPENCODE_PEER_ROUTE=1`
+checks scoped automatic delivery and exact route recovery on OpenCode.
+With `SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER=1`,
 the Grok fixture stops the reviewer's runner during a held native turn and
 checks that teammates can still see the same job and checkout. It replays
 the dispatch after restart, verifies that the same native session answers
