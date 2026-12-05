@@ -9,10 +9,10 @@ import { swarmErrorCode } from "./SwarmWorktreeInspection";
 import "./SwarmTaskDispatch.css";
 
 const PROBLEMS = {
-  invalid_profile: "Reconnect with the original Swarm profile.",
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  invalid_profile: "Reconnect with the original Dashboard profile.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   unavailable: "The project host is unavailable. Reconnect to check this launch.",
-  cursor_reset: "Refresh the Swarm project connection.",
+  cursor_reset: "Refresh the Dashboard connection.",
   protocol_error: "Tokn could not verify the dispatch response.",
   closed: "Reconnect to check this launch.",
   busy: "A dispatch request is already in progress.",

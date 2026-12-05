@@ -194,7 +194,7 @@ export function SwarmCoordinatorSetup({ connection_id, board_revision, member_na
         </label>
         <label className="swarm-coordinator-setup__consent">
           <input type="checkbox" checked={tools_enabled} onChange={(event) => setToolsEnabled(event.target.checked)} />
-          <span>Allow scoped Swarm tools</span>
+          <span>Allow scoped Dashboard tools</span>
         </label>
         <p className="swarm-workspace__muted">Scoped tools let the coordinator read and add shared tasks, exchange requests with teammates, and start workers you’ve approved.</p>
       </fieldset>
@@ -214,7 +214,7 @@ export function SwarmCoordinatorSetup({ connection_id, board_revision, member_na
         <div><dt>Checkout commit</dt><dd><code>{launch.preview.head}</code></dd></div>
         <div><dt>Base</dt><dd>{launch.preview.base_ref}<code>{launch.preview.base_head}</code></dd></div>
         <div><dt>Checkout state</dt><dd>{launch.preview.dirty ? "Dirty" : "Clean"}</dd></div>
-        <div><dt>Tool access</dt><dd>{launch.preview.tools_enabled ? "Scoped Swarm tools" : "Private conversation"}</dd></div>
+        <div><dt>Tool access</dt><dd>{launch.preview.tools_enabled ? "Scoped Dashboard tools" : "Private conversation"}</dd></div>
         <div><dt>Board revision</dt><dd>{launch.preview.board_revision}</dd></div>
       </dl>
       {busy === null && launch.status !== "previewed" && <p role="status">{launch.status === "check_required"

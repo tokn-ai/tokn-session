@@ -10,9 +10,9 @@ import { swarmErrorCode } from "./SwarmWorktreeInspection";
 
 const PROBLEMS = {
   invalid_profile: "Reconnect with the original teammate profile.",
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   unavailable: "The project is unavailable. Reconnect to check the task.",
-  cursor_reset: "Refresh the Swarm project connection.",
+  cursor_reset: "Refresh the Dashboard connection.",
   protocol_error: "Tokn could not verify the selected task and merge.",
   closed: "Reconnect to check the task.",
   busy: "Another verification is finishing. Try again.",

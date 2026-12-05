@@ -224,16 +224,16 @@ describe("Sidebar session identity", () => {
     renderSidebar([], [], null, undefined, "time", { on_workspace_open: open, workspace_selected: true });
     const entry = screen.getByRole("button", { name: "Workspace" });
     expect(entry).toHaveAttribute("aria-current", "page");
-    expect(screen.queryByRole("button", { name: "Swarm" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Dashboard" })).not.toBeInTheDocument();
     fireEvent.click(entry);
     expect(open).toHaveBeenCalledOnce();
   });
 
-  it("offers Swarm as a separate destination and marks it current when selected", () => {
+  it("offers Dashboard as a separate destination and marks it current when selected", () => {
     const open = vi.fn();
     renderSidebar([], [], null, undefined, "time", { on_workspace_open: vi.fn(), on_swarm_open: open, swarm_selected: true });
     const destinations = within(screen.getByRole("navigation", { name: "Viewer destinations" }));
-    const swarm = destinations.getByRole("button", { name: "Swarm" });
+    const swarm = destinations.getByRole("button", { name: "Dashboard" });
     expect(swarm).toHaveAttribute("aria-current", "page");
     expect(destinations.getByRole("button", { name: "Workspace" })).not.toHaveAttribute("aria-current");
     fireEvent.click(swarm);

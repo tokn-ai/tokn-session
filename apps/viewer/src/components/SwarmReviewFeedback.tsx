@@ -10,10 +10,10 @@ import "./SwarmReviewFeedback.css";
 const MAX_NOTE_BYTES = 1024;
 
 const PROBLEMS = {
-  invalid_profile: "Reconnect with the original Swarm teammate profile.",
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  invalid_profile: "Reconnect with the original Dashboard teammate profile.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   unavailable: "Feedback could not be confirmed. Check its status after reconnecting.",
-  cursor_reset: "Refresh the Swarm connection and check feedback status.",
+  cursor_reset: "Refresh the Dashboard connection and check feedback status.",
   protocol_error: "Tokn could not verify this feedback request.",
   closed: "Reconnect to check this feedback request.",
   busy: "Another feedback request is finishing. Try again.",

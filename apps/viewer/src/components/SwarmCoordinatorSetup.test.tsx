@@ -48,8 +48,8 @@ async function openPreview({ tools_enabled = false } = {}) {
   fireEvent.change(screen.getByRole("textbox", { name: "Worktree path" }), { target: { value: preview.checkout_path } });
   fireEvent.change(screen.getByRole("textbox", { name: "Base ref" }), { target: { value: preview.base_ref } });
   fireEvent.change(screen.getByRole("textbox", { name: "Git remote (optional)" }), { target: { value: "origin" } });
-  expect(screen.getByRole("checkbox", { name: "Allow scoped Swarm tools" })).not.toBeChecked();
-  if (tools_enabled) fireEvent.click(screen.getByRole("checkbox", { name: "Allow scoped Swarm tools" }));
+  expect(screen.getByRole("checkbox", { name: "Allow scoped Dashboard tools" })).not.toBeChecked();
+  if (tools_enabled) fireEvent.click(screen.getByRole("checkbox", { name: "Allow scoped Dashboard tools" }));
   fireEvent.click(screen.getByRole("button", { name: "Preview setup" }));
   return screen.findByRole("button", { name: "Start private coordinator" });
 }
@@ -68,7 +68,7 @@ it("shows the exact worktree and chosen tool scope before confirming the first m
   });
   expect(screen.getByText(preview.repository!)).toBeInTheDocument();
   expect(screen.getByText(preview.head)).toBeInTheDocument();
-  expect(screen.getByText("Scoped Swarm tools")).toBeInTheDocument();
+  expect(screen.getByText("Scoped Dashboard tools")).toBeInTheDocument();
   expect(start).toBeDisabled();
   fireEvent.change(screen.getByRole("textbox", { name: "First message" }), { target: { value: first_message } });
   fireEvent.click(start);

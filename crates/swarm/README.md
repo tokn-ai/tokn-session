@@ -227,7 +227,7 @@ ssh -N -L 127.0.0.1:7668:127.0.0.1:7668 "$project_ssh_host"
 
 ### Follow a shared project in Tokn Viewer
 
-In the local Tokn Viewer desktop workspace, select **Swarm**, enter the folder
+In the local Tokn Viewer desktop workspace, select **Dashboard**, enter the folder
 for your existing teammate profile and the project port, and select **Connect**.
 For an SSH-forwarded project, enter the forwarded local port. The Viewer
 authenticates with the saved profile and certificate pin. Select a task to see

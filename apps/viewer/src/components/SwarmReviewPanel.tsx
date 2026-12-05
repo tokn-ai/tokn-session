@@ -11,8 +11,8 @@ import { SwarmReviewFeedback, type ReviewFeedbackScope } from "./SwarmReviewFeed
 import { swarmErrorCode } from "./SwarmWorktreeInspection";
 
 const PROBLEMS = {
-  invalid_profile: "Reconnect with a valid Swarm teammate profile.",
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  invalid_profile: "Reconnect with a valid Dashboard teammate profile.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   unavailable: "The project host is unavailable. Try again after reconnecting.",
   cursor_reset: "Refresh the project connection and open the review again.",
   protocol_error: "Tokn could not verify the selected review.",

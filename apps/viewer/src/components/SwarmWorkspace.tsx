@@ -20,13 +20,13 @@ const DEFAULT_PORT = 7668;
 const RETRY_DELAY_MS = 750;
 
 const PROBLEMS = {
-  invalid_profile: "Choose a valid Swarm teammate profile folder.",
-  access_revoked: "This profile no longer has access to the Swarm project.",
-  unavailable: "The Swarm project host is unavailable. Check the host and port, then reconnect.",
-  cursor_reset: "The Swarm project activity needs to be refreshed. Reconnect to continue.",
-  protocol_error: "Tokn could not verify the Swarm connection. Check the project host and profile.",
-  closed: "The Swarm connection closed. Reconnect to continue.",
-  busy: "Tokn is finishing a Swarm request. Try again.",
+  invalid_profile: "Choose a valid Dashboard teammate profile folder.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
+  unavailable: "The project host is unavailable. Check the host and port, then reconnect.",
+  cursor_reset: "Reconnect to refresh project activity.",
+  protocol_error: "Tokn could not verify the Dashboard connection. Check the project host and profile.",
+  closed: "The Dashboard connection closed. Reconnect to continue.",
+  busy: "Tokn is finishing a Dashboard request. Try again.",
 } satisfies Record<SwarmWorkspaceError, string>;
 
 type WorkspaceView = { kind: "closed"; problem?: SwarmWorkspaceError }
@@ -506,7 +506,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
     <main className="conversation swarm-workspace" aria-labelledby={heading_id}>
     <header className="swarm-workspace__bar" data-tauri-drag-region>
       {on_sidebar_open && <button type="button" aria-label="Open sessions" className="mobile-sidebar-button icon-button" onClick={on_sidebar_open}><PanelIcon /></button>}
-      <h1 id={heading_id} ref={heading} tabIndex={-1}>Swarm</h1>
+      <h1 id={heading_id} ref={heading} tabIndex={-1}>Dashboard</h1>
       {member && <span className="swarm-workspace__identity">Connected as {member.name}</span>}
       {view.kind !== "closed" && <button className="secondary-button swarm-workspace__leave" type="button" onClick={() => leave()}>
         {view.kind === "connecting" ? "Cancel" : "Disconnect"}
@@ -527,7 +527,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
           review_key: review && inspection ? reviewReadKey(review, inspection) : null,
         }))} />
         {task ? <div className="swarm-workspace__layout">
-          <nav aria-label="Swarm tasks" className="swarm-workspace__tasks">
+          <nav aria-label="Dashboard tasks" className="swarm-workspace__tasks">
             <h2>Tasks</h2>
             <ul>{view.snapshot.tasks.map((item) => <li key={item.id}>
               <button type="button" aria-pressed={task.id === item.id} aria-controls={detail_id}
@@ -541,7 +541,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
         </div> : <p className="swarm-workspace__muted" role="status">No tasks yet</p>}
       </div> : <div className="swarm-workspace__content">
         <form className="swarm-workspace__form" onSubmit={(event) => { void connect(event); }} aria-busy={view.kind === "connecting"}>
-          <h2>Open a Swarm project</h2>
+          <h2>Open a Dashboard project</h2>
           <label>Profile folder
             <input type="text" autoComplete="off" spellCheck={false} placeholder="~/path/to/profile" value={profile_dir}
               onChange={(event) => setProfileDir(event.target.value)} required disabled={view.kind === "connecting"} />
