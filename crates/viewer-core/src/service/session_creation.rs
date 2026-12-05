@@ -179,9 +179,7 @@ impl ViewerService {
       message: receipt.message.or_else(|| match receipt.phase {
         CreationPhase::Admitted => Some("Preparing the selected agent runtime…".into()),
         CreationPhase::NativeKnown => Some("Session created. Sending the first message…".into()),
-        CreationPhase::HistoryPending => {
-          Some("Waiting for the saved conversation. Check this session again to refresh its history.".into())
-        }
+        CreationPhase::HistoryPending => Some("Waiting for the saved conversation…".into()),
         _ => None,
       }),
       last_turn_error: None,
@@ -740,19 +738,24 @@ impl HistoryPublisher {
       .as_ref()
       .and_then(|created| created.native.history_path.as_ref())
     {
+      let canonical = match path.canonicalize() {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+      };
       let roots = self.repository.file_session_roots(provider)?;
-      let candidate = path.canonicalize().unwrap_or_else(|_| path.clone());
+      let candidate = canonical.as_deref().unwrap_or(path);
       if !roots
         .iter()
         .any(|root| candidate.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone())))
       {
         return Err("The new history is outside this machine's configured session sources. Add its history root in Settings, then check this creation again.".into());
       }
-      if !path.exists() {
+      let Some(canonical) = canonical else {
         return Ok(None);
-      }
+      };
       if provider == ViewerProvider::Codex {
-        let native = tokn_session_codex::history_header(path)?;
+        let native = tokn_session_codex::history_header(&canonical)?;
         let payload = &native.native()["payload"];
         if payload["id"].as_str() != Some(id)
           || payload["cwd"]
@@ -765,7 +768,6 @@ impl HistoryPublisher {
           return Err("The created Codex history does not match its native identity and project folder".into());
         }
       }
-      let canonical = path.canonicalize().map_err(|error| error.to_string())?;
       self.repository.session_header_at_path(provider, &canonical)?
     } else {
       let matching = self

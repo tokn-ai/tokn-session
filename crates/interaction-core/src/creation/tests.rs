@@ -2,6 +2,7 @@ use super::*;
 use crate::runtime::NativeSessionDescriptor;
 use crate::{Capabilities, HiddenTools, ImageInput, SessionTarget};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 struct Host {
   creates: AtomicUsize,
@@ -13,6 +14,9 @@ struct Host {
   initial_models: Mutex<Vec<Option<ModelIdentity>>>,
   initial_hidden_tools: Mutex<Vec<HiddenTools>>,
   history_ready: AtomicBool,
+  history_attempts: AtomicUsize,
+  history_wait: Mutex<Option<oneshot::Receiver<()>>>,
+  history_started: Notify,
   started: Notify,
   create_wait: Mutex<Option<oneshot::Receiver<()>>>,
   send_wait: Mutex<Option<oneshot::Receiver<()>>>,
@@ -31,6 +35,9 @@ impl Default for Host {
       initial_models: Mutex::new(Vec::new()),
       initial_hidden_tools: Mutex::new(Vec::new()),
       history_ready: AtomicBool::new(false),
+      history_attempts: AtomicUsize::new(0),
+      history_wait: Mutex::new(None),
+      history_started: Notify::new(),
       started: Notify::new(),
       create_wait: Mutex::new(None),
       send_wait: Mutex::new(None),
@@ -131,6 +138,12 @@ impl CreationHost for Host {
   }
   fn publish_history<'a>(&'a self, receipt: &'a CreationSnapshot) -> AdapterFuture<'a, Result<Option<String>, String>> {
     Box::pin(async move {
+      self.history_attempts.fetch_add(1, Ordering::SeqCst);
+      let wait = self.history_wait.lock().unwrap().take();
+      if let Some(wait) = wait {
+        self.history_started.notify_one();
+        let _ = wait.await;
+      }
       Ok(
         self
           .history_ready
@@ -936,6 +949,103 @@ async fn cancellation_unblocks_an_in_flight_initial_admission_without_closing_it
   assert!(host.cancels.load(Ordering::SeqCst) >= 1);
   manager.create(request).await.unwrap();
   assert_eq!(host.sends.load(Ordering::SeqCst), 1);
+}
+
+fn pending_history_fixture(directory: &Path, host: Arc<Host>) -> (CreationManager, String) {
+  let path = directory.join("creation.json");
+  let mut receipt = published_receipt(directory);
+  receipt.phase = CreationPhase::HistoryPending;
+  receipt.session_key = None;
+  let id = receipt.request_id.clone();
+  let (store, _) = Store::new(Some(path.clone())).unwrap();
+  assert!(store.admit(receipt).unwrap().1.is_some());
+  (CreationManager::new(Some(path), host).unwrap(), id)
+}
+
+async fn block_history_reconciliation(
+  manager: &CreationManager,
+  host: &Host,
+  id: &str,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<Result<(), String>>) {
+  let (release, wait) = oneshot::channel();
+  *host.history_wait.lock().unwrap() = Some(wait);
+  let manager = manager.clone();
+  let id = id.to_owned();
+  let reconcile = tokio::spawn(async move { manager.reconcile_pending_history(&id).await });
+  tokio::time::timeout(Duration::from_secs(3), host.history_started.notified())
+    .await
+    .expect("reconciliation reached the history publisher");
+  (release, reconcile)
+}
+
+#[tokio::test]
+async fn stop_waits_for_local_history_reconciliation_and_prevents_another_attempt() {
+  let directory = tempfile::tempdir().unwrap();
+  let host = Arc::new(Host::default());
+  let (manager, id) = pending_history_fixture(directory.path(), host.clone());
+  assert_eq!(manager.pending_history_requests(), vec![id.clone()]);
+  let (release, reconcile) = block_history_reconciliation(&manager, &host, &id).await;
+
+  let stop = manager.cancel(&id);
+  tokio::pin!(stop);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(100), &mut stop)
+      .await
+      .is_err(),
+    "Stop must wait for same-host reconciliation to release the request lease"
+  );
+  release.send(()).unwrap();
+  reconcile.await.unwrap().unwrap();
+  let cancelled = tokio::time::timeout(Duration::from_secs(3), &mut stop)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert!(cancelled.cancel_requested);
+  assert_eq!(cancelled.first_input, FirstInputState::Accepted);
+  assert!(cancelled.session_key.is_none());
+  assert!(manager.pending_history_requests().is_empty());
+
+  host.history_ready.store(true, Ordering::SeqCst);
+  manager.reconcile_pending_history(&id).await.unwrap();
+  let saved = manager.0.store.latest(&id).unwrap().unwrap();
+  assert!(saved.cancel_requested);
+  assert!(saved.session_key.is_none());
+  assert_eq!(host.history_attempts.load(Ordering::SeqCst), 1);
+  assert_eq!(host.creates.load(Ordering::SeqCst), 0);
+  assert_eq!(host.sends.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn shutdown_drains_history_reconciliation_when_its_caller_is_dropped() {
+  let directory = tempfile::tempdir().unwrap();
+  let host = Arc::new(Host::default());
+  let (manager, id) = pending_history_fixture(directory.path(), host.clone());
+  let (release, caller) = block_history_reconciliation(&manager, &host, &id).await;
+  caller.abort();
+  assert!(caller.await.unwrap_err().is_cancelled());
+
+  let shutdown = manager.shutdown();
+  tokio::pin!(shutdown);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(100), &mut shutdown)
+      .await
+      .is_err(),
+    "shutdown must wait for the admitted publication after its caller disappears"
+  );
+  host.history_ready.store(true, Ordering::SeqCst);
+  release.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(3), &mut shutdown)
+    .await
+    .unwrap();
+
+  let saved = manager.0.store.latest(&id).unwrap().unwrap();
+  assert_eq!(saved.session_key, Some(format!("verified-{id}")));
+  assert_eq!(saved.phase, CreationPhase::Ready);
+  assert_eq!(saved.first_input, FirstInputState::Accepted);
+  assert_eq!(host.history_attempts.load(Ordering::SeqCst), 1);
+  assert_eq!(host.creates.load(Ordering::SeqCst), 0);
+  assert_eq!(host.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

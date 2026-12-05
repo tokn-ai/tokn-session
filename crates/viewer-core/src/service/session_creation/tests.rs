@@ -286,6 +286,16 @@ impl CodexPeer {
   }
 
   async fn start_with_model(history: PathBuf, cwd: PathBuf, supports_images: bool, actual_model: &'static str) -> Self {
+    Self::start_with_rollout(history, cwd, supports_images, actual_model, true).await
+  }
+
+  async fn start_with_rollout(
+    history: PathBuf,
+    cwd: PathBuf,
+    supports_images: bool,
+    actual_model: &'static str,
+    write_rollout_on_turn_start: bool,
+  ) -> Self {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -336,8 +346,8 @@ impl CodexPeer {
               "thread/turns/list" => json!({"data":if active {vec![json!({"id":"test-turn","status":"inProgress","items":[]})]}else{Vec::new()},"nextCursor":null}),
               "model/list" => json!({"data":[{"id":"test-model","model":"test-model","displayName":"Test","inputModalities":if supports_images {vec!["text","image"]}else{vec!["text"]}}],"nextCursor":null}),
               "turn/start" => {
-                if !history.exists() {
-                  std::fs::write(&history, format!("{}\n", json!({"type":"session_meta","payload":{"id":"created-codex","cwd":cwd,"timestamp":"2026-10-25T00:00:00Z","model_provider":"test"}}))).unwrap();
+                if write_rollout_on_turn_start && !history.exists() {
+                  write_codex_fixture_rollout(&history, &cwd);
                 }
                 active = true;
                 json!({"turn":{"id":"test-turn","status":"inProgress","items":[]}})
@@ -388,6 +398,16 @@ impl Drop for CodexPeer {
   }
 }
 
+fn write_codex_fixture_rollout(path: &Path, cwd: &Path) {
+  let row = json!({
+    "type": "session_meta",
+    "payload": {"id": "created-codex", "cwd": cwd, "timestamp": "2026-10-25T00:00:00Z", "model_provider": "test"},
+  });
+  let staged = path.with_extension("pending");
+  std::fs::write(&staged, format!("{row}\n")).unwrap();
+  std::fs::rename(staged, path).unwrap();
+}
+
 fn request(project: &crate::workspace::RegisteredProject) -> CreateProjectSessionRequest {
   CreateProjectSessionRequest {
     request_id: uuid::Uuid::new_v4().to_string(),
@@ -399,6 +419,185 @@ fn request(project: &crate::workspace::RegisteredProject) -> CreateProjectSessio
     runtime_revision: None,
     runtime_plan_id: None,
     model: None,
+  }
+}
+
+#[tokio::test]
+async fn codex_delayed_history_reaches_a_passive_viewer_subscription() {
+  assert_delayed_codex_history_publication(false).await;
+}
+
+#[tokio::test]
+async fn codex_delayed_history_reaches_a_passive_viewer_subscription_after_restart() {
+  assert_delayed_codex_history_publication(true).await;
+}
+
+async fn assert_delayed_codex_history_publication(restart_before_publication: bool) {
+  let directory = tempfile::tempdir().unwrap();
+  let history_root = directory.path().join("codex");
+  let state_dir = directory.path().join("viewer");
+  std::fs::create_dir(&history_root).unwrap();
+  let history = history_root.join("delayed.jsonl");
+  let service = persistent_codex_fixture(&history_root, &state_dir);
+  let project = project(&service, &directory.path().join("project"));
+  let cwd = PathBuf::from(&project.folder_path);
+  let peer = CodexPeer::start_with_rollout(history.clone(), cwd.clone(), true, "test-model", false).await;
+  save_profile(&service, LiveProvider::Codex, peer.endpoint.clone(), None, true).await;
+  let runtime = crate::runtime::ViewerRuntime::start(service.clone());
+  let mut events = runtime.events.subscribe();
+  let creation = request(&project);
+  let request_id = creation.request_id.clone();
+  service.create_project_session(creation).await.unwrap();
+
+  let pending = wait_for_creation_event(&service, &mut events, &request_id, CreationPhase::HistoryPending).await;
+  assert_eq!(pending["creation_input_state"], "accepted");
+  assert_eq!(pending["session_id"], "created-codex");
+  assert!(pending["session_key"].is_null());
+  assert_eq!(peer.count("thread/start"), 1);
+  assert_eq!(peer.count("turn/start"), 1);
+  assert!(!history.exists());
+
+  // The pending event is emitted before the workflow's final publication
+  // attempt. Its durable lease is released only after that attempt returns.
+  // Keep history absent until then, so that attempt cannot satisfy this test.
+  let lease_path = state_dir.join(format!("session-create-{request_id}.lease"));
+  let lease = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      if let Some(lease) = tokn_session_storage::try_acquire_private_lock(&lease_path).unwrap() {
+        return lease;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("the original creation worker still holds its request lease");
+  let receipt_request = ManagedSessionRequest {
+    request_id: Some(request_id.clone()),
+    session_key: None,
+  };
+  let retained = service
+    .get_managed_session_receipt(receipt_request.clone())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(retained.creation_phase, Some(CreationPhase::HistoryPending));
+  assert!(retained.session_key.is_none());
+  drop(lease);
+
+  let (service, runtime, mut events) = if restart_before_publication {
+    drop(events);
+    drop(runtime);
+    service.sessions.shutdown().await;
+    drop(service);
+
+    let service = persistent_codex_fixture(&history_root, &state_dir);
+    let pending = service
+      .get_managed_session_receipt(receipt_request.clone())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(pending.creation_phase, Some(CreationPhase::HistoryPending));
+    assert_eq!(pending.creation_input_state, Some(FirstInputState::Accepted));
+    assert_eq!(pending.session_id.as_deref(), Some("created-codex"));
+    assert!(pending.session_key.is_none());
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+    let retained_project = service
+      .session_index
+      .get_registered_project(&project.project_id)
+      .unwrap()
+      .expect("the restarted Viewer lost the registered project");
+    assert_eq!(retained_project.folder_path, project.folder_path);
+    let runtime = crate::runtime::ViewerRuntime::start(service.clone());
+    let events = runtime.events.subscribe();
+    (service, runtime, events)
+  } else {
+    (service, runtime, events)
+  };
+
+  assert!(!history.exists());
+  write_codex_fixture_rollout(&history, &cwd);
+  let published = wait_for_creation_event(&service, &mut events, &request_id, CreationPhase::Ready).await;
+  assert_eq!(published["creation_input_state"], "accepted");
+  assert_eq!(published["session_id"], "created-codex");
+  let key = published["session_key"].as_str().expect("missing verified session key");
+  let locator = decode_session_key(key).unwrap();
+  assert_eq!(locator.provider, ViewerProvider::Codex);
+  assert_eq!(locator.session_id, "created-codex");
+  assert_eq!(locator.source_path, history.canonicalize().unwrap());
+  assert_eq!(peer.count("thread/start"), 1);
+  assert_eq!(peer.count("turn/start"), 1);
+  assert_eq!(peer.count("thread/resume"), 0);
+  if restart_before_publication {
+    assert_eq!(peer.count("initialize"), 1);
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  }
+
+  drop(events);
+  drop(runtime);
+  service.sessions.shutdown().await;
+  let reopened = persistent_codex_fixture(&history_root, &state_dir);
+  let persisted = reopened
+    .get_managed_session_receipt(receipt_request)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(persisted.session_key.as_deref(), Some(key));
+  assert_eq!(persisted.creation_phase, Some(CreationPhase::Ready));
+  assert_eq!(persisted.creation_input_state, Some(FirstInputState::Accepted));
+  assert!(reopened.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  reopened.sessions.shutdown().await;
+}
+
+fn persistent_codex_fixture(history_root: &Path, state_dir: &Path) -> ViewerService {
+  std::fs::create_dir_all(state_dir).unwrap();
+  let index = SessionIndex::open(&state_dir.join("session-index.sqlite")).unwrap();
+  let repository = Arc::new(Repository {
+    provider: ViewerProvider::Codex,
+    location: history_root.to_path_buf(),
+  });
+  let mut viewer = ViewerService::new_with_index(repository, Arc::new(index));
+  viewer.sessions =
+    crate::session_supervisor::SessionSupervisor::new(Some(state_dir.to_path_buf()), viewer.interactions.clone())
+      .unwrap();
+  viewer
+    .sessions
+    .runtimes
+    .set_discovery_environment(crate::rpc_runtime::discovery::DiscoveryEnvironment::default());
+  viewer
+}
+
+async fn wait_for_creation_event(
+  service: &ViewerService,
+  events: &mut tokio::sync::broadcast::Receiver<crate::runtime::ViewerEvent>,
+  request_id: &str,
+  phase: CreationPhase,
+) -> Value {
+  let phase = json!(phase);
+  let observed = tokio::time::timeout(Duration::from_secs(8), async {
+    loop {
+      let event = events.recv().await.unwrap();
+      for event in event.for_local_viewer() {
+        if event.event == "managed-session-changed"
+          && event.payload["request_id"] == request_id
+          && event.payload["creation_phase"] == phase
+        {
+          return event.payload;
+        }
+      }
+    }
+  })
+  .await;
+  match observed {
+    Ok(event) => event,
+    Err(_) => {
+      let retained = service
+        .get_managed_session_receipt(ManagedSessionRequest {
+          request_id: Some(request_id.into()),
+          session_key: None,
+        })
+        .await;
+      panic!("the passive Viewer subscription did not observe creation phase {phase}. Retained receipt {retained:?}");
+    }
   }
 }
 
