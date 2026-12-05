@@ -327,6 +327,7 @@ async fn create(
           model: None,
           initial_mcp_servers: servers,
           provider_options: None,
+          requires_per_input_tool_visibility: false,
         },
       )
       .await?,

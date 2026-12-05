@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 34;
+pub const SDK_PROTOCOL_VERSION: u32 = 35;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {

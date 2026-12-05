@@ -48,6 +48,8 @@ pub struct CreateSessionWithExtensionsRequest {
   pub initial_codex_dynamic_tools: Vec<CodexDynamicTool>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub initial_zcode_subagent_configuration: Option<tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration>,
+  #[serde(default, skip_serializing_if = "tokn_interaction_core::HiddenTools::is_empty")]
+  pub initial_hidden_tools: tokn_interaction_core::HiddenTools,
 }
 
 impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
@@ -59,6 +61,7 @@ impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
       initial_opencode_tool_denials: Default::default(),
       initial_codex_dynamic_tools: Vec::new(),
       initial_zcode_subagent_configuration: None,
+      initial_hidden_tools: Default::default(),
     }
   }
 }

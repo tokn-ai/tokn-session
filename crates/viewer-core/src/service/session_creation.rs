@@ -11,8 +11,16 @@ use tokn_interaction_core::creation::{
 use tokn_interaction_core::runtime::{CreateNativeSessionRequest, CreatedNativeSession, RuntimeSelection};
 use tokn_interaction_core::runtime_plan::RuntimePlan;
 use tokn_interaction_core::{
-  AdapterFuture, Command, ErrorKind, InteractionError, McpServer, MessageInput, Provider as LiveProvider, Reply,
+  AdapterFuture, Command, DeliveryMode, ErrorKind, HiddenTools, InteractionError, McpServer, MessageInput,
+  Provider as LiveProvider, Reply,
 };
+
+#[derive(Default)]
+pub(super) struct SessionCreationExtensions {
+  pub mcp_servers: Vec<McpServer>,
+  pub provider_options: Option<ProviderCreationOptions>,
+  pub hidden_tools: HiddenTools,
+}
 
 #[derive(Clone)]
 struct HistoryPublisher {
@@ -250,11 +258,10 @@ impl ViewerService {
   pub(super) async fn existing_rpc_creation(
     &self,
     request: &crate::workspace::CreateProjectSessionRequest,
-    initial_mcp_servers: &[McpServer],
-    provider_options: Option<&ProviderCreationOptions>,
+    extensions: &SessionCreationExtensions,
   ) -> Result<Option<crate::workspace::ManagedSessionSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
-    let Some(existing) = self.matching_rpc_creation(request, initial_mcp_servers, provider_options)? else {
+    let Some(existing) = self.matching_rpc_creation(request, extensions)? else {
       return Ok(None);
     };
     self
@@ -277,8 +284,7 @@ impl ViewerService {
   pub(super) fn matching_rpc_creation(
     &self,
     request: &crate::workspace::CreateProjectSessionRequest,
-    initial_mcp_servers: &[McpServer],
-    provider_options: Option<&ProviderCreationOptions>,
+    extensions: &SessionCreationExtensions,
   ) -> Result<Option<CreationSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -310,6 +316,7 @@ impl ViewerService {
       working_directory: existing.working_directory.clone(),
       input: MessageInput {
         text: request.prompt.clone(),
+        hidden_tools: extensions.hidden_tools.clone(),
         ..Default::default()
       },
       image_ids: request.image_ids.clone(),
@@ -320,8 +327,8 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
-      initial_mcp_servers: initial_mcp_servers.to_vec(),
-      provider_options: provider_options.cloned(),
+      initial_mcp_servers: extensions.mcp_servers.clone(),
+      provider_options: extensions.provider_options.clone(),
     };
     manager
       .receipt(&intent)
@@ -355,8 +362,7 @@ impl ViewerService {
     project: crate::workspace::RegisteredProject,
     images: Vec<crate::images::ResolvedImage>,
     runtime_plan: RuntimePlan,
-    initial_mcp_servers: Vec<McpServer>,
-    provider_options: Option<ProviderCreationOptions>,
+    extensions: SessionCreationExtensions,
   ) -> Result<crate::workspace::ManagedSessionSnapshot, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -371,6 +377,7 @@ impl ViewerService {
           data: base64::engine::general_purpose::STANDARD.encode(image.bytes.as_slice()),
         })
         .collect(),
+      hidden_tools: extensions.hidden_tools,
       ..Default::default()
     };
     let intent = CreationRequest {
@@ -387,8 +394,8 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
-      initial_mcp_servers,
-      provider_options,
+      initial_mcp_servers: extensions.mcp_servers,
+      provider_options: extensions.provider_options,
     };
     let snapshot = manager.create(intent).await.map_err(|error| {
       if error.kind == ErrorKind::Uncertain {
@@ -547,6 +554,7 @@ impl CreationHost for Host {
             model: request.model.clone(),
             initial_mcp_servers: request.initial_mcp_servers.clone(),
             provider_options: request.provider_options.clone(),
+            requires_per_input_tool_visibility: !request.input.hidden_tools.is_empty(),
           },
         )
         .await
@@ -618,19 +626,20 @@ impl CreationHost for Host {
         // A model read cannot pin the execution intent across a later change.
         input.model = model.cloned();
       }
+      let masked = !input.hidden_tools.is_empty();
+      let delivery = if masked {
+        // ZCode preserves the mask on Queue, including when idle at the first prompt.
+        DeliveryMode::Queue
+      } else {
+        crate::session_supervisor::rpc_message_delivery(created.provider)
+      };
       match self
         .runtimes
-        .execute_created(
-          created,
-          request_id.to_owned(),
-          Command::Message {
-            input,
-            delivery: crate::session_supervisor::rpc_message_delivery(created.provider),
-          },
-        )
+        .execute_created(created, request_id.to_owned(), Command::Message { input, delivery })
         .await?
       {
-        Reply::Admission(_) | Reply::Acknowledged => Ok(()),
+        Reply::Admission(_) => Ok(()),
+        Reply::Acknowledged if !masked => Ok(()),
         _ => Err(InteractionError::uncertain(
           "The first message's admission was not confirmed. Check the existing session before sending again.",
         )),

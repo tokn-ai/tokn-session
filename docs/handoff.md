@@ -412,6 +412,11 @@ SDK protocol 34 reports session-level subagent support from verified
 history and cached runtime state. It reports saved settings, child
 listing, Stop, and child interactions separately. The read helps SDK
 clients choose attachment or recovery without making a native request.
+SDK protocol 35 lets prepared ZCode launches hide exact tool names on the
+first parent prompt through Queue admission. The daemon verifies support on
+the selected runtime before creating the native session. Prepared recovery
+matches the same set of names after restart. Saved permissions, ordinary
+child tools, and later prompts keep their existing native settings.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

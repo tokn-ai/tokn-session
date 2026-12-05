@@ -50,6 +50,8 @@ pub struct CreateSession {
   initial_codex_dynamic_tools: Vec<CodexDynamicTool>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   initial_zcode_subagent_configuration: Option<ZCodeSubagentConfiguration>,
+  #[serde(default, skip_serializing_if = "HiddenTools::is_empty")]
+  initial_hidden_tools: HiddenTools,
   #[serde(flatten)]
   request: Launch,
 }
@@ -212,6 +214,17 @@ impl CreateSession {
     Ok(self)
   }
 
+  /// Hide exact model-tool names for the first parent prompt of a verified
+  /// ZCode launch. The daemon uses native Queue admission for this input.
+  pub fn with_initial_hidden_tools(
+    mut self,
+    tools: impl IntoIterator<Item = impl Into<String>>,
+  ) -> Result<Self, Error> {
+    self.initial_hidden_tools = HiddenTools::new(tools)?;
+    self.validate_initial_hidden_tools()?;
+    Ok(self)
+  }
+
   /// Deny exact native OpenCode tool actions for this new session. The policy
   /// is part of the prepared launch and is verified before the first prompt.
   pub fn with_opencode_tool_denials(
@@ -237,6 +250,15 @@ impl CreateSession {
     if !self.initial_opencode_tool_denials.is_empty() && self.provider() != Provider::OpenCode {
       return Err(Error::InvalidRequest(
         "OpenCode tool denials require an OpenCode session.".into(),
+      ));
+    }
+    Ok(())
+  }
+
+  fn validate_initial_hidden_tools(&self) -> Result<(), Error> {
+    if !self.initial_hidden_tools.is_empty() && self.provider() != Provider::ZCode {
+      return Err(Error::InvalidRequest(
+        "First-prompt tool visibility requires a ZCode session.".into(),
       ));
     }
     Ok(())
@@ -274,6 +296,7 @@ impl CreateSession {
       initial_opencode_tool_denials: self.initial_opencode_tool_denials.clone(),
       initial_codex_dynamic_tools: self.initial_codex_dynamic_tools.clone(),
       initial_zcode_subagent_configuration: self.initial_zcode_subagent_configuration.clone(),
+      initial_hidden_tools: self.initial_hidden_tools.clone(),
     }
   }
 
@@ -282,6 +305,7 @@ impl CreateSession {
     validate_initial_grok_subagents(self.provider(), &self.initial_grok_subagents)?;
     validate_initial_codex_dynamic_tools(self.provider(), &self.initial_codex_dynamic_tools)?;
     validate_initial_zcode_subagent_configuration(self.provider(), self.initial_zcode_subagent_configuration.as_ref())?;
+    self.validate_initial_hidden_tools()?;
     self.validate_opencode_tool_denials()
   }
 
@@ -343,6 +367,7 @@ impl Client {
       && launch.initial_opencode_tool_denials.is_empty()
       && launch.initial_codex_dynamic_tools.is_empty()
       && launch.initial_zcode_subagent_configuration.is_none()
+      && launch.initial_hidden_tools.is_empty()
     {
       self.request("create_project_session", launch.wire_request()).await?
     } else {
@@ -453,6 +478,7 @@ fn prepare(
     initial_opencode_tool_denials: SessionToolDenials::default(),
     initial_codex_dynamic_tools: Vec::new(),
     initial_zcode_subagent_configuration: None,
+    initial_hidden_tools: HiddenTools::default(),
     request: Launch {
       project_id: options.project_id.clone(),
       provider,
@@ -1236,6 +1262,71 @@ mod tests {
     let prepared = restored.prepared_request();
     assert_eq!(prepared.creation.request_id, request_id.to_string());
     assert_eq!(prepared.initial_mcp_servers, vec![stdio]);
+  }
+
+  #[test]
+  fn saved_launch_preserves_canonical_first_prompt_hidden_tools() {
+    let request_id = Uuid::new_v4();
+    let draft = prepare(&launch_options(), Provider::ZCode, None, request_id, "prompt".into()).unwrap();
+    let ordinary = serde_json::to_value(&draft).unwrap();
+    assert!(ordinary.get("initial_hidden_tools").is_none());
+    let restored: CreateSession = serde_json::from_value(ordinary.clone()).unwrap();
+    assert!(restored.prepared_request().initial_hidden_tools.is_empty());
+    assert!(
+      serde_json::to_value(restored.prepared_request())
+        .unwrap()
+        .get("initial_hidden_tools")
+        .is_none()
+    );
+
+    let first = draft
+      .clone()
+      .with_initial_hidden_tools(["mcp__fixture__lookup", "WebFetch", "Read"])
+      .unwrap();
+    let reordered = draft
+      .with_initial_hidden_tools(["Read", "mcp__fixture__lookup", "WebFetch"])
+      .unwrap();
+    let serialized = serde_json::to_value(&first).unwrap();
+    assert_eq!(serialized, serde_json::to_value(reordered).unwrap());
+    assert_eq!(
+      serialized["initial_hidden_tools"],
+      json!(["Read", "WebFetch", "mcp__fixture__lookup"])
+    );
+
+    let restored: CreateSession = serde_json::from_value(serialized).unwrap();
+    restored.validate_extensions().unwrap();
+    let prepared = restored.prepared_request();
+    assert_eq!(prepared.creation.request_id, request_id.to_string());
+    assert_eq!(
+      prepared.initial_hidden_tools,
+      first.prepared_request().initial_hidden_tools
+    );
+    let cleared = restored.with_initial_hidden_tools(Vec::<String>::new()).unwrap();
+    assert_eq!(serde_json::to_value(cleared).unwrap(), ordinary);
+  }
+
+  #[test]
+  fn first_prompt_hidden_tools_require_exact_names_and_zcode() {
+    let options = launch_options();
+    let zcode = prepare(&options, Provider::ZCode, None, Uuid::new_v4(), "prompt".into()).unwrap();
+    assert!(zcode.clone().with_initial_hidden_tools(["Web*"]).is_err());
+    assert!(
+      zcode
+        .clone()
+        .with_initial_hidden_tools(["WebFetch", "WebFetch"])
+        .is_err()
+    );
+    let opencode = prepare(&options, Provider::OpenCode, None, Uuid::new_v4(), "prompt".into()).unwrap();
+    assert!(matches!(
+      opencode.with_initial_hidden_tools(["WebFetch"]),
+      Err(Error::InvalidRequest(_))
+    ));
+
+    let launch = zcode.with_initial_hidden_tools(["WebFetch"]).unwrap();
+    let mut foreign = serde_json::to_value(launch).unwrap();
+    foreign["provider"] = json!("open_code");
+    let foreign: CreateSession = serde_json::from_value(foreign).unwrap();
+    assert!(matches!(foreign.validate_extensions(), Err(Error::InvalidRequest(_))));
   }
 
   #[test]

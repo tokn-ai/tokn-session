@@ -274,6 +274,13 @@ call it. Runtime and profile MCP settings have their own APIs.
 
 ### ZCode tool visibility
 
+On a verified ZCode CLI 0.18.0 launch, call
+`launch.with_initial_hidden_tools(["WebFetch", "WebSearch"])?` to hide those
+exact tools from the first parent prompt. The daemon uses native Queue
+admission, which starts the input when the session is idle. Agent children
+use their own tool configuration. Save the prepared launch for exact recovery
+of the first prompt and its hidden tool names.
+
 After attaching to ZCode CLI 0.18.0, inspect
 `session.input_status().await?.per_input_tool_visibility`. Supply exact
 model-visible names on a message with explicit `Queue` delivery.

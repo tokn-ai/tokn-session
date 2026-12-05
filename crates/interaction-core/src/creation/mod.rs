@@ -846,6 +846,11 @@ fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
   validate_request_id(&request.request_id).map_err(InteractionError::invalid)?;
   crate::managed_sessions::validate_image_ids(&request.image_ids).map_err(InteractionError::invalid)?;
   crate::validate_mcp_servers(&request.initial_mcp_servers)?;
+  if !request.input.hidden_tools.is_empty() && request.provider != Provider::ZCode {
+    return Err(InteractionError::unsupported(
+      "Hiding tools on the first input requires a ZCode session",
+    ));
+  }
   if request.project_id.is_empty()
     || request.project_id.len() > 128
     || request.project_id.chars().any(char::is_control)
@@ -914,6 +919,13 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
   if let Some(options) = &request.provider_options {
     hash.update(b"\0provider-creation-options-v1\0");
     hash.update(&options.0);
+  }
+  if !request.input.hidden_tools.is_empty() {
+    hash.update(b"\0initial-hidden-tools-v1\0");
+    hash.update(
+      serde_json::to_vec(&request.input.hidden_tools)
+        .map_err(|_| InteractionError::invalid("Invalid first-input hidden tools"))?,
+    );
   }
   Ok(format!("{:x}", hash.finalize()))
 }
