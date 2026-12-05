@@ -47,6 +47,7 @@ impl ZCodeAdapter {
       return Err(not_ready());
     }
     let next_generation = before.generation.checked_add(1).ok_or_else(not_ready)?;
+    let subagents = inner.active_subagent_configuration(id, before.generation)?;
     inner.verify_mcp_apply_idle(id, &before).await?;
     inner.check_target(target)?;
 
@@ -59,6 +60,11 @@ impl ZCodeAdapter {
       .insert(id.to_owned(), Activation::Pending);
     inner.stop_for_mcp_apply(id, &before).await?;
     inner.clear_session_subscription(id);
+    inner.retire_subagent_configuration(id);
+    let profile_activation = inner.begin_subagent_configuration(id, next_generation, subagents)?;
+    if let Some(activation) = &profile_activation {
+      activation.dispatched();
+    }
     let snapshot = inner.resume_mcp_snapshot(id, &configuration).await?;
     inner
       .verify_mcp_generation(id, next_generation)
@@ -69,6 +75,9 @@ impl ZCodeAdapter {
       .await
       .map_err(|_| unconfirmed_activation())?;
     inner.check_target(target).map_err(|_| unconfirmed_activation())?;
+    if let Some(activation) = profile_activation {
+      activation.confirm()?;
+    }
     inner.finish_mcp_activation(id, &configuration, next_generation);
     inner.publish(
       Some(id.to_owned()),
@@ -94,7 +103,7 @@ impl Inner {
     if matches!(self.mcp_activation(id), Some(Activation::Pending)) {
       return Err(unconfirmed_activation());
     }
-    Ok(())
+    self.require_confirmed_subagent_configuration(id)
   }
 
   async fn verify_mcp_apply_idle(&self, id: &str, before: &SessionLifecycle) -> Result<(), InteractionError> {

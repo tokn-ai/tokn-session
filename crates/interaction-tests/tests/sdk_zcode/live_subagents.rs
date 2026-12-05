@@ -1,4 +1,4 @@
-use super::{configure, is_foreground, wait_idle};
+use super::{MODEL, configure_with_models, is_foreground, wait_idle};
 use serde_json::{Value, json};
 use std::{
   collections::BTreeSet,
@@ -42,16 +42,10 @@ async fn sdk_stops_only_the_observed_zcode_child_execution() -> TestResult {
   let project_dir = root.join("zcode-child-executions");
   fs::create_dir(&project_dir)?;
   let (model, [left_gate, right_gate, resumed_gate], resume_target) = scripted_model().await?;
-  let mut profile = configure(&root, &project_dir, &model)?;
+  let mut profile = configure_with_models(&root, &project_dir, &model, &[MODEL], true)?;
   profile.name = PROFILE.into();
   let config_path = PathBuf::from(env::var("HOME")?).join(".zcode/cli/config.json");
-  let mut config: Value = serde_json::from_slice(&fs::read(&config_path)?)?;
-  config["features"]["subagent"] = json!(true);
-  config["permission"] = json!({
-    "mode": "build", "allowedTools": [], "disallowedTools": [], "autoApproveHighRisk": false
-  });
-  let initial_config = serde_json::to_vec(&config)?;
-  fs::write(&config_path, &initial_config)?;
+  let initial_config = fs::read(&config_path)?;
 
   assert!(Client::connect().await?.is_none());
   let client = Client::connect_or_start(&cli).await?;

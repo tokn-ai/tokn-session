@@ -1069,7 +1069,32 @@ async fn zcode_suspended_recovery_requires_confirmed_activation_and_restores_onl
   assert!(runtime.binding("selected").is_none());
   assert!(runtime.binding("sibling").is_none());
   assert!(runtime.native_bindings(Provider::ZCode, "sess_selected").is_err());
+  assert!(shared.reconciliations.lock().unwrap().is_empty());
+  assert!(
+    runtime
+      .with_managed_session::<()>(selected, Provider::ZCode, |_| panic!(
+        "Suspended scope reached cached settings"
+      ))
+      .await
+      .is_err()
+  );
   *adapter.residency_error.lock().unwrap() = None;
+  *shared.reconciliation_error.lock().unwrap() = Some(InteractionError::unavailable("fixture settings unavailable"));
+  assert_eq!(
+    runtime
+      .recover_suspended_session("selected", Provider::ZCode, "sess_selected")
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Unavailable
+  );
+  assert_eq!(
+    *shared.reconciliations.lock().unwrap(),
+    [(selected.session_key.clone(), target.clone())]
+  );
+  assert!(runtime.binding("selected").is_none());
+  assert!(runtime.binding("sibling").is_none());
+  *shared.reconciliation_error.lock().unwrap() = None;
   for _ in 0..2 {
     let restored = runtime
       .recover_suspended_session("selected", Provider::ZCode, "sess_selected")
@@ -1081,7 +1106,19 @@ async fn zcode_suspended_recovery_requires_confirmed_activation_and_restores_onl
     assert!(runtime.binding_needs_recovery("selected"));
     assert_eq!(runtime.inventory().runtimes[0].status, "recovery_required");
   }
-  assert_eq!(adapter.residency_checks.load(Ordering::SeqCst), 2);
+  assert_eq!(adapter.residency_checks.load(Ordering::SeqCst), 3);
+  assert!(
+    runtime
+      .with_managed_session::<()>(sibling, Provider::ZCode, |_| panic!(
+        "Unrecovered sibling reached cached settings"
+      ))
+      .await
+      .is_err()
+  );
+  runtime
+    .with_managed_session(selected, Provider::ZCode, |_| Ok(()))
+    .await
+    .unwrap();
   assert!(runtime.pending_app_tool_calls(selected).await.is_err());
   assert!(
     runtime
@@ -1097,6 +1134,16 @@ async fn zcode_suspended_recovery_requires_confirmed_activation_and_restores_onl
       .unwrap()
       .target,
     sibling.target
+  );
+  let reconciliations = shared.reconciliations.lock().unwrap().clone();
+  assert_eq!(
+    reconciliations.last(),
+    Some(&(sibling.session_key.clone(), sibling.target.clone()))
+  );
+  assert!(
+    reconciliations[..reconciliations.len() - 1]
+      .iter()
+      .all(|(key, reconciled)| key == &selected.session_key && reconciled == target)
   );
   assert_eq!(runtime.inventory().runtimes[0].status, "connected");
   assert!(!runtime.binding_needs_recovery("selected"));
@@ -1256,6 +1303,8 @@ struct FakeHostState {
   fail_partition_start: AtomicBool,
   wrong_partition_descriptor: AtomicBool,
   reject_session_input: AtomicBool,
+  reconciliations: Mutex<Vec<(String, SessionTarget)>>,
+  reconciliation_error: Mutex<Option<InteractionError>>,
 }
 
 impl RuntimeHost for FakeHost {
@@ -1478,6 +1527,27 @@ impl RuntimeHandle for FakeHandle {
         wait.await.unwrap();
       }
       self.adapter.residency_error.lock().unwrap().clone().map_or(Ok(()), Err)
+    })
+  }
+
+  fn reconcile_recovered_session<'a>(
+    &'a self,
+    binding: &'a SessionBinding,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async move {
+      self
+        .shared
+        .reconciliations
+        .lock()
+        .unwrap()
+        .push((binding.session_key.clone(), binding.target.clone()));
+      self
+        .shared
+        .reconciliation_error
+        .lock()
+        .unwrap()
+        .clone()
+        .map_or(Ok(()), Err)
     })
   }
 
@@ -1735,6 +1805,8 @@ fn fixture() -> (RuntimeCoordinator<FakeHost>, Arc<FakeHostState>) {
     fail_partition_start: AtomicBool::new(false),
     wrong_partition_descriptor: AtomicBool::new(false),
     reject_session_input: AtomicBool::new(false),
+    reconciliations: Mutex::new(Vec::new()),
+    reconciliation_error: Mutex::new(None),
   });
   let host = FakeHost {
     profile: ProfileDescriptor {

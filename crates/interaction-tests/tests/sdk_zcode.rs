@@ -6,6 +6,8 @@ mod live_subagents;
 mod mcp_form;
 #[path = "sdk_zcode/mcp_isolation.rs"]
 mod mcp_isolation;
+#[path = "sdk_zcode/subagent_profiles.rs"]
+mod subagent_profiles;
 #[cfg(unix)]
 #[path = "sdk_zcode/version_recovery.rs"]
 mod version_recovery;
@@ -171,17 +173,30 @@ async fn sdk_hides_zcode_tools_for_one_queued_input() -> TestResult {
 }
 
 fn configure(root: &Path, project_dir: &Path, model: &ModelServer) -> TestResult<RuntimeProfileInput> {
+  configure_with_models(root, project_dir, model, &[MODEL], false)
+}
+
+fn configure_with_models(
+  root: &Path,
+  project_dir: &Path,
+  model: &ModelServer,
+  model_ids: &[&str],
+  subagents_enabled: bool,
+) -> TestResult<RuntimeProfileInput> {
   let home = PathBuf::from(env::var("HOME")?);
   let config = home.join(".zcode/cli");
   fs::create_dir_all(&config)?;
-  fs::write(
-    config.join("config.json"),
-    serde_json::to_vec(&json!({
-      "features": {"mcp": false, "subagent": false, "memory": false, "skill": false},
-      "memory": {"use": false}, "plugins": {"enabled": false},
-      "skills": {"enabled": false}, "hooks": {"enabled": false},
-    }))?,
-  )?;
+  let mut native_config = json!({
+    "features": {"mcp": false, "subagent": subagents_enabled, "memory": false, "skill": false},
+    "memory": {"use": false}, "plugins": {"enabled": false},
+    "skills": {"enabled": false}, "hooks": {"enabled": false},
+  });
+  if subagents_enabled {
+    native_config["permission"] = json!({
+      "mode": "build", "allowedTools": [], "disallowedTools": [], "autoApproveHighRisk": false,
+    });
+  }
+  fs::write(config.join("config.json"), serde_json::to_vec(&native_config)?)?;
   let builtin = root.join("builtin.json");
   fs::write(
     &builtin,
@@ -215,7 +230,7 @@ fn configure(root: &Path, project_dir: &Path, model: &ModelServer) -> TestResult
         "providerId": "fixture", "providerName": "Local synthetic provider",
         "config": {
           "group": "standard-personal", "access": {"type": "api-key", "apiKey": "offline-fixture-placeholder"},
-          "api": {"type": "openai-chat-completions", "baseUrl": model.url()}, "personalModelIds": [MODEL],
+          "api": {"type": "openai-chat-completions", "baseUrl": model.url()}, "personalModelIds": model_ids,
         },
       }]},
       "modelConfigRules": {"providerModelRules": [], "manualProviderModelRules": []},

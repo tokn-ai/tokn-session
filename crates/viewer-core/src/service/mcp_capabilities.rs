@@ -1,7 +1,7 @@
 use super::{
   ViewerService,
   input::{codex_is_directly_controllable, zcode_is_directly_controllable},
-  session_extensions::{exact_grok_history, exact_zcode_mcp_identity},
+  session_extensions::{exact_grok_history, exact_zcode_session_identity},
 };
 use crate::{
   model::{SessionLocator, ViewerProvider, decode_session_key, encode_session_key},
@@ -119,7 +119,7 @@ impl ViewerService {
     }
     let verified = match target.input.provider {
       ViewerProvider::Grok => exact_grok_history(target).is_ok(),
-      ViewerProvider::ZCode => exact_zcode_mcp_identity(target).is_ok(),
+      ViewerProvider::ZCode => exact_zcode_session_identity(target).is_ok(),
       _ => return Unsupported,
     };
     if verified { Available } else { NeedsRecovery }

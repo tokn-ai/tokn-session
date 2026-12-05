@@ -3,6 +3,7 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use tokio::time::Instant;
 use tokn_zcode_protocol::rpc::{CallbackParams, NativeQuestion, QuestionInput};
+use tokn_zcode_protocol::subagent_config::wire::{READ_RUNTIME_CONFIG, RUNTIME_PREFERENCES};
 
 mod mcp_form;
 
@@ -67,6 +68,9 @@ impl Inner {
     mcp_properties: Option<&[String]>,
   ) -> Result<(), InteractionError> {
     validate_envelope_id(id)?;
+    if matches!(method, RUNTIME_PREFERENCES | READ_RUNTIME_CONFIG) {
+      return self.receive_subagent_configuration_callback(id, method, params).await;
+    }
     let Some(callback) = Callback::parse(method, params, mcp_properties) else {
       return self.transport.send(decline_callback(id, method)?, false).await;
     };

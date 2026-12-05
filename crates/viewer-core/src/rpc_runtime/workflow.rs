@@ -83,6 +83,25 @@ impl RpcRuntimeManager {
       .await
   }
 
+  pub(crate) async fn zcode_subagent_configuration_status(
+    &self,
+    binding: &RpcSessionBinding,
+    saved: Option<&zcode_subagent_config::Saved>,
+  ) -> Result<tokn_zcode_adapter::ZCodeSubagentConfigurationStatus, InteractionError> {
+    self
+      .0
+      .runtimes
+      .with_managed_session(&binding.into(), Provider::ZCode, |handle| {
+        let adapter = factory::zcode_adapter(handle)?;
+        if let Some(saved) = saved {
+          adapter.publish_session_subagent_configuration(&binding.target, saved.revision, &saved.configuration)
+        } else {
+          adapter.inspect_session_subagent_configuration(&binding.target)
+        }
+      })
+      .await
+  }
+
   pub(crate) async fn ensure_session(
     &self,
     request_id: &str,

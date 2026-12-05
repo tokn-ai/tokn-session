@@ -627,6 +627,39 @@ that exact instance and reattach the session to apply the new revision. After
 an interrupted write, `runtime_profiles()` reports each saved profile's
 `grok_web_policy` and the catalog revision.
 
+### ZCode subagent profiles
+
+On managed local ZCode CLI 0.18.0, `zcode::ZCodeSubagentConfiguration`
+selects which subagent profiles a session can use.
+
+- `Inherit` uses ZCode's native settings, including its installed profiles.
+- `Managed { profiles, stock_models }` supplies named profiles and model
+  overrides for stock `Explore` and `general-purpose`. A profile with an exact
+  stock name supplies its own instructions, model, and tools. ZCode resolves
+  installed plugin profiles using its native rules.
+- `BuiltInOnly` selects the stock ZCode profiles and their default models.
+
+Pass the configuration to `launch.with_initial_zcode_subagent_configuration`
+to have it ready before the first prompt. Keep the serialized launch private
+for exact recovery. To update an existing session, call
+`session.zcode_subagent_configuration()` for the saved revision and
+`session.set_zcode_subagent_configuration(&observed, &configuration)` to
+replace the settings. Refresh the saved revision after a conflict.
+`session.compare_zcode_subagent_configuration` compares
+the full saved value after an interrupted write. Regular reads return the
+mode, profile names, revision, and attachment status.
+
+An attachment already using host settings receives a managed or built-in
+update on its next native configuration read. `delivered_revision` records
+the last settings response the daemon sent to ZCode. ZCode fixes the
+definitions for each parent turn when it reads that response. If an interrupted
+save leaves the attachment's `active_revision` behind the saved revision,
+read the latest saved status and repeat the save with that revision and the
+same settings. When `active_revision` matches the saved revision, the next
+native configuration read delivers those settings. Switching into or out of
+`Inherit` on an active session reports `RequiresColdActivation`. The saved
+mode takes effect at the next cold attachment of the same session.
+
 ### Grok subagents
 
 On Grok Build 1.0.96, use `grok::GrokSubagent::new` and

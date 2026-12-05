@@ -17,6 +17,7 @@ tokn-codex-protocol.workspace = true
 tokn-opencode-adapter.workspace = true
 tokn-opencode-protocol.workspace = true
 tokn-zcode-adapter.workspace = true
+tokn-zcode-protocol.workspace = true
 tokn-qoder-adapter.workspace = true
 tokn-grok-adapter.workspace = true
 tokn-dsh-adapter.workspace = true

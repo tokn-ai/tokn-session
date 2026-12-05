@@ -35,6 +35,24 @@ impl Fixture {
         generation=1
       fi
       native_session='{"sessionId":"sess_fixture","workspace":{"workspacePath":"'"$PWD"'","workspaceKey":"'"$PWD"'"},"sessionKind":"interactive"}'
+      profile_callbacks() {
+        case "$FIXTURE_SCENARIO" in profiles_*) ;; *) return ;; esac
+        printf '{"id":"preferences-foreign","method":"session/requestRuntimePreferences","params":{"sessionId":"sess_other","scope":"runtime-materialization","workspace":{"workspacePath":"%s","workspaceKey":"%s"}}}\n' "$PWD" "$PWD"
+        IFS= read -r callback_reply || exit 21
+        printf '%s\n' "$callback_reply" >> "$FIXTURE_TRACE"
+        printf '{"id":"preferences-exact","method":"session/requestRuntimePreferences","params":{"sessionId":"sess_fixture","scope":"runtime-materialization","directorySessionId":"sess_fixture","workspace":{"workspacePath":"%s","workspaceKey":"%s"}}}\n' "$PWD" "$PWD"
+        IFS= read -r callback_reply || exit 22
+        printf '%s\n' "$callback_reply" >> "$FIXTURE_TRACE"
+        case "$FIXTURE_SCENARIO:$callback_reply" in
+          profiles_missing_snapshot:*|*'"error":'*) return ;;
+        esac
+        printf '{"id":"snapshot-foreign","method":"subagents/readRuntimeConfig","params":{"sessionId":"sess_fixture","workspace":{"workspacePath":"%s","workspaceKey":"/wrong-workspace"}}}\n' "$PWD"
+        IFS= read -r callback_reply || exit 23
+        printf '%s\n' "$callback_reply" >> "$FIXTURE_TRACE"
+        printf '{"id":"snapshot-exact","method":"subagents/readRuntimeConfig","params":{"sessionId":"sess_fixture","workspace":{"workspacePath":"%s","workspaceKey":"%s"}}}\n' "$PWD" "$PWD"
+        IFS= read -r callback_reply || exit 24
+        printf '%s\n' "$callback_reply" >> "$FIXTURE_TRACE"
+      }
       while IFS= read -r request; do
         printf '%s\n' "$request" >> "$FIXTURE_TRACE"
         id=${request#*'"id":'}; id=${id%%,*}
@@ -69,6 +87,7 @@ impl Fixture {
           *'"method":"session/lifecycle/ensureReady"'*)
             native_state=ready
             generation=1
+            profile_callbacks
             printf '{"id":%s,"result":{"completed":true}}\n' "$id"
             ;;
           *'"method":"v4/storage/sessionData/deletionPreview"'*)
@@ -103,11 +122,13 @@ impl Fixture {
                 native_state=ready
                 generation=$((generation + 1))
                 revision=$((revision + 2))
+                profile_callbacks
                 ;;
               *'"method":"session/create"'*)
                 native_state=ready
                 generation=1
                 revision=2
+                profile_callbacks
                 ;;
             esac
             pending='[]'
@@ -140,6 +161,7 @@ impl Fixture {
             printf '{"id":%s,"result":{"childSessionIds":["sess_prior","sess_resumed"],"running":[]}}\n' "$id"
             ;;
           *'"id":"server-form"'*'"result":'*) ;;
+          *'"id":"snapshot-warm"'*'"result":'*) ;;
           *) exit 3 ;;
         esac
       done
@@ -204,6 +226,211 @@ fn expected_servers() -> Value {
     "name": "local_fixture", "scope": "user", "command": "/fixture/catalog", "args": ["--catalog-only"],
     "env": [{"name": "FIXTURE", "value": "catalog"}], "isolation": "session", "protocolVersion": "legacy", "alwaysLoad": true
   }])
+}
+
+fn managed_profiles(instructions: &str) -> tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration {
+  use tokn_zcode_protocol::subagent_config::{ZCodeSubagentConfiguration, ZCodeSubagentProfile};
+  ZCodeSubagentConfiguration::Managed {
+    profiles: vec![ZCodeSubagentProfile {
+      name: "Explore".into(),
+      description: "Synthetic replacement".into(),
+      instructions: instructions.into(),
+      model: None,
+      tools: Some(vec!["Read".into()]),
+    }],
+    stock_models: Default::default(),
+  }
+}
+
+#[tokio::test]
+async fn verified_profiles_scope_cold_callbacks_publish_warm_and_survive_mcp_reactivation() {
+  use tokn_zcode_protocol::subagent_config::{ZCodeSubagentConfiguration, ZCodeSubagentSource};
+
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.18.0", "profiles_live").await;
+  let created = adapter
+    .create_session_with_id_and_extensions(SESSION_ID, None, &servers(), 7, &managed_profiles("Synthetic initial"))
+    .await
+    .unwrap();
+  let target = created.target;
+  let original = adapter.inspect_session_subagent_configuration(&target).unwrap();
+  assert_eq!(original.source, ZCodeSubagentSource::Managed);
+  assert_eq!(original.generation, 1);
+  assert_eq!(original.active_revision, 7);
+  assert_eq!(original.delivered_revision, Some(7));
+  let created_frames = fixture.frames();
+  let callback = |id: &str| created_frames.iter().find(|frame| frame["id"] == id).unwrap();
+  assert_eq!(callback("preferences-foreign")["error"]["code"], -32601);
+  assert_eq!(callback("snapshot-foreign")["error"]["code"], -32601);
+  assert_eq!(
+    callback("preferences-exact")["result"]["subagentRuntimeConfigEnabled"],
+    true
+  );
+  assert_eq!(
+    callback("snapshot-exact")["result"]["profiles"][0]["systemPrompt"],
+    "Synthetic initial"
+  );
+
+  let lane = adapter.inner.session_mutation_gate(SESSION_ID);
+  let shared = lane.mcp_apply.try_read().unwrap();
+  let warm = adapter
+    .publish_session_subagent_configuration(&target, 8, &managed_profiles("Synthetic updated"))
+    .unwrap();
+  assert_eq!(warm.active_revision, 8);
+  assert_eq!(warm.delivered_revision, Some(7));
+  assert_eq!(fixture.frames(), created_frames);
+  adapter
+    .inner
+    .receive(json!({
+      "id": "snapshot-warm", "method": "subagents/readRuntimeConfig",
+      "params": {"sessionId": SESSION_ID, "workspace": adapter.inner.workspace()}
+    }))
+    .await
+    .unwrap();
+  assert_eq!(
+    adapter
+      .inspect_session_subagent_configuration(&target)
+      .unwrap()
+      .delivered_revision,
+    Some(8)
+  );
+  drop(shared);
+
+  let cold_required = adapter
+    .publish_session_subagent_configuration(&target, 9, &ZCodeSubagentConfiguration::Inherit)
+    .unwrap();
+  assert!(cold_required.requires_cold_activation);
+  assert_eq!(cold_required.active_revision, 8);
+  assert_eq!(cold_required.source, ZCodeSubagentSource::Managed);
+  assert_eq!(
+    adapter.apply_session_mcp_configuration(&target, 1, &[]).await.unwrap(),
+    2
+  );
+  let resumed = adapter.inspect_session_subagent_configuration(&target).unwrap();
+  assert_eq!(resumed.generation, 2);
+  assert_eq!(resumed.active_revision, 8);
+  assert_eq!(resumed.delivered_revision, Some(8));
+  let frames = fixture.frames();
+  let profile_replies: Vec<_> = frames.iter().filter(|frame| frame["id"] == "snapshot-exact").collect();
+  assert_eq!(profile_replies.len(), 2);
+  assert_eq!(
+    profile_replies[1]["result"]["profiles"][0]["systemPrompt"],
+    "Synthetic updated"
+  );
+  let observe = |generation, state| {
+    adapter.inner.receive(json!({
+      "method":"session/lifecycle/changed", "params":{"sessionId":SESSION_ID,"generation":generation,"state":state}
+    }))
+  };
+  observe(1, "unloaded").await.unwrap();
+  assert_eq!(
+    adapter.inspect_session_subagent_configuration(&target).unwrap(),
+    resumed
+  );
+  observe(2, "stopping").await.unwrap();
+  assert_eq!(
+    adapter
+      .inspect_session_subagent_configuration(&target)
+      .unwrap_err()
+      .kind,
+    ErrorKind::StaleTarget
+  );
+  observe(2, "unloaded").await.unwrap();
+  assert!(
+    !adapter
+      .inner
+      .subagent_configurations
+      .lock()
+      .unwrap()
+      .contains_key(SESSION_ID)
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn profile_activation_requires_both_callback_writes_and_cold_inheritance_keeps_native_fallback() {
+  use tokn_zcode_protocol::subagent_config::{ZCodeSubagentConfiguration, ZCodeSubagentSource};
+
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.18.0", "profiles_missing_snapshot").await;
+  let failure = adapter
+    .create_session_with_id_and_extensions(SESSION_ID, None, &[], 1, &ZCodeSubagentConfiguration::BuiltInOnly)
+    .await
+    .unwrap_err();
+  assert_eq!(failure.kind, ErrorKind::Uncertain);
+  assert_eq!(
+    adapter.inner.require_confirmed_residency(SESSION_ID).unwrap_err().kind,
+    ErrorKind::Uncertain
+  );
+  adapter.close().await.unwrap();
+
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.18.0", "profiles_inherit").await;
+  let recovered = adapter
+    .resume_session_with_extensions(SESSION_ID, &[], 3, &ZCodeSubagentConfiguration::Inherit)
+    .await
+    .unwrap();
+  let initial = adapter
+    .inspect_session_subagent_configuration(&recovered.target)
+    .unwrap();
+  assert_eq!(initial.source, ZCodeSubagentSource::Inherit);
+  assert_eq!(initial.active_revision, 3);
+  assert_eq!(initial.delivered_revision, None);
+  let updated = adapter
+    .publish_session_subagent_configuration(&recovered.target, 4, &ZCodeSubagentConfiguration::Inherit)
+    .unwrap();
+  assert_eq!(updated.active_revision, 4);
+  assert_eq!(updated.delivered_revision, None);
+  assert!(!updated.requires_cold_activation);
+  let frames = fixture.frames();
+  assert_eq!(
+    frames.iter().find(|frame| frame["id"] == "preferences-exact").unwrap()["error"]["code"],
+    -32601
+  );
+  assert!(!frames.iter().any(|frame| frame["id"] == "snapshot-exact"));
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn older_compatible_server_inherits_after_a_saved_clear_and_rejects_hosted_profiles() {
+  use tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration;
+
+  let fixture = Fixture::new();
+  let adapter = fixture.adapter("0.17.1", "profiles_inherit").await;
+  assert_eq!(
+    adapter
+      .resume_session_with_extensions(SESSION_ID, &[], 3, &ZCodeSubagentConfiguration::BuiltInOnly)
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::Unsupported
+  );
+  assert_eq!(fixture.methods(), ["runtime/capabilities"]);
+  let recovered = adapter
+    .resume_session_with_extensions(SESSION_ID, &[], 4, &ZCodeSubagentConfiguration::Inherit)
+    .await
+    .unwrap();
+  assert_eq!(recovered.target.session_id.as_deref(), Some(SESSION_ID));
+  let frames = fixture.frames();
+  assert!(
+    frames
+      .iter()
+      .any(|frame| frame["method"] == "session/lifecycle/ensureReady")
+  );
+  assert_eq!(
+    frames.iter().find(|frame| frame["id"] == "preferences-exact").unwrap()["error"]["code"],
+    -32601
+  );
+  assert!(!frames.iter().any(|frame| frame["id"] == "snapshot-exact"));
+  assert!(
+    !adapter
+      .inner
+      .subagent_configurations
+      .lock()
+      .unwrap()
+      .contains_key(SESSION_ID)
+  );
+  adapter.close().await.unwrap();
 }
 
 #[tokio::test]
