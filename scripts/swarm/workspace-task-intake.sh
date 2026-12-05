@@ -18,35 +18,71 @@ workspace_task_intake_receipt() {
 
 workspace_task_intake_broker() {
   local client=$1 mode=$2 coordinator=$3
-  docker exec "$client" sh -eu -c '
+  docker exec "$client" bash -eu -c '
     mode=$1 coordinator=$2 executable=/fixture/out/tokn-swarm state=/tmp/swarm-service
     daemon=/fixture/out/tokn-session profile=/tmp/swarm-profile port=7668 identity=
     case "$mode" in
-      stop-cli) expected=$(printf "%s\n" "$executable" --state-dir "$state" --tokn-session "$daemon" \
-        project --port "$port" --profile "$profile" coordinator serve-tools "$coordinator") ;;
-      workspace) expected=$(printf "%s\n" "$executable" --swarm-coordinator-tool-service \
-        "$profile/.tokn-swarm-profile/credential.json" "$port" "$state" "<profile-pin>" "$daemon" "$coordinator") ;;
+      stop-cli)
+        expected=("$executable" --state-dir "$state" --tokn-session "$daemon" \
+          project --port "$port" --profile "$profile" coordinator serve-tools "$coordinator")
+        ;;
+      workspace)
+        expected=("$executable" --swarm-coordinator-tool-service \
+          "$profile/.tokn-swarm-profile/credential.json" "$port" "$state" "<profile-pin>" "$daemon" "$coordinator")
+        fields=(executable entrypoint profile port state pin_format daemon coordinator)
+        ;;
       *) exit 1 ;;
     esac
-    for process in /proc/[0-9]*; do
-      [ "$(readlink "$process/exe" 2>/dev/null)" = "$executable" ] || continue
-      args=$(tr "\000" "\n" <"$process/cmdline") || continue
-      if [ "$mode" = workspace ]; then
-        args=$(printf "%s\n" "$args" | sed "6s/^[0-9a-f]\{64\}$/<profile-pin>/")
+
+    matches_broker() {
+      local process=$1 index
+      local -a args=() mismatch=()
+      [[ $(readlink "$process/exe" 2>/dev/null) == "$executable" ]] || return 1
+      mapfile -d "" -t args 2>/dev/null <"$process/cmdline" || return 1
+      if [[ $mode == workspace ]]; then
+        [[ ${args[1]:-} == "${expected[1]}" ]] || return 1
+        if [[ ${args[5]:-} =~ ^[0-9a-f]{64}$ ]]; then
+          args[5]="<profile-pin>"
+        fi
       fi
-      [ "$args" = "$expected" ] || continue
-      test -z "$identity"
-      started=$(sed "s/^.*) //" "$process/stat" | cut -d " " -f 20)
+      # The executable link identifies the image independently of its argv[0].
+      if [[ ${#args[@]} != "${#expected[@]}" ]]; then
+        if [[ $mode == workspace ]]; then
+          printf "Workspace broker candidate has %s arguments, expected %s.\n" "${#args[@]}" "${#expected[@]}" >&2
+        fi
+        return 1
+      fi
+      for index in "${!expected[@]}"; do
+        if [[ $index != 0 && ${args[index]} != "${expected[index]}" ]]; then
+          if [[ $mode != workspace ]]; then return 1; fi
+          mismatch+=("${fields[index]}")
+        fi
+      done
+      if (( ${#mismatch[@]} )); then
+        printf "Workspace broker candidate differs in %s.\n" "${mismatch[*]}" >&2
+        return 1
+      fi
+    }
+
+    for process in /proc/[0-9]*; do
+      matches_broker "$process" || continue
+      if [[ -n $identity ]]; then
+        printf "More than one %s coordinator broker matched.\n" "$mode" >&2
+        exit 1
+      fi
+      started=$(sed "s/^.*) //" "$process/stat" 2>/dev/null | cut -d " " -f 20)
       case "$started" in ""|*[!0-9]*) exit 1 ;; esac
       identity="${process##*/}:$started"
     done
-    test -n "$identity"
+    if [[ -z $identity ]]; then
+      printf "No matching %s coordinator broker process was found.\n" "$mode" >&2
+      exit 1
+    fi
     if [ "$mode" = stop-cli ]; then
       pid=${identity%%:*}
       process=/proc/$pid
       test "$pid" -gt 1
-      test "$(readlink "$process/exe")" = "$executable"
-      test "$(tr "\000" "\n" <"$process/cmdline")" = "$expected"
+      matches_broker "$process"
       test "$(sed "s/^.*) //" "$process/stat" | cut -d " " -f 20)" = "${identity#*:}"
       kill -TERM "$pid"
       attempts=0
@@ -57,7 +93,7 @@ workspace_task_intake_broker() {
       done
     fi
     printf "%s\n" "$identity"
-  ' sh "$mode" "$coordinator"
+  ' bash "$mode" "$coordinator"
 }
 
 workspace_task_intake_reject() {
