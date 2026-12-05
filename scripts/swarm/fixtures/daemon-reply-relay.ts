@@ -4,7 +4,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 // This relay runs inside a disposable client container and forwards only to its local daemon.
 const [gate, lane, first_id, accepted_id] = process.argv.slice(2);
 const uuid_v4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-assert(lane === "answer" || lane === "intake" || lane === "recovery");
+assert(lane === "answer" || lane === "intake" || lane === "recovery" || lane === "stop");
 assert(gate.startsWith(`/tmp/swarm-${lane}-`));
 assert.match(gate.slice(`/tmp/swarm-${lane}-`.length), uuid_v4);
 assert.match(first_id, uuid_v4);
@@ -30,7 +30,13 @@ const actions = new Map(lane === "recovery"
   ? [[first_id, action("recovery", first_id)]]
   : [[first_id, action("missing", first_id)], [accepted_id, action("accepted", accepted_id)]]);
 const daemon = `http://127.0.0.1:${registration.port}`;
-const response_path = lane === "answer" ? "/api/v1/respond_session_interaction" : "/api/v1/submit_session_input";
+const response_paths = {
+  answer: "/api/v1/respond_session_interaction",
+  intake: "/api/v1/submit_session_input",
+  recovery: "/api/v1/submit_session_input",
+  stop: "/api/v1/cancel_session_turn",
+};
+const response_path = response_paths[lane];
 
 function replace(path: string, content: string) {
   const temporary = `${path}.${first_id}.tmp`;

@@ -539,6 +539,10 @@ mod tests {
         "lookup_session_interaction_receipt",
         json!({"request_id": request_id, "session_key": "missing", "fingerprint": fingerprint}),
       ),
+      (
+        "lookup_session_cancel_receipt",
+        json!({"request_id": request_id, "session_key": "missing"}),
+      ),
     ] {
       let make_request = |token: &str| {
         Request::post(format!("/api/v1/{command}"))
@@ -584,7 +588,19 @@ mod tests {
       let receipt: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
       assert_eq!(receipt["request_id"], request_id);
       assert_eq!(receipt["status"], "unknown");
+      assert_eq!(receipt.as_object().unwrap().len(), 3);
     }
+    let legacy_stop = Request::post("/api/v1/cancel_session_turn")
+      .header(header::AUTHORIZATION, "Bearer hosted-test-token")
+      .header(header::CONTENT_TYPE, "application/json")
+      .body(Body::from(
+        json!({"request": {"request_id": "invalid-id", "session_key": "missing"}}).to_string(),
+      ))
+      .unwrap();
+    assert_eq!(
+      hosted.oneshot(legacy_stop).await.unwrap().status(),
+      StatusCode::BAD_REQUEST
+    );
   }
 
   #[tokio::test]

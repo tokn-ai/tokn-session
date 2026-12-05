@@ -5,10 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokn_session_storage::{read_private_json, try_acquire_private_lock, update_private_json};
 use uuid::Uuid;
 
-use crate::dispatch;
-use crate::managed::{
-  ActionResult, ActionStatus, Answer, AnswerFingerprint, Attention, Managed, Receipt, verify_receipt,
-};
+use crate::managed::{ActionResult, ActionStatus, Answer, AnswerFingerprint, Attention, Receipt, verify_receipt};
 use crate::runs::{ManagedRun, Run};
 
 use super::Credential;
@@ -79,10 +76,9 @@ impl WorkerAnswers {
 
   pub(super) async fn preview(local: &LocalJobReader<'_>, job: Uuid) -> Result<AnswerPreview> {
     let (_, run) = local.load(job).await.map_err(local_access_error)?;
-    let binding = run.managed.as_ref().context(MISSING)?;
-    let (daemon, receipt) = current_worker(binding)
+    let (daemon, receipt) = LocalJobReader::existing_session(&run)
       .await
-      .context("The local daemon has no verified receipt for this worker")?;
+      .map_err(|_| anyhow!("The local daemon has no verified receipt for this worker"))?;
     let attention = daemon.answer_attention(&receipt).await?;
     local.recheck(&run).await.map_err(local_access_error)?;
     Ok(AnswerPreview { receipt, attention })
@@ -115,9 +111,9 @@ impl WorkerAnswers {
       "This answer is being prepared. Inspect its status shortly"
     );
 
-    let (daemon, receipt) = current_worker(binding)
+    let (daemon, receipt) = LocalJobReader::existing_session(&run)
       .await
-      .context("The local daemon has no verified receipt for this worker")?;
+      .map_err(|_| anyhow!("The local daemon has no verified receipt for this worker"))?;
     if let Some(preview) = presented {
       verify_receipt(&preview.receipt, &receipt)
         .context("The displayed worker session changed; reopen it before answering")?;
@@ -169,9 +165,8 @@ impl WorkerAnswers {
         status: record.status,
       });
     }
-    let binding = run.managed.as_ref().context(MISSING)?;
-    let status = match current_worker(binding).await {
-      Some((daemon, receipt))
+    let status = match LocalJobReader::existing_session(run).await {
+      Ok((daemon, receipt))
         if session_digest(&receipt, record.intent.fingerprint) == Some(record.intent.session_digest) =>
       {
         daemon
@@ -264,20 +259,6 @@ fn local_access_error(error: anyhow::Error) -> anyhow::Error {
   } else {
     anyhow!("Could not verify the worker's original local runner")
   }
-}
-
-async fn current_worker(binding: &ManagedRun) -> Option<(Managed, Receipt)> {
-  let daemon = Managed::existing().await.ok().flatten()?;
-  let receipt = dispatch::current_receipt(&daemon, binding).await.ok().flatten()?;
-  if receipt.request_id != binding.daemon_request_id
-    || binding
-      .receipt
-      .as_ref()
-      .is_some_and(|saved| verify_receipt(saved, &receipt).is_err())
-  {
-    return None;
-  }
-  Some((daemon, receipt))
 }
 
 fn session_digest(receipt: &Receipt, fingerprint: AnswerFingerprint) -> Option<[u8; 32]> {

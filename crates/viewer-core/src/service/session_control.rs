@@ -1,9 +1,11 @@
 use super::*;
+use crate::input::{InputBroker, InputTarget};
+use crate::model::{InputDeliveryStatus, SubmitSessionInputRequest, SubmitSessionInputResponse};
 use crate::session_supervisor::{
   CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, SessionTransport, SetSessionControlRequest,
   VerifiedSession,
 };
-use crate::{input::InputTarget, model::SubmitSessionInputResponse};
+use tokn_interaction_core::admission::input_fingerprint;
 
 impl ViewerService {
   /// Catalog/header verification is kept at the host boundary. No full history
@@ -205,14 +207,7 @@ impl ViewerService {
       session_id: target.input.session_id.clone(),
       session_file: target.input.session_file.clone(),
     };
-    let message = crate::model::SubmitSessionInputRequest {
-      delivery: None,
-      request_id: request.request_id.clone(),
-      session_key: target.session_key.clone(),
-      text: "session-control:cancel-turn".into(),
-      image_ids: Vec::new(),
-      model_selection: None,
-    };
+    let message = cancellation_control(&request.request_id, &target.session_key);
     let sessions = self.sessions.clone();
     let request_id = request.request_id;
     Ok(
@@ -223,5 +218,141 @@ impl ViewerService {
         })
         .await,
     )
+  }
+
+  /// For the authenticated native daemon route only. Recovery uses the exact
+  /// broker receipt without opening the target session or issuing a control.
+  pub fn lookup_session_cancel_receipt(
+    &self,
+    request: CancelSessionTurnRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.check_managed_workspace()?;
+    let fingerprint = uuid::Uuid::parse_str(&request.request_id)
+      .is_ok()
+      .then(|| input_fingerprint(&cancellation_control(&request.request_id, &request.session_key)));
+    let mut receipt = self.retained_input_receipt(
+      &request.session_key,
+      request.request_id,
+      fingerprint,
+      InputBroker::retained_control_receipt_by_fingerprint,
+    );
+    receipt.message = match receipt.status {
+      InputDeliveryStatus::Accepted => "The original cancellation was acknowledged.",
+      InputDeliveryStatus::NotSent => "The original cancellation was not sent.",
+      InputDeliveryStatus::Pending => "The original cancellation is pending.",
+      InputDeliveryStatus::Unknown => "The daemon cannot confirm the original cancellation.",
+    }
+    .into();
+    receipt.model_result = None;
+    Ok(receipt)
+  }
+}
+
+fn cancellation_control(request_id: &str, session_key: &str) -> SubmitSessionInputRequest {
+  SubmitSessionInputRequest {
+    request_id: request_id.into(),
+    session_key: session_key.into(),
+    text: "session-control:cancel-turn".into(),
+    image_ids: Vec::new(),
+    model_selection: None,
+    delivery: None,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::input::{Admission, DeliveryError};
+  use crate::model::SessionLocator;
+
+  #[tokio::test]
+  async fn cancellation_lookup_reads_only_the_exact_retained_control_without_opening_history() {
+    let root = tempfile::tempdir().unwrap();
+    let service = ViewerService::native_daemon(&root.path().join("index.sqlite"), None).unwrap();
+    let locator = SessionLocator {
+      version: 1,
+      provider: ViewerProvider::Grok,
+      session_id: "worker".into(),
+      source_path: root.path().join("missing-history.jsonl"),
+    };
+    let lookup = CancelSessionTurnRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      session_key: encode_session_key(&locator).unwrap(),
+    };
+    let status = |request| service.lookup_session_cancel_receipt(request).unwrap().status;
+    assert_eq!(status(lookup.clone()), InputDeliveryStatus::Unknown);
+    let wrong_history = encode_session_key(&SessionLocator {
+      source_path: root.path().join("different-history.jsonl"),
+      ..locator.clone()
+    })
+    .unwrap();
+    let target = InputTarget {
+      provider: locator.provider,
+      session_id: locator.session_id,
+      session_file: locator.source_path,
+    };
+    let control = cancellation_control(&lookup.request_id, &lookup.session_key);
+    service
+      .input_broker
+      .submit_control(&target, control.clone(), async { Ok(Admission::Accepted) })
+      .await;
+    let found = service.lookup_session_cancel_receipt(lookup.clone()).unwrap();
+    assert_eq!(found.request_id, lookup.request_id);
+    assert_eq!(found.status, InputDeliveryStatus::Accepted);
+    assert_eq!(found.message, "The original cancellation was acknowledged.");
+    assert_eq!(
+      status(CancelSessionTurnRequest {
+        session_key: wrong_history,
+        ..lookup.clone()
+      }),
+      InputDeliveryStatus::Unknown
+    );
+    assert_eq!(
+      service.get_session_input_receipt(control).unwrap().status,
+      InputDeliveryStatus::Unknown
+    );
+
+    let other_request = || CancelSessionTurnRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      session_key: lookup.session_key.clone(),
+    };
+    let message = other_request();
+    service
+      .input_broker
+      .submit_custom(
+        &target,
+        cancellation_control(&message.request_id, &message.session_key),
+        async { Ok(Admission::Accepted) },
+      )
+      .await;
+    assert_eq!(status(message), InputDeliveryStatus::Unknown);
+    let other_control = other_request();
+    service
+      .input_broker
+      .submit_control(
+        &target,
+        SubmitSessionInputRequest {
+          text: "different operator response".into(),
+          ..cancellation_control(&other_control.request_id, &other_control.session_key)
+        },
+        async { Ok(Admission::Accepted) },
+      )
+      .await;
+    assert_eq!(status(other_control), InputDeliveryStatus::Unknown);
+
+    let rejected = other_request();
+    service
+      .input_broker
+      .submit_control(
+        &target,
+        cancellation_control(&rejected.request_id, &rejected.session_key),
+        async { Err(DeliveryError::not_sent("synthetic private runtime error")) },
+      )
+      .await;
+    let found = service.lookup_session_cancel_receipt(rejected).unwrap();
+    assert_eq!(found.status, InputDeliveryStatus::NotSent);
+    assert_eq!(found.message, "The original cancellation was not sent.");
+    assert!(found.model_result.is_none());
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
   }
 }

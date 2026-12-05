@@ -229,6 +229,21 @@ impl InputBroker {
     self.retained_receipt(target, request_id, fingerprint, ReceiptKind::Interaction)
   }
 
+  /// Read an exact control receipt without admitting a request or reporting a conflict as an outcome.
+  pub fn retained_control_receipt_by_fingerprint(
+    &self,
+    target: &str,
+    request_id: &str,
+    fingerprint: &[u8; 32],
+  ) -> Option<SubmitSessionInputResponse> {
+    self.retained_receipt(
+      target,
+      request_id,
+      &control_fingerprint(*fingerprint),
+      ReceiptKind::Control,
+    )
+  }
+
   pub fn control_receipt(
     &self,
     target: &str,

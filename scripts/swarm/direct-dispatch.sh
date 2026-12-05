@@ -52,7 +52,7 @@ run_direct_dispatch() {
   local watch_log="$evidence_dir/direct-watch.jsonl" launch="$evidence_dir/direct-launch.json"
   local local_watch="$evidence_dir/direct-private-watch.jsonl"
   local base new_base tree request revision fingerprint job_id watch_pid local_watch_pid send_pid checkpoint
-  local receipt verified_receipt replayed_worker native session_key daemon_request turns history private_value shared_state
+  local receipt verified_receipt replayed_worker native session_key daemon_request turns history private_value shared_state stop_request
   local follow_up_request= send_status=0
   local -a provider_private_values=("$checkout" "$first_reply" "$follow_up" "$follow_reply" "$cancel" "$cancelled_reply")
   local -a dispatch=(dispatch "$task" --source "$provider" --cwd "$checkout" --base dev)
@@ -232,10 +232,24 @@ run_direct_dispatch() {
   send_pid=$!
   wait_for 'the active cancellable turn' 120 0.25 direct_turn_started "$turns"
   wait_for 'reviewer sees the cancellable turn running' 120 0.25 direct_observed_job "$job_id" running
-  project "$owner" stop "$job_id" >"$evidence_dir/direct-stop.json"
-  jq -e '.status == "accepted" or .status == "pending"' "$evidence_dir/direct-stop.json" >/dev/null
+  stop_request=$(new_id)
+  provider_private_values+=("$stop_request")
+  project "$owner" stop "$job_id" --request-id "$stop_request" >"$evidence_dir/direct-stop.json"
+  jq -e --arg id "$stop_request" '.request_id == $id and (.status == "accepted" or .status == "pending")' \
+    "$evidence_dir/direct-stop.json" >/dev/null
   wait "$send_pid" || true
   wait_for 'reviewer sees Stop settle' 120 0.25 direct_observed_job "$job_id" idle
+  project "$owner" stop-status "$job_id" --request-id "$stop_request" >"$evidence_dir/direct-stop-status.json"
+  jq -es --arg id "$stop_request" '
+    all(.[]; .request_id == $id and (.status == "accepted" or .status == "pending")) and
+    (.[0].status != "accepted" or .[1] == .[0])
+  ' "$evidence_dir/direct-stop.json" "$evidence_dir/direct-stop-status.json" >/dev/null
+  if jq -e '.status == "accepted"' "$evidence_dir/direct-stop-status.json" >/dev/null; then
+    project "$owner" stop "$job_id" --request-id "$stop_request" >"$evidence_dir/direct-stop-replay.json"
+    cmp "$evidence_dir/direct-stop-status.json" "$evidence_dir/direct-stop-replay.json"
+  fi
+  direct_reject direct-stop-teammate 'private .*stop|local runner|not available|forbidden' \
+    project "$reviewer" stop-status "$job_id" --request-id "$stop_request"
 
   verified_receipt=$(project "$owner" job "$job_id" --local | jq -e '.receipt | {session_id, session_key, request_id}')
   test "$verified_receipt" = "$receipt"
@@ -298,7 +312,7 @@ run_direct_dispatch() {
     --argjson watch_updates "$(jq -s length "$watch_log")" '
       {provider:$provider, job:$job, admitted_head:$head, watch_updates:$watch_updates,
         preview_inert:true, stale_confirmation_rejected:true, exact_replay:true, same_native_session:true,
-        typed_input_needed:true, follow_up:true, stopped:true, private_fields_withheld:true,
+        typed_input_needed:true, follow_up:true, stopped:true, stop_receipt_checked:true, private_fields_withheld:true,
         private_watch_reconnected:true, teammate_private_watch_denied:true}
     ' >"$evidence_dir/direct-proof.json"
   printf '%s\n' "Native $provider dispatch confirmed preview, running state, exact replay, owner input, follow-up, Stop, and a private watch of the same session across project restart."

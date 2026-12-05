@@ -22,6 +22,7 @@ mod review_history;
 mod review_job;
 mod reviews;
 mod revision;
+mod stop;
 mod task_cli;
 mod timeline;
 mod timeline_cli;

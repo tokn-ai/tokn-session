@@ -103,12 +103,41 @@ impl Managed {
   }
 
   pub(crate) async fn stop(&self, receipt: &Receipt, request_id: Uuid) -> Result<ControlResult> {
-    if let Some(session_key) = receipt.session_key.as_deref() {
+    self.validate_stop(receipt).await?;
+    self.submit_stop(receipt, request_id).await
+  }
+
+  pub(crate) async fn validate_stop(&self, receipt: &Receipt) -> Result<()> {
+    if receipt.session_key.is_some() {
       let live = self
         .live(receipt)
         .await?
         .context("the worker has no live control observation")?;
       ensure!(live.can_cancel, "the worker does not currently expose Stop");
+    }
+    Ok(())
+  }
+
+  pub(crate) async fn lookup_stop_receipt(&self, receipt: &Receipt, request_id: Uuid) -> Result<ControlResult> {
+    let session_key = receipt
+      .session_key
+      .as_deref()
+      .context("the daemon has no verified native session yet")?;
+    let result: ControlResult = self
+      .request(
+        "lookup_session_cancel_receipt",
+        json!({"request_id": request_id, "session_key": session_key}),
+      )
+      .await?;
+    ensure!(
+      result.request_id == request_id,
+      "daemon replied for a different Stop receipt"
+    );
+    Ok(result)
+  }
+
+  pub(crate) async fn submit_stop(&self, receipt: &Receipt, request_id: Uuid) -> Result<ControlResult> {
+    if let Some(session_key) = receipt.session_key.as_deref() {
       return self
         .control(
           "cancel_session_turn",

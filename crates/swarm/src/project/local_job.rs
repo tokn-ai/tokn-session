@@ -285,6 +285,18 @@ impl<'a> LocalJobReader<'a> {
     }
     Ok(())
   }
+
+  pub(super) async fn existing_session(run: &Run) -> Result<(Managed, Receipt)> {
+    let binding = run.managed.as_ref().context(NotLocalRunner)?;
+    let daemon = Managed::existing().await?.context("The local Tokn daemon is offline")?;
+    let receipt = dispatch::current_receipt(&daemon, binding)
+      .await?
+      .context("The local daemon has no verified receipt for this worker")?;
+    if let Some(saved) = &binding.receipt {
+      crate::managed::verify_receipt(saved, &receipt)?;
+    }
+    Ok((daemon, receipt))
+  }
 }
 
 pub(super) async fn worktree_admission(client: &Client, credential: &Credential, job: Uuid) -> Result<JobAdmission> {
@@ -615,11 +627,6 @@ impl<'a> LocalJobs<'a> {
       .context("The project's admitted job is missing its private local dispatch record")?;
     verify_run(&admission, &run, id)?;
     Ok((admission, run))
-  }
-
-  pub(super) async fn active(&self, id: Uuid) -> Result<(Managed, Receipt)> {
-    let (daemon, receipt, _) = self.control_session(id).await?;
-    Ok((daemon, receipt))
   }
 
   pub(super) async fn follow_up_session(&self, id: Uuid) -> Result<(Managed, Receipt)> {
