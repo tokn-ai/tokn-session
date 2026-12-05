@@ -1880,9 +1880,9 @@ on every error.
 The full all-provider header catalog now runs at startup, on an explicit retry,
 for those structural/recovery cases, and every five minutes as a safety sweep;
 it is no longer the normal steady-state update mechanism for active Codex/Pi
-rollouts. macOS waits two background-only seconds after FSEvents registration
-before the first catalog, so the first snapshot follows the watcher stream's
-asynchronous startup; an existing SQLite sidebar remains immediately usable.
+rollouts. On macOS, the FSEvents backend reports stream startup failure before
+the first catalog, so failed roots immediately qualify for provider-local
+recovery. The catalog runs in the background after the registration attempt.
 OpenCode, ZCode, WorkBuddy, and DSH retain a ten-second *provider-local*
 catalog cadence, and a Codex/Pi root with no working native registration joins
 that subset. This preserves their update latency without repeatedly discovering

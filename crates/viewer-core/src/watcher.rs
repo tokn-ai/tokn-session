@@ -17,7 +17,7 @@ use std::{
 };
 
 // The relay deliberately selects Notify 8/Kqueue on macOS. This viewer uses
-// its target-local Notify 7 dependency there so `RecommendedWatcher` stays
+// its target-local Notify 9 dependency there so `RecommendedWatcher` stays
 // FSEvents and a large recursive Codex history does not consume one descriptor
 // per rollout file. Other platforms retain the workspace's Notify dependency.
 #[cfg(target_os = "macos")]
@@ -41,11 +41,6 @@ const WATCH_MAX_BATCH_AGE: Duration = Duration::from_secs(1);
 /// buffering so a sustained filesystem storm cannot grow the viewer process;
 /// an overflow intentionally upgrades to one safe full catalog.
 const NATIVE_WATCH_CHANNEL_CAPACITY: usize = 1_024;
-/// Notify's FSEvents backend starts its run loop asynchronously. Its own
-/// native tests wait two seconds after registration before relying on the
-/// stream, so the scheduler gives the first catalog the same short guard.
-#[cfg(target_os = "macos")]
-const FSEVENT_STARTUP_GUARD: Duration = Duration::from_secs(2);
 
 /// Work requested by a filesystem notification.
 ///
@@ -120,7 +115,7 @@ pub(crate) struct SessionFileWatcher {
   /// only while the scheduler drains queued wakes.
   backend_failed: Arc<AtomicBool>,
   pending: Option<PendingWatchBatch>,
-  initial_watch_errors: Vec<String>,
+  initial_watch_errors: Vec<notify::Error>,
 }
 
 impl SessionFileWatcher {
@@ -184,7 +179,7 @@ impl SessionFileWatcher {
   /// watches in place, which makes it safe to invoke after every recovery
   /// scan. Existing roots retain a non-recursive parent watch alongside their
   /// recursive tree watch so a later root rename/removal is observable.
-  pub(crate) fn refresh_watches(&mut self) -> Vec<String> {
+  pub(crate) fn refresh_watches(&mut self) -> Vec<notify::Error> {
     let mut errors = Vec::new();
     for root in self.roots.clone() {
       let targets = watch_targets(&root.watched_root);
@@ -195,6 +190,16 @@ impl SessionFileWatcher {
       let mut root_is_covered = true;
       for (path, mode) in targets {
         if let Err(error) = self.ensure_watch(&path, mode) {
+          // FSEvents replaces a stream when its native roots change. A
+          // failed restart can invalidate previously installed roots too.
+          #[cfg(target_os = "macos")]
+          if matches!(
+            error.kind,
+            notify::ErrorKind::WatchStartFailed | notify::ErrorKind::Io(_) | notify::ErrorKind::Generic(_)
+          ) {
+            self.watched_paths.clear();
+            self.watched_roots.clear();
+          }
           errors.push(error);
           root_is_covered = false;
         }
@@ -211,10 +216,13 @@ impl SessionFileWatcher {
     errors
   }
 
-  fn ensure_watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), String> {
+  fn ensure_watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
     if self.watch_mode_covers(path, mode) {
       return Ok(());
     }
+    // FSEvents supports upgrading a watch in place, retaining its event
+    // cursor and the parent coverage shared with other roots.
+    #[cfg(not(target_os = "macos"))]
     if self.watched_paths.contains_key(path) {
       // A root can also be another configured root's lifecycle parent. Upgrade
       // that registration when necessary; recursive coverage safely subsumes
@@ -222,13 +230,13 @@ impl SessionFileWatcher {
       self
         .watcher
         .unwatch(path)
-        .map_err(|error| format!("failed to upgrade watch {}: {error}", path.display()))?;
+        .map_err(|error| error.set_paths(vec![path.to_path_buf()]))?;
       self.watched_paths.remove(path);
     }
     self
       .watcher
       .watch(path, mode)
-      .map_err(|error| format!("failed to watch {}: {error}", path.display()))?;
+      .map_err(|error| error.set_paths(vec![path.to_path_buf()]))?;
     self.watched_paths.insert(path.to_path_buf(), mode);
     Ok(())
   }
@@ -244,7 +252,7 @@ impl SessionFileWatcher {
   /// A single unwatcheable history tree must not disable the other provider's
   /// incremental path. The caller logs these diagnostics and the next full
   /// catalog attempts the failed roots again.
-  pub(crate) fn take_initial_watch_errors(&mut self) -> Vec<String> {
+  pub(crate) fn take_initial_watch_errors(&mut self) -> Vec<notify::Error> {
     std::mem::take(&mut self.initial_watch_errors)
   }
 
@@ -274,25 +282,6 @@ impl SessionFileWatcher {
           .all(|root| self.watched_roots.contains(root))
       })
       .collect()
-  }
-
-  /// Gives macOS FSEvents time to start before the first catalog snapshot.
-  /// The viewer keeps a prior SQLite index responsive during this short
-  /// background-only guard; it prevents a write between watcher registration
-  /// and stream activation from escaping both the watcher and the first scan.
-  pub(crate) fn startup_guard(&self) -> Duration {
-    #[cfg(target_os = "macos")]
-    {
-      if self.watched_paths.is_empty() {
-        Duration::ZERO
-      } else {
-        FSEVENT_STARTUP_GUARD
-      }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-      Duration::ZERO
-    }
   }
 
   /// Waits for a meaningful, coalesced filesystem request.
@@ -1125,93 +1114,115 @@ mod tests {
       "the viewer smoke test must exercise FSEvents rather than the relay's Kqueue backend"
     );
 
-    // Exercise the same system temporary volume that a normal macOS process
-    // uses. FSEvents canonicalizes this path through `/private`, which also
-    // validates the callback rebasing needed for provider root spellings.
+    // FSEvents canonicalizes the macOS fixture's /tmp alias through /private.
+    // The returned request must still use the configured provider spelling.
+    #[cfg(target_os = "macos")]
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(not(target_os = "macos"))]
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("codex-sessions");
     std::fs::create_dir(&root).unwrap();
     let path = root.join("active.jsonl");
-    std::fs::write(&path, "{\"initial\":true}\n").unwrap();
-    let mut watcher = SessionFileWatcher::new(vec![(ViewerProvider::Codex, root.clone())]).unwrap();
-
-    // Match the production scheduler's FSEvents startup guard before using a
-    // post-registration creation as a stream fence. Notify documents that its
-    // macOS run loop comes up asynchronously.
-    let startup_guard = watcher.startup_guard();
-    if !startup_guard.is_zero() {
-      tokio::time::sleep(startup_guard).await;
+    std::fs::File::create(&path).unwrap();
+    let mut watcher = SessionFileWatcher::new(vec![(ViewerProvider::Codex, root.clone())])
+      .unwrap_or_else(|_| panic!("native watcher creation failed"));
+    let errors = watcher.take_initial_watch_errors();
+    #[cfg(target_os = "macos")]
+    if !errors.is_empty()
+      && errors
+        .iter()
+        .all(|error| matches!(error.kind, notify::ErrorKind::WatchStartFailed))
+    {
+      assert!(!watcher.covered_providers().contains(&ViewerProvider::Codex));
+      eprintln!("FSEvents startup was rejected and the fixture provider remains uncovered.");
+      return;
     }
+    assert!(errors.is_empty(), "native watcher registration failed");
+    assert!(watcher.covered_providers().contains(&ViewerProvider::Codex));
 
-    // Use a post-registration file creation as an event-stream fence. FSEvents
-    // may still deliver a record from the short interval while its run loop is
-    // coming up, so an immediate assertion about `active.jsonl` could pass on
-    // its earlier create rather than the append below. Once this fence has
-    // arrived, earlier callbacks have been consumed; discard any trailing
-    // metadata callbacks for the fence before writing the existing rollout.
-    let fence = root.join("watcher-ready.jsonl");
-    std::fs::write(&fence, "{\"ready\":true}\n").unwrap();
-    next_native_request_for_path(&mut watcher, &fence).await;
-    discard_queued_native_wakes(&mut watcher).await;
+    // Observe post-registration delivery on a path outside the JSONL catalog.
+    // Waiting for the raw callback avoids confusing scheduler coalescing with
+    // a stream that never delivered the readiness event.
+    let fence = root.join("watcher-ready");
+    std::fs::write(&fence, b"ready").unwrap();
+    tokio::select! {
+      _ = native_file_event(&mut watcher, &fence, super::is_targeted_file_change_kind, "readiness") => {}
+      _ = probe_fsevents_delivery(&fence), if cfg!(target_os = "macos") => unreachable!(),
+    }
 
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(file, "{{\"next\":true}}").unwrap();
     file.flush().unwrap();
     drop(file);
 
+    // Observe a native data modification, which excludes the existing
+    // rollout's initial creation. Then check the scheduler's exact work item
+    // by giving that same callback to the ordinary coalescing path.
+    let append = native_file_event(
+      &mut watcher,
+      &path,
+      |kind| {
+        matches!(kind, EventKind::Modify(ModifyKind::Data(_)))
+          || cfg!(target_os = "windows") && matches!(kind, EventKind::Modify(ModifyKind::Any))
+      },
+      "append",
+    )
+    .await;
+    watcher.start_pending_batch(Ok(append));
     let request = tokio::time::timeout(Duration::from_secs(2), watcher.next_request())
       .await
-      .expect("native watcher should observe a rollout append");
-    assert_eq!(
-      request,
-      Some(WatchRequest::ChangedFiles(vec![(ViewerProvider::Codex, path)]))
+      .expect("native watcher should deliver the coalesced append");
+    assert!(
+      request == Some(WatchRequest::ChangedFiles(vec![(ViewerProvider::Codex, path)])),
+      "the append must target exactly the existing fixture rollout"
     );
   }
 
-  async fn next_native_request_for_path(watcher: &mut SessionFileWatcher, path: &Path) -> WatchRequest {
-    tokio::time::timeout(Duration::from_secs(3), async {
+  async fn probe_fsevents_delivery(path: &Path) {
+    // A busy FSEvents daemon can delay a one-off callback. Keep touching the
+    // test-only fence until the bounded raw receive confirms delivery.
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    loop {
+      tokio::time::sleep(Duration::from_millis(500)).await;
+      file.write_all(b".").unwrap();
+    }
+  }
+
+  async fn native_file_event(
+    watcher: &mut SessionFileWatcher,
+    path: &Path,
+    kind_matches: impl Fn(&EventKind) -> bool,
+    phase: &str,
+  ) -> Event {
+    let canonical_path = path.canonicalize().expect("fixture file must remain available");
+    // FSEvents can deliver callbacks several seconds after a successful start.
+    let callback_timeout = Duration::from_secs(if cfg!(target_os = "macos") { 30 } else { 3 });
+    let mut callbacks = 0;
+    let mut fixture_callbacks = 0;
+    tokio::time::timeout(callback_timeout, async {
       loop {
-        let request = watcher
-          .next_request()
+        let event = watcher
+          .wake_rx
+          .recv()
           .await
-          .expect("native watcher callback channel should remain open");
-        if changed_file_request_contains(&request, path) {
-          return request;
+          .expect("native watcher callback channel should remain open")
+          .unwrap_or_else(|_| panic!("native watcher reported a callback error"));
+        callbacks += 1;
+        if event
+          .paths
+          .iter()
+          .any(|candidate| candidate == path || super::canonical_callback_path(candidate) == canonical_path)
+        {
+          fixture_callbacks += 1;
+          if !event.need_rescan() && kind_matches(&event.kind) {
+            return event;
+          }
         }
       }
     })
     .await
-    .unwrap_or_else(|_| panic!("native watcher should observe {}", path.display()))
-  }
-
-  fn changed_file_request_contains(request: &WatchRequest, path: &Path) -> bool {
-    matches!(
-      request,
-      WatchRequest::ChangedFiles(paths)
-        if paths.contains(&(ViewerProvider::Codex, path.to_path_buf()))
-    )
-  }
-
-  async fn discard_queued_native_wakes(watcher: &mut SessionFileWatcher) {
-    assert!(
-      watcher.pending.is_none(),
-      "the fence request should have completed its batch"
-    );
-    let oldest_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    let mut quiet_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    loop {
-      tokio::select! {
-        // Waiting on the raw callback channel is cancellation-safe: unlike a
-        // cancelled `next_request`, it cannot leave a partially coalesced
-        // request behind for the append assertion. Bound the test's drain so
-        // an unrelated filesystem storm cannot starve it forever.
-        _ = tokio::time::sleep_until(oldest_deadline) => return,
-        _ = tokio::time::sleep_until(quiet_deadline) => return,
-        wake = watcher.wake_rx.recv() => match wake {
-          Some(_) => quiet_deadline = tokio::time::Instant::now() + Duration::from_millis(300),
-          None => panic!("native watcher callback channel should remain open"),
-        },
-      }
-    }
+    .unwrap_or_else(|_| {
+      panic!("native watcher did not deliver a {phase} callback ({callbacks} raw, {fixture_callbacks} fixture)")
+    })
   }
 }
