@@ -50,7 +50,7 @@ tokn-session-workbuddy.workspace = true
 # Keep the viewer scheduler on FSEvents: recursive Kqueue watches would hold
 # one descriptor per historical rollout. Relay retains its Kqueue backend.
 [target.'cfg(target_os = "macos")'.dependencies]
-notify_fsevent = { package = "notify", version = "7.0.0" }
+notify_fsevent = { package = "notify", version = "9.0.0" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 [target.'cfg(not(target_os = "macos"))'.dependencies]

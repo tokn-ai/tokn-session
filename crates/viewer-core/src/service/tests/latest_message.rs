@@ -266,7 +266,9 @@ fn follower_scope_widening_does_not_replay_changes_from_before_subscription() {
 
 struct RuntimeCodexRepository {
   header: SessionHeader,
+  watch_root: bool,
   native: NativeRepository,
+  path_catalog_calls: AtomicUsize,
   activity_calls: AtomicUsize,
   full_load_calls: AtomicUsize,
 }
@@ -281,16 +283,18 @@ impl ViewerRepository for RuntimeCodexRepository {
   }
 
   fn file_session_roots(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
-    if provider != ViewerProvider::Codex {
-      return Err("fixture supports Codex only".into());
-    }
-    Ok(vec![self.header.path.parent().unwrap().to_path_buf()])
+    Ok(if provider == ViewerProvider::Codex && self.watch_root {
+      vec![self.header.path.parent().unwrap().to_path_buf()]
+    } else {
+      Vec::new()
+    })
   }
 
   fn file_session_paths(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
     if provider != ViewerProvider::Codex {
       return Err("fixture supports Codex only".into());
     }
+    self.path_catalog_calls.fetch_add(1, Ordering::SeqCst);
     Ok(vec![self.header.path.clone()])
   }
 
@@ -315,9 +319,10 @@ impl ViewerRepository for RuntimeCodexRepository {
 async fn runtime_preview(
   events: &mut tokio::sync::broadcast::Receiver<crate::runtime::ViewerEvent>,
   preview: &str,
+  deadline: std::time::Duration,
 ) -> Value {
   let mut observed = Vec::new();
-  tokio::time::timeout(std::time::Duration::from_secs(15), async {
+  tokio::time::timeout(deadline, async {
     loop {
       let event = events.recv().await.unwrap();
       observed.push(json!({"event":event.event,"preview":event.payload["latest_assistant_message"]["preview"],"error":event.payload["worker_error"]}));
@@ -331,7 +336,7 @@ async fn runtime_preview(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_codex_appends_reach_background_runtime_without_opening_history() {
   use crate::background::{BackgroundScope, BackgroundUpdateLevel, BackgroundUpdatesRequest};
-  use std::io::Write;
+  use std::{io::Write, time::Duration};
 
   let directory = tempfile::tempdir().unwrap();
   // macOS watcher paths are canonical; use that same identity in the fixture
@@ -347,7 +352,9 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
   let key = encode_session_key(&locator_for_header(ViewerProvider::Codex, &header)).unwrap();
   let repository = Arc::new(RuntimeCodexRepository {
     header,
+    watch_root: true,
     native: NativeRepository::default(),
+    path_catalog_calls: AtomicUsize::new(0),
     activity_calls: AtomicUsize::new(0),
     full_load_calls: AtomicUsize::new(0),
   });
@@ -370,6 +377,7 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
   );
   let runtime = crate::runtime::ViewerRuntime::start(service);
   let mut events = runtime.events.subscribe();
+  let deadline = Duration::from_secs(15);
   let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
   for fragment in ["Inspecting ", "workspace"] {
     write!(
@@ -389,7 +397,7 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
     .index_wakes
     .send((ViewerProvider::Codex, path.clone()))
     .unwrap();
-  let update = runtime_preview(&mut events, "Inspecting workspace").await;
+  let update = runtime_preview(&mut events, "Inspecting workspace", deadline).await;
   assert_eq!(update["session_key"], key);
   assert_eq!(update["latest_assistant_message"]["phase"], "delta");
   assert!(update["message_revision"].is_string());
@@ -411,7 +419,7 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
     .index_wakes
     .send((ViewerProvider::Codex, path.clone()))
     .unwrap();
-  runtime_preview(&mut events, "Inspecting workspace.").await;
+  runtime_preview(&mut events, "Inspecting workspace.", deadline).await;
   assert!(repository.activity_calls.load(Ordering::SeqCst) > before_append);
   let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
   write!(file, "{}", row(json!({"type":"response_item","payload":{"type":"message","id":"progress","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Final result\nLonger explanation stays in the source."}]}}))).unwrap();
@@ -425,8 +433,109 @@ async fn real_codex_appends_reach_background_runtime_without_opening_history() {
     .index_wakes
     .send((ViewerProvider::Codex, path.clone()))
     .unwrap();
-  let final_update = runtime_preview(&mut events, "Final result").await;
+  let final_update = runtime_preview(&mut events, "Final result", deadline).await;
   assert_eq!(final_update["latest_assistant_message"]["delivery"], "final");
   assert_eq!(final_update["latest_assistant_message"].as_object().unwrap().len(), 4);
+  assert_eq!(repository.full_load_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_provider_reconciliation_publishes_unreported_codex_append_once() {
+  use crate::background::{BackgroundScope, BackgroundUpdateLevel, BackgroundUpdatesRequest};
+  use std::{io::Write, time::Duration};
+
+  const BASELINE: &str = "Complete response before the scheduler started";
+  const APPEND: &str = "Exact new response discovered by periodic reconciliation";
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().canonicalize().unwrap().join("periodic.jsonl");
+  let response = |id: &str, text: &str| {
+    json!({"type":"response_item","payload":{"type":"message","id":id,"role":"assistant",
+      "phase":"final_answer","content":[{"type":"output_text","text":text}]}})
+  };
+  std::fs::write(
+    &path,
+    format!(
+      "{}\n{}\n",
+      json!({"type":"session_meta","payload":{"id":"periodic","cwd":directory.path()}}),
+      response("baseline", BASELINE),
+    ),
+  )
+  .unwrap();
+  let header = indexed_header(path.clone(), "periodic", None);
+  let key = encode_session_key(&locator_for_header(ViewerProvider::Codex, &header)).unwrap();
+  let repository = Arc::new(RuntimeCodexRepository {
+    header,
+    watch_root: false,
+    native: NativeRepository::default(),
+    path_catalog_calls: AtomicUsize::new(0),
+    activity_calls: AtomicUsize::new(0),
+    full_load_calls: AtomicUsize::new(0),
+  });
+  let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+  service.refresh_session_index().unwrap();
+  let before = service.session_notifications(&[key.clone()])[0].clone();
+  assert_eq!(before["latest_assistant_message"]["preview"], BASELINE);
+  service
+    .subscribe_background(BackgroundUpdatesRequest {
+      subscription_id: "periodic-background".into(),
+      scope: BackgroundScope::Sidebar,
+      level: BackgroundUpdateLevel::Messages,
+      session_keys: vec![key.clone()],
+      unsubscribe: false,
+    })
+    .unwrap();
+  let mut progress = service.subscribe_session_index_progress();
+  let initial_revision = progress.borrow_and_update().revision.clone();
+  let runtime = crate::runtime::ViewerRuntime::start(service);
+  let mut events = runtime.events.subscribe();
+  {
+    let _startup_catalog = tokio::time::timeout(
+      Duration::from_secs(5),
+      progress.wait_for(|state| state.revision != initial_revision && state.activity == IndexActivity::Idle),
+    )
+    .await
+    .expect("the scheduler should finish its startup catalog before the append")
+    .unwrap();
+  }
+  let reads = repository.activity_calls.load(Ordering::SeqCst);
+  let catalogs = repository.path_catalog_calls.load(Ordering::SeqCst);
+  let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+  writeln!(file, "{}", response("periodic-append", APPEND)).unwrap();
+  file.flush().unwrap();
+  drop(file);
+
+  // No provider root is watched and this test sends no Relay wake. The short
+  // catalog cadence and its body pass must discover the append on their own.
+  let update = runtime_preview(&mut events, APPEND, Duration::from_secs(20)).await;
+  assert_eq!(update["session_key"], key);
+  assert_eq!(update["latest_assistant_message"]["delivery"], "final");
+  assert_ne!(update["message_revision"], before["message_revision"]);
+  assert_eq!(repository.activity_calls.load(Ordering::SeqCst), reads + 1);
+  let catalogs_after_append = repository.path_catalog_calls.load(Ordering::SeqCst);
+  assert!(
+    catalogs_after_append > catalogs,
+    "the Codex catalog should discover the append"
+  );
+
+  let next_ticks = tokio::time::timeout(Duration::from_secs(12), async {
+    loop {
+      let event = events.recv().await.unwrap();
+      assert!(
+        event.event != "background-session-updated" || event.payload["session_key"] != key,
+        "an unchanged session generated another background update: {:?}",
+        event.payload
+      );
+    }
+  })
+  .await;
+  assert!(
+    next_ticks.is_err(),
+    "the scheduler should remain active for the next cadence"
+  );
+  assert!(
+    repository.path_catalog_calls.load(Ordering::SeqCst) > catalogs_after_append,
+    "the scheduler should check the unchanged Codex catalog at the next cadence"
+  );
+  assert_eq!(repository.activity_calls.load(Ordering::SeqCst), reads + 1);
   assert_eq!(repository.full_load_calls.load(Ordering::SeqCst), 0);
 }
