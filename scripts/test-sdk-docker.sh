@@ -312,6 +312,7 @@ if [[ -n "$zcode_package" ]]; then zcode_test=$(test_suite sdk_zcode); fi
       run_case live_subagents::sdk_reads_active_codex_children_for_the_exact_parent codex || result=1
       run_case child_attention::sdk_addresses_codex_child_approval codex || result=1
       run_case restart_receipts::sdk_recovers_codex_followup_receipts_after_daemon_restart codex || result=1
+      run_case app_dynamic_tools::sdk_completes_codex_app_tool_calls_on_the_exact_session codex || result=1
     fi
     if [ -n "$4" ]; then
       suite=$4

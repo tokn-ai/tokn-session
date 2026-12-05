@@ -1,5 +1,6 @@
 //! Codex app-server interaction through its public bidirectional RPC boundary.
 mod child_interactions;
+mod dynamic_tools;
 mod framing;
 mod human;
 mod mapping;
@@ -31,6 +32,7 @@ use tokio::{
   task::JoinHandle,
 };
 use tokn_codex_protocol::rpc as wire;
+use tokn_interaction_core::app_tools::{AppToolCall, AppToolReceiptStatus, AppToolResult};
 use tokn_interaction_core::*;
 use transport::{Incoming, OwnedChild, Transport};
 
@@ -109,6 +111,9 @@ pub struct ManagedThreadConfig<'a> {
   pub web_search_policy: wire::CodexWebSearchPolicy,
   pub view_image_policy: wire::CodexViewImagePolicy,
   pub mcp_servers: Option<&'a BTreeMap<String, Value>>,
+  pub dynamic_tools: Option<&'a [wire::CodexDynamicTool]>,
+  /// Exact history source independently verified by the caller for cold recovery.
+  pub dynamic_tools_history: Option<&'a Path>,
 }
 
 impl From<wire::CodexWebSearchPolicy> for ManagedThreadConfig<'_> {
@@ -219,6 +224,7 @@ struct Snapshot {
   unverified_policy_opens: usize,
   sessions: BTreeMap<String, SessionRecord>,
   interactions: BTreeMap<String, PendingRecord>,
+  dynamic_tools: dynamic_tools::DynamicTools,
   receipts: ReceiptLedger<Result<Reply, InteractionError>>,
 }
 impl Default for Snapshot {
@@ -230,12 +236,14 @@ impl Default for Snapshot {
       unverified_policy_opens: 0,
       sessions: BTreeMap::new(),
       interactions: BTreeMap::new(),
+      dynamic_tools: dynamic_tools::DynamicTools::default(),
       receipts: ReceiptLedger::new(1024),
     }
   }
 }
 #[derive(Clone)]
 struct SessionRecord {
+  first_seen: u64,
   generation: u64,
   state: SessionState,
   name: Option<String>,
@@ -447,7 +455,7 @@ impl CodexAdapter {
   }
 
   pub async fn create_thread(&self, options: ThreadOptions) -> Result<SessionTarget, InteractionError> {
-    let result = self.start_thread(options, ManagedThreadConfig::default()).await?;
+    let result = self.start_thread(options, ManagedThreadConfig::default(), None).await?;
     self.bind_thread(result, None)
   }
 
@@ -476,7 +484,10 @@ impl CodexAdapter {
   ) -> Result<CreatedThread, InteractionError> {
     let expected_cwd = options.cwd.clone();
     let expected_ephemeral = options.ephemeral;
-    let result = self.start_thread(options, managed).await?;
+    let dynamic = self.managed_dynamic_tools(managed.dynamic_tools)?;
+    let result = self
+      .start_thread(options, managed, dynamic.as_ref().map(|tools| &tools.native))
+      .await?;
     let parsed: wire::ThreadStartResponse = serde_json::from_value(result.clone()).map_err(|_| {
       InteractionError::uncertain("Codex may have created a thread, but returned incompatible creation metadata")
     })?;
@@ -518,6 +529,11 @@ impl CodexAdapter {
     if !managed.view_image_policy.is_inherited() {
       self.verify_disabled_view_image(&target).await?;
     }
+    if let Some(dynamic) = dynamic {
+      self
+        .enroll_dynamic_tools(&target, dynamic)
+        .map_err(|_| InteractionError::uncertain("Could not confirm dynamic tools on the new Codex thread"))?;
+    }
     Ok(CreatedThread {
       target,
       working_directory: cwd,
@@ -530,6 +546,7 @@ impl CodexAdapter {
     &self,
     mut options: ThreadOptions,
     managed: ManagedThreadConfig<'_>,
+    native_dynamic_tools: Option<&Value>,
   ) -> Result<Value, InteractionError> {
     self.inner.ensure_open()?;
     if options.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
@@ -573,9 +590,19 @@ impl CodexAdapter {
     if !options.config.is_empty() {
       params["config"] = json!(options.config);
     }
+    if let Some(tools) = native_dynamic_tools {
+      params["dynamicTools"] = tools.clone();
+    }
     self.prepare_view_image_open(managed.view_image_policy).await?;
     self
-      .open_thread_rpc("thread/start", params, roles.is_some(), managed.view_image_policy, None)
+      .open_thread_rpc(
+        "thread/start",
+        params,
+        roles.is_some(),
+        native_dynamic_tools.is_some(),
+        managed.view_image_policy,
+        None,
+      )
       .await
   }
 
@@ -651,6 +678,27 @@ impl CodexAdapter {
     if !mapping::valid_id(session_id) {
       return Err(NotActivated(InteractionError::invalid("Invalid Codex thread ID")));
     }
+    let dynamic = self
+      .managed_dynamic_tools(managed.dynamic_tools)
+      .map_err(NotActivated)?;
+    let dynamic_history = if dynamic.is_some() {
+      managed_thread_cwd(verified_cwd).map_err(NotActivated)?;
+      self
+        .require_compatible_dynamic_thread(session_id, dynamic.as_ref())
+        .map_err(NotActivated)?;
+      Some(
+        managed
+          .dynamic_tools_history
+          .and_then(dynamic_tools::logical_rollout_path)
+          .ok_or_else(|| {
+            NotActivated(InteractionError::invalid(
+              "Managed Codex dynamic tools require an exact verified rollout source",
+            ))
+          })?,
+      )
+    } else {
+      None
+    };
     let mut config = BTreeMap::new();
     self
       .apply_web_search_policy(&mut config, managed.web_search_policy)
@@ -681,7 +729,7 @@ impl CodexAdapter {
         config.insert("mcp_servers".into(), json!(servers));
       }
       Some(cwd.to_owned())
-    } else if !managed.view_image_policy.is_inherited() {
+    } else if !managed.view_image_policy.is_inherited() || dynamic.is_some() {
       verified_cwd
         .map(|cwd| managed_thread_cwd(Some(cwd)).map(str::to_owned))
         .transpose()
@@ -707,18 +755,19 @@ impl CodexAdapter {
         "thread/resume",
         params,
         roles.is_some(),
+        dynamic.is_some(),
         managed.view_image_policy,
         Some(session_id),
       )
       .await
       .map_err(|error| {
-        if !managed.view_image_policy.is_inherited() && view_image_open_not_sent(&error) {
+        if (!managed.view_image_policy.is_inherited() || dynamic.is_some()) && view_image_open_not_sent(&error) {
           NotActivated(error)
         } else {
           Native(error)
         }
       })?;
-    if !managed.view_image_policy.is_inherited()
+    if (!managed.view_image_policy.is_inherited() || dynamic.is_some())
       && cwd
         .as_deref()
         .is_some_and(|expected| result["thread"]["cwd"].as_str() != Some(expected))
@@ -727,9 +776,26 @@ impl CodexAdapter {
         "Codex resumed a thread in an unexpected working directory",
       )));
     }
+    if dynamic_history.is_some_and(|expected| {
+      result["thread"]["path"]
+        .as_str()
+        .and_then(|path| dynamic_tools::logical_rollout_path(Path::new(path)))
+        != Some(expected)
+    }) {
+      return Err(Native(InteractionError::uncertain(
+        "Codex returned a different rollout source for managed dynamic tools",
+      )));
+    }
     let target = self.bind_thread(result, Some(session_id)).map_err(Native)?;
     if !managed.view_image_policy.is_inherited() {
       self.verify_disabled_view_image(&target).await.map_err(Native)?;
+    }
+    if let Some(dynamic) = dynamic {
+      self.enroll_dynamic_tools(&target, dynamic).map_err(|_| {
+        Native(InteractionError::uncertain(
+          "Could not confirm dynamic tools on the resumed Codex thread",
+        ))
+      })?;
     }
     Ok(target)
   }
@@ -754,6 +820,7 @@ impl CodexAdapter {
     method: &str,
     params: Value,
     has_private_roles: bool,
+    has_dynamic_tools: bool,
     view_image_policy: wire::CodexViewImagePolicy,
     resume_id: Option<&str>,
   ) -> Result<Value, InteractionError> {
@@ -774,13 +841,24 @@ impl CodexAdapter {
           // the thread. Preserve the unresolved reservation and mask diagnostics.
           InteractionError::uncertain("Codex did not confirm opening the thread with the managed image viewer policy")
         })
-    } else if has_private_roles {
+    } else if has_private_roles || has_dynamic_tools {
       transport
         .rpc_private_with_context(method, params, true, epoch)
         .await
         .map_err(|error| {
           if resume_id.is_some_and(|id| classify_thread_resume_failure(id, &error) != ThreadResumeFailure::Other) {
             return error;
+          }
+          if has_dynamic_tools {
+            let kind = if view_image_open_not_sent(&error) {
+              error.kind
+            } else {
+              ErrorKind::Uncertain
+            };
+            return InteractionError::new(
+              kind,
+              "Could not confirm opening the thread with managed Codex dynamic tools",
+            );
           }
           InteractionError::new(
             error.kind,
@@ -1332,6 +1410,30 @@ impl InteractionAdapter for CodexAdapter {
     server_name: &'a str,
   ) -> AdapterFuture<'a, Result<CodexMcpServerState, InteractionError>> {
     Box::pin(self.named_mcp_server_status(target, server_name))
+  }
+  fn pending_app_tool_calls<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<Vec<AppToolCall>, InteractionError>> {
+    Box::pin(async move { self.pending_dynamic_tool_calls(target) })
+  }
+  fn respond_to_app_tool_call<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    call_id: &'a str,
+    request_id: &'a str,
+    result: &'a AppToolResult,
+  ) -> AdapterFuture<'a, Result<AppToolReceiptStatus, InteractionError>> {
+    Box::pin(self.respond_dynamic_tool_call(target, call_id, request_id, result))
+  }
+  fn app_tool_receipt<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    call_id: &'a str,
+    request_id: &'a str,
+    result: &'a AppToolResult,
+  ) -> AdapterFuture<'a, Result<AppToolReceiptStatus, InteractionError>> {
+    Box::pin(async move { self.dynamic_tool_receipt(target, call_id, request_id, result) })
   }
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.inner.events.subscribe()

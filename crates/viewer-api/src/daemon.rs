@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
 /// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 28;
+pub const SDK_PROTOCOL_VERSION: u32 = 29;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -226,6 +226,9 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "get_prepared_session_with_extensions_receipt" => call!(get_prepared_session_with_extensions_receipt),
     "list_sdk_session_interactions" => call!(list_sdk_session_interactions),
     "list_sdk_child_interactions" => encode(state.service.list_sdk_child_interactions(request!("request")).await),
+    "list_session_app_tool_calls" => encode(state.service.list_session_app_tool_calls(request!("request")).await),
+    "respond_session_app_tool_call" => encode(state.service.respond_session_app_tool_call(request!("request")).await),
+    "get_session_app_tool_receipt" => encode(state.service.get_session_app_tool_receipt(request!("request")).await),
     "get_sdk_session_interaction_receipt" => state
       .service
       .get_sdk_session_interaction_receipt(request!("request"))

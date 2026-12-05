@@ -2,9 +2,44 @@
 //! never calls this activation path.
 use super::*;
 use std::path::Path;
+use tokn_interaction_core::app_tools::{AppToolCall, AppToolReceiptStatus, AppToolResult};
 use tokn_interaction_core::runtime::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 
 impl RpcRuntimeManager {
+  pub(crate) async fn pending_app_tool_calls(
+    &self,
+    binding: &RpcSessionBinding,
+  ) -> Result<Vec<AppToolCall>, InteractionError> {
+    self.0.runtimes.pending_app_tool_calls(&binding.into()).await
+  }
+
+  pub(crate) async fn respond_to_app_tool_call(
+    &self,
+    binding: &RpcSessionBinding,
+    call_id: &str,
+    request_id: &str,
+    result: &AppToolResult,
+  ) -> Result<AppToolReceiptStatus, InteractionError> {
+    self
+      .0
+      .runtimes
+      .respond_to_app_tool_call(&binding.into(), call_id, request_id, result)
+      .await
+  }
+
+  pub(crate) async fn app_tool_receipt(
+    &self,
+    binding: &RpcSessionBinding,
+    call_id: &str,
+    request_id: &str,
+    result: &AppToolResult,
+  ) -> Result<AppToolReceiptStatus, InteractionError> {
+    self
+      .0
+      .runtimes
+      .app_tool_receipt(&binding.into(), call_id, request_id, result)
+      .await
+  }
   pub(crate) async fn run_zcode_mcp_apply(
     &self,
     prepared: &PreparedSessionMcpApply,

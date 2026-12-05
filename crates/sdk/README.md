@@ -362,6 +362,59 @@ uses Codex's native configuration on the next activation. Running instances
 keep their launch profile. After an interrupted save, check the revision and
 `codex_view_image_policy` through `runtime_profiles()`.
 
+### Codex app-owned tools
+
+Add a namespaced function with
+`CreateSession::with_codex_dynamic_tools(Vec<codex::CodexDynamicTool>)`
+before creating a managed thread on Codex app-server 0.163.0-alpha.11 or
+later. Supply its namespace, function name, description, and object input
+schema. The daemon saves the declarations for the exact thread and reuses
+them on a cold attach. Changing the declaration requires a new thread.
+Save the prepared launch privately to recover the exact creation request.
+
+```rust,no_run
+# async fn example(draft: tokn_session_sdk::CreateSession, client: &tokn_session_sdk::Client)
+#     -> Result<(), tokn_session_sdk::Error> {
+use tokn_session_sdk::{AppToolResult, Uuid, codex::CodexDynamicTool};
+
+let launch = draft.with_codex_dynamic_tools(vec![CodexDynamicTool {
+  namespace: "example".into(),
+  name: "lookup".into(),
+  description: "Look up an example status.".into(),
+  input_schema: serde_json::json!({
+    "type": "object",
+    "properties": {"key": {"type": "string"}},
+    "required": ["key"],
+  }),
+}])?;
+let session = client.create_session(&launch).await?;
+
+// Poll once the daemon has published the native session key.
+for observed in session.pending_app_tool_calls().await? {
+  let call = observed.call();
+  if call.namespace == "example" && call.name == "lookup" {
+    let result = AppToolResult {
+      success: call.arguments["key"].as_str() == Some("status"),
+      text: match call.arguments["key"].as_str() {
+        Some("status") => "Example status is ready.",
+        _ => "Unknown example key.",
+      }.into(),
+    };
+    let request_id = Uuid::new_v4();
+    session.respond_to_app_tool_call(&observed, request_id, result).await?;
+  }
+}
+# Ok(())
+# }
+```
+
+After an interrupted reply, reconnect to the same daemon and use
+`session.app_tool_receipt(&observed, request_id, &result)` with the original
+observation, request ID, and result. `Sent` means the result was written to
+the native connection. A new runtime instance can expose fresh calls for the
+same thread. Observations and receipts from the old instance stay retired.
+Treat saved observations as private because they contain call arguments.
+
 ### Managed Codex MCP servers
 
 Call `client.set_codex_mcp_servers(revision, profile_id, servers)` to save the

@@ -268,6 +268,14 @@ and the same request ID rejects changed text or attachments before resolving
 uploads. A new request resumes the same native thread on its current saved
 profile and sends one model prompt.
 
+The Codex app tool case registers a namespaced function for one thread. A
+sibling on the same runtime does not see it. The app reconnects, recovers
+the observed call and exact response receipt, and supplies text that reaches
+the model once. After a daemon restart, the same native thread recovers the
+tool, and the retired observation cannot answer its new call. Interrupting
+a later held call removes it without sending more model input. Codex config
+and project files are unchanged.
+
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
 TOKN_SDK_CODEX_PACKAGE=/path/to/matching/codex-package-linux-musl.tar.gz \

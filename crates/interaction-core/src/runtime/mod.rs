@@ -1,5 +1,6 @@
 //! Provider-independent runtime lifecycle, binding recovery and ownership.
 //! Host configuration and concrete adapter construction stay behind RuntimeHost.
+mod app_tools;
 mod creation;
 mod mcp;
 mod models;

@@ -3,6 +3,7 @@ use crate::workspace::{
   CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, CreateSessionWithMcpRequest,
   ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionSnapshot, SessionCreationError,
 };
+use tokn_codex_protocol::rpc::validate_codex_dynamic_tools;
 use tokn_grok_protocol::subagents::validate_session_subagents;
 use tokn_interaction_core::creation::ProviderCreationOptions;
 
@@ -24,10 +25,19 @@ fn provider_creation_options(
   if request.creation.provider != Provider::Grok && !subagents.is_empty() {
     return Err("Initial Grok subagents require a Grok launch".into());
   }
-  if !request.initial_opencode_tool_denials.is_empty() {
-    if request.creation.provider != tokn_interaction_core::Provider::OpenCode {
-      return Err("OpenCode tool denials require an OpenCode launch".into());
+  if !request.initial_opencode_tool_denials.is_empty() && request.creation.provider != Provider::OpenCode {
+    return Err("OpenCode tool denials require an OpenCode launch".into());
+  }
+  if !request.initial_codex_dynamic_tools.is_empty() {
+    if request.creation.provider != Provider::Codex {
+      return Err("Dynamic app tools require a managed Codex launch".into());
     }
+    validate_codex_dynamic_tools(&request.initial_codex_dynamic_tools)?;
+    return ProviderCreationOptions::encode(&request.initial_codex_dynamic_tools)
+      .map(Some)
+      .map_err(|error| error.message);
+  }
+  if !request.initial_opencode_tool_denials.is_empty() {
     return ProviderCreationOptions::encode(&request.initial_opencode_tool_denials)
       .map(Some)
       .map_err(|error| error.message);
@@ -160,6 +170,18 @@ impl ViewerService {
       .preflight_creation_runtime(&request, &project)
       .await
       .map_err(SessionCreationError::not_started)?;
+    if request.provider == tokn_interaction_core::Provider::Codex && provider_options.is_some() {
+      if runtime_plan.ownership != tokn_interaction_core::Ownership::Managed {
+        return Err(SessionCreationError::not_started(
+          "Dynamic app tools require a managed Codex runtime",
+        ));
+      }
+      if self.sessions.creation_path.is_none() {
+        return Err(SessionCreationError::not_started(
+          "Codex app tools require private daemon storage",
+        ));
+      }
+    }
     self
       .preflight_creation_model(&request, &runtime_plan)
       .await

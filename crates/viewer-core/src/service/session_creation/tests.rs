@@ -17,6 +17,44 @@ use tokn_interaction_core::creation::FirstInputState;
 use tokn_interaction_core::runtime::NativeSessionDescriptor;
 use tokn_interaction_core::{Capabilities, SessionTarget};
 
+#[tokio::test]
+async fn codex_app_tool_launch_refuses_an_attached_profile_before_native_startup() {
+  use crate::workspace::CodexDynamicTool;
+
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::Codex, directory.path().to_path_buf());
+  let project = project(&service, &directory.path().join("project"));
+  let peer = CodexPeer::start(
+    directory.path().join("thread.jsonl"),
+    project.folder_path.clone().into(),
+    false,
+  )
+  .await;
+  let profile = save_profile(&service, LiveProvider::Codex, peer.endpoint.clone(), None, true).await;
+  let mut creation = request(&project);
+  creation.runtime_profile_id = Some(profile);
+  creation.runtime_revision = Some(service.get_rpc_runtime_profiles().await.unwrap().revision);
+  let error = service
+    .create_session_with_extensions(CreateSessionWithExtensionsRequest {
+      creation,
+      initial_mcp_servers: Vec::new(),
+      initial_grok_subagents: Vec::new(),
+      initial_opencode_tool_denials: Default::default(),
+      initial_codex_dynamic_tools: vec![CodexDynamicTool {
+        namespace: "fixture_app".into(),
+        name: "inspect_item".into(),
+        description: "Read a fixture item".into(),
+        input_schema: json!({"type":"object", "properties": {}}),
+      }],
+    })
+    .await
+    .unwrap_err();
+  assert!(error.message.contains("require a managed Codex runtime"));
+  assert_eq!(peer.count("initialize"), 0);
+  assert!(service.sessions.runtimes.inventory().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
 struct Repository {
   provider: ViewerProvider,
   location: PathBuf,
@@ -705,6 +743,7 @@ async fn prepared_grok_recovery_matches_canonical_definitions_without_launching(
     initial_mcp_servers: Vec::new(),
     initial_grok_subagents,
     initial_opencode_tool_denials: Default::default(),
+    initial_codex_dynamic_tools: Vec::new(),
   };
   let manager = service.creation_manager().unwrap();
   manager

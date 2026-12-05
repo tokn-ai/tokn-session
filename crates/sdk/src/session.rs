@@ -1,4 +1,5 @@
 use super::*;
+use crate::codex::CodexDynamicTool;
 use crate::grok::{GrokSubagent, session_definitions};
 use serde::Deserialize;
 use tokn_grok_protocol::subagents::{GrokSubagent as NativeDefinition, validate_session_subagents};
@@ -16,7 +17,7 @@ use tokn_viewer_core::{
   session_supervisor::{CancelSessionTurnRequest, SessionControlRequest},
   workspace::{
     CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, ListSessionCreationModelsRequest,
-    SessionCreationError, SessionCreationModelSelection, SessionCreationModels,
+    SessionCreationError, SessionCreationModelSelection, SessionCreationModels, validate_codex_dynamic_tools,
   },
 };
 
@@ -44,6 +45,8 @@ pub struct CreateSession {
   initial_grok_subagents: Vec<NativeDefinition>,
   #[serde(default, skip_serializing_if = "SessionToolDenials::is_empty")]
   initial_opencode_tool_denials: SessionToolDenials,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  initial_codex_dynamic_tools: Vec<CodexDynamicTool>,
   #[serde(flatten)]
   request: Launch,
 }
@@ -206,6 +209,15 @@ impl CreateSession {
     Ok(self)
   }
 
+  /// Declare app-owned tools for a new managed Codex thread. The daemon
+  /// retains the declarations with that thread and exposes its callbacks
+  /// through [`Session::pending_app_tool_calls`].
+  pub fn with_codex_dynamic_tools(mut self, tools: Vec<CodexDynamicTool>) -> Result<Self, Error> {
+    validate_initial_codex_dynamic_tools(self.provider(), &tools)?;
+    self.initial_codex_dynamic_tools = tools;
+    Ok(self)
+  }
+
   fn validate_opencode_tool_denials(&self) -> Result<(), Error> {
     if !self.initial_opencode_tool_denials.is_empty() && self.provider() != Provider::OpenCode {
       return Err(Error::InvalidRequest(
@@ -245,12 +257,14 @@ impl CreateSession {
       initial_mcp_servers: self.initial_mcp_servers.clone(),
       initial_grok_subagents: self.initial_grok_subagents.clone(),
       initial_opencode_tool_denials: self.initial_opencode_tool_denials.clone(),
+      initial_codex_dynamic_tools: self.initial_codex_dynamic_tools.clone(),
     }
   }
 
   fn validate_extensions(&self) -> Result<(), Error> {
     validate_initial_mcp_servers(self.provider(), &self.initial_mcp_servers)?;
     validate_initial_grok_subagents(self.provider(), &self.initial_grok_subagents)?;
+    validate_initial_codex_dynamic_tools(self.provider(), &self.initial_codex_dynamic_tools)?;
     self.validate_opencode_tool_denials()
   }
 
@@ -310,6 +324,7 @@ impl Client {
     let response: Result<SessionSnapshot, SessionCreationError> = if launch.initial_mcp_servers.is_empty()
       && launch.initial_grok_subagents.is_empty()
       && launch.initial_opencode_tool_denials.is_empty()
+      && launch.initial_codex_dynamic_tools.is_empty()
     {
       self.request("create_project_session", launch.wire_request()).await?
     } else {
@@ -418,6 +433,7 @@ fn prepare(
     initial_mcp_servers: Vec::new(),
     initial_grok_subagents: Vec::new(),
     initial_opencode_tool_denials: SessionToolDenials::default(),
+    initial_codex_dynamic_tools: Vec::new(),
     request: Launch {
       project_id: options.project_id.clone(),
       provider,
@@ -450,6 +466,15 @@ fn validate_initial_grok_subagents(provider: Provider, agents: &[NativeDefinitio
     ));
   }
   Ok(validate_session_subagents(agents)?)
+}
+
+fn validate_initial_codex_dynamic_tools(provider: Provider, tools: &[CodexDynamicTool]) -> Result<(), Error> {
+  if !tools.is_empty() && provider != Provider::Codex {
+    return Err(Error::InvalidRequest(
+      "Codex dynamic tools require a managed Codex session.".into(),
+    ));
+  }
+  validate_codex_dynamic_tools(tools).map_err(Error::InvalidRequest)
 }
 
 /// Daemon-confirmed progress for a managed session.
@@ -901,6 +926,13 @@ mod tests {
           "runtimes": []
         },
         {
+          "provider": "codex",
+          "available": true,
+          "supports_images": true,
+          "runtime_plan_id": "codex-plan",
+          "runtimes": []
+        },
+        {
           "provider": "zcode",
           "available": true,
           "supports_images": false,
@@ -1183,6 +1215,42 @@ mod tests {
         .validate_extensions()
         .is_err()
     );
+  }
+
+  #[test]
+  fn saved_codex_launch_retains_the_exact_tool_declarations() {
+    let request_id = Uuid::new_v4();
+    let draft = prepare(&launch_options(), Provider::Codex, None, request_id, "prompt".into()).unwrap();
+    assert!(
+      serde_json::to_value(&draft)
+        .unwrap()
+        .get("initial_codex_dynamic_tools")
+        .is_none()
+    );
+    let tool = CodexDynamicTool {
+      namespace: "fixture".into(),
+      name: "lookup".into(),
+      description: "Read a fixture value.".into(),
+      input_schema: json!({"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}),
+    };
+    assert!(
+      draft
+        .clone()
+        .with_codex_dynamic_tools(vec![tool.clone(), tool.clone()])
+        .is_err()
+    );
+    let launch = draft.with_codex_dynamic_tools(vec![tool.clone()]).unwrap();
+    let serialized = serde_json::to_value(&launch).unwrap();
+    let restored: CreateSession = serde_json::from_value(serialized.clone()).unwrap();
+    restored.validate_extensions().unwrap();
+    let prepared = restored.prepared_request();
+    assert_eq!(prepared.creation.request_id, request_id.to_string());
+    assert_eq!(prepared.initial_codex_dynamic_tools, [tool]);
+
+    let mut foreign = serialized;
+    foreign["provider"] = json!("open_code");
+    let foreign: CreateSession = serde_json::from_value(foreign).unwrap();
+    assert!(matches!(foreign.validate_extensions(), Err(Error::InvalidRequest(_))));
   }
 
   #[test]

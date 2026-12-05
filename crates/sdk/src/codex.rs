@@ -15,6 +15,7 @@ pub use tokn_viewer_core::rpc_profiles::{
   CodexMcpConfigurationMatch, CodexSubagent, CodexSubagentConfigurationMatch, CodexViewImagePolicy,
   CodexWebSearchPolicy,
 };
+pub use tokn_viewer_core::workspace::CodexDynamicTool;
 
 impl Client {
   /// Save a managed Codex runtime profile and its stock web search policy in

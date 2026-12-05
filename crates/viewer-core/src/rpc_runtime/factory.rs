@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 use tokn_codex_adapter::{
   CodexAdapter, ManagedThreadConfig, ManagedThreadResumeError, ThreadResumeFailure, classify_thread_resume_failure,
 };
+use tokn_codex_protocol::rpc::{CodexDynamicTool, validate_codex_dynamic_tools};
 use tokn_grok_protocol::subagents::GrokSubagent;
 use tokn_interaction_core::creation::{ProviderCreationOptions, retained_native_input_guard};
 use tokn_opencode_protocol::rpc::SessionToolDenials;
@@ -20,6 +21,7 @@ pub(super) enum Handle {
   Codex {
     adapter: Arc<CodexAdapter>,
     thread_settings: CodexThreadSettings,
+    app_tools: Option<codex_app_tools::Store>,
   },
   Pi(Arc<tokn_pi_adapter::PiAdapter>),
   OpenCode(Arc<tokn_opencode_adapter::OpenCodeAdapter>),
@@ -56,6 +58,8 @@ impl CodexThreadSettings {
       web_search_policy: self.web_search_policy,
       view_image_policy: self.view_image_policy,
       mcp_servers: Some(&self.mcp_servers),
+      dynamic_tools: None,
+      dynamic_tools_history: None,
     }
   }
 }
@@ -127,9 +131,13 @@ impl Handle {
     if let Self::Codex {
       adapter,
       thread_settings,
+      app_tools,
     } = self
     {
-      bind_codex(adapter, id, None, thread_settings.config())
+      let authorization = read_codex_app_tools(app_tools.as_ref(), id)
+        .await
+        .map_err(HistoryActivationError::into_message)?;
+      bind_codex(adapter, id, None, thread_settings.config(), authorization.as_ref())
         .await
         .map_err(HistoryActivationError::into_message)?;
     }
@@ -162,24 +170,60 @@ fn codex_resume_error(id: &str, error: &InteractionError) -> HistoryActivationEr
   }
 }
 
-async fn bind_codex(
+async fn read_codex_app_tools(
+  store: Option<&codex_app_tools::Store>,
+  native_id: &str,
+) -> Result<Option<codex_app_tools::Authorization>, HistoryActivationError> {
+  let Some(store) = store.cloned() else { return Ok(None) };
+  let native_id = native_id.to_owned();
+  tokio::task::spawn_blocking(move || store.read(&native_id))
+    .await
+    .map_err(|_| HistoryActivationError::NotActivated("Could not read private Codex app tool authorization".into()))?
+    .map_err(HistoryActivationError::NotActivated)
+}
+
+async fn bind_codex<'a>(
   adapter: &CodexAdapter,
   id: &str,
   history_key: Option<&str>,
-  managed: ManagedThreadConfig<'_>,
+  managed: ManagedThreadConfig<'a>,
+  app_tools: Option<&'a codex_app_tools::Authorization>,
 ) -> Result<(), HistoryActivationError> {
-  let needs_cwd = adapter.has_managed_subagents() || managed.mcp_servers.is_some_and(|servers| !servers.is_empty());
-  let verified_cwd = match history_key {
-    Some(key) if needs_cwd => Some(
-      verified_codex_history(key, id, false)
-        .await
-        .and_then(|(_, cwd)| cwd.ok_or_else(|| "Could not verify the Codex thread working directory".into()))
-        .map_err(HistoryActivationError::NotActivated)?,
-    ),
-    _ => None,
+  let needs_cwd = adapter.has_managed_subagents()
+    || managed.mcp_servers.is_some_and(|servers| !servers.is_empty())
+    || app_tools.is_some();
+  if app_tools.is_some() && (history_key.is_none() || adapter.descriptor().ownership != Ownership::Managed) {
+    return Err(HistoryActivationError::NotActivated(
+      "Codex app tools require an exact verified history and managed runtime".into(),
+    ));
+  }
+  let verified_history = if let Some(key) = history_key.filter(|_| needs_cwd) {
+    let (history, cwd) = verified_codex_history(key, id, false)
+      .await
+      .map_err(HistoryActivationError::NotActivated)?;
+    let cwd = cwd.ok_or_else(|| {
+      HistoryActivationError::NotActivated("Could not verify the Codex thread working directory".into())
+    })?;
+    Some((history, cwd))
+  } else {
+    None
+  };
+  let verified_cwd = verified_history.as_ref().map(|(_, cwd)| cwd.as_path());
+  let managed = if let (Some(authorization), Some((history, cwd))) = (app_tools, &verified_history) {
+    ManagedThreadConfig {
+      dynamic_tools: Some(
+        authorization
+          .tools_for(cwd, history)
+          .map_err(HistoryActivationError::NotActivated)?,
+      ),
+      dynamic_tools_history: Some(history),
+      ..managed
+    }
+  } else {
+    managed
   };
   let error = match adapter
-    .resume_thread_with_managed_config(id, verified_cwd.as_deref(), None, managed)
+    .resume_thread_with_managed_config(id, verified_cwd, None, managed)
     .await
   {
     Ok(_) => return Ok(()),
@@ -197,13 +241,29 @@ async fn bind_codex(
     let (path, rollout_cwd) = verified_codex_history(key, id, true)
       .await
       .map_err(HistoryActivationError::NotActivated)?;
-    if needs_cwd && rollout_cwd != verified_cwd {
+    if needs_cwd && rollout_cwd.as_deref() != verified_cwd {
       return Err(HistoryActivationError::NotActivated(
         "The selected Codex history changed. Refresh the conversation.".into(),
       ));
     }
+    let managed = if let Some(authorization) = app_tools {
+      let cwd = rollout_cwd.as_deref().ok_or_else(|| {
+        HistoryActivationError::NotActivated("Could not verify the Codex app tool working directory".into())
+      })?;
+      ManagedThreadConfig {
+        dynamic_tools: Some(
+          authorization
+            .tools_for(cwd, &path)
+            .map_err(HistoryActivationError::NotActivated)?,
+        ),
+        dynamic_tools_history: Some(&path),
+        ..managed
+      }
+    } else {
+      managed
+    };
     let legacy_cwd = if managed.view_image_policy.is_inherited() {
-      verified_cwd.as_deref()
+      verified_cwd
     } else {
       rollout_cwd.as_deref()
     };
@@ -323,7 +383,7 @@ async fn open(
       LaunchPurpose::Runtime(reviewer) => reviewer,
       LaunchPurpose::Metadata => None,
     };
-    return open_codex(id, profile, reviewer).await;
+    return open_codex(id, profile, reviewer, session_configuration_directory).await;
   }
   open_other_provider(
     id,
@@ -339,6 +399,7 @@ async fn open_codex(
   id: &str,
   profile: &RpcResolvedProfile,
   reviewer: Option<crate::CodexHumanCommandReviewer>,
+  session_configuration_directory: Option<PathBuf>,
 ) -> Result<Handle, RuntimeOpenError> {
   let has_roles = !profile.codex_subagents.is_empty();
   let has_view_image_policy = !profile.profile.codex_view_image_policy.is_inherited();
@@ -387,6 +448,8 @@ async fn open_codex(
       view_image_policy: profile.profile.codex_view_image_policy,
       mcp_servers: Arc::new(profile.codex_mcp_servers.clone()),
     },
+    app_tools: session_configuration_directory
+      .map(|directory| codex_app_tools::Store::new(directory, profile.profile.profile_id.clone())),
   })
 }
 
@@ -733,7 +796,9 @@ impl core_runtime::RuntimeHandle for Handle {
           "This provider does not accept initial session MCP servers",
         ));
       }
-      if request.provider_options.is_some() && !matches!(self, Self::OpenCode(_) | Self::Grok { .. }) {
+      if request.provider_options.is_some()
+        && !matches!(self, Self::Codex { .. } | Self::OpenCode(_) | Self::Grok { .. })
+      {
         return Err(InteractionError::unsupported(
           "This provider does not accept session creation extensions",
         ));
@@ -742,7 +807,30 @@ impl core_runtime::RuntimeHandle for Handle {
         Self::Codex {
           adapter,
           thread_settings,
+          app_tools,
         } => {
+          let mut managed = thread_settings.config();
+          let authorization = if let Some(options) = &request.provider_options {
+            if adapter.descriptor().ownership != Ownership::Managed {
+              return Err(InteractionError::unsupported(
+                "Codex app tools require a managed app-server",
+              ));
+            }
+            let store = app_tools
+              .clone()
+              .ok_or_else(|| InteractionError::unavailable("Codex app tools require private daemon storage"))?;
+            let tools: Vec<CodexDynamicTool> = options.decode()?;
+            if tools.is_empty() {
+              return Err(InteractionError::invalid(
+                "Codex app tools require at least one definition",
+              ));
+            }
+            validate_codex_dynamic_tools(&tools).map_err(InteractionError::invalid)?;
+            Some((store, tools))
+          } else {
+            None
+          };
+          managed.dynamic_tools = authorization.as_ref().map(|(_, tools)| tools.as_slice());
           let created = adapter
             .create_thread_with_managed_config(
               tokn_codex_adapter::ThreadOptions {
@@ -752,17 +840,29 @@ impl core_runtime::RuntimeHandle for Handle {
                 ephemeral: Some(false),
                 ..Default::default()
               },
-              thread_settings.config(),
+              managed,
             )
             .await?;
-          (
-            created
-              .target
-              .session_id
-              .ok_or_else(|| InteractionError::uncertain("Codex omitted the created thread ID"))?,
-            created.working_directory,
-            created.history_path,
-          )
+          let native_id = created
+            .target
+            .session_id
+            .ok_or_else(|| InteractionError::uncertain("Codex omitted the created thread ID"))?;
+          if let Some((store, tools)) = authorization {
+            let (id, cwd, history) = (
+              native_id.clone(),
+              created.working_directory.clone(),
+              created.history_path.clone(),
+            );
+            let history = history
+              .ok_or_else(|| InteractionError::uncertain("Codex omitted the app tool thread's history location"))?;
+            let saved = tokio::task::spawn_blocking(move || store.save_initial(&id, &cwd, &history, tools)).await;
+            if !matches!(saved, Ok(Ok(()))) {
+              return Err(InteractionError::uncertain(
+                "Could not retain Codex app tool authorization before the first prompt",
+              ));
+            }
+          }
+          (native_id, created.working_directory, created.history_path)
         }
         Self::OpenCode(adapter) => {
           let id = request
@@ -942,9 +1042,11 @@ impl core_runtime::RuntimeHandle for Handle {
       if let Self::Codex {
         adapter,
         thread_settings,
+        app_tools,
       } = self
       {
-        return bind_codex(adapter, id, Some(key), thread_settings.config()).await;
+        let authorization = read_codex_app_tools(app_tools.as_ref(), id).await?;
+        return bind_codex(adapter, id, Some(key), thread_settings.config(), authorization.as_ref()).await;
       }
       if let Self::Qoder {
         adapter,
@@ -1158,8 +1260,8 @@ impl core_runtime::RuntimeHost for Host {
     provider: Provider,
     request: &CreateNativeSessionRequest,
   ) -> Result<Option<ProviderCreationOptions>, InteractionError> {
-    if provider == Provider::OpenCode {
-      // Native tool denials belong to the session in the shared server.
+    if matches!(provider, Provider::OpenCode | Provider::Codex) {
+      // Native tool denials and app tools belong to individual threads in the shared server.
       return Ok(None);
     }
     if request.provider_options.is_some() && provider != Provider::Grok {

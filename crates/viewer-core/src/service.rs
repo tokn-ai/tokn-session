@@ -60,6 +60,8 @@ mod rpc_questions;
 pub use bound_input::BoundInputRequest;
 mod rpc_runtimes;
 mod runtimes;
+mod session_app_tools;
+pub use session_app_tools::{RespondSessionAppToolCallRequest, SessionAppToolCalls};
 mod session_control;
 mod session_extensions;
 mod session_interactions;

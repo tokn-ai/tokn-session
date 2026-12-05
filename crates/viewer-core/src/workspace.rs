@@ -1,5 +1,6 @@
 //! Local project registration and viewer-owned session contracts.
 use serde::{Deserialize, Serialize};
+pub use tokn_codex_protocol::rpc::{CodexDynamicTool, validate_codex_dynamic_tools};
 pub use tokn_interaction_core::managed_sessions::{
   ManagedSessionDialog, ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionStatus,
 };
@@ -43,6 +44,8 @@ pub struct CreateSessionWithExtensionsRequest {
     skip_serializing_if = "tokn_opencode_protocol::rpc::SessionToolDenials::is_empty"
   )]
   pub initial_opencode_tool_denials: tokn_opencode_protocol::rpc::SessionToolDenials,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub initial_codex_dynamic_tools: Vec<CodexDynamicTool>,
 }
 
 impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
@@ -52,6 +55,7 @@ impl From<CreateSessionWithMcpRequest> for CreateSessionWithExtensionsRequest {
       initial_mcp_servers: request.initial_mcp_servers,
       initial_grok_subagents: Vec::new(),
       initial_opencode_tool_denials: Default::default(),
+      initial_codex_dynamic_tools: Vec::new(),
     }
   }
 }

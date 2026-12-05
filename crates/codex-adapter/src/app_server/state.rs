@@ -39,13 +39,34 @@ impl Inner {
   pub(super) fn epoch(&self) -> u64 {
     self.snapshot.lock().unwrap_or_else(|error| error.into_inner()).epoch
   }
-  pub(super) fn accept_thread(&self, thread: &Value, expected: Option<u64>) -> Result<SessionRecord, InteractionError> {
+  fn accept_thread(
+    &self,
+    thread: &Value,
+    expected: Option<u64>,
+    require_fresh_dynamic_id: bool,
+  ) -> Result<SessionRecord, InteractionError> {
     let id = thread
       .get("id")
       .and_then(Value::as_str)
       .filter(|id| mapping::valid_id(id))
       .ok_or_else(|| InteractionError::unavailable("Codex thread identity is invalid"))?;
     let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
+    if require_fresh_dynamic_id {
+      let at_dispatch = expected.ok_or_else(|| InteractionError::uncertain("Missing Codex thread creation context"))?;
+      // A new thread/started observation may precede the reply. A bound,
+      // staged or previously known identity cannot satisfy dynamic creation.
+      if snapshot.bound.contains(id)
+        || snapshot.staged_threads.contains(id)
+        || snapshot
+          .sessions
+          .get(id)
+          .is_some_and(|record| record.first_seen <= at_dispatch)
+      {
+        return Err(InteractionError::uncertain(
+          "Codex returned an existing thread ID for managed dynamic creation",
+        ));
+      }
+    }
     if let Some(record) = snapshot.sessions.get(id) {
       if expected.is_some_and(|epoch| record.generation > epoch) {
         return Ok(record.clone());
@@ -72,6 +93,7 @@ impl Inner {
           .and_then(|record| record.turn_id.clone())
       });
     let record = SessionRecord {
+      first_seen: previous.map_or(generation, |record| record.first_seen),
       generation,
       state: SessionState {
         session_id: Some(id.to_owned()),
@@ -110,13 +132,11 @@ impl Inner {
       return;
     }
     self.human_commands.cancel_all();
-    let interactions = std::mem::take(
-      &mut self
-        .snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .interactions,
-    );
+    let interactions = {
+      let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
+      snapshot.dynamic_tools.disconnect();
+      std::mem::take(&mut snapshot.interactions)
+    };
     for (interaction_id, record) in interactions {
       self.publish(
         record.interaction.session_id,
@@ -171,17 +191,30 @@ impl Inner {
         let _ = reply.send(result);
       }
       Incoming::Disconnected { reason } => self.disconnect(reason),
-      Incoming::Native(native) => {
+      Incoming::Native(mut native) => {
         if human_frame(&native) {
           self.disconnect("Codex sent a malformed human checkpoint envelope".into());
           let _ = self.transport.close().await;
+        } else if native["method"] == wire::DYNAMIC_TOOL_CALL {
+          self.disconnect("Codex sent a malformed dynamic tool callback envelope".into());
+          let _ = self.transport.close().await;
         } else {
+          dynamic_tools::redact_dynamic_items(&mut native);
           self.publish(None, RuntimeEventKind::Native(native));
         }
       }
-      Incoming::Notification { method, params, native } => {
+      Incoming::Notification {
+        method,
+        params,
+        mut native,
+      } => {
         if human_frame(&native) {
           self.disconnect("Codex sent a human checkpoint without a request ID".into());
+          let _ = self.transport.close().await;
+          return;
+        }
+        if method == wire::DYNAMIC_TOOL_CALL {
+          self.disconnect("Codex sent a dynamic tool callback without a request ID".into());
           let _ = self.transport.close().await;
           return;
         }
@@ -196,6 +229,7 @@ impl Inner {
               .and_then(Value::as_str)
           })
           .map(str::to_owned);
+        dynamic_tools::redact_dynamic_items(&mut native);
         self.publish(id, RuntimeEventKind::Native(native));
       }
       Incoming::Request {
@@ -204,6 +238,21 @@ impl Inner {
         params,
         native,
       } => {
+        if method == wire::DYNAMIC_TOOL_CALL {
+          self.receive_dynamic_tool_call(id, params).await;
+          return;
+        }
+        if self
+          .snapshot
+          .lock()
+          .unwrap_or_else(|error| error.into_inner())
+          .dynamic_tools
+          .holds_rpc(&id)
+        {
+          self.disconnect("Codex reused a dynamic tool callback request ID".into());
+          let _ = self.transport.close().await;
+          return;
+        }
         if method == wire::COMMAND_EXECUTION_REQUEST_APPROVAL && params["kind"] == "humanCommand" {
           self.human_request(id, params).await;
           return;
@@ -323,16 +372,20 @@ impl Inner {
           thread[key] = model.clone();
         }
       }
-      self.accept_thread(&thread, context).map_err(|error| {
-        if method == "thread/read" {
-          error
-        } else {
-          InteractionError::uncertain(format!(
-            "Codex may have loaded a thread, but its state could not be retained: {}",
-            error.message
-          ))
-        }
-      })?;
+      let dynamic_creation =
+        method == "thread/start" && params["dynamicTools"].as_array().is_some_and(|tools| !tools.is_empty());
+      self
+        .accept_thread(&thread, context, dynamic_creation)
+        .map_err(|error| {
+          if method == "thread/read" {
+            error
+          } else {
+            InteractionError::uncertain(format!(
+              "Codex may have loaded a thread, but its state could not be retained: {}",
+              error.message
+            ))
+          }
+        })?;
       if method != "thread/read" {
         let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
         let id = parsed.thread.id;
@@ -372,8 +425,9 @@ impl Inner {
   }
   pub(super) fn notification(&self, method: &str, params: &Value) {
     self.human_commands.notification(method, params);
+    self.observe_dynamic_tool_item(method, params);
     if method == "thread/started" {
-      if let Ok(record) = self.accept_thread(&params["thread"], None) {
+      if let Ok(record) = self.accept_thread(&params["thread"], None, false) {
         self.publish(record.state.session_id.clone(), RuntimeEventKind::State(record.state));
       }
       return;
@@ -398,10 +452,13 @@ impl Inner {
           snapshot.interactions.remove(key);
         }
         if method != "turn/completed" {
+          snapshot.dynamic_tools.retire_thread(id);
           snapshot.bound.remove(id);
           if snapshot.staged_threads.remove(id) {
             snapshot.unverified_policy_opens -= 1;
           }
+        } else if let Some(turn) = params["turn"]["id"].as_str() {
+          snapshot.dynamic_tools.retire_calls(id, |active| active == turn);
         }
         keys
       };
@@ -417,6 +474,7 @@ impl Inner {
         let key = mapping::interaction_id(&rpc_id);
         let removed = {
           let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
+          snapshot.dynamic_tools.resolve_rpc(id, &rpc_id);
           if snapshot
             .interactions
             .get(&key)
@@ -438,6 +496,12 @@ impl Inner {
     }
     let state = {
       let mut snapshot = self.snapshot.lock().unwrap_or_else(|error| error.into_inner());
+      if method == "turn/started" {
+        let turn = params["turn"]["id"].as_str();
+        snapshot.dynamic_tools.retire_calls(id, |active| Some(active) != turn);
+      } else if method == "thread/status/changed" && mapping::status(&params["status"]) != ExecutionState::Running {
+        snapshot.dynamic_tools.retire_calls(id, |_| true);
+      }
       snapshot.epoch = snapshot.epoch.saturating_add(1);
       let generation = snapshot.epoch;
       let Some(record) = snapshot.sessions.get_mut(id) else {

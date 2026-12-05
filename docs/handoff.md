@@ -382,6 +382,10 @@ Codex profiles. The exact loaded thread must report the feature disabled
 before the daemon admits input under that policy. The override applies to
 creation and cold resume and composes with the profile's web, MCP and child
 role settings. Clear it to use native inheritance on the next runtime.
+SDK protocol 29 declares namespaced app-owned tools for a new managed Codex
+thread and exposes exact pending calls and typed text results through the
+private daemon. Trusted thread declarations survive cold attach. Pending
+calls and native-write receipts remain scoped to one live runtime instance.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

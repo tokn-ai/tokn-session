@@ -3,6 +3,7 @@
 //! Create with a retained request ID, then use a session handle to recover the
 //! managed session, send input, and answer the interactions it offers.
 
+mod app_tools;
 pub mod codex;
 pub mod grok;
 mod history;
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 use tokn_session_daemon::{DaemonClient, SDK_PROTOCOL_VERSION};
 use tokn_viewer_core::workspace::{RegisterProjectRequest, SessionCreationOptionsRequest};
 
+pub use app_tools::*;
 pub use history::*;
 pub use images::{ImageUpload, StagedImage};
 pub use interactions::*;

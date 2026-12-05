@@ -553,6 +553,45 @@ pub trait InteractionAdapter: Send + Sync + 'static {
       ))
     })
   }
+  /// Read current app-owned calls without contacting or activating an agent.
+  fn pending_app_tool_calls<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<Vec<crate::app_tools::AppToolCall>, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime does not expose app-owned tool calls",
+      ))
+    })
+  }
+  /// Respond to one exact provider callback through its original envelope.
+  fn respond_to_app_tool_call<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+    _call_id: &'a str,
+    _request_id: &'a str,
+    _result: &'a crate::app_tools::AppToolResult,
+  ) -> AdapterFuture<'a, Result<crate::app_tools::AppToolReceiptStatus, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime does not accept app-owned tool results",
+      ))
+    })
+  }
+  /// Read a retained exact result receipt without replaying the callback.
+  fn app_tool_receipt<'a>(
+    &'a self,
+    _target: &'a SessionTarget,
+    _call_id: &'a str,
+    _request_id: &'a str,
+    _result: &'a crate::app_tools::AppToolResult,
+  ) -> AdapterFuture<'a, Result<crate::app_tools::AppToolReceiptStatus, InteractionError>> {
+    Box::pin(async {
+      Err(InteractionError::unsupported(
+        "This runtime does not retain app-owned tool results",
+      ))
+    })
+  }
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent>;
   /// Detach attached endpoints; terminate only children this adapter owns.
   fn close(&self) -> AdapterFuture<'_, Result<(), InteractionError>>;

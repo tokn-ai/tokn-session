@@ -485,6 +485,18 @@ impl Transport {
     self
       .write_value_checked(json!({"id":id,"result":result}), true, Some(cancellation))
       .await
+      .map(|_| ())
+  }
+
+  pub(super) async fn respond_to_dynamic_tool(
+    &self,
+    id: &RpcId,
+    result: Value,
+    cancellation: &watch::Receiver<bool>,
+  ) -> Result<bool, InteractionError> {
+    self
+      .write_value_checked(json!({"id":id,"result":result}), true, Some(cancellation))
+      .await
   }
 
   pub(super) async fn respond_error(&self, id: &RpcId, code: i64, message: &str) -> Result<(), InteractionError> {
@@ -494,7 +506,7 @@ impl Transport {
   }
 
   async fn write_value(&self, value: Value, mutation: bool) -> Result<(), InteractionError> {
-    self.write_value_checked(value, mutation, None).await
+    self.write_value_checked(value, mutation, None).await.map(|_| ())
   }
 
   async fn write_value_checked(
@@ -502,7 +514,7 @@ impl Transport {
     value: Value,
     mutation: bool,
     cancellation: Option<&watch::Receiver<bool>>,
-  ) -> Result<(), InteractionError> {
+  ) -> Result<bool, InteractionError> {
     let bytes = serde_json::to_vec(&value).map_err(|_| InteractionError::invalid("Invalid Codex RPC request"))?;
     if bytes.len() > framing::MAX_FRAME_BYTES {
       return Err(InteractionError::invalid("Codex RPC request exceeds the 34 MiB limit"));
@@ -517,7 +529,7 @@ impl Transport {
       return Err(InteractionError::unavailable("Codex RPC input is closed"));
     };
     if cancellation.is_some_and(|cancel| *cancel.borrow() || cancel.has_changed().is_err()) {
-      return Ok(());
+      return Ok(false);
     }
     let mut guard = WriteGuard {
       transport: self,
@@ -539,7 +551,7 @@ impl Transport {
     .await;
     guard.complete = true;
     match result {
-      Ok(Ok(())) => Ok(()),
+      Ok(Ok(())) => Ok(true),
       _ => {
         self.disconnected("Codex RPC write failed; the connection is no longer usable".into());
         Err(transport_error(

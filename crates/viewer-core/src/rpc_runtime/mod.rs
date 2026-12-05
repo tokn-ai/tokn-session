@@ -1,4 +1,5 @@
 //! Host configuration, adapter factories and viewer DTO mapping for shared runtimes.
+mod codex_app_tools;
 pub(crate) mod discovery;
 mod factory;
 mod resolver;

@@ -132,6 +132,9 @@ mod tests {
       "get_managed_session_receipt",
       "list_sdk_session_interactions",
       "list_sdk_child_interactions",
+      "list_session_app_tool_calls",
+      "respond_session_app_tool_call",
+      "get_session_app_tool_receipt",
       "respond_sdk_session_interaction",
       "attach_session",
       "create_session_with_mcp",
@@ -173,6 +176,16 @@ mod tests {
     let body: crate::daemon::SdkInfo =
       serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
+    for command in [
+      "list_session_app_tool_calls",
+      "respond_session_app_tool_call",
+      "get_session_app_tool_receipt",
+    ] {
+      assert_eq!(
+        ask(command, "Bearer test-token", false).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+      );
+    }
     assert_eq!(
       ask("compare_opencode_runtime_extensions", "Bearer test-token", false)
         .await
@@ -257,6 +270,9 @@ mod tests {
       "get_managed_session_receipt",
       "list_sdk_session_interactions",
       "list_sdk_child_interactions",
+      "list_session_app_tool_calls",
+      "respond_session_app_tool_call",
+      "get_session_app_tool_receipt",
       "respond_sdk_session_interaction",
       "attach_session",
       "create_session_with_mcp",
