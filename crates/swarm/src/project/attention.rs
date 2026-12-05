@@ -376,7 +376,8 @@ impl<'a> Item<'a> {
       Kind::CiFailing => WorkspaceAttentionKind::CiFailing,
       Kind::OpenReview => WorkspaceAttentionKind::OpenReview,
       Kind::ReviewUnobserved => WorkspaceAttentionKind::ReviewUnobserved,
-      Kind::PeerRequests | Kind::FeedbackNeedsConfirmation | Kind::PendingFeedback | Kind::IntegrationPending => {
+      Kind::IntegrationPending => WorkspaceAttentionKind::IntegrationPending,
+      Kind::PeerRequests | Kind::FeedbackNeedsConfirmation | Kind::PendingFeedback => {
         return None;
       }
     };
@@ -387,23 +388,28 @@ impl<'a> Item<'a> {
         job: None,
         blocker: Some(blocker.id),
         review: None,
+        integration: None,
       });
     }
     let job = self.job?;
-    let review = self.pull_request.and_then(|pull| {
-      let evidence = pull.evidence?;
-      Some(WorkspaceReviewPin {
-        epoch: pull.epoch,
-        base_sha: evidence.base_sha.into(),
-        head_sha: evidence.head_sha.into(),
-      })
-    });
+    let review = self
+      .pull_request
+      .filter(|_| self.kind != Kind::IntegrationPending)
+      .and_then(|pull| {
+        let evidence = pull.evidence?;
+        Some(WorkspaceReviewPin {
+          epoch: pull.epoch,
+          base_sha: evidence.base_sha.into(),
+          head_sha: evidence.head_sha.into(),
+        })
+      });
     Some(WorkspaceAttentionItem {
       kind,
       task: job.task.into(),
       job: Some(job.job_id),
       blocker: None,
       review,
+      integration: self.integration.cloned().map(Into::into),
     })
   }
 

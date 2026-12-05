@@ -19,6 +19,7 @@ use super::{Credential, JobStatus, ProjectSnapshot, SharedTarget, WorktreeStatus
 mod coordinator;
 mod dispatch;
 mod feedback;
+mod integration;
 mod review;
 mod review_action;
 #[cfg(test)]
@@ -43,6 +44,10 @@ pub use dispatch::{
   WorkspaceDispatchCheckout, WorkspaceDispatchPreview, WorkspaceDispatchProject, WorkspaceDispatchProvider,
   WorkspaceDispatchSelection, WorkspaceDispatchStatus, WorkspaceDispatchWorker,
 };
+pub use integration::{
+  WorkspaceIntegrationCompletion, WorkspaceIntegrationConfirmRequest, WorkspaceIntegrationPin,
+  WorkspaceIntegrationPreview, WorkspaceIntegrationSelection, WorkspaceIntegrationWorktree,
+};
 pub use review::{
   WorkspaceInlineAnchor, WorkspaceInlineComment, WorkspaceInlineDiscussion, WorkspaceReviewDiffSource,
   WorkspaceReviewDocument, WorkspaceReviewHistory, WorkspaceReviewPin, WorkspaceReviewRevision, WorkspaceReviewSide,
@@ -61,6 +66,7 @@ pub struct WorkspaceConnection {
   coordinator_start_preview: Mutex<Option<super::coordinator::StartupPlan>>,
   dispatch_preview: Mutex<Option<dispatch::PendingDispatch>>,
   review_action_preview: Mutex<Option<review_action::PendingReviewAction>>,
+  integration_preview: Mutex<Option<integration::PendingIntegration>>,
 }
 
 impl WorkspaceConnection {
@@ -91,6 +97,7 @@ impl WorkspaceConnection {
       credential: profile.credential,
       dispatch_preview: Mutex::new(None),
       review_action_preview: Mutex::new(None),
+      integration_preview: Mutex::new(None),
     };
     let snapshot = connection.snapshot().await?;
     Ok((connection, snapshot))
@@ -197,6 +204,11 @@ pub enum WorkspaceError {
   ReviewActionAccountChanged,
   ReviewActionUnavailable,
   ReviewActionUnconfirmed,
+  IntegrationChanged,
+  IntegrationNotAssignee,
+  IntegrationUnavailable,
+  IntegrationUnconfirmed,
+  IntegrationWrongParent,
   ForgeUnavailable,
   InvalidFeedback,
   FeedbackRejected,
@@ -247,6 +259,11 @@ impl fmt::Display for WorkspaceError {
       Self::ReviewActionUnconfirmed => {
         "The review action is unconfirmed. Check its original request before continuing."
       }
+      Self::IntegrationChanged => "The selected task or integration changed. Open its current details.",
+      Self::IntegrationNotAssignee => "Only the current task assignee can record verified integration.",
+      Self::IntegrationUnavailable => "The selected task integration is unavailable.",
+      Self::IntegrationUnconfirmed => "The task completion is unconfirmed. Check its status before trying again.",
+      Self::IntegrationWrongParent => "The merge parent differs from the reviewed base.",
       Self::ForgeUnavailable => "Could not access the linked pull request through the local GitHub CLI account.",
       Self::InvalidFeedback => "Enter valid review feedback before sending.",
       Self::FeedbackRejected => "The project rejected this review feedback.",
@@ -337,6 +354,7 @@ pub struct WorkspaceSnapshot {
   pub prepared_worktrees: Vec<WorkspacePreparedWorktree>,
   pub jobs: Vec<WorkspaceJob>,
   pub reviews: Vec<WorkspaceReview>,
+  pub integration_completions: Vec<WorkspaceIntegrationCompletion>,
   pub artifacts: Vec<WorkspaceArtifact>,
   pub attention: Vec<WorkspaceAttentionItem>,
 }
@@ -349,6 +367,8 @@ pub struct WorkspaceAttentionItem {
   pub job: Option<Uuid>,
   pub blocker: Option<Uuid>,
   pub review: Option<WorkspaceReviewPin>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub integration: Option<WorkspaceIntegrationPin>,
 }
 
 #[derive(Serialize)]
@@ -362,6 +382,7 @@ pub enum WorkspaceAttentionKind {
   JobUnavailable,
   JobReportStale,
   CiFailing,
+  IntegrationPending,
   OpenReview,
   ReviewUnobserved,
 }
@@ -657,6 +678,7 @@ impl WorkspaceSnapshot {
           pending_feedback: review.pending_feedback,
         })
         .collect(),
+      integration_completions: snapshot.integration_completions.into_iter().map(Into::into).collect(),
       artifacts: snapshot
         .artifacts
         .into_iter()

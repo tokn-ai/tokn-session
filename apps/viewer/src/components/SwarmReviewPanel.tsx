@@ -2,9 +2,10 @@ import { useCallback, useId, useLayoutEffect, useState } from "react";
 import { createUuid } from "../lib/id";
 import { cancelSwarmReviewRead, inspectSwarmReview, readSwarmReviewHistory } from "../lib/tauri";
 import type {
-  SwarmInlineReviewComment, SwarmReviewDocument, SwarmReviewPin, SwarmReviewReadError, SwarmReviewRevision,
+  SwarmInlineReviewComment, SwarmIntegrationPin, SwarmReviewDocument, SwarmReviewPin, SwarmReviewReadError, SwarmReviewRevision,
   SwarmWorkspaceReview, SwarmWorkspaceReviewEvidence, SwarmWorkspaceReviewLink,
 } from "../lib/types";
+import { SwarmIntegrationCompletionControl } from "./SwarmIntegrationCompletion";
 import { SwarmReviewActions } from "./SwarmReviewActions";
 import { SwarmReviewFeedback, type ReviewFeedbackScope } from "./SwarmReviewFeedback";
 import { swarmErrorCode } from "./SwarmWorktreeInspection";
@@ -29,7 +30,15 @@ type ReviewSelection = {
   review: SwarmWorkspaceReview;
   feedback_scope: ReviewFeedbackScope;
   worker_provider: string;
+  initial_pin?: SwarmReviewPin;
   on_connection_lost: ConnectionLost;
+};
+type IntegrationContext = {
+  task: string;
+  board_revision: number;
+  pins: SwarmIntegrationPin[];
+  worker_owner: string;
+  worker_name: string;
 };
 type ReadState<T> = { kind: "loading" } | { kind: "ready"; value: T } | { kind: "error"; code: SwarmReviewReadError };
 
@@ -84,19 +93,23 @@ function ReviewReadProblem({ code, retry }: { code: SwarmReviewReadError; retry:
   </>;
 }
 
-export function SwarmReviewPanel({ id, connection_id, review, feedback_scope, worker_provider, on_connection_lost }: ReviewSelection & { id: string }) {
+export function SwarmReviewPanel({ id, connection_id, review, feedback_scope, worker_provider, initial_pin,
+  integration, on_connection_lost }: ReviewSelection & { id: string; integration?: IntegrationContext }) {
   // The card remounts this panel when its displayed pin or connection changes.
-  const [selection] = useState(() => ({ connection_id, review, feedback_scope, worker_provider, on_connection_lost }));
+  const [selection] = useState(() => ({ connection_id, review, feedback_scope, worker_provider, initial_pin, on_connection_lost }));
   const [attempt, setAttempt] = useState(0);
   const heading_id = useId();
   const readHistory = useCallback(async (request_id: string) => {
-    const { connection_id, review } = selection;
+    const { connection_id, review, initial_pin } = selection;
     const history = await readSwarmReviewHistory({ connection_id, request_id, job: review.job });
     if (history.job !== review.job || !matchingLink(history.link, review.link)) throw new Error("protocol_error");
     const current = history.revisions.find((revision) => revision.epoch === history.current_epoch);
     const expected = review.evidence && { epoch: review.epoch, base_sha: review.evidence.base_sha, head_sha: review.evidence.head_sha };
     const matches = expected ? current && matchesPin(current, expected) : history.revisions.length === 0;
     if (history.current_epoch !== review.epoch || !matches) throw new Error("review_changed");
+    if (initial_pin && !history.revisions.some((item) => matchesPin(item, initial_pin))) {
+      throw new Error("review_changed");
+    }
     return history;
   }, [selection]);
   const history = useReviewRead(selection.connection_id, selection.on_connection_lost, readHistory, attempt);
@@ -108,20 +121,25 @@ export function SwarmReviewPanel({ id, connection_id, review, feedback_scope, wo
     {history.kind === "ready" && (history.value.revisions.length === 0
       ? <p className="swarm-workspace__muted" role="status">No verified review revisions yet</p>
       : <ReviewRevisionPicker selection={selection} revisions={history.value.revisions} current_evidence={review.evidence}
-        pending_feedback={review.pending_feedback} />)}
+        integration={integration} pending_feedback={review.pending_feedback} />)}
   </section>;
 }
 
-function ReviewRevisionPicker({ selection, revisions, current_evidence, pending_feedback }: {
+function ReviewRevisionPicker({ selection, revisions, current_evidence, integration, pending_feedback }: {
   selection: ReviewSelection;
   revisions: SwarmReviewRevision[];
   current_evidence: SwarmWorkspaceReviewEvidence | null;
+  integration?: IntegrationContext;
   pending_feedback: number;
 }) {
   const current_epoch = selection.review.epoch;
-  const [selected_epoch, setSelectedEpoch] = useState(current_epoch);
+  const [selected_epoch, setSelectedEpoch] = useState(selection.initial_pin?.epoch ?? current_epoch);
   const revision = revisions.find((item) => item.epoch === selected_epoch);
   const evidence = selected_epoch === current_epoch ? current_evidence : revision?.evidence;
+  const integrated = current_evidence?.merged && !current_evidence.open && revision
+    ? integration?.pins.find((pin) => pin.job === selection.review.job && matchesPin(revision, pin)
+      && pin.head_sha === current_evidence.head_sha && pin.merge_commit === current_evidence.merge_commit)
+    : undefined;
   return <>
     <label className="swarm-review__revision">
       Review revision
@@ -133,6 +151,11 @@ function ReviewRevisionPicker({ selection, revisions, current_evidence, pending_
     </label>
     {revision && evidence && <PinnedReviewDocument key={selected_epoch} selection={selection} revision={revision}
       review_state={evidence} pending_feedback={pending_feedback} />}
+    {integrated && integration && <SwarmIntegrationCompletionControl
+      key={JSON.stringify([selection.connection_id, integration.task, integration.board_revision, integrated])}
+      connection_id={selection.connection_id} member_id={selection.feedback_scope.member_id}
+      selection={{ task: integration.task, board_revision: integration.board_revision, pin: integrated, link: selection.review.link }}
+      worker_owner={integration.worker_owner} worker_name={integration.worker_name} on_connection_lost={selection.on_connection_lost} />}
   </>;
 }
 

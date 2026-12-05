@@ -2,12 +2,13 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, ty
 import { formatTimestamp, providerLabel } from "../lib/state";
 import { closeSwarmWorkspace, openSwarmWorkspace, watchSwarmWorkspace } from "../lib/tauri";
 import {
-  PROVIDERS, type SwarmWorkspaceAttentionItem, type SwarmWorkspaceCiFailure, type SwarmWorkspaceError,
+  PROVIDERS, type SwarmIntegrationPin, type SwarmWorkspaceAttentionItem, type SwarmWorkspaceCiFailure, type SwarmWorkspaceError,
   type SwarmWorkspaceJob, type SwarmWorkspacePreparedWorktree, type SwarmWorkspaceReview,
   type SwarmWorkspaceReviewEvidence, type SwarmWorkspaceSnapshot, type SwarmWorkspaceTask,
 } from "../lib/types";
 import { PanelIcon } from "./Icons";
 import { SwarmCoordinatorSetup } from "./SwarmCoordinatorSetup";
+import { SwarmCompletedIntegration } from "./SwarmIntegrationCompletion";
 import { SwarmReviewFeedbackProvider } from "./SwarmReviewFeedback";
 import { SwarmReviewPanel } from "./SwarmReviewPanel";
 import { SwarmCoordinatorProvider, SwarmTaskCoordinator } from "./SwarmTaskCoordinator";
@@ -37,7 +38,7 @@ type WorktreeInspectionScope = {
   epoch: number;
   on_connection_lost: (problem: "access_revoked" | "closed") => void;
 };
-type AttentionTarget = { task: string; job: string | null };
+type AttentionTarget = { task: string; job: string | null; integration?: SwarmIntegrationPin };
 type WorkspaceSelection = {
   task_id: string | null;
   review_key: string | null;
@@ -69,6 +70,7 @@ const ATTENTION_LABELS = {
   ci_failing: { label: "CI failing", tone: "failing" },
   open_review: { label: "Open pull request", tone: undefined },
   review_unobserved: { label: "Pull request awaiting review update", tone: "pending" },
+  integration_pending: { label: "Merged PR needs verification", tone: "pending" },
 } satisfies Record<SwarmWorkspaceAttentionItem["kind"], { label: string; tone?: string }>;
 
 function waitToRetry(signal: AbortSignal): Promise<void> {
@@ -156,13 +158,14 @@ function ProjectAttention({ snapshot, stale, on_open }: {
   on_open: (target: AttentionTarget, review?: SwarmWorkspaceReview) => void;
 }) {
   const heading_id = useId();
-  const tasks = new Set(snapshot.tasks.map((task) => task.id));
+  const tasks = new Map(snapshot.tasks.map((task) => [task.id, task]));
   const jobs = new Map(snapshot.jobs.map((job) => [job.id, job]));
   const reviews = new Map(snapshot.reviews.map((review) => [review.job, review]));
   const names = new Map(snapshot.members.map((member) => [member.id, member.name]));
   const cards = snapshot.attention.map((item) => {
+    const task = tasks.get(item.task);
     const job = item.job === null ? undefined : jobs.get(item.job);
-    if (!tasks.has(item.task) || (item.job !== null && job?.task !== item.task)
+    if (!task || (item.job !== null && job?.task !== item.task)
       || !Object.prototype.hasOwnProperty.call(ATTENTION_LABELS, item.kind)) return null;
     const presentation = ATTENTION_LABELS[item.kind];
     const review = job && reviews.get(job.id);
@@ -171,11 +174,22 @@ function ProjectAttention({ snapshot, stale, on_open }: {
     const current_review = (item.kind === "ci_failing" || item.kind === "open_review") && pin && review
       && evidence?.open && !evidence.merged && review.epoch === pin.epoch
       && evidence.base_sha === pin.base_sha && evidence.head_sha === pin.head_sha ? review : undefined;
-    const can_open_review = !stale && current_review !== undefined;
-    const action = can_open_review ? "Open review" : job ? "Open worker" : "Open task";
+    const integration = item.integration;
+    const merged_review = item.kind === "integration_pending" && job && !task.completed
+      && task.assignee === names.get(snapshot.member_id) && review && evidence?.merged && !evidence.open
+      && evidence.merge_commit && (!integration || (integration.job === job.id
+        && integration.head_sha === evidence.head_sha && integration.merge_commit === evidence.merge_commit)) ? review : undefined;
+    if (item.kind === "integration_pending" && !merged_review) return null;
+    const open_review = stale ? undefined : current_review ?? merged_review;
+    const action = !open_review ? (job ? "Open worker" : "Open task")
+      : merged_review ? (integration ? "Open merged review" : "Open review history") : "Open review";
+    const epoch_label = open_review && merged_review && integration ? ` at epoch ${integration.epoch}` : "";
     const failures = item.kind === "ci_failing" && current_review?.evidence?.failure_diagnostics;
-    const linked_review = item.kind === "review_unobserved" ? review : current_review;
-    return <li className="swarm-workspace__attention-card" key={JSON.stringify([item.kind, item.task, item.job, item.blocker])}>
+    const linked_review = item.kind === "review_unobserved" ? review : current_review ?? merged_review;
+    return <li className="swarm-workspace__attention-card" key={JSON.stringify([
+      item.kind, item.task, item.job, item.blocker,
+      integration?.epoch, integration?.base_sha, integration?.head_sha, integration?.merge_commit,
+    ])}>
       <div className="swarm-workspace__attention-title">
         <h3>{item.task}</h3>
         <span className="swarm-workspace__status" data-tone={stale ? undefined : presentation.tone}>{presentation.label}</span>
@@ -184,10 +198,15 @@ function ProjectAttention({ snapshot, stale, on_open }: {
       {linked_review && <p className="swarm-workspace__attention-pr">
         {linked_review.link.repository}#{linked_review.link.number}
         {current_review && pin && <code title={pin.head_sha}>{pin.head_sha.slice(0, 12)}</code>}
+        {merged_review?.evidence?.merge_commit && <code title={merged_review.evidence.merge_commit}>
+          {merged_review.evidence.merge_commit.slice(0, 12)}
+        </code>}
       </p>}
+      {merged_review && integration && <p className="swarm-workspace__muted">Reviewed epoch {integration.epoch}</p>}
+      {merged_review && !integration && <p className="swarm-workspace__muted">The original review pair is unavailable.</p>}
       {failures && <div className="swarm-workspace__attention-checks"><FailedChecks failures={failures} /></div>}
-      <button className="secondary-button" type="button" aria-label={`${action} for ${item.task}`}
-        onClick={() => on_open({ task: item.task, job: item.job }, can_open_review ? current_review : undefined)}>
+      <button className="secondary-button" type="button" aria-label={`${action} for ${item.task}${epoch_label}`}
+        onClick={() => on_open({ task: item.task, job: item.job, integration: open_review ? integration : undefined }, open_review)}>
         {action}
       </button>
     </li>;
@@ -327,6 +346,16 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
   const artifacts = snapshot.artifacts.filter((artifact) => artifact.task === task.id);
   const names = new Map(snapshot.members.map((member) => [member.id, member.name]));
   const is_assignee = names.get(snapshot.member_id) === task.assignee;
+  const completion = task.completed && snapshot.integration_completions?.find((item) => item.task === task.id);
+  const candidates = new Map<string, SwarmIntegrationPin[]>();
+  if (is_assignee && !task.completed) {
+    for (const item of snapshot.attention) {
+      if (item.kind !== "integration_pending" || item.task !== task.id || !item.integration || item.integration.job !== item.job) continue;
+      const pins = candidates.get(item.integration.job) ?? [];
+      pins.push(item.integration);
+      candidates.set(item.integration.job, pins);
+    }
+  }
   const linked_worker = jobs.find((job) => job.id === prepared?.linked_job && job.preparation_revision === prepared.revision);
   const scope_key = `${inspection?.connection_id ?? "offline"}-${inspection?.epoch ?? 0}`;
   useLayoutEffect(() => {
@@ -340,6 +369,8 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
       <p>Assigned to {task.assignee} · {task.completed ? "Completed" : "Open"}</p>
     </div>
     <p className="swarm-workspace__text">{task.prompt}</p>
+    {completion && <SwarmCompletedIntegration record={completion}
+      worker_anchor={jobs.some((job) => job.id === completion.integration.job) ? workerAnchor(detail_id, completion.integration.job) : undefined} />}
     <SwarmTaskCoordinator key={`coordinator-${scope_key}`}
       project_id={snapshot.project_id} member_id={snapshot.member_id} member_name={names.get(snapshot.member_id) ?? "You"}
       task={task.id} board_revision={snapshot.board_revision} connection_id={inspection?.connection_id}
@@ -362,6 +393,7 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
     {jobs.length ? <div className="swarm-workspace__job-list">
       {jobs.map((job) => {
         const review = reviews.get(job.id);
+        const pins = candidates.get(job.id);
         const review_key = review && inspection ? reviewReadKey(review, inspection) : null;
         const review_open = review_key !== null && selection.review_key === review_key;
         return <WorkerJob key={job.id} job={job} review={review}
@@ -375,6 +407,11 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
             </button>
             {review_open && inspection && <SwarmReviewPanel key={`${review_key}-${navigation?.activation ?? 0}`} id={review_panel_id}
               feedback_scope={{ project_id: snapshot.project_id, member_id: snapshot.member_id }} worker_provider={job.provider}
+              initial_pin={navigation?.integration?.job === job.id ? navigation.integration : undefined}
+              integration={pins ? {
+                task: task.id, board_revision: snapshot.board_revision, pins,
+                worker_owner: job.owner, worker_name: names.get(job.owner) ?? "Unknown teammate",
+              } : undefined}
               connection_id={inspection.connection_id} review={review} on_connection_lost={inspection.on_connection_lost} />}
           </>} />;
       })}

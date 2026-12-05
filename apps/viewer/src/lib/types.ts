@@ -56,15 +56,17 @@ export interface SwarmWorkspaceSnapshot {
   reviews: SwarmWorkspaceReview[];
   artifacts: SwarmWorkspaceArtifact[];
   attention: SwarmWorkspaceAttentionItem[];
+  integration_completions?: SwarmIntegrationCompletion[];
 }
 
 export interface SwarmWorkspaceAttentionItem {
   kind: "worker_needs_input" | "task_blocker" | "worktree_missing" | "job_failed" | "job_stopped"
-    | "job_unavailable" | "job_report_stale" | "ci_failing" | "open_review" | "review_unobserved";
+    | "job_unavailable" | "job_report_stale" | "ci_failing" | "open_review" | "review_unobserved" | "integration_pending";
   task: string;
   job: string | null;
   blocker: string | null;
   review: SwarmReviewPin | null;
+  integration?: SwarmIntegrationPin;
 }
 
 export interface SwarmWorkspaceMember {
@@ -304,6 +306,46 @@ export interface SwarmReviewPin {
   base_sha: string;
   head_sha: string;
 }
+
+export interface SwarmIntegrationPin extends SwarmReviewPin {
+  job: string;
+  merge_commit: string;
+}
+
+export interface SwarmIntegrationSelection {
+  task: string;
+  board_revision: number;
+  pin: SwarmIntegrationPin;
+  link: SwarmWorkspaceReviewLink;
+}
+
+export interface SwarmIntegrationRequest {
+  request_id: string;
+  selection: SwarmIntegrationSelection;
+}
+
+export interface SwarmIntegrationPreview {
+  request: SwarmIntegrationRequest;
+  worktree: {
+    owner: string;
+    provider: string;
+    target: SwarmWorkspaceTarget;
+    preparation_revision: number | null;
+    observed_head: string | null;
+    status: NonNullable<SwarmWorkspaceJob["observation"]>["worktree"] | null;
+  };
+}
+
+export interface SwarmIntegrationCompletion {
+  task: string;
+  completed_by: string;
+  completed_by_name: string;
+  link: SwarmWorkspaceReviewLink;
+  integration: SwarmIntegrationPin;
+}
+
+export type SwarmIntegrationError = SwarmReviewReadError
+  | "integration_changed" | "integration_not_assignee" | "integration_unavailable" | "integration_unconfirmed" | "integration_wrong_parent";
 
 export type SwarmReviewAction = "approve" | "squash_merge";
 

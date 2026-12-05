@@ -1,22 +1,29 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  cancelSwarmReviewRead, closeSwarmWorkspace, inspectSwarmReview, inspectSwarmWorktree, openSwarmWorkspace,
-  getSwarmReviewFeedbackStatus, readSwarmPrivateCoordinator, readSwarmReviewHistory, sendSwarmReviewFeedback, watchSwarmWorkspace,
+  cancelSwarmReviewRead, closeSwarmWorkspace, confirmSwarmIntegrationCompletion, getSwarmIntegrationCompletionStatus,
+  getSwarmReviewFeedbackStatus, inspectSwarmReview, inspectSwarmWorktree, openSwarmWorkspace, previewSwarmIntegrationCompletion,
+  readSwarmPrivateCoordinator, readSwarmReviewHistory, sendSwarmReviewFeedback, watchSwarmWorkspace,
 } from "../lib/tauri";
-import type { SwarmLocalWorktree, SwarmReviewDocument, SwarmReviewHistory, SwarmWorkspaceSnapshot } from "../lib/types";
+import type {
+  SwarmIntegrationCompletion, SwarmIntegrationPreview, SwarmIntegrationSelection,
+  SwarmLocalWorktree, SwarmReviewDocument, SwarmReviewHistory, SwarmWorkspaceSnapshot,
+} from "../lib/types";
 import { SwarmWorkspace } from "./SwarmWorkspace";
 
 vi.mock("../lib/tauri", () => ({
   cancelSwarmReviewRead: vi.fn(),
   closeSwarmWorkspace: vi.fn(),
   confirmSwarmCoordinatorStart: vi.fn(),
+  confirmSwarmIntegrationCompletion: vi.fn(),
   getSwarmCoordinatorStartStatus: vi.fn(),
   getSwarmReviewFeedbackStatus: vi.fn(),
+  getSwarmIntegrationCompletionStatus: vi.fn(),
   inspectSwarmReview: vi.fn(),
   inspectSwarmWorktree: vi.fn(),
   openSwarmWorkspace: vi.fn(),
   previewSwarmCoordinatorStart: vi.fn(),
+  previewSwarmIntegrationCompletion: vi.fn(),
   readSwarmPrivateCoordinator: vi.fn(),
   readSwarmReviewHistory: vi.fn(),
   sendSwarmReviewFeedback: vi.fn(),
@@ -463,6 +470,129 @@ async function openReview() {
   fireEvent.click(await screen.findByRole("button", { name: "Open PR review" }));
   return screen.getByRole("region", { name: "Pinned PR review" });
 }
+
+function integrationFixture() {
+  const original = reviewFixture();
+  const merge_commit = "f".repeat(40);
+  const current = {
+    ...original.current, epoch: 3,
+    evidence: { ...original.current.evidence!, base_sha: merge_commit, merge_commit, open: false, merged: true, ci: "passing" as const },
+  };
+  const pin = { job: current.job, epoch: original.current.epoch, base_sha, head_sha: review_head, merge_commit };
+  const task = original.selected.tasks[0]!.id;
+  const worker = { ...original.selected.jobs[0]!, preparation_revision: 4 };
+  const selected: SwarmWorkspaceSnapshot = {
+    ...original.selected, jobs: [worker, ...original.selected.jobs.slice(1)], reviews: [current],
+    attention: [{ kind: "integration_pending", task, job: pin.job, blocker: null, review: null, integration: pin }],
+  };
+  const exact_history = {
+    ...original.history, current_epoch: current.epoch,
+    revisions: [{ epoch: current.epoch, evidence: current.evidence }, ...original.history.revisions],
+  };
+  const retained: SwarmReviewDocument = {
+    ...original.document(1), current_epoch: current.epoch, revision: original.history.revisions[0]!,
+    discussion: { ...original.document(1).discussion, observed_base_sha: merge_commit },
+  };
+  const selection: SwarmIntegrationSelection = { task, pin, link: current.link, board_revision: selected.board_revision };
+  const result: SwarmIntegrationCompletion = {
+    task, completed_by: "reviewer", completed_by_name: "river", link: current.link, integration: pin,
+  };
+  const preview: SwarmIntegrationPreview = {
+    request: { request_id: "verified-selection", selection },
+    worktree: {
+      owner: worker.owner, provider: worker.provider, target: worker.target, preparation_revision: 4,
+      observed_head: checkout_head, status: "clean",
+    },
+  };
+  open.mockResolvedValue({ connection_id: "reviewer-connection", snapshot: selected });
+  review_history.mockResolvedValue(exact_history);
+  review_document.mockImplementation(async (request) => request.pin.epoch === current.epoch
+    ? { ...retained, revision: exact_history.revisions[0]! } : retained);
+  return { selected, selection, result, preview };
+}
+
+it("opens the original reviewed pair from a moved base and recovers confirmed completion on both profiles", async () => {
+  const { selected, selection, result, preview } = integrationFixture();
+  const next = deferred<SwarmWorkspaceSnapshot>();
+  watch.mockReturnValueOnce(next.promise);
+  vi.mocked(previewSwarmIntegrationCompletion).mockResolvedValueOnce(preview);
+  vi.mocked(confirmSwarmIntegrationCompletion).mockRejectedValueOnce("integration_unconfirmed");
+  vi.mocked(getSwarmIntegrationCompletionStatus).mockResolvedValueOnce(result);
+  render(<SwarmWorkspace />);
+  connect();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Open merged review for publish-export at epoch 2" }));
+  const panel = await screen.findByRole("region", { name: "Pinned PR review" });
+  expect(await within(panel).findByRole("combobox", { name: "Review revision" })).toHaveValue("2");
+  expect(await within(panel).findByText("Retained commit comparison")).toBeVisible();
+  expect(review_document).toHaveBeenCalledExactlyOnceWith({ connection_id: "reviewer-connection", job: "worker",
+    request_id: expect.any(String), pin: { epoch: 2, base_sha, head_sha: review_head } });
+
+  fireEvent.click(within(panel).getByRole("button", { name: "Verify merge" }));
+  const confirmation = await within(panel).findByRole("region", { name: "Confirm task integration" });
+  expect(vi.mocked(previewSwarmIntegrationCompletion)).toHaveBeenCalledExactlyOnceWith("reviewer-connection", selection);
+  expect(confirmation).toHaveTextContent(selection.pin.merge_commit);
+  expect(confirmation).toHaveTextContent(base_sha);
+  expect(confirmation).toHaveTextContent("worker/export");
+  expect(confirmation).toHaveTextContent("Preparation revision4");
+  expect(confirmSwarmIntegrationCompletion).not.toHaveBeenCalled();
+  const submit = within(confirmation).getByRole("button", { name: "Confirm completion" });
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  await within(panel).findByText("The completion response was interrupted. Check the saved result.");
+  expect(confirmSwarmIntegrationCompletion).toHaveBeenCalledExactlyOnceWith("reviewer-connection", preview.request);
+  fireEvent.click(within(panel).getByRole("button", { name: "Check completion" }));
+  await within(panel).findByText("Verified task completion recorded.");
+  expect(getSwarmIntegrationCompletionStatus).toHaveBeenCalledExactlyOnceWith("reviewer-connection", selection);
+
+  const completed = {
+    ...selected, revision: 6, board_revision: 5, attention: [], integration_completions: [result],
+    tasks: selected.tasks.map((task) => task.id === result.task ? { ...task, completed: true } : task),
+  };
+  await act(async () => { next.resolve(completed); });
+  const shared = await screen.findByRole("region", { name: "Verified integration" });
+  expect(shared).toHaveTextContent("Completed byriver");
+  expect(within(shared).getByRole("link", { name: "worker" })).toHaveAttribute("href", expect.stringContaining("worker-worker"));
+  expect(screen.queryByRole("button", { name: "Verify merge" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+  open.mockResolvedValueOnce({ connection_id: "writer-connection", snapshot: { ...completed, member_id: "writer" } });
+  connect("/fixture/writer");
+  expect(await screen.findByRole("region", { name: "Verified integration" })).toHaveTextContent(selection.pin.merge_commit);
+  expect(screen.getByRole("button", { name: "Inspect local worktree" })).toBeEnabled();
+  expect(confirmSwarmIntegrationCompletion).toHaveBeenCalledTimes(1);
+});
+
+it("discards a completion preview when the board advances", async () => {
+  const { selected, selection, preview } = integrationFixture();
+  const next = deferred<SwarmWorkspaceSnapshot>();
+  watch.mockReturnValueOnce(next.promise);
+  vi.mocked(previewSwarmIntegrationCompletion).mockResolvedValueOnce(preview);
+  render(<SwarmWorkspace />);
+  connect();
+  fireEvent.click(await screen.findByRole("button", { name: "Open merged review for publish-export at epoch 2" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Verify merge" }));
+  await screen.findByRole("button", { name: "Confirm completion" });
+
+  const updated_revision = selection.board_revision + 1;
+  await act(async () => { next.resolve({ ...selected, revision: 6, board_revision: updated_revision }); });
+  expect(screen.queryByRole("button", { name: "Confirm completion" })).not.toBeInTheDocument();
+  expect(confirmSwarmIntegrationCompletion).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Verify merge" }));
+  expect(previewSwarmIntegrationCompletion).toHaveBeenLastCalledWith("reviewer-connection", { ...selection, board_revision: updated_revision });
+});
+
+it("offers review history when the host has no original pair for a merged pull request", async () => {
+  const { selected } = integrationFixture();
+  const fallback = { ...selected, attention: selected.attention.map((item) => ({ ...item, integration: undefined })) };
+  open.mockResolvedValueOnce({ connection_id: "reviewer-connection", snapshot: fallback });
+  render(<SwarmWorkspace />);
+  connect();
+  fireEvent.click(await screen.findByRole("button", { name: "Open review history for publish-export" }));
+  expect(await screen.findByRole("combobox", { name: "Review revision" })).toHaveValue("3");
+  expect(screen.queryByRole("button", { name: "Verify merge" })).not.toBeInTheDocument();
+  expect(previewSwarmIntegrationCompletion).not.toHaveBeenCalled();
+});
 
 it("opens the exact failing review from another task and keeps its open PR after CI passes", async () => {
   const { current, selected, history, document } = reviewFixture();
