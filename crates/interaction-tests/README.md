@@ -284,6 +284,12 @@ and the same request ID rejects changed text or attachments before resolving
 uploads. A new request resumes the same native thread on its current saved
 profile and sends one model prompt.
 
+A delayed-history case uses a loopback Codex JSON-RPC fixture to control when
+the rollout becomes visible to the real daemon. The SDK observes an accepted
+first message before shutdown. After a restart, the subscriber receives the
+verified key through its event stream without requesting a snapshot. The
+passive receipt remains recoverable and the first message is sent once.
+
 The Codex app tool case registers a namespaced function for one thread. A
 sibling on the same runtime does not see it. The app reconnects, recovers
 the observed call and exact response receipt, and supplies text that reaches

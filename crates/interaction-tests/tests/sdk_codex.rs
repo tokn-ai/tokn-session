@@ -3,6 +3,8 @@
 mod app_dynamic_tools;
 #[path = "sdk_codex/child_attention.rs"]
 mod child_attention;
+#[path = "sdk_codex/delayed_history.rs"]
+mod delayed_history;
 #[path = "sdk_codex/live_binding_recovery.rs"]
 mod live_binding_recovery;
 #[path = "sdk_codex/live_subagents.rs"]

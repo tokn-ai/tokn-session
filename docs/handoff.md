@@ -171,9 +171,13 @@ their options after profile changes or closing Settings, preserving draft input.
 `interaction-core::creation` owns durable phases, cancellation and no-replay
 receipts; RPC receipts persist the exact resolved plan so retries do not select
 a changed default. `runtime` reserves/adopts created targets without an extra
-resume. Pi uses the same typed resolution boundary while keeping its existing
-managed worker/catalog and receipt strategy. UUID provider bindings are shared
-across both strategies. OpenCode V2 local SQLite history now displays alongside
+resume. The daemon retries publication for settled creations with a confirmed
+native identity and pending history, including retained receipts after restart.
+It emits the verified key to passive subscribers after saving the receipt.
+The existing first-input publication loop still handles questions and approvals
+that need a session key during admission. Pi uses the same typed resolution
+boundary while keeping its existing managed worker and receipt strategy. UUID
+provider bindings are shared across both strategies. OpenCode V2 local SQLite history now displays alongside
 V1, while only V2 (or receipt-proven new empty sessions) can use RPC control.
 See [projects and creation](viewer-projects.md) for configuration and recovery.
 

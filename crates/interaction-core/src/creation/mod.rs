@@ -126,6 +126,15 @@ pub struct CreationSnapshot {
   pub cancel_requested: bool,
 }
 
+impl CreationSnapshot {
+  fn awaits_history(&self) -> bool {
+    self.phase == CreationPhase::HistoryPending
+      && self.created.is_some()
+      && self.session_key.is_none()
+      && !self.cancel_requested
+  }
+}
+
 /// Read the base runtime profile recorded for an exact, verified native history.
 ///
 /// The host must supply the same source-bound session key it verified with the
@@ -293,6 +302,20 @@ impl CreationManager {
       .receipts
       .values()
       .cloned()
+      .collect()
+  }
+
+  /// Settled requests whose acknowledged native session can still publish history.
+  pub fn pending_history_requests(&self) -> Vec<String> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    if state.stopping {
+      return Vec::new();
+    }
+    state
+      .receipts
+      .values()
+      .filter(|receipt| receipt.awaits_history() && !state.running.contains(&receipt.request_id))
+      .map(|receipt| receipt.request_id.clone())
       .collect()
   }
 
@@ -592,18 +615,11 @@ impl CreationManager {
       .await
       .map_err(|_| "Could not save creation progress".to_owned())
       .and_then(|result| result);
-    let published = {
-      let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      let mut published = receipt.clone();
-      // Cancellation is an immediate in-memory fence and can arrive while an
-      // earlier progress write is awaiting disk. Never erase that fence.
-      published.cancel_requested |= state
-        .receipts
-        .get(&receipt.request_id)
-        .is_some_and(|current| current.cancel_requested);
-      state.receipts.insert(receipt.request_id.clone(), published.clone());
-      published
-    };
+    // A published key must survive restart before clients can rely on it.
+    if result.is_err() && receipt.session_key.is_some() {
+      return result;
+    }
+    let published = self.remember_progress(receipt.clone());
     let _ = self.0.events.send(published);
     result
   }
@@ -637,15 +653,23 @@ impl CreationManager {
         if key.is_empty() || key.len() > 8192 {
           return Err("Invalid published history key".into());
         }
-        receipt.session_key = Some(key);
-        if receipt.phase == CreationPhase::HistoryPending {
-          receipt.phase = CreationPhase::Ready;
+        let mut published = receipt.clone();
+        published.session_key = Some(key);
+        if published.phase == CreationPhase::HistoryPending {
+          published.phase = CreationPhase::Ready;
+          if published.first_input == FirstInputState::Accepted {
+            published.message = None;
+          }
         }
-        self.save(receipt).await
+        self.save(&mut published).await?;
+        *receipt = published;
+        Ok(())
       }
       Ok(None) => Ok(()),
       Err(error) => {
-        if receipt.message.as_ref() == Some(&error) {
+        if receipt.message.as_ref() == Some(&error)
+          || (receipt.first_input == FirstInputState::Rejected && receipt.message.is_some())
+        {
           return Ok(());
         }
         receipt.message = Some(error);
@@ -659,6 +683,26 @@ impl CreationManager {
   pub async fn refresh(&self, request_id: &str) -> Result<Option<CreationSnapshot>, String> {
     validate_request_id(request_id)?;
     let _active = self.begin().map_err(|error| error.to_string())?;
+    self.refresh_history(request_id, false).await
+  }
+
+  /// Retry history publication for a settled request without interrupting a caller
+  /// that already owns its gate. Wait for admitted work during manager shutdown.
+  pub async fn reconcile_pending_history(&self, request_id: &str) -> Result<(), String> {
+    validate_request_id(request_id)?;
+    let active = self.begin().map_err(|error| error.to_string())?;
+    let manager = self.clone();
+    let id = request_id.to_owned();
+    tokio::spawn(async move {
+      // The outer worker can stop while a blocking publication or write is in flight.
+      let _active = active;
+      manager.refresh_history(&id, true).await.map(|_| ())
+    })
+    .await
+    .map_err(|_| "Creation history reconciliation was interrupted")?
+  }
+
+  async fn refresh_history(&self, request_id: &str, pending_only: bool) -> Result<Option<CreationSnapshot>, String> {
     // The admitted workflow already polls exact history while its first native
     // input awaits a reply. Reads must not wait on that same workflow gate: the
     // caller may need its published key to answer the question blocking input.
@@ -677,10 +721,20 @@ impl CreationManager {
       return Ok(None);
     }
     let gate = self.gate(request_id);
-    let _guard = gate.lock().await;
+    let _guard = if pending_only {
+      match gate.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return self.get(request_id),
+      }
+    } else {
+      gate.lock().await
+    };
     let Some(mut receipt) = self.get(request_id)? else {
       return Ok(None);
     };
+    if pending_only && !receipt.awaits_history() {
+      return Ok(Some(receipt));
+    }
     let store = self.0.store.clone();
     let id = request_id.to_owned();
     let _lease = match tokio::task::spawn_blocking(move || store.lease(&id))
@@ -694,21 +748,34 @@ impl CreationManager {
     };
     let store = self.0.store.clone();
     let id = request_id.to_owned();
-    if let Some(latest) = tokio::task::spawn_blocking(move || store.latest(&id))
+    let latest = tokio::task::spawn_blocking(move || store.latest(&id))
       .await
-      .map_err(|_| "Could not read creation progress")??
-    {
-      receipt = latest;
-      self
-        .0
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .receipts
-        .insert(receipt.request_id.clone(), receipt.clone());
+      .map_err(|_| "Could not read creation progress")??;
+    if let Some(latest) = latest {
+      receipt = self.remember_progress(latest);
+    } else if pending_only {
+      return Ok(Some(receipt));
+    }
+    if pending_only && !receipt.awaits_history() {
+      // A second host may publish while we wait for the durable request lease.
+      if receipt.session_key.is_some() {
+        let _ = self.0.events.send(receipt.clone());
+      }
+      return Ok(Some(receipt));
     }
     self.publish(&mut receipt).await?;
     Ok(Some(receipt))
+  }
+
+  fn remember_progress(&self, mut receipt: CreationSnapshot) -> CreationSnapshot {
+    let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(current) = state.receipts.get(&receipt.request_id) {
+      // A disk read can lag a locally visible error or an immediate Stop fence.
+      receipt.cancel_requested |= current.cancel_requested;
+      receipt.revision = receipt.revision.max(current.revision);
+    }
+    state.receipts.insert(receipt.request_id.clone(), receipt.clone());
+    receipt
   }
 
   fn cancelled(&self, request_id: &str) -> bool {
@@ -745,6 +812,10 @@ impl CreationManager {
       }
       state.running.contains(request_id)
     };
+    let gate = self.gate(request_id);
+    // A settled request may be publishing history. Wait for the same-process
+    // publisher before checking the lock that also distinguishes other hosts.
+    let guard = if locally_running { None } else { Some(gate.lock().await) };
     let _lease = if locally_running {
       None
     } else {
@@ -791,8 +862,10 @@ impl CreationManager {
         let _ = self.0.host.cancel_initial(created).await;
       }
     }
-    let gate = self.gate(request_id);
-    let _guard = gate.lock().await;
+    let _guard = match guard {
+      Some(guard) => guard,
+      None => gate.lock().await,
+    };
     let receipt = self.get(request_id)?.ok_or("Creation receipt is unavailable")?;
     if let Some(created) = &receipt.created {
       if receipt.first_input != FirstInputState::NotAttempted {

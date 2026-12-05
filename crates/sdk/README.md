@@ -102,8 +102,12 @@ resuming a session. An unbound RPC session returns unavailable status and
 an empty catalog. OpenCode reports its current model and model catalog.
 Ordinary follow-up prompts use the session's selected model.
 
-Use `client.events()` to follow managed snapshots and runtime changes. Take
-a fresh baseline after reconnecting. `Event::SessionNotification` carries the
+Use `client.events()` to follow managed snapshots and runtime changes. If
+native history arrives after admission, the daemon publishes a new
+`Event::ManagedSessionChanged` with the verified key, including for pending
+receipts recovered after a daemon restart. Subscribe before reading the retained
+receipt after reconnecting so you can observe future updates and recover a key
+that was already published. `Event::SessionNotification` carries the
 opaque session key and latest indexed message preview. Use
 `Session::control_status` for the current runtime, cancellation availability,
 and bounded live output. `Session::input_status` reports live input

@@ -11,6 +11,7 @@ use std::{
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
+use tokn_interaction_core::creation::CreationManager;
 
 const APP_TOOL_CALLS_CHANGED_EVENT: &str = "session-app-tool-calls-changed";
 
@@ -227,6 +228,36 @@ pub(crate) async fn publish_index_refresh(
   let _ = emit(events, "session-index-changed", refresh);
 }
 
+async fn reconcile_creation_history(creations: CreationManager) {
+  use tokio::time::Instant;
+
+  const FIRST_RETRY: Duration = Duration::from_secs(1);
+  const MAX_RETRY: Duration = Duration::from_secs(60);
+  const ATTEMPTS_PER_TICK: usize = 4;
+
+  let mut tick = tokio::time::interval(FIRST_RETRY);
+  tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+  let mut retries = BTreeMap::new();
+  loop {
+    tick.tick().await;
+    let pending: BTreeSet<_> = creations.pending_history_requests().into_iter().collect();
+    retries.retain(|id, _| pending.contains(id));
+    let now = Instant::now();
+    for id in pending {
+      retries.entry(id).or_insert((now, FIRST_RETRY));
+    }
+    let mut due: Vec<_> = retries.iter_mut().filter(|(_, (next, _))| *next <= now).collect();
+    due.sort_unstable_by_key(|(id, (next, _))| (*next, *id));
+    // Run one attempt at a time. Several providers verify a shared history
+    // source, so stale receipts should not trigger concurrent full reads.
+    for (id, (next, delay)) in due.into_iter().take(ATTEMPTS_PER_TICK) {
+      let _ = creations.reconcile_pending_history(id).await;
+      *next = Instant::now() + *delay;
+      *delay = (*delay * 2).min(MAX_RETRY);
+    }
+  }
+}
+
 /// Owns the shared background workers. Adapters subscribe and forward events.
 pub struct ViewerRuntime {
   pub service: ViewerService,
@@ -391,6 +422,7 @@ impl ViewerRuntime {
           }
         }
       }));
+      tasks.push(tokio::spawn(reconcile_creation_history(creations)));
     }
     let relay = service.relay.clone();
     let mut changes = relay.changes.subscribe();
