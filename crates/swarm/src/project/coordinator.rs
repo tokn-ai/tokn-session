@@ -582,7 +582,7 @@ async fn ready_for_follow_up(managed: &Managed, binding: &Binding) -> Result<Rec
   let deadline = Instant::now() + FIRST_INPUT_WAIT;
   loop {
     let receipt = existing_receipt(managed, binding).await?;
-    if can_receive_follow_up(&receipt) {
+    if has_confirmed_history(&receipt) {
       return Ok(receipt);
     }
     let now = Instant::now();
@@ -599,10 +599,8 @@ async fn ready_for_follow_up(managed: &Managed, binding: &Binding) -> Result<Rec
   }
 }
 
-fn can_receive_follow_up(receipt: &Receipt) -> bool {
-  receipt.creation_input_state == Some(FirstInputState::Accepted)
-    && receipt.session_key.is_some()
-    && matches!(receipt.status, SessionStatus::Running | SessionStatus::Idle)
+fn has_confirmed_history(receipt: &Receipt) -> bool {
+  receipt.creation_input_state == Some(FirstInputState::Accepted) && receipt.session_key.is_some()
 }
 
 /// An owner's local coordinator summary, available through an explicit private read.
@@ -622,6 +620,26 @@ pub enum WorkspaceCoordinatorStatus {
   Unavailable,
 }
 
+fn workspace_readiness(receipt: &Receipt) -> WorkspaceCoordinatorStatus {
+  // The daemon can resume a verified stopped coordinator on its next input.
+  if has_confirmed_history(receipt)
+    && matches!(
+      receipt.status,
+      SessionStatus::Running | SessionStatus::Idle | SessionStatus::Stopped
+    )
+  {
+    WorkspaceCoordinatorStatus::Ready
+  } else if matches!(
+    receipt.status,
+    SessionStatus::Starting | SessionStatus::Running | SessionStatus::Idle
+  ) && receipt.creation_input_state != Some(FirstInputState::Rejected)
+  {
+    WorkspaceCoordinatorStatus::Pending
+  } else {
+    WorkspaceCoordinatorStatus::Unavailable
+  }
+}
+
 pub(super) async fn inspect(path: &Path) -> Result<Option<WorkspaceCoordinator>> {
   let Some(binding) = read_binding(path)? else {
     return Ok(None);
@@ -632,17 +650,7 @@ pub(super) async fn inspect(path: &Path) -> Result<Option<WorkspaceCoordinator>>
   };
   let status = if let Some(receipt) = receipt {
     binding.verify_receipt(&receipt).map_err(anyhow::Error::msg)?;
-    if can_receive_follow_up(&receipt) {
-      WorkspaceCoordinatorStatus::Ready
-    } else if matches!(
-      receipt.status,
-      SessionStatus::Starting | SessionStatus::Running | SessionStatus::Idle
-    ) && receipt.creation_input_state != Some(FirstInputState::Rejected)
-    {
-      WorkspaceCoordinatorStatus::Pending
-    } else {
-      WorkspaceCoordinatorStatus::Unavailable
-    }
+    workspace_readiness(&receipt)
   } else {
     WorkspaceCoordinatorStatus::Unavailable
   };
@@ -866,5 +874,33 @@ mod tests {
     receipt.session_key = Some(exact_key.into());
     assert!(binding.record_receipt_identity(&receipt).is_ok());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), saved_record);
+  }
+
+  #[test]
+  fn verified_stopped_coordinator_can_receive_input_to_resume_its_history() {
+    let mut receipt = Receipt {
+      revision: 2,
+      request_id: Uuid::new_v4(),
+      project_id: "local-project".into(),
+      provider: "grok".into(),
+      status: SessionStatus::Stopped,
+      session_id: Some("native-id".into()),
+      session_key: Some("verified-history".into()),
+      creation_phase: Some(CreationPhase::Ready),
+      creation_input_state: Some(FirstInputState::Accepted),
+      message: None,
+      last_turn_error: None,
+    };
+    assert!(has_confirmed_history(&receipt));
+    assert_eq!(workspace_readiness(&receipt), WorkspaceCoordinatorStatus::Ready);
+
+    receipt.session_key = None;
+    assert!(!has_confirmed_history(&receipt));
+    assert_eq!(workspace_readiness(&receipt), WorkspaceCoordinatorStatus::Unavailable);
+
+    receipt.session_key = Some("verified-history".into());
+    receipt.creation_input_state = Some(FirstInputState::Rejected);
+    assert!(!has_confirmed_history(&receipt));
+    assert_eq!(workspace_readiness(&receipt), WorkspaceCoordinatorStatus::Unavailable);
   }
 }
