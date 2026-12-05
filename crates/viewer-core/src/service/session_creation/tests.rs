@@ -449,7 +449,7 @@ async fn assert_delayed_codex_history_publication(restart_before_publication: bo
   let request_id = creation.request_id.clone();
   service.create_project_session(creation).await.unwrap();
 
-  let pending = wait_for_creation_event(&mut events, &request_id, CreationPhase::HistoryPending).await;
+  let pending = wait_for_creation_event(&service, &mut events, &request_id, CreationPhase::HistoryPending).await;
   assert_eq!(pending["creation_input_state"], "accepted");
   assert_eq!(pending["session_id"], "created-codex");
   assert!(pending["session_key"].is_null());
@@ -501,6 +501,12 @@ async fn assert_delayed_codex_history_publication(restart_before_publication: bo
     assert_eq!(pending.session_id.as_deref(), Some("created-codex"));
     assert!(pending.session_key.is_none());
     assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+    let retained_project = service
+      .session_index
+      .get_registered_project(&project.project_id)
+      .unwrap()
+      .expect("the restarted Viewer lost the registered project");
+    assert_eq!(retained_project.folder_path, project.folder_path);
     let runtime = crate::runtime::ViewerRuntime::start(service.clone());
     let events = runtime.events.subscribe();
     (service, runtime, events)
@@ -510,7 +516,7 @@ async fn assert_delayed_codex_history_publication(restart_before_publication: bo
 
   assert!(!history.exists());
   write_codex_fixture_rollout(&history, &cwd);
-  let published = wait_for_creation_event(&mut events, &request_id, CreationPhase::Ready).await;
+  let published = wait_for_creation_event(&service, &mut events, &request_id, CreationPhase::Ready).await;
   assert_eq!(published["creation_input_state"], "accepted");
   assert_eq!(published["session_id"], "created-codex");
   let key = published["session_key"].as_str().expect("missing verified session key");
@@ -543,7 +549,13 @@ async fn assert_delayed_codex_history_publication(restart_before_publication: bo
 }
 
 fn persistent_codex_fixture(history_root: &Path, state_dir: &Path) -> ViewerService {
-  let mut viewer = service(ViewerProvider::Codex, history_root.to_path_buf());
+  std::fs::create_dir_all(state_dir).unwrap();
+  let index = SessionIndex::open(&state_dir.join("session-index.sqlite")).unwrap();
+  let repository = Arc::new(Repository {
+    provider: ViewerProvider::Codex,
+    location: history_root.to_path_buf(),
+  });
+  let mut viewer = ViewerService::new_with_index(repository, Arc::new(index));
   viewer.sessions =
     crate::session_supervisor::SessionSupervisor::new(Some(state_dir.to_path_buf()), viewer.interactions.clone())
       .unwrap();
@@ -555,12 +567,13 @@ fn persistent_codex_fixture(history_root: &Path, state_dir: &Path) -> ViewerServ
 }
 
 async fn wait_for_creation_event(
+  service: &ViewerService,
   events: &mut tokio::sync::broadcast::Receiver<crate::runtime::ViewerEvent>,
   request_id: &str,
   phase: CreationPhase,
 ) -> Value {
   let phase = json!(phase);
-  tokio::time::timeout(Duration::from_secs(8), async {
+  let observed = tokio::time::timeout(Duration::from_secs(8), async {
     loop {
       let event = events.recv().await.unwrap();
       for event in event.for_local_viewer() {
@@ -573,8 +586,19 @@ async fn wait_for_creation_event(
       }
     }
   })
-  .await
-  .unwrap_or_else(|_| panic!("the passive Viewer subscription did not observe creation phase {phase}"))
+  .await;
+  match observed {
+    Ok(event) => event,
+    Err(_) => {
+      let retained = service
+        .get_managed_session_receipt(ManagedSessionRequest {
+          request_id: Some(request_id.into()),
+          session_key: None,
+        })
+        .await;
+      panic!("the passive Viewer subscription did not observe creation phase {phase}. Retained receipt {retained:?}");
+    }
+  }
 }
 
 async fn settled(service: &ViewerService, request_id: &str) -> CreationSnapshot {
