@@ -169,6 +169,7 @@ fn question(id: &str) -> PendingInteraction {
       is_secret: false,
       multiple: false,
     }],
+    mcp_form: None,
     native: serde_json::Value::Null,
   }
 }

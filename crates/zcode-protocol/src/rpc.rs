@@ -356,6 +356,7 @@ pub struct CallbackParams {
   pub tool_call_id: Option<String>,
   pub tool_name: String,
   pub reason: Option<String>,
+  pub prompt: Option<String>,
   pub risk_level: Option<String>,
   #[serde(default)]
   pub input: Value,
@@ -363,6 +364,58 @@ pub struct CallbackParams {
   pub questions: Option<Vec<NativeQuestion>>,
   pub schema: Option<Value>,
   pub origin: Option<Value>,
+}
+
+/// The broker addresses form answers by the original JS property index.
+/// `serde_json::Value` does not always retain the wire's object order.
+pub fn mcp_form_property_order(frame: &[u8]) -> Option<Vec<String>> {
+  #[derive(Deserialize)]
+  struct Frame {
+    params: FormParams,
+  }
+  #[derive(Deserialize)]
+  struct FormParams {
+    input: SchemaContainer,
+    schema: SchemaContainer,
+  }
+  #[derive(Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  struct SchemaContainer {
+    requested_schema: RequestedSchema,
+  }
+  #[derive(Deserialize)]
+  struct RequestedSchema {
+    #[serde(deserialize_with = "ordered_property_names")]
+    properties: Vec<String>,
+  }
+
+  let frame: Frame = serde_json::from_slice(frame).ok()?;
+  let fields = frame.params.input.requested_schema.properties;
+  (fields == frame.params.schema.requested_schema.properties).then_some(fields)
+}
+
+fn ordered_property_names<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<String>, D::Error> {
+  struct PropertyNames;
+  impl<'de> serde::de::Visitor<'de> for PropertyNames {
+    type Value = Vec<String>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      formatter.write_str("an object of unique MCP form properties")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+      let mut names = Vec::new();
+      while let Some((key, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+        if names.len() >= 64 || names.contains(&key) {
+          return Err(serde::de::Error::custom("too many or duplicate MCP form properties"));
+        }
+        names.push(key);
+      }
+      Ok(names)
+    }
+  }
+
+  decoder.deserialize_map(PropertyNames)
 }
 
 #[derive(Deserialize)]
@@ -415,6 +468,20 @@ pub struct InputOption {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[test]
+  fn form_property_order_checks_both_native_schema_copies() {
+    let decode = |input: &str, schema: &str| {
+      let frame = format!(
+        r#"{{"params":{{"input":{{"requestedSchema":{{"properties":{input}}}}},"schema":{{"requestedSchema":{{"properties":{schema}}}}}}}}}"#
+      );
+      mcp_form_property_order(frame.as_bytes())
+    };
+    let ordered = r#"{"z":{},"a":{}}"#;
+    assert_eq!(decode(ordered, ordered), Some(vec!["z".into(), "a".into()]));
+    assert_eq!(decode(ordered, r#"{"a":{},"z":{}}"#), None);
+    assert_eq!(decode(r#"{"z":{},"z":{}}"#, ordered), None);
+  }
 
   #[test]
   fn tool_visibility_requires_the_exact_verified_version_banner() {

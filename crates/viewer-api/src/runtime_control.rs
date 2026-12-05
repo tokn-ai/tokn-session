@@ -136,6 +136,7 @@ mod tests {
       "respond_session_app_tool_call",
       "get_session_app_tool_receipt",
       "respond_sdk_session_interaction",
+      "get_sdk_session_interaction_receipt",
       "attach_session",
       "create_session_with_mcp",
       "create_session_with_extensions",
@@ -177,6 +178,9 @@ mod tests {
       serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
     for command in [
+      "list_sdk_session_interactions",
+      "respond_sdk_session_interaction",
+      "get_sdk_session_interaction_receipt",
       "list_session_app_tool_calls",
       "respond_session_app_tool_call",
       "get_session_app_tool_receipt",
@@ -274,6 +278,7 @@ mod tests {
       "respond_session_app_tool_call",
       "get_session_app_tool_receipt",
       "respond_sdk_session_interaction",
+      "get_sdk_session_interaction_receipt",
       "attach_session",
       "create_session_with_mcp",
       "create_session_with_extensions",

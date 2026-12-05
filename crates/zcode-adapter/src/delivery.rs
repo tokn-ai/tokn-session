@@ -66,9 +66,17 @@ impl Inner {
   }
 
   pub(super) async fn stop_turn(&self, session_id: &str, request_id: &str) -> Result<Reply, InteractionError> {
-    self
+    if let Err(error) = self
       .native_command(session_id, request_id, "stop", json!({}), None)
-      .await?;
+      .await
+    {
+      if error.kind == ErrorKind::Uncertain {
+        // A Stop whose write may have taken effect cannot leave its forms
+        // eligible to receive answers on retained native reverse envelopes.
+        self.retire_forms(session_id, None);
+      }
+      return Err(error);
+    }
     self.retire_interactions(session_id, true);
     Ok(Reply::Acknowledged)
   }

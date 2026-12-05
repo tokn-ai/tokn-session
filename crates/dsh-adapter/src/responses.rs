@@ -211,6 +211,7 @@ mod tests {
         is_secret: false,
         multiple,
       }],
+      mcp_form: None,
       native: json!({}),
     }
   }

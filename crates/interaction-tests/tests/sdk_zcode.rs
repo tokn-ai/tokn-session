@@ -1,5 +1,7 @@
 //! Exercise the pinned ZCode app-server through the public SDK without egress.
 
+#[path = "sdk_zcode/mcp_form.rs"]
+mod mcp_form;
 #[path = "sdk_zcode/mcp_isolation.rs"]
 mod mcp_isolation;
 #[cfg(unix)]

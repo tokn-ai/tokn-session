@@ -42,6 +42,7 @@ pub(crate) fn question(native: wire::QuestionRequest) -> PendingInteraction {
       .map(|question| question.header.clone())
       .unwrap_or_else(|| "Question".into()),
     questions,
+    mcp_form: None,
     native: serde_json::to_value(native).expect("native question is serializable"),
   }
 }
@@ -66,6 +67,7 @@ pub(crate) fn permission(native: wire::PermissionRequest) -> PendingInteraction 
     kind: InteractionKind::Permission,
     title: native.action.clone(),
     questions: vec![],
+    mcp_form: None,
     native: projected,
   }
 }

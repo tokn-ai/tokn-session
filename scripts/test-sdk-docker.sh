@@ -279,6 +279,7 @@ fi
       fi
       printf "Testing ZCode CLI %s\n" "$version"
       run_case sdk_hides_zcode_tools_for_one_queued_input zcode || result=1
+      run_case mcp_form::sdk_answers_zcode_mcp_forms_in_the_exact_session zcode || result=1
       run_case version_recovery::sdk_recovers_zcode_capabilities_after_version_probe_timeout zcode || result=1
       run_case mcp_isolation::sdk_restores_zcode_mcp_inheritance_on_cold_attach zcode || result=1
       run_case mcp_isolation::live_apply::sdk_applies_saved_mcp_to_one_idle_zcode_session zcode || result=1

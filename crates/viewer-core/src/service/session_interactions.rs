@@ -9,7 +9,8 @@ use crate::{
   session_supervisor::SessionTransport,
 };
 use tokn_interaction_core::{
-  Command, ErrorKind, InteractionError, InteractionKind, Operation, PendingInteraction, PermissionDecision, Reply,
+  Command, ErrorKind, InteractionError, InteractionKind, InteractionResponse, Operation, PendingInteraction,
+  PermissionDecision, Reply,
 };
 
 impl ViewerService {
@@ -91,6 +92,7 @@ impl ViewerService {
       instance_id: Some(binding.target.instance_id),
       interactions: pending
         .into_iter()
+        .filter(|pending| pending.kind != InteractionKind::McpForm)
         .map(|pending| {
           let child_session_id = pending.session_id.clone();
           SessionInteraction {
@@ -136,9 +138,11 @@ impl ViewerService {
     }
     result.runtime_id = Some(binding.target.runtime_id);
     result.instance_id = Some(binding.target.instance_id);
+    let include_forms = sdk && target.input.provider == ViewerProvider::ZCode;
     result.interactions = pending
       .into_iter()
       .filter(|pending| pending.session_id.as_deref() == Some(target.input.session_id.as_str()))
+      .filter(|pending| include_forms || pending.kind != InteractionKind::McpForm)
       .map(public_interaction)
       .collect();
     Ok(result)
@@ -204,12 +208,23 @@ impl ViewerService {
         "Child interaction responses require the private SDK connection",
       ));
     }
+    let is_form = matches!(&request.response, InteractionResponse::McpForm { .. });
+    if is_form && (!sdk || request.child_session_id.is_some()) {
+      return Ok(rejected(
+        "MCP form responses require the private SDK connection to the requesting session",
+      ));
+    }
     let target = match self.control_target(request.session_key.clone()).await {
       Ok(target) => target,
       Err(message) => return Ok(rejected(&message)),
     };
     if !native_interaction_provider(target.input.provider, sdk) {
       return Ok(rejected("This provider uses its existing interaction controls"));
+    }
+    if is_form && (target.input.provider != ViewerProvider::ZCode || request.session_key != target.session_key) {
+      return Ok(rejected(
+        "Use the exact managed ZCode session key from the observed form",
+      ));
     }
     if request
       .child_session_id
@@ -267,6 +282,12 @@ fn valid_response_identity(request: &RespondSessionInteractionRequest) -> bool {
       .into_iter()
       .all(|value| valid_live_id(value))
     && request.child_session_id.as_deref().is_none_or(valid_live_id)
+    && match &request.response {
+      InteractionResponse::McpForm { response } => {
+        request.child_session_id.is_none() && response.validate_payload().is_ok()
+      }
+      _ => true,
+    }
 }
 
 fn interaction_control_request(
@@ -351,6 +372,7 @@ fn public_interaction(pending: PendingInteraction) -> SessionInteraction {
     title: pending.title,
     details: pending.native["details"].as_str().map(str::to_owned),
     questions: pending.questions,
+    mcp_form: pending.mcp_form,
     permission_decisions,
     response_pending: pending.native["response_pending"] == true,
   }

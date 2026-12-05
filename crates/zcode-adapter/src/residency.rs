@@ -36,7 +36,10 @@ impl ZCodeAdapter {
     let id = inner.check_target(target)?;
     inner.require_verified_cli("resident session recovery")?;
     let gate = inner.session_mutation_gate(id);
-    let _guard = gate.try_read().map_err(|_| mcp_apply::mcp_apply_in_progress())?;
+    let _guard = gate
+      .mcp_apply
+      .try_read()
+      .map_err(|_| mcp_apply::mcp_apply_in_progress())?;
 
     let generation = inner.recovery_generation(target)?;
     inner.read_ready_generation(id, Some(generation.get())).await?;

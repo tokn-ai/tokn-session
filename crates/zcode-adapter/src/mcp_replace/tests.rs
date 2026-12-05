@@ -29,6 +29,7 @@ impl Fixture {
       generation=0
       revision=0
       lifecycle_reads=0
+      held_stop_id=
       if [ "$FIXTURE_SCENARIO" = already_resident ]; then
         native_state=ready
         generation=1
@@ -82,6 +83,12 @@ impl Fixture {
               printf '{"id":%s,"result":{"completed":true}}\n' "$id"
             fi
             ;;
+          *'"method":"v4/command"'*'"type":"stop"'*)
+            case "$FIXTURE_SCENARIO" in
+              form_stop_*) held_stop_id=$id; : > "$FIXTURE_TRACE.stop" ;;
+              *) exit 3 ;;
+            esac
+            ;;
           *'"method":"session/create"'*|*'"method":"session/resume"'*|*'"method":"session/read"'*)
             projection_session=sess_fixture
             case "$request" in
@@ -101,11 +108,23 @@ impl Fixture {
             [ "$FIXTURE_SCENARIO" != pending_request ] || pending='["request_pending"]'
             goal='null'
             [ "$FIXTURE_SCENARIO" != active_goal ] || goal='{"sessionId":"sess_fixture","status":"active"}'
-            printf '{"id":%s,"result":{"protocol":{"name":"ZCode Protocol","version":1},"session":%s,"runtime":{"stateRevision":0,"pendingRequestIds":%s},"settings":{"model":{"current":null,"available":[]}},"projection":{"sessionId":"%s","status":"idle","turnCount":1,"target":%s}}}\n' "$id" "$native_session" "$pending" "$projection_session" "$goal"
+            active_turn=''
+            case "$FIXTURE_SCENARIO:$request" in
+              form_stop_*:*'"method":"session/read"'*) active_turn=',"activeTurnId":"turn_exact"' ;;
+            esac
+            printf '{"id":%s,"result":{"protocol":{"name":"ZCode Protocol","version":1},"session":%s,"runtime":{"stateRevision":0,"pendingRequestIds":%s%s},"settings":{"model":{"current":null,"available":[]}},"projection":{"sessionId":"%s","status":"idle","turnCount":1,"target":%s}}}\n' "$id" "$native_session" "$pending" "$active_turn" "$projection_session" "$goal"
+            if [ -n "$held_stop_id" ]; then
+              while [ ! -f "$FIXTURE_TRACE.release" ]; do sleep 0.01; done
+              stop_status=accepted
+              [ "$FIXTURE_SCENARIO" != form_stop_uncertain ] || stop_status=failed
+              printf '{"id":%s,"result":{"commandId":"stop-form","status":"%s","revisionAtDecision":3}}\n' "$held_stop_id" "$stop_status"
+              held_stop_id=
+            fi
             ;;
           *'"method":"session/subscribe"'*)
             printf '{"id":%s,"result":{"sessionId":"sess_fixture"}}\n' "$id"
             ;;
+          *'"id":"server-form"'*'"result":'*) ;;
           *) exit 3 ;;
         esac
       done
@@ -206,6 +225,118 @@ async fn managed_creation_sends_exact_wire_and_preserves_resident_configuration(
   );
   assert_eq!(&fixture.methods()[4..], ["session/lifecycle/getState", "session/read"]);
   adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn form_answers_wait_through_successful_or_uncertain_stop() {
+  use tokn_interaction_core::mcp_forms::McpFormResponse;
+
+  for (scenario, should_stop) in [("form_stop_accepted", true), ("form_stop_uncertain", false)] {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter("0.18.0", scenario).await;
+    let target = adapter
+      .create_session_with_id_and_mcp(SESSION_ID, None, &servers())
+      .await
+      .unwrap()
+      .target;
+    let schema = json!({"type":"object","properties":{"enabled":{"type":"boolean"}}});
+    let form_id = "mcp-elicit-00000000-0000-4000-8000-000000000000";
+    adapter
+      .inner
+      .receive_frame(
+        json!({"id":"server-form","method":"interaction/requestUserInput","params":{
+          "requestId":form_id,"toolCallId":form_id,"toolName":"McpElicitation",
+          "sessionId":SESSION_ID,"turnId":"turn_exact","prompt":"Options",
+          "schema":{"interaction":"mcp_elicitation","serverName":"local_fixture","requestedSchema":schema},
+          "input":{"serverName":"local_fixture","message":"Options","requestedSchema":schema},
+          "questions":[{"header":"enabled","question":"Options\n\nenabled",
+            "options":[{"value":"true","label":"Yes"},{"value":"false","label":"No"}]}]
+        }}),
+        Some(&["enabled".into()]),
+      )
+      .await
+      .unwrap();
+    adapter
+      .inner
+      .receive(
+        json!({"id":"server-permission","method":"interaction/requestPermission","params":{
+          "requestId":"permission","sessionId":SESSION_ID,"turnId":"turn_exact",
+          "toolCallId":"call_permission","toolName":"Bash","riskLevel":"medium","reason":"Run a command",
+          "input":{"command":"printf fixture"},
+          "options":[{"optionId":"deny","kind":"deny","name":"Deny","response":{"decision":"deny"}}]
+        }}),
+      )
+      .await
+      .unwrap();
+    let request = |request_id: &str, command| InteractionRequest {
+      request_id: request_id.into(),
+      target: target.clone(),
+      command,
+    };
+    let Reply::Interactions(pending) = adapter
+      .execute(request("initial-pending", Command::PendingInteractions))
+      .await
+      .unwrap()
+    else {
+      panic!("expected pending callbacks");
+    };
+    assert!(pending.iter().any(|item| item.interaction_id == form_id));
+    assert!(pending.iter().any(|item| item.interaction_id == "permission"));
+    let stop_adapter = adapter.clone();
+    let stop_request = request("stop-form", Command::CancelTurn);
+    let stop = tokio::spawn(async move { stop_adapter.execute(stop_request).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+      while !fixture.0.join("trace.jsonl.stop").is_file() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .unwrap();
+    let next = fixture.frames().len();
+    let mut answer = adapter.execute(request(
+      "answer-form",
+      Command::Respond {
+        interaction_id: form_id.into(),
+        response: InteractionResponse::McpForm {
+          response: McpFormResponse::Decline,
+        },
+      },
+    ));
+    let state_while_stop_is_pending = tokio::time::timeout(Duration::from_secs(5), async {
+      tokio::select! {
+        biased;
+        result = &mut answer => panic!("form response completed before Stop: {result:?}"),
+        result = adapter.execute(request("read-state", Command::State)) => result,
+      }
+    })
+    .await;
+    let frames = fixture.frames();
+    fs::write(fixture.0.join("trace.jsonl.release"), []).unwrap();
+    assert!(matches!(state_while_stop_is_pending.unwrap().unwrap(), Reply::State(_)));
+    assert_eq!(frames.len(), next + 1, "form reached native preflight before Stop ACK");
+    assert_eq!(frames[next]["method"], "session/read");
+    let stopped = stop.await.unwrap();
+    if should_stop {
+      assert!(matches!(stopped.unwrap(), Reply::Acknowledged));
+    } else {
+      assert_eq!(stopped.unwrap_err().kind, ErrorKind::Uncertain);
+    }
+    assert_eq!(answer.await.unwrap_err().kind, ErrorKind::StaleTarget);
+    assert!(!fixture.frames().iter().any(|frame| frame["id"] == "server-form"));
+    let Reply::Interactions(pending) = adapter
+      .execute(request("final-pending", Command::PendingInteractions))
+      .await
+      .unwrap()
+    else {
+      panic!("expected pending callbacks");
+    };
+    assert!(!pending.iter().any(|item| item.interaction_id == form_id));
+    assert_eq!(
+      pending.iter().any(|item| item.interaction_id == "permission"),
+      !should_stop
+    );
+    adapter.close().await.unwrap();
+  }
 }
 
 #[tokio::test]
@@ -494,7 +625,7 @@ async fn apply_rejects_stale_targets_inflight_input_and_native_activity_before_s
     let adapter = fixture.adapter("0.18.0", scenario).await;
     let target = adapter.create_session_with_id(SESSION_ID, None).await.unwrap().target;
     let gate = adapter.inner.session_mutation_gate(SESSION_ID);
-    let _active_input = gate.try_read().unwrap();
+    let _active_input = gate.mcp_apply.try_read().unwrap();
     let before = fixture.frames().len();
     assert_eq!(
       adapter
@@ -505,7 +636,14 @@ async fn apply_rejects_stale_targets_inflight_input_and_native_activity_before_s
       ErrorKind::Conflict
     );
     assert_eq!(fixture.frames().len(), before);
-    assert!(adapter.inner.session_mutation_gate("sess_sibling").try_write().is_ok());
+    assert!(
+      adapter
+        .inner
+        .session_mutation_gate("sess_sibling")
+        .mcp_apply
+        .try_write()
+        .is_ok()
+    );
     drop(_active_input);
     assert_eq!(
       adapter
