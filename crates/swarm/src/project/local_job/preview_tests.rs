@@ -353,7 +353,7 @@ async fn unpinned_dispatch_after_handoff_requires_an_existing_receipt() -> Resul
         assert_eq!(run.managed.as_ref().unwrap().daemon_request_id, daemon_request);
         Ok(false)
       },
-      |_| panic!("an unfinished dispatch must not start observing after handoff"),
+      async |_| panic!("an unfinished dispatch must not start observing after handoff"),
     )
     .await
     .unwrap_err();
@@ -369,7 +369,7 @@ async fn unpinned_dispatch_after_handoff_requires_an_existing_receipt() -> Resul
         assert_eq!(run.managed.as_ref().unwrap().daemon_request_id, daemon_request);
         Ok(true)
       },
-      |id| {
+      async |id| {
         assert_eq!(id, job);
         Ok(())
       },

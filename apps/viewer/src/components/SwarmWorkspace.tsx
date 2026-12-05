@@ -9,6 +9,7 @@ import {
 import { PanelIcon } from "./Icons";
 import { SwarmReviewFeedbackProvider } from "./SwarmReviewFeedback";
 import { SwarmReviewPanel } from "./SwarmReviewPanel";
+import { SwarmDispatchProvider, SwarmTaskDispatch } from "./SwarmTaskDispatch";
 import { SwarmWorktreeInspection, swarmErrorCode } from "./SwarmWorktreeInspection";
 import "./SwarmWorkspace.css";
 
@@ -323,6 +324,7 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
   const reviews = new Map(snapshot.reviews.map((review) => [review.job, review]));
   const artifacts = snapshot.artifacts.filter((artifact) => artifact.task === task.id);
   const names = new Map(snapshot.members.map((member) => [member.id, member.name]));
+  const is_assignee = names.get(snapshot.member_id) === task.assignee;
   const linked_worker = jobs.find((job) => job.id === prepared?.linked_job && job.preparation_revision === prepared.revision);
   useLayoutEffect(() => {
     if (navigation?.task !== task.id) return;
@@ -335,6 +337,13 @@ function TaskDetails({ task, snapshot, detail_id, snapshot_stale, inspection, se
       <p>Assigned to {task.assignee} · {task.completed ? "Completed" : "Open"}</p>
     </div>
     <p className="swarm-workspace__text">{task.prompt}</p>
+    <SwarmTaskDispatch key={`${inspection?.connection_id ?? "offline"}-${inspection?.epoch ?? 0}`}
+      project_id={snapshot.project_id} member_id={snapshot.member_id} task={task.id} assignee={task.assignee}
+      connection_id={inspection?.connection_id} board_revision={snapshot.board_revision}
+      may_launch={is_assignee && !task.completed}
+      prepared_revision={prepared?.owner === snapshot.member_id && !prepared.linked_job ? prepared.revision : undefined}
+      worker_anchor={(id) => jobs.some((job) => job.id === id) ? workerAnchor(detail_id, id) : null}
+      on_connection_lost={inspection?.on_connection_lost} />
     {prepared
       ? <PreparedWorktreeDetails prepared={prepared} owner_name={names.get(prepared.owner) ?? "Unknown teammate"}
           worker_anchor={linked_worker ? workerAnchor(detail_id, linked_worker.id) : null} />
@@ -448,7 +457,7 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
       if (inspection_epoch.current === view.inspection_epoch) leave(problem);
     },
   } : undefined;
-  return <SwarmReviewFeedbackProvider><main className="conversation swarm-workspace" aria-labelledby={heading_id}>
+  return <SwarmReviewFeedbackProvider><SwarmDispatchProvider><main className="conversation swarm-workspace" aria-labelledby={heading_id}>
     <header className="swarm-workspace__bar" data-tauri-drag-region>
       {on_sidebar_open && <button type="button" aria-label="Open sessions" className="mobile-sidebar-button icon-button" onClick={on_sidebar_open}><PanelIcon /></button>}
       <h1 id={heading_id} ref={heading} tabIndex={-1}>Swarm</h1>
@@ -499,5 +508,5 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
         </form>
       </div>}
     </div>
-  </main></SwarmReviewFeedbackProvider>;
+  </main></SwarmDispatchProvider></SwarmReviewFeedbackProvider>;
 }

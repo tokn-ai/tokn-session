@@ -47,6 +47,7 @@ import type {
   InspectSwarmWorktreeRequest, SwarmLocalWorktree,
   CancelSwarmReviewReadRequest, InspectSwarmReviewRequest, SwarmReviewDocument, SwarmReviewHistory, SwarmReviewHistoryRequest,
   SwarmReviewFeedbackReceipt, SwarmReviewFeedbackStatusRequest, SwarmSendReviewFeedbackRequest,
+  SwarmDispatchPreview, SwarmDispatchPreviewRequest, SwarmDispatchRequest, SwarmDispatchStatus,
 } from "./types";
 
 export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<OpenedSwarmWorkspace> {
@@ -55,6 +56,18 @@ export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<
 
 export function watchSwarmWorkspace(request: WatchSwarmWorkspaceRequest): Promise<SwarmWorkspaceSnapshot | null> {
   return invokeHost("swarm_watch", { request });
+}
+
+export function previewSwarmDispatch(request: SwarmDispatchPreviewRequest): Promise<SwarmDispatchPreview> {
+  return invokeHost("swarm_preview_dispatch", { request });
+}
+
+export function confirmSwarmDispatch(request: SwarmDispatchRequest): Promise<SwarmDispatchStatus> {
+  return invokeHost("swarm_confirm_dispatch", { request });
+}
+
+export function getSwarmDispatchStatus(request: SwarmDispatchRequest): Promise<SwarmDispatchStatus> {
+  return invokeHost("swarm_dispatch_status", { request });
 }
 
 export function inspectSwarmWorktree(request: InspectSwarmWorktreeRequest): Promise<SwarmLocalWorktree> {

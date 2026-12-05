@@ -112,6 +112,7 @@ it("shows one task at a time with all workers and each exact review linked by jo
   expect(open).toHaveBeenCalledWith({ profile_dir: "~/fixtures/reviewer", port: 7668 });
   expect(watch).toHaveBeenCalledWith({ connection_id: "reviewer-connection", after: 5 });
   expect(within(details).getByText("Assigned to river · Open")).toBeInTheDocument();
+  expect(within(details).getByRole("button", { name: "Launch worker" })).toBeVisible();
   const [reviewed, parallel] = within(details).getAllByRole("article");
   expect(within(reviewed!).getByText("OpenCode · sam")).toBeInTheDocument();
   expect(within(reviewed!).getByText("Running")).toBeInTheDocument();
@@ -133,6 +134,7 @@ it("shows one task at a time with all workers and each exact review linked by jo
   fireEvent.click(audit);
   expect(audit).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByRole("region", { name: "audit-export" })).toHaveTextContent("Assigned to sam · Completed");
+  expect(screen.queryByRole("button", { name: "Launch worker" })).not.toBeInTheDocument();
   expect(screen.queryByText("Export examples")).not.toBeInTheDocument();
   expect(screen.queryByText("fixture-team/swarm#7")).not.toBeInTheDocument();
   unmount();

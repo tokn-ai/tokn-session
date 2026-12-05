@@ -18,7 +18,10 @@ use super::transport::{Client, ProjectHttpError};
 use super::{Command, Credential, JobAdmission, JobObservation, JobStatus, Reply, SharedJob, WorktreeStatus};
 
 mod recovery;
+mod workspace;
 pub(super) use recovery::recover;
+pub(super) use workspace::WorkspaceObserver;
+pub use workspace::run_workspace_observer_if_requested;
 
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const ACTIVE_POLL: Duration = Duration::from_secs(2);

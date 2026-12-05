@@ -80,6 +80,61 @@ export interface SwarmWorkspaceTask {
   completed: boolean;
 }
 
+export const SWARM_DISPATCH_PROVIDERS = ["grok", "opencode", "pi", "codex", "zcode", "qoder", "dsh"] as const;
+export type SwarmDispatchProvider = typeof SWARM_DISPATCH_PROVIDERS[number];
+
+export type SwarmDispatchCheckout =
+  | { kind: "prepared"; revision: number }
+  | { kind: "local"; path: string; base: string; remote?: string };
+
+export interface SwarmDispatchSelection {
+  task: string;
+  provider: SwarmDispatchProvider;
+  board_revision: number;
+  checkout: SwarmDispatchCheckout;
+}
+
+export interface SwarmDispatchPreviewRequest {
+  connection_id: string;
+  selection: SwarmDispatchSelection;
+  state_dir?: string;
+}
+
+export interface SwarmDispatchPreview {
+  task: string;
+  assignee: string;
+  provider: SwarmDispatchProvider;
+  board_revision: number;
+  request_id: string;
+  preparation_revision: number | null;
+  repository: string | null;
+  checkout_path: string;
+  branch: string | null;
+  head: string;
+  base_ref: string;
+  base_head: string;
+  dirty: boolean;
+}
+
+export interface SwarmDispatchRequest {
+  connection_id: string;
+  task: string;
+  request_id: string;
+  state_dir?: string;
+}
+
+export interface SwarmDispatchStatus {
+  task: string;
+  request_id: string;
+  job: string | null;
+  approval_saved: boolean;
+  project: "not_admitted" | "admitted" | "unavailable";
+  worker: "not_checked" | "not_found" | "unavailable" | "confirmed";
+}
+
+export type SwarmDispatchError = SwarmWorkspaceError | "not_local_runner" | "invalid_state_dir" | "dispatch_changed" | "dispatch_unassigned"
+  | "dispatch_target_unavailable" | "dispatch_request_unavailable" | "dispatch_unconfirmed" | "dispatch_observer_unavailable";
+
 export interface SwarmWorkspaceJob {
   id: string;
   task: string;
