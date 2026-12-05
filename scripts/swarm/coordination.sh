@@ -37,7 +37,8 @@ start_coordinator() (
   teammate=${4:-}
   if [[ ${workspace_coordinator_start_enabled:-0} == 1 && -n $teammate ]]; then
     set -e
-    workspace_coordinator_start "$who" /tmp/native-workspace "$initial" "$teammate"
+    # Keep fixture process output out of the native ID returned below.
+    workspace_coordinator_start "$who" /tmp/native-workspace "$initial" "$teammate" >&2
   else
     printf '%s' "$initial" | project "$who" coordinator start --source grok --tools --cwd /tmp/native-workspace >/dev/null
   fi
