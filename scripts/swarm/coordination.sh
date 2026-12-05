@@ -34,7 +34,13 @@ start_coordinator() (
   who=$1
   initial=$2
   ready=$3
-  printf '%s' "$initial" | project "$who" coordinator start --source grok --tools --cwd /tmp/native-workspace >/dev/null
+  teammate=${4:-}
+  if [[ ${workspace_coordinator_start_enabled:-0} == 1 && -n $teammate ]]; then
+    set -e
+    workspace_coordinator_start "$who" /tmp/native-workspace "$initial" "$teammate"
+  else
+    printf '%s' "$initial" | project "$who" coordinator start --source grok --tools --cwd /tmp/native-workspace >/dev/null
+  fi
   attempts=0
   until current=$(project "$who" coordinator status) && native=$(printf '%s\n' "$current" |
     jq -er 'select(.status == "idle" and .first_input == "accepted") | .native_session_id // empty'); do
@@ -403,9 +409,12 @@ serve
 invite reviewer "$reviewer"
 invite observer "$observer"
 
-pilot_native=$(start_coordinator "$owner" DOCKER_PILOT_LOCAL_INITIAL DOCKER_PILOT_NATIVE_READY)
-reviewer_native=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_REVIEWER_NATIVE_READY)
+pilot_native=$(start_coordinator "$owner" DOCKER_PILOT_LOCAL_INITIAL DOCKER_PILOT_NATIVE_READY pilot)
+reviewer_native=$(start_coordinator "$reviewer" DOCKER_REVIEWER_LOCAL_INITIAL DOCKER_REVIEWER_NATIVE_READY reviewer)
 [ "$pilot_native" != "$reviewer_native" ] || fail "Teammates received the same native coordinator"
+if [[ ${workspace_coordinator_start_enabled:-0} == 1 ]]; then
+  workspace_coordinator_start_verify_profiles "$pilot_native" "$reviewer_native" DOCKER_PILOT_LOCAL_INITIAL DOCKER_REVIEWER_LOCAL_INITIAL
+fi
 
 coord_snapshot=$(project "$owner" status)
 coord_revision=$(printf '%s\n' "$coord_snapshot" | jq -er .board_revision)

@@ -22,11 +22,17 @@ use crate::{print_json, print_line, terminal_text};
 
 mod peer_import;
 mod peer_route;
+mod startup;
 mod task_intake;
 mod tool_broker;
 mod tool_calls;
 mod workspace_broker;
 pub(super) use peer_import::{ImportResolution, import};
+pub(super) use startup::{StartupError, StartupPlan, confirm_workspace_start, has_binding, workspace_start_status};
+pub use startup::{
+  WorkspaceCoordinatorLaunchState, WorkspaceCoordinatorProvider, WorkspaceCoordinatorStartPreview,
+  WorkspaceCoordinatorStartRequest, WorkspaceCoordinatorStartSelection, WorkspaceCoordinatorStartStatus,
+};
 pub(super) use task_intake::{TaskIntakeError, TaskSelection};
 pub(super) use tool_broker::{BrokerContext, serve as serve_tools};
 pub use workspace_broker::run_workspace_coordinator_if_requested;
@@ -125,6 +131,10 @@ struct Binding {
   tools: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   observed: Option<ReceiptIdentity>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  workspace_start: Option<StartupPlan>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  workspace_project: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -188,30 +198,7 @@ pub(super) async fn run(
       );
       let _operation = Operation::acquire(&path)?;
       let binding = reserve(&path, &source, &cwd, &message, shared_brief, tools)?;
-      let brief = if tools {
-        format!(
-          "Coordinator tools are available under Swarm. Use project_overview to see the shared plan, worker_targets for the exact approved worker assignments, and peer_inbox for teammate requests. Share only project information the teammate intended to share.\n\n{}",
-          binding.shared_brief
-        )
-      } else {
-        binding.shared_brief.clone()
-      };
-      let (prompt, truncated) = first_prompt(&brief, &message);
-      let managed = Managed::connect(context.tokn_session).await?;
-      let endpoint = tool_broker::ensure(&path, &binding, context).await?;
-      let receipt = match binding.observed {
-        Some(_) => existing_receipt(&managed, &binding).await?,
-        None => {
-          ensure!(
-            !tools || endpoint.is_some(),
-            "This coordinator's tool access has been revoked"
-          );
-          managed
-            .dispatch_private(binding.request_id, &binding.source, &binding.cwd, &prompt, endpoint)
-            .await?
-        }
-      };
-      remember_receipt(&path, &receipt)?;
+      let (receipt, truncated) = start_reserved(&path, &binding, &message, context, &_operation).await?;
       display(&path, &binding, Some(&receipt), Some(truncated), json)
     }
     CoordinatorCommand::Status => {
@@ -462,10 +449,25 @@ pub(super) async fn restore_tools(path: &Path, context: &BrokerContext<'_>) -> R
 }
 
 fn reserve(path: &Path, source: &str, cwd: &Path, message: &str, shared_brief: &str, tools: bool) -> Result<Binding> {
+  reserve_start(path, source, cwd, message, shared_brief, tools, None)
+}
+
+fn reserve_start(
+  path: &Path,
+  source: &str,
+  cwd: &Path,
+  message: &str,
+  shared_brief: &str,
+  tools: bool,
+  workspace_start: Option<StartupPlan>,
+) -> Result<Binding> {
   let first_message_digest = digest(message);
   update_private_json(path, MAX_STATE_BYTES, |previous: Option<Binding>| {
     if let Some(previous) = previous {
       previous.validate()?;
+      if workspace_start.as_ref().is_some_and(|plan| previous.workspace_start.as_ref() != Some(plan)) {
+        return Err("This coordinator already has a different start request".into());
+      }
       if previous.source != source || previous.cwd != cwd || previous.first_message_digest != first_message_digest || previous.tools != tools {
         return Err("This coordinator already has a start request. Retry with the same source, directory, tool access, and first message, or use status/send".into());
       }
@@ -473,16 +475,157 @@ fn reserve(path: &Path, source: &str, cwd: &Path, message: &str, shared_brief: &
     }
     Ok(Binding {
       version: VERSION,
-      request_id: Uuid::new_v4(),
+      request_id: workspace_start.as_ref().map_or_else(Uuid::new_v4, StartupPlan::request_id),
       source: source.into(),
       cwd: cwd.to_owned(),
       first_message_digest,
       shared_brief: shared_brief.into(),
       tools,
       observed: None,
+      workspace_start,
+      workspace_project: None,
     })
   })
   .map_err(anyhow::Error::msg)
+}
+
+async fn start_reserved(
+  path: &Path,
+  binding: &Binding,
+  message: &str,
+  context: &BrokerContext<'_>,
+  _operation: &Operation,
+) -> Result<(Receipt, bool)> {
+  let result = start_native(path, binding, message, context).await;
+  if result
+    .as_ref()
+    .err()
+    .is_some_and(|error| matches!(error.downcast_ref::<StartupError>(), Some(StartupError::Changed)))
+  {
+    abandon_unadmitted_start(path, binding.request_id).context(StartupError::Unconfirmed)?;
+  }
+  result
+}
+
+async fn start_native(
+  path: &Path,
+  binding: &Binding,
+  message: &str,
+  context: &BrokerContext<'_>,
+) -> Result<(Receipt, bool)> {
+  let brief = if binding.tools {
+    format!(
+      "Coordinator tools are available under Swarm. Use project_overview to see the shared plan, worker_targets for the exact approved worker assignments, and peer_inbox for teammate requests. Share only project information the teammate intended to share.\n\n{}",
+      binding.shared_brief
+    )
+  } else {
+    binding.shared_brief.clone()
+  };
+  let (prompt, truncated) = first_prompt(&brief, message);
+  let mut connected = None;
+  if let Some(plan) = &binding.workspace_start {
+    plan.check_scope(context)?;
+    let saved_receipt = if binding.workspace_project.is_none() {
+      // The create request cannot have been sent before the local project pin.
+      None
+    } else if context.workspace.is_none() {
+      // Explicit CLI start also repairs the original daemon and detached broker.
+      let managed = Managed::connect(context.tokn_session).await?;
+      let receipt = startup::read_receipt(&managed, binding).await?;
+      if receipt.is_some() || binding.observed.is_some() {
+        tool_broker::ensure(path, binding, context).await?;
+      }
+      connected = Some(managed);
+      receipt
+    } else {
+      startup::local_receipt(binding).await?
+    };
+    if let Some(receipt) = saved_receipt {
+      remember_receipt(path, &receipt)?;
+      return Ok((receipt, truncated));
+    }
+    ensure!(binding.observed.is_none(), StartupError::Unconfirmed);
+    plan.check_current(context).await?;
+  }
+  let managed = match connected {
+    Some(managed) => managed,
+    None => Managed::connect(context.tokn_session).await?,
+  };
+  let endpoint = tool_broker::ensure(path, binding, context).await?;
+  let receipt = if binding.observed.is_some() {
+    existing_receipt(&managed, binding).await?
+  } else {
+    ensure!(
+      !binding.tools || endpoint.is_some(),
+      "This coordinator's tool access has been revoked"
+    );
+    managed
+      .dispatch_private(
+        binding.request_id,
+        &binding.source,
+        &binding.cwd,
+        &prompt,
+        endpoint,
+        async |project_id| {
+          if let Some(plan) = &binding.workspace_start {
+            plan.check_current(context).await?;
+            pin_start_project(path, binding.request_id, project_id)?;
+          }
+          Ok(())
+        },
+      )
+      .await?
+  };
+  remember_receipt(path, &receipt)?;
+  Ok((receipt, truncated))
+}
+
+fn abandon_unadmitted_start(path: &Path, request_id: Uuid) -> Result<()> {
+  let Some(binding) = read_binding(path)? else {
+    return Ok(());
+  };
+  if binding.request_id == request_id
+    && binding.workspace_start.is_some()
+    && binding.workspace_project.is_none()
+    && binding.observed.is_none()
+  {
+    tool_broker::retire(path, &binding)?;
+    remove_start_file(path)?;
+  }
+  Ok(())
+}
+
+fn remove_start_file(path: &Path) -> Result<()> {
+  std::fs::remove_file(path)?;
+  #[cfg(unix)]
+  File::open(
+    path
+      .parent()
+      .context("The private start file has no parent directory")?,
+  )?
+  .sync_all()?;
+  Ok(())
+}
+
+fn pin_start_project(path: &Path, request_id: Uuid, project_id: &str) -> Result<()> {
+  update_private_json(path, MAX_STATE_BYTES, |previous: Option<Binding>| {
+    let mut binding = previous.ok_or("The private coordinator record disappeared")?;
+    binding.validate()?;
+    if binding.request_id != request_id
+      || binding.workspace_start.is_none()
+      || project_id.is_empty()
+      || binding
+        .workspace_project
+        .as_deref()
+        .is_some_and(|expected| expected != project_id)
+    {
+      return Err("The registered project does not match the original coordinator start".into());
+    }
+    binding.workspace_project = Some(project_id.into());
+    Ok(binding)
+  })
+  .map_err(anyhow::Error::msg)?;
+  Ok(())
 }
 
 impl Binding {
@@ -492,7 +635,19 @@ impl Binding {
   }
 
   fn validate(&self) -> Result<(), String> {
-    if self.version != VERSION || self.request_id.is_nil() || !self.cwd.is_absolute() {
+    if self.version != VERSION
+      || self.request_id.is_nil()
+      || !self.cwd.is_absolute()
+      || self
+        .workspace_start
+        .as_ref()
+        .is_some_and(|plan| !plan.matches_binding(self))
+      || self
+        .workspace_project
+        .as_ref()
+        .is_some_and(|project| project.is_empty() || self.workspace_start.is_none())
+      || (self.workspace_start.is_some() && self.observed.is_some() && self.workspace_project.is_none())
+    {
       return Err("Invalid private coordinator record".into());
     }
     Ok(())
@@ -505,6 +660,7 @@ impl Binding {
     };
     if self.request_id != receipt.request_id
       || self.source != receipt.provider
+      || (self.workspace_start.is_some() && self.workspace_project.as_deref() != Some(receipt.project_id.as_str()))
       || self.observed.as_ref().is_some_and(|expected| {
         expected.project_id != observed.project_id
           || (expected.session_key_digest.is_some() && expected.session_key_digest != observed.session_key_digest)

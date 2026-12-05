@@ -7,6 +7,7 @@ import {
   type SwarmWorkspaceReviewEvidence, type SwarmWorkspaceSnapshot, type SwarmWorkspaceTask,
 } from "../lib/types";
 import { PanelIcon } from "./Icons";
+import { SwarmCoordinatorSetup } from "./SwarmCoordinatorSetup";
 import { SwarmReviewFeedbackProvider } from "./SwarmReviewFeedback";
 import { SwarmReviewPanel } from "./SwarmReviewPanel";
 import { SwarmCoordinatorProvider, SwarmTaskCoordinator } from "./SwarmTaskCoordinator";
@@ -462,7 +463,8 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
       if (inspection_epoch.current === view.inspection_epoch) leave(problem);
     },
   } : undefined;
-  return <SwarmReviewFeedbackProvider><SwarmDispatchProvider><SwarmCoordinatorProvider>
+  return <SwarmReviewFeedbackProvider><SwarmDispatchProvider><SwarmCoordinatorProvider
+    connection_id={inspection?.connection_id} on_connection_lost={inspection?.on_connection_lost}>
     <main className="conversation swarm-workspace" aria-labelledby={heading_id}>
     <header className="swarm-workspace__bar" data-tauri-drag-region>
       {on_sidebar_open && <button type="button" aria-label="Open sessions" className="mobile-sidebar-button icon-button" onClick={on_sidebar_open}><PanelIcon /></button>}
@@ -475,6 +477,9 @@ export function SwarmWorkspace({ on_sidebar_open }: { on_sidebar_open?: () => vo
     <div className="swarm-workspace__scroll">
       {view.kind === "connected" ? <div className="swarm-workspace__content">
         {view.stale && <p className="swarm-workspace__notice" role="status">Reconnecting · Showing the last project update</p>}
+        <SwarmCoordinatorSetup key={`${view.snapshot.project_id}:${view.snapshot.member_id}`}
+          connection_id={inspection?.connection_id} board_revision={view.snapshot.board_revision}
+          member_name={member?.name ?? "You"} on_connection_lost={inspection?.on_connection_lost} />
         {view.snapshot.brief && <section className="swarm-workspace__brief" aria-label="Project brief">
           <h2>Project brief</h2><p className="swarm-workspace__text">{view.snapshot.brief}</p>
         </section>}

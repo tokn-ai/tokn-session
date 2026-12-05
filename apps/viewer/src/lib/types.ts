@@ -142,6 +142,46 @@ export interface SwarmPrivateCoordinator {
   tools_enabled: boolean;
 }
 
+export const SWARM_COORDINATOR_PROVIDERS = ["grok", "opencode"] as const;
+export type SwarmCoordinatorProviderName = typeof SWARM_COORDINATOR_PROVIDERS[number];
+
+export interface SwarmCoordinatorStartSelection {
+  provider: SwarmCoordinatorProviderName;
+  checkout_path: string;
+  base: string;
+  remote?: string;
+  tools_enabled: boolean;
+  board_revision: number;
+}
+
+export interface SwarmCoordinatorStartPreview {
+  request_id: string;
+  provider: SwarmCoordinatorProviderName;
+  tools_enabled: boolean;
+  board_revision: number;
+  repository: string | null;
+  checkout_path: string;
+  branch: string | null;
+  head: string;
+  base_ref: string;
+  base_head: string;
+  dirty: boolean;
+}
+
+export interface SwarmCoordinatorStartIntent {
+  request_id: string;
+  first_message: string;
+}
+
+export interface SwarmCoordinatorStartStatus {
+  request_id: string;
+  preview: SwarmCoordinatorStartPreview;
+  status: "previewed" | "reserved" | "pending" | "ready" | "unavailable";
+}
+
+export type SwarmCoordinatorStartError = SwarmCoordinatorError | "coordinator_start_conflict" | "coordinator_start_changed"
+  | "coordinator_start_target_unavailable";
+
 export interface SwarmCoordinatorTaskIntent {
   coordinator_id: string;
   task: string;

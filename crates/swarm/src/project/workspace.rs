@@ -23,7 +23,11 @@ mod review;
 #[cfg(test)]
 mod tests;
 
-pub use super::coordinator::{WorkspaceCoordinator, WorkspaceCoordinatorStatus};
+pub use super::coordinator::{
+  WorkspaceCoordinator, WorkspaceCoordinatorLaunchState, WorkspaceCoordinatorProvider,
+  WorkspaceCoordinatorStartPreview, WorkspaceCoordinatorStartRequest, WorkspaceCoordinatorStartSelection,
+  WorkspaceCoordinatorStartStatus, WorkspaceCoordinatorStatus,
+};
 pub use super::review_job::{
   FeedbackReceipt as WorkspaceFeedbackReceipt, FeedbackReceiptDelivery as WorkspaceFeedbackDelivery,
 };
@@ -43,6 +47,7 @@ pub struct WorkspaceConnection {
   credential: Credential,
   observer: WorkspaceObserver,
   coordinator_profile: coordinator::CoordinatorProfile,
+  coordinator_start_preview: Mutex<Option<super::coordinator::StartupPlan>>,
   dispatch_preview: Mutex<Option<dispatch::PendingDispatch>>,
 }
 
@@ -70,6 +75,7 @@ impl WorkspaceConnection {
         &profile.certificate_der,
       ),
       coordinator_profile: coordinator::CoordinatorProfile::new(profile_path, port, &profile),
+      coordinator_start_preview: Mutex::new(None),
       credential: profile.credential,
       dispatch_preview: Mutex::new(None),
     };
@@ -190,6 +196,9 @@ pub enum WorkspaceError {
   InvalidCoordinatorOutcome,
   CoordinatorRequestUnavailable,
   CoordinatorUnconfirmed,
+  CoordinatorStartConflict,
+  CoordinatorStartChanged,
+  CoordinatorStartTargetUnavailable,
 }
 
 impl WorkspaceError {
@@ -242,8 +251,11 @@ impl fmt::Display for WorkspaceError {
         "This intake request is unavailable for the original task and coordinator."
       }
       Self::CoordinatorUnconfirmed => {
-        "Delivery is unconfirmed. Check the original request before sending another outcome."
+        "The coordinator request is unconfirmed. Check the original request before trying again."
       }
+      Self::CoordinatorStartConflict => "A different private coordinator start is already reserved for this profile.",
+      Self::CoordinatorStartChanged => "The local checkout or project board changed since preview.",
+      Self::CoordinatorStartTargetUnavailable => "Could not inspect the selected local Git worktree, base, or remote.",
     })
   }
 }

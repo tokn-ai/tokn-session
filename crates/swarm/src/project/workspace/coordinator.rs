@@ -6,11 +6,14 @@ use uuid::Uuid;
 use crate::managed::{ActionStatus, ControlResult};
 use crate::project::cli::Profile;
 use crate::project::coordinator::{
-  self, BrokerContext, TaskIntakeError, TaskSelection, WorkspaceBroker, WorkspaceCoordinator,
+  self, BrokerContext, StartupError, StartupPlan, TaskIntakeError, TaskSelection, WorkspaceBroker, WorkspaceCoordinator,
 };
 use crate::project::follow_up::FollowUps;
 
-use super::{WorkspaceConnection, WorkspaceError, workspace_state_root};
+use super::{
+  WorkspaceConnection, WorkspaceCoordinatorStartPreview, WorkspaceCoordinatorStartRequest,
+  WorkspaceCoordinatorStartSelection, WorkspaceCoordinatorStartStatus, WorkspaceError, workspace_state_root,
+};
 
 pub(super) struct CoordinatorProfile {
   path: PathBuf,
@@ -56,6 +59,99 @@ pub enum WorkspaceCoordinatorDelivery {
 }
 
 impl WorkspaceConnection {
+  /// Preview the exact local Git worktree for this profile's first private coordinator.
+  pub async fn preview_coordinator_start(
+    &self,
+    selection: WorkspaceCoordinatorStartSelection,
+    state_dir: Option<&Path>,
+  ) -> Result<WorkspaceCoordinatorStartPreview, WorkspaceError> {
+    let (state_root, path) = self.coordinator_scope(state_dir).await?;
+    if self.snapshot().await?.board_revision != selection.board_revision {
+      return Err(WorkspaceError::CoordinatorStartChanged);
+    }
+    let profile_path = self.coordinator_profile.path.clone();
+    let pin = self.coordinator_profile.pin;
+    let (plan, preview) = tokio::task::spawn_blocking(move || {
+      if coordinator::has_binding(&path).map_err(startup_error)? {
+        return Err(WorkspaceError::CoordinatorStartConflict);
+      }
+      let plan = StartupPlan::new(selection, profile_path, pin, state_root).map_err(startup_error)?;
+      let preview = plan.preview().map_err(startup_error)?;
+      Ok((plan, preview))
+    })
+    .await
+    .map_err(|_| WorkspaceError::CoordinatorStartTargetUnavailable)??;
+    *self
+      .coordinator_start_preview
+      .lock()
+      .map_err(|_| WorkspaceError::ProtocolError)? = Some(plan);
+    Ok(preview)
+  }
+
+  /// Start the approved coordinator or recover the same confirmed native admission.
+  pub async fn confirm_coordinator_start(
+    &self,
+    request: WorkspaceCoordinatorStartRequest,
+    state_dir: Option<&Path>,
+    daemon_executable: &Path,
+    broker_executable: &Path,
+  ) -> Result<WorkspaceCoordinatorStartStatus, WorkspaceError> {
+    if request.request_id.is_nil() {
+      return Err(WorkspaceError::CoordinatorRequestUnavailable);
+    }
+    coordinator::validate_message(&request.first_message).map_err(|_| WorkspaceError::InvalidCoordinatorOutcome)?;
+    let (state_root, path) = self.coordinator_scope(state_dir).await?;
+    let context = self.coordinator_broker(&state_root, daemon_executable, broker_executable)?;
+    let preview = {
+      let mut preview = self
+        .coordinator_start_preview
+        .lock()
+        .map_err(|_| WorkspaceError::ProtocolError)?;
+      // A confirmed preview is single-use. Subsequent attempts use only the saved reservation.
+      if preview
+        .as_ref()
+        .is_some_and(|plan| plan.request_id() == request.request_id)
+      {
+        preview.take()
+      } else {
+        None
+      }
+    };
+    coordinator::confirm_workspace_start(&path, &request, preview, &context)
+      .await
+      .map_err(startup_error)
+  }
+
+  /// Inspect a particular startup on its original local profile without starting a daemon or agent.
+  pub async fn coordinator_start_status(
+    &self,
+    request_id: Uuid,
+    state_dir: Option<&Path>,
+  ) -> Result<Option<WorkspaceCoordinatorStartStatus>, WorkspaceError> {
+    if request_id.is_nil() {
+      return Err(WorkspaceError::CoordinatorRequestUnavailable);
+    }
+    let (state_root, path) = self.coordinator_scope(state_dir).await?;
+    coordinator::workspace_start_status(
+      &path,
+      request_id,
+      self.coordinator_preview()?,
+      &state_root,
+      &self.coordinator_profile.path,
+      self.coordinator_profile.pin,
+    )
+    .await
+    .map_err(startup_error)
+  }
+
+  fn coordinator_preview(&self) -> Result<Option<StartupPlan>, WorkspaceError> {
+    self
+      .coordinator_start_preview
+      .lock()
+      .map(|preview| preview.clone())
+      .map_err(|_| WorkspaceError::ProtocolError)
+  }
+
   /// Identify the bound coordinator for this teammate and local Swarm state directory.
   pub async fn private_coordinator(
     &self,
@@ -82,30 +178,10 @@ impl WorkspaceConnection {
     if request.request_id.is_nil() {
       return Err(WorkspaceError::CoordinatorRequestUnavailable);
     }
-    if !daemon_executable.is_absolute() || !broker_executable.is_absolute() {
-      return Err(WorkspaceError::CoordinatorUnavailable);
-    }
     coordinator::validate_message(&request.outcome).map_err(|_| WorkspaceError::InvalidCoordinatorOutcome)?;
     let selection = TaskSelection::new(&request.task, request.board_revision).map_err(intake_error)?;
     let (state_root, path) = self.coordinator_scope(state_dir).await?;
-    let profile = &self.coordinator_profile;
-    let context = BrokerContext {
-      client: &self.client,
-      credential: &self.credential,
-      profile: profile
-        .path
-        .parent()
-        .and_then(Path::parent)
-        .ok_or(WorkspaceError::InvalidProfile)?,
-      state_root: &state_root,
-      tokn_session: daemon_executable,
-      project_port: profile.port,
-      workspace: Some(WorkspaceBroker {
-        executable: broker_executable,
-        profile: &profile.path,
-        pin: profile.pin,
-      }),
-    };
+    let context = self.coordinator_broker(&state_root, daemon_executable, broker_executable)?;
     let result = coordinator::send_task(
       &path,
       request.coordinator_id,
@@ -156,6 +232,35 @@ impl WorkspaceConnection {
     .await
     .map_err(|_| WorkspaceError::InvalidStateDir)?
   }
+
+  fn coordinator_broker<'a>(
+    &'a self,
+    state_root: &'a Path,
+    daemon_executable: &'a Path,
+    broker_executable: &'a Path,
+  ) -> Result<BrokerContext<'a>, WorkspaceError> {
+    if !daemon_executable.is_absolute() || !broker_executable.is_absolute() {
+      return Err(WorkspaceError::CoordinatorUnavailable);
+    }
+    let profile = &self.coordinator_profile;
+    Ok(BrokerContext {
+      client: &self.client,
+      credential: &self.credential,
+      profile: profile
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(WorkspaceError::InvalidProfile)?,
+      state_root,
+      tokn_session: daemon_executable,
+      project_port: profile.port,
+      workspace: Some(WorkspaceBroker {
+        executable: broker_executable,
+        profile: &profile.path,
+        pin: profile.pin,
+      }),
+    })
+  }
 }
 
 fn task_receipt(coordinator_id: Uuid, result: ControlResult) -> WorkspaceCoordinatorTaskReceipt {
@@ -183,5 +288,21 @@ fn intake_error(error: anyhow::Error) -> WorkspaceError {
     }
     Some(TaskIntakeError::Unconfirmed) => WorkspaceError::CoordinatorUnconfirmed,
     None => WorkspaceError::from_read(error),
+  }
+}
+
+fn startup_error(error: anyhow::Error) -> WorkspaceError {
+  match error.downcast_ref::<StartupError>() {
+    Some(StartupError::Conflict) => WorkspaceError::CoordinatorStartConflict,
+    Some(StartupError::Changed) => WorkspaceError::CoordinatorStartChanged,
+    Some(StartupError::TargetUnavailable) => WorkspaceError::CoordinatorStartTargetUnavailable,
+    Some(StartupError::ProfileChanged) => WorkspaceError::InvalidProfile,
+    Some(StartupError::AccessRevoked) => WorkspaceError::AccessRevoked,
+    Some(StartupError::RequestUnavailable) => WorkspaceError::CoordinatorRequestUnavailable,
+    Some(StartupError::Unconfirmed) => WorkspaceError::CoordinatorUnconfirmed,
+    None => match WorkspaceError::from_read(error) {
+      WorkspaceError::ProtocolError => WorkspaceError::CoordinatorUnconfirmed,
+      other => other,
+    },
   }
 }

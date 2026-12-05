@@ -3,7 +3,7 @@ use std::path::Path;
 use super::*;
 use crate::project::prepare;
 
-fn git(worktree: &Path, arguments: &[&str]) {
+pub(super) fn git(worktree: &Path, arguments: &[&str]) {
   let output = std::process::Command::new("git")
     .current_dir(worktree)
     .args([
@@ -20,7 +20,7 @@ fn git(worktree: &Path, arguments: &[&str]) {
   assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-fn checkout(project: &Project) -> PathBuf {
+pub(super) fn checkout(project: &Project) -> PathBuf {
   let checkout = project.directory.path().join("checkout");
   std::fs::create_dir(&checkout).unwrap();
   git(&checkout, &["init", "--initial-branch=dev"]);

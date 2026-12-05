@@ -21,9 +21,14 @@ opencode_coordinator_ready() {
 }
 
 opencode_start_coordinator() {
-  local client=$1 name=$2 cwd=$3 record=$4
-  printf '%s\n' "OPENCODE_SWARM_$name"_PRIVATE_INITIAL |
-    project "$client" coordinator start --source opencode --tools --cwd "$cwd" >"$record.start"
+  local client=$1 name=$2 cwd=$3 record=$4 teammate=${5:-}
+  local initial="OPENCODE_SWARM_${name}_PRIVATE_INITIAL"$'\n'
+  if [[ ${workspace_coordinator_start_enabled:-0} == 1 && -n $teammate ]]; then
+    workspace_coordinator_start "$client" "$cwd" "$initial" "$teammate"
+    project "$client" coordinator status >"$record.start"
+  else
+    printf '%s' "$initial" | project "$client" coordinator start --source opencode --tools --cwd "$cwd" >"$record.start"
+  fi
   wait_for 'the same private OpenCode coordinator' 160 0.25 opencode_coordinator_ready "$client" "$record"
   local session
   session=$(jq -er .native_session_id "$record")
@@ -191,11 +196,15 @@ run_opencode_coordination() {
   reviewer_id=$(jq -er '.members[] | select(.name == "observer") | .id' "$evidence_dir/opencode-coordinator-before.json")
   revision=$(jq -er .board_revision "$evidence_dir/opencode-coordinator-before.json")
 
-  opencode_start_coordinator "$owner" PILOT "$coordination_cwd" "$pilot"
-  opencode_start_coordinator "$reviewer" REVIEWER "$coordination_cwd" "$reviewer_record"
+  opencode_start_coordinator "$owner" PILOT "$coordination_cwd" "$pilot" pilot
+  opencode_start_coordinator "$reviewer" REVIEWER "$coordination_cwd" "$reviewer_record" reviewer
   pilot_native=$(jq -er .native_session_id "$pilot")
   reviewer_native=$(jq -er .native_session_id "$reviewer_record")
   test "$pilot_native" != "$reviewer_native"
+  if [[ ${workspace_coordinator_start_enabled:-0} == 1 ]]; then
+    workspace_coordinator_start_verify_profiles "$pilot_native" "$reviewer_native" \
+      OPENCODE_SWARM_PILOT_PRIVATE_INITIAL OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL
+  fi
   opencode_coordinator_turn "$owner" "$pilot_native" plan_deny add_task deny "OPENCODE_SWARM_PLAN deny $revision"
   opencode_coordinator_lacks_task "$team_task"
   opencode_coordinator_turn "$owner" "$pilot_native" plan_allow add_task allow_once "OPENCODE_SWARM_PLAN allow $revision"

@@ -70,8 +70,15 @@ continue while the host is offline. The Grok and OpenCode fixture opt-in is
 and a private outcome to the connected teammate's existing coordinator. It
 shows the provider, readiness, and board revision before sending. Reconnecting
 can check the original request while the workspace is open, even after task
-movement. The package can restore the coordinator's local tool broker. Starting
-the coordinator and opening its private transcript still use the CLI.
+movement. The project-level setup can start a private Grok or OpenCode
+coordinator before any tasks exist. Preview shows the exact local worktree,
+repository, branch, checkout and base commits, and selected tool access. The
+confirmed start keeps its original request ID through reconnects. A saved
+start can check its status after reopening and ask for the original first
+message if it still needs admission. The package can restore the coordinator's
+local tool broker. Opening the private transcript still uses the CLI.
+`SWARM_FIXTURE_WORKSPACE_COORDINATOR_START=1` runs real Grok and OpenCode
+coordinator setup with two profiles and a dropped startup reply.
 `SWARM_FIXTURE_WORKSPACE_TASK_INTAKE=1` exercises the Viewer connection's native
 intake and recovery using separate profiles and real Grok and OpenCode processes.
 Full managed snapshots, including

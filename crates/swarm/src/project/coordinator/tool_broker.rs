@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::time::{Instant, sleep};
-use tokn_session_storage::{read_private_json, try_acquire_private_lock, update_private_json};
+use tokn_session_storage::{acquire_private_lock, read_private_json, try_acquire_private_lock, update_private_json};
 use uuid::Uuid;
 
-use super::{Binding, WorkspaceBroker, load, tool_calls};
+use super::{Binding, WorkspaceBroker, load, remove_start_file, tool_calls};
 use crate::managed::Managed;
 use crate::project::local_job::LocalJobs;
 use crate::project::publisher::WorkspaceObserver;
@@ -121,6 +121,23 @@ fn config(path: &Path, request_id: Uuid) -> Result<Option<EndpointRecord>> {
 
 pub(super) fn revoked(path: &Path, binding: &Binding) -> Result<bool> {
   Ok(config(path, binding.request_id)?.is_some_and(|record| record.revoked))
+}
+
+/// Remove the matching unadmitted broker configuration under its private JSON write lock.
+pub(super) fn retire(path: &Path, binding: &Binding) -> Result<()> {
+  if config(path, binding.request_id)?.is_none() {
+    return Ok(());
+  }
+  let file = config_path(path);
+  let lock = acquire_private_lock(&file.with_extension("json.lock")).map_err(anyhow::Error::msg)?;
+  let result = match config(path, binding.request_id) {
+    // A detached broker immediately loses authority when its record disappears.
+    Ok(Some(_)) => remove_start_file(&file),
+    Ok(None) => Ok(()),
+    Err(error) => Err(error),
+  };
+  let _ = lock.unlock();
+  result
 }
 
 pub(super) fn revoke(path: &Path, binding: &Binding) -> Result<()> {
