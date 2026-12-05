@@ -26,12 +26,18 @@ fixture_reply_audit() {
 fixture_reply_process() {
   local client=$1 pidfile=$2 operation=$3 expected=$4
   shift 4
+  fixture_reply_process_for "$client" "$pidfile" "$operation" "$expected" /fixture/out/tokn-swarm "$@"
+}
+
+fixture_reply_process_for() {
+  local client=$1 pidfile=$2 operation=$3 expected=$4 executable=$5
+  shift 5
   docker exec "$client" sh -eu -c '
-    pidfile=$1 operation=$2 expected=$3
-    shift 3
+    pidfile=$1 operation=$2 expected=$3 executable=$4
+    shift 4
     read -r pid <"$pidfile"
     case "$pid" in ""|*[!0-9]*|0|1) exit 1 ;; esac
-    test "$(readlink "/proc/$pid/exe")" = /fixture/out/tokn-swarm
+    test "$(readlink "/proc/$pid/exe")" = "$executable"
     test "$(tr "\000" "\n" <"/proc/$pid/cmdline" | tail -n "$#")" = "$(printf "%s\n" "$@")"
     start_ticks=$(sed "s/^.*) //" "/proc/$pid/stat" | cut -d " " -f 20)
     case "$start_ticks" in ""|*[!0-9]*) exit 1 ;; esac
@@ -39,5 +45,5 @@ fixture_reply_process() {
     test -z "$expected" || test "$identity" = "$expected"
     if [ "$operation" = kill ]; then kill -KILL "$pid"; fi
     printf "%s\n" "$identity"
-  ' sh "$pidfile" "$operation" "$expected" "$@"
+  ' sh "$pidfile" "$operation" "$expected" "$executable" "$@"
 }

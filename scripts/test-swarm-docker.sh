@@ -64,6 +64,9 @@ Grok scenario and verify they remain private after PR updates and revocation.
 Set SWARM_FIXTURE_WORKSPACE_REVIEW=1 with Grok SSH --artifacts to exercise the
 desktop workspace feedback API. Include the Linux swarm-workspace-review
 example executable in DIRECTORY.
+Set SWARM_FIXTURE_WORKSPACE_DISPATCH=1 with Grok SSH --artifacts to exercise
+desktop dispatch, exact recovery and independent progress observation. Include
+the Linux swarm-workspace-dispatch example executable in DIRECTORY.
 
 The Docker host needs jq and a cached rust:1.99.0-trixie image. Use
 --transport ssh with Grok to run on distinct networks connected by pinned SSH
@@ -220,6 +223,12 @@ case $workspace_review in
     ;;
   *) fail 'Choose 0 or 1 for SWARM_FIXTURE_WORKSPACE_REVIEW.' ;;
 esac
+workspace_dispatch=${SWARM_FIXTURE_WORKSPACE_DISPATCH:-0}
+case $workspace_dispatch in
+  0) ;;
+  1) [[ $provider == grok && $transport_mode == ssh ]] || fail 'Workspace dispatch requires the Grok SSH scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_WORKSPACE_DISPATCH.' ;;
+esac
 
 case "${1:-}" in
   --help|-h) usage; exit 0 ;;
@@ -230,6 +239,7 @@ case "${1:-}" in
   --build)
     [[ $# == 1 ]] || fail '--build takes no arguments.'
     [[ $workspace_review == 0 ]] || fail 'Workspace review requires --artifacts with the prebuilt example executable.'
+    [[ $workspace_dispatch == 0 ]] || fail 'Workspace dispatch requires --artifacts with the prebuilt example executable.'
     : "${SWARM_BUN_BIN:?Set SWARM_BUN_BIN to a Linux Bun executable.}"
     ;;
   *) usage >&2; exit 2 ;;
@@ -373,6 +383,9 @@ if [[ $1 == --artifacts ]]; then
   if [[ $workspace_review == 1 ]]; then
     install_binary "$artifact_dir/swarm-workspace-review" swarm-workspace-review
   fi
+  if [[ $workspace_dispatch == 1 ]]; then
+    install_binary "$artifact_dir/swarm-workspace-dispatch" swarm-workspace-dispatch
+  fi
 else
   install_binary "$SWARM_BUN_BIN" bun
 fi
@@ -417,7 +430,7 @@ case $provider in
 esac
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
   ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
-  $dispatch_recovery == 1 || $opencode_peer_route == 1 ]]; then
+  $dispatch_recovery == 1 || $opencode_peer_route == 1 || $workspace_dispatch == 1 ]]; then
   install_fixtures 644 daemon-reply-relay.ts
 fi
 if [[ $dispatch_recovery == 1 || $workspace_review == 1 ]]; then install_fixtures 644 project-dispatch-relay.ts; fi
@@ -477,6 +490,10 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
       printf 'workspace_review=%s\n' "$workspace_review"
       if [[ $workspace_review == 1 ]]; then
         docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-review'
+      fi
+      printf 'workspace_dispatch=%s\n' "$workspace_dispatch"
+      if [[ $workspace_dispatch == 1 ]]; then
+        docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-dispatch'
       fi
       printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
       printf 'observer_outage=%s\n' "$observer_outage"
@@ -632,7 +649,7 @@ model_counts() {
 
 if [[ ${SWARM_FIXTURE_ANSWER_RECEIPTS:-0} == 1 || ${SWARM_FIXTURE_TASK_INTAKE:-0} == 1 ||
   ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 || $manual_feedback_recovery == 1 || $stop_receipts == 1 ||
-  $dispatch_recovery == 1 || $opencode_peer_route == 1 ]]; then
+  $dispatch_recovery == 1 || $opencode_peer_route == 1 || $workspace_dispatch == 1 ]]; then
   source "$scenario_dir/daemon-reply-relay.sh"
 fi
 if [[ ${SWARM_FIXTURE_OPENCODE_SEND_RECOVERY:-0} == 1 ]]; then
@@ -664,6 +681,10 @@ if [[ $provider == grok ]]; then
   if [[ $dispatch_recovery == 1 ]]; then
     source "$scenario_dir/dispatch-recovery.sh"
     run_dispatch_recovery
+  fi
+  if [[ $workspace_dispatch == 1 ]]; then
+    source "$scenario_dir/workspace-dispatch.sh"
+    run_workspace_dispatch
   fi
   if [[ $stop_receipts == 1 ]]; then
     source "$scenario_dir/stop-receipts.sh"
