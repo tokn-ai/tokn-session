@@ -468,8 +468,16 @@ async fn canceled_catalog_caller_still_cleans_up_and_shutdown_waits() {
 #[tokio::test]
 async fn creation_revalidates_catalog_and_passes_only_selected_model_identity() {
   let (runtime, shared) = fixture();
+  let cwd = std::env::temp_dir();
+  let existing_id = "existing-created-session";
   let created = runtime
-    .create_native(Provider::Codex, std::env::temp_dir(), None, None, Some(test_model()))
+    .create_native(
+      Provider::Codex,
+      cwd.clone(),
+      None,
+      Some(existing_id.into()),
+      Some(test_model()),
+    )
     .await
     .unwrap();
   let adapter = shared.adapter.lock().unwrap().clone().unwrap();
@@ -479,25 +487,127 @@ async fn creation_revalidates_catalog_and_passes_only_selected_model_identity() 
     Some(creation_model_identity(&test_model()))
   );
   assert!(!created.capabilities.atomic_model_on_send);
+  let existing = runtime
+    .adopt_created(&created, "existing-history".into())
+    .await
+    .unwrap();
+  let ownership = runtime.0.session_ownership.as_ref().unwrap();
   let mut removed = test_model();
   removed.model_id = "no-longer-listed".into();
-  assert_eq!(
-    runtime
-      .create_native(Provider::Codex, std::env::temp_dir(), None, None, Some(removed))
-      .await
-      .unwrap_err()
-      .kind,
-    ErrorKind::InvalidRequest
+  let unavailable_model_id = "missing-model-session";
+  for native_id in [unavailable_model_id, existing_id] {
+    assert_eq!(
+      runtime
+        .create_native(
+          Provider::Codex,
+          cwd.clone(),
+          None,
+          Some(native_id.into()),
+          Some(removed.clone())
+        )
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::InvalidRequest
+    );
+  }
+  assert!(
+    ownership.acquire(Provider::Codex, unavailable_model_id).is_ok(),
+    "a fresh planned ID must be available after model validation rejects creation"
   );
-  adapter.fail_models.store(true, Ordering::SeqCst);
   assert!(
     runtime
-      .create_native(Provider::Codex, std::env::temp_dir(), None, None, Some(test_model()))
+      .native_bindings(Provider::Codex, unavailable_model_id)
+      .unwrap()
+      .is_empty()
+  );
+  assert!(
+    ownership.acquire(Provider::Codex, existing_id).is_err(),
+    "a failed create must preserve the existing owner's lease on the same runtime instance"
+  );
+  assert_eq!(runtime.binding("existing-history").unwrap().target, existing.target);
+
+  adapter.fail_models.store(true, Ordering::SeqCst);
+  let unavailable_query_id = "failed-model-query-session";
+  assert!(
+    runtime
+      .create_native(
+        Provider::Codex,
+        cwd,
+        None,
+        Some(unavailable_query_id.into()),
+        Some(test_model())
+      )
       .await
       .is_err()
   );
+  assert!(
+    ownership.acquire(Provider::Codex, unavailable_query_id).is_ok(),
+    "a failed model read must leave a fresh planned ID available"
+  );
   assert_eq!(adapter.creates.load(Ordering::SeqCst), 1);
   assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn planned_creation_disconnect_before_dispatch_leaves_native_identity_available() {
+  let (runtime, shared) = fixture();
+  let info = runtime.start(start_request(&runtime.0.host.profile)).await.unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let planned_id = "disconnected-before-create";
+  let (release, wait) = oneshot::channel();
+  *adapter.model_wait.lock().unwrap() = Some(wait);
+  let creating = tokio::spawn({
+    let runtime = runtime.clone();
+    async move {
+      runtime
+        .create_native(
+          Provider::Codex,
+          std::env::temp_dir(),
+          None,
+          Some(planned_id.into()),
+          Some(test_model()),
+        )
+        .await
+    }
+  });
+  wait_until(|| adapter.model_queries.load(Ordering::SeqCst) == 1).await;
+  adapter
+    .events
+    .send(RuntimeEvent {
+      runtime_id: info.runtime_id,
+      instance_id: info.instance_id,
+      session_id: None,
+      sequence: 1,
+      kind: RuntimeEventKind::Disconnected {
+        reason: "scripted loss during model validation".into(),
+      },
+    })
+    .unwrap();
+  wait_until(|| runtime.inventory().runtimes[0].status == "disconnected").await;
+  release.send(()).unwrap();
+  assert_eq!(
+    tokio::time::timeout(Duration::from_secs(3), creating)
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap_err()
+      .kind,
+    ErrorKind::Unavailable
+  );
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 0);
+  assert!(
+    runtime
+      .0
+      .session_ownership
+      .as_ref()
+      .unwrap()
+      .acquire(Provider::Codex, planned_id)
+      .is_ok(),
+    "the planned ID must be available before the disconnected runtime is cleaned up"
+  );
+  assert!(runtime.native_bindings(Provider::Codex, planned_id).unwrap().is_empty());
   runtime.shutdown().await;
 }
 
@@ -539,6 +649,16 @@ async fn verified_planned_creation_recovers_its_owner_without_repeating_native_w
     ErrorKind::Uncertain
   );
   assert!(runtime.binding("verified-created").is_none());
+  assert!(
+    runtime
+      .0
+      .session_ownership
+      .as_ref()
+      .unwrap()
+      .acquire(Provider::Codex, "planned-created")
+      .is_err(),
+    "a create whose acknowledgement was lost must retain its filesystem lease"
+  );
   let recovered = runtime
     .adopt_verified_creation(
       Provider::Codex,
@@ -1478,6 +1598,7 @@ impl FakeHost {
       creates: AtomicUsize::new(0),
       created_models: Mutex::new(Vec::new()),
       model_queries: AtomicUsize::new(0),
+      model_wait: Mutex::new(None),
       mcp_queries: AtomicUsize::new(0),
       mcp_wait: Mutex::new(None),
       codex_mcp_error: Mutex::new(None),
@@ -1607,6 +1728,7 @@ struct FakeAdapter {
   creates: AtomicUsize,
   created_models: Mutex<Vec<Option<ModelIdentity>>>,
   model_queries: AtomicUsize,
+  model_wait: Mutex<Option<oneshot::Receiver<()>>>,
   mcp_queries: AtomicUsize,
   mcp_wait: Mutex<Option<oneshot::Receiver<()>>>,
   codex_mcp_error: Mutex<Option<InteractionError>>,
@@ -1696,6 +1818,10 @@ impl InteractionAdapter for FakeAdapter {
             "draft catalogs must never bind a native session"
           );
           self.model_queries.fetch_add(1, Ordering::SeqCst);
+          let wait = self.model_wait.lock().unwrap().take();
+          if let Some(wait) = wait {
+            wait.await.unwrap();
+          }
           if self.fail_models.load(Ordering::SeqCst) {
             return Err(InteractionError::unavailable("Catalog unavailable"));
           }
