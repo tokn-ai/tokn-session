@@ -22,6 +22,8 @@ refreshes and host recovery: smaller replacements backfill to the oldest loaded
 prompt before reaching the timeline. History pages count user prompts across
 promptless Codex executions; output arriving during backfill preserves existing
 event positions, and header-only prefixes do not create an extra page.
+Empty Codex/Pi rollouts keep their indexed headers without background body reads;
+their first nonempty revision schedules normal indexing.
 User prompts, work disclosures,
 agent replies and transient native output share one reading column. The
 session title opens metadata and **Show technical events**, which reveals token
