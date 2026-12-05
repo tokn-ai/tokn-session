@@ -4,7 +4,7 @@ use std::{
   sync::Mutex,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::artifacts::DecisionOutcome;
@@ -20,8 +20,11 @@ mod coordinator;
 mod dispatch;
 mod feedback;
 mod review;
+mod review_action;
 #[cfg(test)]
 mod tests;
+
+pub(super) use review::workspace_review_auth;
 
 pub use super::coordinator::{
   WorkspaceCoordinator, WorkspaceCoordinatorLaunchState, WorkspaceCoordinatorProvider,
@@ -31,6 +34,7 @@ pub use super::coordinator::{
 pub use super::review_job::{
   FeedbackReceipt as WorkspaceFeedbackReceipt, FeedbackReceiptDelivery as WorkspaceFeedbackDelivery,
 };
+
 pub use coordinator::{
   WorkspaceCoordinatorConversation, WorkspaceCoordinatorDelivery, WorkspaceCoordinatorTaskReceipt,
   WorkspaceCoordinatorTaskRequest,
@@ -43,6 +47,10 @@ pub use review::{
   WorkspaceInlineAnchor, WorkspaceInlineComment, WorkspaceInlineDiscussion, WorkspaceReviewDiffSource,
   WorkspaceReviewDocument, WorkspaceReviewHistory, WorkspaceReviewPin, WorkspaceReviewRevision, WorkspaceReviewSide,
 };
+pub use review_action::{
+  WorkspaceReviewActionKind, WorkspaceReviewActionPreview, WorkspaceReviewActionReceipt, WorkspaceReviewActionRequest,
+  WorkspaceReviewActionState, WorkspaceReviewActionStatusRequest,
+};
 
 /// Access to a live project through a saved local teammate profile.
 pub struct WorkspaceConnection {
@@ -52,6 +60,7 @@ pub struct WorkspaceConnection {
   coordinator_profile: coordinator::CoordinatorProfile,
   coordinator_start_preview: Mutex<Option<super::coordinator::StartupPlan>>,
   dispatch_preview: Mutex<Option<dispatch::PendingDispatch>>,
+  review_action_preview: Mutex<Option<review_action::PendingReviewAction>>,
 }
 
 impl WorkspaceConnection {
@@ -81,6 +90,7 @@ impl WorkspaceConnection {
       coordinator_start_preview: Mutex::new(None),
       credential: profile.credential,
       dispatch_preview: Mutex::new(None),
+      review_action_preview: Mutex::new(None),
     };
     let snapshot = connection.snapshot().await?;
     Ok((connection, snapshot))
@@ -184,6 +194,9 @@ pub enum WorkspaceError {
   NotLocalRunner,
   ReviewUnavailable,
   ReviewChanged,
+  ReviewActionAccountChanged,
+  ReviewActionUnavailable,
+  ReviewActionUnconfirmed,
   ForgeUnavailable,
   InvalidFeedback,
   FeedbackRejected,
@@ -229,6 +242,11 @@ impl fmt::Display for WorkspaceError {
       Self::NotLocalRunner => "The original runner for this job is unavailable on this client.",
       Self::ReviewUnavailable => "This job has no available pull request review history.",
       Self::ReviewChanged => "The selected review changed. Refresh the review history and try again.",
+      Self::ReviewActionAccountChanged => "Use the original GitHub account for this review action.",
+      Self::ReviewActionUnavailable => "The original review action is unavailable for this profile and revision.",
+      Self::ReviewActionUnconfirmed => {
+        "The review action is unconfirmed. Check its original request before continuing."
+      }
       Self::ForgeUnavailable => "Could not access the linked pull request through the local GitHub CLI account.",
       Self::InvalidFeedback => "Enter valid review feedback before sending.",
       Self::FeedbackRejected => "The project rejected this review feedback.",
@@ -477,7 +495,8 @@ pub struct WorkspaceReview {
   pub pending_feedback: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceReviewLink {
   pub repository: String,
   pub number: u64,

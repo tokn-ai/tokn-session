@@ -74,6 +74,9 @@ Grok scenario and verify they remain private after PR updates and revocation.
 Set SWARM_FIXTURE_WORKSPACE_REVIEW=1 with Grok SSH --artifacts to exercise the
 desktop workspace feedback API. Include the Linux swarm-workspace-review
 example executable in DIRECTORY.
+Set SWARM_FIXTURE_WORKSPACE_REVIEW_ACTIONS=1 with Grok SSH --artifacts to
+approve the revised pin, recover the exact approval, and verify the squash
+after an interrupted forge poll. Include swarm-workspace-review-actions in DIRECTORY.
 Set SWARM_FIXTURE_WORKSPACE_DISPATCH=1 with Grok SSH --artifacts to exercise
 desktop dispatch, exact recovery and independent progress observation. Include
 the Linux swarm-workspace-dispatch example executable in DIRECTORY.
@@ -111,9 +114,18 @@ case $transport_mode in
   ssh) [[ $provider == grok ]] || fail 'SSH transport requires the Grok review scenario.' ;;
   *) fail 'Choose loopback or ssh after --transport.' ;;
 esac
+workspace_review_actions=${SWARM_FIXTURE_WORKSPACE_REVIEW_ACTIONS:-0}
+case $workspace_review_actions in
+  0) default_merge_case=exact ;;
+  1)
+    [[ $provider == grok && $transport_mode == ssh ]] || fail 'Workspace review actions require the Grok SSH scenario.'
+    default_merge_case=poll_failure
+    ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_WORKSPACE_REVIEW_ACTIONS.' ;;
+esac
 merge_revalidation=${SWARM_FIXTURE_MERGE_REVALIDATION:-0}
 case $merge_revalidation in
-  0) merge_case=${SWARM_FIXTURE_MERGE_CASE:-exact} ;;
+  0) merge_case=${SWARM_FIXTURE_MERGE_CASE:-$default_merge_case} ;;
   1)
     [[ $provider == grok ]] || fail 'Merge revalidation requires the Grok review scenario.'
     merge_case=${SWARM_FIXTURE_MERGE_CASE:-poll_failure}
@@ -128,6 +140,9 @@ case $merge_case in
     ;;
   *) fail 'Choose exact, base_moved, readback_failure, poll_failure, or blocked_ci for SWARM_FIXTURE_MERGE_CASE.' ;;
 esac
+if [[ $workspace_review_actions == 1 && ( $merge_case != poll_failure || $merge_revalidation == 1 ) ]]; then
+  fail 'Workspace review actions use the poll_failure variant without the CLI merge revalidation scenario.'
+fi
 review_revalidation=${SWARM_FIXTURE_REVIEW_REVALIDATION:-0}
 case $review_revalidation in
   0) ;;
@@ -267,6 +282,7 @@ case "${1:-}" in
   --build)
     [[ $# == 1 ]] || fail '--build takes no arguments.'
     [[ $workspace_review == 0 ]] || fail 'Workspace review requires --artifacts with the prebuilt example executable.'
+    [[ $workspace_review_actions == 0 ]] || fail 'Workspace review actions require --artifacts with the prebuilt example executable.'
     [[ $workspace_dispatch == 0 ]] || fail 'Workspace dispatch requires --artifacts with the prebuilt example executable.'
     [[ $workspace_task_intake == 0 ]] || fail 'Workspace task intake requires --artifacts with the prebuilt example executable.'
     [[ $workspace_coordinator_start_enabled == 0 ]] || fail 'Workspace coordinator start requires --artifacts with the prebuilt example executable.'
@@ -414,6 +430,9 @@ if [[ $1 == --artifacts ]]; then
   if [[ $workspace_review == 1 ]]; then
     install_binary "$artifact_dir/swarm-workspace-review" swarm-workspace-review
   fi
+  if [[ $workspace_review_actions == 1 ]]; then
+    install_binary "$artifact_dir/swarm-workspace-review-actions" swarm-workspace-review-actions
+  fi
   if [[ $workspace_dispatch == 1 ]]; then
     install_binary "$artifact_dir/swarm-workspace-dispatch" swarm-workspace-dispatch
   fi
@@ -543,6 +562,10 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
       printf 'workspace_review=%s\n' "$workspace_review"
       if [[ $workspace_review == 1 ]]; then
         docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-review'
+      fi
+      printf 'workspace_review_actions=%s\n' "$workspace_review_actions"
+      if [[ $workspace_review_actions == 1 ]]; then
+        docker exec "$owner" sh -c 'cd /fixture/out && sha256sum swarm-workspace-review-actions'
       fi
       printf 'workspace_dispatch=%s\n' "$workspace_dispatch"
       if [[ $workspace_dispatch == 1 ]]; then

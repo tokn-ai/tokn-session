@@ -4,11 +4,13 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::project::workspace::workspace_review_auth;
 use crate::{print_line, terminal_text};
 
 use super::{
-  AttemptFile, GitCommit, MergeOutcome, Outcome, Phase, Pull, ReviewAuth, ReviewJobs, SharedReviewLink, merged_commit,
-  read_review_pull, resolve_review_link, reviewed_parent, validate_commit,
+  Attempt, AttemptFile, GitCommit, MergeOutcome, Outcome, Phase, Pull, ReviewActionSelection, ReviewAuth, ReviewJobs,
+  ReviewReadError, SharedReviewLink, merged_commit, read_review_pull, resolve_review_link, reviewed_parent,
+  validate_commit,
 };
 
 #[derive(Serialize)]
@@ -81,6 +83,15 @@ enum Verification {
   Unavailable,
 }
 
+pub(in crate::project) enum WorkspaceMergeResult {
+  Unknown,
+  NotSent,
+  Pending,
+  Queued,
+  Merged { commit: String, parent: String },
+  WrongParent { commit: String, parent: Option<String> },
+}
+
 #[derive(Clone, Copy)]
 struct PendingAttempt {
   author: Option<u64>,
@@ -100,6 +111,73 @@ impl PendingAttempt {
 }
 
 impl ReviewJobs<'_> {
+  pub(in crate::project) async fn pinned_merge_status(
+    &self,
+    state_dir: &Path,
+    selection: ReviewActionSelection<'_>,
+    request: Option<Uuid>,
+  ) -> Result<Option<(Uuid, WorkspaceMergeResult)>> {
+    let file = AttemptFile::new(
+      state_dir,
+      self.credential,
+      selection.link,
+      selection.base,
+      selection.head,
+    )?;
+    let Some(attempt) = file.load()?.filter(|attempt| file.same_review(attempt)) else {
+      return Ok(None);
+    };
+    let Some(intent) = attempt.workspace.filter(|intent| {
+      intent.job == selection.job
+        && intent.epoch == selection.epoch
+        && intent.profile_scope == selection.profile_scope
+        && request.is_none_or(|id| id == intent.id)
+    }) else {
+      return Ok(None);
+    };
+    let auth = workspace_review_auth()
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    if attempt.author != Some(auth.author_id()) {
+      if request.is_some() {
+        return Err(super::super::ReviewActionAccountChanged.into());
+      }
+      return Ok(None);
+    }
+    let (local, pending) = local_attempt_status(attempt)?;
+    let (forge, admission) =
+      observe_forge_using(selection.link, selection.base, selection.head, pending, Some(&auth)).await;
+    let status = match (forge, admission, local) {
+      (
+        Verification::Verified {
+          merge_commit,
+          merge_parent,
+        },
+        _,
+        _,
+      ) => WorkspaceMergeResult::Merged {
+        commit: merge_commit,
+        parent: merge_parent,
+      },
+      (
+        Verification::WrongParent {
+          merge_commit,
+          mut parents,
+        },
+        _,
+        _,
+      ) => WorkspaceMergeResult::WrongParent {
+        commit: merge_commit,
+        parent: if parents.len() == 1 { parents.pop() } else { None },
+      },
+      (_, Some(Admission::Failed), _) | (_, _, LocalAttempt::Rejected) => WorkspaceMergeResult::NotSent,
+      (_, Some(Admission::Queued), _) | (_, _, LocalAttempt::Queued) => WorkspaceMergeResult::Queued,
+      (_, _, LocalAttempt::Pending) => WorkspaceMergeResult::Pending,
+      _ => WorkspaceMergeResult::Unknown,
+    };
+    Ok(Some((intent.id, status)))
+  }
+
   pub(in crate::project) async fn merge_status(
     &self,
     state_dir: &Path,
@@ -147,6 +225,10 @@ fn local_status(file: &AttemptFile<'_>) -> Result<(LocalAttempt, Option<PendingA
       None,
     ));
   }
+  local_attempt_status(attempt)
+}
+
+fn local_attempt_status(attempt: Attempt) -> Result<(LocalAttempt, Option<PendingAttempt>)> {
   let status = match attempt.phase {
     Phase::Submitting => LocalAttempt::SubmissionUnconfirmed,
     Phase::Pending { request_id, outcome } => {
@@ -177,9 +259,19 @@ async fn observe_forge(
   pending: Option<PendingAttempt>,
 ) -> (Verification, Option<Admission>) {
   let auth = ReviewAuth::connect().await.ok();
-  let admission_access = pending.map(|attempt| attempt.for_account(auth.as_ref().map(ReviewAuth::author_id)));
+  observe_forge_using(shared, base, head, pending, auth.as_ref()).await
+}
+
+async fn observe_forge_using(
+  shared: &SharedReviewLink,
+  base: &str,
+  head: &str,
+  pending: Option<PendingAttempt>,
+  auth: Option<&ReviewAuth>,
+) -> (Verification, Option<Admission>) {
+  let admission_access = pending.map(|attempt| attempt.for_account(auth.map(ReviewAuth::author_id)));
   let checked = async {
-    let auth = auth.as_ref()?;
+    let auth = auth?;
     let link = resolve_review_link(auth, shared).await.ok()?;
     let pull = read_review_pull(auth, &link).await.ok()?;
     Some((auth, link, pull))
@@ -212,17 +304,23 @@ async fn observe_forge(
       Err(_) => Admission::Unavailable,
     })
   };
+  let repository = &link.repository;
   tokio::join!(
-    verify_pr(pull, base, head, async |sha| auth.commit(&link.repository, sha).await),
+    verify_pr(
+      pull,
+      base,
+      head,
+      |sha| async move { auth.commit(repository, &sha).await }
+    ),
     read_admission,
   )
 }
 
-async fn verify_pr(
+async fn verify_pr<F: Future<Output = Result<GitCommit>> + Send>(
   pull: Pull,
   base: &str,
   head: &str,
-  load_commit: impl AsyncFn(&str) -> Result<GitCommit>,
+  load_commit: impl FnOnce(String) -> F + Send,
 ) -> Verification {
   if !matches!(pull.state.as_str(), "open" | "closed")
     || validate_commit(&pull.base.sha).is_err()
@@ -249,7 +347,7 @@ async fn verify_pr(
     };
   }
   if let Some(merge_commit) = merge_commit {
-    let commit = match load_commit(&merge_commit).await {
+    let commit = match load_commit(merge_commit.clone()).await {
       Ok(commit) if commit.sha == merge_commit => commit,
       _ => return Verification::ParentUnavailable { merge_commit },
     };
@@ -474,7 +572,9 @@ mod tests {
     let base = "a".repeat(40);
     let head = "b".repeat(40);
     let moved = "c".repeat(40);
-    let load = async |_: &str| -> Result<GitCommit> { panic!("an unmerged PR has no merge commit to check") };
+    async fn load(_: String) -> Result<GitCommit> {
+      panic!("an unmerged PR has no merge commit to check")
+    }
     let current = pull(&base, &head);
     assert!(matches!(
       verify_pr(current, &base, &head, load).await,
@@ -510,12 +610,12 @@ mod tests {
       pull.merge_commit_sha = Some(merge.clone());
       pull
     };
-    let exact = verify_pr(merged(), &base, &head, async |sha| {
+    let exact = verify_pr(merged(), &base, &head, |sha| {
       assert_eq!(sha, merge);
-      Ok(GitCommit {
-        sha: sha.to_owned(),
+      std::future::ready(Ok(GitCommit {
+        sha,
         parents: vec![base.clone()],
-      })
+      }))
     })
     .await;
     assert_eq!(
@@ -525,11 +625,11 @@ mod tests {
         merge_parent: base.clone()
       }
     );
-    let wrong = verify_pr(merged(), &base, &head, async |sha| {
-      Ok(GitCommit {
-        sha: sha.to_owned(),
+    let wrong = verify_pr(merged(), &base, &head, |sha| {
+      std::future::ready(Ok(GitCommit {
+        sha,
         parents: vec![moved.clone(), base.clone()],
-      })
+      }))
     })
     .await;
     assert_eq!(
@@ -539,7 +639,7 @@ mod tests {
         parents: vec![moved.clone(), base.clone()]
       }
     );
-    let unavailable = verify_pr(merged(), &base, &head, async |_| {
+    let unavailable = verify_pr(merged(), &base, &head, |_| async {
       anyhow::bail!("fixture could not read parent")
     })
     .await;
@@ -549,7 +649,9 @@ mod tests {
         merge_commit: merge.clone()
       }
     );
-    let load = async |_: &str| -> Result<GitCommit> { panic!("a different head cannot verify the selected pair") };
+    async fn load(_: String) -> Result<GitCommit> {
+      panic!("a different head cannot verify the selected pair")
+    }
     assert_eq!(
       verify_pr(merged(), &base, &moved, load).await,
       Verification::RevisionChanged {

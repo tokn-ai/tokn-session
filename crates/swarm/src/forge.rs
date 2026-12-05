@@ -40,6 +40,7 @@ pub(crate) struct ReviewAuth {
   executable: OsString,
   token: String,
   author_id: u64,
+  author_login: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +199,7 @@ impl Review {
 #[derive(Deserialize)]
 struct GitHubActor {
   id: Option<u64>,
+  login: Option<String>,
 }
 
 impl GitHubActor {
@@ -450,7 +452,7 @@ impl ReviewAuth {
       !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
       "GitHub CLI returned an invalid credential"
     );
-    let author_id = read_viewer_id(Gh {
+    let (author_id, login) = read_viewer(Gh {
       executable,
       token: Some(&token),
     })
@@ -459,6 +461,13 @@ impl ReviewAuth {
       executable: executable.into(),
       token,
       author_id,
+      author_login: login.filter(|login| {
+        !login.is_empty()
+          && login.len() <= 100
+          && login
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'[' | b']'))
+      }),
     })
   }
 
@@ -471,6 +480,13 @@ impl ReviewAuth {
 
   pub(crate) fn author_id(&self) -> u64 {
     self.author_id
+  }
+
+  pub(crate) fn account_label(&self) -> String {
+    self
+      .author_login
+      .clone()
+      .unwrap_or_else(|| format!("GitHub account #{}", self.author_id))
   }
 
   pub(crate) async fn repository(&self, remote_slug: &str) -> Result<Repository> {
@@ -958,13 +974,14 @@ async fn read_review_comments(gh: Gh<'_>, repository: &Repository, number: u64) 
   Ok(comments)
 }
 
-async fn read_viewer_id(gh: Gh<'_>) -> Result<u64> {
+async fn read_viewer(gh: Gh<'_>) -> Result<(u64, Option<String>)> {
   let data = read(gh, "user", JSON_MEDIA, false, MAX_JSON_BYTES).await?;
   let actor: GitHubActor =
     serde_json::from_slice(&data).map_err(|_| anyhow!("GitHub returned an invalid authenticated user"))?;
-  actor
+  let id = actor
     .positive_id()
-    .context("GitHub did not return a valid authenticated user ID")
+    .context("GitHub did not return a valid authenticated user ID")?;
+  Ok((id, actor.login))
 }
 
 async fn read(gh: Gh<'_>, endpoint: &str, accept: &str, paginate: bool, limit: u64) -> Result<Vec<u8>> {
@@ -1469,13 +1486,13 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
       (401, json!({"message": "example private response"})),
     ])?;
     let gh = Gh::new(gh.as_os_str());
-    assert_eq!(read_viewer_id(gh).await?, 71);
+    assert_eq!(read_viewer(gh).await?, (71, Some("example".into())));
     let args = fs::read_to_string(fixture.path().join("1.args"))?;
     assert!(args.contains("--hostname\ngithub.com\n--method\nGET\n"));
     assert!(args.ends_with("\nuser\n"));
     assert!(fs::read(fixture.path().join("1.input"))?.is_empty());
     for _ in 0..4 {
-      let error = read_viewer_id(gh).await.unwrap_err();
+      let error = read_viewer(gh).await.unwrap_err();
       assert!(!format!("{error:#}").contains("example"));
     }
     Ok(())
@@ -1766,6 +1783,7 @@ exec "$dir/gh" "$@"
       executable: gh.into_os_string(),
       token: "synthetic-reviewer-token".into(),
       author_id: 71,
+      author_login: None,
     };
 
     assert!(

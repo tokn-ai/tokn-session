@@ -9,7 +9,7 @@ use crate::runs::Run;
 use crate::worktree;
 
 use super::local_job::LocalJobs;
-use super::review_history::verify_repository;
+use super::review_history::{ReviewReadError, verify_repository};
 use super::reviews::{
   CiState, DeliveryOutcome, FeedbackDelivery, FeedbackView, ProjectReview, ReviewEvidence, SharedReviewLink,
   sample_checks,
@@ -22,7 +22,51 @@ mod feedback;
 mod manual_delivery;
 mod merge;
 
+pub(super) use action::WorkspaceApprovalStatus;
 pub(super) use feedback::FeedbackIdConflict;
+pub(super) use merge::WorkspaceMergeResult;
+
+#[derive(Debug)]
+pub(super) struct ReviewActionAccountChanged;
+
+impl std::fmt::Display for ReviewActionAccountChanged {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("Use the original GitHub account for this review action")
+  }
+}
+
+impl std::error::Error for ReviewActionAccountChanged {}
+
+#[derive(Debug)]
+pub(super) struct ReviewActionUnconfirmed;
+
+impl std::fmt::Display for ReviewActionUnconfirmed {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("Recover the earlier approval for this review revision")
+  }
+}
+
+impl std::error::Error for ReviewActionUnconfirmed {}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReviewActionSelection<'a> {
+  pub job: Uuid,
+  pub epoch: u64,
+  pub base: &'a str,
+  pub head: &'a str,
+  pub link: &'a SharedReviewLink,
+  pub profile_scope: [u8; 32],
+}
+
+impl ReviewActionSelection<'_> {
+  fn verify<'a>(&self, view: &'a ProjectReview) -> Result<&'a ReviewEvidence> {
+    ensure!(
+      view.epoch == self.epoch && &view.link == self.link,
+      ReviewReadError::Changed
+    );
+    selected(view, self.base, self.head).context(ReviewReadError::Changed)
+  }
+}
 
 #[derive(Serialize)]
 pub(super) struct Detail {
@@ -133,6 +177,27 @@ pub(super) struct ReviewJobs<'a> {
 impl<'a> ReviewJobs<'a> {
   pub(super) fn new(client: &'a Client, credential: &'a Credential) -> Self {
     Self { client, credential }
+  }
+
+  pub(super) async fn verify_action_preview(
+    &self,
+    selection: ReviewActionSelection<'_>,
+    auth: &ReviewAuth,
+    squash: bool,
+  ) -> Result<()> {
+    let current = self.current(selection.job).await?;
+    let evidence = selection.verify(&current)?;
+    let link = resolve_review_link(auth, &current.link)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    let pull = read_review_pull(auth, &link)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    verify_selected_pull(&pull, evidence).context(ReviewReadError::Changed)?;
+    let latest = self.current(selection.job).await?;
+    let exact = selection.verify(&latest)?;
+    ensure!(!squash || (!pull.draft && !exact.draft), ReviewReadError::Changed);
+    Ok(())
   }
 
   pub(super) async fn link(&self, local: &LocalJobs<'_>, job: Uuid, remote: &str, number: u64) -> Result<Detail> {

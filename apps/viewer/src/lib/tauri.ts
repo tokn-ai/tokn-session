@@ -46,6 +46,7 @@ import type {
   OpenSwarmWorkspaceRequest, OpenedSwarmWorkspace, WatchSwarmWorkspaceRequest, SwarmWorkspaceSnapshot,
   InspectSwarmWorktreeRequest, SwarmLocalWorktree,
   CancelSwarmReviewReadRequest, InspectSwarmReviewRequest, SwarmReviewDocument, SwarmReviewHistory, SwarmReviewHistoryRequest,
+  SwarmReviewActionPreview, SwarmReviewActionReceipt, SwarmReviewActionRequest, SwarmReviewActionTarget,
   SwarmReviewFeedbackReceipt, SwarmReviewFeedbackStatusRequest, SwarmSendReviewFeedbackRequest,
   SwarmDispatchPreview, SwarmDispatchPreviewRequest, SwarmDispatchRequest, SwarmDispatchStatus,
   SwarmCoordinatorTaskIntent, SwarmCoordinatorTaskReceipt, SwarmCoordinatorTaskStatusRequest, SwarmPrivateCoordinator,
@@ -119,6 +120,20 @@ export function inspectSwarmWorktree(request: InspectSwarmWorktreeRequest): Prom
 
 export function readSwarmReviewHistory(request: SwarmReviewHistoryRequest): Promise<SwarmReviewHistory> {
   return invokeHost("swarm_review_history", { request });
+}
+
+export function previewSwarmReviewAction(connection_id: string, target: SwarmReviewActionTarget): Promise<SwarmReviewActionPreview> {
+  return invokeHost("swarm_preview_review_action", { request: { connection_id, ...target } });
+}
+
+export function confirmSwarmReviewAction(connection_id: string, action_request: SwarmReviewActionRequest): Promise<SwarmReviewActionReceipt> {
+  return invokeHost("swarm_confirm_review_action", { request: { connection_id, action_request } });
+}
+
+export function getSwarmReviewActionStatus(connection_id: string,
+  action_request: SwarmReviewActionTarget & { request_id?: string },
+): Promise<SwarmReviewActionReceipt | null> {
+  return invokeHost("swarm_review_action_status", { request: { connection_id, action_request } });
 }
 
 export function inspectSwarmReview(request: InspectSwarmReviewRequest): Promise<SwarmReviewDocument> {

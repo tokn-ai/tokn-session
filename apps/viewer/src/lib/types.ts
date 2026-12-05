@@ -305,6 +305,34 @@ export interface SwarmReviewPin {
   head_sha: string;
 }
 
+export type SwarmReviewAction = "approve" | "squash_merge";
+
+export interface SwarmReviewActionTarget {
+  job: string;
+  pin: SwarmReviewPin;
+  action: SwarmReviewAction;
+  link: SwarmWorkspaceReviewLink;
+}
+
+export interface SwarmReviewActionRequest extends SwarmReviewActionTarget {
+  request_id: string;
+}
+
+export interface SwarmReviewActionPreview extends SwarmReviewActionRequest {
+  github_account: string;
+}
+
+export interface SwarmReviewActionReceipt extends SwarmReviewActionRequest {
+  status: "unknown" | "not_sent" | "approved" | "merged" | "pending" | "queued" | "wrong_parent";
+  review_id: number | null;
+  merge_commit: string | null;
+  merge_parent: string | null;
+  shared_review_published: boolean;
+}
+
+export type SwarmReviewActionError = SwarmReviewReadError
+  | "invalid_state_dir" | "review_action_account_changed" | "review_action_unavailable" | "review_action_unconfirmed";
+
 export type SwarmReviewFeedbackError = SwarmWorkspaceError | "invalid_feedback" | "feedback_rejected"
   | "review_changed" | "review_unavailable" | "forge_unavailable";
 

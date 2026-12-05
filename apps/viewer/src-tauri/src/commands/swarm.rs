@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub(crate) mod coordinator;
 pub(crate) mod dispatch;
+pub(crate) mod review_action;
 
 type CommandResult<T> = Result<T, &'static str>;
 const MAX_PENDING_REVIEW_CANCELLATIONS: usize = 16;
@@ -37,6 +38,8 @@ struct Connected {
   watch: tokio::sync::Mutex<()>,
   inspection: tokio::sync::Mutex<()>,
   review_reads: ReviewReads,
+  review_action_reads: tokio::sync::Mutex<()>,
+  review_action_mutations: tokio::sync::Mutex<()>,
   feedback: tokio::sync::Mutex<()>,
   dispatch: tokio::sync::Mutex<()>,
   coordinator: tokio::sync::Mutex<()>,
@@ -249,6 +252,8 @@ impl SwarmConnections {
       watch: tokio::sync::Mutex::new(()),
       inspection: tokio::sync::Mutex::new(()),
       review_reads: ReviewReads::default(),
+      review_action_reads: tokio::sync::Mutex::new(()),
+      review_action_mutations: tokio::sync::Mutex::new(()),
       feedback: tokio::sync::Mutex::new(()),
       dispatch: tokio::sync::Mutex::new(()),
       coordinator: tokio::sync::Mutex::new(()),
@@ -556,6 +561,9 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::ReviewUnavailable => "review_unavailable",
     WorkspaceError::ReviewChanged => "review_changed",
     WorkspaceError::ForgeUnavailable => "forge_unavailable",
+    WorkspaceError::ReviewActionAccountChanged => "review_action_account_changed",
+    WorkspaceError::ReviewActionUnavailable => "review_action_unavailable",
+    WorkspaceError::ReviewActionUnconfirmed => "review_action_unconfirmed",
     WorkspaceError::InvalidFeedback => "invalid_feedback",
     WorkspaceError::FeedbackRejected => "feedback_rejected",
     WorkspaceError::DispatchChanged => "dispatch_changed",
@@ -787,6 +795,9 @@ mod tests {
         swarm_inspect_worktree,
         swarm_review_history,
         swarm_inspect_review,
+        review_action::swarm_preview_review_action,
+        review_action::swarm_confirm_review_action,
+        review_action::swarm_review_action_status,
         swarm_send_review_feedback,
         swarm_review_feedback_status,
         swarm_cancel_review_read,
@@ -1014,6 +1025,65 @@ mod tests {
     );
     assert!(invalid_pin.is_err());
     assert_ne!(invalid_pin, Err(json!("closed")));
+    let review_link = json!({
+      "repository": "org/repo", "number": 17, "base_branch": "dev", "head_branch": "fixture/revision"
+    });
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_preview_review_action",
+        json!({ "connection_id": unknown, "job": job, "pin": pin, "link": review_link, "action": "approve" }),
+      ),
+      Err(json!("closed"))
+    );
+    let review_action_request = json!({
+      "job": job, "request_id": read_id, "pin": pin, "link": review_link, "action": "squash_merge"
+    });
+    for command in ["swarm_confirm_review_action", "swarm_review_action_status"] {
+      assert_eq!(
+        invoke(
+          &window,
+          command,
+          json!({ "connection_id": unknown, "action_request": review_action_request })
+        ),
+        Err(json!("closed"))
+      );
+      let mut no_number = review_action_request.clone();
+      no_number["link"].as_object_mut().unwrap().remove("number");
+      let missing_number = invoke(
+        &window,
+        command,
+        json!({ "connection_id": unknown, "action_request": no_number }),
+      );
+      assert!(missing_number.is_err());
+      assert_ne!(missing_number, Err(json!("closed")));
+    }
+    let mut discover = review_action_request.clone();
+    discover.as_object_mut().unwrap().remove("request_id");
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_review_action_status",
+        json!({ "connection_id": unknown, "action_request": discover })
+      ),
+      Err(json!("closed"))
+    );
+    let missing_request_id = invoke(
+      &window,
+      "swarm_confirm_review_action",
+      json!({ "connection_id": unknown, "action_request": discover }),
+    );
+    assert!(missing_request_id.is_err());
+    assert_ne!(missing_request_id, Err(json!("closed")));
+    let mut direct_merge = review_action_request.clone();
+    direct_merge["action"] = json!("merge");
+    let invalid_action = invoke(
+      &window,
+      "swarm_confirm_review_action",
+      json!({ "connection_id": unknown, "action_request": direct_merge }),
+    );
+    assert!(invalid_action.is_err());
+    assert_ne!(invalid_action, Err(json!("closed")));
     assert_eq!(
       invoke(
         &window,
@@ -1054,6 +1124,14 @@ mod tests {
     let state = app.state::<SwarmConnections>();
     let (main_id, main) = state.begin("main").unwrap();
     let (_, peer_cancel) = state.begin("peer").unwrap();
+    assert_eq!(
+      invoke(
+        &peer,
+        "swarm_confirm_review_action",
+        json!({ "connection_id": main_id, "action_request": review_action_request }),
+      ),
+      Err(json!("closed"))
+    );
     assert_eq!(
       invoke(
         &peer,

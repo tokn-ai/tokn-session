@@ -341,6 +341,36 @@
 
 .swarm-review__comment-heading span { color: var(--text-soft); font-size: 12px; }
 
+.swarm-review-actions, .swarm-review-actions__confirmation {
+  display: grid;
+  min-width: 0;
+  justify-items: start;
+  gap: 8px;
+}
+
+.swarm-review-actions__confirmation {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+.swarm-review-actions__confirmation .swarm-workspace__facts { width: 100%; margin: 0; }
+.swarm-review-actions__buttons { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.swarm-review-actions__buttons label { display: grid; gap: 4px; }
+.swarm-review-actions summary { cursor: pointer; color: var(--text-soft); }
+.swarm-review-actions details[open] summary { margin-bottom: 8px; }
+.swarm-review-actions select {
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: inherit;
+  padding: 6px;
+  font: inherit;
+}
+
 .swarm-workspace__artifacts li {
   display: grid;
   gap: 3px;

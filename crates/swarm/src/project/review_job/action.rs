@@ -19,10 +19,11 @@ use super::super::{
   Command, Credential, Reply,
   reviews::{ReportedReviewDecision, ReviewDecision, ReviewDecisionInput},
   transport::retryable_project_read,
+  workspace::workspace_review_auth,
 };
 use super::{
-  ProjectReview, ReviewJobs, SharedReviewLink, cli, forge_link, read_review_pull, resolve_review_link, selected,
-  verify_review_selection, verify_selected_pull,
+  ProjectReview, ReviewActionSelection, ReviewJobs, ReviewReadError, SharedReviewLink, cli, forge_link,
+  read_review_pull, resolve_review_link, selected, verify_review_selection, verify_selected_pull,
 };
 
 const VERSION: u32 = 1;
@@ -43,6 +44,8 @@ struct Intent {
   body_digest: [u8; 32],
   created_at_ms: u64,
   phase: Phase,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  workspace_profile: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -51,6 +54,21 @@ enum Phase {
   Unknown,
   NotSent,
   Submitted { review_id: u64 },
+}
+
+pub(in crate::project) enum WorkspaceApprovalStatus {
+  Unknown,
+  NotSent,
+  Approved(u64),
+}
+
+struct NewReview<'a> {
+  job: Uuid,
+  revision: (&'a str, &'a str),
+  event: ReviewEvent,
+  body: &'a str,
+  id: Uuid,
+  selection: Option<ReviewActionSelection<'a>>,
 }
 
 #[derive(Serialize)]
@@ -70,6 +88,16 @@ struct Summary<'a> {
 }
 
 impl Intent {
+  fn matches_approval(&self, selection: ReviewActionSelection<'_>) -> bool {
+    self.workspace_profile == Some(selection.profile_scope)
+      && self.event == ReviewEvent::Approve
+      && self.job == selection.job
+      && self.epoch == selection.epoch
+      && self.base_sha == selection.base
+      && self.head_sha == selection.head
+      && &self.link == selection.link
+  }
+
   fn summary(&self, historical: Option<bool>) -> Summary<'_> {
     let (status, review_id) = match self.phase {
       Phase::Unknown => ("unknown", None),
@@ -161,11 +189,11 @@ impl Intent {
     }
   }
 
-  async fn confirm_decision_submission(
+  async fn confirm_decision_submission<F: Future<Output = Result<Option<Review>>> + Send>(
     &mut self,
     store: &Store,
     author: u64,
-    readback: impl AsyncFnOnce(&Intent) -> Result<Option<Review>>,
+    readback: impl FnOnce(Intent) -> F + Send,
   ) -> Result<()> {
     self.verify_author(author)?;
     match self.phase {
@@ -173,7 +201,7 @@ impl Intent {
       Phase::Submitted { .. } => anyhow::bail!("The saved GitHub review submission is invalid"),
       Phase::NotSent => anyhow::bail!("The original GitHub review was not sent"),
       Phase::Unknown => {
-        let review = readback(self)
+        let review = readback(self.clone())
           .await?
           .context("GitHub has no confirmed match for the original review request")?;
         ensure!(
@@ -232,13 +260,91 @@ impl ReviewJobs<'_> {
     }
 
     let view = self.current(job).await?;
-    let evidence = selected(&view, revision.0, revision.1)?;
+    selected(&view, revision.0, revision.1)?;
     let auth = ReviewAuth::connect().await?;
-    let link = resolve_review_link(&auth, &view.link).await?;
-    let pull = read_review_pull(&auth, &link).await?;
-    verify_selected_pull(&pull, evidence)?;
+    self
+      .submit_new_review(
+        &store,
+        NewReview {
+          job,
+          revision,
+          event,
+          body: &body,
+          id,
+          selection: None,
+        },
+        view,
+        &auth,
+      )
+      .await
+  }
+
+  pub(in crate::project) async fn submit_pinned_approval(
+    &self,
+    root: &Path,
+    selection: ReviewActionSelection<'_>,
+    id: Uuid,
+    auth: &ReviewAuth,
+  ) -> Result<(u64, bool)> {
+    let store = self.review_action_store(root)?;
+    let _pin_operation = store
+      .try_approval_lock(selection.job, selection.epoch)?
+      .context(super::ReviewActionUnconfirmed)?;
+    let body = marked_body(id, ReviewEvent::Approve, None)?;
+    let view = self.current(selection.job).await?;
+    selection.verify(&view)?;
+    store.check_new_approval(selection, auth.author_id())?;
+    let review = self
+      .submit_new_review(
+        &store,
+        NewReview {
+          job: selection.job,
+          revision: (selection.base, selection.head),
+          event: ReviewEvent::Approve,
+          body: &body,
+          id,
+          selection: Some(selection),
+        },
+        view,
+        auth,
+      )
+      .await?;
+    let published = self
+      .share_decision_using(root, selection.job, id, Some(auth))
+      .await
+      .is_ok();
+    Ok((review.id, published))
+  }
+
+  async fn submit_new_review(
+    &self,
+    store: &Store,
+    input: NewReview<'_>,
+    view: ProjectReview,
+    auth: &ReviewAuth,
+  ) -> Result<Review> {
+    let NewReview {
+      job,
+      revision,
+      event,
+      body,
+      id,
+      selection,
+    } = input;
+    let evidence = if let Some(selection) = selection {
+      selection.verify(&view)?
+    } else {
+      selected(&view, revision.0, revision.1)?
+    };
+    let link = resolve_review_link(auth, &view.link)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    let pull = read_review_pull(auth, &link)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    verify_selected_pull(&pull, evidence).context(ReviewReadError::Changed)?;
     let latest = self.current(job).await?;
-    verify_review_selection(&view, &latest, revision.0, revision.1)?;
+    verify_review_selection(&view, &latest, revision.0, revision.1).context(ReviewReadError::Changed)?;
     let _operation = store.lock(id)?;
     let mut record = Intent {
       version: VERSION,
@@ -250,14 +356,17 @@ impl ReviewJobs<'_> {
       head_sha: revision.1.into(),
       event,
       author: auth.author_id(),
-      body_digest: body_digest(&body),
+      body_digest: body_digest(body),
       created_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?,
       phase: Phase::Unknown,
+      workspace_profile: selection.map(|selection| selection.profile_scope),
     };
     store.save(None, &record)?;
-    let _ = writeln!(io::stderr().lock(), "GitHub review request {id}");
+    if selection.is_none() {
+      let _ = writeln!(io::stderr().lock(), "GitHub review request {id}");
+    }
     let result = auth
-      .submit_review(&link.repository, link.number, revision.1, event, Some(&body))
+      .submit_review(&link.repository, link.number, revision.1, event, Some(body))
       .await;
     let review = match result {
       Ok(review) => review,
@@ -276,6 +385,51 @@ impl ReviewJobs<'_> {
       .set_phase(&mut record, Phase::Submitted { review_id: review.id })
       .with_context(|| format!("Inspect review request {id} with review-action-status"))?;
     Ok(review)
+  }
+
+  pub(in crate::project) async fn pinned_approval_status(
+    &self,
+    root: &Path,
+    selection: ReviewActionSelection<'_>,
+    request_id: Option<Uuid>,
+  ) -> Result<Option<(Uuid, WorkspaceApprovalStatus)>> {
+    let store = self.review_action_store(root)?;
+    let mut records = match request_id {
+      Some(id) => store.read(id)?.into_iter().collect(),
+      None => store.list(selection.job)?,
+    };
+    records.retain(|record| record.matches_approval(selection));
+    if records.is_empty() {
+      return Ok(None);
+    }
+    let auth = workspace_review_auth()
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    if request_id.is_some() && records[0].author != auth.author_id() {
+      return Err(super::ReviewActionAccountChanged.into());
+    }
+    let Some(mut record) = records.into_iter().find(|record| record.author == auth.author_id()) else {
+      return Ok(None);
+    };
+    let id = record.request_id;
+    if record.phase == Phase::Unknown
+      && let Some(_operation) = store.try_lock(id)?
+    {
+      record = store.find(selection.job, id)?;
+      if record.matches_approval(selection)
+        && record.author == auth.author_id()
+        && record.phase == Phase::Unknown
+        && let Ok(Some(review)) = record.readback(&auth).await
+      {
+        store.set_phase(&mut record, Phase::Submitted { review_id: review.id })?;
+      }
+    }
+    let status = match record.phase {
+      Phase::Unknown => WorkspaceApprovalStatus::Unknown,
+      Phase::NotSent => WorkspaceApprovalStatus::NotSent,
+      Phase::Submitted { review_id } => WorkspaceApprovalStatus::Approved(review_id),
+    };
+    Ok(Some((id, status)))
   }
 
   pub(in crate::project) async fn action_status(
@@ -345,6 +499,16 @@ impl ReviewJobs<'_> {
     job: Uuid,
     request_id: Uuid,
   ) -> Result<ReportedReviewDecision> {
+    self.share_decision_using(root, job, request_id, None).await
+  }
+
+  async fn share_decision_using(
+    &self,
+    root: &Path,
+    job: Uuid,
+    request_id: Uuid,
+    provided_auth: Option<&ReviewAuth>,
+  ) -> Result<ReportedReviewDecision> {
     ensure!(!request_id.is_nil(), "A review request ID cannot be nil");
     let store = self.review_action_store(root)?;
     let input = {
@@ -361,9 +525,20 @@ impl ReviewJobs<'_> {
         view.link == record.link,
         "The saved review belongs to a different linked pull request"
       );
-      let auth = ReviewAuth::connect().await?;
+      let cli_auth;
+      let auth = match provided_auth {
+        Some(auth) => auth,
+        None => {
+          cli_auth = ReviewAuth::connect().await?;
+          &cli_auth
+        }
+      };
       record
-        .confirm_decision_submission(&store, auth.author_id(), async |record| record.readback(&auth).await)
+        .confirm_decision_submission(
+          &store,
+          auth.author_id(),
+          |record| async move { record.readback(auth).await },
+        )
         .await?;
       record.decision_report(self.credential, decision)
     };
@@ -508,6 +683,26 @@ impl Store {
       .map_err(anyhow::Error::msg)
   }
 
+  fn try_approval_lock(&self, job: Uuid, epoch: u64) -> Result<Option<Operation>> {
+    let lock = self.directory.join(format!("{job}-{epoch}.approval.lock"));
+    try_acquire_private_lock(&lock)
+      .map(|file| file.map(Operation))
+      .map_err(anyhow::Error::msg)
+  }
+
+  fn check_new_approval(&self, selection: ReviewActionSelection<'_>, author: u64) -> Result<()> {
+    for intent in self.list(selection.job)? {
+      if intent.author == author && intent.matches_approval(selection) {
+        match intent.phase {
+          Phase::Unknown => anyhow::bail!(super::ReviewActionUnconfirmed),
+          Phase::Submitted { .. } => anyhow::bail!("An approval is already recorded for this review revision"),
+          Phase::NotSent => {}
+        }
+      }
+    }
+    Ok(())
+  }
+
   fn read(&self, id: Uuid) -> Result<Option<Intent>> {
     let record: Option<Intent> = read_private_json(&self.path(id), MAX_RECORD_BYTES).map_err(anyhow::Error::msg)?;
     ensure!(
@@ -613,9 +808,72 @@ mod tests {
         body_digest: body_digest(&body),
         created_at_ms: 1,
         phase: Phase::Unknown,
+        workspace_profile: None,
       },
       body,
     )
+  }
+
+  #[test]
+  fn workspace_approval_receipt_requires_exact_review_and_saved_profile() {
+    let (mut intent, _) = intent();
+    intent.event = ReviewEvent::Approve;
+    let link = intent.link.clone();
+    let mut selection = ReviewActionSelection {
+      job: intent.job,
+      epoch: intent.epoch,
+      base: BASE,
+      head: HEAD,
+      link: &link,
+      profile_scope: [1; 32],
+    };
+    assert!(!intent.matches_approval(selection));
+    intent.workspace_profile = Some(selection.profile_scope);
+    assert!(intent.matches_approval(selection));
+    assert!(!intent.matches_approval(ReviewActionSelection {
+      epoch: selection.epoch + 1,
+      ..selection
+    }));
+    selection.profile_scope = [2; 32];
+    assert!(!intent.matches_approval(selection));
+  }
+
+  #[test]
+  fn only_an_explicitly_unsent_approval_allows_a_new_request_for_the_same_pin() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store {
+      directory: directory.path().to_owned(),
+    };
+    let (mut intent, _) = intent();
+    intent.event = ReviewEvent::Approve;
+    intent.workspace_profile = Some([1; 32]);
+    let link = intent.link.clone();
+    let selection = ReviewActionSelection {
+      job: intent.job,
+      epoch: intent.epoch,
+      base: BASE,
+      head: HEAD,
+      link: &link,
+      profile_scope: [1; 32],
+    };
+    store.save(None, &intent)?;
+    assert!(
+      store
+        .check_new_approval(selection, intent.author)
+        .unwrap_err()
+        .is::<super::super::ReviewActionUnconfirmed>()
+    );
+    store.set_phase(&mut intent, Phase::NotSent)?;
+    store.check_new_approval(selection, intent.author)?;
+    let second = Intent {
+      request_id: Uuid::new_v4(),
+      phase: Phase::Submitted { review_id: 5 },
+      ..intent
+    };
+    store.save(None, &second)?;
+    assert!(store.check_new_approval(selection, second.author).is_err());
+    store.check_new_approval(selection, second.author + 1)?;
+    Ok(())
   }
 
   fn review(id: u64, head: &str, state: &str, author: u64, body: &str) -> Review {
@@ -708,25 +966,26 @@ mod tests {
     record.body_digest = body_digest(&body);
     store.save(None, &record)?;
     let exact = || review(5, HEAD, "APPROVED", 102, &body);
+    async fn no_readback(_: Intent) -> Result<Option<Review>> {
+      panic!("this approval must not look up a GitHub review")
+    }
 
     assert!(
       record
-        .confirm_decision_submission(&store, 103, async |_| panic!(
-          "a different account must not look up the review"
-        ))
+        .confirm_decision_submission(&store, 103, no_readback)
         .await
         .is_err()
     );
     assert!(
       record
-        .confirm_decision_submission(&store, 102, async |_| Ok(None))
+        .confirm_decision_submission(&store, 102, |_| async { Ok(None) })
         .await
         .is_err()
     );
     assert!(
       record
-        .confirm_decision_submission(&store, 102, async |original| {
-          original.match_readback(vec![exact(), review(6, HEAD, "APPROVED", 102, &body)])
+        .confirm_decision_submission(&store, 102, |original| {
+          std::future::ready(original.match_readback(vec![exact(), review(6, HEAD, "APPROVED", 102, &body)]))
         })
         .await
         .is_err()
@@ -734,19 +993,17 @@ mod tests {
     assert_eq!(store.find(record.job, record.request_id)?.phase, Phase::Unknown);
 
     record
-      .confirm_decision_submission(&store, 102, async |original| original.match_readback(vec![exact()]))
+      .confirm_decision_submission(&store, 102, |original| {
+        std::future::ready(original.match_readback(vec![exact()]))
+      })
       .await?;
     let mut saved = store.find(record.job, record.request_id)?;
     assert_eq!(saved.phase, Phase::Submitted { review_id: 5 });
-    saved
-      .confirm_decision_submission(&store, 102, async |_| {
-        panic!("a saved submission does not need another review lookup")
-      })
-      .await?;
+    saved.confirm_decision_submission(&store, 102, no_readback).await?;
     saved.phase = Phase::NotSent;
     assert!(
       saved
-        .confirm_decision_submission(&store, 102, async |_| panic!("a not-sent review must not be looked up"))
+        .confirm_decision_submission(&store, 102, no_readback)
         .await
         .is_err()
     );

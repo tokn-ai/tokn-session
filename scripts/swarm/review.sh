@@ -13,7 +13,7 @@ run_swarm_review() (
   if [[ $pinned_review_handoff == 1 ]]; then
     source "$scenario_dir/pinned-review-handoff.sh"
   fi
-  if [[ $merge_status_check == 1 || $merge_revalidation == 1 ]]; then
+  if [[ $merge_status_check == 1 || $merge_revalidation == 1 || $workspace_review_actions == 1 ]]; then
     source "$scenario_dir/merge-status.sh"
   fi
   if [[ $merge_revalidation == 1 ]]; then
@@ -26,6 +26,9 @@ run_swarm_review() (
   source "$scenario_dir/review-feedback-receipts.sh"
   if [[ $workspace_review == 1 ]]; then
     source "$scenario_dir/workspace-review.sh"
+  fi
+  if [[ $workspace_review_actions == 1 ]]; then
+    source "$scenario_dir/workspace-review-actions.sh"
   fi
   feedback_routed=true
   if [[ $manual_feedback_recovery == 1 ]]; then
@@ -703,7 +706,7 @@ run_swarm_review() (
     printf '%s\n' 'Swarm pushed the feature branch once, rejected a stale PR readback, and recovered the exact link after losing the forge response.'
   }
 
-  docker exec -d "$owner" sh -c '
+  docker exec -d --env "SWARM_FIXTURE_WORKSPACE_REVIEW_ACTIONS=$workspace_review_actions" "$owner" sh -c '
     exec /fixture/out/bun /fixture/out/forge.ts --serve "$@" >/tmp/swarm-forge.log 2>&1
   ' sh "$checkout" "$merge_case" "$reported_review_decisions" "$ci_inspection" \
     "$merge_revalidation" "$review_revalidation"
@@ -1097,10 +1100,14 @@ run_swarm_review() (
   source "$scenario_dir/watcher-recovery.sh"
   exercise_watcher_recovery
   approval_review="$evidence_dir/review-action-approval"
-  begin_lost_review_action "$approval_review" "$revised" approve "$approval_review_note"
-  release_review_action "$approval_review"
-  reject_review_action_mismatches "$approval_review"
-  recover_review_action "$approval_review" "$revised" approve "$approval_review_note" false
+  if [[ $workspace_review_actions == 1 ]]; then
+    verify_workspace_approval "$approval_review"
+  else
+    begin_lost_review_action "$approval_review" "$revised" approve "$approval_review_note"
+    release_review_action "$approval_review"
+    reject_review_action_mismatches "$approval_review"
+    recover_review_action "$approval_review" "$revised" approve "$approval_review_note" false
+  fi
   as_reviewer review-action-status "$job" >"$evidence_dir/review-action-list.json"
   jq -es '
     (.[0] | sort_by(.request_id)) == ([.[1], .[2]] | map(.historical = null) | sort_by(.request_id))
@@ -1166,7 +1173,9 @@ run_swarm_review() (
       ;;
     poll_failure)
       merge_read_statuses='[200]'
-      if [[ $merge_revalidation == 1 ]]; then
+      if [[ $workspace_review_actions == 1 ]]; then
+        verify_workspace_squash
+      elif [[ $merge_revalidation == 1 ]]; then
         exercise_pending_merge_revalidation
       else
         expect_unverified_squash merge-poll-failure
@@ -1194,7 +1203,12 @@ run_swarm_review() (
       merge_read_statuses='[200]'
       ;;
   esac
-  as_reviewer "${selected_merge[@]}" >"$evidence_dir/merge.json"
+  if [[ $workspace_review_actions == 1 ]]; then
+    # The passive Viewer check leaves shared progress alone. Sample the merged PR in the normal project review flow.
+    as_reviewer review "$job" --expect-head "$revised" >"$evidence_dir/workspace-squash-shared-refresh.json"
+  else
+    as_reviewer "${selected_merge[@]}" >"$evidence_dir/merge.json"
+  fi
   merged=$(jq -er --arg base "$base" --arg head "$revised" '
     select(.reviewed_base == $base and .reviewed_head == $head and .merge_parent == $base and .outcome == "squashed"
       and (.shared_review_published | type == "boolean")) |
@@ -1205,7 +1219,9 @@ run_swarm_review() (
     verify_ssh_review_squash
   fi
   forge_json audit >"$evidence_dir/merge-verification-audit.json"
-  verify_merge_requests "$evidence_dir/merge-verification-audit.json" "$base" "$merged" "$merge_read_statuses" "$merge_puts"
+  if [[ $workspace_review_actions == 0 ]]; then
+    verify_merge_requests "$evidence_dir/merge-verification-audit.json" "$base" "$merged" "$merge_read_statuses" "$merge_puts"
+  fi
   as_reviewer job "$job" >"$evidence_dir/merge-verified-shared.json"
   jq -e --arg head "$revised" --arg merge "$merged" '
     .review.evidence | .merged and (.open | not) and
@@ -1214,7 +1230,7 @@ run_swarm_review() (
   if [[ $merge_case == readback_failure ]]; then
     printf '%s\n' 'After Git data recovered, the same merge command verified the original squash without sending another request.'
   fi
-  if [[ $merge_case == poll_failure ]]; then
+  if [[ $merge_case == poll_failure && $workspace_review_actions == 0 ]]; then
     jq -e --arg uuid "$merge_request_id" --argjson status_check "$((merge_status_check && ! merge_revalidation))" '
       .merge_admission == $uuid and .merge_polls ==
         ([{actor:"reviewer", uuid:$uuid, status:503}, {actor:"reviewer", uuid:$uuid, status:200}] +

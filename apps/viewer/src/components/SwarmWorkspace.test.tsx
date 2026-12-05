@@ -571,6 +571,8 @@ it("opens exact current and retained review revisions with escaped text and reta
   expect(review_document.mock.calls[0]![0].request_id).not.toBe(review_history.mock.calls[0]![0].request_id);
   const patch = within(panel).getByRole("region", { name: "Pinned diff" });
   const comments = within(panel).getByRole("region", { name: "Inline comments" });
+  expect(within(panel).getByRole("button", { name: "Approve revision" })).toBeEnabled();
+  expect(within(panel).getByRole("button", { name: "Squash merge" })).toBeEnabled();
   expect(patch).toHaveTextContent("+<script>privateCurrent()</script>");
   expect(patch.querySelector("script")).toBeNull();
   expect(comments).toHaveTextContent("Current · Right line 8");
@@ -592,12 +594,15 @@ it("opens exact current and retained review revisions with escaped text and reta
       reviews: [{ ...current, evidence: { ...current.evidence!, ci: "passing", open: false } }] });
   });
   expect(within(panel).getByText("Pull request closed")).toBeVisible();
+  expect(within(panel).queryByRole("button", { name: "Squash merge" })).not.toBeInTheDocument();
   expect(patch).toBeInTheDocument();
   expect(review_document).toHaveBeenCalledTimes(1);
 
   fireEvent.change(within(panel).getByRole("combobox", { name: "Review revision" }), { target: { value: "1" } });
   expect(patch).not.toBeInTheDocument();
   expect(await within(panel).findByText("Retained commit comparison")).toBeVisible();
+  expect(within(panel).queryByRole("button", { name: "Approve revision" })).not.toBeInTheDocument();
+  expect(within(panel).getByText("Saved GitHub actions")).toBeVisible();
   const historical = history.revisions[1]!.evidence;
   expect(review_document).toHaveBeenNthCalledWith(2, {
     connection_id: "reviewer-connection", job: "worker", request_id: expect.any(String),
