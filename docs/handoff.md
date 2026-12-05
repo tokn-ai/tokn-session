@@ -16,7 +16,7 @@ daemon request before launch. A loopback project service imports the Git board
 and keeps a live brief, member roster, tasks and handoffs. Teammates redeem
 one-use invitations into distinct profiles pinned to the project host.
 Project watches reconnect by revision and recheck membership on every update.
-The local Tokn Viewer desktop sidebar opens an existing Swarm teammate profile.
+The local Tokn Viewer desktop sidebar opens the Dashboard with an existing teammate profile.
 Its typed, window-scoped connection follows shared task and worker activity,
 worktree state, linked PR/CI evidence, and artifact decisions. Credentials,
 certificate pins, and runner-local records stay in the native backend.

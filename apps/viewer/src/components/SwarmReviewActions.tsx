@@ -7,14 +7,14 @@ import type {
 import { swarmErrorCode } from "./SwarmWorktreeInspection";
 
 const PROBLEMS = {
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   busy: "Another GitHub review action is finishing. Check its status shortly.",
   cancelled: "The review action was interrupted. Check its status before submitting again.",
   closed: "Reconnect to check the GitHub action.",
   cursor_reset: "Reconnect and open the pinned review again.",
   forge_unavailable: "Could not reach GitHub with the local GitHub CLI account.",
-  invalid_profile: "Reconnect with the original Swarm teammate profile.",
-  invalid_state_dir: "Tokn could not open the local Swarm state folder.",
+  invalid_profile: "Reconnect with the original Dashboard teammate profile.",
+  invalid_state_dir: "Tokn could not open the local Dashboard state folder.",
   protocol_error: "Tokn could not verify this GitHub action.",
   review_action_account_changed: "The local GitHub account changed. Use the original account to check the saved action.",
   review_action_unavailable: "The selected GitHub action is unavailable for this review.",

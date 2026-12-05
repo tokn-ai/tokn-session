@@ -3,15 +3,15 @@ import { inspectSwarmWorktree } from "../lib/tauri";
 import type { SwarmLocalWorktree, SwarmWorktreeInspectionError } from "../lib/types";
 
 const PROBLEMS = {
-  not_local_runner: "Inspect this worktree on the runner that dispatched the worker. If it used a custom Swarm state folder, choose that folder.",
-  invalid_state_dir: "Enter the absolute path to the Swarm state folder used to dispatch this worker.",
+  not_local_runner: "Inspect this worktree on the runner that dispatched the worker. If it used a custom Dashboard state folder, choose that folder.",
+  invalid_state_dir: "Enter the absolute path to the Dashboard state folder used to dispatch this worker.",
   invalid_profile: "Reconnect using the teammate profile that dispatched this worker.",
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   unavailable: "Worktree inspection is unavailable. Check the project host and try again.",
-  cursor_reset: "Project activity changed. Refresh the Swarm connection and try again.",
+  cursor_reset: "Project activity changed. Refresh the Dashboard connection and try again.",
   protocol_error: "Tokn could not verify the local worktree inspection.",
-  closed: "The Swarm connection closed. Reconnect to inspect the worktree.",
-  busy: "Tokn is finishing a Swarm request. Try again.",
+  closed: "The Dashboard connection closed. Reconnect to inspect the worktree.",
+  busy: "Tokn is finishing a Dashboard request. Try again.",
 } satisfies Record<SwarmWorktreeInspectionError, string>;
 
 const STATUS_LABELS = {
@@ -88,7 +88,7 @@ export function SwarmWorktreeInspection({ connection_id, job, task, on_connectio
     : view.kind === "result" || view.kind === "error" ? "Inspect again" : "Inspect local worktree";
   return <form className="swarm-workspace__inspection" onSubmit={(event) => { void inspect(event); }}>
     {custom_state_dir !== null && <label className="swarm-workspace__inspection-folder">
-      Local Swarm state folder
+      Local Dashboard state folder
       <input type="text" autoComplete="off" spellCheck={false} required disabled={loading} value={custom_state_dir}
         onChange={(event) => setCustomStateDir(event.target.value)} />
     </label>}

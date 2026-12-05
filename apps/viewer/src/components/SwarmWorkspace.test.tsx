@@ -115,12 +115,14 @@ afterEach(cleanup);
 it("shows one task at a time with all workers and each exact review linked by job", async () => {
   const on_sidebar_open = vi.fn();
   const { unmount } = render(<SwarmWorkspace on_sidebar_open={on_sidebar_open} />);
+  expect(screen.getByRole("main", { name: "Dashboard" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Open sessions" }));
   expect(on_sidebar_open).toHaveBeenCalledOnce();
   expect(open).not.toHaveBeenCalled();
   connect();
 
   const details = await screen.findByRole("region", { name: "publish-export" });
+  expect(screen.getByRole("navigation", { name: "Dashboard tasks" })).toBeInTheDocument();
   expect(open).toHaveBeenCalledWith({ profile_dir: "~/fixtures/reviewer", port: 7668 });
   expect(watch).toHaveBeenCalledWith({ connection_id: "reviewer-connection", after: 5 });
   expect(within(details).getByText("Assigned to river · Open")).toBeInTheDocument();
@@ -302,13 +304,13 @@ it("allows a custom local state folder after runner verification fails and rejec
   expect(await screen.findByRole("alert")).toHaveTextContent("on the runner that dispatched the worker");
   expect(screen.queryByText(/private\/runner/)).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Use a custom state folder" }));
-  const folder = screen.getByRole("textbox", { name: "Local Swarm state folder" });
+  const folder = screen.getByRole("textbox", { name: "Local Dashboard state folder" });
   const submit = screen.getByRole("button", { name: "Inspect with state folder" });
   expect(submit).toBeDisabled();
   const state_dir = "/fixture/local/state with spaces ";
   fireEvent.change(folder, { target: { value: state_dir } });
   fireEvent.click(submit);
-  expect(await screen.findByRole("alert")).toHaveTextContent("Enter the absolute path to the Swarm state folder");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Enter the absolute path to the Dashboard state folder");
   expect(inspect).toHaveBeenNthCalledWith(2, { connection_id: "reviewer-connection", job: "parallel", state_dir });
   expect(screen.queryByText(/private\/incorrect/)).not.toBeInTheDocument();
 
@@ -432,7 +434,7 @@ it("releases a late open after cancellation and ignores results after disconnect
   expect(close).toHaveBeenCalledWith("reviewer-connection");
   expect(screen.queryByText("Late watch data")).not.toBeInTheDocument();
   expect(screen.queryByText("Export examples")).not.toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: "Open a Swarm project" })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Open a Dashboard project" })).toBeInTheDocument();
 });
 
 function reviewFixture() {

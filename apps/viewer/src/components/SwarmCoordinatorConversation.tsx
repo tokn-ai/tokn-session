@@ -10,7 +10,7 @@ import { swarmErrorCode } from "./SwarmWorktreeInspection";
 
 const REFRESH_MS = 2500;
 const PROBLEMS = {
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   closed: "Reconnect to open your private conversation.",
   coordinator_changed: "Your private coordinator changed. Reopen the conversation to continue.",
   coordinator_unavailable: "Waiting for the local coordinator history to become available…",

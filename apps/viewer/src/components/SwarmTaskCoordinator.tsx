@@ -12,7 +12,7 @@ import "./SwarmTaskCoordinator.css";
 
 export const SWARM_COORDINATOR_PROBLEMS = {
   invalid_profile: "Reconnect with the original teammate profile.",
-  access_revoked: "This profile no longer has access to the Swarm project.",
+  access_revoked: "This profile no longer has access to the Dashboard project.",
   unavailable: "Could not reach the project or private coordinator. Try again.",
   cursor_reset: "Reconnect to refresh the shared task.",
   protocol_error: "Tokn could not verify the coordinator request.",
@@ -202,7 +202,7 @@ export function SwarmTaskCoordinator({ project_id, member_id, member_name, task,
       : !coordinator ? <p className="swarm-workspace__muted" role="status">Start a private coordinator for this profile to send an outcome.</p>
       : <dl className="swarm-workspace__facts">
         <div><dt>Recipient</dt><dd>{member_name}’s {swarmCoordinatorProviderLabel(coordinator.provider)} coordinator</dd></div>
-        <div><dt>Coordinator status</dt><dd>{READINESS[coordinator.status]} · {coordinator.tools_enabled ? "Swarm tools enabled" : "Conversation only"}</dd></div>
+        <div><dt>Coordinator status</dt><dd>{READINESS[coordinator.status]} · {coordinator.tools_enabled ? "Dashboard tools enabled" : "Conversation only"}</dd></div>
         <div><dt>Selected task</dt><dd>{task}</dd></div>
         <div><dt>Board revision</dt><dd>{board_revision}</dd></div>
       </dl>}

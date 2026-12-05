@@ -213,7 +213,7 @@ export function Sidebar({
           </button>}
           {on_swarm_open && <button type="button" className="workspace-nav"
             aria-current={swarm_selected ? "page" : undefined} onClick={on_swarm_open}>
-            <BranchIcon />Swarm
+            <BranchIcon />Dashboard
           </button>}
         </nav>}
         {(on_new_session || on_add_project) && <div className="sidebar__creation">

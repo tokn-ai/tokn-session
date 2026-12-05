@@ -28,7 +28,7 @@ vi.mock("../components/RelayConnection", () => ({ RelayConnection: () => null })
 vi.mock("../components/Conversation", () => ({ Conversation: ({ session }: { session: SessionSummary | null }) =>
   <main aria-label="Saved conversation">{session?.title ?? "Choose a session"}</main> }));
 vi.mock("../components/SwarmWorkspace", () => ({ SwarmWorkspace: ({ on_sidebar_open }: { on_sidebar_open: () => void }) =>
-  <main className="swarm-workspace"><h1 tabIndex={-1}>Swarm</h1><button className="mobile-sidebar-button" onClick={on_sidebar_open}>Open sessions</button></main> }));
+  <main className="swarm-workspace"><h1 tabIndex={-1}>Dashboard</h1><button className="mobile-sidebar-button" onClick={on_sidebar_open}>Open sessions</button></main> }));
 vi.mock("../components/SessionInbox", () => ({ SessionInbox: () =>
   <main className="inbox-heading"><h1 tabIndex={-1}>Session inbox</h1></main> }));
 vi.mock("../components/Sidebar", () => ({ Sidebar: ({ drafts = [], on_new_session, on_draft_select, on_session_select,
@@ -40,7 +40,7 @@ vi.mock("../components/Sidebar", () => ({ Sidebar: ({ drafts = [], on_new_sessio
   <button onClick={on_collapse}>Collapse sessions</button>
   <input type="search" aria-label="Search sessions" />
   <button onClick={on_workspace_open} aria-current={workspace_selected ? "page" : undefined}>Workspace</button>
-  {on_swarm_open && <button onClick={on_swarm_open} aria-current={swarm_selected ? "page" : undefined}>Swarm</button>}
+  {on_swarm_open && <button onClick={on_swarm_open} aria-current={swarm_selected ? "page" : undefined}>Dashboard</button>}
   <button onClick={on_new_session}>New session</button><button onClick={() => on_session_select("pi:existing")}>Existing session</button>
   {drafts.map((draft) => <button key={draft.draft_id} data-testid="draft-row" onClick={() => on_draft_select(draft.draft_id)}>{draft.prompt || "Empty draft"}</button>)}
 </nav> }));
@@ -245,17 +245,17 @@ describe("draft selection in the viewer", () => {
   });
 });
 
-describe("Swarm navigation in the viewer", () => {
+describe("Dashboard navigation in the viewer", () => {
   it("opens a local project surface and returns to existing sessions, drafts, and the inbox", async () => {
     calls.inspector_open = true;
     render(<SessionDraftsProvider enabled><ViewerPage /></SessionDraftsProvider>);
     expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
     expect(screen.getByLabelText("Conversation status")).toHaveTextContent("Available");
 
-    fireEvent.click(screen.getByRole("button", { name: "Swarm" }));
-    const heading = screen.getByRole("heading", { name: "Swarm" });
+    fireEvent.click(screen.getByRole("button", { name: "Dashboard" }));
+    const heading = screen.getByRole("heading", { name: "Dashboard" });
     await waitFor(() => expect(heading).toHaveFocus());
-    expect(screen.getByRole("button", { name: "Swarm" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "Dashboard" })).toHaveAttribute("aria-current", "page");
     expect(calls.mobile_sidebar).toHaveBeenCalledWith(false);
     expect(calls.viewer_visible).toHaveBeenLastCalledWith(false);
     expect(calls.clear).not.toHaveBeenCalled();
@@ -273,12 +273,12 @@ describe("Swarm navigation in the viewer", () => {
     expect(calls.viewer_visible).toHaveBeenLastCalledWith(true);
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     fireEvent.change(screen.getByRole("textbox", { name: "First message" }), { target: { value: "Keep this draft" } });
-    fireEvent.click(screen.getByRole("button", { name: "Swarm" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dashboard" }));
     expect(screen.queryByRole("textbox", { name: "First message" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Keep this draft" }));
     expect(screen.getByRole("textbox", { name: "First message" })).toHaveValue("Keep this draft");
 
-    fireEvent.click(screen.getByRole("button", { name: "Swarm" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dashboard" }));
     fireEvent.click(screen.getByRole("button", { name: "Workspace" }));
     expect(screen.getByRole("heading", { name: "Session inbox" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Workspace" })).toHaveAttribute("aria-current", "page");
@@ -286,10 +286,10 @@ describe("Swarm navigation in the viewer", () => {
   });
 
   it.each([{ remote: true, desktop: true }, { remote: false, desktop: false }])(
-    "withholds Swarm when remote=$remote and desktop=$desktop", ({ remote, desktop }) => {
+    "withholds Dashboard when remote=$remote and desktop=$desktop", ({ remote, desktop }) => {
       calls.desktop = desktop;
       render(<SessionDraftsProvider enabled><ViewerPage remote={remote} /></SessionDraftsProvider>);
-      expect(screen.queryByRole("button", { name: "Swarm" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Dashboard" })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Workspace" })).toBeInTheDocument();
     },
   );
