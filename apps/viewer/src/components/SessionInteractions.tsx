@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { useSessionInteractions, type InteractionSubmission } from "../lib/useSessionInteractions";
+import { useSessionInteractions, type InteractionSubmission, type ScopedSessionInteractions } from "../lib/useSessionInteractions";
 import type { SessionInteraction, SessionInteractionQuestion, SessionInteractionResponse, SessionSummary } from "../lib/types";
 import "./SessionInteractions.css";
 
@@ -7,13 +7,14 @@ const MAX_ANSWER_LENGTH = 16_384;
 interface QuestionDraft { selected_indices: number[]; text: string }
 const emptyDraft = (): QuestionDraft => ({ selected_indices: [], text: "" });
 
-export function SessionInteractions({ session, refresh_key = 0, on_accepted }: {
-  session: SessionSummary | null;
+export function SessionInteractions({ session, refresh_key = 0, on_accepted, scoped }: {
+  session: Pick<SessionSummary, "session_key" | "provider" | "is_subagent"> | null;
   refresh_key?: number;
   on_accepted?: (session_key: string) => void;
+  scoped?: ScopedSessionInteractions;
 }) {
   const enabled = !!session && ["zcode", "qoder", "grok", "opencode", "dsh"].includes(session.provider) && !session.is_subagent;
-  const requests = useSessionInteractions(enabled ? session.session_key : null, refresh_key, on_accepted);
+  const requests = useSessionInteractions(enabled ? session.session_key : null, refresh_key, on_accepted, scoped);
   const drafts = useRef(new Map<string, Record<string, QuestionDraft>>());
   useEffect(() => {
     const snapshot = requests.snapshot;

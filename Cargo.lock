@@ -7149,6 +7149,7 @@ dependencies = [
  "tokn-interaction-core",
  "tokn-session-daemon",
  "tokn-session-storage",
+ "tokn-viewer-core",
  "tower",
  "uuid",
 ]

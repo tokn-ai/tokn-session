@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use super::{CommandResult, SwarmConnections};
 
+pub(crate) mod conversation;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CoordinatorRequest {

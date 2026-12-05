@@ -76,11 +76,18 @@ repository, branch, checkout and base commits, and selected tool access. The
 confirmed start keeps its original request ID through reconnects. A saved
 start can check its status after reopening and ask for the original first
 message if it still needs admission. The package can restore the coordinator's
-local tool broker. Opening the private transcript still uses the CLI.
+local tool broker. The task view can open the connected teammate's recent
+private conversation even when the session is outside the Viewer list. It
+resolves the exact managed admission and keeps the current runtime's questions
+and permissions inside the same window and profile. Reopen the conversation
+after reconnecting to refresh its history and pending requests.
 `SWARM_FIXTURE_WORKSPACE_COORDINATOR_START=1` runs real Grok and OpenCode
 coordinator setup with two profiles and a dropped startup reply.
 `SWARM_FIXTURE_WORKSPACE_TASK_INTAKE=1` exercises the Viewer connection's native
 intake and recovery using separate profiles and real Grok and OpenCode processes.
+Use `SWARM_FIXTURE_WORKSPACE_COORDINATOR_CONVERSATION=1` to check the private
+transcript, permission response, profile isolation, and reconnect with real
+Grok and OpenCode coordinators.
 Full managed snapshots, including
 pending dialog input, are delivered on the native event stream. Project
 assignees can preview and confirm a new linked Git worktree at a chosen local

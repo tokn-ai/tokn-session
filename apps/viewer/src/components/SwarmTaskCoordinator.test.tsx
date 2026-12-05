@@ -1,19 +1,47 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { getSwarmCoordinatorTaskStatus, readSwarmPrivateCoordinator, sendSwarmCoordinatorTask } from "../lib/tauri";
-import type { SwarmCoordinatorTaskIntent, SwarmCoordinatorTaskReceipt } from "../lib/types";
+import {
+  getSwarmCoordinatorTaskStatus, readSwarmCoordinatorConversation, readSwarmCoordinatorInteractions,
+  readSwarmPrivateCoordinator, respondSwarmCoordinatorInteraction, sendSwarmCoordinatorTask,
+} from "../lib/tauri";
+import type { SwarmCoordinatorConversation, SwarmCoordinatorTaskIntent, SwarmCoordinatorTaskReceipt } from "../lib/types";
 import { SwarmCoordinatorProvider, SwarmTaskCoordinator } from "./SwarmTaskCoordinator";
 
 vi.mock("../lib/tauri", () => ({
   getSwarmCoordinatorTaskStatus: vi.fn(),
+  readSwarmCoordinatorConversation: vi.fn(),
+  readSwarmCoordinatorInteractions: vi.fn(),
   readSwarmPrivateCoordinator: vi.fn(),
+  respondSwarmCoordinatorInteraction: vi.fn(),
   sendSwarmCoordinatorTask: vi.fn(),
+}));
+
+vi.mock("../lib/transport", () => ({
+  viewerStorageScope: () => "local",
+  captureTransport: () => ({
+    invoke: () => { throw new Error("Private conversations must use the Swarm connection"); },
+    on_close: () => () => {},
+    listen: async () => () => {},
+  }),
 }));
 
 const read = vi.mocked(readSwarmPrivateCoordinator);
 const send = vi.mocked(sendSwarmCoordinatorTask);
 const status = vi.mocked(getSwarmCoordinatorTaskStatus);
 const ready = { coordinator_id: "owner-coordinator", provider: "grok", status: "ready", tools_enabled: true } as const;
+const conversation: SwarmCoordinatorConversation = {
+  coordinator_id: ready.coordinator_id,
+  request_id: "managed-admission",
+  session: { session_id: "private-native-session", provider: "grok", title: null, is_running: true },
+  timeline: {
+    events: [{
+      event_key: "event-1", type: "message", timestamp: null, role: "user", title: "Input",
+      summary: "Private export request", summary_truncated: false,
+    }],
+    has_earlier: false,
+    total_events: 1,
+  },
+};
 
 function receipt(intent: SwarmCoordinatorTaskIntent): SwarmCoordinatorTaskReceipt {
   return { coordinator_id: intent.coordinator_id, request_id: intent.request_id, status: "accepted" };
@@ -28,6 +56,9 @@ function Workspace({ connection_id = "original", member_id = "owner", task = "up
 beforeEach(() => {
   vi.resetAllMocks();
   read.mockResolvedValue(ready);
+  vi.mocked(readSwarmCoordinatorInteractions).mockImplementation(async ({ coordinator_id }) => ({
+    session_key: coordinator_id, runtime_id: null, instance_id: null, interactions: [],
+  }));
 });
 afterEach(cleanup);
 
@@ -53,6 +84,86 @@ it("shows the private recipient and sends the exact displayed task once", async 
   });
   expect(status).not.toHaveBeenCalled();
   expect(screen.getByRole("textbox", { name: "Outcome" })).toHaveValue("");
+});
+
+it("opens the exact conversation without session-list navigation and answers its own pending permission", async () => {
+  const scope = { connection_id: "original", coordinator_id: ready.coordinator_id };
+  const pending = vi.mocked(readSwarmCoordinatorInteractions);
+  pending.mockResolvedValue({
+    session_key: ready.coordinator_id, runtime_id: "private-runtime", instance_id: "instance", interactions: [{
+      interaction_id: "read-repo", kind: "permission", title: "Read repository", details: null,
+      response_pending: false, questions: [], permission_decisions: ["allow_once", "deny"],
+    }],
+  });
+  vi.mocked(readSwarmCoordinatorConversation).mockResolvedValue(conversation);
+  const respond = vi.mocked(respondSwarmCoordinatorInteraction);
+  respond.mockImplementation(async (_, request) => {
+    pending.mockResolvedValue({ session_key: ready.coordinator_id, runtime_id: "private-runtime", instance_id: "instance", interactions: [] });
+    return { request_id: request.request_id, status: "accepted", message: "Accepted" };
+  });
+
+  render(<Workspace />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  await screen.findByText("Private export request");
+  expect(readSwarmCoordinatorConversation).toHaveBeenCalledExactlyOnceWith(scope);
+  expect(pending).toHaveBeenCalledWith(scope);
+  const allow = await screen.findByRole("button", { name: "Allow once" });
+  await waitFor(() => expect(allow).toBeEnabled());
+  fireEvent.click(allow);
+  expect(respond).toHaveBeenCalledExactlyOnceWith(scope, {
+    session_key: ready.coordinator_id, request_id: expect.any(String), runtime_id: "private-runtime",
+    instance_id: "instance", interaction_id: "read-repo", response: { type: "permission", decision: "allow_once" },
+  });
+  await waitFor(() => expect(screen.queryByText("Read repository")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: "Close conversation" }));
+  expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
+});
+
+it("drops a delayed private read on profile switch and reopens only through the original profile", async () => {
+  let finish!: (value: SwarmCoordinatorConversation) => void;
+  const transcript = vi.mocked(readSwarmCoordinatorConversation);
+  transcript.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const panel = render(<Workspace />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  await screen.findByText("Opening your private conversation…");
+
+  read.mockResolvedValue({ ...ready, coordinator_id: "other-coordinator" });
+  transcript.mockResolvedValue({ ...conversation, coordinator_id: "other-coordinator", timeline: { ...conversation.timeline, events: [] } });
+  panel.rerender(<Workspace connection_id="other-connection" member_id="reviewer" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  await screen.findByText("No conversation activity yet.");
+  await act(async () => { finish(conversation); });
+  expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
+  expect(readSwarmCoordinatorInteractions).not.toHaveBeenCalledWith({
+    connection_id: "original", coordinator_id: ready.coordinator_id,
+  });
+
+  read.mockResolvedValue(ready);
+  transcript.mockResolvedValue(conversation);
+  panel.rerender(<Workspace connection_id="reconnected" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  await screen.findByText("Private export request");
+  expect(transcript).toHaveBeenLastCalledWith({ connection_id: "reconnected", coordinator_id: ready.coordinator_id });
+});
+
+it("clears the conversation while the local daemon reconnects and restores the same admission", async () => {
+  const transcript = vi.mocked(readSwarmCoordinatorConversation);
+  transcript.mockResolvedValueOnce(conversation).mockRejectedValueOnce("coordinator_unavailable").mockResolvedValue(conversation);
+  render(<Workspace />);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Open private conversation" }));
+    await act(async () => {});
+    expect(screen.getByText("Private export request")).toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.getByRole("alert")).toHaveTextContent("Waiting for the local coordinator history");
+    expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.getByText("Private export request")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("checks the original request after reconnect and board movement even if the target changed", async () => {

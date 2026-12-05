@@ -1,8 +1,8 @@
 //! Public live interaction views. Native callback envelopes stay with their adapter.
 use serde::{Deserialize, Serialize};
-use tokn_interaction_core::{
-  InteractionKind, InteractionResponse, PermissionDecision, QuestionItem, runtime::RuntimeRecovery,
-};
+use tokn_interaction_core::{InteractionKind, QuestionItem, runtime::RuntimeRecovery};
+
+pub use tokn_interaction_core::{InteractionResponse, PermissionDecision};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,7 +10,7 @@ pub struct SessionInteractionsRequest {
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionInteraction {
   pub interaction_id: String,
   pub kind: InteractionKind,
@@ -21,7 +21,7 @@ pub struct SessionInteraction {
   pub response_pending: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionInteractions {
   pub session_key: String,
   pub runtime_id: Option<String>,

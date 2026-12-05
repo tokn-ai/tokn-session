@@ -40,6 +40,8 @@ struct Connected {
   feedback: tokio::sync::Mutex<()>,
   dispatch: tokio::sync::Mutex<()>,
   coordinator: tokio::sync::Mutex<()>,
+  coordinator_conversation: tokio::sync::Mutex<()>,
+  coordinator_interactions: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -250,6 +252,8 @@ impl SwarmConnections {
       feedback: tokio::sync::Mutex::new(()),
       dispatch: tokio::sync::Mutex::new(()),
       coordinator: tokio::sync::Mutex::new(()),
+      coordinator_conversation: tokio::sync::Mutex::new(()),
+      coordinator_interactions: tokio::sync::Mutex::new(()),
     }));
     Ok(())
   }
@@ -777,6 +781,9 @@ mod tests {
         coordinator::swarm_coordinator_start_status,
         coordinator::swarm_send_coordinator_task,
         coordinator::swarm_coordinator_task_status,
+        coordinator::conversation::swarm_coordinator_conversation,
+        coordinator::conversation::swarm_coordinator_interactions,
+        coordinator::conversation::swarm_respond_coordinator_interaction,
         swarm_inspect_worktree,
         swarm_review_history,
         swarm_inspect_review,
@@ -935,6 +942,37 @@ mod tests {
     );
     assert!(rejected.is_err());
     assert_ne!(rejected, Err(json!("closed")));
+    for command in ["swarm_coordinator_conversation", "swarm_coordinator_interactions"] {
+      assert_eq!(
+        invoke(
+          &window,
+          command,
+          json!({ "connection_id": unknown, "coordinator_id": job })
+        ),
+        Err(json!("closed"))
+      );
+      let forged = invoke(
+        &window,
+        command,
+        json!({ "connection_id": unknown, "coordinator_id": job, "session_key": "arbitrary session" }),
+      );
+      assert!(forged.is_err());
+      assert_ne!(forged, Err(json!("closed")));
+    }
+    let response = json!({
+      "connection_id": unknown, "coordinator_id": job, "request_id": Uuid::new_v4(),
+      "runtime_id": "runtime", "instance_id": "instance", "interaction_id": "dialog",
+      "response": { "type": "permission", "decision": "allow_once" }
+    });
+    assert_eq!(
+      invoke(&window, "swarm_respond_coordinator_interaction", response.clone()),
+      Err(json!("closed"))
+    );
+    let mut forged = response;
+    forged["session_key"] = json!("arbitrary session");
+    let rejected = invoke(&window, "swarm_respond_coordinator_interaction", forged);
+    assert!(rejected.is_err());
+    assert_ne!(rejected, Err(json!("closed")));
     assert_eq!(
       invoke(
         &window,
@@ -1016,6 +1054,14 @@ mod tests {
     let state = app.state::<SwarmConnections>();
     let (main_id, main) = state.begin("main").unwrap();
     let (_, peer_cancel) = state.begin("peer").unwrap();
+    assert_eq!(
+      invoke(
+        &peer,
+        "swarm_coordinator_conversation",
+        json!({ "connection_id": main_id, "coordinator_id": job }),
+      ),
+      Err(json!("closed"))
+    );
     assert_eq!(
       invoke(
         &peer,

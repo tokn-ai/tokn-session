@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokn_session_daemon::DaemonClient;
+use tokn_viewer_core::model::SessionSummary;
 use uuid::Uuid;
 
 use crate::worktree::{self, WorktreeTarget};
@@ -56,6 +57,28 @@ pub(crate) struct Receipt {
   pub(crate) creation_input_state: Option<FirstInputState>,
   pub(crate) message: Option<String>,
   pub(crate) last_turn_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConversationReceipt {
+  #[serde(flatten)]
+  receipt: Receipt,
+  session: Option<SessionSummary>,
+}
+
+impl ConversationReceipt {
+  fn verified_history(mut self) -> Result<(Receipt, Option<SessionSummary>)> {
+    if let Some(summary) = &mut self.session {
+      ensure!(
+        self.receipt.session_key.as_deref() == Some(summary.session_key.as_str())
+          && self.receipt.session_id.as_deref() == Some(summary.session_id.as_str())
+          && self.receipt.provider == summary.provider.as_str(),
+        "The daemon returned history for a different managed session"
+      );
+      summary.is_running = matches!(self.receipt.status, SessionStatus::Running | SessionStatus::Stopping);
+    }
+    Ok((self.receipt, self.session))
+  }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -275,13 +298,24 @@ impl Managed {
   }
 
   pub(crate) async fn status(&self, request_id: Uuid) -> Result<Option<Receipt>> {
-    let receipt: Option<Receipt> = self
-      .request("get_managed_session", json!({"request_id": request_id}))
-      .await?;
+    let receipt: Option<Receipt> = self.managed_receipt(request_id).await?;
     if receipt.as_ref().is_some_and(|receipt| receipt.request_id != request_id) {
       return Err(ReceiptMismatch("The daemon returned a receipt for a different dispatch request".into()).into());
     }
     Ok(receipt)
+  }
+
+  pub(crate) async fn conversation(&self, request_id: Uuid) -> Result<Option<(Receipt, Option<SessionSummary>)>> {
+    let Some(response): Option<ConversationReceipt> = self.managed_receipt(request_id).await? else {
+      return Ok(None);
+    };
+    response.verified_history().map(Some)
+  }
+
+  async fn managed_receipt<T: DeserializeOwned>(&self, request_id: Uuid) -> Result<Option<T>> {
+    self
+      .request("get_managed_session", json!({"request_id": request_id}))
+      .await
   }
 
   pub(crate) async fn live(&self, receipt: &Receipt) -> Result<Option<Live>> {
@@ -329,4 +363,60 @@ fn matching_receipt(receipt: Receipt, request_id: Uuid, project_id: &str, provid
     "The daemon returned a dispatch receipt for a different request, project, or provider"
   );
   Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn managed_conversation_accepts_only_summary_for_the_receipt_history() {
+    let response = json!({
+      "revision": 5,
+      "request_id": Uuid::new_v4(),
+      "project_id": "local-project",
+      "provider": "opencode",
+      "status": "idle",
+      "session_key": "verified-history-key",
+      "session_id": "native-id",
+      "session": {
+        "session_key": "verified-history-key",
+        "session_id": "native-id",
+        "provider": "opencode",
+        "is_subagent": false,
+        "child_count": 0,
+        "has_unread": false,
+        "has_unread_descendant": false,
+        "unread_final_count": 0,
+        "unread_descendant_count": 0,
+        "is_running": false,
+        "has_running_descendant": false,
+        "question_attention": {"required_count": 0, "available_count": 0},
+      },
+    });
+    let decode = |value| serde_json::from_value::<ConversationReceipt>(value).unwrap();
+    let mut idle = response.clone();
+    idle["session"]["is_running"] = true.into();
+    let (_, summary) = decode(idle).verified_history().unwrap();
+    assert!(!summary.unwrap().is_running);
+
+    let mut running = response.clone();
+    running["status"] = "running".into();
+    let (_, summary) = decode(running).verified_history().unwrap();
+    assert!(summary.unwrap().is_running);
+
+    let mut pending = response.clone();
+    pending["session"] = Value::Null;
+    let (_, summary) = decode(pending).verified_history().unwrap();
+    assert!(summary.is_none());
+    for (field, other_value) in [
+      ("session_key", "different-history-key"),
+      ("session_id", "another-native-id"),
+      ("provider", "grok"),
+    ] {
+      let mut different = response.clone();
+      different["session"][field] = other_value.into();
+      assert!(decode(different).verified_history().is_err());
+    }
+  }
 }

@@ -20,6 +20,7 @@ use crate::project::stop::{StopTarget, Stops};
 use crate::project::worker_grants::{self, GrantArgs};
 use crate::{print_json, print_line, terminal_text};
 
+mod conversation;
 mod peer_import;
 mod peer_route;
 mod startup;
@@ -27,6 +28,7 @@ mod task_intake;
 mod tool_broker;
 mod tool_calls;
 mod workspace_broker;
+pub(super) use conversation::Conversation;
 pub(super) use peer_import::{ImportResolution, import};
 pub(super) use startup::{StartupError, StartupPlan, confirm_workspace_start, has_binding, workspace_start_status};
 pub use startup::{

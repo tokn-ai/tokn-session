@@ -31,7 +31,10 @@ pub use super::coordinator::{
 pub use super::review_job::{
   FeedbackReceipt as WorkspaceFeedbackReceipt, FeedbackReceiptDelivery as WorkspaceFeedbackDelivery,
 };
-pub use coordinator::{WorkspaceCoordinatorDelivery, WorkspaceCoordinatorTaskReceipt, WorkspaceCoordinatorTaskRequest};
+pub use coordinator::{
+  WorkspaceCoordinatorConversation, WorkspaceCoordinatorDelivery, WorkspaceCoordinatorTaskReceipt,
+  WorkspaceCoordinatorTaskRequest,
+};
 pub use dispatch::{
   WorkspaceDispatchCheckout, WorkspaceDispatchPreview, WorkspaceDispatchProject, WorkspaceDispatchProvider,
   WorkspaceDispatchSelection, WorkspaceDispatchStatus, WorkspaceDispatchWorker,

@@ -289,7 +289,7 @@ pub struct ProviderBody {
   pub failed_jobs: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionSummary {
   pub session_key: String,
   pub session_id: String,
@@ -331,7 +331,7 @@ pub struct SessionSummary {
   pub question_attention: QuestionAttention,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionAttention {
   pub required_count: u64,
   pub available_count: u64,
@@ -344,7 +344,7 @@ pub struct OutstandingQuestion {
   pub unanswered_count: usize,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryStatus {
   Complete,

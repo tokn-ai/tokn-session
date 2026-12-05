@@ -142,6 +142,22 @@ export interface SwarmPrivateCoordinator {
   tools_enabled: boolean;
 }
 
+export interface SwarmCoordinatorConversationRequest {
+  connection_id: string;
+  coordinator_id: string;
+}
+
+export interface SwarmCoordinatorConversation {
+  coordinator_id: string;
+  request_id: string;
+  session: Pick<SessionSummary, "session_id" | "provider" | "title" | "is_running">;
+  timeline: {
+    events: Pick<EventSummary, "event_key" | "type" | "timestamp" | "role" | "title" | "summary" | "summary_truncated" | "is_bookkeeping">[];
+    has_earlier: boolean;
+    total_events: number;
+  };
+}
+
 export const SWARM_COORDINATOR_PROVIDERS = ["grok", "opencode"] as const;
 export type SwarmCoordinatorProviderName = typeof SWARM_COORDINATOR_PROVIDERS[number];
 

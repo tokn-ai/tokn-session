@@ -138,8 +138,12 @@ opencode_coordinator_turn() {
     fi
     grep -Eiq 'start a private coordinator|not available|forbidden' "$record-outsider.log"
   fi
-  project "$client" coordinator answer <<<"$response" >"$record-answer.json"
-  jq -e '.status == "accepted" or .status == "pending"' "$record-answer.json" >/dev/null
+  if [[ ${workspace_coordinator_conversation:-0} == 1 && $phase == answer ]]; then
+    workspace_coordinator_conversation_answer "$client" "$team_task" "$response" permission
+  else
+    project "$client" coordinator answer <<<"$response" >"$record-answer.json"
+    jq -e '.status == "accepted" or .status == "pending"' "$record-answer.json" >/dev/null
+  fi
   wait "$send_pid"
   jq -e '.status == "accepted" or .status == "pending"' "$record-send.json" >/dev/null
   wait_for "the native OpenCode $phase turn settles" 160 0.25 \
@@ -211,6 +215,10 @@ run_opencode_coordination() {
   project "$observer" status | jq -e --arg task "$team_task" '
     any(.tasks[]; .id == $task and .assignee == "pilot" and .prompt == "OPENCODE_SWARM_WORKER_PROMPT")
   ' >/dev/null
+  if [[ ${workspace_coordinator_conversation:-0} == 1 ]]; then
+    workspace_coordinator_conversation_scope "$team_task" "$pilot_native" "$reviewer_native" \
+      OPENCODE_SWARM_PILOT_PRIVATE_INITIAL OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL
+  fi
 
   peer=$(new_id)
   opencode_coordinator_turn "$owner" "$pilot_native" request request_peer allow_once "OPENCODE_SWARM_REQUEST $reviewer_id $peer"
@@ -254,6 +262,10 @@ run_opencode_coordination() {
   docker exec "${provider_env[@]}" "$owner" /fixture/out/tokn-session daemon stop >/dev/null
   opencode_start_coordinator "$owner" PILOT "$coordination_cwd" "$pilot.restarted"
   jq -es '.[0].request_id == .[1].request_id and .[0].native_session_id == .[1].native_session_id' "$pilot" "$pilot.restarted" >/dev/null
+  if [[ ${workspace_coordinator_conversation:-0} == 1 ]]; then
+    workspace_coordinator_conversation_reopen "$owner" "$team_task" pilot \
+      'OPENCODE_SWARM_LAUNCH approved' OPENCODE_SWARM_REVIEWER_PRIVATE_INITIAL
+  fi
   opencode_coordinator_turn "$owner" "$pilot_native" launch_replay start_worker allow_once "OPENCODE_SWARM_LAUNCH replay"
   wait_for 'the replay keeps the original OpenCode worker' 160 0.25 opencode_coordinator_worker_receipt "$job" "$replay"
   jq -es '
