@@ -39,41 +39,60 @@ async function writeSession(home: string) {
     await appendFile(file, records.join("\n") + "\n");
     records.length = 0;
   }
+  async function appendWork(text: string) {
+    const turn_id = randomUUID();
+    record("event_msg", { type: "task_started", turn_id });
+    record("response_item", { type: "message", role: "assistant", phase: "commentary",
+      content: [{ type: "output_text", text }] });
+    record("event_msg", { type: "task_complete", turn_id });
+    await appendFile(file, records.join("\n") + "\n");
+    records.length = 0;
+  }
   record("session_meta", { id, cwd: home, timestamp: now.toISOString() });
   await appendTurn("Review empty inputs. ".repeat(1000) + promptEnd, "The parser accepts empty input. ".repeat(600) + replyEnd);
   await writeFile(join(codex, "session_index.jsonl"),
     JSON.stringify({ id, thread_name: title, updated_at: now.toISOString() }) + "\n");
-  return appendTurn;
+  return { appendTurn, appendWork };
 }
 
 interface ViewerFixture {
   url: string;
   appendTurn: (prompt: string, reply: string) => Promise<void>;
+  appendWork: (text: string) => Promise<void>;
+  restart: () => Promise<void>;
 }
 
-export async function serveFixture(home: string, use: (url: string) => Promise<void>, includeNative = false) {
+export async function serveFixture(home: string, use: (url: string, restart: () => Promise<void>) => Promise<void>, includeNative = false) {
   const token = randomUUID();
   const target = resolve(root, process.env.CARGO_TARGET_DIR || "target");
   const executable = process.platform === "win32" ? "tokn-viewer-api.exe" : "tokn-viewer-api";
-  const server = spawn(join(target, "debug", executable), [
-    "--local", "--bind", "127.0.0.1:0", "--web-root", join(root, "apps/viewer/dist"),
+  const start = (bind: string) => spawn(join(target, "debug", executable), [
+    "--local", "--bind", bind, "--web-root", join(root, "apps/viewer/dist"),
     "--index-path", join(home, "index.sqlite"), ...(includeNative ? ["--native"] : []),
   ], {
     cwd: home,
     env: { ...isolatedViewerEnvironment(home), TOKN_VIEWER_TOKEN: token },
     stdio: ["ignore", "ignore", "pipe"],
   });
-  const closed = new Promise<void>(done => server.once("close", () => done()));
-  try {
-    const endpoint = await new Promise<string>((ready, reject) => {
-      server.once("error", reject);
-      server.once("exit", code => reject(new Error(`Viewer API exited during startup (${code})`)));
-      createInterface({ input: server.stderr }).on("line", line => {
-        if (line.startsWith("Viewer listening on ")) ready(line.slice("Viewer listening on ".length));
-        else process.stderr.write(line + "\n");
-      });
+  let server = start("127.0.0.1:0");
+  let closed = new Promise<void>(done => server.once("close", () => done()));
+  const ready = () => new Promise<string>((resolve, reject) => {
+    server.once("error", reject);
+    server.once("exit", code => reject(new Error(`Viewer API exited during startup (${code})`)));
+    createInterface({ input: server.stderr }).on("line", line => {
+      if (line.startsWith("Viewer listening on ")) resolve(line.slice("Viewer listening on ".length));
+      else process.stderr.write(line + "\n");
     });
-    await use(`${endpoint}/#token=${token}`);
+  });
+  try {
+    const endpoint = await ready();
+    await use(`${endpoint}/#token=${token}`, async () => {
+      server.kill();
+      await closed;
+      server = start(new URL(endpoint).host);
+      closed = new Promise<void>(done => server.once("close", () => done()));
+      await ready();
+    });
   } finally {
     server.kill();
     await closed;
@@ -87,8 +106,8 @@ export const test = base.extend<{ fixture_home: string; viewer: ViewerFixture; d
     finally { await rm(home, { recursive: true, force: true }); }
   },
   viewer: async ({ fixture_home }, use) => {
-    const appendTurn = await writeSession(fixture_home);
-    await serveFixture(fixture_home, url => use({ url, appendTurn }));
+    const session = await writeSession(fixture_home);
+    await serveFixture(fixture_home, (url, restart) => use({ url, ...session, restart }));
   },
   demo_url: async ({ fixture_home }, use) => {
     await installDemoRollout(fixture_home);
