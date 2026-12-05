@@ -19,18 +19,21 @@ workspace_task_intake_receipt() {
 workspace_task_intake_broker() {
   local client=$1 mode=$2 coordinator=$3
   docker exec "$client" bash -eu -c '
-    mode=$1 coordinator=$2 executable=/fixture/out/tokn-swarm state=/tmp/swarm-service
+    mode=$1 coordinator=$2 executable=/fixture/out/tokn-swarm
+    state=$(realpath -e -- /tmp/swarm-service)
     daemon=/fixture/out/tokn-session profile=/tmp/swarm-profile port=7668 identity=
     case "$mode" in
       stop-cli)
         expected=("$executable" --state-dir "$state" --tokn-session "$daemon" \
           project --port "$port" --profile "$profile" coordinator serve-tools "$coordinator")
+        fields=(executable state_flag state daemon_flag daemon project port_flag port profile_flag profile coordinator_command entrypoint coordinator)
+        state_index=2
         ;;
       workspace)
-        state=$(realpath -e -- "$state")
         expected=("$executable" --swarm-coordinator-tool-service \
           "$profile/.tokn-swarm-profile/credential.json" "$port" "$state" "<profile-pin>" "$daemon" "$coordinator")
         fields=(executable entrypoint profile port state pin_format daemon coordinator)
+        state_index=4
         ;;
       *) exit 1 ;;
     esac
@@ -40,31 +43,26 @@ workspace_task_intake_broker() {
       local -a args=() mismatch=()
       [[ $(readlink "$process/exe" 2>/dev/null) == "$executable" ]] || return 1
       mapfile -d "" -t args 2>/dev/null <"$process/cmdline" || return 1
-      if [[ $mode == workspace ]]; then
-        [[ ${args[1]:-} == "${expected[1]}" ]] || return 1
-        # The native path may include a trailing separator for an existing directory.
-        if [[ ${args[4]:-} == /* ]]; then
-          args[4]=$(realpath -e -- "${args[4]}" 2>/dev/null) || args[4]=""
-        fi
-        if [[ ${args[5]:-} =~ ^[0-9a-f]{64}$ ]]; then
-          args[5]="<profile-pin>"
-        fi
-      fi
+      [[ ${args[1]:-} == "${expected[1]}" && ${args[-1]:-} == "$coordinator" ]] || return 1
       # The executable link identifies the image independently of its argv[0].
       if [[ ${#args[@]} != "${#expected[@]}" ]]; then
-        if [[ $mode == workspace ]]; then
-          printf "Workspace broker candidate has %s arguments, expected %s.\n" "${#args[@]}" "${#expected[@]}" >&2
-        fi
+        printf "%s broker candidate has %s arguments, expected %s.\n" "$mode" "${#args[@]}" "${#expected[@]}" >&2
         return 1
+      fi
+      # Both launchers may spell an existing directory with a trailing separator.
+      if [[ ${args[state_index]} == /* ]]; then
+        args[state_index]=$(realpath -e -- "${args[state_index]}" 2>/dev/null) || args[state_index]=""
+      fi
+      if [[ $mode == workspace && ${args[5]} =~ ^[0-9a-f]{64}$ ]]; then
+        args[5]="<profile-pin>"
       fi
       for index in "${!expected[@]}"; do
         if [[ $index != 0 && ${args[index]} != "${expected[index]}" ]]; then
-          if [[ $mode != workspace ]]; then return 1; fi
           mismatch+=("${fields[index]}")
         fi
       done
       if (( ${#mismatch[@]} )); then
-        printf "Workspace broker candidate differs in %s.\n" "${mismatch[*]}" >&2
+        printf "%s broker candidate differs in %s.\n" "$mode" "${mismatch[*]}" >&2
         return 1
       fi
     }
