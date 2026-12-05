@@ -57,7 +57,7 @@ coordinator_tool_expected() {
     DOCKER_TOOL_ANSWER:swarm__peer_inbox|DOCKER_TOOL_ANSWER:swarm__answer_peer) ;;
     DOCKER_TOOL_REQUEST_ROUTED_PEER:swarm__request_peer|DOCKER_TOOL_ROUTE_PEER:swarm__route_peer) ;;
     DOCKER_HANDOFF_REQUEST:swarm__request_peer) ;;
-    DOCKER_HANDOFF_EXECUTE:swarm__peer_inbox|DOCKER_HANDOFF_EXECUTE:swarm__read_task|DOCKER_HANDOFF_EXECUTE:swarm__worker_targets|DOCKER_HANDOFF_EXECUTE:swarm__start_worker) ;;
+    DOCKER_HANDOFF_IMPORT:swarm__peer_inbox|DOCKER_HANDOFF_IMPORT:swarm__read_task|DOCKER_HANDOFF_IMPORT:swarm__worker_targets|DOCKER_HANDOFF_IMPORT:swarm__start_worker) ;;
     DOCKER_HANDOFF_REPORT:swarm__peer_inbox|DOCKER_HANDOFF_REPORT:swarm__read_task|DOCKER_HANDOFF_REPORT:swarm__read_artifact|DOCKER_HANDOFF_REPORT:swarm__answer_peer) ;;
     DOCKER_HANDOFF_ACK:swarm__peer_inbox|DOCKER_HANDOFF_ACK:swarm__read_task) ;;
     DOCKER_READ_REVIEW_ARTIFACT:swarm__read_task|DOCKER_READ_REVIEW_ARTIFACT:swarm__read_artifact) ;;
@@ -76,7 +76,15 @@ drive() (
   turn=${message%% *}
   turn_state=$(mktemp -d "$evidence_dir/coordination-turn.XXXXXX")
   (
-    if printf '%s' "$message" | project "$who" coordinator send >"$turn_state/send.json" 2>"$turn_state/send.log"; then
+    # A project action can also start this native turn, using the same per-use
+    # approval checks as a directly submitted coordinator message.
+    if {
+      if [ "$#" -gt 6 ]; then
+        "${@:7}"
+      else
+        printf '%s' "$message" | project "$who" coordinator send
+      fi
+    } >"$turn_state/send.json" 2>"$turn_state/send.log"; then
       printf '%s\n' accepted >"$turn_state/result"
     else
       printf '%s\n' failed >"$turn_state/result"

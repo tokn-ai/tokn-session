@@ -33,9 +33,9 @@ const workerInterruptionPath = new RegExp(`^/worker-interruption/${uuid}$`);
 const workerInterruptions = new Map<string, number>();
 const commitSha = "([0-9a-f]{40})";
 const handoffRequest = new RegExp(`^DOCKER_HANDOFF_REQUEST ${uuid} ${uuid} ${commitSha}$`);
-const handoffExecute = new RegExp(`^DOCKER_HANDOFF_EXECUTE ${uuid} (\\d+)$`);
 const handoffReport = new RegExp(`^DOCKER_HANDOFF_REPORT ${uuid} ${uuid}$`);
 const handoffAcknowledge = new RegExp(`^DOCKER_HANDOFF_ACK ${uuid}$`);
+const handoffImportAuditPath = new RegExp(`^/handoff-import-audit/${uuid}$`);
 const handoffCapability = "DOCKER_VERIFY_EXPORT_A";
 const handoffBranch = "export-b-follow-up";
 const handoffToolId = "handoff-read-immutable-fixture";
@@ -62,7 +62,16 @@ function terminalCall(definitions: ToolDefinition[], id: string, command: string
 
 type Step = { name: string; args: Record<string, unknown> };
 type ExpectedDecision = { id: string; actor: string };
-type HandoffRun = { recipient: string; export_head: string; approved_job?: string; job?: string; verified?: boolean };
+type HandoffRun = {
+  recipient: string;
+  sender?: string;
+  peer_revision?: number;
+  export_head: string;
+  imports: number;
+  approved_job?: string;
+  job?: string;
+  verified?: boolean;
+};
 
 function decodedToolObject(value: unknown, matches: (candidate: Record<string, any>) => boolean, depth = 0): Record<string, any> | undefined {
   if (depth >= 8) return;
@@ -93,10 +102,19 @@ function handoffSummary(head: string) {
   return `SWARM_HANDOFF_VERIFIED_EXPORT_A ${head} FAIL`;
 }
 
+function decodePeerImport(query: string): Record<string, unknown> | undefined {
+  if (!query.startsWith(peerImportHeader)) return;
+  const peer = JSON.parse(query.slice(peerImportHeader.length));
+  assert(peer && typeof peer === "object" && !Array.isArray(peer), "The imported peer message must be an object");
+  return peer;
+}
+
 function checkHandoffPeer(entry: Record<string, any>, id: string, run: HandoffRun, status: "pending" | "answered") {
   assert.equal(entry.id, id);
   assert.equal(entry.recipient, run.recipient);
+  assert.equal(typeof entry.sender, "string");
   assert.notEqual(entry.sender, run.recipient);
+  if (run.sender) assert.equal(entry.sender, run.sender);
   assert.equal(entry.task, "export-b");
   assert.equal(entry.kind, "verify");
   assert.equal(entry.note, handoffNote(run.export_head));
@@ -133,12 +151,14 @@ function handoffJob(result: unknown, run: HandoffRun, id: string) {
   return job;
 }
 
-function handoffPlan(query: string, results: unknown[], pilot: boolean, reviewer: boolean) {
+function handoffPlan(
+  query: string, imported: Record<string, unknown> | undefined, results: unknown[], pilot: boolean, reviewer: boolean,
+) {
   const request = handoffRequest.exec(query);
   if (request) {
     assert(pilot && !reviewer, "Only the pilot can request fixture verification");
     const [, recipient, id, export_head] = request;
-    const run = handoffRuns.get(id) ?? { recipient, export_head };
+    const run: HandoffRun = handoffRuns.get(id) ?? { recipient, export_head, imports: 0 };
     assert.equal(run.recipient, recipient);
     assert.equal(run.export_head, export_head);
     handoffRuns.set(id, run);
@@ -146,6 +166,10 @@ function handoffPlan(query: string, results: unknown[], pilot: boolean, reviewer
       const selected = decodedToolObject(results[1], (value) => value.id === id);
       assert(selected, "The request receipt omitted the exact handoff request");
       checkHandoffPeer(selected, id, run, "pending");
+      assert(Number.isSafeInteger(selected.revision) && selected.revision > 0, "The request did not retain its revision");
+      run.sender ??= selected.sender;
+      run.peer_revision ??= selected.revision;
+      assert.equal(selected.revision, run.peer_revision);
     }
     return {
       steps: [{ name: "request_peer", args: { task: "export-b", recipient, kind: "verify", request_id: id, note: handoffNote(export_head) } }],
@@ -153,14 +177,26 @@ function handoffPlan(query: string, results: unknown[], pilot: boolean, reviewer
     };
   }
 
-  const execute = handoffExecute.exec(query);
+  const importedId = typeof imported?.request === "string" ? imported.request : undefined;
+  const execute = imported?.task === "export-b" || (importedId !== undefined && handoffRuns.has(importedId));
   const report = handoffReport.exec(query);
   const acknowledge = handoffAcknowledge.exec(query);
-  const id = (execute ?? report ?? acknowledge)?.[1];
+  const id = execute ? importedId : (report ?? acknowledge)?.[1];
+  if (execute) assert(id, "The imported verification omitted its peer request ID");
   if (!id) return;
   const run = handoffRuns.get(id);
   assert(run, "No pilot request for this handoff");
   assert(acknowledge ? pilot && !reviewer : reviewer && !pilot, "Handoff turn ran in the wrong private conversation");
+  if (execute) {
+    assert(imported && run.sender && run.peer_revision, "The initiating coordinator did not confirm the request");
+    assert.equal(imported.direction, "incoming");
+    assert.equal(imported.task, "export-b");
+    assert.equal(imported.kind, "verify");
+    assert.equal(imported.note, handoffNote(run.export_head));
+    if (results.length === 0) {
+      assert.equal(++run.imports, 1, "The same verification handoff reached the native coordinator twice");
+    }
+  }
   const steps: Step[] = [
     { name: "peer_inbox", args: {} },
     { name: "read_task", args: { task: "export-b" } },
@@ -171,7 +207,8 @@ function handoffPlan(query: string, results: unknown[], pilot: boolean, reviewer
   const task = results.length >= 4 ? handoffTask(results[3]) : undefined;
   if (task) {
     const original = task.jobs.filter((job: any) => job.owner !== run.recipient);
-    assert(original.length === 1 && original[0].task === "export-b" && original[0].target?.branch === "export-b",
+    assert(original.length === 1 && original[0].owner === run.sender && original[0].task === "export-b" &&
+      original[0].target?.branch === "export-b",
       "The project lost its original export-b worker");
     const followUps = task.jobs.filter((job: any) => job.owner === run.recipient);
     assert(followUps.length <= 1, "Handoff created duplicate reviewer jobs");
@@ -179,18 +216,22 @@ function handoffPlan(query: string, results: unknown[], pilot: boolean, reviewer
   }
 
   if (execute) {
-    if (peer) assert.equal(peer.revision, Number(execute[2]));
+    if (peer) assert.equal(peer.revision, run.peer_revision);
     steps.push({ name: "worker_targets", args: {} });
     steps.push({ name: "start_worker", args: { task: "export-b" } });
     if (results.length >= 6) {
       const grant = decodedToolObject(results[5], (value) => value.task === "export-b" &&
         value.branch === handoffBranch && value.provider === "grok" && typeof value.job_id === "string");
       assert(grant, "No exact reviewer worker approval");
+      assert.equal(grant.repository, "fixture-owner/swarm-reviews");
+      assert.equal(grant.base_ref, "refs/heads/dev");
+      assert.equal(grant.head, grant.base_head);
       if (run.approved_job) assert.equal(grant.job_id, run.approved_job);
       run.approved_job = grant.job_id;
       if (results.length >= 8) {
         const job = handoffJob(results[7], run, grant.job_id);
         assert.equal(job.target.head, grant.head);
+        assert.equal(job.target.base_ref, grant.base_ref);
         assert.equal(job.target.base_head, grant.base_head);
         if (run.job) assert.equal(run.job, job.id);
         run.job = job.id;
@@ -321,6 +362,10 @@ Bun.serve({
     if (request.method === "GET" && workerAudit) {
       return Response.json({ requests: workerInterruptions.get(workerAudit[1]) ?? 0 });
     }
+    const handoffAudit = handoffImportAuditPath.exec(path);
+    if (request.method === "GET" && handoffAudit) {
+      return Response.json({ imports: handoffRuns.get(handoffAudit[1])?.imports ?? 0 });
+    }
     const inputAudit = inputAuditPath.exec(path);
     if (inputAudit) {
       const [, family, id, release] = inputAudit;
@@ -383,7 +428,8 @@ Bun.serve({
       assert.equal(workerInterruptions.get(id), 1, "The new turn must follow one interrupted turn");
     }
     const results = messages.slice(lastUser + 1).filter((entry: any) => entry.role === "tool");
-    const handoff = payload.stream ? handoffPlan(query.trim(), results, pilot, reviewer) : undefined;
+    const peerImport = payload.stream ? decodePeerImport(query) : undefined;
+    const handoff = payload.stream ? handoffPlan(query.trim(), peerImport, results, pilot, reviewer) : undefined;
     const recipientWorker = payload.stream && query.includes("Task export-b for reviewer") && query.includes(handoffCapability);
     if (recipientWorker) assert(!pilot && !reviewer && !observer, "Recipient worker inherited a private coordinator context");
     const steps: Step[] = [];
@@ -430,19 +476,19 @@ Bun.serve({
       assert(pilot && !reviewer, "Only the pilot marks its fixture request for routing");
       steps.push({ name: "route_peer", args: { id: routePeer[1], revision: Number(routePeer[2]) } });
       output = "DOCKER_PEER_EXPLICITLY_ROUTED";
-    } else if (payload.stream && query.startsWith(peerImportHeader)) {
-      const peer = JSON.parse(query.slice(peerImportHeader.length));
-      const note = peerImportNote.exec(peer.note ?? "");
+    } else if (peerImport) {
+      const note = typeof peerImport.note === "string" ? peerImportNote.exec(peerImport.note) : null;
       assert(reviewer && !pilot && note, "Peer import missed its intended private reviewer context");
-      assert.equal(peer.direction, "incoming");
-      assert.equal(peer.request, note[2]);
-      assert.equal(peer.task, "export-a");
-      assert.equal(peer.kind, "verify");
-      const seen = peerImports.get(peer.request) ?? { turns: 0, prompt: query };
-      peerImports.set(peer.request, seen);
+      assert.equal(peerImport.direction, "incoming");
+      assert.equal(peerImport.request, note[2]);
+      assert.equal(peerImport.task, "export-a");
+      assert.equal(peerImport.kind, "verify");
+      const id = note[2];
+      const seen = peerImports.get(id) ?? { turns: 0, prompt: query };
+      peerImports.set(id, seen);
       assert.equal(++seen.turns, 1, "A peer import reached the native model twice");
       if (note[1] === "HELD") heldInput = seen;
-      output = `DOCKER_PEER_IMPORTED ${peer.request}`;
+      output = `DOCKER_PEER_IMPORTED ${id}`;
     } else if (manual) {
       assert(reviewer && !pilot && !observer, "Manual follow-up missed the private reviewer coordinator");
       const id = manual[1];
