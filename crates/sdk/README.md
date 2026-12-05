@@ -72,6 +72,13 @@ discovery keep using discovery for the same provider and folder, including
 after an executable upgrade. Indexed sessions without a creation receipt
 use the host's usual runtime selection.
 
+If the daemon still owns a connected binding after an event gap,
+`session.attach()` can refresh that session's native state and pending
+interactions in place. The returned `instance_id` identifies the verified
+runtime. Other sessions on a shared runtime retain their own recovery
+requirements. Controls that depend on the shared runtime's state, such as
+Grok queueing, still wait for the required sibling baselines.
+
 Call `client.creation_models(&launch)` to present the available first-prompt
 models for the prepared project and runtime. Pass the catalog and the selected
 choice to `launch.with_model(&catalog, choice)` before saving and submitting
@@ -426,9 +433,10 @@ while let Some(event) = events.next().await? {
 ```
 
 After reconnecting, subscribe again and read a fresh roster for each observed
-session. Refresh after runtime lifecycle changes as well. If the daemon
-reports that the binding is unavailable, read a fresh roster once the
-runtime has recovered and the session is attached again.
+session. Refresh after runtime lifecycle changes as well. When a roster
+reports that the connection needs recovery after event loss, call
+`session.attach()` and read the roster again. A different returned instance
+ID retires previously observed callbacks.
 
 After an interrupted reply, reconnect to the same daemon and use
 `session.app_tool_receipt(&observed, request_id, &result)` with the original

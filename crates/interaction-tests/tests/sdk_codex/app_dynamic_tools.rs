@@ -131,6 +131,25 @@ async fn sdk_completes_codex_app_tool_calls_on_the_exact_session() -> TestResult
   assert_eq!(recovered.len(), 1);
   assert_eq!(recovered[0].call(), observed.call());
   drop(events);
+  let warm = by_key.attach().await?;
+  assert_eq!(warm.session_key, key);
+  assert_eq!(warm.instance_id, runtime.instance_id);
+  assert_eq!(
+    by_key.control_status().await?.runtime_id.as_deref(),
+    Some(runtime.runtime_id.as_str())
+  );
+  assert_eq!(
+    session
+      .snapshot()
+      .await?
+      .and_then(|snapshot| snapshot.session_id)
+      .as_deref(),
+    Some(first_native_id.as_str())
+  );
+  let after_attach = by_key.pending_app_tool_calls().await?;
+  assert_eq!(after_attach.len(), 1);
+  assert_eq!(after_attach[0].call(), observed.call());
+  assert_eq!(model.requests().len(), 2, "Warm attachment replayed model input");
   assert_eq!(
     by_key.app_tool_receipt(&observed, request_id, &result).await?,
     AppToolReceiptStatus::Unknown

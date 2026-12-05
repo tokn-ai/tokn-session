@@ -123,6 +123,10 @@ impl RpcRuntimeManager {
     self.0.runtimes.binding_snapshot(key)
   }
 
+  pub(crate) async fn recover_binding_baseline(&self, binding: &RpcSessionBinding) -> Result<(), InteractionError> {
+    self.0.runtimes.recover_binding_baseline(&binding.into()).await
+  }
+
   pub(crate) fn subagent_cancellation_receipt(
     &self,
     target: &SessionTarget,

@@ -390,6 +390,10 @@ SDK protocol 30 adds private app-tool roster change hints for the exact
 managed Codex session. A hint contains only the session key, or null after
 event loss. Read the authoritative roster at first key publication and after
 reconnecting. Runtime changes can invalidate the current attachment.
+Explicit SDK attachment can refresh the exact session baseline on its
+still-connected runtime after an event gap. Recovery reads native state and
+pending interactions for the selected session, so its Codex app-tool calls
+can be inspected and answered while sibling scopes recover independently.
 Reconnect and inspect receipts or session state after an interrupted mutation. See the
 [SDK guide](../crates/sdk/README.md) and the
 [isolated acceptance runner](../crates/interaction-tests/README.md).

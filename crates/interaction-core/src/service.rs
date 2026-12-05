@@ -34,6 +34,7 @@ pub struct RuntimeSnapshot {
 struct Cache {
   generation: u64,
   interaction_generation: u64,
+  recovery_epoch: u64,
   connected: bool,
   recovery_required: bool,
   reattach_required: bool,
@@ -50,6 +51,7 @@ impl Default for Cache {
     Self {
       generation: 0,
       interaction_generation: 0,
+      recovery_epoch: 0,
       connected: false,
       recovery_required: true,
       reattach_required: false,
@@ -79,6 +81,7 @@ impl Cache {
 
   fn invalidate(&mut self) {
     self.interactions_changed();
+    self.recovery_epoch = self.recovery_epoch.wrapping_add(1);
     self.recovery_required = true;
     for scope in self
       .states
@@ -101,21 +104,28 @@ impl Cache {
       state.revision = None;
     }
   }
+
+  fn scope_recovered(&self, scope: &Option<String>) -> bool {
+    self.state_baselines.contains(scope)
+      && (self.pending_baselines.contains(&None) || self.pending_baselines.contains(scope))
+  }
+
   fn update_recovery(&mut self) {
     if self.reattach_required {
       self.recovery_required = true;
       return;
     }
-    let recovered = |scope: &Option<String>| {
-      self.state_baselines.contains(scope)
-        && (self.pending_baselines.contains(&None) || self.pending_baselines.contains(scope))
-    };
     self.recovery_required = if self.required_scopes.is_empty() {
-      !self.state_baselines.iter().any(recovered)
+      !self.state_baselines.iter().any(|scope| self.scope_recovered(scope))
     } else {
-      !self.required_scopes.iter().all(recovered)
+      !self.required_scopes.iter().all(|scope| self.scope_recovered(scope))
     };
   }
+}
+
+pub(crate) struct SessionBaseline {
+  pub(crate) epoch: u64,
+  pub(crate) recovered: bool,
 }
 
 struct RuntimeEntry {
@@ -282,6 +292,29 @@ impl InteractionService {
       .unwrap_or_else(|error| error.into_inner())
       .get(runtime_id)
       .map(snapshot)
+  }
+
+  pub(crate) fn session_baseline(&self, target: &SessionTarget) -> Result<SessionBaseline, InteractionError> {
+    if target.session_id.is_none() {
+      return Err(InteractionError::invalid(
+        "Baseline recovery requires an exact native session",
+      ));
+    }
+    let runtimes = self.0.runtimes.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = runtimes.get(&target.runtime_id).ok_or_else(stale)?;
+    if entry.descriptor.instance_id != target.instance_id || entry.closing.load(Ordering::Acquire) {
+      return Err(stale());
+    }
+    let cache = entry.cache.lock().unwrap_or_else(|error| error.into_inner());
+    if !cache.connected || cache.reattach_required {
+      return Err(InteractionError::unavailable(
+        "The selected runtime needs reattachment before recovering the session",
+      ));
+    }
+    Ok(SessionBaseline {
+      epoch: cache.recovery_epoch,
+      recovered: cache.scope_recovered(&target.session_id),
+    })
   }
 
   /// Reserve the runtime ID until its owned child has stopped or its endpoint is detached.

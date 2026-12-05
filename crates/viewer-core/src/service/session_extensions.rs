@@ -167,7 +167,8 @@ pub struct CancelSessionSubagentRequest {
 }
 
 impl ViewerService {
-  /// Explicitly activate an existing RPC session without sending input.
+  /// Activate a verified RPC session or refresh its exact live baseline
+  /// without sending input.
   pub async fn attach_session(&self, request: SessionControlRequest) -> Result<SessionAttachment, InteractionError> {
     let provider = decode_session_key(&request.session_key)
       .map_err(InteractionError::invalid)?
@@ -205,20 +206,22 @@ impl ViewerService {
       let bound = sessions
         .ensure_rpc_binding(&target, &Uuid::new_v4().to_string())
         .await?;
-      let binding = live_binding(&sessions.runtimes, key, Some(&bound.target.instance_id))?;
-      // A runtime can bind ordinary sessions without a verified version
-      // witness. Only an apply-capable binding can carry an uncertain MCP
-      // activation that must be checked before confirming attachment.
-      if provider == ViewerProvider::ZCode && binding.capabilities.session_mcp_apply {
-        match sessions.runtimes.inspect_zcode_mcp_activation(&binding).await {
-          Ok(_) => {}
-          Err(error) if error.kind == ErrorKind::Unsupported => {}
-          Err(error) => return Err(error),
+      sessions.runtimes.recover_binding_baseline(&bound).await?;
+      if provider == ViewerProvider::ZCode {
+        let binding = live_binding(&sessions.runtimes, key, Some(&bound.target.instance_id))?;
+        // Only a binding with verified apply support can carry an uncertain
+        // MCP activation that needs this check.
+        if binding.capabilities.session_mcp_apply {
+          match sessions.runtimes.inspect_zcode_mcp_activation(&binding).await {
+            Ok(_) => {}
+            Err(error) if error.kind == ErrorKind::Unsupported => {}
+            Err(error) => return Err(error),
+          }
         }
       }
       Ok(SessionAttachment {
-        session_key: binding.session_key,
-        instance_id: binding.target.instance_id,
+        session_key: bound.session_key,
+        instance_id: bound.target.instance_id,
       })
     })
     .await

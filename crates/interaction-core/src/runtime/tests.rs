@@ -1,4 +1,5 @@
 use super::*;
+use crate::app_tools::{AppToolCall, AppToolReceiptStatus, AppToolResult};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::oneshot;
 
@@ -732,6 +733,115 @@ async fn app_tool_hints_only_resolve_to_the_exact_current_managed_codex_binding(
 }
 
 #[tokio::test]
+async fn exact_binding_recovery_preserves_a_native_app_call_and_leaves_sibling_proof_outstanding() {
+  let (mut runtime, shared) = fixture();
+  Arc::get_mut(&mut runtime.0).unwrap().host.profile.ownership = Ownership::Managed;
+  let mut bindings = Vec::new();
+  for (native_id, key) in [("first-thread", "first-key"), ("sibling-thread", "sibling-key")] {
+    let created = runtime
+      .create_native(
+        Provider::Codex,
+        std::env::temp_dir(),
+        None,
+        Some(native_id.into()),
+        None,
+      )
+      .await
+      .unwrap();
+    bindings.push(runtime.adopt_created(&created, key.into()).await.unwrap());
+  }
+  let [first, sibling] = bindings.as_slice() else {
+    unreachable!()
+  };
+  assert_eq!(first.target.instance_id, sibling.target.instance_id);
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let call = AppToolCall {
+    id: "call-fixture".into(),
+    turn_id: "turn-fixture".into(),
+    namespace: "fixture".into(),
+    name: "lookup".into(),
+    arguments: serde_json::json!({ "key": "synthetic" }),
+  };
+  adapter
+    .app_tool_calls
+    .lock()
+    .unwrap()
+    .insert("first-thread".into(), call.clone());
+  adapter.baseline_reads.lock().unwrap().clear();
+  runtime.recover_binding_baseline(first).await.unwrap();
+  assert!(adapter.baseline_reads.lock().unwrap().is_empty());
+
+  let (release, wait) = oneshot::channel();
+  *adapter.app_tool_roster_wait.lock().unwrap() = Some(wait);
+  let older_read = {
+    let runtime = runtime.clone();
+    let first = first.clone();
+    tokio::spawn(async move { runtime.pending_app_tool_calls(&first).await })
+  };
+  wait_until(|| adapter.app_tool_roster_wait.lock().unwrap().is_none()).await;
+  let mut invalidations = runtime.subscribe_app_tool_invalidations();
+  for sequence in [1, 3] {
+    adapter
+      .events
+      .send(RuntimeEvent {
+        runtime_id: first.target.runtime_id.clone(),
+        instance_id: first.target.instance_id.clone(),
+        session_id: first.target.session_id.clone(),
+        sequence,
+        kind: RuntimeEventKind::Native(serde_json::Value::Null),
+      })
+      .unwrap();
+  }
+  tokio::time::timeout(std::time::Duration::from_secs(2), invalidations.changed())
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(runtime.binding_snapshot(&first.session_key).unwrap().recovery_required);
+  assert_eq!(
+    runtime.pending_app_tool_calls(first).await.unwrap_err().kind,
+    ErrorKind::Unavailable
+  );
+
+  runtime.recover_binding_baseline(first).await.unwrap();
+  let reads = adapter.baseline_reads.lock().unwrap().clone();
+  assert_eq!(reads.len(), 2);
+  assert!(reads.iter().all(|read| read.target == first.target));
+  assert!(matches!(reads[0].command, Command::State));
+  assert!(matches!(reads[1].command, Command::PendingInteractions));
+  assert!(runtime.binding_snapshot(&first.session_key).unwrap().recovery_required);
+  assert_eq!(runtime.pending_app_tool_calls(first).await.unwrap(), [call.clone()]);
+  assert_eq!(
+    runtime.pending_app_tool_calls(sibling).await.unwrap_err().kind,
+    ErrorKind::Unavailable
+  );
+  release.send(()).unwrap();
+  assert_eq!(older_read.await.unwrap().unwrap_err().kind, ErrorKind::Unavailable);
+  assert_eq!(
+    runtime
+      .respond_to_app_tool_call(
+        first,
+        &call.id,
+        &uuid::Uuid::new_v4().to_string(),
+        &AppToolResult {
+          success: true,
+          text: "Synthetic result".into(),
+        },
+      )
+      .await
+      .unwrap(),
+    AppToolReceiptStatus::Sent
+  );
+  assert!(runtime.pending_app_tool_calls(first).await.unwrap().is_empty());
+  runtime.recover_binding_baseline(sibling).await.unwrap();
+  assert!(!runtime.binding_snapshot(&first.session_key).unwrap().recovery_required);
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.closes.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_input_guard_blocks_first_input_followups_and_cold_binding() {
   let (mut runtime, shared) = fixture();
   Arc::get_mut(&mut runtime.0).unwrap().host.profile.provider = Provider::OpenCode;
@@ -1059,6 +1169,8 @@ impl FakeHost {
       unavailable_state: AtomicBool::new(false),
       baseline_reads: Mutex::new(Vec::new()),
       baseline_wait: Mutex::new(None),
+      app_tool_calls: Mutex::new(BTreeMap::new()),
+      app_tool_roster_wait: Mutex::new(None),
       resumes: AtomicUsize::new(0),
       sends: AtomicUsize::new(0),
       closes: AtomicUsize::new(0),
@@ -1144,6 +1256,8 @@ struct FakeAdapter {
   unavailable_state: AtomicBool,
   baseline_reads: Mutex<Vec<InteractionRequest>>,
   baseline_wait: Mutex<Option<(Operation, oneshot::Receiver<()>)>>,
+  app_tool_calls: Mutex<BTreeMap<String, AppToolCall>>,
+  app_tool_roster_wait: Mutex<Option<oneshot::Receiver<()>>>,
   resumes: AtomicUsize,
   sends: AtomicUsize,
   closes: AtomicUsize,
@@ -1152,6 +1266,44 @@ struct FakeAdapter {
 impl InteractionAdapter for FakeAdapter {
   fn descriptor(&self) -> RuntimeDescriptor {
     self.descriptor.clone()
+  }
+
+  fn pending_app_tool_calls<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<Vec<AppToolCall>, InteractionError>> {
+    Box::pin(async move {
+      assert_eq!(target.instance_id, self.descriptor.instance_id);
+      let native_id = target.session_id.as_deref().unwrap();
+      let call = self.app_tool_calls.lock().unwrap().get(native_id).cloned();
+      let wait = self.app_tool_roster_wait.lock().unwrap().take();
+      if let Some(wait) = wait {
+        wait.await.unwrap();
+      }
+      Ok(call.into_iter().collect())
+    })
+  }
+
+  fn respond_to_app_tool_call<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    call_id: &'a str,
+    _request_id: &'a str,
+    _result: &'a AppToolResult,
+  ) -> AdapterFuture<'a, Result<AppToolReceiptStatus, InteractionError>> {
+    Box::pin(async move {
+      assert_eq!(target.instance_id, self.descriptor.instance_id);
+      let native_id = target.session_id.as_deref().unwrap();
+      let mut calls = self.app_tool_calls.lock().unwrap();
+      if !calls.get(native_id).is_some_and(|call| call.id == call_id) {
+        return Err(InteractionError::new(
+          ErrorKind::StaleTarget,
+          "The fixture call is no longer pending",
+        ));
+      }
+      calls.remove(native_id);
+      Ok(AppToolReceiptStatus::Sent)
+    })
   }
 
   fn execute(&self, request: InteractionRequest) -> AdapterFuture<'_, Result<Reply, InteractionError>> {

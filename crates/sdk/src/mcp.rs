@@ -30,6 +30,8 @@ pub struct McpServers {
 
 impl Session {
   /// Bind this verified RPC session without sending a message to the model.
+  /// On an existing connected binding, this can refresh the same session's
+  /// live observations after an event gap.
   pub async fn attach(&self) -> Result<SessionAttachment, Error> {
     let session_key = self.session_key().await?;
     let result: Result<SessionAttachment, InteractionError> = self

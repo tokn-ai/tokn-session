@@ -481,6 +481,16 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
   assert!(service.sessions.runtimes.binding(&key).is_some());
   assert_eq!(peer.count("thread/start"), 1);
   assert_eq!(peer.count("turn/start"), 1);
+  let previous_requests = peer.requests.lock().unwrap().len();
+  let attachment = service
+    .attach_session(SessionControlRequest {
+      session_key: key.clone(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(attachment.session_key, key);
+  assert_eq!(attachment.instance_id, receipt.created.unwrap().target.instance_id);
+  assert_eq!(peer.requests.lock().unwrap().len(), previous_requests);
   let input = SubmitSessionInputRequest {
     delivery: None,
     request_id: uuid::Uuid::new_v4().to_string(),

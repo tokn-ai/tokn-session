@@ -319,6 +319,47 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     self.0.interactions.snapshot(&binding.target.runtime_id)
   }
 
+  /// Restore only this published session's observations on its still-connected
+  /// runtime. Other sessions still need their own baselines after event loss.
+  pub async fn recover_binding_baseline(&self, binding: &SessionBinding) -> Result<(), InteractionError> {
+    let native_id = binding
+      .target
+      .session_id
+      .as_deref()
+      .ok_or_else(|| InteractionError::invalid("Baseline recovery requires an exact native session"))?;
+    let provider = self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .runtimes
+      .get(&binding.target.runtime_id)
+      .filter(|record| record.info.instance_id == binding.target.instance_id)
+      .map(|record| record.info.provider)
+      .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "The selected runtime instance changed"))?;
+    let gate = self.gate(&format!("session:{provider:?}:{native_id}"));
+    let _guard = gate.lock().await;
+    self.check_binding(binding, Some(provider))?;
+    let baseline = self.0.interactions.session_baseline(&binding.target)?;
+    if baseline.recovered {
+      return self.check_binding(binding, Some(provider));
+    }
+    tokio::time::timeout(
+      std::time::Duration::from_secs(25),
+      self.recover_session_baseline(&binding.target, "recover-binding", public_command_error),
+    )
+    .await
+    .map_err(|_| InteractionError::unavailable("Live session baseline recovery timed out"))??;
+    self.check_binding(binding, Some(provider))?;
+    let current = self.0.interactions.session_baseline(&binding.target)?;
+    if current.epoch != baseline.epoch || !current.recovered {
+      return Err(InteractionError::unavailable(
+        "Live session observations changed during recovery; attach again to refresh its baseline",
+      ));
+    }
+    Ok(())
+  }
+
   /// Explicitly relinquish a verified idle binding without stopping a shared
   /// provider server. Failure or uncertain state preserves the ownership lease.
   /// Isolated sessions keep their owner until their runtime is closed.

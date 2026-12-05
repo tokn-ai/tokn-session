@@ -275,9 +275,18 @@ the model once. After a daemon restart, the same native thread recovers the
 tool, and the retired observation cannot answer its new call. The SDK event
 stream identifies the exact thread when a call arrives, is reserved for a
 response, or retires on interruption. The app reads pending calls separately.
+Reattaching through the SDK while a call is held keeps the same native thread,
+runtime instance and pending call without replaying input.
 The fixture checks event scope and keeps app callbacks separate from human
 interaction hints. Interrupting a held call sends no further model input.
 Codex config and project files are unchanged.
+
+The live binding recovery case uses the same pinned Codex through the production
+adapter and runtime coordinator. A test-owned event forwarder withholds one
+sequenced hint for an outstanding app callback. The coordinator requires a fresh
+baseline for each exact binding. Recovering the original thread preserves the
+native callback and delivers its result once without resuming the thread or
+replaying its input. The sibling must recover its own binding separately.
 
 ```sh
 TOKN_SDK_OPENCODE_BIN=/path/to/linux/opencode \
