@@ -332,7 +332,13 @@ verify_watcher_recovery_lifecycle() {
         .live.session_key == $verified.session_key
     ' --argjson verified "$(jq -ce '.receipt | {session_id, session_key, request_id}' "$evidence_dir/revocable-job.json")"
   kill -0 "$watch_pid"
+  if [[ $ci_inspection == 1 ]]; then
+    begin_ci_inspection_revocation
+  fi
   as_pilot revoke observer >/dev/null
+  if [[ $ci_inspection == 1 ]]; then
+    finish_ci_inspection_revocation
+  fi
   wait "$watch_pid" || watch_status=$?
   test "$watch_status" -eq 1
   grep -Fq 'Could not verify access to the private job watch' "$revocable_error"

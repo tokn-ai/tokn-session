@@ -1018,12 +1018,35 @@ publishes the CI summary for the verified base and head pair and moves to a new
 review epoch when that pair changes. Project attention, task history, and the
 Viewer's pull request card show a bounded list of failed check names and
 outcomes for the observed revision. Teammates can read those names with their
-Swarm profile. Logs, links, and annotations are handled by the forge client.
+Swarm profile.
 
 While GitHub or the project host is temporarily unavailable, the previous
 verified evidence stays visible. Use `ci status` on the watcher client to see
 when it last refreshed. Project `watch` and `attention --watch` resume from the
 last displayed revision after a temporary host outage.
+
+### Inspect a check attempt on the reviewed commit
+
+For a CI failure, copy the **Inspect check attempts** command from project or
+task attention. The command carries the job, review epoch, and exact base and
+head. Use `project review-history JOB` to find earlier retained pairs.
+
+```sh
+tokn-swarm project --profile "$profile" ci inspect "$job_id" --epoch "$review_epoch" \
+  --expect-base "$reviewed_base" --expect-head "$reviewed_head"
+
+tokn-swarm project --profile "$profile" ci inspect "$job_id" --epoch "$review_epoch" \
+  --expect-base "$reviewed_base" --expect-head "$reviewed_head" --check-run "$check_id"
+```
+
+Select `--check-run` or `--status-id` using the ID from the list. Names may
+repeat across attempts. The detail can show a check's title, summary, text or
+status description, plus its provider link when available. [GitHub check runs](https://docs.github.com/en/rest/checks/runs) · [GitHub commit statuses](https://docs.github.com/en/rest/commits/statuses)
+
+Details come from your local GitHub CLI account and stay on your client.
+Swarm rechecks project access before displaying them. Earlier retained
+revisions are labeled historical, and inspection leaves the shared CI
+sample untouched. Provider links are shown for you to open separately.
 
 ### Restore watchers after restarting a client
 
