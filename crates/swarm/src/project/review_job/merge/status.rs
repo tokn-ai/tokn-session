@@ -8,7 +8,7 @@ use crate::{print_line, terminal_text};
 
 use super::{
   AttemptFile, GitCommit, MergeOutcome, Outcome, Phase, Pull, ReviewAuth, ReviewJobs, SharedReviewLink, merged_commit,
-  read_merge_pull, resolve_merge_link, reviewed_parent, validate_commit,
+  read_review_pull, resolve_review_link, reviewed_parent, validate_commit,
 };
 
 #[derive(Serialize)]
@@ -180,8 +180,8 @@ async fn observe_forge(
   let admission_access = pending.map(|attempt| attempt.for_account(auth.as_ref().map(ReviewAuth::author_id)));
   let checked = async {
     let auth = auth.as_ref()?;
-    let link = resolve_merge_link(auth, shared).await.ok()?;
-    let pull = read_merge_pull(auth, &link).await.ok()?;
+    let link = resolve_review_link(auth, shared).await.ok()?;
+    let pull = read_review_pull(auth, &link).await.ok()?;
     Some((auth, link, pull))
   }
   .await;

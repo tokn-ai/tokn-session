@@ -9,6 +9,80 @@ if [[ $reported_review_decisions == 1 ]]; then
 fi
 approval_review_note=SWARM_REVIEW_RECEIPT_EXACT_APPROVAL
 
+review_action_intents() {
+  docker exec "$observer" sh -eu -c '
+    directory=/tmp/swarm-service/review-actions
+    if [ -d "$directory" ]; then
+      find "$directory" -type f -name "*.json" -exec sha256sum {} + | sort
+    fi
+  '
+}
+
+review_action_preflight_waiting() {
+  local audit=$1
+  forge_json audit >"$audit" && jq -e --arg base "$base" --arg head "$old" '
+    .review_revalidation_hold == {state:"waiting",base_sha:$base,head_sha:$head}
+  ' "$audit" >/dev/null
+}
+
+begin_review_action_preflight() {
+  local prefix=$1 profile=${2:-/tmp/swarm-profile}
+  review_action_intents >"$prefix-intents-before.txt"
+  forge_json audit >"$prefix-forge-before.json"
+  forge_json review-revalidation/arm POST >"$prefix-armed.json"
+  SWARM_FIXTURE_PROJECT_PROFILE=$profile SWARM_FIXTURE_PROJECT_TIMEOUT=40 SWARM_FIXTURE_FORGE_ACTOR=reviewer \
+    project "$observer" review-action "$job" --expect-base "$base" --expect-head "$old" --event comment \
+    --note SWARM_REVIEW_REVALIDATION_MUST_NOT_POST </dev/null >"$prefix.json" 2>"$prefix.log" &
+  review_action_preflight_pid=$!
+  wait_for 'the authenticated fresh review preflight response at the selected commit pair' 80 0.25 \
+    review_action_preflight_waiting "$prefix-forge-waiting.json"
+  test ! -s "$prefix.json"
+  review_action_intents >"$prefix-intents-waiting.txt"
+  cmp "$prefix-intents-before.txt" "$prefix-intents-waiting.txt"
+}
+
+finish_review_action_preflight() {
+  local prefix=$1 expected=$2 exit_status=0
+  forge_json review-revalidation/release POST >"$prefix-released.json"
+  wait "$review_action_preflight_pid" || exit_status=$?
+  test "$exit_status" -eq 1
+  test ! -s "$prefix.json"
+  grep -Eiq -- "$expected" "$prefix.log"
+  if grep -Eq '^GitHub review request [a-f0-9-]{36}$' "$prefix.log"; then
+    fail 'A stale preflight reserved a fresh GitHub review request.'
+  fi
+  review_action_intents >"$prefix-intents-after.txt"
+  cmp "$prefix-intents-before.txt" "$prefix-intents-after.txt"
+  forge_json audit >"$prefix-forge-after.json"
+  jq -es '
+    .[0] as $before | .[1] | .review_revalidation_hold.state == "released" and
+    .writes == $before.writes and .reviews == $before.reviews and
+    .lost_review_responses == $before.lost_review_responses
+  ' "$prefix-forge-before.json" "$prefix-forge-after.json" >/dev/null
+}
+
+verify_revoked_review_preflight() {
+  local prefix="$evidence_dir/review-revalidation-revoked" member=review-revalidation
+  local profile=/tmp/swarm-review-revalidation-profile
+  invite "$member" "$observer" "$profile"
+  begin_review_action_preflight "$prefix" "$profile"
+  as_pilot revoke "$member" >/dev/null
+  finish_review_action_preflight "$prefix" \
+    'project credentials.*invalid|project action.*not available|unauthorized|forbidden|project access'
+  printf '%s\n' 'The project revoked the member during review preflight. The fresh review produced no private intent or GitHub submission.'
+}
+
+verify_changed_review_preflight() {
+  local prefix=$1
+  as_shared_observer job "$job" >"$prefix-shared.json"
+  jq -e --arg job "$job" --arg base "$base" --arg head "$revised" --argjson epoch "$epoch" '
+    .id == $job and .review.epoch == ($epoch + 1) and
+    .review.evidence.base_sha == $base and .review.evidence.head_sha == $head
+  ' "$prefix-shared.json" >/dev/null
+  finish_review_action_preflight "$prefix" 'review.*changed|base or head changed|different review epoch'
+  printf '%s\n' 'The published head advanced the shared review during preflight. The previous selection produced no private intent or GitHub submission.'
+}
+
 verify_review_action_status() {
   local evidence=$1 request=$2 head=$3 event=$4 status=$5 review_id=$6 historical=$7
   jq -e --arg request "$request" --arg job "$job" --arg base "$base" --arg head "$head" --arg event "$event" \

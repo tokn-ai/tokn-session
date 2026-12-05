@@ -52,6 +52,9 @@ changing the forge, shared project, or local merge attempt in the Grok scenario.
 Set SWARM_FIXTURE_MERGE_REVALIDATION=1 to verify authorization before squash
 and recover the original account and commit pair after an interrupted result.
 This Grok scenario uses the poll_failure merge variant.
+Set SWARM_FIXTURE_REVIEW_REVALIDATION=1 to hold a fresh review during project
+revocation or a PR revision change, then verify recovery of existing receipts.
+This requires the Grok SSH scenario.
 Set SWARM_FIXTURE_CI_INSPECTION=1 to read exact check and status details in the
 Grok scenario and verify they remain private after PR updates and revocation.
 
@@ -104,6 +107,12 @@ case $merge_case in
     [[ $provider == grok ]] || fail 'Merge variants require the Grok review scenario.'
     ;;
   *) fail 'Choose exact, base_moved, readback_failure, poll_failure, or blocked_ci for SWARM_FIXTURE_MERGE_CASE.' ;;
+esac
+review_revalidation=${SWARM_FIXTURE_REVIEW_REVALIDATION:-0}
+case $review_revalidation in
+  0) ;;
+  1) [[ $provider == grok && $transport_mode == ssh ]] || fail 'Review revalidation requires the Grok SSH scenario.' ;;
+  *) fail 'Choose 0 or 1 for SWARM_FIXTURE_REVIEW_REVALIDATION.' ;;
 esac
 interrupt_active_worker=${SWARM_FIXTURE_INTERRUPT_ACTIVE_WORKER:-0}
 case $interrupt_active_worker in
@@ -427,6 +436,7 @@ if [[ $provider == grok ]]; then observer=$(start_runtime "$client_network" --ca
       printf 'pinned_review_handoff=%s\n' "$pinned_review_handoff"
       printf 'merge_status=%s\n' "$merge_status_check"
       printf 'merge_revalidation=%s\n' "$merge_revalidation"
+      printf 'review_revalidation=%s\n' "$review_revalidation"
       printf 'ci_inspection=%s\n' "$ci_inspection"
       printf 'interrupt_active_worker=%s\n' "$interrupt_active_worker"
       printf 'observer_outage=%s\n' "$observer_outage"

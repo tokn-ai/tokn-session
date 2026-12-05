@@ -2,13 +2,14 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::forge::{Checks, GitHub, Pull, Repository};
+use crate::forge::{Checks, GitHub, Pull, Repository, ReviewAuth};
 use crate::managed::{ActionStatus, Delivery, FirstInputState, Managed, Receipt, SessionStatus};
 use crate::review::{self, ReviewLink, Snapshot};
 use crate::runs::Run;
 use crate::worktree;
 
 use super::local_job::LocalJobs;
+use super::review_history::verify_repository;
 use super::reviews::{
   CiState, DeliveryOutcome, FeedbackDelivery, FeedbackView, ProjectReview, ReviewEvidence, SharedReviewLink,
   sample_checks,
@@ -926,6 +927,23 @@ fn selected<'a>(view: &'a ProjectReview, expected_base: &str, expected_head: &st
 
 async fn verify_selected(link: &ReviewLink, evidence: &ReviewEvidence) -> Result<Pull> {
   let pull = link.current().await?;
+  verify_selected_pull(&pull, evidence)?;
+  Ok(pull)
+}
+
+async fn resolve_review_link(auth: &ReviewAuth, shared: &SharedReviewLink) -> Result<ReviewLink> {
+  let mut link = forge_link(shared);
+  link.repository = verify_repository(shared, auth.repository(&shared.repository).await?)?;
+  Ok(link)
+}
+
+async fn read_review_pull(auth: &ReviewAuth, link: &ReviewLink) -> Result<Pull> {
+  let pull = auth.pull(&link.repository, link.number).await?;
+  link.verify(&pull)?;
+  Ok(pull)
+}
+
+fn verify_selected_pull(pull: &Pull, evidence: &ReviewEvidence) -> Result<()> {
   ensure!(
     pull.head.sha == evidence.head_sha && pull.base.sha == evidence.base_sha,
     "The PR base or head changed. Refresh the review before acting"
@@ -934,7 +952,20 @@ async fn verify_selected(link: &ReviewLink, evidence: &ReviewEvidence) -> Result
     pull.state == "open" && !pull.merged,
     "The linked pull request is closed"
   );
-  Ok(pull)
+  Ok(())
+}
+
+fn verify_review_selection<'a>(
+  initial: &ProjectReview,
+  latest: &'a ProjectReview,
+  base: &str,
+  head: &str,
+) -> Result<&'a ReviewEvidence> {
+  ensure!(
+    latest.link == initial.link && latest.epoch == initial.epoch,
+    "The shared PR review changed. Refresh the review before acting"
+  );
+  selected(latest, base, head)
 }
 
 async fn verify_delivery(view: &ProjectReview, feedback: &FeedbackView, run: &Run, remote: &str) -> Result<()> {

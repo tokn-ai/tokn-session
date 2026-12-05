@@ -1504,9 +1504,9 @@ exit "$(/bin/cat "$fixture_dir/$call.exit")"
     let (fixture, _) = fake_gh(&[
       (200, json!({"id": 71})),
       (200, json!({"id": 9, "full_name": "example/repo"})),
+      (200, pull),
       (200, receipt.clone()),
       (200, json!([[receipt]])),
-      (200, pull),
       (
         200,
         json!([[{"id": 3, "path": "src/main.rs", "body": "Private review note"}]]),
@@ -1556,13 +1556,13 @@ exec "$dir/gh" "$@"
     assert_eq!(auth.author_id(), 71);
     let repository = auth.repository("example/repo").await?;
     assert_eq!(repository.id, 9);
+    let pull = auth.pull(&repository, 42).await?;
+    assert_eq!(pull.head.sha, head);
     let review = auth
       .submit_review(&repository, 42, &head, ReviewEvent::Approve, Some("Approval"))
       .await?;
     assert_eq!(review.author_id(), Some(auth.author_id()));
     assert_eq!(auth.reviews(&repository, 42).await?[0].author_id(), Some(71));
-    let pull = auth.pull(&repository, 42).await?;
-    assert_eq!(pull.head.sha, head);
     assert_eq!(
       auth.review_comments(&repository, 42).await?[0].body,
       "Private review note"
