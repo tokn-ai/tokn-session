@@ -28,13 +28,13 @@ assert.equal(registration.version, 2);
 assert(Number.isInteger(registration.port) && registration.port > 0 && registration.port < 65536);
 assert(/^[A-Za-z0-9_-]{43}$/.test(registration.token), "Invalid fixture daemon credential");
 
-function action(name: string, request_id: string) {
+function newAction(name: string, request_id: string) {
   return { name, request_id, requests: 0, forwarded: 0, status: "waiting" };
 }
 
 const actions = new Map(lane === "dispatch" || lane === "peer-route" ? [] : lane === "recovery"
-  ? [[first_id, action("recovery", first_id)]]
-  : [[first_id, action("missing", first_id)], [accepted_id, action("accepted", accepted_id)]]);
+  ? [[first_id, newAction("recovery", first_id)]]
+  : [[first_id, newAction("missing", first_id)], [accepted_id, newAction("accepted", accepted_id)]]);
 const daemon = `http://127.0.0.1:${registration.port}`;
 const response_paths = {
   answer: "/api/v1/respond_session_interaction",
@@ -105,7 +105,7 @@ const relay = Bun.serve({
         assert(bound?.request_id === claim.coordinator && bound.provider === "opencode" &&
           bound.session_key && input.session_key === bound.session_key,
           "Routed fixture input missed its verified OpenCode coordinator");
-        gated = actions.get(input.request_id) ?? action("accepted", input.request_id);
+        gated = actions.get(input.request_id) ?? newAction("accepted", input.request_id);
         actions.set(input.request_id, gated);
       }
     }
