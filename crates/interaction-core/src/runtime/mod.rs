@@ -364,6 +364,45 @@ impl State {
       && (self.bindings.contains_key(key) || self.bindings.len() + self.suspended_bindings.len() < 1024)
   }
 
+  fn needs_session_lease(&self, owner_key: &str, info: &RuntimeInfo) -> Result<bool, InteractionError> {
+    if let Some(owner) = self.binding_owners.get(owner_key) {
+      if owner.runtime_id == info.runtime_id && owner.instance_id == info.instance_id {
+        return Ok(false);
+      }
+      return Err(InteractionError::new(
+        ErrorKind::Conflict,
+        "This native session already has another runtime owner",
+      ));
+    }
+    if self.binding_owners.len() >= 1024 {
+      return Err(InteractionError::unavailable("Runtime session-owner limit reached"));
+    }
+    Ok(true)
+  }
+
+  /// The caller holds the exact session gate. Returns whether this call installed an owner.
+  fn commit_session_owner(
+    &mut self,
+    owner_key: String,
+    info: &RuntimeInfo,
+    lease: Option<SessionLease>,
+  ) -> Result<bool, InteractionError> {
+    // Other native IDs can claim capacity while a lease is being acquired.
+    if !self.needs_session_lease(&owner_key, info)? {
+      return Ok(false);
+    }
+    let lease = lease.ok_or_else(|| InteractionError::unavailable("Native session ownership changed"))?;
+    self.binding_owners.insert(
+      owner_key,
+      BindingOwner {
+        runtime_id: info.runtime_id.clone(),
+        instance_id: info.instance_id.clone(),
+        _lease: lease,
+      },
+    );
+    Ok(true)
+  }
+
   fn owns_connected_handle(&self, info: &RuntimeInfo, handle: &Arc<dyn RuntimeHandle>) -> bool {
     self.runtimes.get(&info.runtime_id).is_some_and(|record| {
       record.info.instance_id == info.instance_id
@@ -1406,62 +1445,46 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       }
     }
     let owner_key = format!("{provider:?}:{native_id}");
-    {
+    let needs_lease = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      if let Some(owner) = state.binding_owners.get(&owner_key) {
-        if owner.runtime_id != target.runtime_id || owner.instance_id != target.instance_id {
-          return Err("This session already has another runtime owner; detach it first".into());
+      let needs = state.needs_session_lease(&owner_key, &info).map_err(|error| {
+        if error.kind == ErrorKind::Conflict {
+          "This session already has another runtime owner; detach it first".into()
+        } else {
+          error.message
         }
-      }
-      if state.binding_owners.len() >= 1024 && !state.binding_owners.contains_key(&owner_key) {
-        return Err("Runtime session-owner limit reached".into());
-      }
+      })?;
       if !state.can_publish_binding(&key) {
         return Err("Runtime session-binding limit reached".into());
       }
-    }
-    let needs_lease = !self
-      .0
-      .state
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .binding_owners
-      .contains_key(&owner_key);
-    if needs_lease {
+      needs
+    };
+    let lease = if needs_lease {
       let ownership = self.0.session_ownership.as_ref().map_err(Clone::clone)?.clone();
       let id = native_id.clone();
       let lease = tokio::task::spawn_blocking(move || ownership.acquire(provider, &id))
         .await
         .map_err(|_| "Could not acquire session ownership")??;
-      // Uncertain activation retains this canonical lease until exact runtime
-      // close, across both profile choices and independent host processes.
-      self
-        .0
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .binding_owners
-        .insert(
-          owner_key.clone(),
-          BindingOwner {
-            runtime_id: target.runtime_id.clone(),
-            instance_id: target.instance_id.clone(),
-            _lease: lease,
-          },
-        );
-    }
-    self.ensure_open()?;
-    if !self
-      .0
-      .state
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .owns_connected_handle(&info, &handle)
-    {
-      return Err("Runtime lost its live connection before session activation".into());
-    }
+      Some(lease)
+    } else {
+      None
+    };
+    let installed_owner = {
+      let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      self.ensure_open()?;
+      if !state.owns_connected_handle(&info, &handle) {
+        return Err("Runtime lost its live connection before session activation".into());
+      }
+      if !state.can_publish_binding(&key) {
+        return Err("Runtime session-binding limit reached".into());
+      }
+      // Uncertain activation retains this lease until the exact runtime closes.
+      state
+        .commit_session_owner(owner_key.clone(), &info, lease)
+        .map_err(|error| error.message)?
+    };
     if let Err(error) = handle.bind_history(&key, &native_id).await {
-      if needs_lease && matches!(error, HistoryActivationError::NotActivated(_)) {
+      if installed_owner && matches!(error, HistoryActivationError::NotActivated(_)) {
         let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
         if state
           .binding_owners

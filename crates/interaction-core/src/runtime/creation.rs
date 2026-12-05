@@ -156,11 +156,19 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         "The selected runtime has no verified per-input tool visibility for Queue delivery",
       ));
     }
-    if let Some(id) = native_id {
-      self.reserve_created_owner(provider, id, &info).await?;
-    }
-    let gate = self.gate(&profile_id);
-    let guard = gate.lock().await;
+    let planned = native_id.as_deref().map(|id| (id, format!("{provider:?}:{id}")));
+    // Bind and recovery take the exact native session gate before the profile gate.
+    let session_gate = planned.as_ref().map(|(_, key)| self.gate(&format!("session:{key}")));
+    let session_guard = match &session_gate {
+      Some(gate) => Some(gate.lock().await),
+      None => None,
+    };
+    let planned_lease = match &planned {
+      Some((id, key)) => self.acquire_creation_lease(provider, id, key, &info).await?,
+      None => None,
+    };
+    let profile_gate = self.gate(&profile_id);
+    let profile_guard = profile_gate.lock().await;
     self.ensure_open().map_err(InteractionError::unavailable)?;
     let handle = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -183,29 +191,36 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         ));
       }
     }
-    self.ensure_open().map_err(InteractionError::unavailable)?;
-    if !self
-      .0
-      .state
-      .lock()
-      .unwrap_or_else(|error| error.into_inner())
-      .owns_connected_handle(&info, &handle)
     {
-      return Err(InteractionError::unavailable(
-        "Runtime lost its live connection before native creation",
-      ));
+      let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      self.ensure_open().map_err(InteractionError::unavailable)?;
+      if !state.owns_connected_handle(&info, &handle) {
+        return Err(InteractionError::unavailable(
+          "Runtime lost its live connection before native creation",
+        ));
+      }
+      if let Some((_, key)) = planned {
+        // Before dispatch, a failed preflight drops its local lease. After
+        // dispatch, even a lost reply can leave a native session to recover.
+        state.commit_session_owner(key, &info, planned_lease)?;
+      }
     }
     let native = handle.create_native(&request).await?;
-    drop(guard);
+    drop(profile_guard);
+    drop(session_guard);
     if !valid_native_id(&native.native_id) {
       return Err(InteractionError::uncertain(
         "Native creation returned an invalid session identity",
       ));
     }
-    self
-      .reserve_created_owner(provider, &native.native_id, &info)
-      .await
-      .map_err(|_| InteractionError::uncertain("Native session was created but its ownership could not be reserved"))?;
+    if native_id.as_deref() != Some(native.native_id.as_str()) {
+      self
+        .reserve_created_owner(provider, &native.native_id, &info, &handle)
+        .await
+        .map_err(|_| {
+          InteractionError::uncertain("Native session was created but its ownership could not be reserved")
+        })?;
+    }
     if native.working_directory != *working_directory
       || native_id.as_ref().is_some_and(|id| id != &native.native_id)
       || native.history_path.as_ref().is_some_and(|path| !path.is_absolute())
@@ -227,30 +242,22 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     })
   }
 
-  async fn reserve_created_owner(
+  /// The caller holds the gate for this provider/native ID until it commits or drops the lease.
+  async fn acquire_creation_lease(
     &self,
     provider: Provider,
     id: &str,
+    owner_key: &str,
     info: &RuntimeInfo,
-  ) -> Result<(), InteractionError> {
-    let owner_key = format!("{provider:?}:{id}");
-    let gate = self.gate(&format!("session:{owner_key}"));
-    let _guard = gate.lock().await;
+  ) -> Result<Option<SessionLease>, InteractionError> {
+    if !self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .needs_session_lease(owner_key, info)?
     {
-      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      if let Some(owner) = state.binding_owners.get(&owner_key) {
-        return if owner.runtime_id == info.runtime_id && owner.instance_id == info.instance_id {
-          Ok(())
-        } else {
-          Err(InteractionError::new(
-            ErrorKind::Conflict,
-            "This native session already has another runtime owner",
-          ))
-        };
-      }
-      if state.binding_owners.len() >= 1024 {
-        return Err(InteractionError::unavailable("Runtime session-owner limit reached"));
-      }
+      return Ok(None);
     }
     let ownership = self
       .0
@@ -263,23 +270,25 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .await
       .map_err(|_| InteractionError::unavailable("Could not reserve native session ownership"))?
       .map_err(InteractionError::unavailable)?;
+    Ok(Some(lease))
+  }
+
+  async fn reserve_created_owner(
+    &self,
+    provider: Provider,
+    id: &str,
+    info: &RuntimeInfo,
+    handle: &Arc<dyn RuntimeHandle>,
+  ) -> Result<(), InteractionError> {
+    let owner_key = format!("{provider:?}:{id}");
+    let gate = self.gate(&format!("session:{owner_key}"));
+    let _guard = gate.lock().await;
+    let lease = self.acquire_creation_lease(provider, id, &owner_key, info).await?;
     let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-    if !state
-      .runtimes
-      .get(&info.runtime_id)
-      .is_some_and(|record| record.info.instance_id == info.instance_id && record.info.status == "connected")
-    {
+    if !state.owns_connected_handle(info, handle) {
       return Err(InteractionError::unavailable("The creation runtime disconnected"));
     }
-    state.binding_owners.insert(
-      owner_key,
-      BindingOwner {
-        runtime_id: info.runtime_id.clone(),
-        instance_id: info.instance_id.clone(),
-        _lease: lease,
-      },
-    );
-    Ok(())
+    state.commit_session_owner(owner_key, info, lease).map(|_| ())
   }
 
   fn check_created(&self, created: &CreatedNativeSession) -> Result<(), InteractionError> {

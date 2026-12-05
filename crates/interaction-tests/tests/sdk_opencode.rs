@@ -18,6 +18,8 @@ mod child_attention;
 mod extensions;
 #[path = "sdk_opencode/live_subagents.rs"]
 mod live_subagents;
+#[path = "sdk_opencode/planned_ownership.rs"]
+mod planned_ownership;
 
 const MODEL: &str = "rpc-test-model";
 const SELECTED_MODEL: &str = "rpc-test-selected-model";

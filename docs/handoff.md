@@ -171,8 +171,11 @@ their options after profile changes or closing Settings, preserving draft input.
 `interaction-core::creation` owns durable phases, cancellation and no-replay
 receipts; RPC receipts persist the exact resolved plan so retries do not select
 a changed default. `runtime` reserves/adopts created targets without an extra
-resume. The daemon retries publication for settled creations with a confirmed
-native identity and pending history, including retained receipts after restart.
+resume. New native ownership is committed at creation or binding dispatch.
+A preflight failure releases the attempt's lease, and an uncertain native
+reply keeps its owner for recovery. The daemon retries publication for settled
+creations with a confirmed native identity and pending history, including
+retained receipts after restart.
 It emits the verified key to passive subscribers after saving the receipt.
 The existing first-input publication loop still handles questions and approvals
 that need a session key during admission. Pi uses the same typed resolution

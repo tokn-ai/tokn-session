@@ -125,6 +125,12 @@ original session identity, answers the question, allows one harmless file
 write, denies a separate write, and cancels a held turn. The model records
 request counts and the test checks that the denied file stays absent.
 
+The planned ownership case changes one model-list response after the daemon
+reserves a native OpenCode session ID. A separate owner cannot acquire that ID
+while the model read is held. After the refused creation finishes, the same
+lease is available and the native server has received no create or prompt. A
+valid launch then sends its first prompt on the original runtime.
+
 The extension scenario updates an existing managed OpenCode profile with
 private inline configuration. After discarding the write responses, a
 reconnected SDK client checks the saved overlay and revision against matching
