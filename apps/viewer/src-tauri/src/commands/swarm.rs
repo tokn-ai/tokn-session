@@ -551,6 +551,12 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::ForgeUnavailable => "forge_unavailable",
     WorkspaceError::InvalidFeedback => "invalid_feedback",
     WorkspaceError::FeedbackRejected => "feedback_rejected",
+    WorkspaceError::DispatchChanged => "dispatch_changed",
+    WorkspaceError::DispatchUnassigned => "dispatch_unassigned",
+    WorkspaceError::DispatchTargetUnavailable => "dispatch_target_unavailable",
+    WorkspaceError::DispatchRequestUnavailable => "dispatch_request_unavailable",
+    WorkspaceError::DispatchUnconfirmed => "dispatch_unconfirmed",
+    WorkspaceError::DispatchObserverUnavailable => "dispatch_observer_unavailable",
   }
 }
 
