@@ -60,3 +60,28 @@ test("keeps the reading position when a new turn arrives", async ({ page, viewer
   await page.getByRole("button", { name: /Jump to latest/ }).click();
   await expect(incoming).toBeInViewport();
 });
+
+test("retains earlier turns across host recovery and new output", async ({ page, viewer }) => {
+  for (let i = 1; i <= 12; i++) await viewer.appendTurn(`Earlier-history prompt ${i}.`, `Earlier-history reply ${i}.`);
+  await openSession(page, viewer.url);
+  const timeline = page.getByRole("region", { name: "Conversation history" });
+  const load = page.getByRole("button", { name: "Load earlier turns", exact: true });
+  await timeline.hover();
+  await page.mouse.wheel(0, -100_000);
+  await expect(load).toBeInViewport();
+
+  const count = await page.locator("[data-reading-prompt]").count();
+  await load.click();
+  await expect(page.locator("[data-reading-prompt]")).toHaveCount(count + 3);
+  const earlier = await page.locator("[data-reading-prompt]").evaluateAll(rows => rows.map(row => row.getAttribute("data-scroll-key")));
+  const backfilled = page.waitForResponse(response => response.url().endsWith("/api/v1/open_session")
+    && response.request().postDataJSON().request.history_cursor);
+  await viewer.restart();
+  await backfilled;
+  await expect(page.locator("[data-reading-prompt]")).toHaveCount(count + 3);
+
+  await viewer.appendTurn("New output during history reading.", "Stay at the earlier reading position.");
+  await expect(timeline.getByText("Stay at the earlier reading position.", { exact: true })).toBeAttached({ timeout: 15_000 });
+  await expect(page.locator("[data-reading-prompt]")).toHaveCount(count + 4);
+  expect(await page.locator("[data-reading-prompt]").evaluateAll(rows => rows.slice(0, -1).map(row => row.getAttribute("data-scroll-key")))).toEqual(earlier);
+});
