@@ -50,7 +50,7 @@ async fn integration_attention_retains_each_reviewed_pair_and_completion_is_shar
       },
     )
     .unwrap();
-  let publish = |expected_revision, base_sha: String, merged| {
+  let publish = |expected_revision, base_sha: String, merged: bool| {
     let Reply::Review(Some(view)) = project
       .store
       .command(
