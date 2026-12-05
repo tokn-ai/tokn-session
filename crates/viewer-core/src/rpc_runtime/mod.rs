@@ -472,7 +472,7 @@ impl RpcRuntimeManager {
         let pending = snapshot.as_ref().map(|s| {
           s.pending_interactions
             .iter()
-            .filter(|request| &request.session_id == id)
+            .filter(|request| &request.session_id == id && request.kind != InteractionKind::McpForm)
             .map(|request| {
               serde_json::json!({
                 "interaction_id": request.interaction_id, "kind": request.kind, "title": request.title,

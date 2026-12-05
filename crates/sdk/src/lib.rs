@@ -38,6 +38,7 @@ pub use tokn_interaction_core::{
   admission::{InputDeliveryStatus, SubmitSessionInputResponse as InputReceipt},
   creation::{CreationPhase, FirstInputState},
   managed_sessions::{ManagedSessionDialog, ManagedSessionStatus},
+  mcp_forms::{McpForm, McpFormChoice, McpFormField, McpFormFieldKind, McpFormResponse, McpFormValue},
 };
 pub use tokn_session_daemon::DaemonError;
 pub use tokn_viewer_core::workspace::{RegisteredProject as Project, SessionCreationOptions as LaunchOptions};

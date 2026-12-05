@@ -34,7 +34,7 @@ impl ZCodeAdapter {
     let id = inner.check_target(target)?;
     let configuration = Configuration::for_activation(self, servers)?;
     let gate = inner.session_mutation_gate(id);
-    let _exclusive = gate.try_write().map_err(|_| mcp_apply_in_progress())?;
+    let _exclusive = gate.mcp_apply.try_write().map_err(|_| mcp_apply_in_progress())?;
     let _binding = inner.binding.lock().await;
     inner.check_target(target)?;
     inner.require_confirmed_residency(id)?;
@@ -79,13 +79,13 @@ impl ZCodeAdapter {
 }
 
 impl Inner {
-  pub(super) fn session_mutation_gate(&self, id: &str) -> Arc<AsyncRwLock<()>> {
+  pub(super) fn session_mutation_gate(&self, id: &str) -> Arc<SessionMutationGate> {
     let mut gates = self.session_mutation_gates.lock().unwrap();
     gates.retain(|_, gate| gate.strong_count() > 0);
     if let Some(existing) = gates.get(id).and_then(std::sync::Weak::upgrade) {
       return existing;
     }
-    let gate = Arc::new(AsyncRwLock::new(()));
+    let gate = Arc::new(SessionMutationGate::default());
     gates.insert(id.to_owned(), Arc::downgrade(&gate));
     gate
   }

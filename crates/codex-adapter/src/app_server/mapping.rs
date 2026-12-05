@@ -203,6 +203,7 @@ pub(super) fn interaction(
     kind,
     title,
     questions,
+    mcp_form: None,
     native,
   })
 }

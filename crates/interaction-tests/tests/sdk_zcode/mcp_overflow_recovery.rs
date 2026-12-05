@@ -23,7 +23,7 @@ use tokn_interaction_core::{
 };
 use tokn_interaction_tests::{ModelServer, ModelStep, SplitEventRings, TestResult};
 use tokn_session_sdk::{Client, HistoryProvider, SessionQuery, Uuid};
-use tokn_zcode_adapter::{LaunchOptions, ZCodeAdapter, new_session_id};
+use tokn_zcode_adapter::{LaunchOptions, TurnProgress, ZCodeAdapter, new_session_id};
 
 const SIBLING_BOOT: &str = "Initialize the unrelated resident ZCode session.";
 const TARGET_BOOT: &str = "Initialize the resident ZCode MCP replacement.";
@@ -78,10 +78,8 @@ async fn recovers_zcode_mcp_generations_after_coordinator_overflow() -> TestResu
   let replacement = vec![mcp.managed_stdio("custom")];
   let before_replacement = mcp.trace()?.len();
   let managed = create(&runtime, &project, replacement.clone()).await?;
-  let mut events = runtime.subscribe_events();
-  boot(&runtime, &managed, &model, 2, TARGET_BOOT).await?;
+  let first_witness = boot(&runtime, &managed, &model, 2, TARGET_BOOT).await?;
   mcp.wait_for_catalog(before_replacement, &["custom"]).await?;
-  let first_witness = native_state_event(&mut events, &managed.target).await?;
 
   // The daemon owns only saved settings. The two exact native histories were
   // created by the pinned adapter above and are discovered through the SDK.
@@ -120,7 +118,8 @@ async fn recovers_zcode_mcp_generations_after_coordinator_overflow() -> TestResu
     &first_witness,
     generations,
   )
-  .await?;
+  .await
+  .map_err(|error| format!("Could not recover the original MCP generation: {error}"))?;
   assert_eq!((model.requests().len(), mcp.trace()?.len()), before_save);
   assert_eq!(saved.mcp_configuration().await?, newer);
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
@@ -140,7 +139,7 @@ async fn recovers_zcode_mcp_generations_after_coordinator_overflow() -> TestResu
     .wait_for_catalog(before_clear.1, &["baseline", "additional"])
     .await?;
   assert_eq!(foreground_count(&model), 3);
-  let second_witness = native_state_event(&mut events, &target.target).await?;
+  let second_witness = native_state_event(&mut events, &target.target, None, "clearing MCP settings").await?;
   let before_second_loss = (model.requests().len(), mcp.trace()?.len());
   recover_both(
     &runtime,
@@ -151,7 +150,8 @@ async fn recovers_zcode_mcp_generations_after_coordinator_overflow() -> TestResu
     &second_witness,
     [inherited_generation, generations[1]],
   )
-  .await?;
+  .await
+  .map_err(|error| format!("Could not recover the inherited MCP generation: {error}"))?;
   assert_eq!((model.requests().len(), mcp.trace()?.len()), before_second_loss);
   assert_eq!(saved.mcp_configuration().await?, cleared);
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
@@ -256,19 +256,39 @@ async fn recover_one(runtime: &RuntimeCoordinator<ZCodeHost>, binding: &SessionB
 async fn native_state_event(
   events: &mut broadcast::Receiver<RuntimeEvent>,
   target: &SessionTarget,
+  command_id: Option<&str>,
+  phase: &str,
 ) -> TestResult<RuntimeEvent> {
-  tokio::time::timeout(Duration::from_secs(20), async {
+  // The first idle event after subscription can belong to creation or the
+  // preceding turn. An admitted input must have started before its idle witness.
+  let mut started = command_id.is_none();
+  tokio::time::timeout(Duration::from_secs(25), async {
     loop {
-      let event = events.recv().await?;
-      if event.session_id == target.session_id
-        && matches!(&event.kind, RuntimeEventKind::State(state) if state.status == ExecutionState::Idle)
+      let event = events
+        .recv()
+        .await
+        .map_err(|error| format!("Lost native state events while {phase}: {error}"))?;
+      if event.runtime_id != target.runtime_id || event.instance_id != target.instance_id {
+        continue;
+      }
+      if matches!(&event.kind, RuntimeEventKind::Disconnected { .. }) {
+        return Err(format!("Native ZCode runtime disconnected while {phase}"));
+      }
+      if event.session_id != target.session_id {
+        continue;
+      }
+      if matches!(TurnProgress::from_runtime_event(&event.kind), Some(TurnProgress::Started { input_id, .. })
+        if command_id == Some(input_id.as_str()))
       {
-        return Ok::<_, broadcast::error::RecvError>(event);
+        started = true;
+      }
+      if started && matches!(&event.kind, RuntimeEventKind::State(state) if state.status == ExecutionState::Idle) {
+        return Ok(event);
       }
     }
   })
   .await
-  .map_err(|_| "No real idle-state event from the selected ZCode session")?
+  .map_err(|_| format!("No idle-state event from the exact ZCode session while {phase}"))?
   .map_err(Into::into)
 }
 
@@ -332,29 +352,19 @@ async fn boot(
   model: &ModelServer,
   phase: usize,
   prompt: &str,
-) -> TestResult {
+) -> TestResult<RuntimeEvent> {
+  let mut events = runtime.subscribe_events();
+  let request_id = Uuid::new_v4().to_string();
   let reply = runtime
-    .execute_created(created, Uuid::new_v4().to_string(), input(prompt))
-    .await?;
+    .execute_created(created, request_id.clone(), input(prompt))
+    .await
+    .map_err(|error| format!("Could not send fixture boot input {prompt}: {error}"))?;
   assert!(
     matches!(reply, Reply::Admission(_)),
     "ZCode rejected the exact fixture input: {reply:?}"
   );
   wait_for_foreground_tools(model, phase, prompt).await?;
-  tokio::time::timeout(Duration::from_secs(25), async {
-    loop {
-      let reply = runtime
-        .execute_created(created, Uuid::new_v4().to_string(), Command::State)
-        .await?;
-      if matches!(reply, Reply::State(state) if state.status == ExecutionState::Idle) {
-        return Ok::<_, InteractionError>(());
-      }
-      tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-  })
-  .await
-  .map_err(|_| "ZCode did not settle its first input")??;
-  Ok(())
+  native_state_event(&mut events, &created.target, Some(&request_id), prompt).await
 }
 
 async fn expect_catalog(
@@ -365,9 +375,12 @@ async fn expect_catalog(
   prompt: &str,
   expected: &[&str],
 ) -> TestResult {
+  let mut events = runtime.subscribe_events();
+  let request_id = Uuid::new_v4().to_string();
   let reply = runtime
-    .execute_binding(binding, Uuid::new_v4().to_string(), input(prompt))
-    .await?;
+    .execute_binding(binding, request_id.clone(), input(prompt))
+    .await
+    .map_err(|error| format!("Could not send fixture catalog input {prompt}: {error}"))?;
   assert!(
     matches!(reply, Reply::Admission(_)),
     "ZCode rejected the exact catalog input: {reply:?}"
@@ -380,19 +393,7 @@ async fn expect_catalog(
     .map(String::as_str)
     .collect();
   assert_eq!(mcp, expected, "Unexpected MCP catalog for {prompt:?}");
-  tokio::time::timeout(Duration::from_secs(25), async {
-    loop {
-      let reply = runtime
-        .execute_binding(binding, Uuid::new_v4().to_string(), Command::State)
-        .await?;
-      if matches!(reply, Reply::State(state) if state.status == ExecutionState::Idle) {
-        return Ok::<_, InteractionError>(());
-      }
-      tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-  })
-  .await
-  .map_err(|_| "ZCode did not settle its catalog input")??;
+  native_state_event(&mut events, &binding.target, Some(&request_id), prompt).await?;
   Ok(())
 }
 

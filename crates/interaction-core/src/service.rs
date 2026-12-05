@@ -590,6 +590,25 @@ impl InteractionService {
     {
       validate_edit_last_message(text, expected_message_id)?;
     }
+    match &request.command {
+      Command::Respond {
+        response: InteractionResponse::McpForm { .. },
+        ..
+      } if descriptor.ownership != Ownership::Managed => {
+        return Err(InteractionError::unsupported(
+          "MCP forms require the managed session that requested them",
+        ));
+      }
+      Command::RespondChild {
+        response: InteractionResponse::McpForm { .. },
+        ..
+      } => {
+        return Err(InteractionError::unsupported(
+          "MCP forms require the managed session that requested them",
+        ));
+      }
+      _ => {}
+    }
     let Some((scope, fingerprint)) = mutation_identity else {
       return query_runtime(&entry, &request).await;
     };
@@ -880,8 +899,7 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
       request.target.session_id.is_none() || state.session_id == request.target.session_id
     }
     (Command::PendingInteractions, Reply::Interactions(items)) => items.iter().all(|item| {
-      validate_id(&item.interaction_id).is_ok()
-        && (request.target.session_id.is_none() || item.session_id == request.target.session_id)
+      valid_pending(item) && (request.target.session_id.is_none() || item.session_id == request.target.session_id)
     }),
     (Command::PendingChildInteractions, Reply::ChildInteractions(items)) => {
       let mut keys = HashSet::new();
@@ -890,7 +908,8 @@ fn validate_reply(request: &InteractionRequest, reply: &Reply) -> Result<(), Int
           item.session_id.as_deref().is_some_and(|child| {
             Some(child) != request.target.session_id.as_deref()
               && validate_id(child).is_ok()
-              && validate_id(&item.interaction_id).is_ok()
+              && item.kind != InteractionKind::McpForm
+              && valid_pending(item)
               && keys.insert((child, item.interaction_id.as_str()))
           })
         })
@@ -950,7 +969,9 @@ fn apply_event(entry: &RuntimeEntry, event: &RuntimeEvent) -> EventEffect {
   match &event.kind {
     RuntimeEventKind::State(state) if state.session_id != event.session_id => return EventEffect::default(),
     RuntimeEventKind::InteractionRequested(item)
-      if item.session_id != event.session_id || validate_id(&item.interaction_id).is_err() =>
+      if item.session_id != event.session_id
+        || !valid_pending(item)
+        || item.kind == InteractionKind::McpForm && entry.descriptor.ownership != Ownership::Managed =>
     {
       return EventEffect::default();
     }
@@ -1111,7 +1132,12 @@ fn apply_reply(cache: &mut Cache, request: &InteractionRequest, reply: &Reply) {
 
 fn validate_response(pending: &PendingInteraction, response: &InteractionResponse) -> Result<(), InteractionError> {
   match response {
-    InteractionResponse::Reject => Ok(()),
+    InteractionResponse::McpForm { response } if pending.kind == InteractionKind::McpForm => pending
+      .mcp_form
+      .as_ref()
+      .ok_or_else(|| InteractionError::unavailable("The MCP form definition is missing"))?
+      .validate_response(response),
+    InteractionResponse::Reject if pending.kind != InteractionKind::McpForm => Ok(()),
     InteractionResponse::Permission { .. } if pending.kind == InteractionKind::Permission => Ok(()),
     InteractionResponse::Dialog { .. }
       if matches!(
@@ -1167,6 +1193,19 @@ fn validate_response(pending: &PendingInteraction, response: &InteractionRespons
   }
 }
 
+fn valid_pending(item: &PendingInteraction) -> bool {
+  validate_id(&item.interaction_id).is_ok()
+    && match (item.kind, &item.mcp_form) {
+      (InteractionKind::McpForm, Some(form)) => {
+        item.session_id.as_deref().is_some_and(|id| validate_id(id).is_ok())
+          && item.questions.is_empty()
+          && form.validate().is_ok()
+      }
+      (InteractionKind::McpForm, None) | (_, Some(_)) => false,
+      (_, None) => true,
+    }
+}
+
 pub fn validate_edit_last_message(text: &str, expected_message_id: &str) -> Result<(), InteractionError> {
   let max_length = crate::managed_sessions::MAX_INPUT_LENGTH;
   if text.trim().is_empty() || text.chars().count() > max_length {
@@ -1209,6 +1248,17 @@ fn mutation_receipt_identity(
   target: &SessionTarget,
   command: &Command,
 ) -> Result<(String, [u8; 32]), InteractionError> {
+  if let Command::Respond {
+    response: InteractionResponse::McpForm { response },
+    ..
+  }
+  | Command::RespondChild {
+    response: InteractionResponse::McpForm { response },
+    ..
+  } = command
+  {
+    response.validate_payload()?;
+  }
   let scope = serde_json::to_string(target).map_err(|_| InteractionError::invalid("Invalid runtime target"))?;
   let encoded = serde_json::to_vec(command).map_err(|_| InteractionError::invalid("Invalid command"))?;
   Ok((scope, Sha256::digest(encoded).into()))

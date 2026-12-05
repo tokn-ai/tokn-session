@@ -264,6 +264,7 @@ pub struct QuestionItem {
 #[serde(rename_all = "snake_case")]
 pub enum InteractionKind {
   Question,
+  McpForm,
   Permission,
   Confirm,
   Select,
@@ -278,6 +279,8 @@ pub struct PendingInteraction {
   pub kind: InteractionKind,
   pub title: String,
   pub questions: Vec<QuestionItem>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mcp_form: Option<crate::mcp_forms::McpForm>,
   /// Native correlation metadata stays host-side; UI projections must allowlist it.
   pub native: Value,
 }
@@ -305,6 +308,9 @@ pub enum PermissionDecision {
 pub enum InteractionResponse {
   Answers {
     answers: Vec<QuestionAnswer>,
+  },
+  McpForm {
+    response: crate::mcp_forms::McpFormResponse,
   },
   Permission {
     decision: PermissionDecision,

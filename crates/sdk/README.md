@@ -199,6 +199,30 @@ Ordinary Codex app-server questions and approvals appear through
 with the command details. `humanCommand` checkpoints use the focused native
 Desktop reviewer.
 
+Verified managed ZCode 0.18.0 sessions expose live forms from their
+session-isolated stdio MCP servers through the same list and
+`Event::InteractionsChanged`. A tool approval and its subsequent form are
+separate requests. Handle the approval when offered. Use `pending.mcp_form()` to
+present the form and build a response from the operator's explicit choices.
+`McpFormResponse::Accept` maps field names to typed `McpFormValue` values.
+Omit unanswered optional fields. Use `Decline` or `Cancel` for those distinct
+operator actions.
+
+```rust,ignore
+if let Some(form) = pending.mcp_form() {
+    let response = InteractionResponse::McpForm {
+        response: present_mcp_form(form).await?,
+    };
+    let request_id = Uuid::new_v4();
+    let receipt = session.respond(&pending, request_id, response.clone()).await?;
+    // Keep the observation, UUID and exact response for interaction_receipt.
+}
+```
+
+The daemon verifies the selected live callback before forwarding the response.
+Use the receipt to inspect the native write and refresh pending interactions
+after event loss. Treat form messages, fields, and answers as private.
+
 Grok Build 1.0.96 surfaces ordinary blocking questions from the bound root
 session. Send `InteractionResponse::Answers` with one `QuestionAnswer` per
 question. Use the offered option labels and preserve multiple selections when

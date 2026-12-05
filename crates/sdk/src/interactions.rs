@@ -23,6 +23,14 @@ pub struct PendingInteraction {
 }
 
 impl PendingInteraction {
+  /// The typed form requested by an MCP server during this native turn.
+  pub fn mcp_form(&self) -> Option<&McpForm> {
+    match &self.request {
+      PendingRequest::Native(request) => request.mcp_form.as_ref(),
+      PendingRequest::ManagedDialog(_) => None,
+    }
+  }
+
   /// The exact native child that issued this callback, when observed through its parent.
   pub fn child_session_id(&self) -> Option<&str> {
     match &self.target {
@@ -61,7 +69,7 @@ pub enum ResponseReceipt {
 }
 
 impl Session {
-  /// Inspect the current native questions and permissions, plus managed dialogs.
+  /// Inspect the current native questions, permissions and MCP forms, plus managed dialogs.
   /// During creation only interactions already attached to the receipt are visible.
   pub async fn pending_interactions(&self) -> Result<Vec<PendingInteraction>, Error> {
     let snapshot = self.snapshot().await?;
@@ -197,6 +205,11 @@ impl Session {
     request_id: Uuid,
     response: InteractionResponse,
   ) -> Result<RespondSessionInteractionRequest, Error> {
+    if let InteractionResponse::McpForm { response } = &response {
+      response
+        .validate_payload()
+        .map_err(|error| Error::InvalidRequest(error.message))?;
+    }
     let session_key = if target.child_session_id.is_some() {
       self.published_session_key().await?
     } else {
@@ -283,6 +296,11 @@ fn native_interactions(
     || instance_id.is_empty()
     || response.interactions.iter().any(|native| {
       native.interaction_id.is_empty()
+        || (native.kind == InteractionKind::McpForm) != native.mcp_form.is_some()
+        || native
+          .mcp_form
+          .as_ref()
+          .is_some_and(|form| matches!(scope, NativeScope::Children) || form.validate().is_err())
         || match scope {
           NativeScope::Session => native.child_session_id.is_some(),
           NativeScope::Children => native.child_session_id.as_ref().is_none_or(String::is_empty),
@@ -329,6 +347,7 @@ mod tests {
         questions: Vec::new(),
         permission_decisions: vec![PermissionDecision::AllowOnce, PermissionDecision::Deny],
         response_pending: false,
+        mcp_form: None,
       }],
     }
   }
@@ -375,5 +394,40 @@ mod tests {
     let saved = serde_json::to_value(pending).unwrap();
     let restored = serde_json::from_value::<PendingInteraction>(saved).unwrap();
     assert_eq!(restored.child_session_id(), Some("child"));
+  }
+
+  #[test]
+  fn mcp_form_observations_keep_typed_fields_and_require_root_scope() {
+    let mut response = response();
+    response.interactions[0].kind = InteractionKind::McpForm;
+    response.interactions[0].permission_decisions.clear();
+    assert!(native_interactions("session", response.clone(), NativeScope::Session).is_err());
+
+    let form = McpForm {
+      server_name: "fixture".into(),
+      message: "Choose a count".into(),
+      fields: vec![McpFormField {
+        name: "count".into(),
+        title: None,
+        description: None,
+        required: false,
+        default: Some(McpFormValue::Integer(2)),
+        kind: McpFormFieldKind::Integer {
+          minimum: Some(1.0),
+          maximum: None,
+        },
+      }],
+    };
+    response.interactions[0].mcp_form = Some(form.clone());
+    let pending = native_interactions("session", response.clone(), NativeScope::Session)
+      .unwrap()
+      .pop()
+      .unwrap();
+    let restored: PendingInteraction = serde_json::from_value(serde_json::to_value(pending).unwrap()).unwrap();
+    assert_eq!(restored.mcp_form(), Some(&form));
+    assert_eq!(restored.child_session_id(), None);
+
+    response.interactions[0].child_session_id = Some("child".into());
+    assert!(native_interactions("session", response, NativeScope::Children).is_err());
   }
 }

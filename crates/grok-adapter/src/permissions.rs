@@ -412,6 +412,7 @@ impl Inner {
           kind: InteractionKind::Permission,
           title,
           questions: Vec::new(),
+          mcp_form: None,
           native: json!({"details":details,"permission_decisions":decisions,"response_pending":false}),
         };
         permissions.insert(Record {
@@ -678,6 +679,7 @@ mod tests {
         kind: InteractionKind::Permission,
         title: "Fixture permission".into(),
         questions: Vec::new(),
+        mcp_form: None,
         native: Value::Null,
       },
       owner,

@@ -304,6 +304,7 @@ mod tests {
           kind: InteractionKind::Question,
           title: "fixture question".into(),
           questions: Vec::new(),
+          mcp_form: None,
           native: Value::Null,
         }),
       ))

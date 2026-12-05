@@ -16,6 +16,7 @@ pub use service::*;
 
 pub mod admission;
 pub mod app_tools;
+pub mod mcp_forms;
 pub mod session_ownership;
 pub mod session_supervisor;
 

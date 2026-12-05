@@ -390,6 +390,10 @@ SDK protocol 30 adds private app-tool roster change hints for the exact
 managed Codex session. A hint contains only the session key, or null after
 event loss. Read the authoritative roster at first key publication and after
 reconnecting. Runtime changes can invalidate the current attachment.
+SDK protocol 31 exposes typed MCP forms from session-isolated stdio servers
+on verified managed ZCode. The SDK reads and answers forms through the native
+interaction routes, with callbacks scoped to the exact session and active
+turn. Optional fields can be omitted, and decline and cancel stay distinct.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

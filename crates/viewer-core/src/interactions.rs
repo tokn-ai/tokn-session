@@ -1,5 +1,6 @@
 //! Public live interaction views. Native callback envelopes stay with their adapter.
 use serde::{Deserialize, Serialize};
+use tokn_interaction_core::mcp_forms::McpForm;
 use tokn_interaction_core::{InteractionKind, InteractionResponse, PermissionDecision, QuestionItem};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -17,6 +18,8 @@ pub struct SessionInteraction {
   pub title: String,
   pub details: Option<String>,
   pub questions: Vec<QuestionItem>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mcp_form: Option<McpForm>,
   pub permission_decisions: Vec<PermissionDecision>,
   pub response_pending: bool,
 }

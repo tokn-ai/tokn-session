@@ -8,6 +8,7 @@ use tokn_zcode_protocol::rpc::{
 pub(super) struct Configuration {
   pub(super) servers: Value,
   fingerprint: Option<[u8; 32]>,
+  isolated_servers: Arc<[String]>,
 }
 
 impl Configuration {
@@ -27,12 +28,13 @@ impl Configuration {
     wire.sort_unstable_by_key(|server| server.name);
     let has_replacement = !wire.is_empty();
     let servers =
-      serde_json::to_value(wire).map_err(|_| InteractionError::invalid("Invalid ZCode MCP configuration"))?;
+      serde_json::to_value(&wire).map_err(|_| InteractionError::invalid("Invalid ZCode MCP configuration"))?;
     let encoded =
       serde_json::to_vec(&servers).map_err(|_| InteractionError::invalid("Invalid ZCode MCP configuration"))?;
     Ok(Self {
       servers,
       fingerprint: has_replacement.then(|| Sha256::digest(encoded).into()),
+      isolated_servers: wire.iter().map(|server| server.name.to_owned()).collect(),
     })
   }
 }
@@ -59,11 +61,15 @@ fn stdio_server(server: &McpServer) -> Result<StdioMcpServer<'_>, InteractionErr
   })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Activation {
   // A lost or cancelled reply can leave a native instance active.
   Pending,
-  Confirmed { fingerprint: [u8; 32], generation: u64 },
+  Confirmed {
+    fingerprint: [u8; 32],
+    generation: u64,
+    isolated_servers: Arc<[String]>,
+  },
 }
 
 impl ZCodeAdapter {
@@ -104,6 +110,7 @@ impl ZCodeAdapter {
       Some(Activation::Confirmed {
         fingerprint,
         generation,
+        ..
       }) => {
         if Some(fingerprint) != configuration.fingerprint {
           return Err(resident_configuration_conflict());
@@ -168,7 +175,7 @@ impl Inner {
   }
 
   pub(super) fn mcp_activation(&self, session_id: &str) -> Option<Activation> {
-    self.mcp_activations.lock().unwrap().get(session_id).copied()
+    self.mcp_activations.lock().unwrap().get(session_id).cloned()
   }
 
   pub(super) fn reserve_mcp_activation(&self, session_id: &str) -> Result<(), InteractionError> {
@@ -193,11 +200,22 @@ impl Inner {
         Activation::Confirmed {
           fingerprint,
           generation,
+          isolated_servers: configuration.isolated_servers.clone(),
         },
       );
     } else {
       activations.remove(session_id);
     }
+  }
+
+  pub(super) fn has_isolated_mcp_server(&self, session_id: &str, server: &str) -> bool {
+    self.verified_cli_is_live()
+      && matches!(
+        self.mcp_activation(session_id),
+        Some(Activation::Confirmed { generation, isolated_servers, .. })
+          if self.bound_generation(session_id).flatten().is_some_and(|bound| bound.get() == generation)
+            && isolated_servers.iter().any(|name| name == server)
+      )
   }
 
   pub(super) fn require_inherited_mcp(&self, session_id: &str) -> Result<(), InteractionError> {

@@ -210,6 +210,7 @@ impl Inner {
           kind: InteractionKind::Question,
           title: "Grok question".into(),
           questions,
+          mcp_form: None,
           native: json!({"response_pending":false}),
         };
         let registration = permissions.insert(Record {

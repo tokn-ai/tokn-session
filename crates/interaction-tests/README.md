@@ -354,6 +354,13 @@ fixture then checks hidden-tool and MCP apply support on that runtime,
 including the exact masked and restored native model catalogs and one
 in-place activation that restores MCP inheritance without sending a prompt.
 
+The ZCode form case uses an isolated stdio server and one-time approval
+before each tool call. The SDK preserves field types, enum labels, and
+optional defaults in the form, then sends exact accept, decline, and cancel
+actions. The test verifies that an absent optional value stays absent,
+receipts survive a client reconnect, a sibling cannot answer, and stopping
+the native turn retires the form even if ZCode reannounces it.
+
 The Grok, Codex and ZCode MCP cases also inspect session capabilities before
 and after runtime teardown. The checks verify the provider's available MCP
 operations and confirm that discovery leaves model and MCP traffic unchanged

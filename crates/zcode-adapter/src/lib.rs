@@ -70,13 +70,19 @@ struct Inner {
   // Serialize residency transitions while allowing independent controls.
   binding: AsyncMutex<()>,
   sessions: Mutex<BTreeMap<String, Subscription>>,
-  session_mutation_gates: Mutex<BTreeMap<String, Weak<AsyncRwLock<()>>>>,
+  session_mutation_gates: Mutex<BTreeMap<String, Weak<SessionMutationGate>>>,
   mcp_activations: Mutex<BTreeMap<String, mcp_replace::Activation>>,
   model_catalog: Mutex<Option<wire::CapturedCatalog>>,
   active_prompts: Mutex<HashSet<String>>,
   state_observations: Mutex<BTreeMap<String, StateObservation>>,
   state_observation_clock: AtomicU64,
   interactions: Mutex<interactions::Interactions>,
+}
+
+#[derive(Default)]
+struct SessionMutationGate {
+  mcp_apply: AsyncRwLock<()>,
+  form_and_stop: AsyncMutex<()>,
 }
 
 #[derive(Default)]
@@ -619,7 +625,16 @@ impl Inner {
     }
   }
 
+  #[cfg(test)]
   async fn receive(self: &Arc<Self>, frame: Value) -> Result<(), InteractionError> {
+    self.receive_frame(frame, None).await
+  }
+
+  async fn receive_frame(
+    self: &Arc<Self>,
+    frame: Value,
+    mcp_properties: Option<&[String]>,
+  ) -> Result<(), InteractionError> {
     let Some(method) = frame["method"].as_str() else {
       if is_response(&frame) {
         let id = frame["id"].clone();
@@ -637,7 +652,7 @@ impl Inner {
     }
     let params = &frame["params"];
     if let Some(id) = frame.get("id") {
-      return self.receive_callback(id, method, params).await;
+      return self.receive_callback(id, method, params, mcp_properties).await;
     }
     if method == "state.updated"
       && matches!(
@@ -837,9 +852,23 @@ impl InteractionAdapter for ZCodeAdapter {
       .then(|| self.inner.session_mutation_gate(id));
       let _mutation = mutation_gate
         .as_ref()
-        .map(|gate| gate.try_read())
+        .map(|gate| gate.mcp_apply.try_read())
         .transpose()
         .map_err(|_| mcp_apply::mcp_apply_in_progress())?;
+      // Native Stop can leave the reverse form callback open. Hold this lane
+      // through either the form write or Stop's acknowledgement and retirement.
+      let orders_form_control = matches!(
+        &request.command,
+        Command::CancelTurn
+          | Command::Respond {
+            response: InteractionResponse::McpForm { .. },
+            ..
+          }
+      );
+      let _form_and_stop = match mutation_gate.as_ref().filter(|_| orders_form_control) {
+        Some(gate) => Some(gate.form_and_stop.lock().await),
+        None => None,
+      };
       if mutation_gate.is_some() {
         self.inner.check_target(&request.target)?;
         self.inner.require_confirmed_residency(id)?;
