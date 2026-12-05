@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 use uuid::Uuid;
 
@@ -24,53 +24,56 @@ mod dispatch_status;
 #[cfg(test)]
 mod preview_tests;
 
+pub(super) use dispatch_status::{ProjectStatus as DispatchProjectStatus, WorkerStatus as DispatchWorkerStatus};
+
 const WATCH_AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(2);
 
-#[derive(Args)]
+#[derive(Args, Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DispatchArgs {
   /// Task assigned to this project profile.
-  task: String,
+  pub(super) task: String,
   #[arg(long, value_parser = ["pi", "opencode", "grok", "codex", "zcode", "qoder", "dsh"])]
-  source: String,
+  pub(super) source: String,
   #[arg(long)]
-  cwd: PathBuf,
+  pub(super) cwd: PathBuf,
   #[arg(long)]
-  base: String,
+  pub(super) base: String,
   /// Pin the launch to this inspected checkout commit.
   #[arg(long)]
-  expect_head: Option<String>,
+  pub(super) expect_head: Option<String>,
   /// Use an inspected board revision for a new admission.
   #[arg(long)]
-  at: Option<u64>,
+  pub(super) at: Option<u64>,
   /// GitHub remote shared with the project. Defaults to origin when recognized.
   #[arg(long)]
-  remote: Option<String>,
+  pub(super) remote: Option<String>,
   /// Start or recover a distinct job. The default keys the first job to this task and runner.
   #[arg(long)]
-  request_id: Option<Uuid>,
+  pub(super) request_id: Option<Uuid>,
   /// Inspect a new launch without admitting a job or starting a worker.
   #[arg(long)]
   pub(super) preview: bool,
   /// Require the target fingerprint from --preview with its --at and --request-id.
   #[arg(long, requires_all = ["at", "request_id"], conflicts_with = "preview")]
-  expect_target: Option<String>,
+  pub(super) expect_target: Option<String>,
   /// Use this private worktree preparation receipt when previewing and confirming dispatch.
   #[arg(long)]
-  prepared: Option<Uuid>,
+  pub(super) prepared: Option<Uuid>,
 }
 
 #[derive(Serialize)]
-struct DispatchPreview<'a> {
-  task: &'a str,
-  assignee: &'a str,
-  provider: &'a str,
-  board_revision: u64,
-  repository: Option<&'a str>,
-  target: &'a WorktreeTarget,
-  request_id: Uuid,
+pub(super) struct DispatchPreview<'a> {
+  pub(super) task: &'a str,
+  pub(super) assignee: &'a str,
+  pub(super) provider: &'a str,
+  pub(super) board_revision: u64,
+  pub(super) repository: Option<String>,
+  pub(super) target: WorktreeTarget,
+  pub(super) request_id: Uuid,
   #[serde(skip_serializing_if = "Option::is_none")]
-  preparation_revision: Option<u64>,
-  target_fingerprint: String,
+  pub(super) preparation_revision: Option<u64>,
+  pub(super) target_fingerprint: String,
 }
 
 impl DispatchArgs {
@@ -82,37 +85,7 @@ impl DispatchArgs {
     json: bool,
   ) -> Result<()> {
     let snapshot = super::cli::snapshot(client, credential).await?;
-    let task = assigned_task(&snapshot, credential, &self.task)?;
-    let board_revision = snapshot.board_revision;
-    ensure!(
-      self.at.is_none_or(|revision| revision == board_revision),
-      "Project board changed since preview"
-    );
-    let target = worktree::inspect(&self.cwd, &self.base)?;
-    self.verify_expected_head(&target)?;
-    let repository = repository(&target, self.remote.as_deref())?;
-    let preparation_revision =
-      self.preparation_revision(state_dir, credential, &target, repository.as_deref(), &snapshot)?;
-    let request_id = self.request_id.unwrap_or_else(Uuid::new_v4);
-    ensure!(!request_id.is_nil(), "A dispatch request ID cannot be nil");
-    let preview = DispatchPreview {
-      task: &task.id,
-      assignee: &task.assignee,
-      provider: &self.source,
-      board_revision,
-      repository: repository.as_deref(),
-      target: &target,
-      request_id,
-      preparation_revision,
-      target_fingerprint: self.fingerprint(
-        credential,
-        board_revision,
-        request_id,
-        &target,
-        repository.as_deref(),
-        preparation_revision,
-      )?,
-    };
+    let preview = self.inspect_preview(credential, &snapshot, state_dir)?;
     if json {
       return print_json(&preview);
     }
@@ -120,17 +93,57 @@ impl DispatchArgs {
       "Task {}  assignee {}  provider {}",
       preview.task, preview.assignee, preview.provider
     ))?;
-    if let Some(repository) = preview.repository {
+    if let Some(repository) = &preview.repository {
       print_line(format_args!("Shared repository  {repository}"))?;
     }
     if let Some(revision) = preview.preparation_revision {
       print_line(format_args!("Verified worktree publication  {revision}"))?;
     }
-    print_line(format_args!("{}", target_text(&target)))?;
+    print_line(format_args!("{}", target_text(&preview.target)))?;
     print_line(format_args!(
       "Repeat without --preview and add --request-id {} --at {} --expect-target {}",
       preview.request_id, preview.board_revision, preview.target_fingerprint
     ))
+  }
+
+  pub(super) fn inspect_preview<'a>(
+    &'a self,
+    credential: &Credential,
+    snapshot: &'a ProjectSnapshot,
+    state_dir: Option<&Path>,
+  ) -> Result<DispatchPreview<'a>> {
+    let task = assigned_task(snapshot, credential, &self.task)?;
+    let board_revision = snapshot.board_revision;
+    ensure!(
+      self.at.is_none_or(|revision| revision == board_revision),
+      DispatchRejection::Changed("Project board changed since preview")
+    );
+    let target = worktree::inspect(&self.cwd, &self.base)?;
+    self.verify_expected_head(&target)?;
+    let repository = repository(&target, self.remote.as_deref())?;
+    let preparation_revision =
+      self.preparation_revision(state_dir, credential, &target, repository.as_deref(), snapshot)?;
+    let request_id = self.request_id.unwrap_or_else(Uuid::new_v4);
+    ensure!(!request_id.is_nil(), "A dispatch request ID cannot be nil");
+    let target_fingerprint = self.fingerprint(
+      credential,
+      board_revision,
+      request_id,
+      &target,
+      repository.as_deref(),
+      preparation_revision,
+    )?;
+    Ok(DispatchPreview {
+      task: &task.id,
+      assignee: &task.assignee,
+      provider: &self.source,
+      board_revision,
+      repository,
+      target,
+      request_id,
+      preparation_revision,
+      target_fingerprint,
+    })
   }
 
   fn verify_expected_head(&self, target: &WorktreeTarget) -> Result<()> {
@@ -139,7 +152,7 @@ impl DispatchArgs {
         .expect_head
         .as_ref()
         .is_none_or(|expected| *expected == target.head),
-      "This dispatch target does not match the expected checkout commit"
+      DispatchRejection::Changed("This dispatch target does not match the expected checkout commit")
     );
     Ok(())
   }
@@ -219,6 +232,25 @@ impl DispatchArgs {
     Ok(())
   }
 }
+
+#[derive(Debug)]
+pub(super) enum DispatchRejection {
+  Changed(&'static str),
+  Unassigned(String),
+  ObserverUnavailable,
+}
+
+impl std::fmt::Display for DispatchRejection {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Changed(message) => formatter.write_str(message),
+      Self::Unassigned(message) => formatter.write_str(message),
+      Self::ObserverUnavailable => formatter.write_str("Could not start the project job observer"),
+    }
+  }
+}
+
+impl std::error::Error for DispatchRejection {}
 
 pub(super) struct LocalJobs<'a> {
   client: &'a Client,
@@ -350,7 +382,22 @@ impl<'a> LocalJobs<'a> {
     start_observer: impl FnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
     self
-      .dispatch_with_grant(args, None, state_dir, json, has_dispatch_receipt, start_observer)
+      .dispatch_with_grant(args, None, state_dir, json, has_dispatch_receipt, async |id| {
+        report_observer_start(id, start_observer(id))
+      })
+      .await
+  }
+
+  pub(super) async fn dispatch_workspace(
+    &self,
+    args: DispatchArgs,
+    state_dir: &Path,
+    start_observer: impl AsyncFnOnce(Uuid) -> Result<()>,
+  ) -> Result<SharedJob> {
+    self
+      .dispatch_with_grant(args, None, Some(state_dir), true, has_dispatch_receipt, async |id| {
+        start_observer(id).await.context(DispatchRejection::ObserverUnavailable)
+      })
       .await
   }
 
@@ -381,7 +428,9 @@ impl<'a> LocalJobs<'a> {
       prepared: None,
     };
     self
-      .dispatch_with_grant(args, Some(grant), None, true, has_dispatch_receipt, start_observer)
+      .dispatch_with_grant(args, Some(grant), None, true, has_dispatch_receipt, async |id| {
+        report_observer_start(id, start_observer(id))
+      })
       .await
   }
 
@@ -392,7 +441,7 @@ impl<'a> LocalJobs<'a> {
     state_dir: Option<&Path>,
     json: bool,
     receipt_exists: impl AsyncFnOnce(&Run) -> Result<bool>,
-    start_observer: impl FnOnce(Uuid) -> Result<()>,
+    start_observer: impl AsyncFnOnce(Uuid) -> Result<()>,
   ) -> Result<SharedJob> {
     ensure!(
       args.prepared.is_none() || args.expect_target.is_some(),
@@ -418,7 +467,9 @@ impl<'a> LocalJobs<'a> {
       (Some(run), None) => recover_target(run, &args)?,
       (None, _) if known.is_some() => bail!("The project's admitted job is missing its private local dispatch record"),
       (None, Some(grant)) => grant.target.clone(),
-      (None, None) => worktree::inspect(&args.cwd, &args.base)?,
+      (None, None) => worktree::inspect(&args.cwd, &args.base).context(DispatchRejection::Changed(
+        "The checkout or base could not be reverified",
+      ))?,
     };
     args.verify_expected_head(&target)?;
     let shared = match (&known, &grant) {
@@ -430,7 +481,11 @@ impl<'a> LocalJobs<'a> {
         shared_target(&target, grant.repository.map(str::to_owned))
       }
       (Some(admission), None) => shared_target(&target, admission.job.target.repository.clone()),
-      (None, None) => shared_target(&target, repository(&target, args.remote.as_deref())?),
+      (None, None) => shared_target(
+        &target,
+        repository(&target, args.remote.as_deref())
+          .context(DispatchRejection::Changed("The repository could not be reverified"))?,
+      ),
     };
     let snapshot = if known.is_none() {
       Some(super::cli::snapshot(self.client, self.credential).await?)
@@ -440,17 +495,21 @@ impl<'a> LocalJobs<'a> {
     let preparation_revision = if let Some(admission) = &known {
       ensure!(
         args.prepared.is_some() == admission.job.preparation_revision.is_some(),
-        "This job ID is bound to a different worktree preparation"
+        DispatchRejection::Changed("This job ID is bound to a different worktree preparation")
       );
       admission.job.preparation_revision
     } else if let Some(snapshot) = &snapshot {
-      args.preparation_revision(
-        state_dir,
-        self.credential,
-        &target,
-        shared.repository.as_deref(),
-        snapshot,
-      )?
+      args
+        .preparation_revision(
+          state_dir,
+          self.credential,
+          &target,
+          shared.repository.as_deref(),
+          snapshot,
+        )
+        .context(DispatchRejection::Changed(
+          "The prepared worktree no longer matches the preview",
+        ))?
     } else {
       None
     };
@@ -466,7 +525,9 @@ impl<'a> LocalJobs<'a> {
             shared.repository.as_deref(),
             preparation_revision,
           )? == *expected,
-        "The dispatch target no longer matches this preview; inspect the current target again"
+        DispatchRejection::Changed(
+          "The dispatch target no longer matches this preview; inspect the current target again"
+        )
       );
       Some(revision)
     } else {
@@ -505,13 +566,15 @@ impl<'a> LocalJobs<'a> {
         let revision = args.at.unwrap_or(snapshot.board_revision);
         ensure!(
           revision == snapshot.board_revision,
-          "Project board changed since preview"
+          DispatchRejection::Changed("Project board changed since preview")
         );
         if pinned_revision.is_some() {
-          let current = worktree::inspect(&args.cwd, &args.base)?;
+          let current = worktree::inspect(&args.cwd, &args.base).context(DispatchRejection::Changed(
+            "The checkout or base could not be reverified",
+          ))?;
           ensure!(
             current.same_anchors(&target),
-            "The checkout or base changed since preview; inspect the current target again"
+            DispatchRejection::Changed("The checkout or base changed since preview; inspect the current target again")
           );
           verify_preview_checkout(
             &current,
@@ -581,33 +644,37 @@ impl<'a> LocalJobs<'a> {
       if let Some(revision) = pinned_revision {
         ensure!(
           snapshot.board_revision == revision,
-          "Project board changed since preview"
+          DispatchRejection::Changed("Project board changed since preview")
         );
       }
     }
     // Start observation before invoking the daemon so a lost launch response remains observable.
-    if let Err(error) = start_observer(id) {
-      writeln!(
-        io::stderr().lock(),
-        "Could not start the project observer. Run `project observe {id}` to share this job's progress. {}",
-        crate::terminal_text(&error.to_string()),
-      )?;
-    }
+    start_observer(id).await?;
     if recovered {
       return Ok(admission.job);
     }
-    if pinned_revision.is_some() {
+    if let Some(revision) = pinned_revision {
       let dirty = submission.target.dirty;
-      dispatch::submit_checked(self.executable, &history, submission, |current| {
+      dispatch::submit_checked(self.executable, &history, submission, async |current| {
+        let latest = super::cli::snapshot(self.client, self.credential).await?;
+        assigned_task(&latest, self.credential, &args.task)?;
+        ensure!(
+          latest.board_revision == revision,
+          DispatchRejection::Changed("Project board changed since preview")
+        );
         verify_preview_checkout(current, dirty, args.remote.as_deref(), shared.repository.as_deref())?;
         if let Some(request_id) = args.prepared {
-          args.verify_preparation(
-            state_dir,
-            self.credential,
-            current,
-            shared.repository.as_deref(),
-            request_id,
-          )?;
+          args
+            .verify_preparation(
+              state_dir,
+              self.credential,
+              current,
+              shared.repository.as_deref(),
+              request_id,
+            )
+            .context(DispatchRejection::Changed(
+              "The prepared worktree no longer matches the preview",
+            ))?;
         }
         Ok(())
       })
@@ -814,16 +881,33 @@ async fn has_dispatch_receipt(run: &Run) -> Result<bool> {
   Ok(dispatch::current_receipt(&daemon, binding).await?.is_some())
 }
 
+fn report_observer_start(id: Uuid, result: Result<()>) -> Result<()> {
+  if let Err(error) = result {
+    writeln!(
+      io::stderr().lock(),
+      "Could not start the project observer. Run `project observe {id}` to share this job's progress. {}",
+      crate::terminal_text(&error.to_string()),
+    )?;
+  }
+  Ok(())
+}
+
 fn verify_preview_checkout(
   current: &WorktreeTarget,
   dirty: bool,
   remote: Option<&str>,
   expected_repository: Option<&str>,
 ) -> Result<()> {
-  ensure!(current.dirty == dirty, "Worktree cleanliness changed since preview");
   ensure!(
-    repository(current, remote)?.as_deref() == expected_repository,
-    "The repository changed since preview"
+    current.dirty == dirty,
+    DispatchRejection::Changed("Worktree cleanliness changed since preview")
+  );
+  ensure!(
+    repository(current, remote)
+      .context(DispatchRejection::Changed("The repository could not be reverified"))?
+      .as_deref()
+      == expected_repository,
+    DispatchRejection::Changed("The repository changed since preview")
   );
   Ok(())
 }
@@ -864,13 +948,17 @@ pub(super) fn assigned_task<'a>(
     .tasks
     .iter()
     .find(|task| task.id == id)
-    .context("The project has no task with that name")?;
+    .context(DispatchRejection::Unassigned(
+      "The project has no task with that name".into(),
+    ))?;
   ensure!(
     task.assignee == member.name,
-    "Task {id} is assigned to {}",
-    task.assignee
+    DispatchRejection::Unassigned(format!("Task {id} is assigned to {}", task.assignee))
   );
-  ensure!(task.completion.is_none(), "Task {id} is already complete");
+  ensure!(
+    task.completion.is_none(),
+    DispatchRejection::Unassigned(format!("Task {id} is already complete"))
+  );
   Ok(task)
 }
 

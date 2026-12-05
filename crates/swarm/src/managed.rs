@@ -29,6 +29,17 @@ impl std::fmt::Display for ReceiptMismatch {
 
 impl std::error::Error for ReceiptMismatch {}
 
+#[derive(Debug)]
+pub(crate) struct DispatchTargetChanged;
+
+impl std::fmt::Display for DispatchTargetChanged {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("The checkout or base changed before dispatch; preview the target again")
+  }
+}
+
+impl std::error::Error for DispatchTargetChanged {}
+
 /// The local daemon's creation receipt, excluding the embedded history summary.
 /// The session ID may be reserved before creation. Only a session key identifies
 /// history that the daemon has verified.
@@ -156,16 +167,13 @@ impl Managed {
     source: &str,
     target: &WorktreeTarget,
     prompt: &str,
-    check: impl FnOnce(&WorktreeTarget) -> Result<()>,
+    check: impl AsyncFnOnce(&WorktreeTarget) -> Result<()>,
   ) -> Result<Receipt> {
     self
-      .create_in(request_id, source, &target.worktree, prompt, None, || {
-        let current = worktree::inspect(&target.worktree, &target.base_ref)?;
-        ensure!(
-          target.same_anchors(&current),
-          "The checkout or base changed before dispatch; preview the target again"
-        );
-        check(&current)
+      .create_in(request_id, source, &target.worktree, prompt, None, async || {
+        let current = worktree::inspect(&target.worktree, &target.base_ref).context(DispatchTargetChanged)?;
+        ensure!(target.same_anchors(&current), DispatchTargetChanged);
+        check(&current).await
       })
       .await
   }
@@ -179,7 +187,7 @@ impl Managed {
     coordinator_tools: Option<Value>,
   ) -> Result<Receipt> {
     self
-      .create_in(request_id, source, cwd, prompt, coordinator_tools, || {
+      .create_in(request_id, source, cwd, prompt, coordinator_tools, async || {
         checked_folder(cwd).map(|_| ())
       })
       .await
@@ -192,7 +200,7 @@ impl Managed {
     folder: &Path,
     prompt: &str,
     coordinator_tools: Option<Value>,
-    verify_target: impl FnOnce() -> Result<()>,
+    verify_target: impl AsyncFnOnce() -> Result<()>,
   ) -> Result<Receipt> {
     let provider = match source {
       "opencode" => "open_code",
@@ -239,7 +247,7 @@ impl Managed {
       );
     }
 
-    verify_target()?;
+    verify_target().await?;
     let mut request = json!({
       "request_id": request_id, "project_id": project.project_id, "provider": provider,
       "runtime_plan_id": option.runtime_plan_id, "prompt": prompt,

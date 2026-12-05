@@ -59,6 +59,12 @@ example reads attention and queues feedback through the desktop workspace API.
 The fixture withholds the queue acknowledgement and verifies one worker
 delivery, a passing revision after reconnect, and exact squash.
 
+For desktop dispatch coverage, add the Linux `swarm-workspace-dispatch`
+example to the artifact directory and set `SWARM_FIXTURE_WORKSPACE_DISPATCH=1`
+for the Grok SSH artifact run. It exercises the native Viewer launch path and
+checks that the witness sees progress on the same worker after the launching
+client leaves.
+
 To exercise required CI at merge time, run the Grok scenario with
 `SWARM_FIXTURE_MERGE_CASE=blocked_ci`. The fixture fails a required check on
 the approved head after the reviewer sees passing CI. The forge admits the
@@ -227,6 +233,15 @@ For an SSH-forwarded project, enter the forwarded local port. The Viewer
 authenticates with the saved profile and certificate pin. Select a task to see
 its assignee, each worker and checkout, the linked PR, commit-specific CI, and
 artifact decisions.
+
+On a task assigned to you, select **Launch worker** and choose a provider and
+a local or prepared worktree. **Preview launch** resolves the repository,
+branch, checkout commit, base, and clean or dirty state. **Confirm launch**
+uses that exact selection. If the response is interrupted, use **Check
+dispatch status** to recover the original request and retry it if necessary.
+The launching client keeps its private worktree path and launch proof. Its
+detached observer continues publishing shared worker updates after the Viewer
+closes.
 
 **Project attention** lists worker input, blockers, interruptions, failing CI,
 and open reviews across all tasks. Choose an item to open its task and worker.

@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 // This relay runs inside a disposable client container and forwards only to its local daemon.
-const [gate, lane, first_id, accepted_id] = process.argv.slice(2);
+const [gate, lane, first_id, accepted_id, dispatch_marker] = process.argv.slice(2);
 const uuid_v4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 assert(lane === "answer" || lane === "intake" || lane === "recovery" || lane === "stop" || lane === "dispatch" ||
   lane === "peer-route");
 assert(gate.startsWith(`/tmp/swarm-${lane}-`));
 assert.match(gate.slice(`/tmp/swarm-${lane}-`.length), uuid_v4);
 assert.match(first_id, uuid_v4);
+const dispatch_record = /^\/tmp\/swarm-service\/project-workers\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/(dispatch-recovery|workspace-dispatch)\/1\.json$/.exec(accepted_id);
 if (lane === "dispatch") {
-  assert.match(accepted_id, /^\/tmp\/swarm-service\/project-workers\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/dispatch-recovery\/1\.json$/);
+  assert(dispatch_record);
+  assert.match(dispatch_marker ?? first_id, uuid_v4);
 } else if (lane === "peer-route") {
   assert.match(accepted_id, /^\/tmp\/swarm-service\/coordinators\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/peer-import-[a-f0-9-]{36}\.json$/);
   assert(accepted_id.endsWith(`/peer-import-${first_id}.json`));
@@ -114,7 +116,7 @@ const relay = Bun.serve({
     if (lane === "dispatch" && input && existsSync(accepted_id) &&
         request.headers.get("authorization") === `Bearer ${registration.token}`) {
       const record = JSON.parse(readFileSync(accepted_id, "utf8"));
-      if (record.task_id === "dispatch-recovery" && record.managed?.request_id === first_id &&
+      if (record.task_id === dispatch_record?.[1] && record.managed?.request_id === first_id &&
           record.managed.provider === "grok" && input.request_id === record.managed.daemon_request_id) {
         assert.match(input.request_id, uuid_v4);
         dispatch.native_request_id = input.request_id;
@@ -122,7 +124,7 @@ const relay = Bun.serve({
           dispatch.lookups++;
         } else {
           assert(input.provider === "grok" && typeof input.prompt === "string" &&
-            input.prompt.includes(`DOCKER_DISPATCH_RECOVERY ${first_id}`) && input.coordinator_tools === undefined,
+            input.prompt.includes(`DOCKER_DISPATCH_RECOVERY ${dispatch_marker ?? first_id}`) && input.coordinator_tools === undefined,
             "Unexpected fixture native creation request");
           dispatch.requests++;
           dispatch_create = true;

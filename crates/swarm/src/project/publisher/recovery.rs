@@ -12,7 +12,7 @@ use super::super::watch_process::{spawn_detached, wait_for_lease};
 use super::super::watcher_recovery::{Disposition, Recovery};
 use super::{JobAdmission, JobStatus, ObserverLease, Runs, local_run, process};
 
-const START_WINDOW: Duration = Duration::from_secs(20);
+pub(super) const START_WINDOW: Duration = Duration::from_secs(20);
 const MAX_READY_BYTES: u64 = 256;
 pub(super) const START_NONCE_ENV: &str = "TOKN_SWARM_OBSERVER_START_NONCE";
 
@@ -132,18 +132,10 @@ async fn start(
   if let Some(disposition) = terminal(&latest) {
     return disposition;
   }
-  let Ok(mut command) = process(profile, port, state_dir, tokn_session, job) else {
+  let Ok(command) = process(profile, port, state_dir, tokn_session, job) else {
     return Disposition::LaunchFailed;
   };
-  let nonce = Uuid::new_v4();
-  command.env(START_NONCE_ENV, nonce.to_string());
-  let path = local.runs.observer_ready_path(job);
-  let launched = spawn_detached(command, START_WINDOW, || {
-    let acknowledged: Option<Uuid> = read_private_json(&path, MAX_READY_BYTES).map_err(anyhow::Error::msg)?;
-    Ok(acknowledged == Some(nonce))
-  })
-  .await;
-  if launched.is_ok() {
+  if launch(&local.runs, command, job).await.is_ok() {
     return Disposition::Restored;
   }
   // A final native sample can complete before the launcher sees its lease.
@@ -162,6 +154,17 @@ async fn start(
   }
 }
 
+pub(super) async fn launch(runs: &Runs, mut command: std::process::Command, job: Uuid) -> Result<()> {
+  let nonce = Uuid::new_v4();
+  command.env(START_NONCE_ENV, nonce.to_string());
+  let path = runs.observer_ready_path(job);
+  spawn_detached(command, START_WINDOW, || {
+    let acknowledged: Option<Uuid> = read_private_json(&path, MAX_READY_BYTES).map_err(anyhow::Error::msg)?;
+    Ok(acknowledged == Some(nonce))
+  })
+  .await
+}
+
 // The child acknowledges its own startup after validating the binding and
 // taking the observer lease. The launcher never probes that lease while the
 // child is trying to acquire it.
@@ -174,7 +177,7 @@ pub(super) fn mark_ready(runs: &Runs, job: Uuid) -> Result<()> {
   Ok(())
 }
 
-fn observer_held(runs: &Runs, job: Uuid) -> Result<bool> {
+pub(super) fn observer_held(runs: &Runs, job: Uuid) -> Result<bool> {
   let lease = runs.observer_lock(job)?.map(ObserverLease);
   Ok(lease.is_none())
 }

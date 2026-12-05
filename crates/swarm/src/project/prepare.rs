@@ -204,11 +204,34 @@ pub(super) fn verified_target(
 }
 
 fn preparation_path(state_root: &Path, credential: &Credential, request_id: Uuid) -> PathBuf {
+  preparation_directory(state_root, credential).join(format!("{request_id}.json"))
+}
+
+fn preparation_directory(state_root: &Path, credential: &Credential) -> PathBuf {
   state_root
     .join("worktree-preparations")
     .join(credential.project_id.to_string())
     .join(credential.member_id.to_string())
-    .join(format!("{request_id}.json"))
+}
+
+pub(super) fn receipt_for_publication(
+  state_root: &Path,
+  credential: &Credential,
+  task: &str,
+  id: Uuid,
+) -> Result<Receipt> {
+  for entry in std::fs::read_dir(preparation_directory(state_root, credential))? {
+    let entry = entry?;
+    let name = entry.file_name();
+    let request = name
+      .to_str()
+      .and_then(|name| name.strip_suffix(".json"))
+      .and_then(|name| Uuid::parse_str(name).ok());
+    if let Some(request) = request.filter(|request| publication_id(credential, *request) == id) {
+      return verified_target(state_root, credential, task, request);
+    }
+  }
+  anyhow::bail!("The selected worktree publication has no private preparation on this runner")
 }
 
 pub(super) async fn confirm(

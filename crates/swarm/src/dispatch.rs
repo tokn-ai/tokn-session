@@ -18,14 +18,14 @@ pub(crate) struct Submission<'a> {
 }
 
 pub(crate) async fn submit(executable: &Path, history: &TaskRuns, submission: Submission<'_>) -> Result<Run> {
-  submit_checked(executable, history, submission, |_| Ok(())).await
+  submit_checked(executable, history, submission, async |_| Ok(())).await
 }
 
 pub(crate) async fn submit_checked(
   executable: &Path,
   history: &TaskRuns,
   submission: Submission<'_>,
-  check: impl FnOnce(&WorktreeTarget) -> Result<()>,
+  check: impl AsyncFnOnce(&WorktreeTarget) -> Result<()>,
 ) -> Result<Run> {
   let mut record = prepare(history, &submission)?;
   let binding = record

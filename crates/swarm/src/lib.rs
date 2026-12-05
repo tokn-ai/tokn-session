@@ -9,7 +9,7 @@ mod watch;
 mod worker;
 mod worktree;
 
-pub use project::workspace;
+pub use project::{run_workspace_observer_if_requested, workspace};
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};

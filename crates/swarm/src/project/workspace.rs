@@ -1,6 +1,7 @@
 use std::{
   fmt,
   path::{Path, PathBuf},
+  sync::Mutex,
 };
 
 use serde::Serialize;
@@ -9,11 +10,13 @@ use uuid::Uuid;
 use super::artifacts::DecisionOutcome;
 use super::cli::{load, local_state_dir, private_path, profile_path, snapshot};
 use super::local_job::NotLocalRunner;
+use super::publisher::WorkspaceObserver;
 use super::reviews::CiState;
 use super::transport::{Client, ProjectHttpError, retryable_project_read};
 use super::worktree_job::{self, PrivateWorktreeStatus};
 use super::{Credential, JobStatus, ProjectSnapshot, SharedTarget, WorktreeStatus};
 
+mod dispatch;
 mod feedback;
 mod review;
 #[cfg(test)]
@@ -21,6 +24,10 @@ mod tests;
 
 pub use super::review_job::{
   FeedbackReceipt as WorkspaceFeedbackReceipt, FeedbackReceiptDelivery as WorkspaceFeedbackDelivery,
+};
+pub use dispatch::{
+  WorkspaceDispatchCheckout, WorkspaceDispatchPreview, WorkspaceDispatchProject, WorkspaceDispatchProvider,
+  WorkspaceDispatchSelection, WorkspaceDispatchStatus, WorkspaceDispatchWorker,
 };
 pub use review::{
   WorkspaceInlineAnchor, WorkspaceInlineComment, WorkspaceInlineDiscussion, WorkspaceReviewDiffSource,
@@ -31,6 +38,8 @@ pub use review::{
 pub struct WorkspaceConnection {
   client: Client,
   credential: Credential,
+  observer: WorkspaceObserver,
+  dispatch_preview: Mutex<Option<dispatch::PendingDispatch>>,
 }
 
 impl WorkspaceConnection {
@@ -40,13 +49,19 @@ impl WorkspaceConnection {
       return Err(WorkspaceError::InvalidProfile);
     }
     let directory = profile_dir.to_path_buf();
-    let profile = tokio::task::spawn_blocking(move || load(&profile_path(Some(&directory))?))
-      .await
-      .map_err(|_| WorkspaceError::InvalidProfile)?
-      .map_err(|_| WorkspaceError::InvalidProfile)?;
+    let (profile_path, profile) = tokio::task::spawn_blocking(move || {
+      let path = profile_path(Some(&directory))?;
+      let profile = load(&path)?;
+      Ok::<_, anyhow::Error>((path, profile))
+    })
+    .await
+    .map_err(|_| WorkspaceError::InvalidProfile)?
+    .map_err(|_| WorkspaceError::InvalidProfile)?;
     let connection = Self {
       client: Client::new(port, &profile.certificate_der).map_err(|_| WorkspaceError::InvalidProfile)?,
+      observer: WorkspaceObserver::new(profile_path, port, &profile.credential, &profile.certificate_der),
       credential: profile.credential,
+      dispatch_preview: Mutex::new(None),
     };
     let snapshot = connection.snapshot().await?;
     Ok((connection, snapshot))
@@ -83,16 +98,7 @@ impl WorkspaceConnection {
     job: Uuid,
     state_dir: Option<&Path>,
   ) -> Result<WorkspaceLocalWorktree, WorkspaceError> {
-    let state_dir = state_dir
-      .map(Path::to_owned)
-      .or_else(|| std::env::var_os("TOKN_SWARM_STATE_DIR").map(PathBuf::from));
-    if state_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
-      return Err(WorkspaceError::InvalidStateDir);
-    }
-    let state_root = tokio::task::spawn_blocking(move || private_path(&local_state_dir(state_dir.as_deref())?))
-      .await
-      .map_err(|_| WorkspaceError::InvalidStateDir)?
-      .map_err(|_| WorkspaceError::InvalidStateDir)?;
+    let state_root = workspace_state_root(state_dir).await?;
     let report = worktree_job::inspect_private(&self.client, &self.credential, &state_root, job)
       .await
       .map_err(|error| {
@@ -134,6 +140,19 @@ impl WorkspaceConnection {
   }
 }
 
+async fn workspace_state_root(state_dir: Option<&Path>) -> Result<PathBuf, WorkspaceError> {
+  let state_dir = state_dir
+    .map(Path::to_owned)
+    .or_else(|| std::env::var_os("TOKN_SWARM_STATE_DIR").map(PathBuf::from));
+  if state_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
+    return Err(WorkspaceError::InvalidStateDir);
+  }
+  tokio::task::spawn_blocking(move || private_path(&local_state_dir(state_dir.as_deref())?))
+    .await
+    .map_err(|_| WorkspaceError::InvalidStateDir)?
+    .map_err(|_| WorkspaceError::InvalidStateDir)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceError {
@@ -149,6 +168,12 @@ pub enum WorkspaceError {
   ForgeUnavailable,
   InvalidFeedback,
   FeedbackRejected,
+  DispatchChanged,
+  DispatchUnassigned,
+  DispatchTargetUnavailable,
+  DispatchRequestUnavailable,
+  DispatchUnconfirmed,
+  DispatchObserverUnavailable,
 }
 
 impl WorkspaceError {
@@ -179,6 +204,14 @@ impl fmt::Display for WorkspaceError {
       Self::ForgeUnavailable => "Could not access the linked pull request through the local GitHub CLI account.",
       Self::InvalidFeedback => "Enter valid review feedback before sending.",
       Self::FeedbackRejected => "The project rejected this review feedback.",
+      Self::DispatchChanged => "The dispatch target or task changed. Preview the launch again.",
+      Self::DispatchUnassigned => "Only the current assignee of an open task may launch a worker.",
+      Self::DispatchTargetUnavailable => "Could not verify the selected worktree and base on this runner.",
+      Self::DispatchRequestUnavailable => {
+        "This launch request is unavailable on the original local profile and runner."
+      }
+      Self::DispatchUnconfirmed => "The launch outcome is unconfirmed. Check the original request before retrying.",
+      Self::DispatchObserverUnavailable => "Could not start the detached observer. Check the original launch request.",
     })
   }
 }

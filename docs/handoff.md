@@ -81,6 +81,14 @@ proposed dispatch request ID and target fingerprint pin launch to the preview.
 A recorded native launch can be recovered with the same request after the
 checkout or assignment changes. Readiness uses project state format 10 and
 new wire fields are opt-in for upgraded project clients.
+In the Viewer, an assignee can preview a direct launch for an existing local
+checkout or the selected shared worktree preparation. The native backend
+keeps the exact proof and saves the confirmed intent for same-request
+recovery. Window-scoped preview, confirm, and status commands reuse the CLI
+dispatch checks. The packaged Viewer executable also serves the detached job
+observer, which verifies the original profile and runner and publishes work
+after its window closes. `SWARM_FIXTURE_WORKSPACE_DISPATCH=1` exercises this
+native API and observer lifecycle over isolated Grok SSH with host artifacts.
 `project dispatch-status TASK --request-id ID` inspects a saved dispatch on its
 original profile and runner. It distinguishes an unavailable project, an
 absent admission, and a confirmed admission. After verifying an admission,

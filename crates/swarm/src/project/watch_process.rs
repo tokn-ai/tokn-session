@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
 use tokn_session_storage::try_acquire_private_lock;
 
@@ -43,23 +44,20 @@ pub(super) async fn spawn_detached(
   command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
   tokn_session_daemon::configure_background_process(&mut command).map_err(anyhow::Error::msg)?;
   let mut child = command.spawn().context("Could not start the local watcher")?;
-  let result = async {
-    let deadline = Instant::now() + startup;
-    loop {
-      if ready()? {
-        return Ok(());
-      }
-      ensure!(
-        child.try_wait()?.is_none(),
-        "The local watcher exited before reporting readiness"
-      );
-      ensure!(Instant::now() < deadline, "The local watcher did not report readiness");
-      sleep(CHECK_INTERVAL).await;
-    }
-  }
-  .await;
+  let (signal, mut exited) = oneshot::channel();
+  // The caller can close its window while the detached observer is starting.
   std::thread::spawn(move || {
     let _ = child.wait();
+    let _ = signal.send(());
   });
-  result
+  let deadline = Instant::now() + startup;
+  loop {
+    let running = matches!(exited.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    if ready()? {
+      return Ok(());
+    }
+    ensure!(running, "The local watcher exited before reporting readiness");
+    ensure!(Instant::now() < deadline, "The local watcher did not report readiness");
+    sleep(CHECK_INTERVAL).await;
+  }
 }

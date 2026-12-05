@@ -14,6 +14,8 @@ use tokn_swarm::workspace::{
 };
 use uuid::Uuid;
 
+pub(crate) mod dispatch;
+
 type CommandResult<T> = Result<T, &'static str>;
 const MAX_PENDING_REVIEW_CANCELLATIONS: usize = 16;
 
@@ -35,6 +37,7 @@ struct Connected {
   inspection: tokio::sync::Mutex<()>,
   review_reads: ReviewReads,
   feedback: tokio::sync::Mutex<()>,
+  dispatch: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -243,6 +246,7 @@ impl SwarmConnections {
       inspection: tokio::sync::Mutex::new(()),
       review_reads: ReviewReads::default(),
       feedback: tokio::sync::Mutex::new(()),
+      dispatch: tokio::sync::Mutex::new(()),
     }));
     Ok(())
   }
@@ -292,14 +296,15 @@ impl SwarmConnections {
     result
   }
 
-  async fn feedback<T>(
+  async fn request_exclusive<T>(
     &self,
     window: &str,
     id: Uuid,
     connection: &Connected,
+    lock: &tokio::sync::Mutex<()>,
     request: impl Future<Output = Result<T, WorkspaceError>>,
   ) -> CommandResult<T> {
-    let _feedback = connection.feedback.try_lock().map_err(|_| "busy")?;
+    let _request = lock.try_lock().map_err(|_| "busy")?;
     let result = self.read(window, id, &connection.cancel, request).await;
     if matches!(result, Err("access_revoked")) {
       self.close(window, Some(id));
@@ -460,10 +465,11 @@ pub(crate) async fn swarm_send_review_feedback<R: Runtime>(
   let label = window.label();
   let connection = state.get(label, request.connection_id)?;
   state
-    .feedback(
+    .request_exclusive(
       label,
       request.connection_id,
       &connection,
+      &connection.feedback,
       connection.connection.send_review_feedback(
         request.job,
         request.request_id,
@@ -484,10 +490,11 @@ pub(crate) async fn swarm_review_feedback_status<R: Runtime>(
   let label = window.label();
   let connection = state.get(label, request.connection_id)?;
   state
-    .feedback(
+    .request_exclusive(
       label,
       request.connection_id,
       &connection,
+      &connection.feedback,
       connection
         .connection
         .review_feedback_status(request.job, request.request_id, request.pin),
@@ -544,6 +551,12 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::ForgeUnavailable => "forge_unavailable",
     WorkspaceError::InvalidFeedback => "invalid_feedback",
     WorkspaceError::FeedbackRejected => "feedback_rejected",
+    WorkspaceError::DispatchChanged => "dispatch_changed",
+    WorkspaceError::DispatchUnassigned => "dispatch_unassigned",
+    WorkspaceError::DispatchTargetUnavailable => "dispatch_target_unavailable",
+    WorkspaceError::DispatchRequestUnavailable => "dispatch_request_unavailable",
+    WorkspaceError::DispatchUnconfirmed => "dispatch_unconfirmed",
+    WorkspaceError::DispatchObserverUnavailable => "dispatch_observer_unavailable",
   }
 }
 
@@ -743,6 +756,9 @@ mod tests {
       .invoke_handler(tauri::generate_handler![
         swarm_open,
         swarm_watch,
+        dispatch::swarm_preview_dispatch,
+        dispatch::swarm_confirm_dispatch,
+        dispatch::swarm_dispatch_status,
         swarm_inspect_worktree,
         swarm_review_history,
         swarm_inspect_review,
@@ -794,6 +810,38 @@ mod tests {
       invoke(&window, "swarm_watch", json!({ "connection_id": unknown, "after": 6 })),
       Err(json!("closed"))
     );
+    let selection = json!({
+      "task": "prepare-export", "provider": "grok", "board_revision": 2,
+      "checkout": { "kind": "prepared", "revision": 5 }
+    });
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_preview_dispatch",
+        json!({ "connection_id": unknown, "selection": selection })
+      ),
+      Err(json!("closed"))
+    );
+    for command in ["swarm_confirm_dispatch", "swarm_dispatch_status"] {
+      assert_eq!(
+        invoke(
+          &window,
+          command,
+          json!({ "connection_id": unknown, "task": "prepare-export", "request_id": job }),
+        ),
+        Err(json!("closed"))
+      );
+    }
+    let rejected = invoke(
+      &window,
+      "swarm_confirm_dispatch",
+      json!({
+        "connection_id": unknown, "task": "prepare-export", "request_id": job,
+        "target_fingerprint": "browser cannot supply native proof"
+      }),
+    );
+    assert!(rejected.is_err());
+    assert_ne!(rejected, Err(json!("closed")));
     assert_eq!(
       invoke(
         &window,
@@ -875,6 +923,14 @@ mod tests {
     let state = app.state::<SwarmConnections>();
     let (main_id, main) = state.begin("main").unwrap();
     let (_, peer_cancel) = state.begin("peer").unwrap();
+    assert_eq!(
+      invoke(
+        &peer,
+        "swarm_confirm_dispatch",
+        json!({ "connection_id": main_id, "task": "prepare-export", "request_id": job }),
+      ),
+      Err(json!("closed"))
+    );
     assert_eq!(
       invoke(
         &peer,

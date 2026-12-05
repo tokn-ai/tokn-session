@@ -47,6 +47,7 @@ use peer_exchange::{
   PeerExchange, PeerInbox, PeerPending, PeerRequest, PeerRequestInput, PeerResponseInput, PeerReviewInput,
 };
 use prepared_worktree::{PreparedWorktree, StoredPreparation};
+pub use publisher::run_workspace_observer_if_requested;
 use reviews::{
   DeliveryOutcome, FeedbackInput, FeedbackView, ProjectReview, ReportedReviewDecision, ReviewDecisionInput,
   ReviewEvidence, ReviewHistory, ReviewSummary, SharedReviewLink, StoredReview,
@@ -76,7 +77,7 @@ const MAX_INVITATION_HISTORY: usize = 1024;
 const MAX_TASKS: usize = 128;
 const INVITE_LIFETIME_SECONDS: u64 = 24 * 60 * 60;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Credential {
   project_id: Uuid,

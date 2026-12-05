@@ -15,6 +15,7 @@ use crate::project::{Change, Command, JobObservation, Reply, ReviewEvidence, Sha
 
 use super::*;
 
+mod dispatch;
 #[cfg(unix)]
 mod review;
 
