@@ -400,6 +400,8 @@ fn approval_seal(credential: &Credential, root: &Path, args: &DispatchArgs) -> R
     "tokn swarm workspace dispatch approval v1",
     credential.digest().as_bytes(),
   );
+  // Normalize the encoded scope so a trailing separator after directory creation cannot change its seal.
+  let root: PathBuf = root.components().collect();
   let intent = serde_json::to_vec(&(root, args)).map_err(|_| WorkspaceError::ProtocolError)?;
   Ok(*blake3::keyed_hash(&key, &intent).as_bytes())
 }
