@@ -53,6 +53,14 @@ check the same typed receipt with project access alone, including after a new
 head arrives. The Viewer scopes the request to the original project, member,
 and worker while the workspace is open. Grok routing uses the runner's existing
 authorization and native delivery receipt.
+The pinned review also previews GitHub approval and squash for the current
+open revision. Confirmation shows the exact PR, base and head, and local
+GitHub account. The native command rechecks the profile and pin before any
+forge write. GitHub applies the repository's merge rules. The original
+profile and account can check a saved result from the same revision after
+reopening the Viewer. A squash reports its verified merge commit and parent.
+`SWARM_FIXTURE_WORKSPACE_REVIEW_ACTIONS=1` exercises the flow with Grok over
+the isolated SSH fixture and host-built artifacts.
 Teammates can publish task artifacts from explicitly selected Markdown, inspect
 their contents, and record attributed decisions against their exact revisions.
 Project watches include artifact titles and the latest decision. Exact reads

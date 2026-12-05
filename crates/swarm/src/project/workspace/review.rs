@@ -33,7 +33,7 @@ pub struct WorkspaceReviewRevision {
   pub evidence: WorkspaceReviewEvidence,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceReviewPin {
   pub epoch: u64,
@@ -148,7 +148,7 @@ impl WorkspaceConnection {
   }
 }
 
-pub(super) async fn workspace_review_auth() -> anyhow::Result<ReviewAuth> {
+pub(in crate::project) async fn workspace_review_auth() -> anyhow::Result<ReviewAuth> {
   let executable = tokio::task::spawn_blocking(|| {
     let path = std::env::var_os("PATH");
     let fallbacks: &[&Path] = if cfg!(target_os = "macos") {

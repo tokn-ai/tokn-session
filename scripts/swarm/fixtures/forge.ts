@@ -104,6 +104,7 @@ function inlineComments(original_head: string, head: string) {
 
 function serve(checkout: string, merge_case: MergeCase, reported_review_decisions: boolean, ci_inspection: boolean,
   merge_revalidation: boolean, review_revalidation: boolean) {
+  const workspace_review_actions = process.env.SWARM_FIXTURE_WORKSPACE_REVIEW_ACTIONS === "1";
   assert.equal(realpathSync(checkout), worker);
   assert.equal(realpathSync(primary), primary);
   const commonDirectory = (path: string) => git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").trim();
@@ -178,7 +179,8 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
       : account;
     assert(["GET", "POST", "PUT"].includes(method));
     assert.equal(typeof endpoint, "string");
-    const requestBudget = 256 + (ci_inspection ? 64 : 0) + (merge_revalidation ? 48 : 0) + (review_revalidation ? 24 : 0);
+    const requestBudget = 256 + (ci_inspection ? 64 : 0) + (merge_revalidation ? 48 : 0) +
+      (review_revalidation ? 24 : 0) + (workspace_review_actions ? 96 : 0);
     assert(requests.length < requestBudget, "Exhausted fixture request budget");
     requests.push(request);
     const response = (body: unknown, status = 200): ApiResponse => ({ status, body });
@@ -324,11 +326,13 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
       const historicalEvent = reported_review_decisions ? "REQUEST_CHANGES" : "COMMENT";
       if (isApproval) {
         assert(!approval && head !== original.head && conclusion(head) === "success", "Reviewer tried to duplicate an approval or approve failing CI");
+        if (workspace_review_actions) assert(using_token, "Viewer approval must use the fixed reviewer credential");
       } else {
         assert(input.event === historicalEvent && head === original.head && reviews.size === 0, "Expected one review on the original head");
       }
       const historicalNote = `SWARM_REVIEW_RECEIPT_HISTORICAL_${historicalEvent}`;
-      const note = isApproval ? "SWARM_REVIEW_RECEIPT_EXACT_APPROVAL" : historicalNote;
+      const approval_note = workspace_review_actions ? "" : "SWARM_REVIEW_RECEIPT_EXACT_APPROVAL";
+      const note = isApproval ? approval_note : historicalNote;
       assert.equal(input.body.slice(0, marker.index).trimEnd(), note);
       const id = isApproval ? 12345 : 12344;
       const historicalState = reported_review_decisions ? "CHANGES_REQUESTED" : "COMMENTED";
@@ -344,7 +348,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
     }
     if (method === "PUT" && endpoint === mergeRoute) {
       assert.equal(actor, "reviewer", "Only the approving reviewer may request the fixture merge");
-      if (merge_revalidation) assert(using_token, "Merge must use the fixed reviewer credential");
+      if (merge_revalidation || workspace_review_actions) assert(using_token, "Merge must use the fixed reviewer credential");
       const previous = merge_attempts.at(-1);
       assert(include && !merge && (!previous || (merge_case === "blocked_ci" &&
         merge_attempts.length === 1 && previous.uuid === rejected_admission)), "Duplicate merge submission");
@@ -368,7 +372,7 @@ function serve(checkout: string, merge_case: MergeCase, reported_review_decision
     const pending = merge_attempts.find(({ uuid }) => endpoint === `${mergeRoute}/${uuid}`);
     if (method === "GET" && pending) {
       assert(include && actor === pending.actor, "Merge poll missed its exact actor and admission");
-      if (merge_revalidation) assert(using_token, "Recovery must use the fixed originating credential");
+      if (merge_revalidation || workspace_review_actions) assert(using_token, "Recovery must use the fixed originating credential");
       if (merge_case === "blocked_ci" && pending === merge_attempts[0]) {
         if (!rejected_admission) {
           assert(head === pending.head && base === pending.base, "Git refs changed before CI enforcement");

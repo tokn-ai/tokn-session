@@ -5,6 +5,7 @@ import type {
   SwarmInlineReviewComment, SwarmReviewDocument, SwarmReviewPin, SwarmReviewReadError, SwarmReviewRevision,
   SwarmWorkspaceReview, SwarmWorkspaceReviewEvidence, SwarmWorkspaceReviewLink,
 } from "../lib/types";
+import { SwarmReviewActions } from "./SwarmReviewActions";
 import { SwarmReviewFeedback, type ReviewFeedbackScope } from "./SwarmReviewFeedback";
 import { swarmErrorCode } from "./SwarmWorktreeInspection";
 
@@ -131,15 +132,14 @@ function ReviewRevisionPicker({ selection, revisions, current_evidence, pending_
       </select>
     </label>
     {revision && evidence && <PinnedReviewDocument key={selected_epoch} selection={selection} revision={revision}
-      open={evidence.open} merged={evidence.merged} pending_feedback={pending_feedback} />}
+      review_state={evidence} pending_feedback={pending_feedback} />}
   </>;
 }
 
-function PinnedReviewDocument({ selection, revision, open, merged, pending_feedback }: {
+function PinnedReviewDocument({ selection, revision, review_state, pending_feedback }: {
   selection: ReviewSelection;
   revision: SwarmReviewRevision;
-  open: boolean;
-  merged: boolean;
+  review_state: SwarmWorkspaceReviewEvidence;
   pending_feedback: number;
 }) {
   const { base_sha, head_sha } = revision.evidence;
@@ -165,6 +165,8 @@ function PinnedReviewDocument({ selection, revision, open, merged, pending_feedb
     return document;
   }, [selection, epoch, base_sha, head_sha]);
   const document = useReviewRead(selection.connection_id, selection.on_connection_lost, readDocument, attempt);
+  const { open, merged, draft, ci } = review_state;
+  const current_open = document.kind === "ready" && epoch === selection.review.epoch && open && !merged;
 
   return <>
     <dl className="swarm-workspace__facts">
@@ -175,8 +177,11 @@ function PinnedReviewDocument({ selection, revision, open, merged, pending_feedb
     {document.kind === "loading" && <p className="swarm-workspace__muted" role="status">Loading pinned diff and comments…</p>}
     {document.kind === "error" && <ReviewReadProblem code={document.code} retry={() => setAttempt((value) => value + 1)} />}
     {document.kind === "ready" && <ReviewContent document={document.value} />}
+    <SwarmReviewActions connection_id={selection.connection_id} job={selection.review.job} link={selection.review.link}
+      pin={{ epoch, base_sha, head_sha }} ci={ci} may_approve={current_open} may_merge={current_open && !draft}
+      on_connection_lost={selection.on_connection_lost} />
     <SwarmReviewFeedback scope={selection.feedback_scope} connection_id={selection.connection_id} job={selection.review.job}
-      pin={{ epoch, base_sha, head_sha }} may_send={document.kind === "ready" && epoch === selection.review.epoch && open && !merged}
+      pin={{ epoch, base_sha, head_sha }} may_send={current_open}
       can_route={selection.worker_provider === "grok"} pending_feedback={pending_feedback}
       on_connection_lost={selection.on_connection_lost} />
   </>;

@@ -11,11 +11,12 @@ use crate::review::ReviewLink;
 use super::super::Credential;
 use super::super::integration_close::IntegrationPin;
 use super::{
-  CiState, ProjectReview, ReviewJobs, SharedReviewLink, cli, pull_evidence, read_review_pull, resolve_review_link,
-  selected, verify_review_selection, verify_selected_pull,
+  CiState, ProjectReview, ReviewActionSelection, ReviewJobs, ReviewReadError, SharedReviewLink, cli, pull_evidence,
+  read_review_pull, resolve_review_link, selected, verify_review_selection, verify_selected_pull,
 };
 
 mod status;
+pub(in crate::project) use status::WorkspaceMergeResult;
 
 const MAX_ATTEMPT_BYTES: u64 = 12 * 1024;
 const QUEUED: &str = "GitHub has queued this PR. Rerun the same command once GitHub reports a merge.";
@@ -62,6 +63,17 @@ struct Attempt {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   author: Option<u64>,
   phase: Phase,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  workspace: Option<WorkspaceIntent>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceIntent {
+  id: Uuid,
+  job: Uuid,
+  epoch: u64,
+  profile_scope: [u8; 32],
 }
 
 impl Attempt {
@@ -101,6 +113,7 @@ struct AttemptFile<'a> {
   link: &'a SharedReviewLink,
   base: &'a str,
   head: &'a str,
+  workspace: Option<WorkspaceIntent>,
 }
 
 impl<'a> AttemptFile<'a> {
@@ -122,6 +135,7 @@ impl<'a> AttemptFile<'a> {
       link,
       base,
       head,
+      workspace: None,
     })
   }
 }
@@ -150,6 +164,37 @@ impl ReviewJobs<'_> {
     expected_base: &str,
     expected_head: &str,
   ) -> Result<Receipt> {
+    self
+      .merge_using(state_dir, job, (expected_base, expected_head), None, None)
+      .await
+  }
+
+  pub(in crate::project) async fn merge_pinned(
+    &self,
+    state_dir: &Path,
+    selection: ReviewActionSelection<'_>,
+    request: Uuid,
+    auth: &ReviewAuth,
+  ) -> Result<Receipt> {
+    self
+      .merge_using(
+        state_dir,
+        selection.job,
+        (selection.base, selection.head),
+        Some((selection, request)),
+        Some(auth),
+      )
+      .await
+  }
+
+  async fn merge_using(
+    &self,
+    state_dir: &Path,
+    job: Uuid,
+    (expected_base, expected_head): (&str, &str),
+    workspace: Option<(ReviewActionSelection<'_>, Uuid)>,
+    provided_auth: Option<&ReviewAuth>,
+  ) -> Result<Receipt> {
     validate_commit(expected_base).context("Use the full base SHA from the selected PR review")?;
     validate_commit(expected_head).context("Use the full head SHA from the selected PR review")?;
     let normalized_base = expected_base.to_ascii_lowercase();
@@ -157,35 +202,65 @@ impl ReviewJobs<'_> {
     let (expected_base, expected_head) = (normalized_base.as_str(), normalized_head.as_str());
     let mut view = self.current(job).await?;
     let shared_link = view.link.clone();
-    let file = AttemptFile::new(state_dir, self.credential, &shared_link, expected_base, expected_head)?;
+    let mut file = AttemptFile::new(state_dir, self.credential, &shared_link, expected_base, expected_head)?;
     // Several jobs can link the same PR. Give this client one writer per PR.
     let _lease = try_acquire_private_lock(&file.path.with_extension("operation.lock"))
       .map_err(anyhow::Error::msg)?
       .context("Another local merge is checking this pull request")?;
     let attempt = file.load()?;
-    let auth = ReviewAuth::connect().await?;
-    let link = resolve_review_link(&auth, &shared_link).await?;
-    let pull = read_review_pull(&auth, &link).await?;
+    if let Some((selection, request)) = workspace {
+      selection.verify(&view)?;
+      file.workspace = Some(WorkspaceIntent {
+        id: request,
+        job,
+        epoch: selection.epoch,
+        profile_scope: selection.profile_scope,
+      });
+    }
+    let cli_auth;
+    let auth = match provided_auth {
+      Some(auth) => auth,
+      None => {
+        cli_auth = ReviewAuth::connect().await.context(ReviewReadError::ForgeUnavailable)?;
+        &cli_auth
+      }
+    };
+    let link = resolve_review_link(auth, &shared_link)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    let pull = read_review_pull(auth, &link)
+      .await
+      .context(ReviewReadError::ForgeUnavailable)?;
+    if let Some((selection, _)) = workspace {
+      let evidence = selection.verify(&view)?;
+      verify_selected_pull(&pull, evidence).context(ReviewReadError::Changed)?;
+      ensure!(
+        attempt.as_ref().is_none_or(|attempt| {
+          !attempt.applies_to_open_pull(&pull.head.sha) && attempt.workspace != file.workspace
+        }),
+        "Another merge request already covers this pull request"
+      );
+    }
     let (pull, commit, outcome) = if pull.merged {
       let commit = merged_commit(&pull, expected_head)?;
-      let outcome = file.recover(&auth, &link, attempt.as_ref(), &commit).await?;
+      let outcome = file.recover(auth, &link, attempt.as_ref(), &commit).await?;
       (pull, commit, outcome)
     } else {
       let (commit, outcome) = if let Some(attempt) = attempt
         .as_ref()
         .filter(|attempt| attempt.applies_to_open_pull(&pull.head.sha))
       {
-        file.resume(&auth, &link, attempt).await?
+        file.resume(auth, &link, attempt).await?
       } else {
         let evidence = selected(&view, expected_base, expected_head)?;
         verify_selected_pull(&pull, evidence)?;
         ensure!(!pull.draft, "Mark the PR ready for review before requesting a merge");
         let latest = self.current(job).await?;
-        verify_submission_view(&view, &latest, expected_base, expected_head)?;
+        verify_submission_view(&view, &latest, expected_base, expected_head).context(ReviewReadError::Changed)?;
         view = latest;
-        file.submit(&auth, &link).await?
+        file.submit(auth, &link).await?
       };
-      let observed = read_review_pull(&auth, &link).await.with_context(|| {
+      let observed = read_review_pull(auth, &link).await.with_context(|| {
         format!("GitHub reported merge {commit}. Rerun the same command to verify it against the PR")
       })?;
       ensure!(
@@ -252,17 +327,33 @@ impl AttemptFile<'_> {
       record.as_ref().is_none_or(|attempt| attempt.author != Some(0)),
       "The saved merge attempt has an invalid GitHub account"
     );
+    ensure!(
+      record
+        .as_ref()
+        .and_then(|attempt| attempt.workspace)
+        .is_none_or(|intent| !intent.id.is_nil() && !intent.job.is_nil() && intent.epoch > 0),
+      "The saved merge attempt has an invalid Workspace request"
+    );
     Ok(record)
   }
 
   fn save(&self, author: u64, phase: Phase) -> Result<()> {
-    update_private_json(&self.path, MAX_ATTEMPT_BYTES, |_| {
+    update_private_json(&self.path, MAX_ATTEMPT_BYTES, |previous: Option<Attempt>| {
+      let workspace = if matches!(phase, Phase::Submitting) {
+        self.workspace
+      } else {
+        previous
+          .filter(|attempt| self.same_review(attempt) && attempt.author == Some(author))
+          .and_then(|attempt| attempt.workspace)
+          .or(self.workspace)
+      };
       Ok(Attempt {
         link: self.link.clone(),
         base: self.base.to_owned(),
         head: self.head.to_owned(),
         author: Some(author),
         phase,
+        workspace,
       })
     })
     .map_err(anyhow::Error::msg)?;
@@ -645,6 +736,44 @@ mod tests {
     assert!(attempt.author.is_none());
     assert!(attempt.verify_author(71).unwrap_err().to_string().contains("unknown"));
     assert!(matches!(attempt.phase, Phase::Pending { request_id: id, .. } if id == request_id));
+    Ok(())
+  }
+
+  #[test]
+  fn merge_receipt_retains_workspace_request_through_cli_readback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let credential = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    let link = SharedReviewLink {
+      repository_id: 42,
+      repository: "fixture/reviews".into(),
+      number: 7,
+      base_branch: "dev".into(),
+      head_branch: "worker".into(),
+    };
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+    let mut file = AttemptFile::new(dir.path(), &credential, &link, &base, &head)?;
+    let intent = WorkspaceIntent {
+      id: Uuid::new_v4(),
+      job: Uuid::new_v4(),
+      epoch: 2,
+      profile_scope: [1; 32],
+    };
+    file.workspace = Some(intent);
+    file.save(71, Phase::Submitting)?;
+    file.save(
+      71,
+      Phase::Pending {
+        request_id: Uuid::new_v4(),
+        outcome: Outcome::Squashed,
+      },
+    )?;
+
+    file.workspace = None;
+    file.remember_merged(71, "c".repeat(40), Outcome::Squashed)?;
+    assert!(file.load()?.unwrap().workspace == Some(intent));
+    file.save(72, Phase::Submitting)?;
+    assert!(file.load()?.unwrap().workspace.is_none());
     Ok(())
   }
 }
