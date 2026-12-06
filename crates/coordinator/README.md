@@ -2,11 +2,15 @@
 
 `tokn-coordinator` shares live projects and runs local agent jobs through
 `tokn-session`. Dashboard is its team workspace in the Viewer desktop app.
-Use a matching `tokn-session` executable from the same build. Coordinator
-uses the version-checked local Session SDK for worker and coordinator sessions.
+Coordinator uses Viewer API SDK protocol 37 for local worker and coordinator
+sessions, including Coordinator tools on launch and exact interaction and
+cancellation receipts. Run the Viewer, `tokn-coordinator`, and `tokn-session`
+from the same build.
 
 Build both commands and put them on `PATH`, or pass `--tokn-session` with the
-path to the required session binary.
+path to the session binary for starting a new daemon. Coordinator reuses a
+running per-user daemon. If it reports a protocol mismatch, finish active agent
+work before replacing that daemon with the matching build.
 
 ```sh
 cargo build -p tokn-coordinator -p tokn-session-cli

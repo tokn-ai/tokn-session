@@ -846,6 +846,10 @@ event bridge. Browser, Apell, and remote desktop use the selected host's
 Viewer API through their respective transports. After a lost Send response,
 the composer checks the exact retained receipt and keeps its draft until
 admission is confirmed.
+SDK protocol 37 identifies the native Coordinator contract for launches with
+Coordinator tools and exact receipt lookup for interaction replies and
+cancellation. Run Coordinator, Desktop, and the local daemon from the same
+build.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

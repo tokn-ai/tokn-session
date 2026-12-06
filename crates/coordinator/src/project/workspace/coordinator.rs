@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tokn_viewer_core::model::SessionSummary;
 use uuid::Uuid;
 
-use crate::managed::{ActionStatus, ControlResult};
+use crate::managed::{ActionStatus, ControlResult, is_incompatible_daemon};
 use crate::project::cli::Profile;
 use crate::project::coordinator::{
   self, BrokerContext, StartupError, StartupPlan, TaskIntakeError, TaskSelection, WorkspaceBroker, WorkspaceCoordinator,
@@ -188,9 +188,7 @@ impl WorkspaceConnection {
   ) -> Result<Option<WorkspaceCoordinator>, WorkspaceError> {
     let (_, path) = self.coordinator_scope(state_dir).await?;
     self.snapshot().await?;
-    coordinator::inspect(&path)
-      .await
-      .map_err(|_| WorkspaceError::CoordinatorUnavailable)
+    coordinator::inspect(&path).await.map_err(conversation_error)
   }
 
   /// Resolve the saved coordinator's exact history independently of Viewer list filters.
@@ -292,10 +290,7 @@ impl WorkspaceConnection {
     coordinator::task_status(&path, &state_root, &self.credential, coordinator_id, request_id)
       .await
       .map(|value| value.map(|result| task_receipt(coordinator_id, result)))
-      .map_err(|error| match error.downcast_ref::<TaskIntakeError>() {
-        Some(TaskIntakeError::Unconfirmed) => WorkspaceError::CoordinatorUnconfirmed,
-        _ => WorkspaceError::CoordinatorRequestUnavailable,
-      })
+      .map_err(task_status_error)
   }
 
   async fn coordinator_scope(&self, state_dir: Option<&Path>) -> Result<(PathBuf, PathBuf), WorkspaceError> {
@@ -360,6 +355,9 @@ fn task_receipt(coordinator_id: Uuid, result: ControlResult) -> WorkspaceCoordin
 }
 
 fn intake_error(error: anyhow::Error) -> WorkspaceError {
+  if is_incompatible_daemon(&error) {
+    return WorkspaceError::CoordinatorIncompatible;
+  }
   match error.downcast_ref::<TaskIntakeError>() {
     Some(TaskIntakeError::CoordinatorUnavailable) => WorkspaceError::CoordinatorUnavailable,
     Some(TaskIntakeError::CoordinatorChanged) => WorkspaceError::CoordinatorChanged,
@@ -374,7 +372,20 @@ fn intake_error(error: anyhow::Error) -> WorkspaceError {
   }
 }
 
+fn task_status_error(error: anyhow::Error) -> WorkspaceError {
+  if is_incompatible_daemon(&error) {
+    return WorkspaceError::CoordinatorIncompatible;
+  }
+  match error.downcast_ref::<TaskIntakeError>() {
+    Some(TaskIntakeError::Unconfirmed) => WorkspaceError::CoordinatorUnconfirmed,
+    _ => WorkspaceError::CoordinatorRequestUnavailable,
+  }
+}
+
 fn conversation_error(error: anyhow::Error) -> WorkspaceError {
+  if is_incompatible_daemon(&error) {
+    return WorkspaceError::CoordinatorIncompatible;
+  }
   match error.downcast_ref::<TaskIntakeError>() {
     Some(TaskIntakeError::CoordinatorChanged) => WorkspaceError::CoordinatorChanged,
     Some(TaskIntakeError::ProfileChanged) => WorkspaceError::InvalidProfile,
@@ -383,6 +394,9 @@ fn conversation_error(error: anyhow::Error) -> WorkspaceError {
 }
 
 fn startup_error(error: anyhow::Error) -> WorkspaceError {
+  if is_incompatible_daemon(&error) {
+    return WorkspaceError::CoordinatorIncompatible;
+  }
   match error.downcast_ref::<StartupError>() {
     Some(StartupError::Conflict) => WorkspaceError::CoordinatorStartConflict,
     Some(StartupError::Changed) => WorkspaceError::CoordinatorStartChanged,
@@ -395,5 +409,42 @@ fn startup_error(error: anyhow::Error) -> WorkspaceError {
       WorkspaceError::ProtocolError => WorkspaceError::CoordinatorUnconfirmed,
       other => other,
     },
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use tokn_session_sdk::Error as SdkError;
+
+  #[test]
+  fn coordinator_errors_identify_an_incompatible_daemon_through_context() {
+    let error = || {
+      anyhow::Error::new(SdkError::IncompatibleDaemon {
+        expected: 36,
+        actual: Some(35),
+      })
+    };
+    assert_eq!(
+      startup_error(error().context(StartupError::Unconfirmed)),
+      WorkspaceError::CoordinatorIncompatible
+    );
+    assert_eq!(
+      intake_error(error().context(TaskIntakeError::CoordinatorUnavailable)),
+      WorkspaceError::CoordinatorIncompatible
+    );
+    assert_eq!(
+      task_status_error(error().context(TaskIntakeError::Unconfirmed)),
+      WorkspaceError::CoordinatorIncompatible
+    );
+    assert_eq!(
+      conversation_error(error().context("Could not open the conversation")),
+      WorkspaceError::CoordinatorIncompatible
+    );
+    let offline = anyhow::Error::new(SdkError::Startup("Daemon temporarily unreachable".into()));
+    assert_eq!(
+      startup_error(offline.context(StartupError::Unconfirmed)),
+      WorkspaceError::CoordinatorUnconfirmed
+    );
   }
 }

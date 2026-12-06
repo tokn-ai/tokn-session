@@ -131,6 +131,31 @@ it("checks an interrupted confirmation using the original ID before allowing a r
   expect(confirm_start).toHaveBeenCalledTimes(1);
 });
 
+it("stops checking a pending startup when the local daemon build is incompatible", async () => {
+  confirm_start.mockResolvedValue(startStatus("pending"));
+  status.mockRejectedValue("coordinator_incompatible");
+  render(<Workspace />);
+  const start = await openPreview();
+  fireEvent.change(screen.getByRole("textbox", { name: "First message" }), { target: { value: first_message } });
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(start);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Check startup status" })).toBeEnabled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(screen.getByRole("alert")).toHaveTextContent("Install matching builds of Tokn Viewer and the local Tokn daemon");
+    expect(screen.queryByRole("button", { name: "Check startup status" })).not.toBeInTheDocument();
+    expect(screen.getByText(preview.head)).toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(status).toHaveBeenCalledExactlyOnceWith("original", preview.request_id);
+    expect(confirm_start).toHaveBeenCalledExactlyOnceWith("original", { request_id: preview.request_id, first_message });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("can preview again after the backend releases a stale setup before admission", async () => {
   confirm_start.mockRejectedValue("coordinator_start_changed");
   status.mockResolvedValue(null);

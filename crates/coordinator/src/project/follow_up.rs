@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::managed::{
   ActionStatus, ControlResult, Delivery, FollowUpFingerprints, Managed, Receipt, follow_up_fingerprints,
+  is_incompatible_daemon,
 };
 use crate::{print_json, print_line};
 
@@ -210,7 +211,7 @@ impl FollowUps {
       return self
         .recover(record, recover)
         .await
-        .map_err(|_| TaskIntakeError::Unconfirmed.into());
+        .map_err(task_intake_submission_error);
     }
 
     let (text, daemon, receipt) = prepare().await?;
@@ -220,7 +221,7 @@ impl FollowUps {
     self
       .submit(&record, &daemon, &receipt, &text, None)
       .await
-      .map_err(|_| TaskIntakeError::Unconfirmed.into())
+      .map_err(task_intake_submission_error)
   }
 
   async fn submit(
@@ -355,6 +356,7 @@ impl FollowUps {
         )
         .await
         .map_or(ActionStatus::Unknown, |result| result.status),
+      Err(error) if is_incompatible_daemon(&error) => return Err(error),
       _ => ActionStatus::Unknown,
     };
     Ok(self.record_status(&record, status)?.result())
@@ -428,6 +430,14 @@ impl FollowUps {
     )
     .map(|_| ())
     .map_err(anyhow::Error::msg)
+  }
+}
+
+fn task_intake_submission_error(error: anyhow::Error) -> anyhow::Error {
+  if is_incompatible_daemon(&error) {
+    error
+  } else {
+    TaskIntakeError::Unconfirmed.into()
   }
 }
 
@@ -552,6 +562,50 @@ mod tests {
     assert_eq!(ledger.read(pending.request_id)?.unwrap().status, ActionStatus::Unknown);
     assert_eq!(ledger.list(target)?[0].status, ActionStatus::Unknown);
     assert!(ledger.list(Target::Worker { job: Uuid::new_v4() })?.is_empty());
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn task_intake_recovery_reports_incompatible_daemon_without_changing_its_receipt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let credential = Credential::generate(Uuid::new_v4(), Uuid::new_v4());
+    let ledger = FollowUps::new(root.path(), &credential);
+    let coordinator = Uuid::new_v4();
+    let mut pending = record(Target::Coordinator { coordinator }, ActionStatus::Pending);
+    let task = ("selected-task", 1_u64);
+    pending.version = TASK_INTAKE_VERSION;
+    pending.task_intake = Some(task_intake_fingerprint(pending.request_id, &task, PRIVATE_INPUT)?);
+    ledger.save(None, &pending)?;
+    let mismatched_daemon = || async {
+      Err(
+        tokn_session_sdk::Error::IncompatibleDaemon {
+          expected: 36,
+          actual: None,
+        }
+        .into(),
+      )
+    };
+
+    let status_error = ledger
+      .task_status(coordinator, pending.request_id, mismatched_daemon)
+      .await
+      .err()
+      .expect("A mismatched daemon cannot confirm intake status");
+    assert!(is_incompatible_daemon(&status_error));
+    let replay_error = ledger
+      .send_task(
+        coordinator,
+        Some(pending.request_id),
+        &task,
+        PRIVATE_INPUT,
+        || -> std::future::Ready<Result<(String, Managed, Receipt)>> { panic!("Recovery attempted a new intake") },
+        mismatched_daemon,
+      )
+      .await
+      .err()
+      .expect("A mismatched daemon cannot recover intake");
+    assert!(is_incompatible_daemon(&replay_error));
+    assert_eq!(ledger.read(pending.request_id)?.unwrap().status, ActionStatus::Pending);
     Ok(())
   }
 

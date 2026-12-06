@@ -222,7 +222,7 @@ export interface DashboardCoordinatorTaskReceipt {
 
 export type DashboardCoordinatorError = DashboardWorkspaceError | "coordinator_unavailable" | "coordinator_changed"
   | "coordinator_task_changed" | "invalid_coordinator_outcome" | "coordinator_request_unavailable"
-  | "coordinator_unconfirmed" | "invalid_state_dir";
+  | "coordinator_unconfirmed" | "coordinator_incompatible" | "invalid_state_dir";
 
 export interface DashboardWorkspaceJob {
   id: string;

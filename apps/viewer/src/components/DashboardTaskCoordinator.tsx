@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { DASHBOARD_COORDINATOR_PROBLEMS } from "../lib/dashboardCoordinatorErrors";
 import { createUuid } from "../lib/id";
 import { providerLabel } from "../lib/state";
 import { getDashboardCoordinatorTaskStatus, readDashboardPrivateCoordinator, sendDashboardCoordinatorTask } from "../lib/tauri";
@@ -9,23 +10,6 @@ import {
 import { dashboardErrorCode } from "./DashboardWorktreeInspection";
 import { DashboardCoordinatorConversation } from "./DashboardCoordinatorConversation";
 import "./DashboardTaskCoordinator.css";
-
-export const DASHBOARD_COORDINATOR_PROBLEMS = {
-  invalid_profile: "Reconnect with the original teammate profile.",
-  access_revoked: "This profile no longer has access to the Dashboard project.",
-  unavailable: "Could not reach the project or private coordinator. Try again.",
-  cursor_reset: "Reconnect to refresh the shared task.",
-  protocol_error: "Tokn could not verify the coordinator request.",
-  closed: "Reconnect to check the coordinator request.",
-  busy: "Tokn is finishing a coordinator request. Try again.",
-  invalid_state_dir: "Tokn could not read the local coordinator state folder.",
-  coordinator_unavailable: "Check that your private coordinator is running, then refresh it here.",
-  coordinator_changed: "Your private coordinator changed. Refresh it before sending a new outcome.",
-  coordinator_task_changed: "The shared task or board revision changed. Review the current selection before sending again.",
-  invalid_coordinator_outcome: "Use plain text and shorten the outcome so it fits with the selected task context.",
-  coordinator_request_unavailable: "Tokn could not verify the original coordinator request in this profile.",
-  coordinator_unconfirmed: "Delivery is unconfirmed. Check the status of the original request.",
-} satisfies Record<DashboardCoordinatorError, string>;
 
 const DELIVERY = {
   accepted: "Private coordinator accepted the outcome",
@@ -133,13 +117,15 @@ export function DashboardTaskCoordinator({ project_id, member_id, member_name, t
   const [open_conversation, setOpenConversation] = useState<string | null>(null);
   const checked_on_open = useRef<string | null>(null);
   const heading_id = useId();
+  const incompatible = attempt?.problem === "coordinator_incompatible"
+    || (target !== null && "problem" in target && target.problem === "coordinator_incompatible");
 
   function reportConnectionLoss(problem: DashboardCoordinatorError) {
     if (problem === "access_revoked" || problem === "closed") on_connection_lost?.(problem);
   }
 
   async function run(original: Attempt, input?: string) {
-    if (!connection_id || tracker.in_flight.has(scope)) return;
+    if (!connection_id || incompatible || tracker.in_flight.has(scope)) return;
     const { coordinator_id, request_id, task, board_revision } = original;
     tracker.in_flight.add(scope);
     tracker.save(scope, { ...original, action: input === undefined ? "checking" : "sending", problem: undefined });
@@ -155,7 +141,7 @@ export function DashboardTaskCoordinator({ project_id, member_id, member_name, t
       const rejected = input !== undefined && (problem === "invalid_coordinator_outcome" || problem === "coordinator_changed"
         || problem === "coordinator_task_changed" || problem === "coordinator_unavailable");
       tracker.save(scope, { ...original, action: null, status: rejected ? "not_sent" : original.status, problem });
-      if (rejected) setOutcome(input);
+      if (input !== undefined && (rejected || problem === "coordinator_incompatible")) setOutcome(input);
       if (problem === "coordinator_changed" || problem === "coordinator_unavailable") refresh();
       reportConnectionLoss(problem);
     } finally {
@@ -164,17 +150,17 @@ export function DashboardTaskCoordinator({ project_id, member_id, member_name, t
   }
 
   useEffect(() => {
-    if (!connection_id || !target || !attempt || attempt.action || !needsStatus(attempt)
+    if (!connection_id || !target || !attempt || incompatible || attempt.action || !needsStatus(attempt)
       || checked_on_open.current === attempt.request_id) return;
     checked_on_open.current = attempt.request_id;
     void run(attempt);
-  }, [connection_id, target, attempt]);
+  }, [connection_id, target, attempt, incompatible]);
 
   const coordinator = target && "coordinator" in target ? target.coordinator : null;
   const conversation_key = connection_id && coordinator ? JSON.stringify([connection_id, coordinator.coordinator_id]) : null;
   const conversation_open = conversation_key !== null && open_conversation === conversation_key;
   const awaiting = attempt && (attempt.action !== null || needsStatus(attempt));
-  const can_send = Boolean(connection_id && coordinator?.status === "ready" && !awaiting);
+  const can_send = Boolean(connection_id && coordinator?.status === "ready" && !awaiting && !incompatible);
   const trimmed = outcome.trim();
   const valid = validDashboardCoordinatorMessage(trimmed);
 
@@ -206,11 +192,11 @@ export function DashboardTaskCoordinator({ project_id, member_id, member_name, t
         <div><dt>Selected task</dt><dd>{task}</dd></div>
         <div><dt>Board revision</dt><dd>{board_revision}</dd></div>
       </dl>}
-    {connection_id && target && coordinator?.status !== "ready" && <button type="button" className="secondary-button"
+    {connection_id && target && !incompatible && coordinator?.status !== "ready" && <button type="button" className="secondary-button"
       onClick={refresh} disabled={Boolean(attempt?.action)}>Refresh coordinator</button>}
-    {conversation_key && coordinator?.status === "ready" && !conversation_open && <button type="button" className="secondary-button"
+    {conversation_key && !incompatible && coordinator?.status === "ready" && !conversation_open && <button type="button" className="secondary-button"
       onClick={() => setOpenConversation(conversation_key)}>Open private conversation</button>}
-    {connection_id && coordinator && conversation_open && <DashboardCoordinatorConversation key={conversation_key}
+    {connection_id && coordinator && !incompatible && conversation_open && <DashboardCoordinatorConversation key={conversation_key}
       connection_id={connection_id} coordinator_id={coordinator.coordinator_id}
       on_close={() => setOpenConversation(null)} on_connection_lost={on_connection_lost} />}
     {attempt && <div className="dashboard-task-coordinator__receipt">
@@ -218,7 +204,7 @@ export function DashboardTaskCoordinator({ project_id, member_id, member_name, t
       {attempt.action && <p role="status">{attempt.action === "sending" ? "Sending private outcome…" : "Checking delivery status…"}</p>}
       {attempt.status && <p role="status">{attempt.status === "missing" ? "No delivery record was found for this request." : DELIVERY[attempt.status]}</p>}
       {attempt.problem && <p className="dashboard-workspace__notice" role="alert">{DASHBOARD_COORDINATOR_PROBLEMS[attempt.problem]}</p>}
-      {needsStatus(attempt) && <button type="button" className="secondary-button"
+      {needsStatus(attempt) && !incompatible && <button type="button" className="secondary-button"
         disabled={!connection_id || !target || attempt.action !== null} onClick={() => void run(attempt)}>Check delivery status</button>}
     </div>}
     {connection_id && coordinator?.status === "ready" && <form onSubmit={submit}>

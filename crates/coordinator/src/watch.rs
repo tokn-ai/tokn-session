@@ -7,7 +7,7 @@ use tokn_session_sdk::Event;
 use uuid::Uuid;
 
 use crate::dispatch::current_receipt;
-use crate::managed::{Attention, Live, Managed, Receipt, ReceiptMismatch, verify_receipt};
+use crate::managed::{Attention, Live, Managed, Receipt, ReceiptMismatch, is_incompatible_daemon, verify_receipt};
 use crate::runs::ManagedRun;
 
 #[derive(Serialize)]
@@ -67,7 +67,12 @@ pub(crate) async fn watch_receipt(
   let mut last: Option<Value> = None;
   let mut delay = Duration::from_millis(250);
   loop {
-    if let Ok(Some(daemon)) = Managed::existing().await
+    let daemon = match Managed::existing().await {
+      Ok(daemon) => daemon,
+      Err(error) if is_incompatible_daemon(&error) => return Err(error),
+      Err(_) => None,
+    };
+    if let Some(daemon) = daemon
       && let Ok(mut stream) = daemon.events().await
     {
       let mut activity = None;

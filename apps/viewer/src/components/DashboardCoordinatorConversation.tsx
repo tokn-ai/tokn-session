@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { DASHBOARD_COORDINATOR_PROBLEMS } from "../lib/dashboardCoordinatorErrors";
 import { formatTimestamp } from "../lib/state";
 import {
   readDashboardCoordinatorConversation, readDashboardCoordinatorInteractions, respondDashboardCoordinatorInteraction,
@@ -14,6 +15,7 @@ const PROBLEMS = {
   closed: "Reconnect to open your private conversation.",
   coordinator_changed: "Your private coordinator changed. Reopen the conversation to continue.",
   coordinator_unavailable: "Waiting for the local coordinator history to become available…",
+  coordinator_incompatible: DASHBOARD_COORDINATOR_PROBLEMS.coordinator_incompatible,
   unavailable: "Could not load the private conversation. Retrying…",
   busy: "The coordinator is finishing another request. Retrying…",
   protocol_error: "Tokn could not verify this private conversation.",
@@ -37,6 +39,7 @@ export function DashboardCoordinatorConversation({ connection_id, coordinator_id
   const loss = useRef(on_connection_lost);
   loss.current = on_connection_lost;
   const active = useRef(false);
+  const incompatible = useRef(false);
   const request = useMemo(() => ({ connection_id, coordinator_id }), [connection_id, coordinator_id]);
   const value = view.kind === "ready" ? view.value : null;
   const request_id = value?.request_id;
@@ -50,17 +53,20 @@ export function DashboardCoordinatorConversation({ connection_id, coordinator_id
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pin: string | undefined;
     active.current = true;
+    incompatible.current = false;
     async function refresh() {
+      if (incompatible.current) return;
       try {
         const next = await readDashboardCoordinatorConversation(request);
-        if (cancelled) return;
+        if (cancelled || incompatible.current) return;
         if (next && (next.coordinator_id !== coordinator_id || !next.request_id)) throw new Error("protocol_error");
         if (next && pin && next.request_id !== pin) throw new Error("coordinator_changed");
         if (next) pin = next.request_id;
         setView(next ? { kind: "ready", value: next } : { kind: "empty" });
       } catch (error) {
-        if (cancelled) return;
+        if (cancelled || incompatible.current) return;
         const code = dashboardErrorCode(error, PROBLEMS);
+        if (code === "coordinator_incompatible") incompatible.current = true;
         setView({ kind: "error", code });
         if (code === "access_revoked" || code === "closed") loss.current?.(code);
         if (code !== "coordinator_unavailable" && code !== "unavailable" && code !== "busy") return;
@@ -79,17 +85,24 @@ export function DashboardCoordinatorConversation({ connection_id, coordinator_id
     function unavailable(error: unknown): never {
       const code = dashboardErrorCode(error, PROBLEMS);
       if (active.current && (code === "access_revoked" || code === "closed")) loss.current?.(code);
-      throw new Error(code === "coordinator_changed" ? PROBLEMS[code] : "Could not verify the private coordinator request. Refresh requests to check it again.");
+      if (active.current && code === "coordinator_incompatible") {
+        incompatible.current = true;
+        setView({ kind: "error", code });
+      }
+      throw new Error(code === "coordinator_changed" || code === "coordinator_incompatible"
+        ? PROBLEMS[code] : "Could not verify the private coordinator request. Refresh requests to check it again.");
     }
     return {
       owner: JSON.stringify([connection_id, coordinator_id, request_id]),
       refresh_interval_ms: 4000,
       async read() {
         if (!active.current) throw new Error(PROBLEMS.closed);
+        if (incompatible.current) throw new Error(PROBLEMS.coordinator_incompatible);
         return readDashboardCoordinatorInteractions(request).catch(unavailable);
       },
       async respond(response) {
         if (!active.current || response.session_key !== coordinator_id) throw new Error(PROBLEMS.closed);
+        if (incompatible.current) throw new Error(PROBLEMS.coordinator_incompatible);
         return respondDashboardCoordinatorInteraction(request, response).catch(unavailable);
       },
     };

@@ -166,6 +166,68 @@ it("clears the conversation while the local daemon reconnects and restores the s
   }
 });
 
+it("stops refreshing the conversation when the local daemon build is incompatible", async () => {
+  const transcript = vi.mocked(readDashboardCoordinatorConversation);
+  transcript.mockResolvedValueOnce(conversation).mockRejectedValueOnce("coordinator_incompatible");
+  render(<Workspace />);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Open private conversation" }));
+    await act(async () => {});
+    expect(screen.getByText("Private export request")).toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.getByRole("alert")).toHaveTextContent("Install matching builds of Tokn Viewer and the local Tokn daemon");
+    expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(transcript).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("stops both private conversation reads when checking interactions reports an incompatible build", async () => {
+  const transcript = vi.mocked(readDashboardCoordinatorConversation);
+  const interactions = vi.mocked(readDashboardCoordinatorInteractions);
+  transcript.mockResolvedValue(conversation);
+  interactions.mockRejectedValue("coordinator_incompatible");
+  render(<Workspace />);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Open private conversation" }));
+    await act(async () => {});
+    expect(screen.getByRole("alert")).toHaveTextContent("Install matching builds of Tokn Viewer and the local Tokn daemon");
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(transcript).toHaveBeenCalledTimes(1);
+    expect(interactions).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the original task request when delivery encounters an incompatible build", async () => {
+  send.mockRejectedValue("coordinator_incompatible");
+  const panel = render(<Workspace />);
+  fireEvent.click(await writeOutcome());
+
+  const diagnostic = "Install matching builds of Tokn Viewer and the local Tokn daemon";
+  expect(await screen.findByRole("alert")).toHaveTextContent(diagnostic);
+  expect(screen.getByRole("textbox", { name: "Outcome" })).toHaveValue("Trace the export failure and propose a fix.");
+  expect(screen.getByRole("button", { name: "Send to coordinator" })).toBeDisabled();
+  expect(screen.queryByText("The outcome was not sent")).not.toBeInTheDocument();
+
+  panel.rerender(<Workspace connection_id="reconnected" />);
+  await screen.findByText("Maya’s Grok Build coordinator");
+  expect(screen.getByRole("alert")).toHaveTextContent(diagnostic);
+  expect(screen.queryByRole("button", { name: "Check delivery status" })).not.toBeInTheDocument();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(status).not.toHaveBeenCalled();
+});
+
 it("checks the original request after reconnect and board movement even if the target changed", async () => {
   send.mockRejectedValue("coordinator_unconfirmed");
   const panel = render(<Workspace />);

@@ -26,6 +26,15 @@ pub(crate) use tokn_session_sdk::{CreationPhase, FirstInputState, ManagedSession
 
 pub(crate) struct Managed(Client);
 
+pub(crate) fn is_incompatible_daemon(error: &anyhow::Error) -> bool {
+  error.chain().any(|cause| {
+    matches!(
+      cause.downcast_ref::<tokn_session_sdk::Error>(),
+      Some(tokn_session_sdk::Error::IncompatibleDaemon { .. })
+    )
+  })
+}
+
 #[derive(Debug)]
 pub(crate) struct ReceiptMismatch(pub(crate) String);
 
