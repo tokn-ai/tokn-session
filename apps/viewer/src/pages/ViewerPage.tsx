@@ -7,7 +7,7 @@ import { Inspector } from "../components/Inspector";
 import { SessionDrawer } from "../components/SessionDrawer";
 import { Sidebar } from "../components/Sidebar";
 import { StatusBar } from "../components/StatusBar";
-import { SwarmWorkspace } from "../components/SwarmWorkspace";
+import { DashboardWorkspace } from "../components/DashboardWorkspace";
 import { QuestionAnswersProvider } from "../components/QuestionAnswersProvider";
 import { TranslationProvider } from "../components/TranslationProvider";
 import { ViewerVisibility } from "../lib/viewerVisibility";
@@ -42,9 +42,9 @@ export function ViewerPage(props: ViewerPageProps) {
 
 function ViewerContent({ visible = true, remote = false, connection, on_open_machines, machine_label = remote ? "Selected machine" : "This computer", machine_key = remote ? "remote" : "local" }: ViewerPageProps) {
   const localWorkspace = !remote && isDesktop();
-  const [swarmSelected, setSwarmSelected] = useState(false);
-  const swarmOpen = localWorkspace && swarmSelected;
-  const viewer = useViewerState(visible && !swarmOpen);
+  const [dashboardSelected, setDashboardSelected] = useState(false);
+  const dashboardOpen = localWorkspace && dashboardSelected;
+  const viewer = useViewerState(visible && !dashboardOpen);
   const app = useRef<HTMLDivElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -54,7 +54,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
   const selected_draft_ref = useRef(selected_draft_id);
   selected_draft_ref.current = selected_draft_id;
   const registration_draft = useRef<string | null>(null);
-  const inspectorOpen = !swarmOpen && viewer.inspectorOpen;
+  const inspectorOpen = !dashboardOpen && viewer.inspectorOpen;
   const local_drafts = useLocalSessionDrafts();
   const drafts = localWorkspace ? local_drafts : null;
   const selected_draft = drafts?.drafts.find((draft) => draft.draft_id === selected_draft_id);
@@ -75,7 +75,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
   }), [drafts?.subscribeCreated]);
 
   function selectDraft(draft_id: string) {
-    setSwarmSelected(false);
+    setDashboardSelected(false);
     selected_draft_ref.current = draft_id;
     setSelectedDraftId(draft_id);
     viewer.clearSessionSelection();
@@ -98,7 +98,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
   }
 
   function selectSession(session_key: string, question = false) {
-    setSwarmSelected(false);
+    setDashboardSelected(false);
     selected_draft_ref.current = null;
     setSelectedDraftId(null);
     if (question) viewer.selectQuestionSession(session_key);
@@ -114,7 +114,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
   }
 
   function openWorkspace() {
-    setSwarmSelected(false);
+    setDashboardSelected(false);
     selected_draft_ref.current = null;
     setSelectedDraftId(null);
     viewer.clearSessionSelection();
@@ -122,10 +122,10 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
   }
 
   const setMobileSidebarOpen = viewer.setMobileSidebarOpen;
-  function openSwarm() {
-    setSwarmSelected(true);
+  function openDashboard() {
+    setDashboardSelected(true);
     setMobileSidebarOpen(false);
-    window.requestAnimationFrame(() => app.current?.querySelector<HTMLElement>(".swarm-workspace h1")?.focus());
+    window.requestAnimationFrame(() => app.current?.querySelector<HTMLElement>(".dashboard-workspace h1")?.focus());
   }
 
   const openSessions = useCallback(() => {
@@ -161,13 +161,13 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
         <SessionDrawer desktop_hidden={sidebarCollapsed} is_open={visible && viewer.mobileSidebarOpen} on_close={() => viewer.setMobileSidebarOpen(false)}>
           <Sidebar
             on_workspace_open={openWorkspace}
-            workspace_selected={!swarmOpen && !selected_draft && !viewer.selectedSession}
-            on_swarm_open={localWorkspace ? openSwarm : undefined}
-            swarm_selected={swarmOpen}
+            workspace_selected={!dashboardOpen && !selected_draft && !viewer.selectedSession}
+            on_dashboard_open={localWorkspace ? openDashboard : undefined}
+            dashboard_selected={dashboardOpen}
             activity_filter={viewer.activityFilter}
             on_clear_activity_filter={() => viewer.setActivityFilter("all")}
             drafts={drafts?.drafts}
-            selected_draft_id={swarmOpen ? null : selected_draft_id}
+            selected_draft_id={dashboardOpen ? null : selected_draft_id}
             on_draft_select={drafts ? selectDraft : undefined}
             registered_projects={workspace.workspace?.projects}
             workspace_available={localWorkspace && workspace.workspace?.available === true}
@@ -197,13 +197,13 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
             pending_providers={viewer.pendingProviders}
             search={viewer.search}
             session_children={viewer.sessionChildren}
-            selected_session_key={swarmOpen ? null : viewer.selectedSessionKey}
+            selected_session_key={dashboardOpen ? null : viewer.selectedSessionKey}
             sessions={viewer.sessions}
             source_errors={viewer.sourceErrors}
           />
         </SessionDrawer>
 
-        {swarmOpen ? (visible && <SwarmWorkspace on_sidebar_open={openSessions} />) : selected_draft && drafts ? <DraftConversation key={selected_draft.draft_id}
+        {dashboardOpen ? (visible && <DashboardWorkspace on_sidebar_open={openSessions} />) : selected_draft && drafts ? <DraftConversation key={selected_draft.draft_id}
           draft={selected_draft} projects={workspace.workspace?.projects ?? []}
           workspace_available={workspace.workspace?.available === true}
           workspace_notice={workspace.error ?? workspace.workspace?.unavailable_reason}
@@ -296,7 +296,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           trajectory_pages={viewer.trajectoryPages}
         />}
 
-        {!swarmOpen && <Inspector
+        {!dashboardOpen && <Inspector
           detail={viewer.detail}
           error={viewer.detailError}
           event={viewer.selectedEvent}
@@ -314,7 +314,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
         background_updates_level={viewer.backgroundUpdatesLevel}
         background_updates_status={viewer.backgroundUpdatesStatus}
         conversation_update_level={viewer.conversationUpdateLevel}
-        conversation_available={!swarmOpen && viewer.selectedSessionKey !== null}
+        conversation_available={!dashboardOpen && viewer.selectedSessionKey !== null}
         on_background_updates_scope_change={viewer.setBackgroundUpdatesScope}
         on_background_updates_level_change={viewer.setBackgroundUpdatesLevel}
         on_conversation_update_level_change={viewer.setConversationUpdateLevel}
@@ -336,7 +336,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
             setProjectOpen(false);
             viewer.setSessionOrder("project");
           }} />
-        {!swarmOpen && pendingDialog ? <ManagedPiDialog key={`${pendingDialog.request_id}:${pendingDialog.pending_dialog!.dialog_id}`}
+        {!dashboardOpen && pendingDialog ? <ManagedPiDialog key={`${pendingDialog.request_id}:${pendingDialog.pending_dialog!.dialog_id}`}
           snapshot={pendingDialog} busy={workspace.controlling} error={workspace.controlErrorFor(pendingDialog.request_id)}
           on_respond={(response) => { void workspace.respond(response); }} /> : null}
       </> : null}

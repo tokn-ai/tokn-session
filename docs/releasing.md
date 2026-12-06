@@ -31,7 +31,7 @@ cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
 cargo run -p tokn-session-cli --locked -- list --source codex --session-dir crates/codex/fixtures --limit 1
 cargo +1.95.0 check --workspace --exclude tokn-session-viewer --all-targets --locked
-cargo package --workspace --exclude tokn-session-viewer --exclude tokn-interaction-tests --exclude tokn-session-apell --exclude tokn-swarm --locked
+cargo package --workspace --exclude tokn-session-viewer --exclude tokn-interaction-tests --exclude tokn-session-apell --exclude tokn-coordinator --locked
 ```
 
 Packaging verifies the publishable crates without uploading. Cargo orders

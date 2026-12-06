@@ -43,51 +43,51 @@ import type {
   SessionModelStatusRequest, SessionModelStatus, ListSessionModelsResponse,
   SessionControlRequest, SetSessionControlRequest, SessionControlStatus, CancelSessionTurnRequest,
   SessionInteractionsResponse, RespondSessionInteractionRequest,
-  OpenSwarmWorkspaceRequest, OpenedSwarmWorkspace, WatchSwarmWorkspaceRequest, SwarmWorkspaceSnapshot,
-  InspectSwarmWorktreeRequest, SwarmLocalWorktree,
-  CancelSwarmReviewReadRequest, InspectSwarmReviewRequest, SwarmReviewDocument, SwarmReviewHistory, SwarmReviewHistoryRequest,
-  SwarmReviewActionPreview, SwarmReviewActionReceipt, SwarmReviewActionRequest, SwarmReviewActionTarget,
-  SwarmIntegrationCompletion, SwarmIntegrationPreview, SwarmIntegrationRequest, SwarmIntegrationSelection,
-  SwarmReviewFeedbackReceipt, SwarmReviewFeedbackStatusRequest, SwarmSendReviewFeedbackRequest,
-  SwarmDispatchPreview, SwarmDispatchPreviewRequest, SwarmDispatchRequest, SwarmDispatchStatus,
-  SwarmCoordinatorTaskIntent, SwarmCoordinatorTaskReceipt, SwarmCoordinatorTaskStatusRequest, SwarmPrivateCoordinator,
-  SwarmCoordinatorStartIntent, SwarmCoordinatorStartPreview, SwarmCoordinatorStartSelection, SwarmCoordinatorStartStatus,
-  SwarmCoordinatorConversation, SwarmCoordinatorConversationRequest,
+  OpenDashboardWorkspaceRequest, OpenedDashboardWorkspace, WatchDashboardWorkspaceRequest, DashboardWorkspaceSnapshot,
+  InspectDashboardWorktreeRequest, DashboardLocalWorktree,
+  CancelDashboardReviewReadRequest, InspectDashboardReviewRequest, DashboardReviewDocument, DashboardReviewHistory, DashboardReviewHistoryRequest,
+  DashboardReviewActionPreview, DashboardReviewActionReceipt, DashboardReviewActionRequest, DashboardReviewActionTarget,
+  DashboardIntegrationCompletion, DashboardIntegrationPreview, DashboardIntegrationRequest, DashboardIntegrationSelection,
+  DashboardReviewFeedbackReceipt, DashboardReviewFeedbackStatusRequest, DashboardSendReviewFeedbackRequest,
+  DashboardDispatchPreview, DashboardDispatchPreviewRequest, DashboardDispatchRequest, DashboardDispatchStatus,
+  DashboardCoordinatorTaskIntent, DashboardCoordinatorTaskReceipt, DashboardCoordinatorTaskStatusRequest, DashboardPrivateCoordinator,
+  DashboardCoordinatorStartIntent, DashboardCoordinatorStartPreview, DashboardCoordinatorStartSelection, DashboardCoordinatorStartStatus,
+  DashboardCoordinatorConversation, DashboardCoordinatorConversationRequest,
 } from "./types";
 
-export function openSwarmWorkspace(request: OpenSwarmWorkspaceRequest): Promise<OpenedSwarmWorkspace> {
+export function openDashboardWorkspace(request: OpenDashboardWorkspaceRequest): Promise<OpenedDashboardWorkspace> {
   return invokeHost("swarm_open", { request });
 }
 
-export function watchSwarmWorkspace(request: WatchSwarmWorkspaceRequest): Promise<SwarmWorkspaceSnapshot | null> {
+export function watchDashboardWorkspace(request: WatchDashboardWorkspaceRequest): Promise<DashboardWorkspaceSnapshot | null> {
   return invokeHost("swarm_watch", { request });
 }
 
-export function previewSwarmDispatch(request: SwarmDispatchPreviewRequest): Promise<SwarmDispatchPreview> {
+export function previewDashboardDispatch(request: DashboardDispatchPreviewRequest): Promise<DashboardDispatchPreview> {
   return invokeHost("swarm_preview_dispatch", { request });
 }
 
-export function confirmSwarmDispatch(request: SwarmDispatchRequest): Promise<SwarmDispatchStatus> {
+export function confirmDashboardDispatch(request: DashboardDispatchRequest): Promise<DashboardDispatchStatus> {
   return invokeHost("swarm_confirm_dispatch", { request });
 }
 
-export function getSwarmDispatchStatus(request: SwarmDispatchRequest): Promise<SwarmDispatchStatus> {
+export function getDashboardDispatchStatus(request: DashboardDispatchRequest): Promise<DashboardDispatchStatus> {
   return invokeHost("swarm_dispatch_status", { request });
 }
 
-export function readSwarmPrivateCoordinator(connection_id: string): Promise<SwarmPrivateCoordinator | null> {
+export function readDashboardPrivateCoordinator(connection_id: string): Promise<DashboardPrivateCoordinator | null> {
   return invokeHost("swarm_private_coordinator", { request: { connection_id } });
 }
 
-export function readSwarmCoordinatorConversation(request: SwarmCoordinatorConversationRequest): Promise<SwarmCoordinatorConversation | null> {
+export function readDashboardCoordinatorConversation(request: DashboardCoordinatorConversationRequest): Promise<DashboardCoordinatorConversation | null> {
   return invokeHost("swarm_coordinator_conversation", { request });
 }
 
-export function readSwarmCoordinatorInteractions(request: SwarmCoordinatorConversationRequest): Promise<SessionInteractionsResponse> {
+export function readDashboardCoordinatorInteractions(request: DashboardCoordinatorConversationRequest): Promise<SessionInteractionsResponse> {
   return invokeHost("swarm_coordinator_interactions", { request });
 }
 
-export function respondSwarmCoordinatorInteraction(scope: SwarmCoordinatorConversationRequest,
+export function respondDashboardCoordinatorInteraction(scope: DashboardCoordinatorConversationRequest,
   { request_id, runtime_id, instance_id, interaction_id, response }: RespondSessionInteractionRequest,
 ): Promise<SubmitSessionInputResponse> {
   return invokeHost("swarm_respond_coordinator_interaction", {
@@ -95,77 +95,77 @@ export function respondSwarmCoordinatorInteraction(scope: SwarmCoordinatorConver
   });
 }
 
-export function previewSwarmCoordinatorStart(connection_id: string, selection: SwarmCoordinatorStartSelection): Promise<SwarmCoordinatorStartPreview> {
+export function previewDashboardCoordinatorStart(connection_id: string, selection: DashboardCoordinatorStartSelection): Promise<DashboardCoordinatorStartPreview> {
   return invokeHost("swarm_preview_coordinator_start", { request: { connection_id, selection } });
 }
 
-export function confirmSwarmCoordinatorStart(connection_id: string, start_request: SwarmCoordinatorStartIntent): Promise<SwarmCoordinatorStartStatus> {
+export function confirmDashboardCoordinatorStart(connection_id: string, start_request: DashboardCoordinatorStartIntent): Promise<DashboardCoordinatorStartStatus> {
   return invokeHost("swarm_confirm_coordinator_start", { request: { connection_id, start_request } });
 }
 
-export function getSwarmCoordinatorStartStatus(connection_id: string, request_id: string): Promise<SwarmCoordinatorStartStatus | null> {
+export function getDashboardCoordinatorStartStatus(connection_id: string, request_id: string): Promise<DashboardCoordinatorStartStatus | null> {
   return invokeHost("swarm_coordinator_start_status", { request: { connection_id, request_id } });
 }
 
-export function sendSwarmCoordinatorTask(connection_id: string, task_request: SwarmCoordinatorTaskIntent): Promise<SwarmCoordinatorTaskReceipt> {
+export function sendDashboardCoordinatorTask(connection_id: string, task_request: DashboardCoordinatorTaskIntent): Promise<DashboardCoordinatorTaskReceipt> {
   return invokeHost("swarm_send_coordinator_task", { request: { connection_id, task_request } });
 }
 
-export function getSwarmCoordinatorTaskStatus(request: SwarmCoordinatorTaskStatusRequest): Promise<SwarmCoordinatorTaskReceipt | null> {
+export function getDashboardCoordinatorTaskStatus(request: DashboardCoordinatorTaskStatusRequest): Promise<DashboardCoordinatorTaskReceipt | null> {
   return invokeHost("swarm_coordinator_task_status", { request });
 }
 
-export function inspectSwarmWorktree(request: InspectSwarmWorktreeRequest): Promise<SwarmLocalWorktree> {
+export function inspectDashboardWorktree(request: InspectDashboardWorktreeRequest): Promise<DashboardLocalWorktree> {
   return invokeHost("swarm_inspect_worktree", { request });
 }
 
-export function readSwarmReviewHistory(request: SwarmReviewHistoryRequest): Promise<SwarmReviewHistory> {
+export function readDashboardReviewHistory(request: DashboardReviewHistoryRequest): Promise<DashboardReviewHistory> {
   return invokeHost("swarm_review_history", { request });
 }
 
-export function previewSwarmIntegrationCompletion(connection_id: string, selection: SwarmIntegrationSelection): Promise<SwarmIntegrationPreview> {
+export function previewDashboardIntegrationCompletion(connection_id: string, selection: DashboardIntegrationSelection): Promise<DashboardIntegrationPreview> {
   return invokeHost("swarm_preview_integration_completion", { request: { connection_id, selection } });
 }
 
-export function confirmSwarmIntegrationCompletion(connection_id: string, completion_request: SwarmIntegrationRequest): Promise<SwarmIntegrationCompletion> {
+export function confirmDashboardIntegrationCompletion(connection_id: string, completion_request: DashboardIntegrationRequest): Promise<DashboardIntegrationCompletion> {
   return invokeHost("swarm_confirm_integration_completion", { request: { connection_id, completion_request } });
 }
 
-export function getSwarmIntegrationCompletionStatus(connection_id: string, selection: SwarmIntegrationSelection): Promise<SwarmIntegrationCompletion | null> {
+export function getDashboardIntegrationCompletionStatus(connection_id: string, selection: DashboardIntegrationSelection): Promise<DashboardIntegrationCompletion | null> {
   return invokeHost("swarm_integration_completion_status", { request: { connection_id, selection } });
 }
 
-export function previewSwarmReviewAction(connection_id: string, target: SwarmReviewActionTarget): Promise<SwarmReviewActionPreview> {
+export function previewDashboardReviewAction(connection_id: string, target: DashboardReviewActionTarget): Promise<DashboardReviewActionPreview> {
   return invokeHost("swarm_preview_review_action", { request: { connection_id, ...target } });
 }
 
-export function confirmSwarmReviewAction(connection_id: string, action_request: SwarmReviewActionRequest): Promise<SwarmReviewActionReceipt> {
+export function confirmDashboardReviewAction(connection_id: string, action_request: DashboardReviewActionRequest): Promise<DashboardReviewActionReceipt> {
   return invokeHost("swarm_confirm_review_action", { request: { connection_id, action_request } });
 }
 
-export function getSwarmReviewActionStatus(connection_id: string,
-  action_request: SwarmReviewActionTarget & { request_id?: string },
-): Promise<SwarmReviewActionReceipt | null> {
+export function getDashboardReviewActionStatus(connection_id: string,
+  action_request: DashboardReviewActionTarget & { request_id?: string },
+): Promise<DashboardReviewActionReceipt | null> {
   return invokeHost("swarm_review_action_status", { request: { connection_id, action_request } });
 }
 
-export function inspectSwarmReview(request: InspectSwarmReviewRequest): Promise<SwarmReviewDocument> {
+export function inspectDashboardReview(request: InspectDashboardReviewRequest): Promise<DashboardReviewDocument> {
   return invokeHost("swarm_inspect_review", { request });
 }
 
-export function cancelSwarmReviewRead(request: CancelSwarmReviewReadRequest): Promise<void> {
+export function cancelDashboardReviewRead(request: CancelDashboardReviewReadRequest): Promise<void> {
   return invokeHost("swarm_cancel_review_read", { request });
 }
 
-export function sendSwarmReviewFeedback(request: SwarmSendReviewFeedbackRequest): Promise<SwarmReviewFeedbackReceipt> {
+export function sendDashboardReviewFeedback(request: DashboardSendReviewFeedbackRequest): Promise<DashboardReviewFeedbackReceipt> {
   return invokeHost("swarm_send_review_feedback", { request });
 }
 
-export function getSwarmReviewFeedbackStatus(request: SwarmReviewFeedbackStatusRequest): Promise<SwarmReviewFeedbackReceipt | null> {
+export function getDashboardReviewFeedbackStatus(request: DashboardReviewFeedbackStatusRequest): Promise<DashboardReviewFeedbackReceipt | null> {
   return invokeHost("swarm_review_feedback_status", { request });
 }
 
-export function closeSwarmWorkspace(connection_id: string): Promise<void> {
+export function closeDashboardWorkspace(connection_id: string): Promise<void> {
   return invokeHost("swarm_close", { request: { connection_id } });
 }
 

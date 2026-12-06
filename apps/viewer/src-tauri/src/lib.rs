@@ -45,7 +45,7 @@ pub fn run() {
       app.manage(hub_passkey::PasskeyCallbacks::default());
       app.manage(runtime_management::RuntimeRestartBroker::default());
       app.manage(ssh_viewer::SshConnections::default());
-      app.manage(commands::swarm::SwarmConnections::default());
+      app.manage(commands::dashboard::DashboardConnections::default());
       #[cfg(any(target_os = "linux", target_os = "macos", windows))]
       match human_command::listen(app.handle(), &paths) {
         Ok(guard) => {
@@ -97,33 +97,33 @@ pub fn run() {
       commands::local::renew_session_lists,
       commands::local::release_session_list,
       commands::local::list_registered_projects,
-      commands::swarm::swarm_open,
-      commands::swarm::swarm_watch,
-      commands::swarm::dispatch::swarm_preview_dispatch,
-      commands::swarm::dispatch::swarm_confirm_dispatch,
-      commands::swarm::dispatch::swarm_dispatch_status,
-      commands::swarm::coordinator::swarm_private_coordinator,
-      commands::swarm::coordinator::swarm_preview_coordinator_start,
-      commands::swarm::coordinator::swarm_confirm_coordinator_start,
-      commands::swarm::coordinator::swarm_coordinator_start_status,
-      commands::swarm::coordinator::swarm_send_coordinator_task,
-      commands::swarm::coordinator::swarm_coordinator_task_status,
-      commands::swarm::coordinator::conversation::swarm_coordinator_conversation,
-      commands::swarm::coordinator::conversation::swarm_coordinator_interactions,
-      commands::swarm::coordinator::conversation::swarm_respond_coordinator_interaction,
-      commands::swarm::swarm_inspect_worktree,
-      commands::swarm::swarm_review_history,
-      commands::swarm::swarm_inspect_review,
-      commands::swarm::review_action::swarm_preview_review_action,
-      commands::swarm::review_action::swarm_confirm_review_action,
-      commands::swarm::review_action::swarm_review_action_status,
-      commands::swarm::integration_completion::swarm_preview_integration_completion,
-      commands::swarm::integration_completion::swarm_confirm_integration_completion,
-      commands::swarm::integration_completion::swarm_integration_completion_status,
-      commands::swarm::swarm_send_review_feedback,
-      commands::swarm::swarm_review_feedback_status,
-      commands::swarm::swarm_cancel_review_read,
-      commands::swarm::swarm_close,
+      commands::dashboard::swarm_open,
+      commands::dashboard::swarm_watch,
+      commands::dashboard::dispatch::swarm_preview_dispatch,
+      commands::dashboard::dispatch::swarm_confirm_dispatch,
+      commands::dashboard::dispatch::swarm_dispatch_status,
+      commands::dashboard::coordinator::swarm_private_coordinator,
+      commands::dashboard::coordinator::swarm_preview_coordinator_start,
+      commands::dashboard::coordinator::swarm_confirm_coordinator_start,
+      commands::dashboard::coordinator::swarm_coordinator_start_status,
+      commands::dashboard::coordinator::swarm_send_coordinator_task,
+      commands::dashboard::coordinator::swarm_coordinator_task_status,
+      commands::dashboard::coordinator::conversation::swarm_coordinator_conversation,
+      commands::dashboard::coordinator::conversation::swarm_coordinator_interactions,
+      commands::dashboard::coordinator::conversation::swarm_respond_coordinator_interaction,
+      commands::dashboard::swarm_inspect_worktree,
+      commands::dashboard::swarm_review_history,
+      commands::dashboard::swarm_inspect_review,
+      commands::dashboard::review_action::swarm_preview_review_action,
+      commands::dashboard::review_action::swarm_confirm_review_action,
+      commands::dashboard::review_action::swarm_review_action_status,
+      commands::dashboard::integration_completion::swarm_preview_integration_completion,
+      commands::dashboard::integration_completion::swarm_confirm_integration_completion,
+      commands::dashboard::integration_completion::swarm_integration_completion_status,
+      commands::dashboard::swarm_send_review_feedback,
+      commands::dashboard::swarm_review_feedback_status,
+      commands::dashboard::swarm_cancel_review_read,
+      commands::dashboard::swarm_close,
       commands::local::get_session_creation_options,
       commands::local::list_session_creation_models,
       commands::local::register_project,
@@ -191,9 +191,9 @@ pub fn run() {
     ])
     .on_window_event(|window, event| {
       if matches!(event, tauri::WindowEvent::Destroyed)
-        && let Some(swarm) = window.try_state::<commands::swarm::SwarmConnections>()
+        && let Some(dashboard) = window.try_state::<commands::dashboard::DashboardConnections>()
       {
-        swarm.close_window(window.label());
+        dashboard.close_window(window.label());
       }
     })
     .build(tauri::generate_context!())
@@ -201,7 +201,7 @@ pub fn run() {
     .run(|app, event| {
       if matches!(event, tauri::RunEvent::Exit) {
         app.state::<ssh_viewer::SshConnections>().shutdown();
-        app.state::<commands::swarm::SwarmConnections>().close_all();
+        app.state::<commands::dashboard::DashboardConnections>().close_all();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(reviewer) = app.try_state::<human_command::DesktopReview>() {
           reviewer.close();

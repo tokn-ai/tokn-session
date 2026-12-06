@@ -24,8 +24,8 @@ import "./Sidebar.css";
 interface SidebarProps {
   on_workspace_open?: () => void;
   workspace_selected?: boolean;
-  on_swarm_open?: () => void;
-  swarm_selected?: boolean;
+  on_dashboard_open?: () => void;
+  dashboard_selected?: boolean;
   activity_filter?: SessionActivityFilter;
   on_clear_activity_filter?: () => void;
   drafts?: readonly SessionDraft[];
@@ -95,8 +95,8 @@ function navigateSessionRows(event: KeyboardEvent<HTMLElement>) {
 export function Sidebar({
   on_workspace_open,
   workspace_selected = false,
-  on_swarm_open,
-  swarm_selected = false,
+  on_dashboard_open,
+  dashboard_selected = false,
   activity_filter = "all",
   on_clear_activity_filter,
   drafts = [],
@@ -206,13 +206,13 @@ export function Sidebar({
       </header>
 
       <div className="sidebar__controls">
-        {(on_workspace_open || on_swarm_open) && <nav aria-label="Viewer destinations" className="sidebar__destinations">
+        {(on_workspace_open || on_dashboard_open) && <nav aria-label="Viewer destinations" className="sidebar__destinations">
           {on_workspace_open && <button type="button" className="workspace-nav"
             aria-current={workspace_selected ? "page" : undefined} onClick={on_workspace_open}>
             <ActivityIcon />Workspace
           </button>}
-          {on_swarm_open && <button type="button" className="workspace-nav"
-            aria-current={swarm_selected ? "page" : undefined} onClick={on_swarm_open}>
+          {on_dashboard_open && <button type="button" className="workspace-nav"
+            aria-current={dashboard_selected ? "page" : undefined} onClick={on_dashboard_open}>
             <BranchIcon />Dashboard
           </button>}
         </nav>}

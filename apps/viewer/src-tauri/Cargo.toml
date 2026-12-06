@@ -46,7 +46,7 @@ tempfile = "3"
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 reqwest = { version = "0.12", default-features = false }
 tokn-session-daemon = { path = "../../../crates/daemon" }
-tokn-swarm = { path = "../../../crates/swarm" }
+tokn-coordinator = { path = "../../../crates/coordinator" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
