@@ -1,5 +1,7 @@
 use super::*;
-use core_runtime::{CreateNativeSessionRequest, HistoryActivationError, RuntimeHandle, RuntimeOpenError};
+use core_runtime::{
+  CreateNativeSessionRequest, HistoryActivationError, NativeCreationError, RuntimeHandle, RuntimeOpenError,
+};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::Path, time::Duration};
 use tokn_codex_adapter::{
@@ -141,7 +143,7 @@ impl RuntimeHandle for InstalledHandle {
   fn create_native<'a>(
     &'a self,
     request: &'a core_runtime::CreateNativeSessionRequest,
-  ) -> AdapterFuture<'a, Result<core_runtime::NativeSessionDescriptor, InteractionError>> {
+  ) -> AdapterFuture<'a, Result<core_runtime::NativeSessionDescriptor, NativeCreationError>> {
     self.handle.create_native(request)
   }
 }
@@ -892,12 +894,10 @@ impl core_runtime::RuntimeHandle for Handle {
   fn create_native<'a>(
     &'a self,
     request: &'a core_runtime::CreateNativeSessionRequest,
-  ) -> AdapterFuture<'a, Result<core_runtime::NativeSessionDescriptor, InteractionError>> {
+  ) -> AdapterFuture<'a, Result<core_runtime::NativeSessionDescriptor, NativeCreationError>> {
     Box::pin(async move {
       if !request.initial_mcp_servers.is_empty() && !matches!(self, Self::Grok { .. } | Self::ZCode { .. }) {
-        return Err(InteractionError::unsupported(
-          "This provider does not accept initial session MCP servers",
-        ));
+        return Err(InteractionError::unsupported("This provider does not accept initial session MCP servers").into());
       }
       if request.provider_options.is_some()
         && !matches!(
@@ -905,9 +905,7 @@ impl core_runtime::RuntimeHandle for Handle {
           Self::Codex { .. } | Self::OpenCode(_) | Self::Grok { .. } | Self::ZCode { .. }
         )
       {
-        return Err(InteractionError::unsupported(
-          "This provider does not accept session creation extensions",
-        ));
+        return Err(InteractionError::unsupported("This provider does not accept session creation extensions").into());
       }
       let (native_id, working_directory, history_path) = match self {
         Self::Codex {
@@ -918,18 +916,14 @@ impl core_runtime::RuntimeHandle for Handle {
           let mut managed = thread_settings.config();
           let authorization = if let Some(options) = &request.provider_options {
             if adapter.descriptor().ownership != Ownership::Managed {
-              return Err(InteractionError::unsupported(
-                "Codex app tools require a managed app-server",
-              ));
+              return Err(InteractionError::unsupported("Codex app tools require a managed app-server").into());
             }
             let store = app_tools
               .clone()
               .ok_or_else(|| InteractionError::unavailable("Codex app tools require private daemon storage"))?;
             let tools: Vec<CodexDynamicTool> = options.decode()?;
             if tools.is_empty() {
-              return Err(InteractionError::invalid(
-                "Codex app tools require at least one definition",
-              ));
+              return Err(InteractionError::invalid("Codex app tools require at least one definition").into());
             }
             validate_codex_dynamic_tools(&tools).map_err(InteractionError::invalid)?;
             Some((store, tools))
@@ -963,9 +957,10 @@ impl core_runtime::RuntimeHandle for Handle {
               .ok_or_else(|| InteractionError::uncertain("Codex omitted the app tool thread's history location"))?;
             let saved = tokio::task::spawn_blocking(move || store.save_initial(&id, &cwd, &history, tools)).await;
             if !matches!(saved, Ok(Ok(()))) {
-              return Err(InteractionError::uncertain(
-                "Could not retain Codex app tool authorization before the first prompt",
-              ));
+              return Err(
+                InteractionError::uncertain("Could not retain Codex app tool authorization before the first prompt")
+                  .into(),
+              );
             }
           }
           (native_id, created.working_directory, created.history_path)
@@ -974,9 +969,15 @@ impl core_runtime::RuntimeHandle for Handle {
           let id = request
             .native_id
             .as_deref()
-            .ok_or_else(|| InteractionError::invalid("OpenCode creation requires a reserved ID"))?;
+            .ok_or_else(|| InteractionError::invalid("OpenCode creation requires a reserved ID"))
+            .map_err(NativeCreationError::NotDispatched)?;
           let created = if let Some(options) = &request.provider_options {
-            let denials: SessionToolDenials = options.decode()?;
+            let denials: SessionToolDenials = options.decode().map_err(NativeCreationError::NotDispatched)?;
+            if !denials.is_empty() {
+              adapter
+                .require_session_tool_denials()
+                .map_err(NativeCreationError::NotDispatched)?;
+            }
             adapter
               .create_session_with_id_and_tool_denials(id, None, request.model.clone(), &denials)
               .await?
@@ -1001,27 +1002,37 @@ impl core_runtime::RuntimeHandle for Handle {
           let id = request
             .native_id
             .as_deref()
-            .ok_or_else(|| InteractionError::invalid("ZCode creation requires a reserved ID"))?;
+            .ok_or_else(|| InteractionError::invalid("ZCode creation requires a reserved ID"))
+            .map_err(NativeCreationError::NotDispatched)?;
           let subagents = request
             .provider_options
             .as_ref()
             .map(ProviderCreationOptions::decode::<ZCodeSubagentConfiguration>)
-            .transpose()?
+            .transpose()
+            .map_err(NativeCreationError::NotDispatched)?
             .map(zcode_subagent_config::canonicalize)
-            .transpose()?;
+            .transpose()
+            .map_err(NativeCreationError::NotDispatched)?;
           let created = if request.initial_mcp_servers.is_empty() && subagents.is_none() {
             adapter.create_session_with_id(id, request.model.clone()).await?
           } else {
             if !request.initial_mcp_servers.is_empty() {
-              validate_zcode_mcp_servers(&request.initial_mcp_servers)?;
-              adapter.require_session_mcp_replacement()?;
+              validate_zcode_mcp_servers(&request.initial_mcp_servers).map_err(NativeCreationError::NotDispatched)?;
+              adapter
+                .require_session_mcp_replacement()
+                .map_err(NativeCreationError::NotDispatched)?;
             }
             if subagents.is_some() {
-              adapter.require_session_subagent_configuration()?;
+              adapter
+                .require_session_subagent_configuration()
+                .map_err(NativeCreationError::NotDispatched)?;
             }
-            let storage = configuration_directory.clone().ok_or_else(|| {
-              InteractionError::unavailable("ZCode session configuration requires private daemon storage")
-            })?;
+            let storage = configuration_directory
+              .clone()
+              .ok_or_else(|| {
+                InteractionError::unavailable("ZCode session configuration requires private daemon storage")
+              })
+              .map_err(NativeCreationError::NotDispatched)?;
             let (native_id, database, cwd, runtime_cwd, servers, saved_subagents) = (
               id.to_owned(),
               history_path.clone(),
@@ -1042,7 +1053,12 @@ impl core_runtime::RuntimeHandle for Handle {
               Ok::<_, InteractionError>(())
             })
             .await
-            .map_err(|_| InteractionError::unavailable("Could not save the initial ZCode session configuration"))??;
+            .unwrap_or_else(|_| {
+              Err(InteractionError::unavailable(
+                "Could not save the initial ZCode session configuration",
+              ))
+            })
+            .map_err(NativeCreationError::NotDispatched)?;
             adapter
               .create_session_with_id_and_extensions(
                 id,
@@ -1104,9 +1120,7 @@ impl core_runtime::RuntimeHandle for Handle {
               InteractionError::uncertain("Grok Build returned a session outside the expected history layout")
             })?;
           if created.working_directory != request.working_directory {
-            return Err(InteractionError::uncertain(
-              "Grok Build returned a session for a different project",
-            ));
+            return Err(InteractionError::uncertain("Grok Build returned a session for a different project").into());
           }
           if let Some(configuration) = config_directory {
             let id = native_id.clone();
@@ -1119,16 +1133,14 @@ impl core_runtime::RuntimeHandle for Handle {
             if !matches!(saved, Ok(Ok(()))) {
               return Err(InteractionError::uncertain(
                 "Grok created a session but its private configuration could not be saved. Its first message was not sent.",
-              ));
+              ).into());
             }
           }
           (native_id, created.working_directory, Some(history_path))
         }
         Self::Dsh(adapter) => {
           if request.model.is_some() {
-            return Err(InteractionError::unsupported(
-              "DSH uses its default model for new sessions",
-            ));
+            return Err(InteractionError::unsupported("DSH uses its default model for new sessions").into());
           }
           let id = request
             .native_id
@@ -1151,9 +1163,7 @@ impl core_runtime::RuntimeHandle for Handle {
           )
         }
         Self::Pi(_) => {
-          return Err(InteractionError::unsupported(
-            "Create Pi sessions through its managed-session driver",
-          ));
+          return Err(InteractionError::unsupported("Create Pi sessions through its managed-session driver").into());
         }
       };
       Ok(core_runtime::NativeSessionDescriptor {

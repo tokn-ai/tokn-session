@@ -627,6 +627,91 @@ async fn unsupported_creation_model_is_rejected_before_runtime_start() {
 }
 
 #[tokio::test]
+async fn undispatched_creation_releases_only_the_new_lease() {
+  let (runtime, shared) = fixture();
+  let cwd = std::env::temp_dir();
+  let owned_id = "existing-native-session";
+  let new_id = "refused-native-session";
+  let created = runtime
+    .create_native(Provider::Codex, cwd.clone(), None, Some(owned_id.into()), None)
+    .await
+    .unwrap();
+  let binding = runtime
+    .adopt_created(&created, "existing-history".into())
+    .await
+    .unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  adapter.refuse_create.store(true, Ordering::SeqCst);
+
+  for native_id in [new_id, owned_id] {
+    assert_eq!(
+      runtime
+        .create_native(Provider::Codex, cwd.clone(), None, Some(native_id.into()), None)
+        .await
+        .unwrap_err(),
+      InteractionError::unsupported("The selected configuration cannot be used for native creation"),
+    );
+  }
+
+  let ownership = runtime.0.session_ownership.as_ref().unwrap();
+  assert!(ownership.acquire(Provider::Codex, new_id).is_ok());
+  assert!(runtime.native_bindings(Provider::Codex, new_id).unwrap().is_empty());
+  assert!(ownership.acquire(Provider::Codex, owned_id).is_err());
+  assert_eq!(runtime.binding("existing-history").unwrap().target, binding.target);
+  assert_eq!(shared.opens.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 1);
+  assert_eq!(adapter.resumes.load(Ordering::SeqCst), 0);
+  assert_eq!(adapter.sends.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn undispatched_creation_preserves_a_concurrently_adopted_owner() {
+  let (runtime, shared) = fixture();
+  runtime.start(start_request(&runtime.0.host.profile)).await.unwrap();
+  let adapter = shared.adapter.lock().unwrap().clone().unwrap();
+  let (complete_refusal, wait) = oneshot::channel();
+  *adapter.create_refusal_wait.lock().unwrap() = Some(wait);
+  adapter.refuse_create.store(true, Ordering::SeqCst);
+
+  let cwd = std::env::temp_dir();
+  let id = "concurrent-verified-creation";
+  let creating = tokio::spawn({
+    let runtime = runtime.clone();
+    let cwd = cwd.clone();
+    async move {
+      runtime
+        .create_native(Provider::Codex, cwd, None, Some(id.into()), None)
+        .await
+    }
+  });
+  wait_until(|| adapter.create_refusal_wait.lock().unwrap().is_none()).await;
+  let history_key = "adopted-history";
+  let adopted = runtime
+    .adopt_verified_creation(Provider::Codex, id, cwd, history_key.into())
+    .await
+    .unwrap()
+    .unwrap();
+
+  complete_refusal.send(()).unwrap();
+  assert_eq!(creating.await.unwrap().unwrap_err().kind, ErrorKind::Unsupported);
+  let bindings = runtime.native_bindings(Provider::Codex, id).unwrap();
+  assert_eq!(bindings.len(), 1);
+  assert_eq!(bindings[0].target, adopted.target);
+  assert!(
+    runtime
+      .0
+      .session_ownership
+      .as_ref()
+      .unwrap()
+      .acquire(Provider::Codex, id)
+      .is_err()
+  );
+  assert_eq!(adapter.creates.load(Ordering::SeqCst), 0);
+  runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn verified_planned_creation_recovers_its_owner_without_repeating_native_writes() {
   let (runtime, shared) = fixture();
   let info = runtime
@@ -644,9 +729,8 @@ async fn verified_planned_creation_recovers_its_owner_without_repeating_native_w
     runtime
       .create_native(Provider::Codex, cwd.clone(), None, Some("planned-created".into()), None)
       .await
-      .unwrap_err()
-      .kind,
-    ErrorKind::Uncertain
+      .unwrap_err(),
+    InteractionError::uncertain("Native create acknowledgement was lost"),
   );
   assert!(runtime.binding("verified-created").is_none());
   assert!(
@@ -1604,6 +1688,8 @@ impl FakeHost {
       codex_mcp_error: Mutex::new(None),
       fail_models: AtomicBool::new(false),
       fail_close: AtomicBool::new(self.shared.fail_close.load(Ordering::SeqCst)),
+      refuse_create: AtomicBool::new(false),
+      create_refusal_wait: Mutex::new(None),
       uncertain_create: AtomicBool::new(false),
       unavailable_state: AtomicBool::new(false),
       baseline_reads: Mutex::new(Vec::new()),
@@ -1693,7 +1779,7 @@ impl RuntimeHandle for FakeHandle {
   fn create_native<'a>(
     &'a self,
     request: &'a CreateNativeSessionRequest,
-  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, InteractionError>> {
+  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, NativeCreationError>> {
     Box::pin(async move {
       let requested = request
         .provider_options
@@ -1701,10 +1787,19 @@ impl RuntimeHandle for FakeHandle {
         .map(ProviderCreationOptions::decode::<String>)
         .transpose()?;
       assert_eq!(requested, self.partition);
+      if self.adapter.refuse_create.load(Ordering::SeqCst) {
+        let wait = self.adapter.create_refusal_wait.lock().unwrap().take();
+        if let Some(wait) = wait {
+          wait.await.unwrap();
+        }
+        return Err(NativeCreationError::NotDispatched(InteractionError::unsupported(
+          "The selected configuration cannot be used for native creation",
+        )));
+      }
       self.adapter.creates.fetch_add(1, Ordering::SeqCst);
       self.adapter.created_models.lock().unwrap().push(request.model.clone());
       if self.adapter.uncertain_create.load(Ordering::SeqCst) {
-        return Err(InteractionError::uncertain("Native create acknowledgement was lost"));
+        return Err(InteractionError::uncertain("Native create acknowledgement was lost").into());
       }
       Ok(NativeSessionDescriptor {
         native_id: request
@@ -1734,6 +1829,8 @@ struct FakeAdapter {
   codex_mcp_error: Mutex<Option<InteractionError>>,
   fail_models: AtomicBool,
   fail_close: AtomicBool,
+  refuse_create: AtomicBool,
+  create_refusal_wait: Mutex<Option<oneshot::Receiver<()>>>,
   uncertain_create: AtomicBool,
   unavailable_state: AtomicBool,
   baseline_reads: Mutex<Vec<InteractionRequest>>,

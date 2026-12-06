@@ -722,6 +722,71 @@ async fn http_factories_register_query_and_detach_opencode_and_dsh_without_sessi
   }
 }
 
+#[tokio::test]
+async fn opencode_tool_denial_refusal_releases_the_planned_session_lease() {
+  use tokn_interaction_core::{creation::ProviderCreationOptions, session_ownership::SessionOwnership};
+  use tokn_opencode_protocol::rpc::SessionToolDenials;
+
+  const PLANNED: &str = "ses_planned_fixture";
+  let directory = tempfile::tempdir().unwrap();
+  let cwd = directory.path().canonicalize().unwrap();
+  let lease_directory = cwd.join("session-leases");
+  let ownership = SessionOwnership::new(Some(lease_directory.clone())).unwrap();
+  let manager = manager()
+    .with_session_ownership(SessionOwnership::new(Some(lease_directory)).unwrap())
+    .unwrap();
+  let peer = http_peer::HttpPeer::start(Provider::OpenCode, cwd.to_string_lossy().into_owned()).await;
+  let mut profile = attached_profile(peer.endpoint.clone());
+  profile.provider = Provider::OpenCode;
+  profile.working_directory = Some(cwd.to_string_lossy().into_owned());
+  let start = save_profile(&manager, profile);
+  let selected = Some(core_runtime::RuntimeSelection {
+    profile_id: start.profile_id.clone(),
+    expected_revision: start.expected_revision,
+  });
+  let runtime = manager.start(start).await.unwrap();
+  let denials = SessionToolDenials::new(["webfetch"]).unwrap();
+  let launch = core_runtime::CreateNativeSessionRequest {
+    working_directory: cwd,
+    native_id: Some(PLANNED.into()),
+    model: None,
+    initial_mcp_servers: Vec::new(),
+    provider_options: Some(ProviderCreationOptions::encode(&denials).unwrap()),
+    requires_per_input_tool_visibility: false,
+  };
+  let held = ownership.acquire(Provider::OpenCode, PLANNED).unwrap();
+  let occupied = manager
+    .create_native_session_with_options(Provider::OpenCode, selected.clone(), launch.clone())
+    .await
+    .err()
+    .expect("the planned session must require its exact lease before checking tool denials");
+  assert!(occupied.message.contains("already has an owner"), "{occupied:?}");
+  drop(held);
+
+  let refused = manager
+    .create_native_session_with_options(Provider::OpenCode, selected, launch)
+    .await
+    .err()
+    .expect("the fixture does not advertise native session tool denials");
+  assert_eq!(refused.kind, ErrorKind::Unsupported);
+  assert!(refused.message.contains("read-back of session tool permissions"));
+  let _released = ownership
+    .acquire(Provider::OpenCode, PLANNED)
+    .expect("the adapter refusal must release the planned lease before closing the runtime");
+  let inventory = manager.inventory();
+  assert_eq!(inventory.runtimes[0].instance_id, runtime.instance_id);
+  assert_eq!(inventory.runtimes[0].status, "connected");
+  assert!(
+    !peer
+      .requests
+      .lock()
+      .unwrap()
+      .iter()
+      .any(|route| route == "/api/session")
+  );
+  manager.shutdown().await;
+}
+
 #[cfg(unix)]
 fn managed_pi_profile(directory: &Path) -> RpcRuntimeProfileInput {
   use std::os::unix::fs::PermissionsExt;

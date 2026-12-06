@@ -37,6 +37,22 @@ const DEADLINE: Duration = Duration::from_secs(15);
 #[tokio::test]
 #[ignore = "requires pinned OpenCode in the network-disabled Linux SDK Docker runner"]
 async fn sdk_releases_opencode_planned_ownership_after_model_refusal() -> TestResult {
+  check_released_ownership(Refusal::StaleModel).await
+}
+
+#[tokio::test]
+#[ignore = "requires pinned OpenCode in the network-disabled Linux SDK Docker runner"]
+async fn sdk_releases_opencode_planned_ownership_after_tool_denials_refusal() -> TestResult {
+  check_released_ownership(Refusal::UnsupportedToolDenials).await
+}
+
+#[derive(Clone, Copy)]
+enum Refusal {
+  StaleModel,
+  UnsupportedToolDenials,
+}
+
+async fn check_released_ownership(refusal: Refusal) -> TestResult {
   let root = PathBuf::from(env::var_os("TOKN_SDK_TEST_ROOT").ok_or("Missing fixture home")?);
   let cli = PathBuf::from(env::var_os("TOKN_SDK_TEST_CLI").ok_or("Missing fixture CLI")?);
   let home = PathBuf::from(env::var_os("HOME").ok_or("Missing fixture user home")?);
@@ -72,10 +88,11 @@ async fn sdk_releases_opencode_planned_ownership_after_model_refusal() -> TestRe
     .json::<Value>()
     .await?;
   let gate = Arc::new(ModelReadGate::default());
-  let routes = Router::new().route(
+  let mut routes = Router::new().route(
     "/api/model",
     get({
       let gate = gate.clone();
+      let authorization = authorization.clone();
       move |headers: HeaderMap| {
         let authorized = headers.get(AUTHORIZATION) == Some(&authorization);
         let gate = gate.clone();
@@ -89,13 +106,42 @@ async fn sdk_releases_opencode_planned_ownership_after_model_refusal() -> TestRe
           if gate.reads.fetch_add(1, Ordering::SeqCst) == 2 {
             gate.held.notify_one();
             gate.release.notified().await;
-            models["data"] = json!([]);
+            if matches!(refusal, Refusal::StaleModel) {
+              models["data"] = json!([]);
+            }
           }
           Ok(Json(models))
         }
       }
     }),
   );
+  if matches!(refusal, Refusal::UnsupportedToolDenials) {
+    // Keep the real native server and its routes. Advertise an API schema
+    // whose creation contract does not accept session-level permissions.
+    let mut schema = http
+      .get(format!("{endpoint}/openapi.json"))
+      .basic_auth(USERNAME, Some(PASSWORD))
+      .send()
+      .await?
+      .error_for_status()?
+      .json::<Value>()
+      .await?;
+    let properties = schema
+      .pointer_mut("/paths/~1api~1session/post/requestBody/content/application~1json/schema/properties")
+      .and_then(Value::as_object_mut)
+      .ok_or("Missing pinned OpenCode creation schema")?;
+    properties
+      .remove("permissions")
+      .ok_or("Missing pinned OpenCode permissions schema")?;
+    routes = routes.route(
+      "/openapi.json",
+      get(move |headers: HeaderMap| {
+        let authorized = headers.get(AUTHORIZATION) == Some(&authorization);
+        let schema = schema.clone();
+        async move { authorized.then_some(Json(schema)).ok_or(StatusCode::UNAUTHORIZED) }
+      }),
+    );
+  }
   let trace = Trace::default();
   let proxy = RecordingProxy::start_with_routes(&endpoint, trace.clone(), routes).await?;
 
@@ -139,6 +185,10 @@ async fn sdk_releases_opencode_planned_ownership_after_model_refusal() -> TestRe
     .find(|choice| choice.model.model_id == SELECTED_MODEL && choice.model.model_provider.as_deref() == Some("local"))
     .ok_or("Missing the requested native model")?;
   let draft = draft.with_model(&models, selection)?;
+  let draft = match refusal {
+    Refusal::StaleModel => draft,
+    Refusal::UnsupportedToolDenials => draft.with_opencode_tool_denials(["webfetch"])?,
+  };
   let mut events = client.events().await?;
   assert!(matches!(
     tokio::time::timeout(DEADLINE, events.next()).await??,
@@ -163,11 +213,16 @@ async fn sdk_releases_opencode_planned_ownership_after_model_refusal() -> TestRe
   assert_eq!(failed.session_id.as_deref(), Some(planned));
   assert_eq!(failed.creation_input_state, Some(FirstInputState::NotAttempted));
   assert!(failed.session_key.is_none());
+  let reason = match refusal {
+    Refusal::StaleModel => "no longer available",
+    Refusal::UnsupportedToolDenials => "creation and read-back of session tool permissions are required",
+  };
   assert!(
     failed
       .message
       .as_deref()
-      .is_some_and(|message| message.contains("no longer available"))
+      .is_some_and(|message| message.contains(reason)),
+    "{failed:?}"
   );
   let _released = ownership.acquire(Provider::OpenCode, planned)?;
   assert!(

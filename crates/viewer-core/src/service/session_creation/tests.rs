@@ -1880,11 +1880,27 @@ async fn unverified_zcode_rejects_masked_first_prompt_before_creating_a_native_s
 #[cfg(unix)]
 #[tokio::test]
 async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_mcp_before_storage() {
-  use tokn_interaction_core::{McpServer, McpTransport, runtime::CreateNativeSessionRequest};
+  use tokn_interaction_core::{McpServer, McpTransport, session_ownership::SessionOwnership};
 
+  const BLOCKED: &str = "sess_blocked";
   let directory = tempfile::tempdir().unwrap();
   let history = directory.path().join("history.db");
-  let service = service(ViewerProvider::ZCode, history.clone());
+  let index_path = directory.path().join("session-index.sqlite");
+  let index = Arc::new(SessionIndex::open(&index_path).unwrap());
+  let repository = Arc::new(Repository {
+    provider: ViewerProvider::ZCode,
+    location: history.clone(),
+  });
+  let mut service = ViewerService::new_with_index(repository, index);
+  let lease_directory = index_path.with_file_name("session-leases");
+  let ownership = SessionOwnership::new(Some(lease_directory.clone())).unwrap();
+  service.sessions.runtimes = RpcRuntimeManager::new(None, service.interactions.clone())
+    .with_session_ownership(SessionOwnership::new(Some(lease_directory)).unwrap())
+    .unwrap();
+  service
+    .sessions
+    .runtimes
+    .set_discovery_environment(crate::rpc_runtime::discovery::DiscoveryEnvironment::default());
   let project = project(&service, &directory.path().join("project"));
   let requests = directory.path().join("requests.jsonl");
   let cwd = PathBuf::from(&project.folder_path);
@@ -1899,28 +1915,33 @@ async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_m
   )
   .await;
 
-  let error = service
-    .sessions
-    .runtimes
-    .create_native_session_with_options(
-      LiveProvider::ZCode,
-      None,
-      CreateNativeSessionRequest {
-        working_directory: cwd.clone(),
-        native_id: Some("sess_blocked".into()),
-        model: None,
-        initial_mcp_servers: vec![McpServer {
-          name: "fixture".into(),
-          transport: McpTransport::Stdio {
-            command: "/bin/false".into(),
-            args: Vec::new(),
-            env: Default::default(),
-          },
-        }],
-        provider_options: None,
-        requires_per_input_tool_visibility: false,
+  let launch = CreateNativeSessionRequest {
+    working_directory: cwd.clone(),
+    native_id: Some(BLOCKED.into()),
+    model: None,
+    initial_mcp_servers: vec![McpServer {
+      name: "fixture".into(),
+      transport: McpTransport::Stdio {
+        command: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
       },
-    )
+    }],
+    provider_options: None,
+    requires_per_input_tool_visibility: false,
+  };
+  let runtimes = &service.sessions.runtimes;
+  let held = ownership.acquire(LiveProvider::ZCode, BLOCKED).unwrap();
+  let occupied = runtimes
+    .create_native_session_with_options(LiveProvider::ZCode, None, launch.clone())
+    .await
+    .err()
+    .expect("the planned session must require its exact lease before checking native MCP support");
+  assert!(occupied.message.contains("already has an owner"), "{occupied:?}");
+  drop(held);
+
+  let error = runtimes
+    .create_native_session_with_options(LiveProvider::ZCode, None, launch)
     .await
     .err()
     .expect("a replacement requires verified version support");
@@ -1929,6 +1950,9 @@ async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_m
   // must take precedence over the storage error and any native creation.
   assert!(error.message.contains("Could not verify the ZCode CLI version"));
   assert!(!std::fs::read_to_string(&requests).unwrap().contains("session/create"));
+  let _released = ownership
+    .acquire(LiveProvider::ZCode, BLOCKED)
+    .expect("the native MCP refusal must release the exact planned lease while its runtime is live");
 
   let created = service
     .sessions

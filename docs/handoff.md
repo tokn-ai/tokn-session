@@ -447,6 +447,10 @@ event bridge. Browser, Apell, and remote desktop use the selected host's
 Viewer API through their respective transports. After a lost Send response,
 the composer checks the exact retained receipt and keeps its draft until
 admission is confirmed.
+When OpenCode refuses initial tool denials or ZCode cannot verify its initial
+session configuration before native creation, the daemon releases the lease
+acquired by that attempt. Earlier owners and requests with an uncertain
+dispatch outcome retain their leases for recovery.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

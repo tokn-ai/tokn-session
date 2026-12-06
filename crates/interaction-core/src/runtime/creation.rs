@@ -20,6 +20,21 @@ pub struct CreateNativeSessionRequest {
   pub requires_per_input_tool_visibility: bool,
 }
 
+/// Failure at the runtime boundary, with any proof that creation was never sent.
+#[derive(Debug)]
+pub enum NativeCreationError {
+  /// The runtime can prove that this attempt did not send a native create.
+  NotDispatched(InteractionError),
+  /// A native create may have been sent. Preserve ownership for recovery.
+  MayHaveDispatched(InteractionError),
+}
+
+impl From<InteractionError> for NativeCreationError {
+  fn from(error: InteractionError) -> Self {
+    Self::MayHaveDispatched(error)
+  }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct NativeSessionDescriptor {
   pub native_id: String,
@@ -191,7 +206,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         ));
       }
     }
-    {
+    let installed_owner = {
       let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       self.ensure_open().map_err(InteractionError::unavailable)?;
       if !state.owns_connected_handle(&info, &handle) {
@@ -199,13 +214,38 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
           "Runtime lost its live connection before native creation",
         ));
       }
-      if let Some((_, key)) = planned {
-        // Before dispatch, a failed preflight drops its local lease. After
-        // dispatch, even a lost reply can leave a native session to recover.
-        state.commit_session_owner(key, &info, planned_lease)?;
+      if let Some((id, key)) = planned {
+        // Reserve ownership before the runtime can send a native create.
+        state
+          .commit_session_owner(key.clone(), &info, planned_lease)?
+          .then_some((id, key))
+      } else {
+        None
       }
-    }
-    let native = handle.create_native(&request).await?;
+    };
+    let native = match handle.create_native(&request).await {
+      Ok(native) => native,
+      Err(NativeCreationError::NotDispatched(error)) => {
+        if let Some((id, key)) = installed_owner {
+          let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+          // Verified history can publish a binding during provider preflight.
+          let adopted = state
+            .bindings
+            .values()
+            .chain(state.suspended_bindings.values())
+            .any(|binding| {
+              binding.target.runtime_id == info.runtime_id
+                && binding.target.instance_id == info.instance_id
+                && binding.target.session_id.as_deref() == Some(id)
+            });
+          if !adopted {
+            state.remove_matching_session_owner(&key, &info.runtime_id, &info.instance_id);
+          }
+        }
+        return Err(error);
+      }
+      Err(NativeCreationError::MayHaveDispatched(error)) => return Err(error),
+    };
     drop(profile_guard);
     drop(session_guard);
     if !valid_native_id(&native.native_id) {
