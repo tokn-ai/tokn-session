@@ -54,6 +54,18 @@ async fn coordinator_conversation_validation_checks_member_profile_and_exact_his
 
   assert_eq!(
     reviewer
+      .authorize_coordinator_observation(coordinator, None, Some(&state))
+      .await,
+    Ok(coordinator)
+  );
+  assert_eq!(
+    reviewer
+      .authorize_coordinator_observation(Uuid::new_v4(), None, Some(&state))
+      .await,
+    Err(WorkspaceError::CoordinatorChanged)
+  );
+  assert_eq!(
+    reviewer
       .validate_coordinator_conversation(coordinator, key, Some(&state))
       .await,
     Ok(coordinator)
@@ -77,6 +89,12 @@ async fn coordinator_conversation_validation_checks_member_profile_and_exact_his
   );
   assert_eq!(
     alias
+      .authorize_coordinator_observation(coordinator, None, Some(&state))
+      .await,
+    Err(WorkspaceError::InvalidProfile)
+  );
+  assert_eq!(
+    alias
       .validate_coordinator_conversation(coordinator, key, Some(&state))
       .await,
     Err(WorkspaceError::InvalidProfile)
@@ -91,6 +109,12 @@ async fn coordinator_conversation_validation_checks_member_profile_and_exact_his
       },
     )
     .unwrap();
+  assert_eq!(
+    reviewer
+      .authorize_coordinator_observation(coordinator, None, Some(&state))
+      .await,
+    Err(WorkspaceError::AccessRevoked)
+  );
   assert_eq!(
     reviewer
       .validate_coordinator_conversation(coordinator, key, Some(&state))

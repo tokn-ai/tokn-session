@@ -53,7 +53,7 @@ import type {
   DashboardDispatchPreview, DashboardDispatchPreviewRequest, DashboardDispatchRequest, DashboardDispatchStatus,
   DashboardCoordinatorTaskIntent, DashboardCoordinatorTaskReceipt, DashboardCoordinatorTaskStatusRequest, DashboardPrivateCoordinator,
   DashboardCoordinatorStartIntent, DashboardCoordinatorStartPreview, DashboardCoordinatorStartSelection, DashboardCoordinatorStartStatus,
-  DashboardCoordinatorConversation, DashboardCoordinatorConversationRequest,
+  DashboardCoordinatorConversationRequest, DashboardCoordinatorConversationUpdate, DashboardCoordinatorConversationWatchRequest,
 } from "./types";
 
 export function openDashboardWorkspace(request: OpenDashboardWorkspaceRequest): Promise<OpenedDashboardWorkspace> {
@@ -80,8 +80,18 @@ export function readDashboardPrivateCoordinator(connection_id: string): Promise<
   return invokeHost("swarm_private_coordinator", { request: { connection_id } });
 }
 
-export function readDashboardCoordinatorConversation(request: DashboardCoordinatorConversationRequest): Promise<DashboardCoordinatorConversation | null> {
-  return invokeHost("swarm_coordinator_conversation", { request });
+export async function observeDashboardCoordinatorConversation(request: DashboardCoordinatorConversationWatchRequest,
+  on_update: (update: DashboardCoordinatorConversationUpdate) => void,
+): Promise<void> {
+  const { Channel } = await import("@tauri-apps/api/core");
+  const updates = new Channel<DashboardCoordinatorConversationUpdate>(on_update);
+  await invokeHost("swarm_observe_coordinator_conversation", { request, updates });
+}
+
+export function cancelDashboardCoordinatorConversationObservation(
+  request: Pick<DashboardCoordinatorConversationWatchRequest, "connection_id" | "watch_id">,
+): Promise<void> {
+  return invokeHost("swarm_cancel_coordinator_conversation_observation", { request });
 }
 
 export function readDashboardCoordinatorInteractions(request: DashboardCoordinatorConversationRequest): Promise<SessionInteractionsResponse> {

@@ -1,15 +1,20 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  getDashboardCoordinatorTaskStatus, readDashboardCoordinatorConversation, readDashboardCoordinatorInteractions,
+  cancelDashboardCoordinatorConversationObservation, getDashboardCoordinatorTaskStatus, observeDashboardCoordinatorConversation,
+  readDashboardCoordinatorInteractions,
   readDashboardPrivateCoordinator, respondDashboardCoordinatorInteraction, sendDashboardCoordinatorTask,
 } from "../lib/tauri";
-import type { DashboardCoordinatorConversation, DashboardCoordinatorTaskIntent, DashboardCoordinatorTaskReceipt } from "../lib/types";
+import type {
+  DashboardCoordinatorConversation, DashboardCoordinatorConversationUpdate, DashboardCoordinatorConversationWatchRequest,
+  DashboardCoordinatorTaskIntent, DashboardCoordinatorTaskReceipt, SessionInteractionsResponse,
+} from "../lib/types";
 import { DashboardCoordinatorProvider, DashboardTaskCoordinator } from "./DashboardTaskCoordinator";
 
 vi.mock("../lib/tauri", () => ({
+  cancelDashboardCoordinatorConversationObservation: vi.fn(),
   getDashboardCoordinatorTaskStatus: vi.fn(),
-  readDashboardCoordinatorConversation: vi.fn(),
+  observeDashboardCoordinatorConversation: vi.fn(),
   readDashboardCoordinatorInteractions: vi.fn(),
   readDashboardPrivateCoordinator: vi.fn(),
   respondDashboardCoordinatorInteraction: vi.fn(),
@@ -28,6 +33,10 @@ vi.mock("../lib/transport", () => ({
 const read = vi.mocked(readDashboardPrivateCoordinator);
 const send = vi.mocked(sendDashboardCoordinatorTask);
 const status = vi.mocked(getDashboardCoordinatorTaskStatus);
+const observe = vi.mocked(observeDashboardCoordinatorConversation);
+const cancel = vi.mocked(cancelDashboardCoordinatorConversationObservation);
+const pending = vi.mocked(readDashboardCoordinatorInteractions);
+const respond = vi.mocked(respondDashboardCoordinatorInteraction);
 const ready = { coordinator_id: "owner-coordinator", provider: "grok", status: "ready", tools_enabled: true } as const;
 const conversation: DashboardCoordinatorConversation = {
   coordinator_id: ready.coordinator_id,
@@ -42,6 +51,35 @@ const conversation: DashboardCoordinatorConversation = {
     total_events: 1,
   },
 };
+const permission: SessionInteractionsResponse = {
+  session_key: ready.coordinator_id, runtime_id: "private-runtime", instance_id: "instance", interactions: [{
+    interaction_id: "read-repo", kind: "permission", title: "Read repository", details: null,
+    response_pending: false, questions: [], permission_decisions: ["allow_once", "deny"],
+  }],
+};
+
+interface Watch {
+  request: DashboardCoordinatorConversationWatchRequest;
+  publish: (update: DashboardCoordinatorConversationUpdate) => void;
+  close: () => void;
+  reject: (error: string) => void;
+}
+
+const watches: Watch[] = [];
+
+async function openConversation(): Promise<Watch> {
+  const index = watches.length;
+  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  return waitFor(() => {
+    const watch = watches[index];
+    expect(watch).toBeDefined();
+    return watch;
+  });
+}
+
+function publishSnapshot(watch: Watch, value: DashboardCoordinatorConversation | null = conversation, refresh_interactions = true) {
+  act(() => watch.publish({ type: "snapshot", conversation: value, refresh_interactions }));
+}
 
 function receipt(intent: DashboardCoordinatorTaskIntent): DashboardCoordinatorTaskReceipt {
   return { coordinator_id: intent.coordinator_id, request_id: intent.request_id, status: "accepted" };
@@ -55,10 +93,17 @@ function Workspace({ connection_id = "original", member_id = "owner", task = "up
 
 beforeEach(() => {
   vi.resetAllMocks();
+  watches.length = 0;
   read.mockResolvedValue(ready);
-  vi.mocked(readDashboardCoordinatorInteractions).mockImplementation(async ({ coordinator_id }) => ({
+  pending.mockImplementation(async ({ coordinator_id }) => ({
     session_key: coordinator_id, runtime_id: null, instance_id: null, interactions: [],
   }));
+  observe.mockImplementation((request, publish) => new Promise<void>((close, reject) => {
+    watches.push({ request, publish, close, reject });
+  }));
+  cancel.mockImplementation(async ({ connection_id, watch_id }) => {
+    watches.find(({ request }) => request.connection_id === connection_id && request.watch_id === watch_id)?.close();
+  });
 });
 afterEach(cleanup);
 
@@ -88,24 +133,19 @@ it("shows the private recipient and sends the exact displayed task once", async 
 
 it("opens the exact conversation without session-list navigation and answers its own pending permission", async () => {
   const scope = { connection_id: "original", coordinator_id: ready.coordinator_id };
-  const pending = vi.mocked(readDashboardCoordinatorInteractions);
-  pending.mockResolvedValue({
-    session_key: ready.coordinator_id, runtime_id: "private-runtime", instance_id: "instance", interactions: [{
-      interaction_id: "read-repo", kind: "permission", title: "Read repository", details: null,
-      response_pending: false, questions: [], permission_decisions: ["allow_once", "deny"],
-    }],
-  });
-  vi.mocked(readDashboardCoordinatorConversation).mockResolvedValue(conversation);
-  const respond = vi.mocked(respondDashboardCoordinatorInteraction);
+  pending.mockResolvedValue(permission);
   respond.mockImplementation(async (_, request) => {
     pending.mockResolvedValue({ session_key: ready.coordinator_id, runtime_id: "private-runtime", instance_id: "instance", interactions: [] });
     return { request_id: request.request_id, status: "accepted", message: "Accepted" };
   });
 
   render(<Workspace />);
-  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  const watch = await openConversation();
+  publishSnapshot(watch, null, false);
+  expect(pending).not.toHaveBeenCalled();
+  publishSnapshot(watch);
   await screen.findByText("Private export request");
-  expect(readDashboardCoordinatorConversation).toHaveBeenCalledExactlyOnceWith(scope);
+  expect(observe).toHaveBeenCalledExactlyOnceWith({ ...scope, watch_id: watch.request.watch_id }, expect.any(Function));
   expect(pending).toHaveBeenCalledWith(scope);
   const allow = await screen.findByRole("button", { name: "Allow once" });
   await waitFor(() => expect(allow).toBeEnabled());
@@ -117,96 +157,154 @@ it("opens the exact conversation without session-list navigation and answers its
   await waitFor(() => expect(screen.queryByText("Read repository")).not.toBeInTheDocument());
   fireEvent.click(screen.getByRole("button", { name: "Close conversation" }));
   expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ connection_id: scope.connection_id, watch_id: watch.request.watch_id });
 });
 
-it("drops a delayed private read on profile switch and reopens only through the original profile", async () => {
-  let finish!: (value: DashboardCoordinatorConversation) => void;
-  const transcript = vi.mocked(readDashboardCoordinatorConversation);
-  transcript.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+it("cancels the original observer before its first snapshot and ignores late private messages", async () => {
   const panel = render(<Workspace />);
-  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  const original = await openConversation();
   await screen.findByText("Opening your private conversation…");
 
   read.mockResolvedValue({ ...ready, coordinator_id: "other-coordinator" });
-  transcript.mockResolvedValue({ ...conversation, coordinator_id: "other-coordinator", timeline: { ...conversation.timeline, events: [] } });
   panel.rerender(<Workspace connection_id="other-connection" member_id="reviewer" />);
-  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ connection_id: "original", watch_id: original.request.watch_id });
+  const other = await openConversation();
+  publishSnapshot(other, { ...conversation, coordinator_id: "other-coordinator", timeline: { ...conversation.timeline, events: [] } });
   await screen.findByText("No conversation activity yet.");
-  await act(async () => { finish(conversation); });
+  publishSnapshot(original);
   expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
   expect(readDashboardCoordinatorInteractions).not.toHaveBeenCalledWith({
     connection_id: "original", coordinator_id: ready.coordinator_id,
   });
 
   read.mockResolvedValue(ready);
-  transcript.mockResolvedValue(conversation);
   panel.rerender(<Workspace connection_id="reconnected" />);
-  fireEvent.click(await screen.findByRole("button", { name: "Open private conversation" }));
+  const reconnected = await openConversation();
+  publishSnapshot(reconnected);
   await screen.findByText("Private export request");
-  expect(transcript).toHaveBeenLastCalledWith({ connection_id: "reconnected", coordinator_id: ready.coordinator_id });
+  expect(reconnected.request).toMatchObject({ connection_id: "reconnected", coordinator_id: ready.coordinator_id });
+  expect(reconnected.request.watch_id).not.toBe(original.request.watch_id);
 });
 
-it("clears the conversation while the local daemon reconnects and restores the same admission", async () => {
-  const transcript = vi.mocked(readDashboardCoordinatorConversation);
-  transcript.mockResolvedValueOnce(conversation).mockRejectedValueOnce("coordinator_unavailable").mockResolvedValue(conversation);
+it("keeps the last timeline while stale and requires fresh interaction data before showing controls", async () => {
+  pending.mockResolvedValue(permission);
   render(<Workspace />);
-  vi.useFakeTimers();
-  try {
-    await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: "Open private conversation" }));
-    await act(async () => {});
-    expect(screen.getByText("Private export request")).toBeInTheDocument();
-    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
-    expect(screen.getByRole("alert")).toHaveTextContent("Waiting for the local coordinator history");
-    expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
-    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
-    expect(screen.getByText("Private export request")).toBeInTheDocument();
-  } finally {
-    vi.useRealTimers();
-  }
+  const watch = await openConversation();
+  publishSnapshot(watch);
+  expect(await screen.findByRole("button", { name: "Allow once" })).toBeEnabled();
+  expect(pending).toHaveBeenCalledTimes(1);
+  let finish!: (value: SessionInteractionsResponse) => void;
+  pending.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  publishSnapshot(watch);
+  expect(pending).toHaveBeenCalledTimes(2);
+  act(() => watch.publish({ type: "stale" }));
+  expect(screen.getByText("Private export request")).toBeInTheDocument();
+  expect(screen.getByText("Waiting for the local coordinator to reconnect…")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Allow once" })).not.toBeInTheDocument();
+
+  publishSnapshot(watch, null, false);
+  expect(screen.getByText("Private export request")).toBeInTheDocument();
+  publishSnapshot(watch, conversation, false);
+  await act(async () => finish(permission));
+  expect(screen.queryByRole("button", { name: "Allow once" })).not.toBeInTheDocument();
+  expect(pending).toHaveBeenCalledTimes(2);
+  publishSnapshot(watch);
+  expect(await screen.findByRole("button", { name: "Allow once" })).toBeEnabled();
+  expect(pending).toHaveBeenCalledTimes(3);
+  expect(respond).not.toHaveBeenCalled();
 });
 
-it("stops refreshing the conversation when the local daemon build is incompatible", async () => {
-  const transcript = vi.mocked(readDashboardCoordinatorConversation);
-  transcript.mockResolvedValueOnce(conversation).mockRejectedValueOnce("coordinator_incompatible");
+it("waits for a previous observer to cancel when the new registration arrives early", async () => {
+  observe.mockRejectedValueOnce("busy");
   render(<Workspace />);
+  const watch = await openConversation();
+  expect(observe).toHaveBeenCalledTimes(2);
+  expect(observe.mock.calls[0][0]).toEqual(watch.request);
+  publishSnapshot(watch, conversation, false);
+  expect(await screen.findByText("Private export request")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("coalesces interaction refresh pulses while a scoped read is running", async () => {
+  let finish!: (result: SessionInteractionsResponse) => void;
+  pending.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; })).mockResolvedValue(permission);
+  render(<Workspace />);
+  const watch = await openConversation();
+  publishSnapshot(watch);
+  publishSnapshot(watch);
+  publishSnapshot(watch);
+  expect(pending).toHaveBeenCalledTimes(1);
+  await act(async () => finish(permission));
+  expect(await screen.findByRole("button", { name: "Allow once" })).toBeEnabled();
+  expect(pending).toHaveBeenCalledTimes(2);
+});
+
+it("never replays an uncertain answer when the same native request returns after a stale update", async () => {
+  pending.mockResolvedValue(permission);
+  let lose_response!: (reason: Error) => void;
+  respond.mockImplementationOnce(() => new Promise((_, reject) => { lose_response = reject; }));
+  render(<Workspace />);
+  const watch = await openConversation();
+  publishSnapshot(watch);
+  fireEvent.click(await screen.findByRole("button", { name: "Allow once" }));
+  expect(respond).toHaveBeenCalledTimes(1);
+  act(() => watch.publish({ type: "stale" }));
+  await act(async () => lose_response(new Error("Response lost")));
+  publishSnapshot(watch);
+  await screen.findByText(/Response delivery is not confirmed/);
+  expect(screen.getByRole("button", { name: "Allow once" })).toBeDisabled();
+
+  const reads = pending.mock.calls.length;
   vi.useFakeTimers();
   try {
-    await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: "Open private conversation" }));
-    await act(async () => {});
-    expect(screen.getByText("Private export request")).toBeInTheDocument();
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
-    expect(screen.getByRole("alert")).toHaveTextContent("Install matching builds of Tokn Viewer and the local Tokn daemon");
-    expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
-
+    fireEvent(window, new Event("focus"));
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(transcript).toHaveBeenCalledTimes(2);
+    expect(pending).toHaveBeenCalledTimes(reads);
+    expect(respond).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
   }
 });
 
-it("stops both private conversation reads when checking interactions reports an incompatible build", async () => {
-  const transcript = vi.mocked(readDashboardCoordinatorConversation);
-  const interactions = vi.mocked(readDashboardCoordinatorInteractions);
-  transcript.mockResolvedValue(conversation);
-  interactions.mockRejectedValue("coordinator_incompatible");
+it("rejects an observer snapshot for a replacement admission", async () => {
   render(<Workspace />);
-  vi.useFakeTimers();
-  try {
-    await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: "Open private conversation" }));
-    await act(async () => {});
-    expect(screen.getByRole("alert")).toHaveTextContent("Install matching builds of Tokn Viewer and the local Tokn daemon");
+  const watch = await openConversation();
+  publishSnapshot(watch, conversation, false);
+  publishSnapshot(watch, { ...conversation, request_id: "different-admission" });
+  expect(screen.getByRole("alert")).toHaveTextContent("Your private coordinator changed");
+  expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
+  expect(pending).not.toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
 
-    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(transcript).toHaveBeenCalledTimes(1);
-    expect(interactions).toHaveBeenCalledTimes(1);
-  } finally {
-    vi.useRealTimers();
-  }
+it.each([
+  ["coordinator_incompatible", "Install matching builds of Tokn Viewer and the local Tokn daemon"],
+  ["access_revoked", "This profile no longer has access"],
+  ["closed", "Reconnect to open your private conversation"],
+  ["invalid_profile", "This Dashboard profile changed"],
+])("clears private content on the terminal observer failure %s", async (code, message) => {
+  render(<Workspace />);
+  const watch = await openConversation();
+  publishSnapshot(watch, conversation, false);
+  expect(screen.getByText("Private export request")).toBeInTheDocument();
+  await act(async () => watch.reject(code));
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByText("Private export request")).not.toBeInTheDocument();
+  publishSnapshot(watch);
+  expect(pending).not.toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(observe).toHaveBeenCalledTimes(1);
+});
+
+it("cancels the observer when checking interactions reports an incompatible build", async () => {
+  pending.mockRejectedValue("coordinator_incompatible");
+  render(<Workspace />);
+  const watch = await openConversation();
+  publishSnapshot(watch);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Install matching builds of Tokn Viewer and the local Tokn daemon");
+  publishSnapshot(watch);
+  expect(pending).toHaveBeenCalledTimes(1);
+  expect(cancel).toHaveBeenCalledTimes(1);
 });
 
 it("keeps the original task request when delivery encounters an incompatible build", async () => {

@@ -91,12 +91,12 @@ impl ConversationReceipt {
 
   fn verified_history(mut self) -> Result<(Receipt, Option<SessionSummary>)> {
     if let Some(summary) = &mut self.session {
-      ensure!(
-        self.receipt.session_key.as_deref() == Some(summary.session_key.as_str())
-          && self.receipt.session_id.as_deref() == Some(summary.session_id.as_str())
-          && self.receipt.provider == summary.provider.as_str(),
-        "The daemon returned history for a different managed session"
-      );
+      if self.receipt.session_key.as_deref() != Some(summary.session_key.as_str())
+        || self.receipt.session_id.as_deref() != Some(summary.session_id.as_str())
+        || self.receipt.provider != summary.provider.as_str()
+      {
+        return Err(ReceiptMismatch("The daemon returned history for a different managed session".into()).into());
+      }
       summary.is_running = matches!(self.receipt.status, SessionStatus::Running | SessionStatus::Stopping);
     }
     Ok((self.receipt, self.session))
@@ -149,6 +149,10 @@ pub(crate) struct LivePart {
 }
 
 impl Managed {
+  pub(crate) fn from_client(client: Client) -> Self {
+    Self(client)
+  }
+
   pub(crate) async fn existing() -> Result<Option<Self>> {
     Ok(Client::connect().await?.map(Self))
   }
@@ -430,7 +434,8 @@ mod tests {
     ] {
       let mut different = response.clone();
       different["session"][field] = other_value.into();
-      assert!(decode(different).verified_history().is_err());
+      let error = decode(different).verified_history().unwrap_err();
+      assert!(error.is::<ReceiptMismatch>());
     }
   }
 }

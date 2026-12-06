@@ -27,7 +27,7 @@ export function SessionInteractions({ session, refresh_key = 0, on_accepted, sco
       if (key.startsWith(prefix) && !pending.has(key)) drafts.current.delete(key);
     }
   }, [requests.owner, requests.snapshot]);
-  if (!enabled || !requests.snapshot?.interactions.length && !requests.error && !requests.live_error) return null;
+  if (!enabled || scoped?.paused || !requests.snapshot?.interactions.length && !requests.error && !requests.live_error) return null;
   return <section className="session-interactions" aria-label="Pending requests">
     <div className="session-interactions__heading">
       <strong>Agent requests</strong>

@@ -1,8 +1,12 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
-use tauri::{Runtime, State, WebviewWindow};
+use tauri::{Runtime, State, WebviewWindow, ipc::Channel};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tokn_coordinator::workspace::{WorkspaceConnection, WorkspaceCoordinatorConversation, WorkspaceError};
 use tokn_session_sdk::{
-  Client, Error as SdkError, InputDeliveryStatus, InteractionResponse, PermissionDecision,
+  Client, Error as SdkError, Event, InputDeliveryStatus, InteractionResponse, PermissionDecision, SessionObservation,
+  SessionObserver,
   viewer::{
     EventPage, EventPageRequest, HistoryWindowMode, PageDirection, RespondSessionInteractionRequest,
     SessionInteractions, SessionInteractionsRequest, ViewerProvider,
@@ -13,12 +17,38 @@ use uuid::Uuid;
 use super::super::{CommandResult, DashboardConnections};
 
 const RECENT_EVENTS: usize = 100;
+const AUTHORIZATION_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConversationRequest {
   connection_id: Uuid,
   coordinator_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObserveConversationRequest {
+  connection_id: Uuid,
+  coordinator_id: Uuid,
+  watch_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CancelConversationObservationRequest {
+  connection_id: Uuid,
+  watch_id: Uuid,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum CoordinatorConversationUpdate {
+  Snapshot {
+    conversation: Option<CoordinatorConversation>,
+    refresh_interactions: bool,
+  },
+  Stale,
 }
 
 #[derive(Deserialize)]
@@ -33,7 +63,7 @@ pub(crate) struct RespondInteractionRequest {
   response: InteractionResponse,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 pub(crate) struct CoordinatorConversation {
   coordinator_id: Uuid,
   request_id: Uuid,
@@ -41,7 +71,7 @@ pub(crate) struct CoordinatorConversation {
   timeline: CoordinatorTimeline,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 struct CoordinatorSession {
   session_id: String,
   provider: ViewerProvider,
@@ -49,7 +79,7 @@ struct CoordinatorSession {
   is_running: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 struct CoordinatorTimeline {
   events: Vec<CoordinatorEvent>,
   total_events: usize,
@@ -57,7 +87,7 @@ struct CoordinatorTimeline {
 }
 
 // Only the text and display metadata used by the private timeline cross IPC.
-#[derive(Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 struct CoordinatorEvent {
   event_key: String,
   #[serde(rename = "type")]
@@ -103,53 +133,284 @@ pub(crate) struct CoordinatorInteractionReceipt {
   message: String,
 }
 
+/// Keep observation tied to the originating command and its local webview channel.
 #[tauri::command]
-pub(crate) async fn swarm_coordinator_conversation<R: Runtime>(
+pub(crate) async fn swarm_observe_coordinator_conversation<R: Runtime>(
   window: WebviewWindow<R>,
   state: State<'_, DashboardConnections>,
-  request: ConversationRequest,
-) -> CommandResult<Option<CoordinatorConversation>> {
+  request: ObserveConversationRequest,
+  updates: Channel<CoordinatorConversationUpdate>,
+) -> CommandResult<()> {
   let label = window.label();
   let connection = state.get(label, request.connection_id)?;
-  state
-    .request_exclusive(
-      label,
-      request.connection_id,
-      &connection,
-      &connection.coordinator_conversation,
-      async {
-        let workspace = &connection.connection;
-        let Some(conversation) = workspace.coordinator_conversation(request.coordinator_id, None).await? else {
-          return Ok(None);
-        };
-        let daemon = coordinator_daemon().await?;
-        let page = daemon
-          .viewer()
-          .load_event_page(EventPageRequest {
-            session_key: conversation.session.session_key.clone(),
-            window_mode: Some(HistoryWindowMode::Retained),
-            cursor: None,
-            offset: None,
-            direction: PageDirection::Backward,
-            limit: None,
-          })
-          .await
-          .map_err(|_| WorkspaceError::CoordinatorUnavailable)?;
-        verify_conversation(workspace, &conversation).await?;
-        Ok(Some(CoordinatorConversation {
-          coordinator_id: conversation.coordinator_id,
-          request_id: conversation.request_id,
-          session: CoordinatorSession {
-            session_id: conversation.session.session_id,
-            provider: conversation.session.provider,
-            title: conversation.session.title,
-            is_running: conversation.session.is_running,
-          },
-          timeline: page.into(),
-        }))
-      },
+  let observation = match connection.coordinator_observations.begin(request.watch_id) {
+    Ok(observation) => observation,
+    Err("cancelled") => return Ok(()),
+    Err(error) => return Err(error),
+  };
+  let result = observation
+    .read(
+      &connection.cancel,
+      observe_conversation(&connection.connection, request.coordinator_id, |update| {
+        // Check both lifetimes again after the asynchronous authorization.
+        state.get(label, request.connection_id).is_ok()
+          && !observation.cancel.is_cancelled()
+          && updates.send(update).is_ok()
+      }),
     )
+    .await;
+  state.get(label, request.connection_id)?;
+  if matches!(result, Err("access_revoked")) {
+    state.close(label, Some(request.connection_id));
+  }
+  match result {
+    Err("cancelled") => Ok(()),
+    result => result,
+  }
+}
+
+#[tauri::command]
+pub(crate) async fn swarm_cancel_coordinator_conversation_observation<R: Runtime>(
+  window: WebviewWindow<R>,
+  state: State<'_, DashboardConnections>,
+  request: CancelConversationObservationRequest,
+) -> CommandResult<()> {
+  state
+    .get(window.label(), request.connection_id)?
+    .coordinator_observations
+    .cancel(request.watch_id)
+}
+
+async fn observe_conversation(
+  workspace: &WorkspaceConnection,
+  coordinator_id: Uuid,
+  mut publish: impl FnMut(CoordinatorConversationUpdate) -> bool,
+) -> Result<(), WorkspaceError> {
+  let mut stale = false;
+  let request_id = loop {
+    match workspace
+      .authorize_coordinator_observation(coordinator_id, None, None)
+      .await
+    {
+      Ok(request_id) => break request_id,
+      Err(WorkspaceError::Unavailable | WorkspaceError::CursorReset) => {
+        if !mark_stale(&mut stale, &mut publish) {
+          return Ok(());
+        }
+        tokio::time::sleep(AUTHORIZATION_INTERVAL).await;
+      }
+      Err(error) => return Err(error),
+    }
+  };
+  let scope = ConversationScope {
+    workspace,
+    coordinator_id,
+    request_id,
+  };
+  let mut observer = SessionObserver::for_creation(request_id);
+  let mut authorization = interval_at(Instant::now() + AUTHORIZATION_INTERVAL, AUTHORIZATION_INTERVAL);
+  authorization.set_missed_tick_behavior(MissedTickBehavior::Delay);
+  let mut current = None;
+  let mut has_snapshot = false;
+  loop {
+    let read = scope
+      .next(&mut observer, &mut authorization, !stale && current.is_some())
+      .await;
+    let (conversation, refresh_interactions) = match read {
+      Ok(ConversationRead::Snapshot(conversation, refresh)) => (conversation, refresh),
+      Ok(ConversationRead::InteractionsChanged) => (current.clone(), true),
+      Ok(ConversationRead::Stale) => {
+        if !mark_stale(&mut stale, &mut publish) {
+          return Ok(());
+        }
+        continue;
+      }
+      Err(WorkspaceError::CoordinatorUnavailable) => {
+        if !mark_stale(&mut stale, &mut publish) {
+          return Ok(());
+        }
+        observer.refresh_failed();
+        continue;
+      }
+      Err(WorkspaceError::Unavailable | WorkspaceError::CursorReset) => {
+        // A project outage allows only this data-free notice. Pause native
+        // observation until the same profile and conversation are authorized.
+        if !mark_stale(&mut stale, &mut publish) {
+          return Ok(());
+        }
+        observer.refresh_failed();
+        loop {
+          tokio::time::sleep(AUTHORIZATION_INTERVAL).await;
+          match scope.authorize(observer.session_key()).await {
+            Ok(()) => break,
+            Err(WorkspaceError::Unavailable | WorkspaceError::CursorReset) => {}
+            Err(error) => return Err(error),
+          }
+        }
+        continue;
+      }
+      Err(error) => return Err(error),
+    };
+    let refresh_interactions = conversation.is_some() && (refresh_interactions || stale || !has_snapshot);
+    if !has_snapshot || stale || current != conversation || refresh_interactions {
+      if !publish(CoordinatorConversationUpdate::Snapshot {
+        conversation: conversation.clone(),
+        refresh_interactions,
+      }) {
+        return Ok(());
+      }
+      current = conversation;
+      has_snapshot = true;
+      stale = false;
+    }
+  }
+}
+
+fn mark_stale(stale: &mut bool, publish: &mut impl FnMut(CoordinatorConversationUpdate) -> bool) -> bool {
+  let already_stale = std::mem::replace(stale, true);
+  already_stale || publish(CoordinatorConversationUpdate::Stale)
+}
+
+enum ConversationRead {
+  Snapshot(Option<CoordinatorConversation>, bool),
+  InteractionsChanged,
+  Stale,
+}
+
+enum ConversationNotice {
+  Snapshot(Client, bool),
+  InteractionsChanged(Client),
+  Stale,
+}
+
+async fn next_conversation_notice(observer: &mut SessionObserver) -> Result<ConversationNotice, SdkError> {
+  loop {
+    let notice = match observer.next().await? {
+      SessionObservation::Ready(client) | SessionObservation::Refresh(client) => {
+        ConversationNotice::Snapshot(client, true)
+      }
+      SessionObservation::Changed { client, event } => match event {
+        Event::InteractionsChanged { .. } => ConversationNotice::InteractionsChanged(client),
+        Event::ManagedSessionChanged(_) => ConversationNotice::Snapshot(client, true),
+        Event::SessionNotification(_) | Event::HistoryChanged { .. } => ConversationNotice::Snapshot(client, false),
+        _ => {
+          tokio::task::consume_budget().await;
+          continue;
+        }
+      },
+      SessionObservation::Stale => ConversationNotice::Stale,
+    };
+    return Ok(notice);
+  }
+}
+
+struct ConversationScope<'a> {
+  workspace: &'a WorkspaceConnection,
+  coordinator_id: Uuid,
+  request_id: Uuid,
+}
+
+impl ConversationScope<'_> {
+  async fn authorize(&self, session_key: Option<&str>) -> Result<(), WorkspaceError> {
+    if self
+      .workspace
+      .authorize_coordinator_observation(self.coordinator_id, session_key, None)
+      .await?
+      != self.request_id
+    {
+      return Err(WorkspaceError::CoordinatorChanged);
+    }
+    Ok(())
+  }
+
+  async fn next(
+    &self,
+    observer: &mut SessionObserver,
+    authorization: &mut tokio::time::Interval,
+    can_reuse_conversation: bool,
+  ) -> Result<ConversationRead, WorkspaceError> {
+    let notice = {
+      let session_key = observer.session_key().map(str::to_owned);
+      let next = next_conversation_notice(observer);
+      tokio::pin!(next);
+      loop {
+        tokio::select! {
+          biased;
+          _ = authorization.tick() => {
+            // A socket loss can hide controls even while the project is slow.
+            // A later private update still requires fresh authorization.
+            tokio::select! {
+              biased;
+              result = &mut next => break result.map_err(coordinator_read_error)?,
+              result = self.authorize(session_key.as_deref()) => result?,
+            }
+          }
+          result = &mut next => break result.map_err(coordinator_read_error)?,
+        }
+      }
+    };
+    let (client, refresh_interactions) = match notice {
+      ConversationNotice::Snapshot(client, refresh_interactions) => (client, refresh_interactions),
+      ConversationNotice::InteractionsChanged(_) if can_reuse_conversation => {
+        self.authorize(observer.session_key()).await?;
+        return Ok(ConversationRead::InteractionsChanged);
+      }
+      ConversationNotice::InteractionsChanged(client) => (client, true),
+      ConversationNotice::Stale => return Ok(ConversationRead::Stale),
+    };
+    let binding = self
+      .workspace
+      .coordinator_conversation_using(self.coordinator_id, None, &client)
+      .await?;
+    let conversation = match binding {
+      Some(binding) => {
+        if binding.request_id != self.request_id {
+          return Err(WorkspaceError::CoordinatorChanged);
+        }
+        observer
+          .pin_session(&binding.session.session_key)
+          .map_err(|_| WorkspaceError::CoordinatorChanged)?;
+        Some(read_conversation(&client, self.workspace, binding).await?)
+      }
+      None if observer.session_key().is_some() => {
+        self.authorize(observer.session_key()).await?;
+        return Ok(ConversationRead::Stale);
+      }
+      None => None,
+    };
+    Ok(ConversationRead::Snapshot(conversation, refresh_interactions))
+  }
+}
+
+async fn read_conversation(
+  daemon: &Client,
+  workspace: &WorkspaceConnection,
+  conversation: WorkspaceCoordinatorConversation,
+) -> Result<CoordinatorConversation, WorkspaceError> {
+  let page = daemon
+    .viewer()
+    .load_event_page(EventPageRequest {
+      session_key: conversation.session.session_key.clone(),
+      window_mode: Some(HistoryWindowMode::Retained),
+      cursor: None,
+      offset: None,
+      direction: PageDirection::Backward,
+      limit: None,
+    })
     .await
+    .map_err(coordinator_read_error)?;
+  verify_conversation(workspace, &conversation).await?;
+  Ok(CoordinatorConversation {
+    coordinator_id: conversation.coordinator_id,
+    request_id: conversation.request_id,
+    session: CoordinatorSession {
+      session_id: conversation.session.session_id,
+      provider: conversation.session.provider,
+      title: conversation.session.title,
+      is_running: conversation.session.is_running,
+    },
+    timeline: page.into(),
+  })
 }
 
 #[tauri::command]
@@ -238,11 +499,15 @@ pub(crate) async fn swarm_respond_coordinator_interaction<R: Runtime>(
 async fn coordinator_daemon() -> Result<Client, WorkspaceError> {
   Client::connect()
     .await
-    .map_err(|error| match error {
-      SdkError::IncompatibleDaemon { .. } => WorkspaceError::CoordinatorIncompatible,
-      _ => WorkspaceError::CoordinatorUnavailable,
-    })?
+    .map_err(coordinator_read_error)?
     .ok_or(WorkspaceError::CoordinatorUnavailable)
+}
+
+fn coordinator_read_error(error: SdkError) -> WorkspaceError {
+  match error {
+    SdkError::IncompatibleDaemon { .. } => WorkspaceError::CoordinatorIncompatible,
+    _ => WorkspaceError::CoordinatorUnavailable,
+  }
 }
 
 async fn verify_conversation(

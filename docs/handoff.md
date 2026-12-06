@@ -96,8 +96,12 @@ message if it still needs admission. The package can restore the coordinator's
 local tool broker. The task view can open the connected teammate's recent
 private conversation even when the session is outside the Viewer list. It
 resolves the exact managed admission and keeps the current runtime's questions
-and permissions inside the same window and profile. Reopen the conversation
-after reconnecting to refresh its history and pending requests.
+and permissions inside the same window and profile. The private conversation
+follows the local SDK observer. During daemon or project connection loss it
+retains the last timeline and hides interaction controls. Once the same
+profile and native session are verified again, the open conversation refreshes
+its history and pending requests without sending input. Losing project access
+closes the private view.
 `SWARM_FIXTURE_WORKSPACE_COORDINATOR_START=1` runs real Grok and OpenCode
 coordinator setup with two profiles and a dropped startup reply.
 `SWARM_FIXTURE_WORKSPACE_TASK_INTAKE=1` exercises the Viewer connection's native
@@ -353,8 +357,8 @@ with the Pi and OpenCode direct workers.
 admission, after admission, and after daemon submission. It checks
 passive status, one native worker on retry, and teammate privacy.
 The two-person acceptance run with real GitHub CI remains a subsequent milestone.
-Tokn Coordinator's local operator watches follow daemon events for an exact job or private
-coordinator and refresh on reconnect. Use `project job JOB --local --watch`
+Tokn Coordinator's local operator watches use the SDK session observer for an
+exact job or private coordinator and refresh on reconnect. Use `project job JOB --local --watch`
 on the launching runner or `project coordinator watch` on the coordinator
 client. The worker watch pauses while it cannot verify project access. The
 private coordinator watch also works while the project host is offline.
@@ -850,6 +854,10 @@ SDK protocol 37 identifies the native Coordinator contract for launches with
 Coordinator tools and exact receipt lookup for interaction replies and
 cancellation. Run Coordinator, Desktop, and the local daemon from the same
 build.
+The local SDK session observer subscribes before a caller reads its baseline.
+It reports stale state during disconnects, retains the pinned native key, and
+asks the caller to reread through the newly verified daemon connection after
+reconnect. It never starts a daemon or restores a runtime.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

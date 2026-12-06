@@ -46,7 +46,7 @@ struct Connected {
   feedback: tokio::sync::Mutex<()>,
   dispatch: tokio::sync::Mutex<()>,
   coordinator: tokio::sync::Mutex<()>,
-  coordinator_conversation: tokio::sync::Mutex<()>,
+  coordinator_observations: ReviewReads,
   coordinator_interactions: tokio::sync::Mutex<()>,
 }
 
@@ -262,7 +262,7 @@ impl DashboardConnections {
       feedback: tokio::sync::Mutex::new(()),
       dispatch: tokio::sync::Mutex::new(()),
       coordinator: tokio::sync::Mutex::new(()),
-      coordinator_conversation: tokio::sync::Mutex::new(()),
+      coordinator_observations: ReviewReads::default(),
       coordinator_interactions: tokio::sync::Mutex::new(()),
     }));
     Ok(())
@@ -800,7 +800,8 @@ mod tests {
         coordinator::swarm_coordinator_start_status,
         coordinator::swarm_send_coordinator_task,
         coordinator::swarm_coordinator_task_status,
-        coordinator::conversation::swarm_coordinator_conversation,
+        coordinator::conversation::swarm_observe_coordinator_conversation,
+        coordinator::conversation::swarm_cancel_coordinator_conversation_observation,
         coordinator::conversation::swarm_coordinator_interactions,
         coordinator::conversation::swarm_respond_coordinator_interaction,
         swarm_inspect_worktree,
@@ -825,7 +826,7 @@ mod tests {
     let peer = tauri::WebviewWindowBuilder::new(&app, "peer", Default::default())
       .build()
       .unwrap();
-    let invoke = |window, command: &str, request: Value| {
+    let invoke_body = |window, command: &str, body: Value| {
       tauri::test::get_ipc_response(
         window,
         tauri::webview::InvokeRequest {
@@ -839,15 +840,24 @@ mod tests {
           }
           .parse()
           .unwrap(),
-          body: tauri::ipc::InvokeBody::Json(json!({ "request": request })),
+          body: tauri::ipc::InvokeBody::Json(body),
           headers: Default::default(),
           invoke_key: tauri::test::INVOKE_KEY.to_owned(),
         },
       )
       .map(|body| body.deserialize::<Value>().unwrap())
     };
+    let invoke = |window, command: &str, request: Value| invoke_body(window, command, json!({ "request": request }));
+    let observe = |window, request: Value| {
+      invoke_body(
+        window,
+        "swarm_observe_coordinator_conversation",
+        json!({ "request": request, "updates": "__CHANNEL__:2" }),
+      )
+    };
     let unknown = Uuid::new_v4();
     let job = Uuid::new_v4();
+    let watch = Uuid::new_v4();
     assert_eq!(
       invoke(
         &window,
@@ -967,23 +977,45 @@ mod tests {
     );
     assert!(rejected.is_err());
     assert_ne!(rejected, Err(json!("closed")));
-    for command in ["swarm_coordinator_conversation", "swarm_coordinator_interactions"] {
-      assert_eq!(
-        invoke(
-          &window,
-          command,
-          json!({ "connection_id": unknown, "coordinator_id": job })
-        ),
-        Err(json!("closed"))
-      );
-      let forged = invoke(
+    assert_eq!(
+      invoke(
         &window,
-        command,
-        json!({ "connection_id": unknown, "coordinator_id": job, "session_key": "arbitrary session" }),
-      );
-      assert!(forged.is_err());
-      assert_ne!(forged, Err(json!("closed")));
-    }
+        "swarm_coordinator_interactions",
+        json!({ "connection_id": unknown, "coordinator_id": job })
+      ),
+      Err(json!("closed"))
+    );
+    let forged = invoke(
+      &window,
+      "swarm_coordinator_interactions",
+      json!({ "connection_id": unknown, "coordinator_id": job, "session_key": "arbitrary session" }),
+    );
+    assert!(forged.is_err());
+    assert_ne!(forged, Err(json!("closed")));
+    assert_eq!(
+      observe(
+        &window,
+        json!({ "connection_id": unknown, "coordinator_id": job, "watch_id": watch })
+      ),
+      Err(json!("closed"))
+    );
+    assert_eq!(
+      invoke(
+        &window,
+        "swarm_cancel_coordinator_conversation_observation",
+        json!({ "connection_id": unknown, "watch_id": watch })
+      ),
+      Err(json!("closed"))
+    );
+    let forged = observe(
+      &window,
+      json!({
+        "connection_id": unknown, "coordinator_id": job, "watch_id": watch,
+        "session_key": "arbitrary session"
+      }),
+    );
+    assert!(forged.is_err());
+    assert_ne!(forged, Err(json!("closed")));
     let response = json!({
       "connection_id": unknown, "coordinator_id": job, "request_id": Uuid::new_v4(),
       "runtime_id": "runtime", "instance_id": "instance", "interaction_id": "dialog",
@@ -1209,10 +1241,17 @@ mod tests {
       Err(json!("closed"))
     );
     assert_eq!(
+      observe(
+        &peer,
+        json!({ "connection_id": main_id, "coordinator_id": job, "watch_id": watch })
+      ),
+      Err(json!("closed"))
+    );
+    assert_eq!(
       invoke(
         &peer,
-        "swarm_coordinator_conversation",
-        json!({ "connection_id": main_id, "coordinator_id": job }),
+        "swarm_cancel_coordinator_conversation_observation",
+        json!({ "connection_id": main_id, "watch_id": watch })
       ),
       Err(json!("closed"))
     );

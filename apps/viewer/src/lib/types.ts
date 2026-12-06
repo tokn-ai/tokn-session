@@ -160,6 +160,14 @@ export interface DashboardCoordinatorConversation {
   };
 }
 
+export interface DashboardCoordinatorConversationWatchRequest extends DashboardCoordinatorConversationRequest {
+  watch_id: string;
+}
+
+export type DashboardCoordinatorConversationUpdate =
+  | { type: "snapshot"; conversation: DashboardCoordinatorConversation | null; refresh_interactions: boolean }
+  | { type: "stale" };
+
 export const DASHBOARD_COORDINATOR_PROVIDERS = ["grok", "opencode"] as const;
 export type DashboardCoordinatorProviderName = typeof DASHBOARD_COORDINATOR_PROVIDERS[number];
 
