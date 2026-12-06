@@ -2,11 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "./SessionComposer";
 import { SessionInputWorkspace } from "../lib/sessionInputWorkspace";
-import { getSessionInputStatus, releaseImageUpload, submitSessionInput, uploadImageChunk } from "../lib/tauri";
+import { getSessionInputStatus, prepareSessionInputReceipt, lookupSessionInputReceipt, releaseImageUpload, submitSessionInput, uploadImageChunk } from "../lib/tauri";
 import { captureTransport, viewerStorageScope } from "../lib/transport";
 import { DEFAULT_IMAGE_LIMITS } from "../lib/imageDrafts";
 import type { SessionSummary, UploadImageChunkResponse } from "../lib/types";
-vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), submitSessionInput: vi.fn(), uploadImageChunk: vi.fn(), releaseImageUpload: vi.fn() }));
+vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), prepareSessionInputReceipt: vi.fn(), lookupSessionInputReceipt: vi.fn(), submitSessionInput: vi.fn(), uploadImageChunk: vi.fn(), releaseImageUpload: vi.fn() }));
 vi.mock("../lib/transport", async (original) => ({ ...await original<typeof import("../lib/transport")>(), captureTransport: vi.fn(), viewerStorageScope: vi.fn() }));
 const session = { session_key: "codex:one", provider: "codex" } as SessionSummary;
 const other = { ...session, session_key: "codex:other" };
@@ -19,6 +19,8 @@ beforeEach(() => {
   Object.defineProperties(URL, { createObjectURL: { configurable: true, value: vi.fn(() => "blob:draft") }, revokeObjectURL: { configurable: true, value: vi.fn() } });
   vi.mocked(viewerStorageScope).mockReturnValue("host-one");
   vi.mocked(captureTransport).mockReturnValue({ invoke: send, listen: vi.fn(), release: vi.fn(), on_close: () => () => {} });
+  vi.mocked(prepareSessionInputReceipt).mockImplementation(async ({ session_key, request_id }) => ({ session_key, request_id, fingerprint: Array(32).fill(5) }));
+  vi.mocked(lookupSessionInputReceipt).mockImplementation(async ({ request_id }) => ({ request_id, status: "unknown", message: "" }));
   vi.mocked(getSessionInputStatus).mockResolvedValue({ available: true, message: "", max_length: 16_384, images_available: true, ...DEFAULT_IMAGE_LIMITS });
   vi.mocked(uploadImageChunk).mockImplementation(async (request) => ({ upload_id: request.upload_id, received_bytes: request.total_bytes, image_id: "uploaded" }));
   vi.mocked(releaseImageUpload).mockResolvedValue();
@@ -99,17 +101,21 @@ describe("composer image messages", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledOnce();
     attach(); view.unmount(); expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
   });
-  it("retains files on uncertain delivery and prevents another provider send until explicit editing", async () => {
+  it("retains files on uncertain delivery until a receipt confirms the input was not sent", async () => {
     vi.mocked(submitSessionInput).mockRejectedValue(new Error("Disconnected"));
     render(<SessionComposer session={session} />); await ready(); attach(); clickSend();
-    await screen.findByRole("button", { name: "Edit message" });
+    await screen.findByRole("button", { name: "Check delivery" });
     expect(screen.getByAltText("screen.png")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Remove screen.png" })).toBeDisabled();
     fireEvent.submit(screen.getByRole("form", { name: "Send a message to this session" }));
     expect(submitSessionInput).toHaveBeenCalledOnce();
-    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    vi.mocked(lookupSessionInputReceipt).mockImplementation(async ({ request_id }) => ({ request_id, status: "not_sent", message: "Input was not sent" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check delivery" })));
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.getByAltText("screen.png")).toBeInTheDocument();
+    expect(uploadImageChunk).toHaveBeenCalledOnce();
+    expect(submitSessionInput).toHaveBeenCalledOnce();
   });
   it("treats a failed upload as safely unsent and preserves editable attachments", async () => {
     vi.mocked(uploadImageChunk).mockRejectedValue(new Error("No connection"));

@@ -231,8 +231,8 @@ live state and pending requests across client exit. `runtime status <instance-id
 inspects an exact runtime after reconnect. `tokn-session daemon stop` drains the
 host, reaps managed agents and detaches external connections.
 
-`tokn-session-sdk` exposes the private daemon's versioned contract to Rust
-clients. It covers runtime profiles and lifecycle, prepared launches and
+`tokn-session-sdk` exposes the versioned Viewer API to Rust clients. It covers
+runtime profiles and lifecycle, prepared launches and
 durable session IDs, typed input receipts, events, and explicit replies to
 native questions and permissions. It also lists launch folders and indexed
 sessions, reads history through opaque session keys, selects a first-prompt
@@ -424,6 +424,12 @@ first parent prompt through Queue admission. The daemon verifies support on
 the selected runtime before creating the native session. Prepared recovery
 matches the same set of names after restart. Saved permissions, ordinary
 child tools, and later prompts keep their existing native settings.
+Viewer API protocol 36 shares Send and exact input receipt preparation and
+lookup across local and authorized hosted connections. The SDK can bind to
+an authenticated remote command sender. Local Viewer uses the SDK through
+its existing daemon connection, and remote Viewer uses the same operations
+through the selected host. After a lost Send response, the composer checks
+the exact retained receipt and keeps its draft until admission is confirmed.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

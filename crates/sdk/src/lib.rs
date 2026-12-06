@@ -1,4 +1,4 @@
-//! A typed native client for Tokn Session's per-user daemon.
+//! Typed client for the Tokn Viewer API.
 //!
 //! Create with a retained request ID, then use a session handle to recover the
 //! managed session, send input, and answer the interactions it offers.
@@ -17,9 +17,9 @@ mod session;
 mod subagents;
 pub mod zcode;
 
-use std::{fmt, path::Path};
+use std::{fmt, future::Future, path::Path, pin::Pin, sync::Arc};
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokn_session_daemon::{DaemonClient, SDK_PROTOCOL_VERSION};
 use tokn_viewer_core::workspace::{RegisterProjectRequest, SessionCreationOptionsRequest};
@@ -41,7 +41,7 @@ pub use tokn_interaction_core::{
   managed_sessions::{ManagedSessionDialog, ManagedSessionStatus},
   mcp_forms::{McpForm, McpFormChoice, McpFormField, McpFormFieldKind, McpFormResponse, McpFormValue},
 };
-pub use tokn_session_daemon::DaemonError;
+pub use tokn_session_daemon::{DaemonError, HostedClient};
 pub use tokn_viewer_core::workspace::{RegisteredProject as Project, SessionCreationOptions as LaunchOptions};
 pub use uuid::Uuid;
 
@@ -75,10 +75,10 @@ impl fmt::Display for Error {
         actual: Some(actual),
       } => write!(
         f,
-        "The running daemon supports SDK protocol {actual}. This SDK requires {expected}."
+        "This Viewer API connection supports protocol {actual}. The SDK requires {expected}."
       ),
       Self::IncompatibleDaemon { expected, actual: None } => {
-        write!(f, "The running daemon does not expose SDK protocol {expected}.")
+        write!(f, "The Viewer API connection does not expose protocol {expected}.")
       }
       Self::Creation { message, .. } => f.write_str(message),
       Self::SessionNotReady => f.write_str("The managed session has not published a verified native session key."),
@@ -108,18 +108,32 @@ impl From<InteractionError> for Error {
   }
 }
 
-/// A verified connection to one daemon instance. Reconnect after it exits.
+type RemoteResponse = Pin<Box<dyn Future<Output = Result<Value, DaemonError>> + Send>>;
+type RemoteRequest = dyn Fn(&'static str, Value) -> RemoteResponse + Send + Sync;
+
+#[derive(Clone)]
+enum Connection {
+  Local(DaemonClient),
+  Remote(Arc<RemoteRequest>),
+}
+
+#[derive(Deserialize)]
+struct ViewerApiInfo {
+  protocol_version: u32,
+}
+
+/// A version-checked local or remote Viewer API connection.
 /// Dropping this handle leaves managed agents running.
 #[derive(Clone)]
 pub struct Client {
-  daemon: DaemonClient,
+  connection: Connection,
 }
 
 impl Client {
   /// Discover and verify the running per-user daemon without starting it.
   pub async fn connect() -> Result<Option<Self>, Error> {
     match tokn_session_daemon::discover().await.map_err(Error::Startup)? {
-      Some(daemon) => Self::verified(daemon).await.map(Some),
+      Some(daemon) => Self::from_daemon(daemon).await.map(Some),
       None => Ok(None),
     }
   }
@@ -130,14 +144,44 @@ impl Client {
     let daemon = tokn_session_daemon::ensure_with_executable(executable)
       .await
       .map_err(Error::Startup)?;
-    Self::verified(daemon).await
+    Self::from_daemon(daemon).await
   }
 
-  async fn verified(daemon: DaemonClient) -> Result<Self, Error> {
-    let actual = match daemon.protocol_version().await {
-      Ok(version) => Some(version),
-      Err(DaemonError::Rejected { status: 404, .. }) => None,
-      Err(error) => return Err(error.into()),
+  /// Verify a local connection that the caller has already discovered.
+  pub async fn from_daemon(daemon: DaemonClient) -> Result<Self, Error> {
+    Self::verified(Connection::Local(daemon)).await
+  }
+
+  /// Verify a connection using the hosted Viewer API credential.
+  pub async fn from_hosted(hosted: HostedClient) -> Result<Self, Error> {
+    Self::connect_remote(move |command, payload| {
+      let hosted = hosted.clone();
+      async move { hosted.call_checked(command, payload).await }
+    })
+    .await
+  }
+
+  /// Use an authenticated Viewer connection to one selected remote host.
+  ///
+  /// Dispatch each command once and keep the connection bound to the same
+  /// machine. Report a lost response as `DaemonError::DeliveryUnknown` and
+  /// a rejected command as `DaemonError::Rejected`. The SDK checks the API
+  /// version through this connection before returning.
+  pub async fn connect_remote<F, R>(request: F) -> Result<Self, Error>
+  where
+    F: Fn(&'static str, Value) -> R + Send + Sync + 'static,
+    R: Future<Output = Result<Value, DaemonError>> + Send + 'static,
+  {
+    let request = Arc::new(move |command, payload| -> RemoteResponse { Box::pin(request(command, payload)) });
+    Self::verified(Connection::Remote(request)).await
+  }
+
+  async fn verified(connection: Connection) -> Result<Self, Error> {
+    let client = Self { connection };
+    let actual = match client.command::<ViewerApiInfo>("sdk_info", json!({})).await {
+      Ok(info) => Some(info.protocol_version),
+      Err(Error::Daemon(DaemonError::Rejected { status: 404, .. })) => None,
+      Err(error) => return Err(error),
     };
     if actual != Some(SDK_PROTOCOL_VERSION) {
       return Err(Error::IncompatibleDaemon {
@@ -145,12 +189,21 @@ impl Client {
         actual,
       });
     }
-    Ok(Self { daemon })
+    Ok(client)
+  }
+
+  fn local_daemon(&self) -> Result<&DaemonClient, Error> {
+    match &self.connection {
+      Connection::Local(daemon) => Ok(daemon),
+      Connection::Remote(_) => Err(Error::InvalidRequest(
+        "This operation requires a local Viewer API connection.".into(),
+      )),
+    }
   }
 
   /// Shut down this instance and its owned runtimes.
   pub async fn shutdown(&self) -> Result<(), Error> {
-    Ok(self.daemon.shutdown().await?)
+    Ok(self.local_daemon()?.shutdown().await?)
   }
 
   /// Resolve and register this exact folder through the daemon.
@@ -189,10 +242,10 @@ impl Client {
     Ok(options)
   }
 
-  /// Listen for managed-session snapshots, indexed notifications, and runtime changes.
+  /// Listen to the local Viewer API event stream for managed changes.
   /// After a disconnect, reconnect and refresh authoritative session state.
   pub async fn events(&self) -> Result<Events, Error> {
-    Ok(Events::new(self.daemon.event_stream().await?))
+    Ok(Events::new(self.local_daemon()?.event_stream().await?))
   }
 
   pub(crate) async fn request<R: DeserializeOwned>(
@@ -205,6 +258,10 @@ impl Client {
   }
 
   pub(crate) async fn command<R: DeserializeOwned>(&self, command: &'static str, payload: Value) -> Result<R, Error> {
-    Ok(self.daemon.call_checked(command, payload).await?)
+    match &self.connection {
+      Connection::Local(daemon) => Ok(daemon.call_checked(command, payload).await?),
+      Connection::Remote(request) => serde_json::from_value(request(command, payload).await?)
+        .map_err(|_| DaemonError::DeliveryUnknown("Invalid JSON response from the Viewer API".into()).into()),
+    }
   }
 }

@@ -1,9 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { getSessionInputStatus, submitSessionInput } from "../lib/tauri";
-import { uploadImageDrafts } from "../lib/imageDrafts";
-import type { SessionInputStatus, SessionSummary } from "../lib/types";
+import { getSessionInputStatus, prepareSessionInputReceipt, lookupSessionInputReceipt, submitSessionInput } from "../lib/tauri";
+import type { SessionInputReceiptHandle, SessionInputStatus, SessionSummary } from "../lib/types";
 import { SessionComposer } from "./SessionComposer";
+import { SessionInputWorkspace } from "../lib/sessionInputWorkspace";
 
 const machine = vi.hoisted(() => ({ scope: "local", invoke: vi.fn(), changes: new Set<() => void>(), closed: new Set<() => void>() }));
 vi.mock("../lib/transport", () => ({ viewerStorageScope: () => machine.scope,
@@ -11,8 +11,7 @@ vi.mock("../lib/transport", () => ({ viewerStorageScope: () => machine.scope,
     machine.changes.add(handler); return () => machine.changes.delete(handler);
   }, on_close: (handler: () => void) => { machine.closed.add(handler); return () => machine.closed.delete(handler); } }),
 }));
-vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), submitSessionInput: vi.fn() }));
-vi.mock("../lib/imageDrafts", async (original) => ({ ...await original<typeof import("../lib/imageDrafts")>(), uploadImageDrafts: vi.fn(async () => []) }));
+vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), prepareSessionInputReceipt: vi.fn(), lookupSessionInputReceipt: vi.fn(), submitSessionInput: vi.fn() }));
 const session = { session_key: "zcode:session", provider: "zcode", is_running: true } as SessionSummary;
 const available: SessionInputStatus = { available: true, message: "Connected", max_length: 16_384, delivery_modes: ["guide", "queue"] };
 function deferred<T>() {
@@ -25,9 +24,10 @@ const draft = (text: string) => fireEvent.change(field(), { target: { value: tex
 async function ready() { await waitFor(() => expect(field()).toBeEnabled()); }
 function changed() { act(() => { for (const handler of machine.changes) handler(); }); }
 beforeEach(() => {
-  vi.clearAllMocks(); machine.scope = "local"; machine.changes.clear(); machine.closed.clear();
+  vi.clearAllMocks(); machine.scope = "local"; machine.invoke = vi.fn(); machine.changes.clear(); machine.closed.clear();
+  vi.mocked(prepareSessionInputReceipt).mockImplementation(async ({ session_key, request_id }) => ({ session_key, request_id, fingerprint: Array(32).fill(5) }));
+  vi.mocked(lookupSessionInputReceipt).mockImplementation(async ({ request_id }) => ({ request_id, status: "unknown", message: "" }));
   vi.mocked(getSessionInputStatus).mockResolvedValue(available);
-  vi.mocked(uploadImageDrafts).mockResolvedValue([]);
   vi.mocked(submitSessionInput).mockImplementation(async (request) => ({ request_id: request.request_id, status: "accepted", message: "Message admitted" }));
 });
 afterEach(cleanup);
@@ -40,7 +40,7 @@ it("keeps legacy Send unchanged when the host does not advertise delivery modes"
   draft("Start this task");
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() => expect(submitSessionInput).toHaveBeenCalledTimes(1));
-  expect(submitSessionInput).toHaveBeenCalledExactlyOnceWith({ session_key: session.session_key, request_id: expect.any(String), text: "Start this task" });
+  expect(submitSessionInput).toHaveBeenCalledExactlyOnceWith({ session_key: session.session_key, request_id: expect.any(String), text: "Start this task" }, machine.invoke);
   expect(machine.changes.size).toBe(0);
 });
 
@@ -106,8 +106,8 @@ it("withdraws unsupported actions on a runtime change while preserving the draft
 });
 
 it("revalidates explicit delivery after asynchronous preparation without changing its intent", async () => {
-  const staging = deferred<string[]>();
-  vi.mocked(uploadImageDrafts).mockReturnValue(staging.promise);
+  const staging = deferred<SessionInputReceiptHandle>();
+  vi.mocked(prepareSessionInputReceipt).mockReturnValue(staging.promise);
   render(<SessionComposer session={session} />); await ready();
   await waitFor(() => expect(machine.changes.size).toBe(1));
   draft("Queue this work");
@@ -115,7 +115,8 @@ it("revalidates explicit delivery after asynchronous preparation without changin
   vi.mocked(getSessionInputStatus).mockResolvedValue({ ...available, delivery_modes: [] });
   changed();
   await waitFor(() => expect(screen.queryByRole("button", { name: "Queue" })).not.toBeInTheDocument());
-  await act(async () => staging.resolve([]));
+  const { session_key, request_id } = vi.mocked(prepareSessionInputReceipt).mock.calls[0][0];
+  await act(async () => staging.resolve({ session_key, request_id, fingerprint: Array(32).fill(5) }));
   expect(submitSessionInput).not.toHaveBeenCalled();
   expect(field()).toHaveValue("Queue this work");
   expect(screen.getByText(/This delivery mode is no longer available/)).toBeVisible();
@@ -133,4 +134,74 @@ it("keeps an uncertain Queue locked through runtime updates without repeating it
   expect(screen.getByRole("button", { name: "Queue" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   expect(submitSessionInput).toHaveBeenCalledTimes(1);
+});
+
+it("checks the original Queue receipt after reconnecting the same authenticated workspace", async () => {
+  const first_connection = machine.invoke;
+  vi.mocked(submitSessionInput).mockRejectedValue(new Error("Connection lost"));
+  const workspace = () => <SessionInputWorkspace>
+    <SessionComposer key={machine.scope} session={session} />
+  </SessionInputWorkspace>;
+  const view = render(workspace()); await ready();
+  draft("One Queue input");
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  await screen.findByRole("button", { name: "Check delivery" });
+  const [request] = vi.mocked(submitSessionInput).mock.calls[0];
+  const handle = { session_key: request.session_key, request_id: request.request_id, fingerprint: Array(32).fill(5) };
+  expect(prepareSessionInputReceipt).toHaveBeenCalledExactlyOnceWith(request, first_connection);
+  expect(lookupSessionInputReceipt).toHaveBeenCalledExactlyOnceWith(handle, first_connection);
+
+  machine.scope = "another-machine";
+  machine.invoke = vi.fn();
+  view.rerender(workspace()); await ready();
+  expect(field()).toHaveValue("");
+  expect(screen.queryByRole("button", { name: "Check delivery" })).not.toBeInTheDocument();
+  expect(lookupSessionInputReceipt).toHaveBeenCalledOnce();
+
+  machine.scope = "local";
+  machine.invoke = vi.fn();
+  view.rerender(workspace());
+  expect(field()).toBeDisabled();
+  expect(field()).toHaveValue("One Queue input");
+  vi.mocked(lookupSessionInputReceipt).mockImplementationOnce(async () => ({
+    request_id: "another-request", status: "accepted", message: "",
+  }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check delivery" })));
+  expect(field()).toHaveValue("One Queue input");
+  expect(field()).toBeDisabled();
+  vi.mocked(lookupSessionInputReceipt).mockImplementationOnce(async ({ request_id }) => ({
+    request_id, status: "not_sent", message: "",
+  }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check delivery" })));
+  await ready();
+  expect(lookupSessionInputReceipt).toHaveBeenLastCalledWith(handle, machine.invoke);
+  expect(field()).toHaveValue("One Queue input");
+  expect(submitSessionInput).toHaveBeenCalledOnce();
+
+  vi.mocked(submitSessionInput).mockImplementationOnce(async ({ request_id }) => ({ request_id, status: "accepted", message: "" }));
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  await waitFor(() => expect(field()).toHaveValue(""));
+  expect(submitSessionInput).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(submitSessionInput).mock.calls[1][0]).toEqual({ ...request, request_id: expect.any(String) });
+  expect(vi.mocked(submitSessionInput).mock.calls[1][0].request_id).not.toBe(request.request_id);
+});
+
+it("drops the private receipt and draft after leaving and reopening the same endpoint", async () => {
+  machine.scope = "https://viewer.example";
+  vi.mocked(submitSessionInput).mockRejectedValue(new Error("Connection lost"));
+  const workspace = (authenticated: boolean) => authenticated
+    ? <SessionInputWorkspace><SessionComposer session={session} /></SessionInputWorkspace>
+    : <main>Connect to your viewer</main>;
+  const view = render(workspace(true)); await ready();
+  draft("Private draft for the previous login");
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  await screen.findByRole("button", { name: "Check delivery" });
+
+  view.rerender(workspace(false));
+  machine.invoke = vi.fn();
+  view.rerender(workspace(true)); await ready();
+  expect(field()).toHaveValue("");
+  expect(screen.queryByRole("button", { name: "Check delivery" })).not.toBeInTheDocument();
+  expect(lookupSessionInputReceipt).toHaveBeenCalledOnce();
+  expect(submitSessionInput).toHaveBeenCalledOnce();
 });

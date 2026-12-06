@@ -29,5 +29,6 @@ uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 
 [dev-dependencies]
+tokn-session-daemon.workspace = true
 tokn-session-sdk.workspace = true
 tokn-zcode-adapter.workspace = true

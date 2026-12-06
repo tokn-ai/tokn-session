@@ -600,6 +600,9 @@ mod tests {
     for command in [
       "select_session_model",
       "submit_session_input",
+      "prepare_session_input_receipt",
+      "lookup_session_input_receipt",
+      "sdk_info",
       "submit_session_question_answers",
       "respond_session_interaction",
       "set_session_control",
