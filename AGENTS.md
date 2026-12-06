@@ -47,7 +47,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 - `crates/tools`: host executable inventory and private tool installations.
 - `crates/client`: source dispatch and public client API.
 - `crates/cli`: argument parsing and terminal rendering.
-- `crates/swarm`: experimental Git-shareable task board and parallel local Grok workers built on the `tokn-session` CLI.
+- `crates/coordinator`: the `tokn-coordinator` CLI, shared project tasks, and local agent workers. Dashboard is its team workspace in the Viewer desktop app.
 - `crates/pi`: Pi JSONL session source and normalization.
 - `crates/codex`: Codex JSONL session source and normalization.
 - `crates/opencode`: OpenCode SQLite session source and normalization.

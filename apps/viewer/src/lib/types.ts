@@ -6,28 +6,28 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type SwarmWorkspaceError =
+export type DashboardWorkspaceError =
   | "invalid_profile" | "access_revoked" | "unavailable" | "cursor_reset" | "protocol_error" | "closed" | "busy";
 
-export interface OpenSwarmWorkspaceRequest {
+export interface OpenDashboardWorkspaceRequest {
   profile_dir: string;
   port: number;
 }
 
-export interface WatchSwarmWorkspaceRequest {
+export interface WatchDashboardWorkspaceRequest {
   connection_id: string;
   after: number;
 }
 
-export interface InspectSwarmWorktreeRequest {
+export interface InspectDashboardWorktreeRequest {
   connection_id: string;
   job: string;
   state_dir?: string;
 }
 
-export type SwarmWorktreeInspectionError = SwarmWorkspaceError | "not_local_runner" | "invalid_state_dir";
+export type DashboardWorktreeInspectionError = DashboardWorkspaceError | "not_local_runner" | "invalid_state_dir";
 
-export interface SwarmLocalWorktree {
+export interface DashboardLocalWorktree {
   job: string;
   task: string;
   checkout_path: string;
@@ -38,74 +38,74 @@ export interface SwarmLocalWorktree {
   safe_to_clean_up: boolean;
 }
 
-export interface OpenedSwarmWorkspace {
+export interface OpenedDashboardWorkspace {
   connection_id: string;
-  snapshot: SwarmWorkspaceSnapshot;
+  snapshot: DashboardWorkspaceSnapshot;
 }
 
-export interface SwarmWorkspaceSnapshot {
+export interface DashboardWorkspaceSnapshot {
   project_id: string;
   member_id: string;
   revision: number;
   board_revision: number;
   brief: string;
-  members: SwarmWorkspaceMember[];
-  tasks: SwarmWorkspaceTask[];
-  jobs: SwarmWorkspaceJob[];
-  prepared_worktrees: SwarmWorkspacePreparedWorktree[];
-  reviews: SwarmWorkspaceReview[];
-  artifacts: SwarmWorkspaceArtifact[];
-  attention: SwarmWorkspaceAttentionItem[];
-  integration_completions?: SwarmIntegrationCompletion[];
+  members: DashboardWorkspaceMember[];
+  tasks: DashboardWorkspaceTask[];
+  jobs: DashboardWorkspaceJob[];
+  prepared_worktrees: DashboardWorkspacePreparedWorktree[];
+  reviews: DashboardWorkspaceReview[];
+  artifacts: DashboardWorkspaceArtifact[];
+  attention: DashboardWorkspaceAttentionItem[];
+  integration_completions?: DashboardIntegrationCompletion[];
 }
 
-export interface SwarmWorkspaceAttentionItem {
+export interface DashboardWorkspaceAttentionItem {
   kind: "worker_needs_input" | "task_blocker" | "worktree_missing" | "job_failed" | "job_stopped"
     | "job_unavailable" | "job_report_stale" | "ci_failing" | "open_review" | "review_unobserved" | "integration_pending";
   task: string;
   job: string | null;
   blocker: string | null;
-  review: SwarmReviewPin | null;
-  integration?: SwarmIntegrationPin;
+  review: DashboardReviewPin | null;
+  integration?: DashboardIntegrationPin;
 }
 
-export interface SwarmWorkspaceMember {
+export interface DashboardWorkspaceMember {
   id: string;
   name: string;
   owner: boolean;
 }
 
-export interface SwarmWorkspaceTask {
+export interface DashboardWorkspaceTask {
   id: string;
   assignee: string;
   prompt: string;
   completed: boolean;
 }
 
-export const SWARM_DISPATCH_PROVIDERS = ["grok", "opencode", "pi", "codex", "zcode", "qoder", "dsh"] as const;
-export type SwarmDispatchProvider = typeof SWARM_DISPATCH_PROVIDERS[number];
+export const DASHBOARD_DISPATCH_PROVIDERS = ["grok", "opencode", "pi", "codex", "zcode", "qoder", "dsh"] as const;
+export type DashboardDispatchProvider = typeof DASHBOARD_DISPATCH_PROVIDERS[number];
 
-export type SwarmDispatchCheckout =
+export type DashboardDispatchCheckout =
   | { kind: "prepared"; revision: number }
   | { kind: "local"; path: string; base: string; remote?: string };
 
-export interface SwarmDispatchSelection {
+export interface DashboardDispatchSelection {
   task: string;
-  provider: SwarmDispatchProvider;
+  provider: DashboardDispatchProvider;
   board_revision: number;
-  checkout: SwarmDispatchCheckout;
+  checkout: DashboardDispatchCheckout;
 }
 
-export interface SwarmDispatchPreviewRequest {
+export interface DashboardDispatchPreviewRequest {
   connection_id: string;
-  selection: SwarmDispatchSelection;
+  selection: DashboardDispatchSelection;
   state_dir?: string;
 }
 
-export interface SwarmDispatchPreview {
+export interface DashboardDispatchPreview {
   task: string;
   assignee: string;
-  provider: SwarmDispatchProvider;
+  provider: DashboardDispatchProvider;
   board_revision: number;
   request_id: string;
   preparation_revision: number | null;
@@ -118,14 +118,14 @@ export interface SwarmDispatchPreview {
   dirty: boolean;
 }
 
-export interface SwarmDispatchRequest {
+export interface DashboardDispatchRequest {
   connection_id: string;
   task: string;
   request_id: string;
   state_dir?: string;
 }
 
-export interface SwarmDispatchStatus {
+export interface DashboardDispatchStatus {
   task: string;
   request_id: string;
   job: string | null;
@@ -134,22 +134,22 @@ export interface SwarmDispatchStatus {
   worker: "not_checked" | "not_found" | "unavailable" | "confirmed";
 }
 
-export type SwarmDispatchError = SwarmWorkspaceError | "not_local_runner" | "invalid_state_dir" | "dispatch_changed" | "dispatch_unassigned"
+export type DashboardDispatchError = DashboardWorkspaceError | "not_local_runner" | "invalid_state_dir" | "dispatch_changed" | "dispatch_unassigned"
   | "dispatch_target_unavailable" | "dispatch_request_unavailable" | "dispatch_unconfirmed" | "dispatch_observer_unavailable";
 
-export interface SwarmPrivateCoordinator {
+export interface DashboardPrivateCoordinator {
   coordinator_id: string;
   provider: string;
   status: "pending" | "ready" | "unavailable";
   tools_enabled: boolean;
 }
 
-export interface SwarmCoordinatorConversationRequest {
+export interface DashboardCoordinatorConversationRequest {
   connection_id: string;
   coordinator_id: string;
 }
 
-export interface SwarmCoordinatorConversation {
+export interface DashboardCoordinatorConversation {
   coordinator_id: string;
   request_id: string;
   session: Pick<SessionSummary, "session_id" | "provider" | "title" | "is_running">;
@@ -160,11 +160,11 @@ export interface SwarmCoordinatorConversation {
   };
 }
 
-export const SWARM_COORDINATOR_PROVIDERS = ["grok", "opencode"] as const;
-export type SwarmCoordinatorProviderName = typeof SWARM_COORDINATOR_PROVIDERS[number];
+export const DASHBOARD_COORDINATOR_PROVIDERS = ["grok", "opencode"] as const;
+export type DashboardCoordinatorProviderName = typeof DASHBOARD_COORDINATOR_PROVIDERS[number];
 
-export interface SwarmCoordinatorStartSelection {
-  provider: SwarmCoordinatorProviderName;
+export interface DashboardCoordinatorStartSelection {
+  provider: DashboardCoordinatorProviderName;
   checkout_path: string;
   base: string;
   remote?: string;
@@ -172,9 +172,9 @@ export interface SwarmCoordinatorStartSelection {
   board_revision: number;
 }
 
-export interface SwarmCoordinatorStartPreview {
+export interface DashboardCoordinatorStartPreview {
   request_id: string;
-  provider: SwarmCoordinatorProviderName;
+  provider: DashboardCoordinatorProviderName;
   tools_enabled: boolean;
   board_revision: number;
   repository: string | null;
@@ -186,21 +186,21 @@ export interface SwarmCoordinatorStartPreview {
   dirty: boolean;
 }
 
-export interface SwarmCoordinatorStartIntent {
+export interface DashboardCoordinatorStartIntent {
   request_id: string;
   first_message: string;
 }
 
-export interface SwarmCoordinatorStartStatus {
+export interface DashboardCoordinatorStartStatus {
   request_id: string;
-  preview: SwarmCoordinatorStartPreview;
+  preview: DashboardCoordinatorStartPreview;
   status: "previewed" | "reserved" | "pending" | "ready" | "unavailable";
 }
 
-export type SwarmCoordinatorStartError = SwarmCoordinatorError | "coordinator_start_conflict" | "coordinator_start_changed"
+export type DashboardCoordinatorStartError = DashboardCoordinatorError | "coordinator_start_conflict" | "coordinator_start_changed"
   | "coordinator_start_target_unavailable";
 
-export interface SwarmCoordinatorTaskIntent {
+export interface DashboardCoordinatorTaskIntent {
   coordinator_id: string;
   task: string;
   board_revision: number;
@@ -208,28 +208,28 @@ export interface SwarmCoordinatorTaskIntent {
   outcome: string;
 }
 
-export interface SwarmCoordinatorTaskStatusRequest {
+export interface DashboardCoordinatorTaskStatusRequest {
   connection_id: string;
   coordinator_id: string;
   request_id: string;
 }
 
-export interface SwarmCoordinatorTaskReceipt {
+export interface DashboardCoordinatorTaskReceipt {
   coordinator_id: string;
   request_id: string;
   status: "accepted" | "not_sent" | "pending" | "unknown";
 }
 
-export type SwarmCoordinatorError = SwarmWorkspaceError | "coordinator_unavailable" | "coordinator_changed"
+export type DashboardCoordinatorError = DashboardWorkspaceError | "coordinator_unavailable" | "coordinator_changed"
   | "coordinator_task_changed" | "invalid_coordinator_outcome" | "coordinator_request_unavailable"
   | "coordinator_unconfirmed" | "invalid_state_dir";
 
-export interface SwarmWorkspaceJob {
+export interface DashboardWorkspaceJob {
   id: string;
   task: string;
   owner: string;
   provider: string;
-  target: SwarmWorkspaceTarget;
+  target: DashboardWorkspaceTarget;
   preparation_revision: number | null;
   observed_at: number | null;
   report_stale: boolean;
@@ -242,7 +242,7 @@ export interface SwarmWorkspaceJob {
   } | null;
 }
 
-export interface SwarmWorkspaceTarget {
+export interface DashboardWorkspaceTarget {
   repository: string | null;
   branch: string | null;
   head: string;
@@ -251,36 +251,36 @@ export interface SwarmWorkspaceTarget {
   dirty: boolean;
 }
 
-export interface SwarmWorkspacePreparedWorktree {
+export interface DashboardWorkspacePreparedWorktree {
   task: string;
   owner: string;
-  target: SwarmWorkspaceTarget;
+  target: DashboardWorkspaceTarget;
   revision: number;
   verified_at: number;
   linked_job: string | null;
 }
 
-export interface SwarmWorkspaceReview {
+export interface DashboardWorkspaceReview {
   job: string;
-  link: SwarmWorkspaceReviewLink;
+  link: DashboardWorkspaceReviewLink;
   epoch: number;
-  evidence: SwarmWorkspaceReviewEvidence | null;
+  evidence: DashboardWorkspaceReviewStatus | null;
   pending_feedback: number;
 }
 
-export interface SwarmWorkspaceReviewLink {
+export interface DashboardWorkspaceReviewLink {
   repository: string;
   number: number;
   base_branch: string;
   head_branch: string;
 }
 
-export interface SwarmWorkspaceReviewEvidence {
+export interface DashboardWorkspaceReviewStatus {
   base_sha: string;
   head_sha: string;
   ci: "pending" | "failing" | "passing" | "none" | "unknown";
   failure_diagnostics?: {
-    checks: SwarmWorkspaceCiFailure[];
+    checks: DashboardWorkspaceCiFailure[];
     omitted_count: number;
   };
   open: boolean;
@@ -289,82 +289,82 @@ export interface SwarmWorkspaceReviewEvidence {
   merge_commit?: string;
 }
 
-export type SwarmReviewReadError =
-  | SwarmWorkspaceError | "review_unavailable" | "review_changed" | "forge_unavailable" | "cancelled";
+export type DashboardReviewReadError =
+  | DashboardWorkspaceError | "review_unavailable" | "review_changed" | "forge_unavailable" | "cancelled";
 
-export interface CancelSwarmReviewReadRequest {
+export interface CancelDashboardReviewReadRequest {
   connection_id: string;
   request_id: string;
 }
 
-export interface SwarmReviewHistoryRequest extends CancelSwarmReviewReadRequest {
+export interface DashboardReviewHistoryRequest extends CancelDashboardReviewReadRequest {
   job: string;
 }
 
-export interface SwarmReviewPin {
+export interface DashboardReviewPin {
   epoch: number;
   base_sha: string;
   head_sha: string;
 }
 
-export interface SwarmIntegrationPin extends SwarmReviewPin {
+export interface DashboardIntegrationPin extends DashboardReviewPin {
   job: string;
   merge_commit: string;
 }
 
-export interface SwarmIntegrationSelection {
+export interface DashboardIntegrationSelection {
   task: string;
   board_revision: number;
-  pin: SwarmIntegrationPin;
-  link: SwarmWorkspaceReviewLink;
+  pin: DashboardIntegrationPin;
+  link: DashboardWorkspaceReviewLink;
 }
 
-export interface SwarmIntegrationRequest {
+export interface DashboardIntegrationRequest {
   request_id: string;
-  selection: SwarmIntegrationSelection;
+  selection: DashboardIntegrationSelection;
 }
 
-export interface SwarmIntegrationPreview {
-  request: SwarmIntegrationRequest;
+export interface DashboardIntegrationPreview {
+  request: DashboardIntegrationRequest;
   worktree: {
     owner: string;
     provider: string;
-    target: SwarmWorkspaceTarget;
+    target: DashboardWorkspaceTarget;
     preparation_revision: number | null;
     observed_head: string | null;
-    status: NonNullable<SwarmWorkspaceJob["observation"]>["worktree"] | null;
+    status: NonNullable<DashboardWorkspaceJob["observation"]>["worktree"] | null;
   };
 }
 
-export interface SwarmIntegrationCompletion {
+export interface DashboardIntegrationCompletion {
   task: string;
   completed_by: string;
   completed_by_name: string;
-  link: SwarmWorkspaceReviewLink;
-  integration: SwarmIntegrationPin;
+  link: DashboardWorkspaceReviewLink;
+  integration: DashboardIntegrationPin;
 }
 
-export type SwarmIntegrationError = SwarmReviewReadError
+export type DashboardIntegrationError = DashboardReviewReadError
   | "integration_changed" | "integration_not_assignee" | "integration_unavailable" | "integration_unconfirmed" | "integration_wrong_parent";
 
-export type SwarmReviewAction = "approve" | "squash_merge";
+export type DashboardReviewAction = "approve" | "squash_merge";
 
-export interface SwarmReviewActionTarget {
+export interface DashboardReviewActionTarget {
   job: string;
-  pin: SwarmReviewPin;
-  action: SwarmReviewAction;
-  link: SwarmWorkspaceReviewLink;
+  pin: DashboardReviewPin;
+  action: DashboardReviewAction;
+  link: DashboardWorkspaceReviewLink;
 }
 
-export interface SwarmReviewActionRequest extends SwarmReviewActionTarget {
+export interface DashboardReviewActionRequest extends DashboardReviewActionTarget {
   request_id: string;
 }
 
-export interface SwarmReviewActionPreview extends SwarmReviewActionRequest {
+export interface DashboardReviewActionPreview extends DashboardReviewActionRequest {
   github_account: string;
 }
 
-export interface SwarmReviewActionReceipt extends SwarmReviewActionRequest {
+export interface DashboardReviewActionReceipt extends DashboardReviewActionRequest {
   status: "unknown" | "not_sent" | "approved" | "merged" | "pending" | "queued" | "wrong_parent";
   review_id: number | null;
   merge_commit: string | null;
@@ -372,25 +372,25 @@ export interface SwarmReviewActionReceipt extends SwarmReviewActionRequest {
   shared_review_published: boolean;
 }
 
-export type SwarmReviewActionError = SwarmReviewReadError
+export type DashboardReviewActionError = DashboardReviewReadError
   | "invalid_state_dir" | "review_action_account_changed" | "review_action_unavailable" | "review_action_unconfirmed";
 
-export type SwarmReviewFeedbackError = SwarmWorkspaceError | "invalid_feedback" | "feedback_rejected"
+export type DashboardReviewFeedbackError = DashboardWorkspaceError | "invalid_feedback" | "feedback_rejected"
   | "review_changed" | "review_unavailable" | "forge_unavailable";
 
-export interface SwarmReviewFeedbackStatusRequest {
+export interface DashboardReviewFeedbackStatusRequest {
   connection_id: string;
   job: string;
   request_id: string;
-  pin: SwarmReviewPin;
+  pin: DashboardReviewPin;
 }
 
-export interface SwarmSendReviewFeedbackRequest extends SwarmReviewFeedbackStatusRequest {
+export interface DashboardSendReviewFeedbackRequest extends DashboardReviewFeedbackStatusRequest {
   note: string;
   route_to_worker: boolean;
 }
 
-export interface SwarmReviewFeedbackReceipt extends SwarmReviewPin {
+export interface DashboardReviewFeedbackReceipt extends DashboardReviewPin {
   job: string;
   id: string;
   route_to_worker: boolean;
@@ -398,58 +398,58 @@ export interface SwarmReviewFeedbackReceipt extends SwarmReviewPin {
   delivery: "pending" | "claimed" | "delivered" | "not_sent" | "uncertain";
 }
 
-export interface InspectSwarmReviewRequest extends SwarmReviewHistoryRequest {
-  pin: SwarmReviewPin;
+export interface InspectDashboardReviewRequest extends DashboardReviewHistoryRequest {
+  pin: DashboardReviewPin;
 }
 
-export interface SwarmReviewRevision {
+export interface DashboardReviewRevision {
   epoch: number;
-  evidence: SwarmWorkspaceReviewEvidence;
+  evidence: DashboardWorkspaceReviewStatus;
 }
 
-export interface SwarmReviewHistory {
+export interface DashboardReviewHistory {
   job: string;
-  link: SwarmWorkspaceReviewLink;
+  link: DashboardWorkspaceReviewLink;
   current_epoch: number;
-  revisions: SwarmReviewRevision[];
+  revisions: DashboardReviewRevision[];
 }
 
-type SwarmReviewSide = "left" | "right";
-type SwarmReviewAnchor =
-  | { kind: "current"; side: SwarmReviewSide; line: number; start_side?: SwarmReviewSide | null; start_line?: number | null }
+type DashboardReviewSide = "left" | "right";
+type DashboardReviewAnchor =
+  | { kind: "current"; side: DashboardReviewSide; line: number; start_side?: DashboardReviewSide | null; start_line?: number | null }
   | { kind: "historical"; line: number; start_line?: number | null }
   | { kind: "unavailable" };
 
-export interface SwarmInlineReviewComment {
+export interface DashboardInlineReviewComment {
   id: string;
   path: string;
   author: string | null;
   body: string;
   reply_to: string | null;
-  anchor: SwarmReviewAnchor;
+  anchor: DashboardReviewAnchor;
 }
 
-export interface SwarmReviewDocument {
+export interface DashboardReviewDocument {
   job: string;
-  link: SwarmWorkspaceReviewLink;
+  link: DashboardWorkspaceReviewLink;
   current_epoch: number;
-  revision: SwarmReviewRevision;
+  revision: DashboardReviewRevision;
   diff: string;
   discussion: {
     observed_base_sha: string;
     observed_head_sha: string;
     diff_source: "pull_request" | "compare";
-    comments: SwarmInlineReviewComment[];
+    comments: DashboardInlineReviewComment[];
   };
 }
 
-export interface SwarmWorkspaceCiFailure {
+export interface DashboardWorkspaceCiFailure {
   source: "check_run" | "commit_status";
   label: string;
   conclusion: "failure" | "error" | "cancelled" | "action_required" | "startup_failure" | "stale" | "timed_out";
 }
 
-export interface SwarmWorkspaceArtifact {
+export interface DashboardWorkspaceArtifact {
   id: string;
   task: string;
   title: string;

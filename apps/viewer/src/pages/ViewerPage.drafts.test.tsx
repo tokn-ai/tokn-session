@@ -27,20 +27,20 @@ vi.mock("../components/SettingsDialog", () => ({ SettingsDialog: () => null }));
 vi.mock("../components/RelayConnection", () => ({ RelayConnection: () => null }));
 vi.mock("../components/Conversation", () => ({ Conversation: ({ session }: { session: SessionSummary | null }) =>
   <main aria-label="Saved conversation">{session?.title ?? "Choose a session"}</main> }));
-vi.mock("../components/SwarmWorkspace", () => ({ SwarmWorkspace: ({ on_sidebar_open }: { on_sidebar_open: () => void }) =>
-  <main className="swarm-workspace"><h1 tabIndex={-1}>Dashboard</h1><button className="mobile-sidebar-button" onClick={on_sidebar_open}>Open sessions</button></main> }));
+vi.mock("../components/DashboardWorkspace", () => ({ DashboardWorkspace: ({ on_sidebar_open }: { on_sidebar_open: () => void }) =>
+  <main className="dashboard-workspace"><h1 tabIndex={-1}>Dashboard</h1><button className="mobile-sidebar-button" onClick={on_sidebar_open}>Open sessions</button></main> }));
 vi.mock("../components/SessionInbox", () => ({ SessionInbox: () =>
   <main className="inbox-heading"><h1 tabIndex={-1}>Session inbox</h1></main> }));
 vi.mock("../components/Sidebar", () => ({ Sidebar: ({ drafts = [], on_new_session, on_draft_select, on_session_select,
-  on_workspace_open, on_swarm_open, on_collapse, swarm_selected, workspace_selected }: {
+  on_workspace_open, on_dashboard_open, on_collapse, dashboard_selected, workspace_selected }: {
   drafts?: SessionDraft[]; on_new_session: () => void; on_draft_select: (draft_id: string) => void; on_session_select: (key: string) => void;
-  on_workspace_open: () => void; on_swarm_open?: () => void; on_collapse: () => void;
-  swarm_selected: boolean; workspace_selected: boolean;
+  on_workspace_open: () => void; on_dashboard_open?: () => void; on_collapse: () => void;
+  dashboard_selected: boolean; workspace_selected: boolean;
 }) => <nav aria-label="Sessions" className="sidebar">
   <button onClick={on_collapse}>Collapse sessions</button>
   <input type="search" aria-label="Search sessions" />
   <button onClick={on_workspace_open} aria-current={workspace_selected ? "page" : undefined}>Workspace</button>
-  {on_swarm_open && <button onClick={on_swarm_open} aria-current={swarm_selected ? "page" : undefined}>Dashboard</button>}
+  {on_dashboard_open && <button onClick={on_dashboard_open} aria-current={dashboard_selected ? "page" : undefined}>Dashboard</button>}
   <button onClick={on_new_session}>New session</button><button onClick={() => on_session_select("pi:existing")}>Existing session</button>
   {drafts.map((draft) => <button key={draft.draft_id} data-testid="draft-row" onClick={() => on_draft_select(draft.draft_id)}>{draft.prompt || "Empty draft"}</button>)}
 </nav> }));

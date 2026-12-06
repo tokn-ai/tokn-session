@@ -1,0 +1,38 @@
+.dashboard-coordinator-setup, .dashboard-coordinator-setup form, .dashboard-coordinator-setup fieldset {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+
+.dashboard-coordinator-setup {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.dashboard-coordinator-setup h2, .dashboard-coordinator-setup p { margin: 0; }
+.dashboard-coordinator-setup p { overflow-wrap: anywhere; }
+.dashboard-coordinator-setup button { justify-self: start; }
+.dashboard-coordinator-setup fieldset {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.dashboard-coordinator-setup label { display: grid; min-width: 0; gap: 5px; }
+.dashboard-coordinator-setup .dashboard-coordinator-setup__consent { display: flex; align-items: center; gap: 8px; }
+.dashboard-coordinator-setup fieldset p { grid-column: 1 / -1; }
+.dashboard-coordinator-setup input:not([type="checkbox"]), .dashboard-coordinator-setup select, .dashboard-coordinator-setup textarea {
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 9px;
+  color: inherit;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  font: inherit;
+}
+.dashboard-coordinator-setup textarea { resize: vertical; }
+.dashboard-coordinator-setup__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.dashboard-coordinator-setup__actions:empty { display: none; }

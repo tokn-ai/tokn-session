@@ -6,16 +6,16 @@ fn main() {
   #[cfg(desktop)]
   {
     tokn_session_viewer::relay_child::run_if_requested();
-    if let Some(result) = tokn_swarm::run_workspace_observer_if_requested() {
+    if let Some(result) = tokn_coordinator::run_workspace_observer_if_requested() {
       if let Err(error) = result {
-        eprintln!("Tokn Swarm observer could not run: {error}");
+        eprintln!("Tokn worker observer could not run: {error}");
         std::process::exit(1);
       }
       return;
     }
-    if let Some(result) = tokn_swarm::run_workspace_coordinator_if_requested() {
+    if let Some(result) = tokn_coordinator::run_workspace_coordinator_if_requested() {
       if let Err(error) = result {
-        eprintln!("Tokn Swarm coordinator broker could not run: {error}");
+        eprintln!("Tokn coordinator broker could not run: {error}");
         std::process::exit(1);
       }
       return;

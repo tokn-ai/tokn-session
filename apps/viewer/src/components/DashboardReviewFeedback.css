@@ -1,0 +1,29 @@
+.dashboard-review-feedback, .dashboard-review-feedback__form, .dashboard-review-feedback__form label {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.dashboard-review-feedback {
+  justify-items: start;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.dashboard-review-feedback p { margin: 0; overflow-wrap: anywhere; }
+.dashboard-review-feedback__form { width: 100%; justify-items: start; }
+.dashboard-review-feedback__form label { width: 100%; }
+.dashboard-review-feedback__form .dashboard-review-feedback__route { grid-template-columns: auto 1fr; align-items: baseline; }
+.dashboard-review-feedback__form textarea {
+  min-width: 0;
+  resize: vertical;
+  padding: 8px 10px;
+  color: inherit;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  font: inherit;
+}
+
+.dashboard-review-feedback__actions { display: flex; flex-wrap: wrap; gap: 8px; }

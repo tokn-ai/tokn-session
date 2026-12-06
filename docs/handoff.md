@@ -4,12 +4,14 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Current Status
 
-`tokn-swarm` is a local workspace experiment built on `tokn-session`. Teammates
-share a project brief, tasks, and handoff notes through Git. Each teammate can
-launch independent Grok sessions in parallel, inspect their local results, and
-continue the exact native sessions. See the [Swarm experiment](../crates/swarm/README.md).
+`tokn-coordinator` is the project CLI built on `tokn-session`. Teammates share
+a brief, tasks, and handoff notes through Git. They can launch parallel local
+workers, inspect their results, and continue the exact native sessions.
+Dashboard is the team workspace in the Viewer desktop app. Existing project
+boards, profiles, and receipts work with the renamed CLI.
+[Tokn Coordinator](../crates/coordinator/README.md)
 
-Swarm also previews Git worktrees and bases, dispatches through the local Tokn
+Tokn Coordinator also previews Git worktrees and bases, dispatches through the local Tokn
 daemon, and recovers exact receipts and session control status across CLI
 invocations. The local dispatch record links the task to the Git target and
 daemon request before launch. A loopback project service imports the Git board
@@ -70,7 +72,7 @@ client's Tokn daemon. The shared project provides the first brief and the
 native session stays with the client. `project coordinator send --task TASK
 --at BOARD_REVISION` sends the selected task as reference material alongside
 a private outcome from stdin. First delivery checks membership and the board
-revision from the task view. Swarm records the original intent and native
+revision from the task view. Tokn Coordinator records the original intent and native
 message fingerprints separately, so `coordinator send-status` and exact
 replay can recover the result after a board change. Ordinary private sends
 continue while the host is offline. The Grok and OpenCode fixture opt-in is
@@ -152,7 +154,7 @@ Explicit coordinator imports include the same pin. State format 15 retains the
 handoff, and upgraded V2 clients opt in to its private peer response fields.
 Fresh approvals, change requests, and comments use one verified GitHub CLI
 credential to check the linked PR and submit the review. After the GitHub
-read, Swarm rechecks project access and the selected open PR, epoch, and
+read, Tokn Coordinator rechecks project access and the selected open PR, epoch, and
 commit pair before reserving a private request. A same-epoch CI update can
 arrive during the check. The original project member and GitHub account can
 inspect the saved request with
@@ -237,7 +239,7 @@ shows the latest shared result. Native controls open on the original runner.
 When a worker reports that it needs input, attention links its owner to
 `project answer JOB --interactive` on the original runner. The terminal opens
 the live permission or question, shows the offered choices and waits for
-confirmation. Swarm checks the original worker and displayed request again
+confirmation. Tokn Coordinator checks the original worker and displayed request again
 before saving and sending the answer. Its private request ID works with
 `project answer-status`. The shared task shows the responsible runner and
 whether input is still needed.
@@ -277,13 +279,13 @@ receipt identifies its epoch, commits, and delivery status. Repeating the
 original `feedback` request returns a saved receipt before contacting GitHub.
 For a new note, optionally pass `--expect-epoch` along with both exact commits.
 The original runner can preview the exact worker revision and confirm opening
-its first PR. Swarm publishes an absent remote branch with an empty-ref lease,
+its first PR. Tokn Coordinator publishes an absent remote branch with an empty-ref lease,
 records the GitHub creation intent privately, and uses the request's marker to
 recover a lost response. It verifies both commits and branches before linking
 the PR. A separate review samples that revision's CI.
 The launching runner can publish a chosen clean checkout commit as an exact
 fast-forward of the linked PR head. The Git push requires the reviewed head to
-still be current. Swarm reads back the remote head and updates shared CI when
+still be current. Tokn Coordinator reads back the remote head and updates shared CI when
 GitHub confirms the expected base and new head.
 Typed peer requests and results have participant-only views and
 separate revisions. Each member can import a selected peer message into their
@@ -297,7 +299,7 @@ The project attention view
 groups worker input, job interruptions, failed checks, reviews and incoming
 peer requests. The launching runner can inspect the exact worktree for a job
 and assess cleanup eligibility from live worker state, Git registration and
-base ancestry. Grok coordinators can opt into session-scoped Swarm tools over
+base ancestry. Grok coordinators can opt into session-scoped Dashboard project tools over
 reverse ACP. Scoped OpenCode 2.3.2 coordinators use a dedicated authenticated
 native server and private local MCP bridge. The bridge checks the reserved
 native session ID on each call. Tokn retains per-use native approval and
@@ -305,7 +307,7 @@ restores the same managed session. Both providers can plan shared tasks,
 exchange peer requests and replies,
 and launch workers using a teammate's exact local checkout approvals. They can
 read the contents of a selected shared artifact by ID. Native tool permissions
-use the existing local controls. `scripts/test-swarm-docker.sh` runs the
+use the existing local controls. `scripts/test-coordinator-docker.sh` runs the
 dispatch-to-squash scenario with real Grok processes, separate client state,
 loopback model and forge fixtures, and a real bare Git remote. The reviewer
 picks up a handed-off task, launches a worker from their own approved
@@ -344,7 +346,7 @@ with the Pi and OpenCode direct workers.
 admission, after admission, and after daemon submission. It checks
 passive status, one native worker on retry, and teammate privacy.
 The two-person acceptance run with real GitHub CI remains a subsequent milestone.
-Swarm's local operator watches follow daemon events for an exact job or private
+Tokn Coordinator's local operator watches follow daemon events for an exact job or private
 coordinator and refresh on reconnect. Use `project job JOB --local --watch`
 on the launching runner or `project coordinator watch` on the coordinator
 client. The worker watch pauses while it cannot verify project access. The
@@ -359,7 +361,7 @@ interrupt a later turn. An uncertain creation Stop remains unknown if its
 original response was lost. `SWARM_FIXTURE_STOP_RECEIPTS=1` exercises interrupted
 Grok worker and coordinator requests and same-ID recovery during a later turn.
 During native creation, a startup event can advance the live cache while a
-state or pending-request query is in flight. Swarm's first input waits for
+state or pending-request query is in flight. Tokn Coordinator's first input waits for
 bounded recovery of those reads on the exact created session. The original
 message then uses its durable receipt and is admitted once. The isolated
 OpenCode fixture records the worker's creation and replay evidence before
@@ -373,10 +375,10 @@ runner, `project answer-status JOB --request-id ID` checks its exact receipt
 even after the prompt clears. An identical retry reads the same outcome, and
 the local record retains confirmed evidence across daemon restarts. Grok and
 OpenCode can recover a lost reply through the authenticated local daemon.
-Pi returns `unknown` when its acknowledgement was lost. Swarm does not repeat
+Pi returns `unknown` when its acknowledgement was lost. Tokn Coordinator does not repeat
 an uncertain answer. `SWARM_FIXTURE_ANSWER_RECEIPTS=1` tests an interrupted
 submit and a lost native reply with Grok permissions and OpenCode questions.
-Swarm stores a private fingerprint before submitting a worker or coordinator
+Tokn Coordinator stores a private fingerprint before submitting a worker or coordinator
 follow-up. An exact request ID can inspect the retained receipt without
 sending again. `send-status` lists private request metadata or checks a single
 request without the message text. A missing native receipt stays unconfirmed.

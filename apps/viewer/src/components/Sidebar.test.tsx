@@ -231,12 +231,12 @@ describe("Sidebar session identity", () => {
 
   it("offers Dashboard as a separate destination and marks it current when selected", () => {
     const open = vi.fn();
-    renderSidebar([], [], null, undefined, "time", { on_workspace_open: vi.fn(), on_swarm_open: open, swarm_selected: true });
+    renderSidebar([], [], null, undefined, "time", { on_workspace_open: vi.fn(), on_dashboard_open: open, dashboard_selected: true });
     const destinations = within(screen.getByRole("navigation", { name: "Viewer destinations" }));
-    const swarm = destinations.getByRole("button", { name: "Dashboard" });
-    expect(swarm).toHaveAttribute("aria-current", "page");
+    const dashboard = destinations.getByRole("button", { name: "Dashboard" });
+    expect(dashboard).toHaveAttribute("aria-current", "page");
     expect(destinations.getByRole("button", { name: "Workspace" })).not.toHaveAttribute("aria-current");
-    fireEvent.click(swarm);
+    fireEvent.click(dashboard);
     expect(open).toHaveBeenCalledOnce();
   });
 
