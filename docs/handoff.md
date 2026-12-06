@@ -17,7 +17,14 @@ matching subagents directly. The sidebar shares the active queue, search,
 providers and ordering. **Workspace** returns to the inbox. Cmd/Ctrl+K focuses
 session search on desktop and opens the drawer on phones. The conversation
 header can search loaded prompts. Readers can return to their previous position
-after a jump, including across live updates. User prompts, work disclosures,
+after a jump, including across live updates. Loaded earlier turns survive live
+refreshes and host recovery: smaller replacements backfill to the oldest loaded
+prompt before reaching the timeline. History pages count user prompts across
+promptless Codex executions; output arriving during backfill preserves existing
+event positions, and header-only prefixes do not create an extra page.
+Empty Codex/Pi rollouts keep their indexed headers without background body reads;
+their first nonempty revision schedules normal indexing.
+User prompts, work disclosures,
 agent replies and transient native output share one reading column. The
 session title opens metadata and **Show technical events**, which reveals token
 usage and routine lifecycle records. Completed bookkeeping-only segments leave

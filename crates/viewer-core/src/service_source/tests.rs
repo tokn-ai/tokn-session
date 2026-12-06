@@ -936,3 +936,105 @@ fn lazy_codex_prepend_preserves_existing_event_positions_across_pages() {
     assert_eq!(after[&message], position);
   }
 }
+
+fn lazy_codex_turn_fixture(continuations: usize) -> (TempDir, PathBuf, SessionReader) {
+  let directory = TempDir::new().unwrap();
+  let path = directory.path().join("rollout-lazy-turns.jsonl");
+  let mut rows = vec![serde_json::json!({"type":"session_meta","payload":{"id":"lazy","cwd":"/tmp"}})];
+  for index in 0..8 {
+    rows.push(
+      serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":format!("turn-{index}")}}),
+    );
+    rows.push(
+      serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":format!("prompt-{index}")}}),
+    );
+    for continuation in 0..continuations {
+      rows.push(serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":format!("continued-{index}-{continuation}")}}));
+      rows.push(serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Still working"}]}}));
+    }
+  }
+  std::fs::write(
+    &path,
+    rows.into_iter().map(|row| format!("{row}\n")).collect::<String>(),
+  )
+  .unwrap();
+  let reader = SessionReader::open(
+    CatalogEntry {
+      key: "lazy".into(),
+      provider: Provider::Codex,
+      header: serde_json::from_value(serde_json::json!({"id":"lazy","path":path})).unwrap(),
+    },
+    false,
+    directory.path().into(),
+    None,
+    true,
+    PresentationSource::Provider,
+  )
+  .unwrap();
+  (directory, path, reader)
+}
+
+fn lazy_codex_prompt_positions(reader: &SessionReader) -> std::collections::BTreeMap<String, usize> {
+  let mut positions = std::collections::BTreeMap::new();
+  for index in 0..reader.snapshot.records.len() {
+    let (record, start) = reader.snapshot.records.read(index).unwrap();
+    for (offset, event) in record.record.events.into_iter().enumerate() {
+      if let tokn_session_core::AgentEvent::Message(message) = event
+        && message.role == tokn_session_core::Role::User
+      {
+        positions.insert(message.text, reader.snapshot.event_base + start + offset);
+      }
+    }
+  }
+  positions
+}
+
+#[test]
+fn lazy_codex_prepend_preserves_positions_when_live_output_arrives_before_backfill() {
+  use std::io::Write;
+  let updates = [
+    vec![
+      serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"New live output"}]}}),
+    ],
+    vec![
+      serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-8"}}),
+      serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"prompt-8"}}),
+    ],
+  ];
+  for (new_turns, update) in updates.into_iter().enumerate() {
+    let (_directory, path, mut reader) = lazy_codex_turn_fixture(0);
+    let before = lazy_codex_prompt_positions(&reader);
+    let generation = reader.snapshot.generation.clone();
+    let cursor = reader.snapshot.event_base;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    for row in update {
+      writeln!(file, "{row}").unwrap();
+    }
+    assert!(reader.ensure_history(Some((None, Some(cursor)))).unwrap());
+    assert_eq!(reader.snapshot.generation, generation);
+    let after = lazy_codex_prompt_positions(&reader);
+    let start = reader
+      .snapshot
+      .records
+      .window_start(None, Some(cursor - reader.snapshot.event_base));
+    assert_eq!(reader.snapshot.records.retained_turns(start), 6 + new_turns);
+    for (message, position) in before {
+      assert_eq!(after[&message], position);
+    }
+  }
+}
+
+#[test]
+fn lazy_codex_pages_count_user_prompts_instead_of_promptless_execution_starts() {
+  let (_directory, _path, mut reader) = lazy_codex_turn_fixture(4);
+  reader.ensure_history(Some((None, None))).unwrap();
+  let initial_start = reader.snapshot.records.window_start(None, None);
+  assert_eq!(reader.snapshot.records.retained_turns(initial_start), 3);
+  let before = reader.snapshot.event_base + initial_start;
+  reader.ensure_history(Some((None, Some(before)))).unwrap();
+  let start = reader
+    .snapshot
+    .records
+    .window_start(None, Some(before - reader.snapshot.event_base));
+  assert_eq!(reader.snapshot.records.retained_turns(start), 6);
+}

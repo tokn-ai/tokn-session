@@ -151,23 +151,44 @@ impl SessionReader {
     if !self.snapshot.has_earlier {
       return Ok(false);
     }
-    let expand = match window {
-      None => Some(None),
-      Some((_, before)) if before.is_some_and(|before| before <= self.snapshot.event_base) => {
-        Some(Some(crate::service_history::HISTORY_TURNS))
-      }
-      _ => None,
-    };
-    let Some(turns) = expand else {
-      return Ok(false);
-    };
-    self
-      .codex_history
-      .as_mut()
-      .ok_or("Missing lazy Codex reader")?
-      .expand(turns);
+    let before = window.and_then(|(_, before)| before);
+    let generation = self.snapshot.generation.clone();
     self.preserve_window_anchor = true;
-    let result = self.poll();
+    let result = (|| {
+      let mut changed = false;
+      let mut batch = crate::service_history::HISTORY_TURNS;
+      while self.snapshot.has_earlier {
+        let turns = self.snapshot.records.retained_turns(0);
+        let needs_history = match window {
+          None => true,
+          Some(_) => match before {
+            Some(before) => {
+              let local = before.saturating_sub(self.snapshot.event_base);
+              turns - self.snapshot.records.retained_turns(local) < crate::service_history::HISTORY_TURNS
+            }
+            None => turns < crate::service_history::INITIAL_HISTORY_TURNS,
+          },
+        };
+        if !needs_history {
+          break;
+        }
+        // Native executions can continue without a user prompt. Expand until
+        // the same user-turn boundary used by delivery is actually available.
+        // Grow the batch to avoid repeatedly rebuilding long work-only runs.
+        self
+          .codex_history
+          .as_mut()
+          .ok_or("Missing lazy Codex reader")?
+          .expand(window.map(|_| batch));
+        let advanced = self.poll()?;
+        changed |= advanced;
+        if !advanced || (before.is_some() && self.snapshot.generation != generation) {
+          break;
+        }
+        batch = batch.saturating_mul(2);
+      }
+      Ok(changed)
+    })();
     self.preserve_window_anchor = false;
     result
   }
@@ -338,7 +359,7 @@ impl SessionReader {
       if self.preserve_window_anchor
         && let Some((id, position)) = &anchor
         && let Some(index) = shapes.iter().position(|(candidate, _)| candidate == id)
-        && shapes[index..] == self.window_shapes
+        && shapes[index..].starts_with(&self.window_shapes)
       {
         base = position
           .checked_sub(shapes[..index].iter().map(|(_, events)| events).sum::<usize>())

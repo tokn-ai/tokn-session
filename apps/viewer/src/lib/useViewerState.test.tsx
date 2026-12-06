@@ -520,6 +520,34 @@ describe("sidebar view preference", () => {
 });
 
 describe("retained session turns", () => {
+  it.each([false, true])("backfills a smaller live replacement before publishing it over loaded earlier turns (reset: %s)", async reset => {
+    let emit: ((change: RelayChange) => void) | undefined;
+    vi.mocked(listenForRelayChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
+    const row = toolEventPage().events[0];
+    const prompt = (key: string) => ({ ...row, event_key: key, slot_key: key, type: "message", role: "user" });
+    const recent = { ...toolEventPage(), events: [prompt("recent")], previous_cursor: "earlier" };
+    const expanded = { ...recent, events: [prompt("older"), ...recent.events], previous_cursor: null };
+    const replacement = { ...recent, events: [...recent.events, prompt("latest")], previous_cursor: "restore" };
+    const restored = { ...expanded, events: [...expanded.events, prompt("latest")] };
+    const backfill = deferred<EventPageResponse>();
+    vi.mocked(loadEventPage).mockResolvedValueOnce(recent).mockResolvedValueOnce(expanded)
+      .mockResolvedValueOnce(replacement).mockReturnValueOnce(backfill.promise);
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, "a");
+    await waitFor(() => expect(result.current.events).toEqual(recent.events));
+    act(() => result.current.loadOlderEvents());
+    await waitFor(() => expect(result.current.events).toEqual(expanded.events));
+
+    act(() => emit?.({ session_key: "a", reset }));
+    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(4));
+    expect(result.current.events).toEqual(expanded.events);
+    expect(loadEventPage).toHaveBeenLastCalledWith({ session_key: "a", window_mode: "earlier", direction: "backward", cursor: "restore" }, expect.any(Function));
+    await act(async () => { backfill.resolve(restored); });
+    await waitFor(() => expect(result.current.events).toEqual(restored.events));
+    expect(result.current.olderCursor).toBeNull();
+  });
+
   it("loads earlier turns as one retained window and restores them on returning to a cached session", async () => {
     const sessions = [session("a"), session("b")];
     vi.mocked(listSessions).mockResolvedValue({ sessions, next_cursor: null, source_errors: [], pending_providers: [] });
