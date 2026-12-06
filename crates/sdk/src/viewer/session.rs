@@ -205,6 +205,36 @@ mod tests {
   const REQUEST_ID: &str = "e05acf1e-f4cf-4050-8083-31ef8f242642";
 
   #[test]
+  fn sdk_handshake_reports_stale_and_missing_protocol() {
+    let older_protocol = SDK_PROTOCOL_VERSION - 1;
+    for (reply, reported) in [
+      (Ok(json!({"protocol_version": older_protocol})), Some(older_protocol)),
+      (
+        Err(DaemonError::Rejected {
+          status: 404,
+          message: "Unknown Viewer API route".into(),
+        }),
+        None,
+      ),
+    ] {
+      run(async {
+        let result = Client::connect_remote(move |command, payload| {
+          assert_eq!((command, payload), ("sdk_info", json!({})));
+          ready(reply.clone())
+        })
+        .await;
+        assert!(matches!(
+          result,
+          Err(Error::IncompatibleDaemon {
+            expected: SDK_PROTOCOL_VERSION,
+            actual,
+          }) if actual == reported
+        ));
+      });
+    }
+  }
+
+  #[test]
   fn exact_receipt_reads_send_only_the_saved_identity() {
     for command in [
       "lookup_session_input_receipt",

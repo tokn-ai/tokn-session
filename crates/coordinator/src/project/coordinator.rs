@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::managed::{
   ActionStatus, ControlResult, CreationPhase, FirstInputState, Managed, Receipt, ReceiptMismatch, SessionStatus,
+  is_incompatible_daemon,
 };
 use crate::project::Credential;
 use crate::project::cli::{self, StopRequest};
@@ -414,7 +415,7 @@ pub(super) async fn send_task(
         let (daemon, receipt) = prepare_follow_up(path, coordinator, context, operation_slot)
           .await
           .map_err(|error| {
-            if error.is::<TaskIntakeError>() {
+            if error.is::<TaskIntakeError>() || is_incompatible_daemon(&error) {
               error
             } else {
               TaskIntakeError::CoordinatorUnavailable.into()

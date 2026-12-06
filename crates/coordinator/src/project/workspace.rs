@@ -223,6 +223,7 @@ pub enum WorkspaceError {
   DispatchUnconfirmed,
   DispatchObserverUnavailable,
   CoordinatorUnavailable,
+  CoordinatorIncompatible,
   CoordinatorChanged,
   CoordinatorTaskChanged,
   InvalidCoordinatorOutcome,
@@ -282,6 +283,7 @@ impl fmt::Display for WorkspaceError {
       Self::CoordinatorUnavailable => {
         "The private coordinator is unavailable on this client. Check the local coordinator."
       }
+      Self::CoordinatorIncompatible => "The local Tokn daemon uses an incompatible Viewer API version.",
       Self::CoordinatorChanged => "The selected private coordinator changed. Refresh its status before sending.",
       Self::CoordinatorTaskChanged => {
         "The selected task or board revision changed. Select the current task before sending."

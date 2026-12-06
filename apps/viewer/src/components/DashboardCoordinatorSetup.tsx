@@ -1,11 +1,12 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { DASHBOARD_COORDINATOR_PROBLEMS } from "../lib/dashboardCoordinatorErrors";
 import { confirmDashboardCoordinatorStart, getDashboardCoordinatorStartStatus, previewDashboardCoordinatorStart } from "../lib/tauri";
 import {
   DASHBOARD_COORDINATOR_PROVIDERS, type DashboardCoordinatorProviderName, type DashboardCoordinatorStartError,
   type DashboardCoordinatorStartPreview, type DashboardCoordinatorStartStatus,
 } from "../lib/types";
 import {
-  DASHBOARD_COORDINATOR_PROBLEMS, dashboardCoordinatorProviderLabel, useDashboardCoordinator, validDashboardCoordinatorMessage,
+  dashboardCoordinatorProviderLabel, useDashboardCoordinator, validDashboardCoordinatorMessage,
 } from "./DashboardTaskCoordinator";
 import { dashboardErrorCode } from "./DashboardWorktreeInspection";
 import "./DashboardCoordinatorSetup.css";
@@ -53,10 +54,12 @@ export function DashboardCoordinatorSetup({ connection_id, board_revision, membe
   const [problem, setProblem] = useState<DashboardCoordinatorStartError | null>(null);
   const in_flight = useRef(false);
   const inspected = useRef<string | null>(null);
-  const may_preview = Boolean(connection_id && target && "coordinator" in target && !coordinator);
+  const incompatible = problem === "coordinator_incompatible"
+    || (target !== null && "problem" in target && target.problem === "coordinator_incompatible");
+  const may_preview = Boolean(connection_id && target && "coordinator" in target && !coordinator && !incompatible);
 
   function begin(action: NonNullable<typeof busy>): boolean {
-    if (!connection_id || in_flight.current) return false;
+    if (!connection_id || incompatible || in_flight.current) return false;
     in_flight.current = true;
     setBusy(action);
     setProblem(null);
@@ -122,18 +125,18 @@ export function DashboardCoordinatorSetup({ connection_id, board_revision, membe
     ? launch_id : coordinator?.status !== "ready" ? coordinator?.coordinator_id : undefined;
 
   useEffect(() => {
-    if (!connection_id || !target || !recover_id || busy) return;
+    if (!connection_id || !target || !recover_id || busy || incompatible) return;
     const key = JSON.stringify([connection_id, recover_id]);
     if (inspected.current === key) return;
     inspected.current = key;
     void checkStartup(recover_id);
-  }, [connection_id, target, recover_id, busy]);
+  }, [connection_id, target, recover_id, busy, incompatible]);
 
   useEffect(() => {
-    if (!connection_id || !target || !launch_id || launch?.status !== "pending" || busy || problem) return;
+    if (!connection_id || !target || !launch_id || launch?.status !== "pending" || busy || problem || incompatible) return;
     const timer = setTimeout(() => void checkStartup(launch_id), 1500);
     return () => clearTimeout(timer);
-  }, [connection_id, target, launch, launch_id, busy, problem]);
+  }, [connection_id, target, launch, launch_id, busy, problem, incompatible]);
 
   const preview_current = preview?.board_revision === board_revision;
   const may_confirm = launch?.status === "reserved" && (!coordinator || coordinator.coordinator_id === launch_id)
@@ -169,11 +172,11 @@ export function DashboardCoordinatorSetup({ connection_id, board_revision, membe
     {!connection_id ? <p className="dashboard-workspace__muted" role="status">Reconnect to manage your coordinator.</p>
       : target && "problem" in target ? <>
         <p className="dashboard-workspace__notice" role="alert">{PROBLEMS[target.problem]}</p>
-        <button className="secondary-button" type="button" onClick={refresh} disabled={busy !== null}>Refresh coordinator</button>
+        {!incompatible && <button className="secondary-button" type="button" onClick={refresh} disabled={busy !== null}>Refresh coordinator</button>}
       </> : !target ? <p className="dashboard-workspace__muted" role="status">Checking coordinator setup…</p>
       : coordinator ? <p>{member_name}’s {dashboardCoordinatorProviderLabel(coordinator.provider)} coordinator
           {coordinator.status === "ready" ? " · Ready" : coordinator.status === "pending" ? " · Starting" : " · Unavailable"}</p>
-      : !launch && !editing && <button className="secondary-button" type="button" onClick={() => setEditing(true)}>Set up coordinator</button>}
+      : !launch && !editing && !incompatible && <button className="secondary-button" type="button" onClick={() => setEditing(true)}>Set up coordinator</button>}
     {may_preview && editing && !launch && <form onSubmit={(event) => void inspectCheckout(event)}>
       <fieldset disabled={busy !== null}>
         <label>Provider
@@ -217,13 +220,13 @@ export function DashboardCoordinatorSetup({ connection_id, board_revision, membe
         <div><dt>Tool access</dt><dd>{launch.preview.tools_enabled ? "Scoped Dashboard tools" : "Private conversation"}</dd></div>
         <div><dt>Board revision</dt><dd>{launch.preview.board_revision}</dd></div>
       </dl>
-      {busy === null && launch.status !== "previewed" && <p role="status">{launch.status === "check_required"
+      {!incompatible && busy === null && launch.status !== "previewed" && <p role="status">{launch.status === "check_required"
         ? "Check whether this start request reached the coordinator."
         : launch.status === "missing" ? "Preview the setup again to start a coordinator." : START_STATUS[launch.status]}</p>}
       {launch.status === "previewed" && !preview_current && <p className="dashboard-workspace__notice" role="alert">
         The shared board changed. Preview the setup again before starting.
       </p>}
-      {(launch.status === "previewed" || launch.status === "reserved") && <form onSubmit={(event) => void confirm(event)}>
+      {!incompatible && (launch.status === "previewed" || launch.status === "reserved") && <form onSubmit={(event) => void confirm(event)}>
         <label>{launch.status === "reserved" ? "Original first message" : "First message"}
           <textarea value={first_message} rows={3} disabled={!connection_id || busy !== null} required
             onChange={(event) => setFirstMessage(event.target.value)} />
@@ -234,14 +237,14 @@ export function DashboardCoordinatorSetup({ connection_id, board_revision, membe
         </button>
       </form>}
       <div className="dashboard-coordinator-setup__actions">
-        {(launch.status === "check_required" || launch.status === "pending" || launch.status === "reserved" || launch.status === "unavailable")
+        {!incompatible && (launch.status === "check_required" || launch.status === "pending" || launch.status === "reserved" || launch.status === "unavailable")
           && <button className="secondary-button" type="button" disabled={!connection_id || busy !== null}
             onClick={() => void checkStartup(launch.preview.request_id)}>Check startup status</button>}
         {(launch.status === "previewed" || launch.status === "missing") && may_preview &&
           <button className="secondary-button" type="button" disabled={busy !== null} onClick={changeSetup}>Change setup</button>}
       </div>
     </>}
-    {coordinator && !launch && coordinator.status !== "ready" && <button className="secondary-button" type="button"
+    {coordinator && !launch && !incompatible && coordinator.status !== "ready" && <button className="secondary-button" type="button"
       disabled={!connection_id || busy !== null} onClick={() => void checkStartup(coordinator.coordinator_id)}>Check startup status</button>}
     {busy && <p role="status">{busy === "preview" ? "Inspecting the worktree…" : busy === "confirm" ? "Starting your private coordinator…" : "Checking startup status…"}</p>}
     {problem && <p className="dashboard-workspace__notice" role="alert">{PROBLEMS[problem]}</p>}

@@ -583,6 +583,7 @@ fn error_code(error: WorkspaceError) -> &'static str {
     WorkspaceError::DispatchUnconfirmed => "dispatch_unconfirmed",
     WorkspaceError::DispatchObserverUnavailable => "dispatch_observer_unavailable",
     WorkspaceError::CoordinatorUnavailable => "coordinator_unavailable",
+    WorkspaceError::CoordinatorIncompatible => "coordinator_incompatible",
     WorkspaceError::CoordinatorChanged => "coordinator_changed",
     WorkspaceError::CoordinatorTaskChanged => "coordinator_task_changed",
     WorkspaceError::InvalidCoordinatorOutcome => "invalid_coordinator_outcome",

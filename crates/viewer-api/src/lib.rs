@@ -64,7 +64,7 @@ struct ApiState {
 pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
 /// Version of the SDK contract served by the Viewer API.
-pub const SDK_PROTOCOL_VERSION: u32 = 36;
+pub const SDK_PROTOCOL_VERSION: u32 = 37;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct SdkInfo {

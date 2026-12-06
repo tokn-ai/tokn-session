@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Runtime, State, WebviewWindow};
 use tokn_coordinator::workspace::{WorkspaceConnection, WorkspaceCoordinatorConversation, WorkspaceError};
 use tokn_session_sdk::{
-  Client, InputDeliveryStatus, InteractionResponse, PermissionDecision,
+  Client, Error as SdkError, InputDeliveryStatus, InteractionResponse, PermissionDecision,
   viewer::{
     EventPage, EventPageRequest, HistoryWindowMode, PageDirection, RespondSessionInteractionRequest,
     SessionInteractions, SessionInteractionsRequest, ViewerProvider,
@@ -200,12 +200,12 @@ pub(crate) async fn swarm_respond_coordinator_interaction<R: Runtime>(
         if request.request_id.is_nil() || !permits_response(&request.response) {
           return Err(WorkspaceError::CoordinatorChanged);
         }
-        let daemon = coordinator_daemon().await?;
         let workspace = &connection.connection;
         let conversation = workspace
           .coordinator_conversation(request.coordinator_id, None)
           .await?
           .ok_or(WorkspaceError::CoordinatorUnavailable)?;
+        let daemon = coordinator_daemon().await?;
         // The daemon checks the exact callback and runtime for new answers.
         // Retry receipts may remain available after the callback closes.
         let receipt = daemon
@@ -238,7 +238,10 @@ pub(crate) async fn swarm_respond_coordinator_interaction<R: Runtime>(
 async fn coordinator_daemon() -> Result<Client, WorkspaceError> {
   Client::connect()
     .await
-    .map_err(|_| WorkspaceError::CoordinatorUnavailable)?
+    .map_err(|error| match error {
+      SdkError::IncompatibleDaemon { .. } => WorkspaceError::CoordinatorIncompatible,
+      _ => WorkspaceError::CoordinatorUnavailable,
+    })?
     .ok_or(WorkspaceError::CoordinatorUnavailable)
 }
 
