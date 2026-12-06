@@ -46,7 +46,16 @@ that shape because its begin-time workspace is optional. Chunk, commit and abort
 omit workspace. Incompatible schemas fail closed without a fallback or replay.
 
 New sessions use native deferred persistence so the first V4 input admission
-materializes history before its command ledger. Live requests expose
+materializes history before its command ledger. Verified CLI 0.18.0 also accepts
+an explicit replacement of all file-backed MCP servers during creation or cold
+resume. The supplied endpoints use absolute stdio commands and session isolation.
+The replacement enables MCP and retains native plugin and host precedence. A
+resident session keeps its configuration, and omitting the override on a fresh
+managed runtime restores inheritance. The adapter checks the native lifecycle
+generation before sending input. Cold resume can fail if its snapshot exceeds
+transport limits. Native MCP catalog loading remains asynchronous.
+
+Live requests expose
 per-use tool approval or denial, AskUserQuestion choices, multiple selections,
 written answers and option notes, and ExitPlanMode approval or plan feedback.
 Only a retained native callback authorizes a response. Reannouncements keep one

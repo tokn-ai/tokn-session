@@ -40,9 +40,7 @@ impl Store {
   }
 
   fn read(&self) -> Result<Saved, String> {
-    let saved = tokn_session_storage::read_private_json::<Saved>(&self.path, MAX_STATE_BYTES)?.unwrap_or_default();
-    validate(&saved)?;
-    Ok(saved)
+    read_saved(&self.path)
   }
 
   pub fn latest(&self, request_id: &str) -> Result<Option<CreationSnapshot>, String> {
@@ -53,6 +51,24 @@ impl Store {
         .into_iter()
         .find(|receipt| receipt.request_id == request_id),
     )
+  }
+
+  pub fn retained_session_profile(
+    &self,
+    session_key: &str,
+    history: &VerifiedSessionDescriptor,
+  ) -> Result<Option<String>, String> {
+    retained_session_profile(&self.path, session_key, history)
+  }
+
+  pub fn retained_native_input_guard(
+    &self,
+    provider: Provider,
+    native_id: &str,
+    session_key: Option<&str>,
+    profile_id: &str,
+  ) -> Result<Option<[u8; 32]>, String> {
+    retained_native_input_guard(&self.path, provider, native_id, session_key, profile_id)
   }
 
   pub fn lease(&self, request_id: &str) -> Result<RequestLease, String> {
@@ -125,6 +141,7 @@ impl Store {
         || current.model != receipt.model
         || current.coordinator_tools != receipt.coordinator_tools
         || current.planned_native_id != receipt.planned_native_id
+        || current.native_input_guard != receipt.native_input_guard
       {
         return Err("Immutable creation intent changed".into());
       }
@@ -136,6 +153,166 @@ impl Store {
     })
     .map(|_| ())
   }
+}
+
+fn read_saved(path: &Path) -> Result<Saved, String> {
+  let saved = tokn_session_storage::read_private_json::<Saved>(path, MAX_STATE_BYTES)?.unwrap_or_default();
+  validate(&saved)?;
+  Ok(saved)
+}
+
+pub(super) fn retained_session_profile(
+  state_path: &Path,
+  session_key: &str,
+  history: &VerifiedSessionDescriptor,
+) -> Result<Option<String>, String> {
+  if session_key.is_empty() || session_key.len() > 8192 || session_key.chars().any(char::is_control) {
+    return Err("Invalid verified session key".into());
+  }
+  let source = history.history_path().ok_or("Verified history source is missing")?;
+  let native = history.native();
+  let saved = read_retained(state_path)?;
+  let mut profile = None;
+  for receipt in &saved.receipts {
+    // A write may have succeeded without returning an acknowledgement or
+    // publishing a history key. The reserved native ID retains this guard.
+    if guarded_identity(receipt, history.provider(), &native.native_id) {
+      check_guard_history_key(receipt, Some(session_key))?;
+      if !same_path(&receipt.working_directory, &native.working_directory)
+        || receipt
+          .created
+          .as_ref()
+          .and_then(|created| created.native.history_path.as_deref())
+          .is_some_and(|path| !same_path(path, source))
+      {
+        return Err("The guarded creation receipt does not match the verified session history".into());
+      }
+      if profile.replace(guard_profile_id(receipt)?).is_some() {
+        return Err("More than one creation receipt matches the verified session history".into());
+      }
+      continue;
+    }
+    if receipt.session_key.as_deref() != Some(session_key) {
+      continue;
+    }
+    let (profile_id, native_id, recorded_source) = match (&receipt.created, receipt.phase) {
+      (Some(_), CreationPhase::Admitted | CreationPhase::NativeCreateUncertain) => continue,
+      (Some(created), _) => (
+        created.profile_id.as_str(),
+        created.native.native_id.as_str(),
+        created.native.history_path.as_deref(),
+      ),
+      (None, CreationPhase::NativeCreateUncertain) => {
+        let Some(native_id) = receipt.planned_native_id.as_deref() else {
+          continue;
+        };
+        let Some(profile_id) = receipt
+          .runtime_plan
+          .as_ref()
+          .map(|plan| plan.configuration.id.as_str())
+          .or_else(|| receipt.runtime.as_ref().map(|selection| selection.profile_id.as_str()))
+        else {
+          continue;
+        };
+        (profile_id, native_id, None)
+      }
+      (None, _) => continue,
+    };
+    if receipt.provider != history.provider()
+      || native_id != native.native_id
+      || !same_path(&receipt.working_directory, &native.working_directory)
+      || recorded_source.is_some_and(|path| !same_path(path, source))
+    {
+      return Err("The creation receipt does not match the verified session history".into());
+    }
+    if profile.replace(profile_id).is_some() {
+      return Err("More than one creation receipt matches the verified session history".into());
+    }
+  }
+  Ok(profile.map(str::to_owned))
+}
+
+pub(super) fn retained_native_input_guard(
+  state_path: &Path,
+  provider: Provider,
+  native_id: &str,
+  session_key: Option<&str>,
+  profile_id: &str,
+) -> Result<Option<[u8; 32]>, String> {
+  if !valid_native_id(native_id) {
+    return Err("Invalid native identity for guarded input".into());
+  }
+  validate_profile_id(profile_id)?;
+  let saved = read_retained(state_path)?;
+  let mut guard = None;
+  for receipt in &saved.receipts {
+    if !guarded_identity(receipt, provider, native_id) {
+      continue;
+    }
+    check_guard_history_key(receipt, session_key)?;
+    let expected = guard_profile_id(receipt)?;
+    if expected != profile_id && !(is_discovered_profile(expected) && is_discovered_profile(profile_id)) {
+      return Err("The guarded session belongs to a different saved runtime profile".into());
+    }
+    if guard.is_some() {
+      return Err("More than one creation receipt guards this native session".into());
+    }
+    guard = receipt.native_input_guard;
+  }
+  Ok(guard)
+}
+
+fn read_retained(path: &Path) -> Result<Saved, String> {
+  read_saved(path).map_err(|_| {
+    "Could not read the session creation receipts. Check the daemon's private state before reconnecting.".into()
+  })
+}
+
+pub(super) fn retained_coordinator_for_native(
+  state_path: &Path,
+  provider: Provider,
+  native_id: &str,
+) -> Result<Option<CreationSnapshot>, String> {
+  if !valid_native_id(native_id) {
+    return Err("Invalid native session identity".into());
+  }
+  let saved = read_retained(state_path)?;
+  find_coordinator_receipt(saved.receipts.iter(), provider, native_id)
+}
+
+fn guarded_identity(receipt: &CreationSnapshot, provider: Provider, native_id: &str) -> bool {
+  receipt.native_input_guard.is_some()
+    && receipt.provider == provider
+    && receipt.planned_native_id.as_deref() == Some(native_id)
+}
+
+fn guard_profile_id(receipt: &CreationSnapshot) -> Result<&str, String> {
+  receipt
+    .runtime_plan
+    .as_ref()
+    .map(|plan| plan.configuration.id.as_str())
+    .or_else(|| receipt.runtime.as_ref().map(|selection| selection.profile_id.as_str()))
+    .ok_or_else(|| "The guarded creation receipt lacks its selected runtime profile".into())
+}
+
+fn check_guard_history_key(receipt: &CreationSnapshot, session_key: Option<&str>) -> Result<(), String> {
+  if let (Some(saved), Some(current)) = (receipt.session_key.as_deref(), session_key)
+    && saved != current
+  {
+    return Err("The guarded creation receipt belongs to a different session history".into());
+  }
+  Ok(())
+}
+
+fn is_discovered_profile(profile_id: &str) -> bool {
+  uuid::Uuid::parse_str(profile_id).is_ok_and(|id| id.get_version_num() == 8)
+}
+
+fn same_path(saved: &Path, verified: &Path) -> bool {
+  if saved == verified {
+    return true;
+  }
+  matches!((saved.canonicalize(), verified.canonicalize()), (Ok(saved), Ok(verified)) if saved == verified)
 }
 
 fn update_saved(path: &Path, mut update: impl FnMut(Option<Saved>) -> Result<Saved, String>) -> Result<Saved, String> {
@@ -192,6 +369,7 @@ fn validate_receipt(receipt: &CreationSnapshot) -> Result<(), String> {
       || (receipt.provider == Provider::OpenCode && receipt.planned_native_id.is_none())
       || receipt.runtime.is_some()
       || receipt.model.is_some()
+      || receipt.native_input_guard.is_some()
       || !receipt
         .runtime_plan
         .as_ref()
@@ -199,6 +377,12 @@ fn validate_receipt(receipt: &CreationSnapshot) -> Result<(), String> {
     {
       return Err("Invalid coordinator tool receipt".into());
     }
+  }
+  if receipt.native_input_guard.is_some() {
+    if receipt.planned_native_id.is_none() {
+      return Err("The guarded creation receipt lacks its planned native identity".into());
+    }
+    validate_profile_id(guard_profile_id(receipt)?)?;
   }
   if let Some(plan) = &receipt.runtime_plan {
     let selection = plan.shared_runtime_selection()?;

@@ -5,13 +5,57 @@ use crate::{
   repository::ViewerRepository,
   rpc_profiles::{RpcCredentials, RpcRuntimeProfileInput, RpcSaveProfileRequest},
   session_supervisor::{CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus},
-  workspace::{CreateProjectSessionRequest, ManagedSessionRequest, RegisterProjectRequest},
+  workspace::{
+    CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, CreateSessionWithMcpRequest,
+    ManagedSessionRequest, RegisterProjectRequest,
+  },
 };
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
+use tokn_grok_protocol::subagents::GrokSubagent;
 use tokn_interaction_core::creation::FirstInputState;
 use tokn_interaction_core::runtime::NativeSessionDescriptor;
 use tokn_interaction_core::{Capabilities, SessionTarget};
+
+#[tokio::test]
+async fn codex_app_tool_launch_refuses_an_attached_profile_before_native_startup() {
+  use crate::workspace::CodexDynamicTool;
+
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::Codex, directory.path().to_path_buf());
+  let project = project(&service, &directory.path().join("project"));
+  let peer = CodexPeer::start(
+    directory.path().join("thread.jsonl"),
+    project.folder_path.clone().into(),
+    false,
+  )
+  .await;
+  let profile = save_profile(&service, LiveProvider::Codex, peer.endpoint.clone(), None, true).await;
+  let mut creation = request(&project);
+  creation.runtime_profile_id = Some(profile);
+  creation.runtime_revision = Some(service.get_rpc_runtime_profiles().await.unwrap().revision);
+  let error = service
+    .create_session_with_extensions(CreateSessionWithExtensionsRequest {
+      creation,
+      initial_mcp_servers: Vec::new(),
+      initial_grok_subagents: Vec::new(),
+      initial_opencode_tool_denials: Default::default(),
+      initial_zcode_subagent_configuration: None,
+      initial_hidden_tools: Default::default(),
+      initial_codex_dynamic_tools: vec![CodexDynamicTool {
+        namespace: "fixture_app".into(),
+        name: "inspect_item".into(),
+        description: "Read a fixture item".into(),
+        input_schema: json!({"type":"object", "properties": {}}),
+      }],
+    })
+    .await
+    .unwrap_err();
+  assert!(error.message.contains("require a managed Codex runtime"));
+  assert_eq!(peer.count("initialize"), 0);
+  assert!(service.sessions.runtimes.inventory().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
 
 struct Repository {
   provider: ViewerProvider,
@@ -126,13 +170,22 @@ async fn save_zcode_fixture(
   requests: &Path,
   capabilities: Value,
   snapshot: Option<Value>,
+  lifecycle_file: Option<&Path>,
 ) {
   use sha2::{Digest, Sha256};
+  use std::os::unix::fs::PermissionsExt;
   let history = tokn_session_zcode::ZCodeSessionSource::new(None)
     .database_path()
     .unwrap();
   let database_id = format!("{:x}", Sha256::digest(history.to_str().unwrap().as_bytes()));
-  let script = r#"
+  let script = r#"#!/bin/sh
+    if [ "$1" = --version ]; then
+      printf 'version\n' >> "$FIXTURE_VERSION_PROBES"
+      printf '0.18.0\n'
+      exit 0
+    fi
+    # Without a lifecycle fixture, intentionally invalidate the launch witness.
+    if [ -z "$FIXTURE_LIFECYCLE" ]; then printf '\n# started fixture\n' >> "$0"; fi
     printf '{"method":"startup/storageState","params":{"databaseKind":"session","phase":"ready","databaseId":"%s"}}\n' "$FIXTURE_DATABASE_ID"
     while IFS= read -r request; do
       printf '%s\n' "$request" >> "$FIXTURE_REQUESTS"
@@ -144,6 +197,9 @@ async fn save_zcode_fixture(
           [ -n "$FIXTURE_SNAPSHOT" ] || exit 2
           result=$(printf '%s' "$FIXTURE_SNAPSHOT" | sed "s/\"sessionId\":\"sess_fixture\"/\"sessionId\":\"$session_id\"/g") ;;
         *'"method":"session/subscribe"'*) result=$(printf '{"sessionId":"%s"}' "$session_id") ;;
+        *'"method":"session/lifecycle/getState"'*)
+          native_state=$(cat "$FIXTURE_LIFECYCLE") || exit 2
+          result=$(printf '{"sessionId":"%s","state":"%s","generation":1,"revision":1}' "$session_id" "$native_state") ;;
         *'"method":"v4/command"'*)
           command_id=$(printf '%s' "$request" | sed -n 's/.*"commandId":"\([^"]*\)".*/\1/p')
           result=$(printf '{"commandId":"%s","status":"accepted","revisionAtDecision":1,"result":{"type":"inputAccepted","delivery":"startNow","inputId":"%s"}}' "$command_id" "$command_id") ;;
@@ -152,6 +208,9 @@ async fn save_zcode_fixture(
       printf '{"id":%s,"result":%s}\n' "$request_id" "$result"
     done
   "#;
+  let executable = requests.with_file_name("zcode-fixture");
+  std::fs::write(&executable, script).unwrap();
+  std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
   let current = service.get_rpc_runtime_profiles().await.unwrap();
   service
     .save_rpc_runtime_profile(RpcSaveProfileRequest {
@@ -161,14 +220,24 @@ async fn save_zcode_fixture(
         name: "ZCode creation fixture".into(),
         provider: LiveProvider::ZCode,
         mode: RpcRuntimeMode::Managed,
-        executable: Some("/bin/sh".into()),
-        arguments: vec!["-c".into(), script.into()],
+        executable: Some(executable.to_string_lossy().into_owned()),
+        arguments: Vec::new(),
         working_directory: Some(project.folder_path.clone()),
         endpoint: None,
         environment: Some(BTreeMap::from([
           ("FIXTURE_DATABASE_ID".into(), database_id),
           ("FIXTURE_REQUESTS".into(), requests.to_string_lossy().into_owned()),
+          (
+            "FIXTURE_VERSION_PROBES".into(),
+            requests.with_extension("version.txt").to_string_lossy().into_owned(),
+          ),
           ("FIXTURE_CAPABILITIES".into(), capabilities.to_string()),
+          (
+            "FIXTURE_LIFECYCLE".into(),
+            lifecycle_file
+              .map(|path| path.to_string_lossy().into_owned())
+              .unwrap_or_default(),
+          ),
           (
             "FIXTURE_SNAPSHOT".into(),
             snapshot.map(|value| value.to_string()).unwrap_or_default(),
@@ -180,6 +249,28 @@ async fn save_zcode_fixture(
     })
     .await
     .unwrap();
+}
+
+#[cfg(unix)]
+fn zcode_fixture_snapshot(
+  project: &crate::workspace::RegisteredProject,
+  selection: &Value,
+  supports_images: bool,
+) -> Value {
+  json!({
+    "protocol":{"name":"ZCode Protocol","version":1},
+    "session":{
+      "sessionId":"sess_fixture", "sessionKind":"interactive", "model":selection,
+      "workspace":{"workspaceKey":project.folder_path,"workspacePath":project.folder_path}
+    },
+    "projection":{"sessionId":"unknown","status":"idle","turnCount":0},
+    "runtime":{"stateRevision":0,"pendingRequestIds":[]},
+    "settings":{"model":{"current":selection,"available":[{
+      "ref":{"providerId":"fixture","modelId":"vision"}, "label":"Vision",
+      "properties":{"inputFormat":{"supportsImage":supports_images}},
+      "reasoning":{"levels":[{"value":"low"},{"value":"high"}],"defaultLevel":"high"}
+    }]}}
+  })
 }
 
 struct CodexPeer {
@@ -195,6 +286,16 @@ impl CodexPeer {
   }
 
   async fn start_with_model(history: PathBuf, cwd: PathBuf, supports_images: bool, actual_model: &'static str) -> Self {
+    Self::start_with_rollout(history, cwd, supports_images, actual_model, true).await
+  }
+
+  async fn start_with_rollout(
+    history: PathBuf,
+    cwd: PathBuf,
+    supports_images: bool,
+    actual_model: &'static str,
+    write_rollout_on_turn_start: bool,
+  ) -> Self {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -227,13 +328,13 @@ impl CodexPeer {
             let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = frame else { break };
             let request: Value = serde_json::from_str(&text).unwrap();
             requests.lock().unwrap().push(request.clone());
-            let Some(id) = request.get("id") else { continue };
+            let (Some(id), Some(method)) = (request.get("id"), request["method"].as_str()) else { continue };
             let thread = |active: bool| json!({
               "id":"created-codex", "cwd":cwd, "path":history, "ephemeral":false,
               "status":{"type":if active {"active"} else {"idle"}},
               "model":actual_model, "modelProvider":"test", "turns":[],
             });
-            let result = match request["method"].as_str().unwrap() {
+            let result = match method {
               "initialize" => json!({"userAgent":"creation-test"}),
               "thread/start" => {
                 assert!(!history.exists(), "native history must remain deferred until first input");
@@ -245,8 +346,8 @@ impl CodexPeer {
               "thread/turns/list" => json!({"data":if active {vec![json!({"id":"test-turn","status":"inProgress","items":[]})]}else{Vec::new()},"nextCursor":null}),
               "model/list" => json!({"data":[{"id":"test-model","model":"test-model","displayName":"Test","inputModalities":if supports_images {vec!["text","image"]}else{vec!["text"]}}],"nextCursor":null}),
               "turn/start" => {
-                if !history.exists() {
-                  std::fs::write(&history, format!("{}\n", json!({"type":"session_meta","payload":{"id":"created-codex","cwd":cwd,"timestamp":"2026-10-25T00:00:00Z","model_provider":"test"}}))).unwrap();
+                if write_rollout_on_turn_start && !history.exists() {
+                  write_codex_fixture_rollout(&history, &cwd);
                 }
                 active = true;
                 json!({"turn":{"id":"test-turn","status":"inProgress","items":[]}})
@@ -297,6 +398,16 @@ impl Drop for CodexPeer {
   }
 }
 
+fn write_codex_fixture_rollout(path: &Path, cwd: &Path) {
+  let row = json!({
+    "type": "session_meta",
+    "payload": {"id": "created-codex", "cwd": cwd, "timestamp": "2026-10-25T00:00:00Z", "model_provider": "test"},
+  });
+  let staged = path.with_extension("pending");
+  std::fs::write(&staged, format!("{row}\n")).unwrap();
+  std::fs::rename(staged, path).unwrap();
+}
+
 fn request(project: &crate::workspace::RegisteredProject) -> CreateProjectSessionRequest {
   CreateProjectSessionRequest {
     coordinator_tools: None,
@@ -309,6 +420,200 @@ fn request(project: &crate::workspace::RegisteredProject) -> CreateProjectSessio
     runtime_revision: None,
     runtime_plan_id: None,
     model: None,
+  }
+}
+
+#[tokio::test]
+async fn codex_delayed_history_reaches_a_passive_viewer_subscription() {
+  assert_delayed_codex_history_publication(false).await;
+}
+
+#[tokio::test]
+async fn codex_delayed_history_reaches_a_passive_viewer_subscription_after_restart() {
+  assert_delayed_codex_history_publication(true).await;
+}
+
+async fn assert_delayed_codex_history_publication(restart_before_publication: bool) {
+  let directory = tempfile::tempdir().unwrap();
+  let physical_history_root = directory.path().canonicalize().unwrap().join("codex");
+  let state_dir = directory.path().join("viewer");
+  std::fs::create_dir(&physical_history_root).unwrap();
+  #[cfg(unix)]
+  let history_root = {
+    let alias = directory.path().join("codex-alias");
+    std::os::unix::fs::symlink(&physical_history_root, &alias).unwrap();
+    alias
+  };
+  #[cfg(not(unix))]
+  let history_root = physical_history_root.clone();
+  let history = history_root.join("delayed.jsonl");
+  let service = persistent_codex_fixture(&history_root, &state_dir);
+  let project = project(&service, &directory.path().join("project"));
+  let cwd = PathBuf::from(&project.folder_path);
+  let peer = CodexPeer::start_with_rollout(
+    physical_history_root.join("delayed.jsonl"),
+    cwd.clone(),
+    true,
+    "test-model",
+    false,
+  )
+  .await;
+  save_profile(&service, LiveProvider::Codex, peer.endpoint.clone(), None, true).await;
+  let runtime = crate::runtime::ViewerRuntime::start(service.clone());
+  let mut events = runtime.events.subscribe();
+  let creation = request(&project);
+  let request_id = creation.request_id.clone();
+  service.create_project_session(creation).await.unwrap();
+
+  let pending = wait_for_creation_event(&service, &mut events, &request_id, CreationPhase::HistoryPending).await;
+  assert_eq!(pending["creation_input_state"], "accepted");
+  assert_eq!(pending["session_id"], "created-codex");
+  assert!(pending["session_key"].is_null());
+  assert_eq!(peer.count("thread/start"), 1);
+  assert_eq!(peer.count("turn/start"), 1);
+  assert!(!history.exists());
+
+  // The pending event is emitted before the workflow's final publication
+  // attempt. Its durable lease is released only after that attempt returns.
+  // Keep history absent until then, so that attempt cannot satisfy this test.
+  let lease_path = state_dir.join(format!("session-create-{request_id}.lease"));
+  let lease = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      if let Some(lease) = tokn_session_storage::try_acquire_private_lock(&lease_path).unwrap() {
+        return lease;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("the original creation worker still holds its request lease");
+  let receipt_request = ManagedSessionRequest {
+    request_id: Some(request_id.clone()),
+    session_key: None,
+  };
+  let retained = service
+    .get_managed_session_receipt(receipt_request.clone())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(retained.creation_phase, Some(CreationPhase::HistoryPending));
+  assert!(retained.session_key.is_none());
+  drop(lease);
+
+  let (service, runtime, mut events) = if restart_before_publication {
+    drop(events);
+    drop(runtime);
+    service.sessions.shutdown().await;
+    drop(service);
+
+    let service = persistent_codex_fixture(&history_root, &state_dir);
+    let pending = service
+      .get_managed_session_receipt(receipt_request.clone())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(pending.creation_phase, Some(CreationPhase::HistoryPending));
+    assert_eq!(pending.creation_input_state, Some(FirstInputState::Accepted));
+    assert_eq!(pending.session_id.as_deref(), Some("created-codex"));
+    assert!(pending.session_key.is_none());
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+    let retained_project = service
+      .session_index
+      .get_registered_project(&project.project_id)
+      .unwrap()
+      .expect("the restarted Viewer lost the registered project");
+    assert_eq!(retained_project.folder_path, project.folder_path);
+    let runtime = crate::runtime::ViewerRuntime::start(service.clone());
+    let events = runtime.events.subscribe();
+    (service, runtime, events)
+  } else {
+    (service, runtime, events)
+  };
+
+  assert!(!history.exists());
+  write_codex_fixture_rollout(&history, &cwd);
+  let published = wait_for_creation_event(&service, &mut events, &request_id, CreationPhase::Ready).await;
+  assert_eq!(published["creation_input_state"], "accepted");
+  assert_eq!(published["session_id"], "created-codex");
+  let key = published["session_key"].as_str().expect("missing verified session key");
+  let locator = decode_session_key(key).unwrap();
+  assert_eq!(locator.provider, ViewerProvider::Codex);
+  assert_eq!(locator.session_id, "created-codex");
+  assert_eq!(locator.source_path, history);
+  assert_eq!(peer.count("thread/start"), 1);
+  assert_eq!(peer.count("turn/start"), 1);
+  assert_eq!(peer.count("thread/resume"), 0);
+  if restart_before_publication {
+    assert_eq!(peer.count("initialize"), 1);
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  }
+
+  drop(events);
+  drop(runtime);
+  service.sessions.shutdown().await;
+  let reopened = persistent_codex_fixture(&history_root, &state_dir);
+  let persisted = reopened
+    .get_managed_session_receipt(receipt_request)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(persisted.session_key.as_deref(), Some(key));
+  assert_eq!(persisted.creation_phase, Some(CreationPhase::Ready));
+  assert_eq!(persisted.creation_input_state, Some(FirstInputState::Accepted));
+  assert!(reopened.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  reopened.sessions.shutdown().await;
+}
+
+fn persistent_codex_fixture(history_root: &Path, state_dir: &Path) -> ViewerService {
+  std::fs::create_dir_all(state_dir).unwrap();
+  let index = SessionIndex::open(&state_dir.join("session-index.sqlite")).unwrap();
+  let repository = Arc::new(Repository {
+    provider: ViewerProvider::Codex,
+    location: history_root.to_path_buf(),
+  });
+  let mut viewer = ViewerService::new_with_index(repository, Arc::new(index));
+  viewer.sessions =
+    crate::session_supervisor::SessionSupervisor::new(Some(state_dir.to_path_buf()), viewer.interactions.clone())
+      .unwrap();
+  viewer
+    .sessions
+    .runtimes
+    .set_discovery_environment(crate::rpc_runtime::discovery::DiscoveryEnvironment::default());
+  viewer
+}
+
+async fn wait_for_creation_event(
+  service: &ViewerService,
+  events: &mut tokio::sync::broadcast::Receiver<crate::runtime::ViewerEvent>,
+  request_id: &str,
+  phase: CreationPhase,
+) -> Value {
+  let phase = json!(phase);
+  let observed = tokio::time::timeout(Duration::from_secs(8), async {
+    loop {
+      let event = events.recv().await.unwrap();
+      for event in event.for_local_viewer() {
+        if event.event == "managed-session-changed"
+          && event.payload["request_id"] == request_id
+          && event.payload["creation_phase"] == phase
+        {
+          return event.payload;
+        }
+      }
+    }
+  })
+  .await;
+  match observed {
+    Ok(event) => event,
+    Err(_) => {
+      let retained = service
+        .get_managed_session_receipt(ManagedSessionRequest {
+          request_id: Some(request_id.into()),
+          session_key: None,
+        })
+        .await;
+      panic!("the passive Viewer subscription did not observe creation phase {phase}. Retained receipt {retained:?}");
+    }
   }
 }
 
@@ -403,6 +708,16 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
   assert!(service.sessions.runtimes.binding(&key).is_some());
   assert_eq!(peer.count("thread/start"), 1);
   assert_eq!(peer.count("turn/start"), 1);
+  let previous_requests = peer.requests.lock().unwrap().len();
+  let attachment = service
+    .attach_session(SessionControlRequest {
+      session_key: key.clone(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(attachment.session_key, key);
+  assert_eq!(attachment.instance_id, receipt.created.unwrap().target.instance_id);
+  assert_eq!(peer.requests.lock().unwrap().len(), previous_requests);
   let input = SubmitSessionInputRequest {
     delivery: None,
     request_id: uuid::Uuid::new_v4().to_string(),
@@ -410,6 +725,7 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
     text: "follow up".into(),
     image_ids: Vec::new(),
     model_selection: None,
+    hidden_tools: Default::default(),
   };
   let first = service.submit_session_input(input.clone()).await.unwrap();
   let duplicate = service.submit_session_input(input).await.unwrap();
@@ -468,6 +784,77 @@ async fn codex_creation_indexes_real_history_and_reuses_one_runtime_for_followup
 }
 
 #[tokio::test]
+async fn cold_rpc_session_with_removed_profile_does_not_activate_the_default() {
+  use crate::rpc_profiles::RpcRemoveProfileRequest;
+  use crate::rpc_runtime::RpcCloseRuntimeRequest;
+
+  let directory = tempfile::tempdir().unwrap();
+  let history_root = directory.path().canonicalize().unwrap().join("codex");
+  std::fs::create_dir(&history_root).unwrap();
+  let service = service(ViewerProvider::Codex, history_root.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let cwd = PathBuf::from(&project.folder_path);
+  let default = CodexPeer::start(history_root.join("default.jsonl"), cwd.clone(), true).await;
+  let selected = CodexPeer::start(history_root.join("selected.jsonl"), cwd, true).await;
+  save_profile(&service, LiveProvider::Codex, default.endpoint.clone(), None, true).await;
+  let profile_id = save_profile(&service, LiveProvider::Codex, selected.endpoint.clone(), None, false).await;
+  let revision = service.get_rpc_runtime_profiles().await.unwrap().revision;
+  let mut creation = request(&project);
+  creation.runtime_profile_id = Some(profile_id.clone());
+  creation.runtime_revision = Some(revision);
+  service.create_project_session(creation.clone()).await.unwrap();
+  let receipt = settled(&service, &creation.request_id).await;
+  let key = receipt.session_key.unwrap();
+  let target = receipt.created.unwrap().target;
+  assert!(
+    service
+      .close_rpc_runtime(RpcCloseRuntimeRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        runtime_id: target.runtime_id,
+        expected_instance_id: target.instance_id,
+      })
+      .await
+      .unwrap()
+      .closed
+  );
+  service
+    .delete_rpc_runtime_profile(RpcRemoveProfileRequest {
+      expected_revision: revision,
+      profile_id,
+    })
+    .await
+    .unwrap();
+
+  let control = || SessionControlRequest {
+    session_key: key.clone(),
+  };
+  let status = service.get_session_control(control()).await.unwrap();
+  assert!(!status.available);
+  assert!(status.message.contains("runtime profile"), "{}", status.message);
+  let attach = service.attach_session(control()).await.unwrap_err();
+  assert_eq!(attach.kind, ErrorKind::Unavailable);
+  assert_eq!(attach.message, status.message);
+  let send = service
+    .submit_session_input(SubmitSessionInputRequest {
+      delivery: None,
+      request_id: uuid::Uuid::new_v4().to_string(),
+      session_key: key,
+      text: "follow up".into(),
+      image_ids: Vec::new(),
+      model_selection: None,
+      hidden_tools: Default::default(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(send.status, InputDeliveryStatus::NotSent);
+  assert_eq!(send.message, status.message);
+  assert_eq!(default.count("initialize"), 0);
+  assert_eq!(selected.count("turn/start"), 1);
+  assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
 async fn rpc_creation_uuid_cannot_admit_pi_while_a_duplicate_rpc_call_observes_it() {
   let directory = tempfile::tempdir().unwrap();
   let history_root = directory.path().join("codex");
@@ -510,6 +897,286 @@ async fn rpc_creation_uuid_cannot_admit_pi_while_a_duplicate_rpc_call_observes_i
   assert!(service.sessions.managed.get(&identity).unwrap().is_none());
   assert_eq!(peer.count("thread/start"), 1);
   assert_eq!(peer.count("turn/start"), 1);
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn prepared_rpc_recovery_requires_the_original_prompt_runtime_and_initial_mcp() {
+  check_prepared_rpc_mcp_receipt(
+    ViewerProvider::Grok,
+    LiveProvider::Grok,
+    McpServer::http("fixture", "https://fixture.example/mcp"),
+  )
+  .await;
+  check_prepared_rpc_mcp_receipt(
+    ViewerProvider::ZCode,
+    LiveProvider::ZCode,
+    McpServer::stdio("fixture", std::env::current_exe().unwrap()),
+  )
+  .await;
+}
+
+async fn check_prepared_rpc_mcp_receipt(provider: ViewerProvider, live_provider: LiveProvider, server: McpServer) {
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(provider, directory.path().join("history"));
+  let project = project(&service, &directory.path().join("project"));
+  let mut creation = request(&project);
+  creation.provider = live_provider;
+  // An unconfigured profile keeps this test independent of installed agents.
+  creation.runtime_profile_id = Some(uuid::Uuid::new_v4().to_string());
+  creation.runtime_revision = Some(1);
+  let exact = || CreateSessionWithMcpRequest {
+    creation: creation.clone(),
+    initial_mcp_servers: vec![server.clone()],
+  };
+  let manager = service.creation_manager().unwrap();
+  assert!(service.get_prepared_session_receipt(exact()).await.unwrap().is_none());
+  assert!(manager.get(&creation.request_id).unwrap().is_none());
+  manager
+    .create(CreationRequest {
+      request_id: creation.request_id.clone(),
+      provider: creation.provider,
+      project_id: creation.project_id.clone(),
+      working_directory: project.folder_path.into(),
+      input: MessageInput {
+        text: creation.prompt.clone(),
+        ..Default::default()
+      },
+      image_ids: Vec::new(),
+      runtime: creation_runtime(&creation).unwrap(),
+      runtime_plan: None,
+      runtime_plan_id: None,
+      model: None,
+      initial_mcp_servers: vec![server.clone()],
+      provider_options: None,
+      coordinator_tools: None,
+    })
+    .await
+    .unwrap();
+  let retained = settled(&service, &creation.request_id).await;
+  let recovered = service.get_prepared_session_receipt(exact()).await.unwrap().unwrap();
+  assert_eq!(recovered.request_id, retained.request_id);
+  assert_eq!(recovered.revision, retained.revision);
+
+  let mut different_prompt = exact();
+  different_prompt.creation.prompt = "different prompt".into();
+  let mut different_revision = exact();
+  different_revision.creation.runtime_revision = Some(2);
+  let mut different_servers = exact();
+  different_servers.initial_mcp_servers.clear();
+  for mismatch in [different_prompt, different_revision, different_servers] {
+    let error = service.get_prepared_session_receipt(mismatch).await.unwrap_err();
+    assert!(error.contains("different content"), "{error}");
+  }
+  assert_eq!(
+    manager.get(&creation.request_id).unwrap().unwrap().revision,
+    retained.revision
+  );
+  assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn prepared_grok_recovery_matches_canonical_definitions_without_launching() {
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::Grok, directory.path().join("history"));
+  let project = project(&service, &directory.path().join("project"));
+  let mut creation = request(&project);
+  creation.provider = LiveProvider::Grok;
+  creation.runtime_profile_id = Some(uuid::Uuid::new_v4().to_string());
+  creation.runtime_revision = Some(1);
+  let alpha = GrokSubagent::new("alpha", "Review", "First fixture definition").unwrap();
+  let beta = GrokSubagent::new("beta", "Inspect", "Second fixture definition").unwrap();
+  let extensions = |initial_grok_subagents| CreateSessionWithExtensionsRequest {
+    creation: creation.clone(),
+    initial_mcp_servers: Vec::new(),
+    initial_grok_subagents,
+    initial_opencode_tool_denials: Default::default(),
+    initial_codex_dynamic_tools: Vec::new(),
+    initial_zcode_subagent_configuration: None,
+    initial_hidden_tools: Default::default(),
+  };
+  let manager = service.creation_manager().unwrap();
+  manager
+    .create(CreationRequest {
+      request_id: creation.request_id.clone(),
+      provider: creation.provider,
+      project_id: creation.project_id.clone(),
+      working_directory: project.folder_path.into(),
+      input: MessageInput {
+        text: creation.prompt.clone(),
+        ..Default::default()
+      },
+      image_ids: Vec::new(),
+      runtime: creation_runtime(&creation).unwrap(),
+      runtime_plan: None,
+      runtime_plan_id: None,
+      model: None,
+      initial_mcp_servers: Vec::new(),
+      provider_options: Some(ProviderCreationOptions::encode(&[&alpha, &beta]).unwrap()),
+      coordinator_tools: None,
+    })
+    .await
+    .unwrap();
+  let retained = settled(&service, &creation.request_id).await;
+  let recovered = service
+    .get_prepared_session_with_extensions_receipt(extensions(vec![beta.clone(), alpha.clone()]))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(recovered.revision, retained.revision);
+  let mut changed = alpha;
+  changed.prompt = "Changed fixture definition".into();
+  for definitions in [Vec::new(), vec![changed, beta]] {
+    let error = service
+      .get_prepared_session_with_extensions_receipt(extensions(definitions))
+      .await
+      .unwrap_err();
+    assert!(error.contains("different content"), "{error}");
+  }
+  assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
+  service.sessions.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_codex_interactions_use_the_bound_thread_without_exposing_human_commands() {
+  use crate::interactions::{RespondSessionInteractionRequest, SessionInteractionsRequest};
+  use tokn_interaction_core::{InteractionKind, InteractionResponse, PermissionDecision, QuestionAnswer};
+
+  let directory = tempfile::tempdir().unwrap();
+  let history = directory.path().canonicalize().unwrap();
+  let service = service(ViewerProvider::Codex, history.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let peer = CodexPeer::start(history.join("created.jsonl"), project.folder_path.clone().into(), true).await;
+  save_profile(&service, LiveProvider::Codex, peer.endpoint.clone(), None, true).await;
+  let creation = request(&project);
+  service.create_project_session(creation.clone()).await.unwrap();
+  let key = settled(&service, &creation.request_id).await.session_key.unwrap();
+  for frame in [
+    json!({"id":"ordinary-approval","method":"item/commandExecution/requestApproval","params":{
+      "threadId":"created-codex","turnId":"test-turn","itemId":"ordinary-item","kind":"command",
+      "command":"printf fixture","reason":"Run the fixture command?","availableDecisions":["decline","accept","acceptForSession"]
+    }}),
+    json!({"id":"ordinary-question","method":"item/tool/requestUserInput","params":{
+      "threadId":"created-codex","turnId":"test-turn","itemId":"question-item","isBlocking":true,
+      "questions":[{"id":"pick","header":"Fixture color","question":"Pick one","options":[{"label":"Blue","description":"Second option"}]}]
+    }}),
+    json!({"id":"desktop-checkpoint","method":"item/commandExecution/requestApproval","params":{
+      "threadId":"created-codex","turnId":"test-turn","itemId":"human-item","kind":"humanCommand",
+      "approvalId":"human-approval","cwd":project.folder_path,"command":"printf checkpoint",
+      "availableDecisions":["accept","decline","cancel"]
+    }}),
+  ] {
+    peer.notifications.send(frame).unwrap();
+  }
+  let list_request = || SessionInteractionsRequest {
+    session_key: key.clone(),
+  };
+  let pending = tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let result = service.list_sdk_session_interactions(list_request()).await.unwrap();
+      if result.interactions.len() >= 2 {
+        break result;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(pending.interactions.len(), 2);
+  assert!(
+    service
+      .list_session_interactions(list_request())
+      .await
+      .unwrap()
+      .interactions
+      .is_empty()
+  );
+  let approval = pending
+    .interactions
+    .iter()
+    .find(|item| item.kind == InteractionKind::Permission)
+    .unwrap();
+  assert_eq!(approval.details.as_deref(), Some("printf fixture"));
+  assert_eq!(
+    approval.permission_decisions,
+    [PermissionDecision::Deny, PermissionDecision::AllowOnce]
+  );
+  let question = pending
+    .interactions
+    .iter()
+    .find(|item| item.kind == InteractionKind::Question)
+    .unwrap();
+  assert_eq!(question.questions[0].options[0].label, "Blue");
+  let respond = |interaction_id: String, response| RespondSessionInteractionRequest {
+    session_key: key.clone(),
+    request_id: uuid::Uuid::new_v4().to_string(),
+    runtime_id: pending.runtime_id.clone().unwrap(),
+    instance_id: pending.instance_id.clone().unwrap(),
+    interaction_id,
+    child_session_id: None,
+    response,
+  };
+  let allow = InteractionResponse::Permission {
+    decision: PermissionDecision::AllowOnce,
+  };
+  let forged = respond("request:\"desktop-checkpoint\"".into(), allow.clone());
+  assert_eq!(
+    service.respond_sdk_session_interaction(forged).await.unwrap().status,
+    InputDeliveryStatus::NotSent
+  );
+  let approve = respond(approval.interaction_id.clone(), allow);
+  assert_eq!(
+    service
+      .respond_session_interaction(approve.clone())
+      .await
+      .unwrap()
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  for request in [
+    approve.clone(),
+    approve,
+    respond(
+      question.interaction_id.clone(),
+      InteractionResponse::Answers {
+        answers: vec![QuestionAnswer {
+          question_id: "pick".into(),
+          answers: vec!["Blue".into()],
+          custom: None,
+        }],
+      },
+    ),
+  ] {
+    assert_eq!(
+      service.respond_sdk_session_interaction(request).await.unwrap().status,
+      InputDeliveryStatus::Accepted
+    );
+  }
+  tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let replies: Vec<_> = peer
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame.get("result").is_some())
+        .cloned()
+        .collect();
+      if replies.len() >= 3 {
+        assert_eq!(replies.len(), 3);
+        assert!(replies.contains(&json!({"id":"desktop-checkpoint","result":{"decision":"decline"}})));
+        assert!(replies.contains(&json!({"id":"ordinary-approval","result":{"decision":"accept"}})));
+        assert!(
+          replies.contains(&json!({"id":"ordinary-question","result":{"answers":{"pick":{"answers":["Blue"]}}}}))
+        );
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap();
   service.sessions.shutdown().await;
 }
 
@@ -623,6 +1290,7 @@ fn receipt(project: &crate::workspace::RegisteredProject, provider: LiveProvider
     runtime_plan_id: None,
     model: None,
     fingerprint: "a".repeat(64),
+    native_input_guard: None,
     revision: 1,
     phase: CreationPhase::HistoryPending,
     planned_native_id: Some(id.into()),
@@ -984,6 +1652,7 @@ async fn zcode_draft_catalog_requires_a_resident_session_and_preserves_native_fa
       &requests,
       json!({"sessionLifecycleWorkspace":supported,"sessionWorkspaceRouting":supported}),
       None,
+      None,
     )
     .await;
     let plan = service
@@ -1013,11 +1682,16 @@ async fn zcode_draft_catalog_requires_a_resident_session_and_preserves_native_fa
         Some(plan.configuration.id.as_str())
       );
     } else {
+      let error = result.unwrap_err();
       assert!(
-        result.is_err(),
-        "native startup errors must not become an empty catalog"
+        error.contains("Could not start or connect ZCode"),
+        "expected a sanitized native startup failure, got: {error}"
       );
     }
+    assert!(
+      !requests.with_extension("version.txt").exists(),
+      "cold model discovery must skip the optional CLI version probe"
+    );
     let native: Vec<Value> = std::fs::read_to_string(&requests)
       .unwrap()
       .lines()
@@ -1043,7 +1717,7 @@ async fn zcode_creation_rejects_unqualified_model_identity_before_starting_nativ
   let service = service(ViewerProvider::ZCode, directory.path().join("history.db"));
   let project = project(&service, &directory.path().join("project"));
   let requests = directory.path().join("requests.jsonl");
-  save_zcode_fixture(&service, &project, &requests, json!({}), None).await;
+  save_zcode_fixture(&service, &project, &requests, json!({}), None, None).await;
   let error = service
     .sessions
     .runtimes
@@ -1077,26 +1751,14 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
     let project = project(&service, &directory.path().join("project"));
     let requests = directory.path().join("requests.jsonl");
     let selection = json!({"providerId":"fixture","modelId":"vision","options":{"reasoningLevel":"low"}});
-    let snapshot = json!({
-      "protocol":{"name":"ZCode Protocol","version":1},
-      "session":{
-        "sessionId":"sess_fixture", "sessionKind":"interactive", "model":selection,
-        "workspace":{"workspaceKey":project.folder_path,"workspacePath":project.folder_path}
-      },
-      "projection":{"sessionId":"unknown","status":"idle","turnCount":0},
-      "runtime":{"stateRevision":0,"pendingRequestIds":[]},
-      "settings":{"model":{"current":selection,"available":[{
-        "ref":{"providerId":"fixture","modelId":"vision"}, "label":"Vision",
-        "properties":{"inputFormat":{"supportsImage":supports_images}},
-        "reasoning":{"levels":[{"value":"low"},{"value":"high"}],"defaultLevel":"high"}
-      }]}}
-    });
+    let snapshot = zcode_fixture_snapshot(&project, &selection, supports_images);
     save_zcode_fixture(
       &service,
       &project,
       &requests,
       json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
       Some(snapshot),
+      None,
     )
     .await;
     // Explicit setup supplies an existing resident; discovery must reuse it.
@@ -1187,6 +1849,17 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
     assert_eq!(creates[1]["params"]["sessionId"], "sess_selected");
     assert_eq!(creates[1]["params"]["model"], selection);
     assert_eq!(creates[1]["params"]["thoughtLevel"], "low");
+    assert_eq!(
+      std::fs::read_to_string(requests.with_extension("version.txt")).unwrap(),
+      "version\n"
+    );
+    assert_eq!(
+      native
+        .iter()
+        .filter(|request| request["method"] == "runtime/capabilities")
+        .count(),
+      1
+    );
     assert!(
       !native
         .iter()
@@ -1196,6 +1869,231 @@ async fn zcode_resident_catalog_verifies_creation_images_and_pins_initial_model_
     assert_eq!(send["params"]["payload"]["modelSelection"], selection);
     service.sessions.shutdown().await;
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unverified_zcode_rejects_masked_first_prompt_before_creating_a_native_session() {
+  use crate::workspace::ManagedSessionStatus;
+
+  let directory = tempfile::tempdir().unwrap();
+  let service = service(ViewerProvider::ZCode, directory.path().join("history.db"));
+  let project = project(&service, &directory.path().join("project"));
+  let requests = directory.path().join("requests.jsonl");
+  save_zcode_fixture(
+    &service,
+    &project,
+    &requests,
+    json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
+    None,
+    None,
+  )
+  .await;
+  let mut creation = request(&project);
+  creation.provider = LiveProvider::ZCode;
+  let attempt = || {
+    let mut request = CreateSessionWithExtensionsRequest::from(CreateSessionWithMcpRequest {
+      creation: creation.clone(),
+      initial_mcp_servers: Vec::new(),
+    });
+    request.initial_hidden_tools = HiddenTools::new(["WebFetch"]).unwrap();
+    request
+  };
+
+  service.create_session_with_extensions(attempt()).await.unwrap();
+  let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let receipt = service
+        .get_prepared_session_with_extensions_receipt(attempt())
+        .await
+        .unwrap()
+        .unwrap();
+      if receipt.status == ManagedSessionStatus::Failed {
+        break receipt;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("The unsupported launch should settle without starting a session");
+  assert_eq!(recovered.request_id, creation.request_id);
+  assert_eq!(recovered.creation_input_state, Some(FirstInputState::NotAttempted));
+  let reason = recovered.message.unwrap();
+  assert!(reason.contains("no verified per-input tool visibility"), "{reason}");
+  assert!(recovered.session_key.is_none());
+  let native = std::fs::read_to_string(requests).unwrap();
+  assert!(!native.contains("session/create"));
+  assert!(!native.contains("v4/command"));
+  service.sessions.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfirmed_zcode_version_allows_plain_attachment_and_refuses_initial_mcp_before_storage() {
+  use tokn_interaction_core::{McpServer, McpTransport, runtime::CreateNativeSessionRequest};
+
+  let directory = tempfile::tempdir().unwrap();
+  let history = directory.path().join("history.db");
+  let service = service(ViewerProvider::ZCode, history.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let requests = directory.path().join("requests.jsonl");
+  let cwd = PathBuf::from(&project.folder_path);
+  let snapshot = zcode_fixture_snapshot(&project, &json!({"providerId":"fixture","modelId":"vision"}), false);
+  save_zcode_fixture(
+    &service,
+    &project,
+    &requests,
+    json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
+    Some(snapshot),
+    None,
+  )
+  .await;
+
+  let error = service
+    .sessions
+    .runtimes
+    .create_native_session_with_options(
+      LiveProvider::ZCode,
+      None,
+      CreateNativeSessionRequest {
+        working_directory: cwd.clone(),
+        native_id: Some("sess_blocked".into()),
+        model: None,
+        initial_mcp_servers: vec![McpServer {
+          name: "fixture".into(),
+          transport: McpTransport::Stdio {
+            command: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+          },
+        }],
+        provider_options: None,
+        requires_per_input_tool_visibility: false,
+      },
+    )
+    .await
+    .err()
+    .expect("a replacement requires verified version support");
+  assert_eq!(error.kind, ErrorKind::Unavailable);
+  // The fixture Viewer has no private MCP directory. Its version error
+  // must take precedence over the storage error and any native creation.
+  assert!(error.message.contains("Could not verify the ZCode CLI version"));
+  assert!(!std::fs::read_to_string(&requests).unwrap().contains("session/create"));
+
+  let created = service
+    .sessions
+    .runtimes
+    .create_native_session(LiveProvider::ZCode, cwd, None, Some("sess_zcode".into()), None)
+    .await
+    .unwrap();
+  assert!(!created.capabilities.session_mcp_apply);
+  let key = register_zcode_fixture_history(&service, &project, &history);
+  service
+    .sessions
+    .runtimes
+    .adopt_created(&created, key.clone())
+    .await
+    .unwrap();
+  let before = std::fs::read(&requests).unwrap();
+  let attachment = service
+    .attach_session(SessionControlRequest {
+      session_key: key.clone(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(attachment.session_key, key);
+  assert_eq!(attachment.instance_id, created.target.instance_id);
+  assert_eq!(std::fs::read(&requests).unwrap(), before);
+  service.sessions.shutdown().await;
+}
+
+#[cfg(unix)]
+fn register_zcode_fixture_history(
+  service: &ViewerService,
+  project: &crate::workspace::RegisteredProject,
+  history: &Path,
+) -> String {
+  let connection = rusqlite::Connection::open(history).unwrap();
+  connection
+    .execute_batch(include_str!("../../../tests/fixtures/zcode/root_session.sql"))
+    .unwrap();
+  connection
+    .execute("update session set directory = ?1", [&project.folder_path])
+    .unwrap();
+  drop(connection);
+  service.refresh_provider_catalog(ViewerProvider::ZCode).unwrap();
+  let header = tokn_session_zcode::ZCodeSessionSource::new(Some(history.to_path_buf()))
+    .session_header_exact("sess_zcode")
+    .unwrap();
+  encode_session_key(&locator_for_header(ViewerProvider::ZCode, &header)).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_zcode_attach_checks_native_mcp_activation_without_reopening_the_session() {
+  let directory = tempfile::tempdir().unwrap();
+  let history = directory.path().join("history.db");
+  let service = service(ViewerProvider::ZCode, history.clone());
+  let project = project(&service, &directory.path().join("project"));
+  let requests = directory.path().join("requests.jsonl");
+  let lifecycle = directory.path().join("lifecycle");
+  std::fs::write(&lifecycle, "ready").unwrap();
+  save_zcode_fixture(
+    &service,
+    &project,
+    &requests,
+    json!({"sessionLifecycleWorkspace":true,"sessionWorkspaceRouting":true}),
+    Some(zcode_fixture_snapshot(
+      &project,
+      &json!({"providerId":"fixture","modelId":"vision"}),
+      false,
+    )),
+    Some(&lifecycle),
+  )
+  .await;
+  let created = service
+    .sessions
+    .runtimes
+    .create_native_session(
+      LiveProvider::ZCode,
+      project.folder_path.clone().into(),
+      None,
+      Some("sess_zcode".into()),
+      None,
+    )
+    .await
+    .unwrap();
+  assert!(created.capabilities.session_mcp_apply);
+  let key = register_zcode_fixture_history(&service, &project, &history);
+  service
+    .sessions
+    .runtimes
+    .adopt_created(&created, key.clone())
+    .await
+    .unwrap();
+  let before = std::fs::read_to_string(&requests).unwrap().len();
+  let request = || SessionControlRequest {
+    session_key: key.clone(),
+  };
+  let attachment = service.attach_session(request()).await.unwrap();
+  assert_eq!(attachment.instance_id, created.target.instance_id);
+  std::fs::write(&lifecycle, "unloaded").unwrap();
+  assert_eq!(
+    service.attach_session(request()).await.unwrap_err().kind,
+    ErrorKind::Conflict
+  );
+  let recorded = std::fs::read_to_string(&requests).unwrap();
+  let checked = recorded[before..]
+    .lines()
+    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+    .collect::<Vec<_>>();
+  assert_eq!(checked.len(), 2);
+  assert!(
+    checked
+      .iter()
+      .all(|call| call["method"] == "session/lifecycle/getState" && call["params"]["sessionId"] == "sess_zcode")
+  );
+  service.sessions.shutdown().await;
 }
 
 #[tokio::test]

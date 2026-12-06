@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "durable_tests.rs"]
+mod durable_tests;
+
 fn request(text: &str) -> SubmitSessionInputRequest {
   SubmitSessionInputRequest {
     delivery: None,
@@ -9,7 +12,35 @@ fn request(text: &str) -> SubmitSessionInputRequest {
     request_id: uuid::Uuid::new_v4().to_string(),
     text: text.into(),
     image_ids: Vec::new(),
+    hidden_tools: HiddenTools::default(),
   }
+}
+
+#[test]
+fn hidden_tools_extend_only_nonempty_input_fingerprints() {
+  let mut legacy = request("prompt");
+  legacy.delivery = Some(crate::DeliveryMode::Queue);
+  let expected: [u8; 32] = Sha256::digest(br#"["session-input-v2","prompt",[],null,"queue"]"#).into();
+
+  let mut wire = serde_json::to_value(&legacy).unwrap();
+  assert!(wire.get("hidden_tools").is_none());
+  assert_eq!(input_fingerprint(&legacy), expected);
+  wire["hidden_tools"] = serde_json::json!([]);
+  let explicit_empty: SubmitSessionInputRequest = serde_json::from_value(wire).unwrap();
+  assert_eq!(input_fingerprint(&explicit_empty), expected);
+
+  let mut hidden = legacy.clone();
+  hidden.hidden_tools = HiddenTools::new(["WebSearch", "WebFetch"]).unwrap();
+  let mut reordered = hidden.clone();
+  reordered.hidden_tools = HiddenTools::new(["WebFetch", "WebSearch"]).unwrap();
+  let mut different = hidden.clone();
+  different.hidden_tools = HiddenTools::new(["WebFetch", "webSearch"]).unwrap();
+  assert_eq!(input_fingerprint(&hidden), input_fingerprint(&reordered));
+  assert_ne!(input_fingerprint(&hidden), input_fingerprint(&different));
+  assert_ne!(input_fingerprint(&hidden), expected);
+  validate_request(&mut hidden).unwrap();
+  hidden.delivery = None;
+  assert!(validate_request(&mut hidden).is_err());
 }
 
 #[tokio::test]
@@ -48,38 +79,54 @@ async fn repeated_requests_deliver_once_and_reject_conflicting_payloads() {
   );
 }
 
-#[test]
-fn omitted_delivery_preserves_legacy_fingerprints() {
-  let mut request = request("hello");
-  assert_eq!(input_fingerprint(&request), Sha256::digest(b"hello").as_slice());
-  request.image_ids = vec!["upload-a".into()];
+#[tokio::test]
+async fn serialized_attachment_payload_cannot_alias_plain_text() {
+  let broker = InputBroker::default();
+  let mut image = request("hello");
+  image.image_ids.push(uuid::Uuid::new_v4().to_string());
+  let mut text = image.clone();
+  text.text = serde_json::to_string(&(&image.text, &image.image_ids)).unwrap();
+  text.image_ids.clear();
+  validate_request(&mut image).unwrap();
+  validate_request(&mut text).unwrap();
+
+  // The former text-only encoding and attachment encoding hashed the same bytes.
   assert_eq!(
-    input_fingerprint(&request),
-    message_fingerprint(&request.text, &request.image_ids)
+    message_fingerprint(&image.text, &image.image_ids),
+    message_fingerprint(&text.text, &text.image_ids),
   );
-  request.model_selection = Some(crate::managed_sessions::MessageModelSelection {
-    model_input_mode: None,
-    model_provider: Some("provider".into()),
-    model_id: "model".into(),
-    expected_revision: "revision".into(),
-    runtime_generation: None,
-  });
-  assert!(
-    serde_json::to_value(request.model_selection.as_ref().unwrap())
+  assert_ne!(input_fingerprint(&image), input_fingerprint(&text));
+  let admitted = broker.submit_with(image, async { Ok(Admission::Accepted) }).await;
+  assert_eq!(admitted.status, InputDeliveryStatus::Accepted);
+  assert!(broker.retained_message_receipt(&text.session_key, &text).is_none());
+  let rejected = broker
+    .submit_with(text, async { panic!("a different input must not dispatch") })
+    .await;
+  assert_eq!(rejected.status, InputDeliveryStatus::NotSent);
+}
+
+#[tokio::test]
+async fn message_lookup_cannot_return_a_control_receipt() {
+  let broker = InputBroker::default();
+  let command = request("control payload");
+  let adopted = broker
+    .submit_control(&command.session_key, command.clone(), async { Ok(Admission::Accepted) })
+    .await;
+  assert_eq!(adopted.status, InputDeliveryStatus::Accepted);
+  for fingerprint in [input_fingerprint(&command), request_fingerprint(&command, true)] {
+    assert!(
+      broker
+        .retained_message_receipt_by_fingerprint(&command.session_key, &command.request_id, &fingerprint)
+        .is_none()
+    );
+  }
+  assert_eq!(
+    broker
+      .retained_control_receipt(&command.session_key, &command)
       .unwrap()
-      .get("model_input_mode")
-      .is_none()
+      .status,
+    InputDeliveryStatus::Accepted
   );
-  let legacy: [u8; 32] = Sha256::digest(
-    serde_json::to_vec(&(
-      &request.text,
-      &request.image_ids,
-      request.model_selection.as_ref().unwrap(),
-    ))
-    .unwrap(),
-  )
-  .into();
-  assert_eq!(input_fingerprint(&request), legacy);
 }
 
 #[test]
@@ -160,14 +207,7 @@ async fn interaction_answer_receipts_are_exact_and_isolated_from_other_input() {
     .submit_control("session-a", control.clone(), async { Ok(Admission::Accepted) })
     .await;
   assert!(lookup("session-a", &message.request_id, &input_fingerprint(&message)).is_none());
-  assert!(
-    lookup(
-      "session-a",
-      &control.request_id,
-      &control_fingerprint(input_fingerprint(&control))
-    )
-    .is_none()
-  );
+  assert!(lookup("session-a", &control.request_id, &request_fingerprint(&control, true)).is_none());
 }
 
 #[tokio::test]
@@ -293,6 +333,248 @@ async fn client_cancellation_does_not_cancel_delivery_or_lose_its_receipt() {
   })
   .await
   .unwrap();
+}
+
+#[tokio::test]
+async fn begin_returns_the_pending_receipt_and_controls_can_complete_the_delivery() {
+  use std::time::Duration;
+
+  let broker = InputBroker::default();
+  let prompt = request("wait for approval");
+  let target = &prompt.session_key;
+  let (started, wait_started) = tokio::sync::oneshot::channel();
+  let (approve, wait_approval) = tokio::sync::oneshot::channel();
+  let pending = tokio::time::timeout(
+    Duration::from_secs(5),
+    broker.begin_custom(target, prompt.clone(), async move {
+      started.send(()).unwrap();
+      wait_approval.await.unwrap();
+      Ok(Admission::Started)
+    }),
+  )
+  .await
+  .expect("begin should return before the native result");
+  assert_eq!(pending.request_id, prompt.request_id);
+  assert_eq!(pending.status, InputDeliveryStatus::Pending);
+  tokio::time::timeout(Duration::from_secs(5), wait_started)
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(broker.has_unresolved(target));
+  assert_eq!(
+    broker.retained_message_receipt(target, &prompt).unwrap().status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .begin_custom(target, prompt.clone(), async {
+        panic!("pending prompt must not replay")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .submit_custom(target, prompt.clone(), async {
+        panic!("the ordinary route shares the same receipt")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  let changed = SubmitSessionInputRequest {
+    text: "different payload".into(),
+    ..prompt.clone()
+  };
+  assert_eq!(
+    broker
+      .begin_custom(target, changed, async { panic!("a conflicting ID must not dispatch") })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  assert_eq!(
+    broker
+      .begin_custom(target, request("another prompt"), async {
+        panic!("the session is busy")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+
+  let response = tokio::time::timeout(
+    Duration::from_secs(5),
+    broker.submit_control(target, request("allow once"), async move {
+      approve.send(()).unwrap();
+      Ok(Admission::Accepted)
+    }),
+  )
+  .await
+  .expect("control should remain available during native delivery");
+  assert_eq!(response.status, InputDeliveryStatus::Accepted);
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let receipt = broker.retained_message_receipt(target, &prompt).unwrap();
+      if receipt.status != InputDeliveryStatus::Pending {
+        assert_eq!(receipt.status, InputDeliveryStatus::Accepted);
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("the detached task should settle the existing receipt");
+  assert!(!broker.has_unresolved(target));
+  let repeat = broker
+    .begin_custom(target, prompt.clone(), async {
+      panic!("completed prompt must not replay")
+    })
+    .await;
+  assert_eq!(repeat.request_id, prompt.request_id);
+  assert_eq!(repeat.status, InputDeliveryStatus::Accepted);
+}
+
+#[tokio::test]
+async fn native_queue_admission_releases_each_pending_input_independently() {
+  use std::time::Duration;
+  use tokio::sync::oneshot;
+
+  let broker = InputBroker::default();
+  let prompt = request("active");
+  let target = &prompt.session_key;
+  let queue = |text| SubmitSessionInputRequest {
+    delivery: Some(crate::DeliveryMode::Queue),
+    ..request(text)
+  };
+  let wait_until_accepted = |message: SubmitSessionInputRequest| {
+    let broker = broker.clone();
+    async move {
+      tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+          let receipt = broker.retained_message_receipt(&message.session_key, &message).unwrap();
+          if receipt.status != InputDeliveryStatus::Pending {
+            assert_eq!(receipt.status, InputDeliveryStatus::Accepted);
+            return receipt;
+          }
+          tokio::task::yield_now().await;
+        }
+      })
+      .await
+      .unwrap()
+    }
+  };
+
+  let (finish_prompt, prompt_result) = oneshot::channel();
+  assert_eq!(
+    broker
+      .begin_custom(target, prompt.clone(), async move {
+        prompt_result.await.unwrap();
+        Ok(Admission::Accepted)
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .begin_custom(target, queue("ordinary path"), async {
+        panic!("host verification is required")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  assert_eq!(
+    broker
+      .begin_native_queue(target, request("ordinary prompt"), async {
+        panic!("Queue delivery must be explicit")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+
+  let first = queue("first follow-up");
+  let (finish_first, queue_result) = oneshot::channel();
+  let pending = broker
+    .begin_native_queue(target, first.clone(), async move {
+      queue_result.await.unwrap();
+      Ok(Admission::Queued)
+    })
+    .await;
+  assert_eq!(pending.request_id, first.request_id);
+  assert_eq!(pending.status, InputDeliveryStatus::Pending);
+  assert_eq!(
+    broker
+      .submit_native_queue(target, first.clone(), async {
+        panic!("a pending queue input must not replay")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  assert_eq!(
+    broker
+      .begin_native_queue(target, queue("another while awaiting confirmation"), async {
+        panic!("only one native queue submission may await confirmation")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+  assert_eq!(
+    broker
+      .submit_control(target, request("respond"), async { Ok(Admission::Accepted) })
+      .await
+      .status,
+    InputDeliveryStatus::Accepted
+  );
+
+  finish_first.send(()).unwrap();
+  let queued = wait_until_accepted(first.clone()).await;
+  assert!(queued.message.contains("queued"));
+  assert_eq!(
+    broker
+      .begin_native_queue(target, first, async {
+        panic!("an accepted queue input must not replay")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Accepted
+  );
+  assert!(broker.begin_transition(target).is_err());
+  let second = queue("second follow-up");
+  let (finish_second, queue_result) = oneshot::channel();
+  assert_eq!(
+    broker
+      .begin_native_queue(target, second.clone(), async move {
+        queue_result.await.unwrap();
+        Ok(Admission::Queued)
+      })
+      .await
+      .status,
+    InputDeliveryStatus::Pending
+  );
+  finish_prompt.send(()).unwrap();
+  wait_until_accepted(prompt.clone()).await;
+  assert!(broker.has_unresolved(target));
+  assert!(broker.begin_transition(target).is_err());
+  assert_eq!(
+    broker
+      .begin_custom(target, request("another prompt"), async {
+        panic!("queue admission is still pending")
+      })
+      .await
+      .status,
+    InputDeliveryStatus::NotSent
+  );
+
+  finish_second.send(()).unwrap();
+  wait_until_accepted(second).await;
+  assert!(!broker.has_unresolved(target));
+  assert!(broker.begin_transition(target).is_ok());
 }
 
 #[tokio::test]

@@ -1,9 +1,9 @@
 use super::*;
 use crate::models::{ListSessionModelsResponse, ModelInputMode, SessionModelState, SessionModelStatus};
-use crate::rpc_runtime::CoordinatorTarget;
+use crate::rpc_runtime::RpcSessionBinding;
 use tokn_interaction_core::{
-  Command, ErrorKind, ImageInput, InputDisposition, InteractionError, MessageInput, Operation, PendingInteraction,
-  Reply,
+  Command, ErrorKind, ImageInput, InputDisposition, InteractionError, MessageInput, ModelIdentity, Operation,
+  PendingInteraction, Reply,
 };
 
 impl SessionSupervisor {
@@ -16,56 +16,17 @@ impl SessionSupervisor {
       .native_recovery(target.provider().ok()?, &target.input.session_id)
   }
 
-  async fn coordinator_plan(
-    &self,
-    target: &VerifiedSession,
-  ) -> Result<Option<tokn_interaction_core::runtime_plan::RuntimePlan>, String> {
-    let provider = match target.input.provider {
-      ViewerProvider::Grok => Provider::Grok,
-      ViewerProvider::OpenCode => Provider::OpenCode,
-      _ => return Ok(None),
-    };
-    let Some(manager) = self.creations.get() else {
-      return if self.creation_path.is_some() {
-        Err("The coordinator creation catalog is unavailable".into())
-      } else {
-        Ok(None)
-      };
-    };
-    let manager = manager.as_ref().map_err(Clone::clone)?;
-    let Some(receipt) = manager.coordinator_for_native(provider, &target.input.session_id)? else {
-      return Ok(None);
-    };
-    if receipt.session_key.as_deref() != Some(&target.session_key) || receipt.working_directory != target.cwd {
-      return Err("The selected history does not match the coordinator's creation receipt".into());
-    }
-    let base = receipt
-      .runtime_plan
-      .ok_or("The coordinator's original runtime plan is unavailable")?;
-    let endpoint = receipt
-      .coordinator_tools
-      .ok_or("The coordinator tool binding is unavailable")?;
-    let runtimes = self.runtimes.clone();
-    let native_id = target.input.session_id.clone();
-    tokio::task::spawn_blocking(move || {
-      runtimes.coordinator_plan(
-        &base,
-        &receipt.request_id,
-        &endpoint,
-        CoordinatorTarget::Restore { native_id: &native_id },
-      )
-    })
-    .await
-    .map_err(|_| "Could not resolve the coordinator runtime")?
-    .map(Some)
-  }
-
   pub(super) async fn rpc_input_status(
     &self,
     target: &VerifiedSession,
     inspect_images: bool,
   ) -> Result<input::InputCapability, DeliveryError> {
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
+    if self.runtimes.binding_needs_recovery(&target.session_key) {
+      return Err(DeliveryError::not_sent(
+        "RPC event loss paused input. Attach all suspended sessions where supported, or close the runtime.",
+      ));
+    }
     if let Some(binding) = self.runtimes.binding(&target.session_key) {
       let snapshot = self
         .runtimes
@@ -102,6 +63,8 @@ impl SessionSupervisor {
       return Ok(input::InputCapability {
         message: if provider == Provider::Qoder {
           "Connected through Qoder ACP. Send submits a prompt; Qoder controls how it is scheduled."
+        } else if provider == Provider::Grok && binding.capabilities.supports(Operation::Queue) {
+          "Connected through Grok Build ACP. Queue adds input during a running turn, using Grok's follow-up settings."
         } else if provider == Provider::Grok {
           "Connected through Grok Build ACP. Send submits a prompt to the bound session."
         } else if provider == Provider::ZCode {
@@ -119,22 +82,16 @@ impl SessionSupervisor {
         recovery.reason.message()
       )));
     }
-    if self
-      .coordinator_plan(target)
+    let (plan, _) = self
+      .resolve_session_resume(target)
       .await
-      .map_err(DeliveryError::not_sent)?
-      .is_some()
-    {
+      .map_err(|error| DeliveryError::not_sent(error.message))?;
+    if tokn_interaction_core::CoordinatorToolEndpoint::is_runtime_profile_id(&plan.configuration.id) {
       return Ok(input::InputCapability {
         message: "Send will resume the verified coordinator with its original tool binding.".into(),
         images_available: provider == Provider::Grok,
       });
     }
-    self
-      .runtimes
-      .activation_ready(provider, &target.cwd)
-      .await
-      .map_err(DeliveryError::not_sent)?;
     Ok(input::InputCapability {
       message: "Send will connect the configured RPC runtime and resume this session.".into(),
       images_available: matches!(
@@ -173,42 +130,21 @@ impl SessionSupervisor {
       }
     }
     let provider = target.provider().map_err(DeliveryError::not_sent)?;
-    let binding = if let Some(plan) = self.coordinator_plan(target).await.map_err(DeliveryError::not_sent)? {
-      let descriptor = target.runtime_descriptor().map_err(DeliveryError::not_sent)?;
+    let binding = {
+      // Order saved configuration edits with cold ZCode activation. Explicit
+      // attach already holds this gate, and input delivery can wait without it.
+      let _configuration_gate = if provider == Provider::ZCode {
+        Some(self.gate(target).await)
+      } else {
+        None
+      };
       self
-        .runtimes
-        .ensure_verified_session(&request.request_id, &target.session_key, plan, descriptor)
+        .ensure_rpc_binding(target, &request.request_id)
         .await
-    } else if self.runtimes.binding(&target.session_key).is_some() {
-      self
-        .runtimes
-        .ensure_session(
-          &request.request_id,
-          &target.session_key,
-          provider,
-          &target.input.session_id,
-          &target.cwd,
-        )
-        .await
-    } else {
-      let descriptor = target.runtime_descriptor().map_err(DeliveryError::not_sent)?;
-      let supervisor = self.clone();
-      let cwd = target.cwd.clone();
-      let provider = descriptor.provider();
-      let plan = tokio::task::spawn_blocking(move || supervisor.resolve_runtime_plan(provider, &cwd, None))
-        .await
-        .map_err(|_| DeliveryError::not_sent("Could not resolve the session runtime"))?
-        .map_err(DeliveryError::not_sent)?;
-      self
-        .runtimes
-        .ensure_verified_session(&request.request_id, &target.session_key, plan, descriptor)
-        .await
-    }
-    .map_err(DeliveryError::not_sent)?;
-    if matches!(provider, Provider::Qoder | Provider::Grok) && !images.is_empty() && !binding.capabilities.image_input {
-      return Err(DeliveryError::not_sent(
-        "This ACP runtime did not advertise image input",
-      ));
+        .map_err(|error| DeliveryError::not_sent(error.message))?
+    };
+    if !request.hidden_tools.is_empty() && !binding.capabilities.per_input_tool_visibility {
+      return Err(DeliveryError::not_sent(input::UNVERIFIED_TOOL_VISIBILITY));
     }
     let model = if let Some(selection) = &request.model_selection {
       if !binding.capabilities.per_input_model {
@@ -226,6 +162,77 @@ impl SessionSupervisor {
     } else {
       None
     };
+    self
+      .dispatch_rpc_message(&binding, request, images, model, provider)
+      .await
+  }
+
+  /// Capture the exact active attachment before the broker reserves native
+  /// queue admission. Queue never connects or reattaches a session on demand.
+  pub(crate) fn grok_queue_binding(&self, target: &VerifiedSession) -> Result<RpcSessionBinding, DeliveryError> {
+    if target.input.provider != ViewerProvider::Grok {
+      return Err(DeliveryError::not_sent("This session does not use Grok"));
+    }
+    let binding = self
+      .runtimes
+      .binding(&target.session_key)
+      .filter(|binding| binding.target.session_id.as_deref() == Some(target.input.session_id.as_str()))
+      .ok_or_else(|| DeliveryError::not_sent("Connect this Grok session before queuing input"))?;
+    let healthy = self
+      .runtimes
+      .binding_snapshot(&target.session_key)
+      .is_some_and(|snapshot| {
+        snapshot.descriptor.provider == Provider::Grok
+          && snapshot.descriptor.runtime_id == binding.target.runtime_id
+          && snapshot.descriptor.instance_id == binding.target.instance_id
+          && snapshot.connected
+          && !snapshot.recovery_required
+          && !snapshot.reattach_required
+      });
+    if !healthy {
+      return Err(DeliveryError::not_sent(
+        "Reconnect this Grok session before queuing input",
+      ));
+    }
+    if !binding.capabilities.supports(Operation::Queue) {
+      return Err(DeliveryError::not_sent(
+        "This Grok runtime does not support native queuing",
+      ));
+    }
+    Ok(binding)
+  }
+
+  pub(crate) async fn submit_grok_queue(
+    &self,
+    binding: RpcSessionBinding,
+    request: SubmitSessionInputRequest,
+    images: Vec<ResolvedImage>,
+  ) -> Result<Admission, DeliveryError> {
+    if request.model_selection.is_some() {
+      return Err(DeliveryError::not_sent(
+        "Grok cannot atomically apply a model override to queued input",
+      ));
+    }
+    // execute_binding rechecks this captured attachment and rejects a change
+    // in the runtime instance instead of activating any replacement.
+    self
+      .dispatch_rpc_message(&binding, request, images, None, Provider::Grok)
+      .await
+  }
+
+  async fn dispatch_rpc_message(
+    &self,
+    binding: &RpcSessionBinding,
+    request: SubmitSessionInputRequest,
+    images: Vec<ResolvedImage>,
+    model: Option<ModelIdentity>,
+    provider: Provider,
+  ) -> Result<Admission, DeliveryError> {
+    if matches!(provider, Provider::Qoder | Provider::Grok) && !images.is_empty() && !binding.capabilities.image_input {
+      return Err(DeliveryError::not_sent(
+        "This ACP runtime did not advertise image input",
+      ));
+    }
     use base64::Engine;
     let images = images
       .into_iter()
@@ -237,13 +244,14 @@ impl SessionSupervisor {
     let reply = self
       .runtimes
       .execute_binding(
-        &binding,
+        binding,
         request.request_id,
         Command::Message {
           input: MessageInput {
             text: request.text,
             images,
             model,
+            hidden_tools: request.hidden_tools,
             ..Default::default()
           },
           delivery: request.delivery.unwrap_or_else(|| rpc_message_delivery(provider)),
@@ -252,6 +260,34 @@ impl SessionSupervisor {
       .await
       .map_err(delivery_error)?;
     admission(reply)
+  }
+
+  /// Bind the existing exact native session without admitting any input.
+  pub(crate) async fn ensure_rpc_binding(
+    &self,
+    target: &VerifiedSession,
+    request_id: &str,
+  ) -> Result<crate::rpc_runtime::RpcSessionBinding, InteractionError> {
+    let provider = target.provider().map_err(InteractionError::unsupported)?;
+    let result = if self.runtimes.binding(&target.session_key).is_some() {
+      self
+        .runtimes
+        .ensure_session(
+          request_id,
+          &target.session_key,
+          provider,
+          &target.input.session_id,
+          &target.cwd,
+        )
+        .await
+    } else {
+      let (plan, descriptor) = self.resolve_session_resume(target).await?;
+      self
+        .runtimes
+        .ensure_verified_session(request_id, &target.session_key, plan, descriptor)
+        .await
+    };
+    result.map_err(InteractionError::uncertain)
   }
 
   /// Query only an existing binding. Model inspection never resumes a thread.
@@ -360,7 +396,15 @@ impl SessionSupervisor {
       .binding(&target.session_key)
       .ok_or_else(|| DeliveryError::not_sent("The live request no longer has an RPC owner"))?;
     self
-      .respond_rpc_binding(target, &binding, request_id, interaction_id, response)
+      .respond_rpc_binding(
+        target,
+        &binding,
+        request_id,
+        Command::Respond {
+          interaction_id,
+          response,
+        },
+      )
       .await
   }
 
@@ -369,22 +413,14 @@ impl SessionSupervisor {
     target: &VerifiedSession,
     binding: &crate::rpc_runtime::RpcSessionBinding,
     request_id: String,
-    interaction_id: String,
-    response: tokn_interaction_core::InteractionResponse,
+    command: Command,
   ) -> Result<Admission, DeliveryError> {
     if self.transport(target).await.map_err(DeliveryError::not_sent)? != SessionTransport::Rpc {
       return Err(DeliveryError::not_sent("This session's control transport changed"));
     }
     match self
       .runtimes
-      .execute_binding(
-        binding,
-        request_id,
-        Command::Respond {
-          interaction_id,
-          response,
-        },
-      )
+      .execute_binding(binding, request_id, command)
       .await
       .map_err(delivery_error)?
     {

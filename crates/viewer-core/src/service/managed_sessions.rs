@@ -1,8 +1,88 @@
+use super::session_creation::SessionCreationExtensions;
 use super::*;
+use crate::rpc_runtime::zcode_subagent_config;
 use crate::workspace::{
-  CreateProjectSessionRequest, ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionSnapshot,
-  SessionCreationError,
+  CreateProjectSessionRequest, CreateSessionWithExtensionsRequest, CreateSessionWithMcpRequest,
+  ManagedSessionDialogResponse, ManagedSessionRequest, ManagedSessionSnapshot, SessionCreationError,
 };
+use tokn_codex_protocol::rpc::validate_codex_dynamic_tools;
+use tokn_grok_protocol::subagents::validate_session_subagents;
+use tokn_interaction_core::creation::ProviderCreationOptions;
+
+fn split_creation_request(
+  request: CreateSessionWithExtensionsRequest,
+) -> Result<(CreateProjectSessionRequest, SessionCreationExtensions), String> {
+  if request.creation.coordinator_tools.is_some() {
+    return Err("Coordinator tools require the authenticated local coordinator launch route".into());
+  }
+  let provider_options = provider_creation_options(&request)?;
+  let extensions = SessionCreationExtensions {
+    provider_options,
+    mcp_servers: request.initial_mcp_servers,
+    hidden_tools: request.initial_hidden_tools,
+  };
+  Ok((request.creation, extensions))
+}
+
+fn provider_creation_options(
+  request: &CreateSessionWithExtensionsRequest,
+) -> Result<Option<ProviderCreationOptions>, String> {
+  use tokn_interaction_core::Provider;
+
+  if !request.initial_hidden_tools.is_empty() && request.creation.provider != Provider::ZCode {
+    return Err("Initial hidden tools require a ZCode launch".into());
+  }
+  let subagents = &request.initial_grok_subagents;
+  match request.creation.provider {
+    Provider::Grok => tokn_interaction_core::validate_mcp_servers(&request.initial_mcp_servers),
+    Provider::ZCode => tokn_interaction_core::validate_zcode_mcp_servers(&request.initial_mcp_servers),
+    _ if !request.initial_mcp_servers.is_empty() => {
+      return Err("Initial session MCP servers require a Grok or ZCode launch".into());
+    }
+    _ => Ok(()),
+  }
+  .map_err(|error| error.message)?;
+  if request.creation.provider != Provider::Grok && !subagents.is_empty() {
+    return Err("Initial Grok subagents require a Grok launch".into());
+  }
+  if !request.initial_opencode_tool_denials.is_empty() && request.creation.provider != Provider::OpenCode {
+    return Err("OpenCode tool denials require an OpenCode launch".into());
+  }
+  if !request.initial_codex_dynamic_tools.is_empty() && request.creation.provider != Provider::Codex {
+    return Err("Dynamic app tools require a managed Codex launch".into());
+  }
+  if request.initial_zcode_subagent_configuration.is_some() && request.creation.provider != Provider::ZCode {
+    return Err("Initial ZCode subagent profiles require a ZCode launch".into());
+  }
+  if let Some(configuration) = &request.initial_zcode_subagent_configuration {
+    let configuration = zcode_subagent_config::canonicalize(configuration.clone()).map_err(|error| error.message)?;
+    if configuration != tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration::Inherit {
+      return ProviderCreationOptions::encode(&configuration)
+        .map(Some)
+        .map_err(|error| error.message);
+    }
+  }
+  if !request.initial_codex_dynamic_tools.is_empty() {
+    validate_codex_dynamic_tools(&request.initial_codex_dynamic_tools)?;
+    return ProviderCreationOptions::encode(&request.initial_codex_dynamic_tools)
+      .map(Some)
+      .map_err(|error| error.message);
+  }
+  if !request.initial_opencode_tool_denials.is_empty() {
+    return ProviderCreationOptions::encode(&request.initial_opencode_tool_denials)
+      .map(Some)
+      .map_err(|error| error.message);
+  }
+  if subagents.is_empty() {
+    return Ok(None);
+  }
+  validate_session_subagents(subagents).map_err(|error| error.to_string())?;
+  let mut definitions: Vec<_> = subagents.iter().collect();
+  definitions.sort_by(|left, right| left.name().cmp(right.name()));
+  ProviderCreationOptions::encode(&definitions)
+    .map(Some)
+    .map_err(|error| error.message)
+}
 
 impl ViewerService {
   pub(super) fn check_managed_workspace(&self) -> Result<(), String> {
@@ -45,19 +125,39 @@ impl ViewerService {
       }
     }
     self
-      .check_managed_workspace()
-      .map_err(SessionCreationError::not_started)?;
-    tokn_interaction_core::managed_sessions::validate_creation_request(&request.pi_request())
-      .map_err(SessionCreationError::not_started)?;
-    if uuid::Uuid::parse_str(&request.request_id)
-      .map(|id| id.to_string())
-      .as_deref()
-      != Ok(request.request_id.as_str())
-    {
+      .admit_project_session(request, SessionCreationExtensions::default())
+      .await
+  }
+
+  pub async fn create_session_with_mcp(
+    &self,
+    request: CreateSessionWithMcpRequest,
+  ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    if request.initial_mcp_servers.is_empty() {
       return Err(SessionCreationError::not_started(
-        "Use a canonical UUID for the creation request ID",
+        "Initial session MCP configuration requires at least one server",
       ));
     }
+    self.create_session_with_extensions(request.into()).await
+  }
+
+  pub async fn create_session_with_extensions(
+    &self,
+    request: CreateSessionWithExtensionsRequest,
+  ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    let (creation, extensions) = split_creation_request(request).map_err(SessionCreationError::not_started)?;
+    self.admit_project_session(creation, extensions).await
+  }
+
+  async fn admit_project_session(
+    &self,
+    request: CreateProjectSessionRequest,
+    extensions: SessionCreationExtensions,
+  ) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+    self
+      .check_managed_workspace()
+      .map_err(SessionCreationError::not_started)?;
+    validate_creation_command(&request).map_err(SessionCreationError::not_started)?;
     let _admission = self.sessions.creation_gate(&request.request_id).await;
     if request.provider == tokn_interaction_core::Provider::Pi {
       if let Ok(manager) = self.creation_manager() {
@@ -86,15 +186,11 @@ impl ViewerService {
       ));
     }
     if request.provider != tokn_interaction_core::Provider::Pi {
-      if let Some(snapshot) = self.existing_rpc_creation(&request).await? {
+      if let Some(snapshot) = self.existing_rpc_creation(&request, &extensions).await? {
         return Ok(snapshot);
       }
     } else {
-      if request.runtime_profile_id.is_some() || request.runtime_revision.is_some() {
-        return Err(SessionCreationError::not_started(
-          "Pi uses its managed-session configuration; choose Automatic",
-        ));
-      }
+      validate_pi_runtime(&request).map_err(SessionCreationError::not_started)?;
       self
         .sessions
         .managed
@@ -126,6 +222,18 @@ impl ViewerService {
       .preflight_creation_runtime(&request, &project)
       .await
       .map_err(SessionCreationError::not_started)?;
+    if request.provider == tokn_interaction_core::Provider::Codex && extensions.provider_options.is_some() {
+      if runtime_plan.ownership != tokn_interaction_core::Ownership::Managed {
+        return Err(SessionCreationError::not_started(
+          "Dynamic app tools require a managed Codex runtime",
+        ));
+      }
+      if self.sessions.creation_path.is_none() {
+        return Err(SessionCreationError::not_started(
+          "Codex app tools require private daemon storage",
+        ));
+      }
+    }
     self
       .preflight_creation_model(&request, &runtime_plan)
       .await
@@ -163,7 +271,9 @@ impl ViewerService {
       .await
       .map_err(SessionCreationError::not_started)?;
     if request.provider != tokn_interaction_core::Provider::Pi {
-      return self.start_rpc_creation(request, project, images, runtime_plan).await;
+      return self
+        .start_rpc_creation(request, project, images, runtime_plan, extensions)
+        .await;
     }
     let snapshot = self
       .sessions
@@ -194,6 +304,58 @@ impl ViewerService {
       Some(snapshot) => self.enrich_managed_session(snapshot).await.map(Some),
       None => Ok(None),
     }
+  }
+
+  /// Inspect retained progress without publishing history or recovering a live binding.
+  pub async fn get_managed_session_receipt(
+    &self,
+    request: ManagedSessionRequest,
+  ) -> Result<Option<ManagedSessionSnapshot>, String> {
+    self.check_managed_workspace()?;
+    let service = self.clone();
+    tokio::task::spawn_blocking(move || match service.rpc_creation(&request)? {
+      Some(receipt) => service.creation_snapshot(receipt).map(Some),
+      None => service.sessions.managed.get(&request),
+    })
+    .await
+    .map_err(|_| "Could not read the managed session receipt")?
+  }
+
+  /// Observe an exact creation receipt without performing a creation retry or
+  /// refreshing history. The caller supplies the original admission payload.
+  pub async fn get_prepared_session_receipt(
+    &self,
+    request: CreateSessionWithMcpRequest,
+  ) -> Result<Option<ManagedSessionSnapshot>, String> {
+    self.get_prepared_session_with_extensions_receipt(request.into()).await
+  }
+
+  pub async fn get_prepared_session_with_extensions_receipt(
+    &self,
+    request: CreateSessionWithExtensionsRequest,
+  ) -> Result<Option<ManagedSessionSnapshot>, String> {
+    self.check_managed_workspace()?;
+    let service = self.clone();
+    tokio::task::spawn_blocking(move || {
+      let (creation, extensions) = split_creation_request(request)?;
+      validate_creation_command(&creation)?;
+      if creation.provider == tokn_interaction_core::Provider::Pi {
+        validate_pi_runtime(&creation)?;
+        if let Ok(manager) = service.creation_manager()
+          && manager.get(&creation.request_id)?.is_some()
+        {
+          return Err("This creation request ID belongs to another agent".into());
+        }
+        return service.sessions.managed.creation_receipt(&creation);
+      }
+      service
+        .matching_rpc_creation(&creation, &extensions)
+        .map_err(|error| error.message)?
+        .map(|receipt| service.creation_snapshot(receipt))
+        .transpose()
+    })
+    .await
+    .map_err(|_| "Could not inspect the prepared session receipt")?
   }
 
   pub async fn stop_managed_session(&self, request: ManagedSessionRequest) -> Result<ManagedSessionSnapshot, String> {
@@ -382,10 +544,108 @@ impl ViewerService {
   }
 }
 
+fn validate_creation_command(request: &CreateProjectSessionRequest) -> Result<(), String> {
+  tokn_interaction_core::managed_sessions::validate_creation_request(&request.pi_request())?;
+  if uuid::Uuid::parse_str(&request.request_id)
+    .map(|id| id.to_string())
+    .as_deref()
+    != Ok(request.request_id.as_str())
+  {
+    return Err("Use a canonical UUID for the creation request ID".into());
+  }
+  Ok(())
+}
+
+fn validate_pi_runtime(request: &CreateProjectSessionRequest) -> Result<(), String> {
+  if request.runtime_profile_id.is_some() || request.runtime_revision.is_some() {
+    return Err("Pi uses its managed-session configuration; choose Automatic".into());
+  }
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::workspace::RegisterProjectRequest;
+
+  #[tokio::test]
+  async fn generic_creation_routes_reject_scoped_coordinator_tools() {
+    use tokn_interaction_core::{CoordinatorToolEndpoint, Provider};
+
+    let directory = tempfile::tempdir().unwrap();
+    let service = ViewerService::native_daemon(&directory.path().join("index.sqlite"), None).unwrap();
+    let creation = CreateProjectSessionRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      project_id: "fixture".into(),
+      prompt: "Read the fixture.".into(),
+      image_ids: Vec::new(),
+      provider: Provider::Grok,
+      runtime_profile_id: None,
+      runtime_revision: None,
+      runtime_plan_id: None,
+      model: None,
+      coordinator_tools: Some(CoordinatorToolEndpoint {
+        port: 7668,
+        token: "a".repeat(64),
+        certificate_der: vec![0x30, 2, 0, 0],
+      }),
+    };
+    let ordinary = service.create_project_session(creation.clone()).await.unwrap_err();
+    assert!(!ordinary.may_have_started);
+    assert!(ordinary.message.contains("authenticated local daemon API"));
+    let extended = service
+      .create_session_with_extensions(
+        CreateSessionWithMcpRequest {
+          creation,
+          initial_mcp_servers: Vec::new(),
+        }
+        .into(),
+      )
+      .await
+      .unwrap_err();
+    assert!(!extended.may_have_started);
+    assert!(extended.message.contains("authenticated local coordinator launch"));
+  }
+
+  #[test]
+  fn initial_zcode_configuration_cannot_hide_another_providers_launch_options() {
+    use tokn_interaction_core::Provider;
+    use tokn_zcode_protocol::subagent_config::ZCodeSubagentConfiguration;
+
+    let mut request = CreateSessionWithExtensionsRequest::from(CreateSessionWithMcpRequest {
+      creation: CreateProjectSessionRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        project_id: "fixture".into(),
+        prompt: "Read the fixture.".into(),
+        image_ids: Vec::new(),
+        provider: Provider::ZCode,
+        runtime_profile_id: None,
+        runtime_revision: None,
+        runtime_plan_id: None,
+        model: None,
+        coordinator_tools: None,
+      },
+      initial_mcp_servers: Vec::new(),
+    });
+    request.initial_zcode_subagent_configuration = Some(ZCodeSubagentConfiguration::BuiltInOnly);
+    let options = provider_creation_options(&request).unwrap().unwrap();
+    assert_eq!(
+      options.decode::<ZCodeSubagentConfiguration>().unwrap(),
+      ZCodeSubagentConfiguration::BuiltInOnly
+    );
+
+    request
+      .initial_codex_dynamic_tools
+      .push(crate::workspace::CodexDynamicTool {
+        namespace: "fixture".into(),
+        name: "inspect".into(),
+        description: "Read the fixture".into(),
+        input_schema: json!({"type": "object"}),
+      });
+    assert!(provider_creation_options(&request).unwrap_err().contains("Codex"));
+    request.creation.provider = Provider::Codex;
+    assert!(provider_creation_options(&request).unwrap_err().contains("ZCode"));
+  }
 
   fn fixture() -> (
     tempfile::TempDir,
@@ -613,6 +873,7 @@ for line in sys.stdin:
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "follow-up".into(),
       image_ids: Vec::new(),
+      hidden_tools: Default::default(),
     };
     for _ in 0..2 {
       assert_eq!(
@@ -668,6 +929,7 @@ for line in sys.stdin:
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "after restart".into(),
       image_ids: Vec::new(),
+      hidden_tools: Default::default(),
     };
     assert_eq!(
       service.submit_session_input(next).await.unwrap().status,
@@ -857,6 +1119,53 @@ for line in sys.stdin:
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     assert!(service.list_registered_projects().unwrap().projects.is_empty());
     assert!(service.session_index.list_present_sessions().unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn prepared_pi_recovery_matches_the_managed_creation_receipt() {
+    let (directory, mut service, project, _) = fixture();
+    service.sessions.managed = crate::managed_sessions::ManagedSessions::with_test_executable(
+      None,
+      directory.path().join("no-agent-executable"),
+    )
+    .unwrap();
+    let creation = CreateProjectSessionRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      project_id: project.project_id.clone(),
+      provider: tokn_interaction_core::Provider::Pi,
+      prompt: "fixture prompt".into(),
+      runtime_profile_id: None,
+      runtime_revision: None,
+      runtime_plan_id: None,
+      model: None,
+      image_ids: Vec::new(),
+      coordinator_tools: None,
+    };
+    service
+      .sessions
+      .managed
+      .create_with_images(creation.clone(), project, Vec::new())
+      .await
+      .unwrap();
+    let exact = CreateSessionWithMcpRequest {
+      creation: creation.clone(),
+      initial_mcp_servers: Vec::new(),
+    };
+    let recovered = service.get_prepared_session_receipt(exact).await.unwrap().unwrap();
+    assert_eq!(recovered.request_id, creation.request_id);
+    assert_eq!(recovered.provider, "pi");
+
+    let mut different = creation;
+    different.prompt = "different prompt".into();
+    let error = service
+      .get_prepared_session_receipt(CreateSessionWithMcpRequest {
+        creation: different,
+        initial_mcp_servers: Vec::new(),
+      })
+      .await
+      .unwrap_err();
+    assert!(error.contains("different content"), "{error}");
+    service.sessions.shutdown().await;
   }
 
   #[tokio::test]

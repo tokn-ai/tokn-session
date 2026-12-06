@@ -30,6 +30,11 @@ pub struct RecordingProxy {
 }
 impl RecordingProxy {
   pub async fn start(upstream: &str, trace: Trace) -> TestResult<Self> {
+    Self::start_with_routes(upstream, trace, Router::new()).await
+  }
+
+  /// Install fixture-controlled routes while recording all requests forwarded to the native server.
+  pub async fn start_with_routes(upstream: &str, trace: Trace, routes: Router) -> TestResult<Self> {
     let mut upstream = Url::parse(upstream)?;
     if !matches!(upstream.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) || upstream.scheme() != "http" {
       return Err("Native recording only permits loopback HTTP upstreams".into());
@@ -46,7 +51,7 @@ impl RecordingProxy {
         .build()?,
       trace,
     });
-    let app = Router::new().fallback(forward).with_state(inner);
+    let app = routes.merge(Router::new().fallback(forward).with_state(inner));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/", listener.local_addr()?);
     let (stop, mut receiver) = watch::channel(false);

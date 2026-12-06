@@ -101,16 +101,16 @@ record_opencode_peer_send() {
 opencode_coordinator_turn() {
   local client=$1 native=$2 phase=$3 suffix=$4 decision=$5 message=$6
   local send_pid response peer_instance peer_request peer_before peer_model_count
-  local -a send_options=()
+  local -a send_args=(coordinator send)
   local record="$evidence_dir/opencode-coordinator-$phase"
   if [[ $phase == request ]]; then
     peer_instance=$(jq -er .instance_id "$evidence_dir/opencode-coordinator-plan_allow-permission.json")
     peer_request=$(new_id)
     peer_before=$(opencode_peer_runtime "$client" "$peer_instance") || peer_before='{}'
     peer_model_count=$(opencode_model_audit | jq -er '.peer_prompt_arrivals | numbers')
-    send_options=(--request-id "$peer_request")
+    send_args+=(--request-id "$peer_request")
   fi
-  printf '%s\n' "$message" | project "$client" coordinator send "${send_options[@]}" >"$record-send.json" &
+  printf '%s\n' "$message" | project "$client" "${send_args[@]}" >"$record-send.json" &
   send_pid=$!
   if [[ $phase == request ]]; then
     if ! wait_for "the native OpenCode $suffix permission" 140 0.25 \

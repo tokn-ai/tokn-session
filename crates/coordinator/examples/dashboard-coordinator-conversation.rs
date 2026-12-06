@@ -10,6 +10,12 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokn_coordinator::workspace::{WorkspaceConnection, WorkspaceError};
+use tokn_session_sdk::{
+  Client,
+  viewer::{
+    EventPageRequest, HistoryWindowMode, PageDirection, RespondSessionInteractionRequest, SessionInteractionsRequest,
+  },
+};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -56,32 +62,28 @@ async fn main() -> Result<()> {
   )?
   .context("The private coordinator has no indexed conversation yet")?;
   let session_key = &conversation.session.session_key;
-  let daemon = tokn_session_daemon::discover()
-    .await
-    .map_err(anyhow::Error::msg)?
+  let client = Client::connect()
+    .await?
     .context("The local Viewer daemon is unavailable")?;
+  let viewer = client.viewer();
   let report = match &fixture.command {
     Command::Snapshot => unreachable!("Snapshot returned before opening a conversation"),
     Command::Open(_) => {
-      let transcript = daemon
-        .invoke(
-          "load_event_page",
-          json!({"request": {
-            "session_key": session_key,
-            "window_mode": "retained",
-            "direction": "backward",
-            "limit": 100,
-          }}),
-        )
-        .await
-        .map_err(anyhow::Error::msg)?;
-      let native = daemon
-        .invoke(
-          "list_session_interactions",
-          json!({"request": {"session_key": session_key}}),
-        )
-        .await
-        .map_err(anyhow::Error::msg)?;
+      let transcript = viewer
+        .load_event_page(EventPageRequest {
+          session_key: session_key.clone(),
+          window_mode: Some(HistoryWindowMode::Retained),
+          cursor: None,
+          offset: None,
+          direction: PageDirection::Backward,
+          limit: Some(100),
+        })
+        .await?;
+      let native = viewer
+        .list_session_interactions(SessionInteractionsRequest {
+          session_key: session_key.clone(),
+        })
+        .await?;
       json!({"task": selection.task, "conversation": conversation, "transcript": transcript, "native": native})
     }
     Command::Answer(_) => {
@@ -89,10 +91,8 @@ async fn main() -> Result<()> {
       let fields = request.as_object_mut().context("Expected an interaction response")?;
       fields.remove("type");
       fields.insert("session_key".into(), json!(session_key));
-      daemon
-        .invoke("respond_session_interaction", json!({"request": request}))
-        .await
-        .map_err(anyhow::Error::msg)?
+      let request: RespondSessionInteractionRequest = serde_json::from_value(request)?;
+      serde_json::to_value(viewer.respond_session_interaction(request).await?)?
     }
   };
   emit(report)

@@ -117,6 +117,23 @@ fn legacy_input_modalities() -> Option<Vec<String>> {
   Some(vec!["text".into(), "image".into()])
 }
 
+/// Selects the native stock web-search mode for threads managed by Tokn.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexWebSearchPolicy {
+  /// Use Codex's resolved configuration.
+  #[default]
+  Inherit,
+  /// Disable the stock web-search tool.
+  Disabled,
+}
+
+impl CodexWebSearchPolicy {
+  pub const fn is_inherited(&self) -> bool {
+    matches!(self, Self::Inherit)
+  }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadStartParams {
@@ -143,11 +160,15 @@ pub struct ThreadStartParams {
 pub struct ThreadResumeParams {
   pub thread_id: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub path: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub model: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub model_provider: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cwd: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub config: Option<BTreeMap<String, Value>>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub exclude_turns: bool,
   #[serde(flatten)]
@@ -435,6 +456,34 @@ pub struct ApprovalResponse {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[test]
+  fn codex_web_search_policy_has_stable_saved_values_and_typed_resume_config() {
+    assert_eq!(serde_json::to_value(CodexWebSearchPolicy::Inherit).unwrap(), "inherit");
+    assert_eq!(
+      serde_json::to_value(CodexWebSearchPolicy::Disabled).unwrap(),
+      "disabled"
+    );
+    assert!(CodexWebSearchPolicy::default().is_inherited());
+    assert!(!CodexWebSearchPolicy::Disabled.is_inherited());
+    assert!(serde_json::from_value::<CodexWebSearchPolicy>(json!("cached")).is_err());
+
+    let mut resume = ThreadResumeParams {
+      thread_id: "thread".into(),
+      exclude_turns: true,
+      ..Default::default()
+    };
+    assert_eq!(
+      serde_json::to_value(&resume).unwrap(),
+      json!({"threadId":"thread","excludeTurns":true})
+    );
+    resume.config = Some(BTreeMap::from([("web_search".into(), json!("disabled"))]));
+    resume.path = Some("/fixture/session.jsonl".into());
+    assert_eq!(
+      serde_json::to_value(&resume).unwrap(),
+      json!({"threadId":"thread","path":"/fixture/session.jsonl","config":{"web_search":"disabled"},"excludeTurns":true})
+    );
+  }
 
   #[test]
   fn human_checkpoint_capability_is_explicit_and_details_are_lossless() {

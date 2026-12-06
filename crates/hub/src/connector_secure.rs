@@ -684,14 +684,20 @@ mod tests {
       Box::pin(async { Err("Hosted endpoint identity changed".into()) })
     }));
     let client = reqwest::Client::new();
-    let path = "/api/v1/submit_session_input";
+    let paths = [
+      "/api/v1/submit_session_input",
+      "/api/v1/prepare_session_input_receipt",
+      "/api/v1/lookup_session_input_receipt",
+    ];
     let body = br#"{"text":"local viewer input"}"#;
     config.allow_control = false;
-    assert!(
-      forward_device(&config, &client, "POST", path, body.to_vec())
-        .await
-        .is_err()
-    );
+    for path in paths {
+      assert!(
+        forward_device(&config, &client, "POST", path, body.to_vec())
+          .await
+          .is_err()
+      );
+    }
     assert!(received.try_recv().is_err());
     config.allow_control = true;
     assert!(
@@ -700,20 +706,22 @@ mod tests {
         .is_err()
     );
     assert!(received.try_recv().is_err());
-    assert_eq!(
-      tokio::time::timeout(
-        Duration::from_secs(2),
-        forward_device(&config, &client, "POST", path, body.to_vec())
-      )
-      .await
-      .expect("The connector must stop after failed verification")
-      .unwrap_err(),
-      "Hosted endpoint identity changed"
-    );
-    assert_eq!(
-      received.try_recv().unwrap(),
-      (reqwest::Method::POST, path.into(), body.to_vec())
-    );
+    for path in paths {
+      assert_eq!(
+        tokio::time::timeout(
+          Duration::from_secs(2),
+          forward_device(&config, &client, "POST", path, body.to_vec())
+        )
+        .await
+        .expect("The connector must stop after failed verification")
+        .unwrap_err(),
+        "Hosted endpoint identity changed"
+      );
+      assert_eq!(
+        received.try_recv().unwrap(),
+        (reqwest::Method::POST, path.into(), body.to_vec())
+      );
+    }
     assert!(
       tokio::time::timeout(Duration::from_millis(30), listener.accept())
         .await

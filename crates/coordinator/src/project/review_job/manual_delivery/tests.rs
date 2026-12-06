@@ -135,8 +135,8 @@ async fn lost_native_reply_recovers_the_exact_default_mode_and_retains_settlemen
 
   let files = AttemptFile::new(directory.path(), files.scope)?;
   let mut attempt = files.read()?.unwrap();
-  let native_fingerprint = follow_up_fingerprint(attempt.action_id, &prompt, None)?;
-  let automatic_fingerprint = follow_up_fingerprint(attempt.action_id, &prompt, Some(Delivery::Prompt))?;
+  let native_fingerprint = follow_up_fingerprints(attempt.action_id, &prompt, None)?.daemon;
+  let automatic_fingerprint = follow_up_fingerprints(attempt.action_id, &prompt, Some(Delivery::Prompt))?.daemon;
   assert_ne!(native_fingerprint, automatic_fingerprint);
   for status in [ActionStatus::Unknown, ActionStatus::Pending] {
     assert_eq!(

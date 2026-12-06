@@ -6,6 +6,7 @@ use crate::{
   rpc_runtime::*,
   runtimes::{RuntimeRestartRequest, RuntimeRestartResponse},
 };
+use tokn_interaction_core::InteractionError;
 
 impl ViewerService {
   pub async fn get_rpc_runtime_profiles(&self) -> Result<RpcRuntimeProfilesSnapshot, String> {
@@ -36,6 +37,139 @@ impl ViewerService {
       .map_err(|_| "Could not save runtime profile")??;
     self.sessions.runtimes.changed();
     Ok(snapshot)
+  }
+  pub async fn save_grok_runtime_profile(
+    &self,
+    request: RpcSaveGrokProfileRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.save_grok_profile(request))
+      .await
+      .map_err(|_| "Could not save Grok runtime profile")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn save_codex_runtime_profile(
+    &self,
+    request: RpcSaveCodexProfileRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.save_codex_profile(request))
+      .await
+      .map_err(|_| "Could not save Codex runtime profile")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn set_codex_web_search_policy(
+    &self,
+    request: RpcSetCodexWebSearchPolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_web_search_policy(request))
+      .await
+      .map_err(|_| "Could not save the Codex web search policy")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn set_codex_view_image_policy(
+    &self,
+    request: RpcSetCodexViewImagePolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_view_image_policy(request))
+      .await
+      .map_err(|_| "Could not save the Codex view_image policy")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn set_codex_mcp_servers(
+    &self,
+    request: RpcSetCodexMcpServersRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_mcp_servers(request))
+      .await
+      .map_err(|_| "Could not save managed Codex MCP servers")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn compare_codex_mcp_servers(
+    &self,
+    request: RpcCompareCodexMcpServersRequest,
+  ) -> Result<CodexMcpConfigurationMatch, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    tokio::task::spawn_blocking(move || profiles.compare_codex_mcp_servers(request))
+      .await
+      .map_err(|_| "Could not compare saved Codex MCP servers")?
+  }
+  pub async fn set_codex_subagents(
+    &self,
+    request: RpcSetCodexSubagentsRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_codex_subagents(request))
+      .await
+      .map_err(|_| "Could not save managed Codex subagents")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn compare_codex_subagents(
+    &self,
+    request: RpcCompareCodexSubagentsRequest,
+  ) -> Result<CodexSubagentConfigurationMatch, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    tokio::task::spawn_blocking(move || profiles.compare_codex_subagents(request))
+      .await
+      .map_err(|_| "Could not compare saved Codex subagents")?
+  }
+  pub async fn set_grok_web_policy(
+    &self,
+    request: RpcSetGrokWebPolicyRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_grok_web_policy(request))
+      .await
+      .map_err(|_| "Could not save the Grok web policy")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn set_opencode_runtime_extensions(
+    &self,
+    request: RpcSetOpenCodeExtensionsRequest,
+  ) -> Result<RpcRuntimeProfilesSnapshot, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    let snapshot = tokio::task::spawn_blocking(move || profiles.set_opencode_extensions(request))
+      .await
+      .map_err(|_| "Could not save OpenCode runtime extensions")??;
+    self.sessions.runtimes.changed();
+    Ok(snapshot)
+  }
+  pub async fn compare_opencode_runtime_extensions(
+    &self,
+    request: RpcCompareOpenCodeExtensionsRequest,
+  ) -> Result<RpcOpenCodeExtensionsMatch, String> {
+    self.check_managed_workspace()?;
+    let profiles = self.sessions.runtimes.profiles()?;
+    tokio::task::spawn_blocking(move || profiles.compare_opencode_extensions(request))
+      .await
+      .map_err(|_| "Could not compare saved OpenCode runtime extensions")?
+  }
+  pub async fn list_opencode_runtime_mcp_servers(
+    &self,
+    request: RpcOpenCodeMcpStatusRequest,
+  ) -> Result<RpcOpenCodeMcpStatus, InteractionError> {
+    self.check_managed_workspace().map_err(InteractionError::unavailable)?;
+    self.sessions.runtimes.opencode_mcp_status(request).await
   }
   pub async fn delete_rpc_runtime_profile(
     &self,

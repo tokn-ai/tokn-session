@@ -6,6 +6,20 @@ pub(super) enum Dialect {
   Current,
 }
 
+pub(super) fn has_session_tool_denials(document: &Value) -> bool {
+  let paths = &document["paths"];
+  if !paths["/api/session/{sessionID}"]["get"].is_object() {
+    return false;
+  }
+  let permissions =
+    &paths["/api/session"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]["permissions"];
+  let is_ruleset = |schema: &Value| schema["$ref"] == "#/components/schemas/Permission.Ruleset";
+  is_ruleset(permissions)
+    || permissions["anyOf"]
+      .as_array()
+      .is_some_and(|items| items.iter().any(is_ruleset))
+}
+
 pub(super) async fn discover(transport: &Transport) -> Result<(Dialect, Value, Option<String>), InteractionError> {
   if let Some(health) = transport.optional_json(&["api", "health"]).await? {
     if health["healthy"] != true {

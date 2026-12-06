@@ -1,12 +1,19 @@
 //! Codex app-server interaction through its public bidirectional RPC boundary.
+mod child_interactions;
+mod dynamic_tools;
 mod framing;
 mod human;
 mod mapping;
+mod mcp;
+mod roster;
 mod state;
+mod subagents;
 mod transport;
+mod view_image;
 
 pub use human::{HumanCommandApproval, HumanCommandCancellation, HumanCommandDecision, HumanCommandReviewer};
 
+use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,8 +32,9 @@ use tokio::{
   task::JoinHandle,
 };
 use tokn_codex_protocol::rpc as wire;
+use tokn_interaction_core::app_tools::{AppToolCall, AppToolReceiptStatus, AppToolResult};
 use tokn_interaction_core::*;
-use transport::{Incoming, Transport};
+use transport::{Incoming, OwnedChild, Transport};
 
 const MAX_SESSIONS: usize = 1024;
 const MAX_INTERACTIONS: usize = 128;
@@ -70,6 +78,21 @@ pub struct LaunchOptions {
   pub environment: BTreeMap<OsString, OsString>,
 }
 
+#[derive(Debug)]
+pub struct CodexLaunchError {
+  pub error: InteractionError,
+  pub cleanup_confirmed: bool,
+}
+
+impl CodexLaunchError {
+  fn not_started(error: InteractionError) -> Self {
+    Self {
+      error,
+      cleanup_confirmed: true,
+    }
+  }
+}
+
 /// Starting/resuming a thread is explicit; inspection never activates history.
 #[derive(Clone, Debug, Default)]
 pub struct ThreadOptions {
@@ -80,6 +103,40 @@ pub struct ThreadOptions {
   pub sandbox: Option<String>,
   pub config: BTreeMap<String, Value>,
   pub ephemeral: Option<bool>,
+}
+
+/// Thread overrides owned by one local, managed app-server profile.
+#[derive(Clone, Copy, Default)]
+pub struct ManagedThreadConfig<'a> {
+  pub web_search_policy: wire::CodexWebSearchPolicy,
+  pub view_image_policy: wire::CodexViewImagePolicy,
+  pub mcp_servers: Option<&'a BTreeMap<String, Value>>,
+  pub dynamic_tools: Option<&'a [wire::CodexDynamicTool]>,
+  /// Exact history source independently verified by the caller for cold recovery.
+  pub dynamic_tools_history: Option<&'a Path>,
+}
+
+impl From<wire::CodexWebSearchPolicy> for ManagedThreadConfig<'_> {
+  fn from(web_search_policy: wire::CodexWebSearchPolicy) -> Self {
+    Self {
+      web_search_policy,
+      ..Default::default()
+    }
+  }
+}
+
+#[derive(Debug)]
+pub enum ManagedThreadResumeError {
+  NotActivated(InteractionError),
+  Native(InteractionError),
+}
+
+impl ManagedThreadResumeError {
+  fn into_interaction_error(self) -> InteractionError {
+    match self {
+      Self::NotActivated(error) | Self::Native(error) => error,
+    }
+  }
 }
 
 /// Native creation facts for host-side history verification. A returned path
@@ -163,8 +220,11 @@ struct Inner {
 struct Snapshot {
   epoch: u64,
   bound: BTreeSet<String>,
+  staged_threads: BTreeSet<String>,
+  unverified_policy_opens: usize,
   sessions: BTreeMap<String, SessionRecord>,
   interactions: BTreeMap<String, PendingRecord>,
+  dynamic_tools: dynamic_tools::DynamicTools,
   receipts: ReceiptLedger<Result<Reply, InteractionError>>,
 }
 impl Default for Snapshot {
@@ -172,14 +232,18 @@ impl Default for Snapshot {
     Self {
       epoch: 0,
       bound: BTreeSet::new(),
+      staged_threads: BTreeSet::new(),
+      unverified_policy_opens: 0,
       sessions: BTreeMap::new(),
       interactions: BTreeMap::new(),
+      dynamic_tools: dynamic_tools::DynamicTools::default(),
       receipts: ReceiptLedger::new(1024),
     }
   }
 }
 #[derive(Clone)]
 struct SessionRecord {
+  first_seen: u64,
   generation: u64,
   state: SessionState,
   name: Option<String>,
@@ -218,7 +282,7 @@ impl CodexAdapter {
   }
 
   pub async fn spawn(options: EndpointOptions, launch: LaunchOptions) -> Result<Self, InteractionError> {
-    Self::spawn_inner(options, launch, None).await
+    Self::spawn_with_subagents(options, launch, None, &[]).await
   }
 
   /// Opt into native human checkpoints only when a trusted host-owned reviewer
@@ -228,20 +292,36 @@ impl CodexAdapter {
     launch: LaunchOptions,
     reviewer: HumanCommandReviewer,
   ) -> Result<Self, InteractionError> {
-    Self::spawn_inner(options, launch, Some(reviewer)).await
+    Self::spawn_with_subagents(options, launch, Some(reviewer), &[]).await
   }
 
-  async fn spawn_inner(
+  /// Launch with private role files scoped to this managed app-server.
+  pub async fn spawn_with_subagents(
     options: EndpointOptions,
     launch: LaunchOptions,
     reviewer: Option<HumanCommandReviewer>,
+    definitions: &[wire::CodexSubagent],
   ) -> Result<Self, InteractionError> {
-    validate_options(&options)?;
+    Self::spawn_with_subagents_and_cleanup(options, launch, reviewer, definitions)
+      .await
+      .map_err(|error| error.error)
+  }
+
+  /// Preserve whether launch failed before spawn or the resulting child was reaped.
+  pub async fn spawn_with_subagents_and_cleanup(
+    options: EndpointOptions,
+    launch: LaunchOptions,
+    reviewer: Option<HumanCommandReviewer>,
+    definitions: &[wire::CodexSubagent],
+  ) -> Result<Self, CodexLaunchError> {
+    validate_options(&options).map_err(CodexLaunchError::not_started)?;
     if launch.executable.as_os_str().is_empty() || !launch.working_directory.is_absolute() {
-      return Err(InteractionError::invalid(
+      return Err(CodexLaunchError::not_started(InteractionError::invalid(
         "Codex needs an executable and an absolute working directory",
-      ));
+      )));
     }
+    let mut role_files =
+      subagents::RoleFiles::install(&launch.working_directory, definitions).map_err(CodexLaunchError::not_started)?;
     let mut command = tokio::process::Command::new(launch.executable);
     command
       .args(launch.arguments)
@@ -252,28 +332,45 @@ impl CodexAdapter {
       .stdout(std::process::Stdio::piped())
       .stderr(std::process::Stdio::piped())
       .kill_on_drop(true);
-    let mut child = command
-      .spawn()
-      .map_err(|error| InteractionError::unavailable(format!("Could not start Codex app-server: {error}")))?;
-    let reader = child
-      .stdout
-      .take()
-      .ok_or_else(|| InteractionError::unavailable("Codex stdout is unavailable"))?;
-    let writer = child
-      .stdin
-      .take()
-      .ok_or_else(|| InteractionError::unavailable("Codex stdin is unavailable"))?;
+    // A failed spawn may leave cleanup outside the returned child handle.
+    if let Some(files) = &mut role_files {
+      files.retain_until_reaped();
+    }
+    let child = command.spawn().map_err(|error| CodexLaunchError {
+      error: InteractionError::unavailable(format!("Could not start Codex app-server: {error}")),
+      cleanup_confirmed: false,
+    })?;
+    let mut child = OwnedChild::new(child, role_files);
+    let Some((reader, writer)) = child.take_pipes() else {
+      let cleanup_confirmed = child.reap(false).await.is_ok();
+      return Err(CodexLaunchError {
+        error: InteractionError::unavailable("Codex app-server pipes are unavailable"),
+        cleanup_confirmed,
+      });
+    };
     let (transport, incoming) = Transport::stdio(reader, writer, Some(child), options.request_timeout);
-    Self::initialize(options, Ownership::Managed, transport, incoming, reviewer).await
+    Self::initialize_with_cleanup(options, Ownership::Managed, transport, incoming, reviewer).await
   }
 
   async fn initialize(
     options: EndpointOptions,
     ownership: Ownership,
     transport: Arc<Transport>,
-    mut incoming: mpsc::Receiver<Incoming>,
+    incoming: mpsc::Receiver<Incoming>,
     reviewer: Option<HumanCommandReviewer>,
   ) -> Result<Self, InteractionError> {
+    Self::initialize_with_cleanup(options, ownership, transport, incoming, reviewer)
+      .await
+      .map_err(|error| error.error)
+  }
+
+  async fn initialize_with_cleanup(
+    options: EndpointOptions,
+    ownership: Ownership,
+    transport: Arc<Transport>,
+    mut incoming: mpsc::Receiver<Incoming>,
+    reviewer: Option<HumanCommandReviewer>,
+  ) -> Result<Self, CodexLaunchError> {
     let inner = Arc::new(Inner {
       descriptor: RuntimeDescriptor {
         runtime_id: options.runtime_id,
@@ -333,18 +430,22 @@ impl CodexAdapter {
           .lock()
           .unwrap_or_else(|error| error.into_inner()) = value;
         if let Err(error) = adapter.inner.transport.notify("initialized", json!({})).await {
-          let _ = adapter.inner.transport.close().await;
-          return Err(error);
+          let cleanup_confirmed = adapter.inner.transport.close().await.is_ok();
+          return Err(CodexLaunchError {
+            error,
+            cleanup_confirmed,
+          });
         }
         Ok(adapter)
       }
       result => {
-        let _ = adapter.inner.transport.close().await;
-        Err(
-          result
+        let cleanup_confirmed = adapter.inner.transport.close().await.is_ok();
+        Err(CodexLaunchError {
+          error: result
             .err()
             .unwrap_or_else(|| InteractionError::unavailable("Malformed Codex initialization response")),
-        )
+          cleanup_confirmed,
+        })
       }
     }
   }
@@ -354,17 +455,39 @@ impl CodexAdapter {
   }
 
   pub async fn create_thread(&self, options: ThreadOptions) -> Result<SessionTarget, InteractionError> {
-    let result = self.start_thread(options).await?;
+    let result = self.start_thread(options, ManagedThreadConfig::default(), None).await?;
     self.bind_thread(result, None)
   }
 
   /// Create once and retain the native history location. This does not send a
   /// prompt or claim that the returned history path is already durable.
   pub async fn create_thread_with_descriptor(&self, options: ThreadOptions) -> Result<CreatedThread, InteractionError> {
+    self
+      .create_thread_with_descriptor_and_web_search_policy(options, wire::CodexWebSearchPolicy::Inherit)
+      .await
+  }
+
+  /// Create a thread with a stock web-search policy on a managed app-server.
+  pub async fn create_thread_with_descriptor_and_web_search_policy(
+    &self,
+    options: ThreadOptions,
+    policy: wire::CodexWebSearchPolicy,
+  ) -> Result<CreatedThread, InteractionError> {
+    self.create_thread_with_managed_config(options, policy.into()).await
+  }
+
+  /// Register managed MCP servers before creating the thread.
+  pub async fn create_thread_with_managed_config(
+    &self,
+    options: ThreadOptions,
+    managed: ManagedThreadConfig<'_>,
+  ) -> Result<CreatedThread, InteractionError> {
     let expected_cwd = options.cwd.clone();
     let expected_ephemeral = options.ephemeral;
-    let result = self.start_thread(options).await?;
-    let target = self.bind_thread(result.clone(), None)?;
+    let dynamic = self.managed_dynamic_tools(managed.dynamic_tools)?;
+    let result = self
+      .start_thread(options, managed, dynamic.as_ref().map(|tools| &tools.native))
+      .await?;
     let parsed: wire::ThreadStartResponse = serde_json::from_value(result.clone()).map_err(|_| {
       InteractionError::uncertain("Codex may have created a thread, but returned incompatible creation metadata")
     })?;
@@ -402,6 +525,15 @@ impl CodexAdapter {
         "Codex may have created a thread, but returned no absolute history location",
       ));
     }
+    let target = self.bind_thread(result, None)?;
+    if !managed.view_image_policy.is_inherited() {
+      self.verify_disabled_view_image(&target).await?;
+    }
+    if let Some(dynamic) = dynamic {
+      self
+        .enroll_dynamic_tools(&target, dynamic)
+        .map_err(|_| InteractionError::uncertain("Could not confirm dynamic tools on the new Codex thread"))?;
+    }
     Ok(CreatedThread {
       target,
       working_directory: cwd,
@@ -410,10 +542,37 @@ impl CodexAdapter {
     })
   }
 
-  async fn start_thread(&self, options: ThreadOptions) -> Result<Value, InteractionError> {
+  async fn start_thread(
+    &self,
+    mut options: ThreadOptions,
+    managed: ManagedThreadConfig<'_>,
+    native_dynamic_tools: Option<&Value>,
+  ) -> Result<Value, InteractionError> {
     self.inner.ensure_open()?;
     if options.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
       return Err(InteractionError::invalid("Codex thread cwd must be absolute"));
+    }
+    self.apply_web_search_policy(&mut options.config, managed.web_search_policy)?;
+    self.apply_view_image_policy(&mut options.config, managed.view_image_policy)?;
+    let roles = self.managed_roles()?;
+    if let Some(roles) = &roles {
+      let cwd = managed_thread_cwd(options.cwd.as_deref())?;
+      roles.apply(Path::new(cwd), &mut options.config)?;
+    }
+    if let Some(servers) = managed.mcp_servers.filter(|servers| !servers.is_empty()) {
+      if options
+        .config
+        .keys()
+        .any(|key| key == "mcp_servers" || key.starts_with("mcp_servers."))
+      {
+        return Err(InteractionError::invalid(
+          "Codex managed MCP conflicts with a thread config override",
+        ));
+      }
+      self.validate_managed_mcp(servers)?;
+      let cwd = managed_thread_cwd(options.cwd.as_deref())?;
+      self.preflight_managed_mcp(cwd, servers).await?;
+      options.config.insert("mcp_servers".into(), json!(servers));
     }
     let mut params = json!({});
     for (key, value) in [
@@ -431,16 +590,38 @@ impl CodexAdapter {
     if !options.config.is_empty() {
       params["config"] = json!(options.config);
     }
-    let epoch = self.inner.epoch();
+    if let Some(tools) = native_dynamic_tools {
+      params["dynamicTools"] = tools.clone();
+    }
+    self.prepare_view_image_open(managed.view_image_policy).await?;
     self
-      .inner
-      .transport
-      .rpc_with_context("thread/start", params, true, Some(epoch))
+      .open_thread_rpc(
+        "thread/start",
+        params,
+        roles.is_some(),
+        native_dynamic_tools.is_some(),
+        managed.view_image_policy,
+        None,
+      )
       .await
   }
 
   pub async fn resume_thread(&self, session_id: &str) -> Result<SessionTarget, InteractionError> {
-    self.resume_thread_with_path(session_id, None).await
+    self
+      .resume_thread_with_web_search_policy(session_id, wire::CodexWebSearchPolicy::Inherit)
+      .await
+  }
+
+  /// Apply the managed policy when opening a thread from its native history.
+  pub async fn resume_thread_with_web_search_policy(
+    &self,
+    session_id: &str,
+    policy: wire::CodexWebSearchPolicy,
+  ) -> Result<SessionTarget, InteractionError> {
+    self
+      .resume_thread_with_managed_config(session_id, None, None, policy.into())
+      .await
+      .map_err(ManagedThreadResumeError::into_interaction_error)
   }
 
   /// Resume a plain legacy rollout already verified and canonicalized by the host.
@@ -450,38 +631,276 @@ impl CodexAdapter {
     session_id: &str,
     path: &Path,
   ) -> Result<SessionTarget, InteractionError> {
-    if self.inner.descriptor.ownership != Ownership::Managed {
-      return Err(InteractionError::unsupported(
-        "A host rollout path requires a locally managed Codex runtime",
-      ));
-    }
-    let path = path
-      .to_str()
-      .filter(|_| path.is_absolute() && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
-      .ok_or_else(|| InteractionError::invalid("A Codex rollout path must be an absolute Unicode .jsonl path"))?;
-    self.resume_thread_with_path(session_id, Some(path)).await
+    self
+      .resume_thread_from_rollout_with_web_search_policy(session_id, path, wire::CodexWebSearchPolicy::Inherit)
+      .await
   }
 
-  async fn resume_thread_with_path(
+  /// Apply the managed policy when opening a host-verified plain rollout.
+  pub async fn resume_thread_from_rollout_with_web_search_policy(
     &self,
     session_id: &str,
-    path: Option<&str>,
+    path: &Path,
+    policy: wire::CodexWebSearchPolicy,
   ) -> Result<SessionTarget, InteractionError> {
-    self.inner.ensure_open()?;
+    self
+      .resume_thread_with_managed_config(session_id, None, Some(path), policy.into())
+      .await
+      .map_err(ManagedThreadResumeError::into_interaction_error)
+  }
+
+  /// The host may supply a verified cwd from exact native history. Otherwise
+  /// read the existing thread metadata before checking the workspace config.
+  pub async fn resume_thread_with_managed_config(
+    &self,
+    session_id: &str,
+    verified_cwd: Option<&Path>,
+    rollout_path: Option<&Path>,
+    managed: ManagedThreadConfig<'_>,
+  ) -> Result<SessionTarget, ManagedThreadResumeError> {
+    use ManagedThreadResumeError::{Native, NotActivated};
+
+    let path = rollout_path
+      .map(|path| {
+        if self.inner.descriptor.ownership != Ownership::Managed {
+          return Err(InteractionError::unsupported(
+            "A host rollout path requires a locally managed Codex runtime",
+          ));
+        }
+        path
+          .to_str()
+          .filter(|_| path.is_absolute() && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
+          .ok_or_else(|| InteractionError::invalid("A Codex rollout path must be an absolute Unicode .jsonl path"))
+      })
+      .transpose()
+      .map_err(NotActivated)?;
+    self.inner.ensure_open().map_err(NotActivated)?;
     if !mapping::valid_id(session_id) {
-      return Err(InteractionError::invalid("Invalid Codex thread ID"));
+      return Err(NotActivated(InteractionError::invalid("Invalid Codex thread ID")));
     }
-    let mut params = json!({"threadId":session_id,"excludeTurns":true});
-    if let Some(path) = path {
-      params["path"] = json!(path);
+    let dynamic = self
+      .managed_dynamic_tools(managed.dynamic_tools)
+      .map_err(NotActivated)?;
+    let dynamic_history = if dynamic.is_some() {
+      managed_thread_cwd(verified_cwd).map_err(NotActivated)?;
+      self
+        .require_compatible_dynamic_thread(session_id, dynamic.as_ref())
+        .map_err(NotActivated)?;
+      Some(
+        managed
+          .dynamic_tools_history
+          .and_then(dynamic_tools::logical_rollout_path)
+          .ok_or_else(|| {
+            NotActivated(InteractionError::invalid(
+              "Managed Codex dynamic tools require an exact verified rollout source",
+            ))
+          })?,
+      )
+    } else {
+      None
+    };
+    let mut config = BTreeMap::new();
+    self
+      .apply_web_search_policy(&mut config, managed.web_search_policy)
+      .map_err(NotActivated)?;
+    self
+      .apply_view_image_policy(&mut config, managed.view_image_policy)
+      .map_err(NotActivated)?;
+    self
+      .require_view_image_resume_scope(session_id, managed.view_image_policy)
+      .map_err(NotActivated)?;
+    let servers = managed.mcp_servers.filter(|servers| !servers.is_empty());
+    if let Some(servers) = servers {
+      self.validate_managed_mcp(servers).map_err(NotActivated)?;
     }
-    let epoch = self.inner.epoch();
+    let roles = self.managed_roles().map_err(NotActivated)?;
+    let cwd = if servers.is_some() || roles.is_some() {
+      let read_cwd = if verified_cwd.is_none() {
+        Some(self.read_managed_thread_cwd(session_id).await.map_err(NotActivated)?)
+      } else {
+        None
+      };
+      let cwd = managed_thread_cwd(verified_cwd.or(read_cwd.as_deref())).map_err(NotActivated)?;
+      if let Some(roles) = &roles {
+        roles.apply(Path::new(cwd), &mut config).map_err(NotActivated)?;
+      }
+      if let Some(servers) = servers {
+        self.preflight_managed_mcp(cwd, servers).await.map_err(NotActivated)?;
+        config.insert("mcp_servers".into(), json!(servers));
+      }
+      Some(cwd.to_owned())
+    } else if !managed.view_image_policy.is_inherited() || dynamic.is_some() {
+      verified_cwd
+        .map(|cwd| managed_thread_cwd(Some(cwd)).map(str::to_owned))
+        .transpose()
+        .map_err(NotActivated)?
+    } else {
+      None
+    };
+    let params = serde_json::to_value(wire::ThreadResumeParams {
+      thread_id: session_id.into(),
+      path: path.map(str::to_owned),
+      cwd: cwd.clone(),
+      config: (!config.is_empty()).then_some(config),
+      exclude_turns: true,
+      ..Default::default()
+    })
+    .map_err(|_| NotActivated(InteractionError::invalid("Invalid Codex thread resume configuration")))?;
+    self
+      .prepare_view_image_open(managed.view_image_policy)
+      .await
+      .map_err(NotActivated)?;
     let result = self
+      .open_thread_rpc(
+        "thread/resume",
+        params,
+        roles.is_some(),
+        dynamic.is_some(),
+        managed.view_image_policy,
+        Some(session_id),
+      )
+      .await
+      .map_err(|error| {
+        if (!managed.view_image_policy.is_inherited() || dynamic.is_some()) && view_image_open_not_sent(&error) {
+          NotActivated(error)
+        } else {
+          Native(error)
+        }
+      })?;
+    if (!managed.view_image_policy.is_inherited() || dynamic.is_some())
+      && cwd
+        .as_deref()
+        .is_some_and(|expected| result["thread"]["cwd"].as_str() != Some(expected))
+    {
+      return Err(Native(InteractionError::uncertain(
+        "Codex resumed a thread in an unexpected working directory",
+      )));
+    }
+    if dynamic_history.is_some_and(|expected| {
+      result["thread"]["path"]
+        .as_str()
+        .and_then(|path| dynamic_tools::logical_rollout_path(Path::new(path)))
+        != Some(expected)
+    }) {
+      return Err(Native(InteractionError::uncertain(
+        "Codex returned a different rollout source for managed dynamic tools",
+      )));
+    }
+    let target = self.bind_thread(result, Some(session_id)).map_err(Native)?;
+    if !managed.view_image_policy.is_inherited() {
+      self.verify_disabled_view_image(&target).await.map_err(Native)?;
+    }
+    if let Some(dynamic) = dynamic {
+      self.enroll_dynamic_tools(&target, dynamic).map_err(|_| {
+        Native(InteractionError::uncertain(
+          "Could not confirm dynamic tools on the resumed Codex thread",
+        ))
+      })?;
+    }
+    Ok(target)
+  }
+
+  fn managed_roles(&self) -> Result<Option<Arc<subagents::RoleOverlay>>, InteractionError> {
+    let roles = self.inner.transport.role_overlay();
+    if roles.is_some()
+      && !self
+        .inner
+        .server_version()
+        .is_some_and(|version| version >= Version::parse("0.163.0-alpha.11").expect("valid Codex version"))
+    {
+      return Err(InteractionError::unsupported(
+        "This Codex app-server does not support managed subagent roles",
+      ));
+    }
+    Ok(roles)
+  }
+
+  async fn open_thread_rpc(
+    &self,
+    method: &str,
+    params: Value,
+    has_private_roles: bool,
+    has_dynamic_tools: bool,
+    view_image_policy: wire::CodexViewImagePolicy,
+    resume_id: Option<&str>,
+  ) -> Result<Value, InteractionError> {
+    let epoch = Some(self.inner.epoch());
+    let transport = &self.inner.transport;
+    if !view_image_policy.is_inherited() {
+      transport
+        .stage_thread_open(method, params, epoch)
+        .await
+        .map_err(|error| {
+          if view_image_open_not_sent(&error)
+            || resume_id.is_some_and(|id| classify_thread_resume_failure(id, &error) != ThreadResumeFailure::Other)
+          {
+            self.release_unactivated_view_image_open();
+            return error;
+          }
+          // A generic error from Codex can arrive after it has created or loaded
+          // the thread. Preserve the unresolved reservation and mask diagnostics.
+          InteractionError::uncertain("Codex did not confirm opening the thread with the managed image viewer policy")
+        })
+    } else if has_private_roles || has_dynamic_tools {
+      transport
+        .rpc_private_with_context(method, params, true, epoch)
+        .await
+        .map_err(|error| {
+          if resume_id.is_some_and(|id| classify_thread_resume_failure(id, &error) != ThreadResumeFailure::Other) {
+            return error;
+          }
+          if has_dynamic_tools {
+            let kind = if view_image_open_not_sent(&error) {
+              error.kind
+            } else {
+              ErrorKind::Uncertain
+            };
+            return InteractionError::new(
+              kind,
+              "Could not confirm opening the thread with managed Codex dynamic tools",
+            );
+          }
+          InteractionError::new(
+            error.kind,
+            "Could not open the thread with managed Codex subagent roles",
+          )
+        })
+    } else {
+      transport.rpc_with_context(method, params, true, epoch).await
+    }
+  }
+
+  /// Whether exact thread working-directory verification is required on cold bind.
+  pub fn has_managed_subagents(&self) -> bool {
+    self.inner.transport.role_overlay().is_some()
+  }
+
+  fn apply_web_search_policy(
+    &self,
+    config: &mut BTreeMap<String, Value>,
+    policy: wire::CodexWebSearchPolicy,
+  ) -> Result<(), InteractionError> {
+    if policy.is_inherited() {
+      return Ok(());
+    }
+    if self.inner.descriptor.ownership != Ownership::Managed {
+      return Err(InteractionError::unsupported(
+        "A Codex web-search policy requires a locally managed app-server",
+      ));
+    }
+    // Codex 0.82.0 supports the typed web_search mode and config
+    // overrides for both start and resume. Older peers may ignore the key.
+    if !self
       .inner
-      .transport
-      .rpc_with_context("thread/resume", params, true, Some(epoch))
-      .await?;
-    self.bind_thread(result, Some(session_id))
+      .server_version()
+      .is_some_and(|version| version >= Version::new(0, 82, 0))
+    {
+      return Err(InteractionError::unsupported(
+        "This Codex app-server does not support a managed web-search policy",
+      ));
+    }
+    config.insert("web_search".into(), json!("disabled"));
+    Ok(())
   }
 
   fn bind_thread(&self, result: Value, expected: Option<&str>) -> Result<SessionTarget, InteractionError> {
@@ -620,16 +1039,10 @@ impl CodexAdapter {
   async fn perform(&self, request: &InteractionRequest, scope: ControlScope) -> Result<Reply, InteractionError> {
     self.inner.check_target(&request.target)?;
     let session = request.target.session_id.as_deref();
-    if scope == ControlScope::BoundThread && request.command.is_mutation() {
+    if request.command.is_mutation() {
       let id = session.ok_or_else(|| InteractionError::invalid("Codex mutations require an explicit thread ID"))?;
-      if !self
-        .inner
-        .snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .bound
-        .contains(id)
-      {
+      let snapshot = self.inner.snapshot.lock().unwrap_or_else(|error| error.into_inner());
+      if snapshot.staged_threads.contains(id) || (scope == ControlScope::BoundThread && !snapshot.bound.contains(id)) {
         return Err(InteractionError::new(
           ErrorKind::StaleTarget,
           "Explicitly create or resume this thread before controlling it; inspection does not subscribe to live requests",
@@ -717,6 +1130,16 @@ impl CodexAdapter {
             .collect(),
         ))
       }
+      Command::PendingChildInteractions => self.pending_child_interactions(&request.target).await,
+      Command::RespondChild {
+        child_session_id,
+        interaction_id,
+        response,
+      } => {
+        self
+          .respond_child_interaction(&request.target, child_session_id, interaction_id, response)
+          .await
+      }
       Command::Message { input, delivery } => {
         let id = session.ok_or_else(|| InteractionError::invalid("Codex messages require an explicit thread ID"))?;
         if input.model.is_some() {
@@ -784,6 +1207,13 @@ impl CodexAdapter {
       Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
         "Codex adapter does not support editing the last user message",
       )),
+      Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose MCP configuration for a single session",
+      )),
+      Command::ListSubagents => self.list_subagents(&request.target).await.map(Reply::Subagents),
+      Command::CancelSubagent { .. } => Err(InteractionError::unsupported(
+        "This adapter does not expose native Codex subagent cancellation",
+      )),
       Command::CancelTurn => {
         let id =
           session.ok_or_else(|| InteractionError::invalid("Codex cancellation requires an explicit thread ID"))?;
@@ -800,53 +1230,7 @@ impl CodexAdapter {
         response,
       } => {
         let id = session.ok_or_else(|| InteractionError::invalid("Codex replies require an explicit thread ID"))?;
-        let (rpc_id, value) = {
-          let mut snapshot = self.inner.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-          let pending = snapshot
-            .interactions
-            .get_mut(interaction_id)
-            .filter(|pending| !pending.responding && pending.interaction.session_id.as_deref() == Some(id))
-            .ok_or_else(|| {
-              InteractionError::new(
-                ErrorKind::StaleTarget,
-                "This Codex request is no longer pending on this thread",
-              )
-            })?;
-          let value = mapping::response(&pending.interaction, &pending.method, &pending.params, response)?;
-          let rpc_id = pending.id.clone();
-          pending.responding = true;
-          (rpc_id, value)
-        };
-        // Native server-request replies have no acknowledgement: success means
-        // the complete response was written, never that a later turn completed.
-        let result = self.inner.transport.respond(&rpc_id, value).await;
-        let retire = result.is_ok()
-          || self.inner.transport.is_closed()
-          || result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.kind == ErrorKind::Uncertain);
-        let removed = {
-          let mut snapshot = self.inner.snapshot.lock().unwrap_or_else(|error| error.into_inner());
-          if retire {
-            snapshot.interactions.remove(interaction_id).is_some()
-          } else {
-            if let Some(pending) = snapshot.interactions.get_mut(interaction_id) {
-              pending.responding = false;
-            }
-            false
-          }
-        };
-        if removed {
-          self.inner.publish(
-            Some(id.to_owned()),
-            RuntimeEventKind::InteractionResolved {
-              interaction_id: interaction_id.clone(),
-            },
-          );
-        }
-        result?;
-        Ok(Reply::Acknowledged)
+        self.respond_to_pending(id, interaction_id, response).await
       }
     }
   }
@@ -950,6 +1334,22 @@ impl CodexAdapter {
   }
 }
 
+fn managed_thread_cwd(path: Option<&Path>) -> Result<&str, InteractionError> {
+  path
+    .filter(|path| path.is_absolute())
+    .and_then(Path::to_str)
+    .filter(|cwd| !cwd.contains('\0'))
+    .ok_or_else(|| {
+      InteractionError::invalid("Managed Codex thread overrides require a verified absolute working directory")
+    })
+}
+
+fn view_image_open_not_sent(error: &InteractionError) -> bool {
+  // The staged transport uses these kinds before writing. Partial writes,
+  // missing replies and malformed thread acknowledgments are Uncertain.
+  matches!(error.kind, ErrorKind::InvalidRequest | ErrorKind::Unavailable)
+}
+
 fn no_active_turn() -> InteractionError {
   InteractionError::new(
     ErrorKind::Conflict,
@@ -991,10 +1391,49 @@ fn capabilities() -> Capabilities {
 }
 impl InteractionAdapter for CodexAdapter {
   fn descriptor(&self) -> RuntimeDescriptor {
-    self.inner.descriptor.clone()
+    let mut descriptor = self.inner.descriptor.clone();
+    descriptor.capabilities.named_mcp_server_status = self.supports_named_mcp_server_status();
+    if self.native_roster_supported() {
+      descriptor.capabilities = descriptor
+        .capabilities
+        .with(Operation::ListSubagents)
+        .with(Operation::ChildInteractions);
+    }
+    descriptor
   }
   fn execute(&self, request: InteractionRequest) -> AdapterFuture<'_, Result<Reply, InteractionError>> {
     Box::pin(self.execute_request(request))
+  }
+  fn codex_mcp_server_status<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    server_name: &'a str,
+  ) -> AdapterFuture<'a, Result<CodexMcpServerState, InteractionError>> {
+    Box::pin(self.named_mcp_server_status(target, server_name))
+  }
+  fn pending_app_tool_calls<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+  ) -> AdapterFuture<'a, Result<Vec<AppToolCall>, InteractionError>> {
+    Box::pin(async move { self.pending_dynamic_tool_calls(target) })
+  }
+  fn respond_to_app_tool_call<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    call_id: &'a str,
+    request_id: &'a str,
+    result: &'a AppToolResult,
+  ) -> AdapterFuture<'a, Result<AppToolReceiptStatus, InteractionError>> {
+    Box::pin(self.respond_dynamic_tool_call(target, call_id, request_id, result))
+  }
+  fn app_tool_receipt<'a>(
+    &'a self,
+    target: &'a SessionTarget,
+    call_id: &'a str,
+    request_id: &'a str,
+    result: &'a AppToolResult,
+  ) -> AdapterFuture<'a, Result<AppToolReceiptStatus, InteractionError>> {
+    Box::pin(async move { self.dynamic_tool_receipt(target, call_id, request_id, result) })
   }
   fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.inner.events.subscribe()

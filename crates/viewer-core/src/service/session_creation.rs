@@ -6,13 +6,21 @@ use crate::workspace::{
   SessionCreationOptions, SessionCreationOptionsRequest, SessionCreationProvider, SessionCreationRuntime,
 };
 use tokn_interaction_core::creation::{
-  CreationHost, CreationManager, CreationPhase, CreationRequest, CreationSnapshot,
+  CreationHost, CreationManager, CreationPhase, CreationRequest, CreationSnapshot, ProviderCreationOptions,
 };
-use tokn_interaction_core::runtime::{CreatedNativeSession, RuntimeSelection};
+use tokn_interaction_core::runtime::{CreateNativeSessionRequest, CreatedNativeSession, RuntimeSelection};
 use tokn_interaction_core::runtime_plan::RuntimePlan;
 use tokn_interaction_core::{
-  AdapterFuture, Command, ErrorKind, InteractionError, MessageInput, Provider as LiveProvider, Reply,
+  AdapterFuture, Command, DeliveryMode, ErrorKind, HiddenTools, InteractionError, McpServer, MessageInput,
+  Provider as LiveProvider, Reply,
 };
+
+#[derive(Default)]
+pub(super) struct SessionCreationExtensions {
+  pub mcp_servers: Vec<McpServer>,
+  pub provider_options: Option<ProviderCreationOptions>,
+  pub hidden_tools: HiddenTools,
+}
 
 #[derive(Clone)]
 struct HistoryPublisher {
@@ -171,9 +179,7 @@ impl ViewerService {
       message: receipt.message.or_else(|| match receipt.phase {
         CreationPhase::Admitted => Some("Preparing the selected agent runtime…".into()),
         CreationPhase::NativeKnown => Some("Session created. Sending the first message…".into()),
-        CreationPhase::HistoryPending => {
-          Some("Waiting for the saved conversation. Check this session again to refresh its history.".into())
-        }
+        CreationPhase::HistoryPending => Some("Waiting for the saved conversation…".into()),
         _ => None,
       }),
       last_turn_error: None,
@@ -250,7 +256,34 @@ impl ViewerService {
   pub(super) async fn existing_rpc_creation(
     &self,
     request: &crate::workspace::CreateProjectSessionRequest,
+    extensions: &SessionCreationExtensions,
   ) -> Result<Option<crate::workspace::ManagedSessionSnapshot>, crate::workspace::SessionCreationError> {
+    use crate::workspace::SessionCreationError;
+    let Some(existing) = self.matching_rpc_creation(request, extensions)? else {
+      return Ok(None);
+    };
+    self
+      .claim_creation_route(request)
+      .await
+      .map_err(SessionCreationError::not_started)?;
+    let snapshot = self
+      .creation_manager()
+      .map_err(SessionCreationError::uncertain)?
+      .refresh(&request.request_id)
+      .await
+      .map_err(SessionCreationError::uncertain)?
+      .unwrap_or(existing);
+    self
+      .creation_snapshot(snapshot)
+      .map(Some)
+      .map_err(SessionCreationError::uncertain)
+  }
+
+  pub(super) fn matching_rpc_creation(
+    &self,
+    request: &crate::workspace::CreateProjectSessionRequest,
+    extensions: &SessionCreationExtensions,
+  ) -> Result<Option<CreationSnapshot>, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
     if self
@@ -273,10 +306,6 @@ impl ViewerService {
     else {
       return Ok(None);
     };
-    self
-      .claim_creation_route(request)
-      .await
-      .map_err(SessionCreationError::not_started)?;
     let runtime = creation_runtime(request).map_err(SessionCreationError::not_started)?;
     let intent = CreationRequest {
       request_id: request.request_id.clone(),
@@ -285,6 +314,7 @@ impl ViewerService {
       working_directory: existing.working_directory.clone(),
       input: MessageInput {
         text: request.prompt.clone(),
+        hidden_tools: extensions.hidden_tools.clone(),
         ..Default::default()
       },
       image_ids: request.image_ids.clone(),
@@ -296,19 +326,12 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
+      initial_mcp_servers: extensions.mcp_servers.clone(),
+      provider_options: extensions.provider_options.clone(),
     };
     manager
       .receipt(&intent)
-      .map_err(|error| SessionCreationError::uncertain(error.message))?;
-    let snapshot = manager
-      .refresh(&request.request_id)
-      .await
-      .map_err(SessionCreationError::uncertain)?
-      .unwrap_or(existing);
-    self
-      .creation_snapshot(snapshot)
-      .map(Some)
-      .map_err(SessionCreationError::uncertain)
+      .map_err(|error| SessionCreationError::uncertain(error.message))
   }
 
   pub(super) async fn preflight_creation_runtime(
@@ -338,6 +361,7 @@ impl ViewerService {
     project: crate::workspace::RegisteredProject,
     images: Vec<crate::images::ResolvedImage>,
     runtime_plan: RuntimePlan,
+    extensions: SessionCreationExtensions,
   ) -> Result<crate::workspace::ManagedSessionSnapshot, crate::workspace::SessionCreationError> {
     use crate::workspace::SessionCreationError;
     let manager = self.creation_manager().map_err(SessionCreationError::not_started)?;
@@ -352,6 +376,7 @@ impl ViewerService {
           data: base64::engine::general_purpose::STANDARD.encode(image.bytes.as_slice()),
         })
         .collect(),
+      hidden_tools: extensions.hidden_tools,
       ..Default::default()
     };
     let intent = CreationRequest {
@@ -369,6 +394,8 @@ impl ViewerService {
         .model
         .as_ref()
         .map(crate::workspace::SessionCreationModelSelection::identity),
+      initial_mcp_servers: extensions.mcp_servers,
+      provider_options: extensions.provider_options,
     };
     let snapshot = manager.create(intent).await.map_err(|error| {
       if error.kind == ErrorKind::Uncertain {
@@ -482,13 +509,26 @@ impl CreationHost for Host {
       LiveProvider::Pi => Err("Pi creation uses its managed-session driver".into()),
     }
   }
+  fn native_input_guard(&self, request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    if request.provider != LiveProvider::OpenCode {
+      return Ok(None);
+    }
+    request
+      .provider_options
+      .as_ref()
+      .map(|options| {
+        let denials: tokn_opencode_protocol::rpc::SessionToolDenials = options.decode()?;
+        Ok(denials.fingerprint())
+      })
+      .transpose()
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,
     planned_id: Option<&'a str>,
   ) -> AdapterFuture<'a, Result<CreatedNativeSession, InteractionError>> {
     Box::pin(async move {
-      if let Some(endpoint) = &request.coordinator_tools {
+      let selection = if let Some(endpoint) = &request.coordinator_tools {
         let base = request
           .runtime_plan
           .as_ref()
@@ -497,9 +537,8 @@ impl CreationHost for Host {
         let request_id = request.request_id.clone();
         let endpoint = endpoint.clone();
         let base = base.clone();
-        let native_id = planned_id.map(str::to_owned);
-        let reservation = native_id.clone();
-        let selection = tokio::task::spawn_blocking(move || {
+        let reservation = planned_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
           runtimes
             .coordinator_plan(
               &base,
@@ -510,44 +549,40 @@ impl CreationHost for Host {
               },
             )?
             .shared_runtime_selection()
+            .map(Some)
         })
         .await
         .map_err(|_| InteractionError::unavailable("Could not resolve the coordinator runtime"))?
-        .map_err(InteractionError::unavailable)?;
-        return self
-          .runtimes
-          .create_native_session(
-            request.provider,
-            request.working_directory.clone(),
-            Some(selection),
-            native_id,
-            None,
-          )
-          .await;
-      }
-      let runtimes = self.runtimes.clone();
-      let selection = request
-        .runtime_plan
-        .as_ref()
-        .map(RuntimePlan::shared_runtime_selection)
-        .transpose()
-        .map_err(InteractionError::invalid)?
-        .or_else(|| request.runtime.clone());
-      let cwd = request.working_directory.clone();
-      let provider = request.provider;
-      let selection =
+        .map_err(InteractionError::unavailable)?
+      } else {
+        let runtimes = self.runtimes.clone();
+        let selection = request
+          .runtime_plan
+          .as_ref()
+          .map(RuntimePlan::shared_runtime_selection)
+          .transpose()
+          .map_err(InteractionError::invalid)?
+          .or_else(|| request.runtime.clone());
+        let cwd = request.working_directory.clone();
+        let provider = request.provider;
         tokio::task::spawn_blocking(move || runtimes.creation_selection(provider, &cwd, selection.as_ref()))
           .await
           .map_err(|_| InteractionError::unavailable("Could not validate the creation runtime"))?
-          .map_err(InteractionError::unavailable)?;
+          .map_err(InteractionError::unavailable)?
+      };
       self
         .runtimes
-        .create_native_session(
+        .create_native_session_with_options(
           request.provider,
-          request.working_directory.clone(),
           selection,
-          planned_id.map(str::to_owned),
-          request.model.clone(),
+          CreateNativeSessionRequest {
+            working_directory: request.working_directory.clone(),
+            native_id: planned_id.map(str::to_owned),
+            model: request.model.clone(),
+            initial_mcp_servers: request.initial_mcp_servers.clone(),
+            provider_options: request.provider_options.clone(),
+            requires_per_input_tool_visibility: !request.input.hidden_tools.is_empty(),
+          },
         )
         .await
     })
@@ -618,19 +653,20 @@ impl CreationHost for Host {
         // A model read cannot pin the execution intent across a later change.
         input.model = model.cloned();
       }
+      let masked = !input.hidden_tools.is_empty();
+      let delivery = if masked {
+        // ZCode preserves the mask on Queue, including when idle at the first prompt.
+        DeliveryMode::Queue
+      } else {
+        crate::session_supervisor::rpc_message_delivery(created.provider)
+      };
       match self
         .runtimes
-        .execute_created(
-          created,
-          request_id.to_owned(),
-          Command::Message {
-            input,
-            delivery: crate::session_supervisor::rpc_message_delivery(created.provider),
-          },
-        )
+        .execute_created(created, request_id.to_owned(), Command::Message { input, delivery })
         .await?
       {
-        Reply::Admission(_) | Reply::Acknowledged => Ok(()),
+        Reply::Admission(_) => Ok(()),
+        Reply::Acknowledged if !masked => Ok(()),
         _ => Err(InteractionError::uncertain(
           "The first message's admission was not confirmed. Check the existing session before sending again.",
         )),
@@ -732,19 +768,32 @@ impl HistoryPublisher {
       .as_ref()
       .and_then(|created| created.native.history_path.as_ref())
     {
+      let canonical = match path.canonicalize() {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+      };
       let roots = self.repository.file_session_roots(provider)?;
-      let candidate = path.canonicalize().unwrap_or_else(|_| path.clone());
-      if !roots
-        .iter()
-        .any(|root| candidate.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone())))
-      {
+      let candidate = canonical.as_deref().unwrap_or(path);
+      let Some(source_path) = roots.iter().find_map(|root| {
+        let resolved_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        candidate
+          .strip_prefix(resolved_root)
+          .ok()
+          .map(|suffix| root.join(suffix))
+      }) else {
         return Err("The new history is outside this machine's configured session sources. Add its history root in Settings, then check this creation again.".into());
-      }
-      if !path.exists() {
+      };
+      let Some(canonical) = canonical else {
         return Ok(None);
+      };
+      // Discovery and the watcher use the configured root's spelling for source keys.
+      // Verify that spelling still resolves to the same file before reading its header.
+      if source_path.canonicalize().ok().as_ref() != Some(&canonical) {
+        return Err("The new session's history path changed before indexing".into());
       }
       if provider == ViewerProvider::Codex {
-        let native = tokn_session_codex::history_header(path)?;
+        let native = tokn_session_codex::history_header(&canonical)?;
         let payload = &native.native()["payload"];
         if payload["id"].as_str() != Some(id)
           || payload["cwd"]
@@ -757,8 +806,7 @@ impl HistoryPublisher {
           return Err("The created Codex history does not match its native identity and project folder".into());
         }
       }
-      let canonical = path.canonicalize().map_err(|error| error.to_string())?;
-      self.repository.session_header_at_path(provider, &canonical)?
+      self.repository.session_header_at_path(provider, &source_path)?
     } else {
       let matching = self
         .repository

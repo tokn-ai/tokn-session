@@ -1,13 +1,19 @@
 //! The native business request ID survives reannouncement; envelope IDs do not.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
+use tokio::time::Instant;
 use tokn_zcode_protocol::rpc::{CallbackParams, NativeQuestion, QuestionInput};
+use tokn_zcode_protocol::subagent_config::wire::{READ_RUNTIME_CONFIG, RUNTIME_PREFERENCES};
+
+mod mcp_form;
 
 const MAX_PENDING: usize = 64;
 const MAX_CALLBACK_BYTES: usize = 256 * 1024;
 const MAX_DETAILS_BYTES: usize = 16 * 1024;
 const MAX_ANSWER_CHARS: usize = 32 * 1024;
 const MAX_RETIRED: usize = 4096;
+// The pinned server reannounces a live callback at intervals capped at 10s.
+const FORM_LEASE: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(super) struct Interactions {
@@ -23,6 +29,7 @@ struct PendingRecord {
   revision: u64,
   observed_pending: bool,
   dispatched: bool,
+  announcement: Instant,
   callback: Callback,
 }
 
@@ -41,6 +48,9 @@ enum ResponseKind {
     native_questions: Vec<NativeQuestion>,
     plan: bool,
   },
+  McpForm {
+    turn_id: String,
+  },
 }
 
 enum Registration {
@@ -51,20 +61,28 @@ enum Registration {
 
 impl Inner {
   pub(super) async fn receive_callback(
-    &self,
+    self: &Arc<Self>,
     id: &Value,
     method: &str,
     params: &Value,
+    mcp_properties: Option<&[String]>,
   ) -> Result<(), InteractionError> {
     validate_envelope_id(id)?;
-    let Some(callback) = Callback::parse(method, params) else {
+    if matches!(method, RUNTIME_PREFERENCES | READ_RUNTIME_CONFIG) {
+      return self.receive_subagent_configuration_callback(id, method, params).await;
+    }
+    let Some(callback) = Callback::parse(method, params, mcp_properties) else {
       return self.transport.send(decline_callback(id, method)?, false).await;
     };
-    if !self
-      .sessions
-      .lock()
-      .unwrap()
-      .contains(callback.view.session_id.as_deref().unwrap_or_default())
+    let session = callback.view.session_id.as_deref().unwrap_or_default();
+    let subscribed = self.sessions.lock().unwrap().contains_key(session);
+    if !subscribed
+      || self.require_confirmed_residency(session).is_err()
+      || callback
+        .view
+        .mcp_form
+        .as_ref()
+        .is_some_and(|form| !self.has_isolated_mcp_server(session, &form.server_name))
     {
       return self.transport.send(decline_callback(id, method)?, false).await;
     }
@@ -74,14 +92,49 @@ impl Inner {
       .unwrap()
       .register(id.clone(), method, params, callback);
     match registration {
-      Registration::New(view) => self.publish(view.session_id.clone(), RuntimeEventKind::InteractionRequested(view)),
+      Registration::New(view) => {
+        if let Some(session) = view.session_id.as_ref().filter(|_| view.mcp_form.is_some()) {
+          self.schedule_form_expiry(session.clone(), view.interaction_id.clone());
+        }
+        self.publish(view.session_id.clone(), RuntimeEventKind::InteractionRequested(view));
+      }
       Registration::Reannounced => {}
       Registration::Declined => self.transport.send(decline_callback(id, method)?, false).await?,
     }
     Ok(())
   }
 
+  fn schedule_form_expiry(self: &Arc<Self>, session: String, interaction_id: String) {
+    let inner = Arc::downgrade(self);
+    tokio::spawn(async move {
+      let mut deadline = Instant::now() + FORM_LEASE;
+      loop {
+        tokio::time::sleep_until(deadline).await;
+        let Some(inner) = inner.upgrade() else { break };
+        let retired = {
+          let mut registry = inner.interactions.lock().unwrap();
+          let Some(record) = registry.records.get(&interaction_id) else {
+            break;
+          };
+          deadline = record.announcement + FORM_LEASE;
+          if deadline > Instant::now() {
+            continue;
+          }
+          registry.retire(&session, Some(&interaction_id), false)
+        };
+        inner.publish_retired(retired);
+        break;
+      }
+    });
+  }
+
   pub(super) fn native_interaction_event(&self, session: &str, params: &Value) {
+    if matches!(params["type"].as_str(), Some("turn.completed" | "turn.failed"))
+      && let Some(turn_id) = params["turnId"].as_str().filter(|id| identity(id))
+    {
+      self.retire_forms(session, Some(turn_id));
+      return;
+    }
     let Some(id) = params.pointer("/payload/requestId").and_then(Value::as_str) else {
       return;
     };
@@ -105,20 +158,38 @@ impl Inner {
     self.publish_retired(retired);
   }
 
+  pub(super) fn retire_forms(&self, session: &str, turn_id: Option<&str>) {
+    let retired = self.interactions.lock().unwrap().retire_forms(session, turn_id);
+    self.publish_retired(retired);
+  }
+
   fn publish_retired(&self, retired: Vec<(String, String)>) {
     for (session, interaction_id) in retired {
       self.publish(Some(session), RuntimeEventKind::InteractionResolved { interaction_id });
     }
   }
 
-  async fn reconcile_interactions(&self, session: &str) -> Result<Snapshot, InteractionError> {
+  pub(super) async fn reconcile_interactions(&self, session: &str) -> Result<Snapshot, InteractionError> {
     let cutoff = self.interactions.lock().unwrap().revision;
     let snapshot = self.snapshot(session).await?;
-    if let Some(pending) = &snapshot.runtime.pending_request_ids {
-      let retired = self.interactions.lock().unwrap().reconcile(session, pending, cutoff);
-      self.publish_retired(retired);
-    }
+    let retired = self.interactions.lock().unwrap().reconcile(
+      session,
+      snapshot.runtime.pending_request_ids.as_deref(),
+      snapshot.runtime.active_turn_id.as_deref(),
+      cutoff,
+    );
+    self.publish_retired(retired);
     Ok(snapshot)
+  }
+
+  pub(super) fn has_pending_interactions(&self, session: &str) -> bool {
+    self
+      .interactions
+      .lock()
+      .unwrap()
+      .records
+      .values()
+      .any(|record| record.callback.view.session_id.as_deref() == Some(session))
   }
 
   /// Editing must also respect waits owned by another native client which
@@ -134,8 +205,7 @@ impl Inner {
         "Wait for the current ZCode turn to finish before editing",
       ));
     }
-    if snapshot.runtime.pending_request_ids.is_some_and(|ids| !ids.is_empty())
-      || !self.interactions.lock().unwrap().list(session).is_empty()
+    if snapshot.runtime.pending_request_ids.is_some_and(|ids| !ids.is_empty()) || self.has_pending_interactions(session)
     {
       return Err(InteractionError::new(
         ErrorKind::Conflict,
@@ -146,8 +216,13 @@ impl Inner {
   }
 
   pub(super) async fn pending_interactions(&self, session: &str) -> Result<Reply, InteractionError> {
-    self.reconcile_interactions(session).await?;
-    Ok(Reply::Interactions(self.interactions.lock().unwrap().list(session)))
+    let snapshot = self.reconcile_interactions(session).await?;
+    let pending = self
+      .interactions
+      .lock()
+      .unwrap()
+      .list(session, snapshot.runtime.active_turn_id.as_deref());
+    Ok(Reply::Interactions(pending))
   }
 
   pub(super) async fn respond_interaction(
@@ -156,13 +231,16 @@ impl Inner {
     interaction_id: &str,
     response: InteractionResponse,
   ) -> Result<Reply, InteractionError> {
-    self.reconcile_interactions(session).await?;
-    let (envelope_id, result) =
-      self
-        .interactions
-        .lock()
-        .unwrap()
-        .prepare_response(session, interaction_id, response)?;
+    if matches!(&response, InteractionResponse::McpForm { .. }) {
+      self.verify_managed_mcp_residency(session).await?;
+    }
+    let snapshot = self.reconcile_interactions(session).await?;
+    let (envelope_id, result) = self.interactions.lock().unwrap().prepare_response(
+      session,
+      interaction_id,
+      snapshot.runtime.active_turn_id.as_deref(),
+      response,
+    )?;
     let result = self
       .transport
       .send(json!({"id":envelope_id,"result":result}), true)
@@ -187,7 +265,9 @@ impl Inner {
 
 impl Interactions {
   fn register(&mut self, envelope_id: Value, method: &str, params: &Value, callback: Callback) -> Registration {
-    let fingerprint = Sha256::digest(serde_json::to_vec(&(method, params)).expect("native callback JSON")).into();
+    let fingerprint =
+      Sha256::digest(serde_json::to_vec(&(method, params, &callback.view.mcp_form)).expect("native callback JSON"))
+        .into();
     let id = callback.view.interaction_id.clone();
     if self.retired_ids.contains(&id)
       || self
@@ -204,6 +284,7 @@ impl Interactions {
       }
       record.envelope_id = envelope_id;
       record.revision = self.revision;
+      record.announcement = Instant::now();
       return Registration::Reannounced;
     }
     if self.records.len() >= MAX_PENDING || self.records.values().any(|record| record.envelope_id == envelope_id) {
@@ -218,6 +299,7 @@ impl Interactions {
         revision: self.revision,
         observed_pending: false,
         dispatched: false,
+        announcement: Instant::now(),
         callback,
       },
     );
@@ -254,19 +336,52 @@ impl Interactions {
     retired
   }
 
-  fn reconcile(&mut self, session: &str, native_ids: &[String], cutoff: u64) -> Vec<(String, String)> {
+  fn retire_forms(&mut self, session: &str, turn_id: Option<&str>) -> Vec<(String, String)> {
+    let mut retired = Vec::new();
+    self.records.retain(|id, record| {
+      if record.callback.view.session_id.as_deref() == Some(session)
+        && record
+          .callback
+          .form_turn()
+          .is_some_and(|turn| turn_id.is_none_or(|id| id == turn))
+      {
+        retired.push((session.to_owned(), id.clone()));
+        false
+      } else {
+        true
+      }
+    });
+    self.remember_retired(&retired);
+    retired
+  }
+
+  fn reconcile(
+    &mut self,
+    session: &str,
+    native_ids: Option<&[String]>,
+    active_turn: Option<&str>,
+    cutoff: u64,
+  ) -> Vec<(String, String)> {
     let mut retired = Vec::new();
     self.records.retain(|key, record| {
       if record.callback.view.session_id.as_deref() != Some(session) || record.revision > cutoff {
         return true;
       }
-      if native_ids.contains(key) {
-        record.observed_pending = true;
-        return true;
-      }
-      // The callback is registered before its PermissionRequested event is
-      // published. An initial absent snapshot cannot invalidate that callback.
-      if !record.observed_pending && !record.dispatched {
+      if record.callback.form_turn().is_some() {
+        // Synthetic form registration is absent from legacy pending IDs.
+        if record.matches_active_turn(active_turn) {
+          return true;
+        }
+      } else if let Some(native_ids) = native_ids {
+        if native_ids.contains(key) {
+          record.observed_pending = true;
+          return true;
+        }
+        // Normal callbacks may precede their native PermissionRequested event.
+        if !record.observed_pending && !record.dispatched {
+          return true;
+        }
+      } else {
         return true;
       }
       retired.push((session.to_owned(), key.clone()));
@@ -290,11 +405,13 @@ impl Interactions {
     }
   }
 
-  fn list(&self, session: &str) -> Vec<PendingInteraction> {
+  fn list(&self, session: &str, active_turn: Option<&str>) -> Vec<PendingInteraction> {
     self
       .records
       .values()
-      .filter(|record| record.callback.view.session_id.as_deref() == Some(session))
+      .filter(|record| {
+        record.callback.view.session_id.as_deref() == Some(session) && record.matches_active_turn(active_turn)
+      })
       .map(|record| {
         let mut view = record.callback.view.clone();
         view.native["response_pending"] = json!(record.dispatched);
@@ -307,12 +424,15 @@ impl Interactions {
     &mut self,
     session: &str,
     id: &str,
+    active_turn: Option<&str>,
     response: InteractionResponse,
   ) -> Result<(Value, Value), InteractionError> {
     let record = self
       .records
       .get_mut(id)
-      .filter(|record| record.callback.view.session_id.as_deref() == Some(session))
+      .filter(|record| {
+        record.callback.view.session_id.as_deref() == Some(session) && record.matches_active_turn(active_turn)
+      })
       .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "ZCode interaction is no longer pending"))?;
     if record.dispatched {
       return Err(InteractionError::new(
@@ -336,8 +456,17 @@ impl Interactions {
   }
 }
 
+impl PendingRecord {
+  fn matches_active_turn(&self, active_turn: Option<&str>) -> bool {
+    self
+      .callback
+      .form_turn()
+      .is_none_or(|turn_id| Some(turn_id) == active_turn && self.announcement.elapsed() < FORM_LEASE)
+  }
+}
+
 impl Callback {
-  fn parse(method: &str, params: &Value) -> Option<Self> {
+  fn parse(method: &str, params: &Value, mcp_properties: Option<&[String]>) -> Option<Self> {
     if serde_json::to_vec(params).ok()?.len() > MAX_CALLBACK_BYTES {
       return None;
     }
@@ -394,6 +523,24 @@ impl Callback {
           decisions,
         )
       }
+      "interaction/requestUserInput" if parsed.tool_name == "McpElicitation" => {
+        let form = mcp_form::parse_callback(&parsed, mcp_properties?)?;
+        return Some(Self {
+          view: PendingInteraction {
+            interaction_id: parsed.request_id,
+            session_id: Some(parsed.session_id),
+            kind: InteractionKind::McpForm,
+            title: form.message.clone(),
+            questions: Vec::new(),
+            mcp_form: Some(form),
+            native: json!({"response_pending":false}),
+          },
+          from_subagent: false,
+          response: ResponseKind::McpForm {
+            turn_id: parsed.turn_id?,
+          },
+        });
+      }
       "interaction/requestUserInput" => {
         let plan = parsed.tool_name == "ExitPlanMode"
           && parsed.schema.as_ref()?.get("interaction")?.as_str() == Some("plan_approval");
@@ -447,6 +594,7 @@ impl Callback {
         kind,
         title,
         questions,
+        mcp_form: None,
         native: json!({
           "method": method, "params": params, "details": details,
           "permission_decisions": permission_decisions, "response_pending": false
@@ -455,8 +603,18 @@ impl Callback {
     })
   }
 
+  fn form_turn(&self) -> Option<&str> {
+    match &self.response {
+      ResponseKind::McpForm { turn_id } => Some(turn_id),
+      _ => None,
+    }
+  }
+
   fn respond(&self, response: InteractionResponse) -> Result<Value, InteractionError> {
     match (&self.response, response) {
+      (ResponseKind::McpForm { .. }, InteractionResponse::McpForm { response }) => {
+        mcp_form::answer(self.view.mcp_form.as_ref().expect("classified MCP form"), response)
+      }
       (
         ResponseKind::Permission { deny, .. },
         InteractionResponse::Reject

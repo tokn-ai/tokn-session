@@ -1,6 +1,18 @@
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
 import { disposeImageDrafts, type ImageDraft } from "./imageDrafts";
-import type { ModelChoice, SessionInputStatus } from "./types";
+import type { ModelChoice, SessionInputReceiptHandle, SessionInputStatus, SubmitSessionInputRequest } from "./types";
+
+export interface InputAttempt {
+  request: SubmitSessionInputRequest;
+  receipt: SessionInputReceiptHandle;
+  images: ImageDraft[];
+  model_draft: ModelChoice | null;
+  model_generation?: string | null;
+  per_input_model: boolean;
+  refresh_delivery: boolean;
+  resume_required: boolean;
+  check_id: number;
+}
 
 interface InputState {
   control_revision?: string;
@@ -16,12 +28,14 @@ interface InputState {
   sending: boolean;
   resuming: boolean;
   delivery_uncertain: boolean;
+  checking_delivery: boolean;
+  attempt: InputAttempt | null;
   notice: string | null;
 }
 
 const EMPTY_INPUT: InputState = {
   draft: "", model_draft: null, images: [], availability: null, availability_error: false, checking: true, checking_connection: false, check_id: 0,
-  sending: false, resuming: false, delivery_uncertain: false, notice: null,
+  sending: false, resuming: false, delivery_uncertain: false, checking_delivery: false, attempt: null, notice: null,
 };
 
 /** One session workspace owns drafts and acknowledgements while the editor is away. */

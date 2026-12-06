@@ -11,6 +11,13 @@ Dashboard is the team workspace in the Viewer desktop app. Existing project
 boards, profiles, and receipts work with the renamed CLI.
 [Tokn Coordinator](../crates/coordinator/README.md)
 
+Coordinator and Dashboard use `tokn-session-sdk` on the unified local daemon
+API. Worker dispatch still pins the original checkout and request ID. Scoped
+Grok and OpenCode startup, and exact answer and Stop receipt lookup, use
+authenticated local calls. Existing follow-up records retain their intent
+fingerprint. New records also save the SDK's message fingerprint for passive
+receipt recovery.
+
 Tokn Coordinator also previews Git worktrees and bases, dispatches through the local Tokn
 daemon, and recovers exact receipts and session control status across CLI
 invocations. The local dispatch record links the task to the Git target and
@@ -409,7 +416,14 @@ matching subagents directly. The sidebar shares the active queue, search,
 providers and ordering. **Workspace** returns to the inbox. Cmd/Ctrl+K focuses
 session search on desktop and opens the drawer on phones. The conversation
 header can search loaded prompts. Readers can return to their previous position
-after a jump, including across live updates. User prompts, work disclosures,
+after a jump, including across live updates. Loaded earlier turns survive live
+refreshes and host recovery: smaller replacements backfill to the oldest loaded
+prompt before reaching the timeline. History pages count user prompts across
+promptless Codex executions; output arriving during backfill preserves existing
+event positions, and header-only prefixes do not create an extra page.
+Empty Codex/Pi rollouts keep their indexed headers without background body reads;
+their first nonempty revision schedules normal indexing.
+User prompts, work disclosures,
 agent replies and transient native output share one reading column. The
 session title opens metadata and **Show technical events**, which reveals token
 usage and routine lifecycle records. Completed bookkeeping-only segments leave
@@ -563,9 +577,16 @@ their options after profile changes or closing Settings, preserving draft input.
 `interaction-core::creation` owns durable phases, cancellation and no-replay
 receipts; RPC receipts persist the exact resolved plan so retries do not select
 a changed default. `runtime` reserves/adopts created targets without an extra
-resume. Pi uses the same typed resolution boundary while keeping its existing
-managed worker/catalog and receipt strategy. UUID provider bindings are shared
-across both strategies. OpenCode V2 local SQLite history now displays alongside
+resume. New native ownership is committed at creation or binding dispatch.
+A preflight failure releases the attempt's lease, and an uncertain native
+reply keeps its owner for recovery. The daemon retries publication for settled
+creations with a confirmed native identity and pending history, including
+retained receipts after restart.
+It emits the verified key to passive subscribers after saving the receipt.
+The existing first-input publication loop still handles questions and approvals
+that need a session key during admission. Pi uses the same typed resolution
+boundary while keeping its existing managed worker and receipt strategy. UUID
+provider bindings are shared across both strategies. OpenCode V2 local SQLite history now displays alongside
 V1, while only V2 (or receipt-proven new empty sessions) can use RPC control.
 See [projects and creation](viewer-projects.md) for configuration and recovery.
 
@@ -615,6 +636,232 @@ Either client can start it on demand. It owns the agent connections, local reade
 live state and pending requests across client exit. `runtime status <instance-id>`
 inspects an exact runtime after reconnect. `tokn-session daemon stop` drains the
 host, reaps managed agents and detaches external connections.
+
+The daemon builds one `ViewerApi` route table for its listeners. The host
+assigns each listener a `ViewerAccess` policy, separate credentials, and
+separate request and stream limits. Local access serves native commands and
+NDJSON events. Hosted access serves SSE with hosted command and share
+authorization. Standalone Viewer and registered SSH endpoints use the same
+builder with hosted access. See [Viewer API](viewer-api.md).
+
+`tokn-session-sdk` exposes the versioned Viewer API to Rust clients. It covers
+runtime profiles and lifecycle, prepared launches and
+durable session IDs, typed input receipts, events, and explicit replies to
+native questions and permissions. It also lists launch folders and indexed
+sessions, reads history through opaque session keys, selects a first-prompt
+model, reads live model catalogs, and stages native image input against a
+project or bound session. Exact native answers have read-only receipts. SDK
+protocol 4 introduced retained input receipt lookup by session, UUID and
+exact fingerprint without keeping a copy of the prompt. Recovery checks the
+original launch fingerprint, and the private stream signals changes to a
+bound session's pending requests. RPC sessions can attach to the exact
+recorded session without sending a prompt. On cold attach or Send, a verified
+creation receipt selects the original saved profile at its current revision,
+or fresh automatic executable discovery if the launch used discovery. Missing
+or incompatible saved profiles surface an error before native activation.
+SDK protocol 5 adds a revision-fenced OpenCode profile extension overlay. It
+preserves private inline JSON and JSONC, replaces same-name MCP and subagents,
+and restores the saved profile base when cleared. Saved changes apply at the
+next runtime start. Older daemons cannot read profile records containing a
+saved overlay field.
+SDK protocol 6 can start message delivery and return the daemon's pending
+receipt. The same caller can then respond to native interactions before the
+provider confirms admission. This uses the existing input ledger and delivery
+fences. Ordinary Grok ACP prompts still supply definitive admission through
+their terminal replies.
+SDK protocol 7 adds an exact read-only comparison for a saved OpenCode overlay.
+After an uncertain write, callers can check the current overlay and its revision
+without receiving stored configuration values or resubmitting the update.
+On an attached Grok Build 1.0.96 runtime with a verified running prompt, the SDK
+can send a native `Queue` input alongside the ordinary prompt. Exact queue or
+running identity proves admission before terminal completion. Grok's settings
+can combine inputs or promote them into active work. Tokn publishes queue
+counts for ownership checks and keeps raw queue text private.
+Grok uses a session's saved MCP configuration before its first prompt and when
+a new instance attaches. Live replacement applies to the current instance.
+Apps can separately save or clear the configuration for future attachments.
+SDK protocol 8 adds typed custom Grok subagent definitions for the initial
+prompt and later attachments. The daemon verifies the exact launch intent,
+saves the configuration under the native session identity, and starts
+Grok Build 1.0.96 with a private Markdown-only package using its native
+`--plugin-dir` option. Native child lookup uses that process registry.
+The daemon isolates the exact package and profile revision from ordinary
+instances and instances with different definitions. Revision-fenced replacement
+and exact comparison apply to saved settings. The next attachment of the same
+native ID loads the saved definitions under the `tokn-session:` namespace.
+SDK protocol 9 lets an app save Grok's native web search and fetch switch in a
+managed runtime profile. The policy applies to a new verified Grok Build
+1.0.96 process. A prepared session on that profile can mount an app-supplied
+MCP replacement before the first prompt. Profile reads show the saved policy
+and revision, and existing instances keep the policy they started with.
+SDK protocol 10 adds project-wide Grok overrides for exact built-in names on
+macOS and Linux. The daemon claims a free `.grok/agents` destination with a
+relative link and publishes versions in an ignored project directory. Revisions
+and exact comparisons fence updates. Clear switches to an empty generation so
+Grok can fall back to user definitions or the built-in. Existing and externally
+replaced project files remain under their editor's ownership.
+SDK protocol 11 adds native OpenCode MCP tool permissions and a stock search
+switch to the revisioned overlay. One exact action can request approval
+without granting access to sibling tools. The overlay keeps OpenCode's native
+permission precedence and guards stock search through the tool and explicit
+provider search paths. Clearing the overlay restores the saved base.
+SDK protocol 12 reads OpenCode MCP server names and connection states from an
+observed runtime before session creation. The daemon fences the read to that
+instance and its native directory. It returns no provider diagnostics or
+connection credentials. MCP readiness is separate from session tool visibility.
+SDK protocol 13 adds exact OpenCode session tool denials on shared runtimes.
+The launch receipt retains a fingerprint before native creation, and the
+daemon checks the session's saved rules before attachment and input. New
+OpenCode children inherit the native rules. An external permission edit can
+race the native check because OpenCode accepts input through a separate call.
+SDK protocol 14 compares one exact saved Grok MCP override after an interrupted
+write. It checks the ordered configuration and reports the verified session
+key, revision, and match. A saved clear is distinct from an unset override.
+The comparison uses already published history and does not attach a runtime.
+SDK protocol 15 reads the retained outcome of a live Grok MCP replacement on
+its exact native session and runtime instance. Use the original request UUID
+and server list. The read can observe an in-flight operation and never
+resubmits it. Acknowledgment records Grok's reply for that operation.
+SDK protocol 16 reads one named MCP server's native connection state on an
+already bound Codex thread. The daemon fences the exact thread and runtime
+instance, projects the status without native tool or authentication details,
+and sends no prompt or resume. Codex may apply a pending native MCP refresh.
+SDK protocol 17 saves a revisioned stock web search policy on managed Codex
+profiles. A new runtime supplies the saved override to native thread start and
+cold resume, including the verified legacy rollout path. Existing runtimes
+retain their launch revision. Codex user and project configuration files stay
+under their existing owners.
+SDK protocol 18 saves an ordered managed Codex MCP overlay for native thread
+start and cold resume. The daemon assigns server names, checks the exact
+project's effective native configuration for collisions, and passes private
+profile environment references for stdio and streamable HTTP. Profile reads
+project only aliases and assigned names. Comparisons identify the saved
+revision without opening a thread or returning transport settings.
+SDK protocol 19 adds saved managed Codex child roles on Unix. The runtime
+owns private role files until it reaps the app-server. Native thread start
+and cold resume apply the saved custom roles and same-name stock overrides.
+The active instance retains its launch definitions, while profile reads expose
+only names and equality comparisons report the saved revision.
+First-input admission retries a raced state or pending-interaction baseline
+read on the same connected runtime before dispatching the prompt.
+SDK protocol 20 adds active Codex children to the live subagent roster. A
+bounded native loaded-thread scan projects verified direct children of the
+same bound parent and runtime. Ephemeral children and native waiting flags
+are visible. The roster advertises the provider's cancellation capability.
+SDK protocol 21 adds native child interaction reads and replies through the
+exact bound parent. OpenCode Current V2 exposes direct child questions and
+permissions. Codex app-server exposes ordinary child approvals and requires
+blocking questions to originate on the root thread. An explicit native cancel
+decision can interrupt the exact child turn. Runtime events signal that a
+possible parent should refresh and native identity is verified at both read
+and response time.
+Grok Build 1.0.96 uses the same child interaction interface for ordinary tool
+permissions. The adapter corroborates the explicit ACP requester with the
+child attempt, prompt and pending callback, and rechecks the parent's native
+roster before dispatching a response to the original ACP request ID.
+Grok Build 1.0.96 also exposes ordinary blocking root questions through the
+existing SDK interaction APIs. The adapter correlates the native question
+phase with the bound root prompt and uses the original callback to deliver
+choices, free text or cancellation.
+SDK protocol 22 adds OpenCode Current V2 active direct-child inspection and
+native interruption of the exact child's current execution. The OpenCode
+interrupt reply acknowledges dispatch and cleanup follows asynchronously.
+The SDK can prepare and save a cancellation handle for passive lookup of its
+exact retained receipt on the same daemon after runtime retirement.
+SDK protocol 23 durably reserves daemon follow-up request UUIDs before
+dispatch and saves their admission status in a private SQLite journal. The
+exact session and payload fingerprints fence retries across daemon restarts.
+Unsettled reservations return Unknown and suppress replay. Lookup leaves the
+native runtime alone.
+SDK protocol 24 lets ZCode follow-up inputs hide exact model-visible tool
+names through native V4 Queue delivery on a verified runtime. The bound
+runtime advertises support through input status. The tool set affects the
+exact receipt fingerprint. Inputs with an empty set keep the existing digest.
+Managed ZCode can retry a timed-out version probe once after verifying
+workspace and storage, before publishing capabilities. The first process
+must be reaped and the original launcher and bundle must still match.
+Temporary draft-model probes keep native startup verification and skip the
+version subprocess. A ZCode catalog requires a resident session.
+SDK protocol 25 accepts absolute stdio MCP servers for a verified ZCode
+CLI 0.18.0 session. A nonempty set replaces native file-backed servers at
+creation and cold activation. Revision-checked saved edits apply on the
+next cold attach. An empty saved set restores native inheritance. Explicit
+replacement resumes through the bounded native legacy snapshot.
+SDK protocol 26 can apply a saved revision to a bound idle ZCode session in
+its current app-server. Prepare observes the saved revision and native
+generation. Apply fences the exact instance, checks native activity, and
+confirms the next generation of the same session. Sibling sessions stay
+resident. Exact apply receipts are available on the same daemon for passive
+lookup after a client disconnect.
+SDK protocol 27 discovers session-level MCP controls from verified history
+and the exact current binding. Saved settings, catalog, named status, live
+replacement, and in-place apply are reported separately. The lookup sends
+no native commands and starts no runtime.
+SDK protocol 28 adds a revisioned stock `view_image` policy for managed
+Codex profiles. The exact loaded thread must report the feature disabled
+before the daemon admits input under that policy. The override applies to
+creation and cold resume and composes with the profile's web, MCP and child
+role settings. Clear it to use native inheritance on the next runtime.
+SDK protocol 29 declares namespaced app-owned tools for a new managed Codex
+thread and exposes exact pending calls and typed text results through the
+private daemon. Trusted thread declarations survive cold attach. Pending
+calls and native-write receipts remain scoped to one live runtime instance.
+SDK protocol 30 adds private app-tool roster change hints for the exact
+managed Codex session. A hint contains only the session key, or null after
+event loss. Read the authoritative roster at first key publication and after
+reconnecting. Runtime changes can invalidate the current attachment.
+SDK protocol 31 exposes typed MCP forms from session-isolated stdio servers
+on verified managed ZCode. The SDK reads and answers forms through the native
+interaction routes, with callbacks scoped to the exact session and active
+turn. Optional fields can be omitted, and decline and cancel stay distinct.
+SDK protocol 32 reads active direct children on a verified managed ZCode
+session. Native child events supply exact execution IDs, including when
+SendMessage resumes an existing child. A Stop handle retains the observed
+execution and its receipt identity. Children without a verified execution
+remain available for inspection.
+SDK protocol 33 saves revisioned subagent profiles and stock model
+overrides for a managed ZCode 0.18.0 session. The first prompt and cold
+attachment use the saved configuration. An opted-in runtime reads warm
+edits on its next native callback. Restoring native inheritance or opting
+in from inheritance takes effect on cold attachment. Built-in-only mode
+skips disk and plugin profiles. Recovering an exact resident binding
+refreshes compatible saved revisions before admitting new input. Saved
+reads expose names and revisions, and compare checks full definitions
+without returning prompts.
+SDK protocol 34 reports session-level subagent support from verified
+history and cached runtime state. It reports saved settings, child
+listing, Stop, and child interactions separately. The read helps SDK
+clients choose attachment or recovery without making a native request.
+SDK protocol 35 lets prepared ZCode launches hide exact tool names on the
+first parent prompt through Queue admission. The daemon verifies support on
+the selected runtime before creating the native session. Prepared recovery
+matches the same set of names after restart. Saved permissions, ordinary
+child tools, and later prompts keep their existing native settings.
+Viewer API protocol 36 shares Send and exact input receipt preparation and
+lookup across local and authorized hosted connections. The SDK can bind to
+an authenticated remote command sender. The desktop Viewer uses the SDK for
+local history, subscriptions, live interactions, session drafts, and runtime
+management. Its typed commands share the connection used by the desktop
+event bridge. Browser, Apell, and remote desktop use the selected host's
+Viewer API through their respective transports. After a lost Send response,
+the composer checks the exact retained receipt and keeps its draft until
+admission is confirmed.
+Explicit SDK attachment can refresh the exact session baseline on its
+still-connected runtime after an event gap. Recovery reads native state and
+pending interactions for the selected session, so its Codex app-tool calls
+can be inspected and answered while sibling scopes recover independently.
+Coordinator event overflow suspends managed bindings and retains ownership.
+Explicit attachment can restore a resident Codex thread or a verified ZCode
+0.18.0 session at its recorded native generation. ZCode keeps its effective
+MCP catalog, including inherited settings after a completed clear. Codex
+app-tool calls can continue on each restored binding. Shared runtime controls
+wait for the remaining suspended bindings.
+Reconnect and inspect receipts or session state after an interrupted mutation. See the
+[SDK guide](../crates/sdk/README.md) and the
+[isolated acceptance runner](../crates/interaction-tests/README.md).
+Prepare Linux acceptance executables on the host with native Cargo or Zig.
+The container runner stages prebuilt executables and fixtures and runs the tests
+with external networking disabled.
 Private versioned profiles live under `viewer/rpc-runtimes.json`; public reads
 redact environment/credential values. Explicit lifecycle actions use instance
 fences, cross-process profile leases, cancellation-safe receipts, and awaited
@@ -1149,9 +1396,9 @@ while unrelated gateway failures remain unavailable. Visible
 clients refresh status every 15 seconds and on focus. It reuses `~/.tokn/sessions/hub` trust, offers Hub/name and
 remote-input settings, Start/Stop, status events, and an on-demand pairing
 reference/QR/URI/current-code display. Secrets stay in the local command response
-and are cleared from display when hidden. A token-protected ephemeral loopback
-API uses the daemon’s hosted router and shares its service and events. The Desktop
-connector keeps its scoped endpoint in memory. App exit stops hosting and leaves
+and are cleared from display when hidden. The Desktop connector uses an
+ephemeral loopback listener on the daemon's Viewer API with a separate hosted
+credential and keeps its endpoint in memory. App exit stops hosting and leaves
 the local daemon running.
 Shared `host_setup` prepares CLI/app profiles; connector ownership locks prevent
 updated processes from competing. The app also probes the saved Hub's secure

@@ -1,5 +1,6 @@
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+  fmt,
   fs::{self, File, OpenOptions},
   io::{Read, Write},
   path::{Path, PathBuf},
@@ -15,6 +16,10 @@ pub(crate) fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
 
 pub(crate) fn validate_file(file: &File) -> Result<(), String> {
   let metadata = file.metadata().map_err(|error| error.to_string())?;
+  validate_file_metadata(&metadata)
+}
+
+fn validate_file_metadata(metadata: &fs::Metadata) -> Result<(), String> {
   if !metadata.is_file() {
     return Err("Private storage must be a regular file".into());
   }
@@ -35,7 +40,7 @@ pub(crate) fn open_private(path: &Path, create: bool) -> Result<Option<File>, St
 
 const MAX_READ_REOPENS: usize = 2;
 
-// The boundary callback makes atomic replacement deterministic in unit tests;
+// The boundary callback makes concurrent unlink deterministic in unit tests;
 // production always uses the no-op above and still validates every opened file.
 fn open_private_with_validation(
   path: &Path,
@@ -59,11 +64,12 @@ fn open_private_with_validation(
       Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
     };
     before_validation(&file)?;
-    if let Err(error) = validate_file(&file) {
-      // An atomic JSON replacement can unlink the old inode after open but
-      // before fstat. Discard that descriptor; never relax its link check.
+    let opened = file.metadata().map_err(|error| error.to_string())?;
+    if let Err(error) = validate_file_metadata(&opened) {
+      // Removal or atomic replacement can unlink the inode between open and
+      // fstat. Retry from the path and validate any replacement from scratch.
       // Lock creation must not reopen an unlinked lock file.
-      if !create && attempt < MAX_READ_REOPENS && replaced_unlinked_file(path, &file)? {
+      if !create && attempt < MAX_READ_REOPENS && reopen_after_unlink(path, &opened)? {
         continue;
       }
       return Err(error);
@@ -73,11 +79,10 @@ fn open_private_with_validation(
   unreachable!("the final open either validates or returns its error")
 }
 
-fn replaced_unlinked_file(path: &Path, file: &File) -> Result<bool, String> {
+fn reopen_after_unlink(path: &Path, opened: &fs::Metadata) -> Result<bool, String> {
   #[cfg(unix)]
   {
     use std::os::unix::fs::MetadataExt;
-    let opened = file.metadata().map_err(|error| error.to_string())?;
     // Qualify only the unlink race, never unsafe modes, owners or hard links.
     if !opened.is_file()
       || opened.nlink() != 0
@@ -86,14 +91,11 @@ fn replaced_unlinked_file(path: &Path, file: &File) -> Result<bool, String> {
     {
       return Ok(false);
     }
-    let Some(current) = metadata(path)? else {
-      return Ok(false);
-    };
-    Ok(current.dev() != opened.dev() || current.ino() != opened.ino())
+    Ok(metadata(path)?.is_none_or(|current| current.dev() != opened.dev() || current.ino() != opened.ino()))
   }
   #[cfg(not(unix))]
   {
-    let _ = (path, file);
+    let _ = (path, opened);
     Ok(false)
   }
 }
@@ -145,8 +147,10 @@ pub(crate) fn private_directory(path: &Path) -> Result<(), String> {
   Ok(())
 }
 
+const STORAGE_IN_USE: &str = "Storage is in use; stop the owning process and retry";
+
 pub(crate) fn acquire_lock(path: &Path) -> Result<File, String> {
-  try_acquire_lock(path)?.ok_or_else(|| "Storage is in use; stop the owning process and retry".into())
+  try_acquire_lock(path)?.ok_or_else(|| STORAGE_IN_USE.into())
 }
 
 pub(crate) fn try_acquire_lock(path: &Path) -> Result<Option<File>, String> {
@@ -209,7 +213,7 @@ pub fn update_private_json<T: Serialize + DeserializeOwned>(
   max_bytes: u64,
   update: impl FnOnce(Option<T>) -> Result<T, String>,
 ) -> Result<T, String> {
-  update_private_json_with_compaction(path, max_bytes, update, |_, _| Ok(false))
+  try_update_private_json(path, max_bytes, update).map_err(|error| error.to_string())
 }
 
 /// Update private JSON and allow the caller to discard optional data when the resulting value exceeds the byte limit.
@@ -218,14 +222,56 @@ pub fn update_private_json_with_compaction<T: Serialize + DeserializeOwned>(
   path: &Path,
   max_bytes: u64,
   update: impl FnOnce(Option<T>) -> Result<T, String>,
-  mut compact: impl FnMut(&mut T, u64) -> Result<bool, String>,
+  compact: impl FnMut(&mut T, u64) -> Result<bool, String>,
 ) -> Result<T, String> {
+  try_update_private_json_with_compaction(path, max_bytes, update, compact).map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PrivateJsonUpdateError {
+  /// Another owner holds the lock. The update callback was skipped.
+  Busy,
+  Other(String),
+}
+
+impl fmt::Display for PrivateJsonUpdateError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(match self {
+      Self::Busy => STORAGE_IN_USE,
+      Self::Other(message) => message,
+    })
+  }
+}
+
+impl std::error::Error for PrivateJsonUpdateError {}
+
+impl From<String> for PrivateJsonUpdateError {
+  fn from(message: String) -> Self {
+    Self::Other(message)
+  }
+}
+
+/// Validate and update bounded JSON, returning `Busy` if the lock is held.
+pub fn try_update_private_json<T: Serialize + DeserializeOwned>(
+  path: &Path,
+  max_bytes: u64,
+  update: impl FnOnce(Option<T>) -> Result<T, String>,
+) -> Result<T, PrivateJsonUpdateError> {
+  try_update_private_json_with_compaction(path, max_bytes, update, |_, _| Ok(false))
+}
+
+fn try_update_private_json_with_compaction<T: Serialize + DeserializeOwned>(
+  path: &Path,
+  max_bytes: u64,
+  update: impl FnOnce(Option<T>) -> Result<T, String>,
+  mut compact: impl FnMut(&mut T, u64) -> Result<bool, String>,
+) -> Result<T, PrivateJsonUpdateError> {
   let parent = path
     .parent()
     .filter(|parent| !parent.as_os_str().is_empty())
-    .ok_or("Private JSON needs a parent")?;
+    .ok_or_else(|| "Private JSON needs a parent".to_owned())?;
   private_directory(parent)?;
-  let _lock = TransactionLock(acquire_lock(&lock_path(path))?);
+  let _lock = TransactionLock(try_acquire_lock(&lock_path(path))?.ok_or(PrivateJsonUpdateError::Busy)?);
   let mut value = update(read_private_json(path, max_bytes)?)?;
   let bytes = loop {
     let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
@@ -234,7 +280,9 @@ pub fn update_private_json_with_compaction<T: Serialize + DeserializeOwned>(
       break bytes;
     }
     if !compact(&mut value, excess)? {
-      return Err("Updated private JSON exceeds its size limit".into());
+      return Err(PrivateJsonUpdateError::Other(
+        "Updated private JSON exceeds its size limit".into(),
+      ));
     }
   };
   let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
@@ -285,6 +333,44 @@ mod tests {
     assert_eq!(opens, 2);
     validate_file(&file).unwrap();
     assert_eq!(serde_json::from_reader::<_, Vec<u32>>(file).unwrap(), vec![2]);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn removal_between_open_and_validation_reports_missing_private_file() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("registration.json");
+    replace_private(&path, b"[1]");
+
+    let file = open_private_with_validation(&path, false, |opened| {
+      fs::remove_file(&path).unwrap();
+      assert_eq!(opened.metadata().unwrap().nlink(), 0);
+      assert!(validate_file(opened).is_err());
+      Ok(())
+    })
+    .unwrap();
+    assert!(file.is_none());
+    assert!(!path.exists());
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn removal_cannot_hide_unsafe_modes_or_create_a_replacement_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("registration.json");
+    for (create, mode) in [(false, 0o644), (true, 0o600)] {
+      replace_private(&path, b"[1]");
+      fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+      let error = open_private_with_validation(&path, create, |_| {
+        fs::remove_file(&path).unwrap();
+        Ok(())
+      })
+      .unwrap_err();
+      assert!(error.contains("mode 0600, and have no hard links"));
+      assert!(!path.exists());
+    }
   }
 
   #[cfg(unix)]
@@ -393,6 +479,29 @@ mod tests {
     })
     .unwrap();
     assert_eq!(value, vec![1, 2]);
+  }
+
+  #[test]
+  fn busy_private_json_update_skips_the_callback() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("preferences.json");
+    update_private_json(&path, 128, |_: Option<u32>| Ok(1)).unwrap();
+    let lock = TransactionLock(acquire_lock(&lock_path(&path)).unwrap());
+    let update = |_: Option<u32>| -> Result<u32, String> { panic!("the lock must be held before reading state") };
+
+    assert_eq!(
+      try_update_private_json(&path, 128, update),
+      Err(PrivateJsonUpdateError::Busy)
+    );
+    assert_eq!(
+      update_private_json(&path, 128, update).unwrap_err(),
+      "Storage is in use; stop the owning process and retry",
+    );
+    assert_eq!(read_private_json::<u32>(&path, 128).unwrap(), Some(1));
+    drop(lock);
+
+    let updated = try_update_private_json(&path, 128, |previous: Option<u32>| Ok(previous.unwrap() + 1));
+    assert_eq!(updated.unwrap(), 2);
   }
 
   #[test]

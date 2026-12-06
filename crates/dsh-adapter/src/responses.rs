@@ -165,6 +165,11 @@ fn response_result(pending: &PendingInteraction, response: InteractionResponse) 
           "allowed-once"
         }
         PermissionDecision::Deny => "rejected",
+        PermissionDecision::Cancel => {
+          return Err(InteractionError::unsupported(
+            "DSH does not offer turn cancellation as an approval decision",
+          ));
+        }
         PermissionDecision::AllowAlways => {
           return Err(InteractionError::unsupported(
             "DSH permissions offer one-shot approval only",
@@ -206,6 +211,7 @@ mod tests {
         is_secret: false,
         multiple,
       }],
+      mcp_form: None,
       native: json!({}),
     }
   }

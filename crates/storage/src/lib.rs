@@ -9,7 +9,10 @@ pub use migration::{
   migrate_directory_with_alias_and_locks_checked, resolve_directory,
 };
 mod private;
-pub use private::{read_private_json, update_private_json, update_private_json_with_compaction};
+pub use private::{
+  PrivateJsonUpdateError, read_private_json, try_update_private_json, update_private_json,
+  update_private_json_with_compaction,
+};
 pub mod runtime_control;
 pub mod viewer_host;
 

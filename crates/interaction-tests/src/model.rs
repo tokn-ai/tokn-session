@@ -11,7 +11,7 @@ use std::{
   convert::Infallible,
   sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
   },
   time::Duration,
 };
@@ -25,6 +25,7 @@ pub struct ModelGate(Arc<Gate>);
 #[derive(Default)]
 struct Gate {
   released: AtomicBool,
+  open_streams: AtomicUsize,
   notify: Notify,
 }
 impl ModelGate {
@@ -32,6 +33,17 @@ impl ModelGate {
     self.0.released.store(true, Ordering::Release);
     self.0.notify.notify_waiters();
   }
+
+  /// Observe whether the provider still holds a gated inference stream.
+  pub fn stream_is_open(&self) -> bool {
+    self.0.open_streams.load(Ordering::Acquire) != 0
+  }
+
+  fn stream(&self) -> OpenModelStream {
+    self.0.open_streams.fetch_add(1, Ordering::AcqRel);
+    OpenModelStream(self.0.clone())
+  }
+
   async fn wait(&self) {
     loop {
       let notified = self.0.notify.notified();
@@ -45,16 +57,36 @@ impl ModelGate {
   }
 }
 
+struct OpenModelStream(Arc<Gate>);
+
+impl Drop for OpenModelStream {
+  fn drop(&mut self) {
+    self.0.open_streams.fetch_sub(1, Ordering::AcqRel);
+  }
+}
+
+pub struct ModelToolCall {
+  pub id: Option<String>,
+  pub namespace: Option<String>,
+  pub name: String,
+  pub arguments: Value,
+}
+
+fn fallback_tool_call_id(request_number: usize, index: usize) -> String {
+  if index == 0 {
+    format!("call_local_fixture_{request_number}")
+  } else {
+    format!("call_local_fixture_{request_number}_{index}")
+  }
+}
+
 pub enum ModelStep {
   Text {
     text: String,
     delay: Duration,
     gate: Option<ModelGate>,
   },
-  ToolCall {
-    name: String,
-    arguments: Value,
-  },
+  ToolCalls(Vec<ModelToolCall>),
   Stall,
 }
 impl ModelStep {
@@ -69,10 +101,29 @@ impl ModelStep {
     }
   }
   pub fn tool_call(name: &str, arguments: Value) -> Self {
-    Self::ToolCall {
+    Self::ToolCalls(vec![ModelToolCall {
+      id: None,
+      namespace: None,
       name: name.into(),
       arguments,
-    }
+    }])
+  }
+  /// Supply a native fixture ID to exercise providers that reuse one across sessions.
+  pub fn tool_call_with_id(id: &str, name: &str, arguments: Value) -> Self {
+    Self::ToolCalls(vec![ModelToolCall {
+      id: Some(id.into()),
+      namespace: None,
+      name: name.into(),
+      arguments,
+    }])
+  }
+  pub fn responses_tool_call(namespace: &str, name: &str, arguments: Value) -> Self {
+    Self::ToolCalls(vec![ModelToolCall {
+      id: None,
+      namespace: Some(namespace.into()),
+      name: name.into(),
+      arguments,
+    }])
   }
   pub fn stall() -> Self {
     Self::Stall
@@ -88,10 +139,18 @@ impl ModelStep {
       gate,
     )
   }
+
+  fn gated_stream(&self) -> Option<OpenModelStream> {
+    match self {
+      Self::Text { gate: Some(gate), .. } => Some(gate.stream()),
+      _ => None,
+    }
+  }
 }
 
 struct Inner {
   steps: Mutex<VecDeque<ModelStep>>,
+  override_step: Box<dyn Fn(&Value) -> Option<ModelStep> + Send + Sync>,
   requests: Mutex<Vec<Value>>,
   notify: Notify,
 }
@@ -103,8 +162,18 @@ pub struct ModelServer {
 }
 impl ModelServer {
   pub async fn start(steps: Vec<ModelStep>) -> TestResult<Self> {
+    Self::start_with_request_override(steps, |_| None).await
+  }
+
+  /// Reply to explicitly matched auxiliary requests using their own script.
+  /// These requests remain visible and leave the main scripted steps intact.
+  pub async fn start_with_request_override(
+    steps: Vec<ModelStep>,
+    override_step: impl Fn(&Value) -> Option<ModelStep> + Send + Sync + 'static,
+  ) -> TestResult<Self> {
     let inner = Arc::new(Inner {
       steps: Mutex::new(steps.into()),
+      override_step: Box::new(override_step),
       requests: Mutex::new(Vec::new()),
       notify: Notify::new(),
     });
@@ -139,7 +208,12 @@ impl ModelServer {
     self.inner.requests.lock().unwrap().clone()
   }
   pub async fn wait_for_requests(&self, count: usize) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    self
+      .wait_for_requests_with_timeout(count, Duration::from_secs(20))
+      .await
+  }
+  pub async fn wait_for_requests_with_timeout(&self, count: usize, timeout: Duration) -> TestResult {
+    tokio::time::timeout(timeout, async {
       loop {
         let notified = self.inner.notify.notified();
         tokio::pin!(notified);
@@ -171,14 +245,19 @@ impl Drop for ModelServer {
   }
 }
 
-async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) -> axum::response::Response {
-  let request_number = {
-    let mut requests = inner.requests.lock().unwrap();
+impl Inner {
+  fn record_and_answer(&self, request: &Value) -> (usize, Option<ModelStep>) {
+    let mut requests = self.requests.lock().unwrap();
     requests.push(request.clone());
-    requests.len()
-  };
-  inner.notify.notify_waiters();
-  let Some(step) = inner.steps.lock().unwrap().pop_front() else {
+    let step = (self.override_step)(request).or_else(|| self.steps.lock().unwrap().pop_front());
+    self.notify.notify_waiters();
+    (requests.len(), step)
+  }
+}
+
+async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) -> axum::response::Response {
+  let (request_number, step) = inner.record_and_answer(&request);
+  let Some(step) = step else {
     return (
       axum::http::StatusCode::INTERNAL_SERVER_ERROR,
       Json(json!({"error":{"message":"Local model script exhausted","type":"test_script_error"}})),
@@ -187,6 +266,7 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
   };
   let model = request["model"].as_str().unwrap_or("rpc-test-model").to_owned();
   let stream = async_stream::stream! {
+    let _gated_stream = step.gated_stream();
     let event = |delta: Value, finish: Value| Event::default().data(json!({"id":"chatcmpl-local-fixture","object":"chat.completion.chunk","created":0,"model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}).to_string());
     yield Ok::<_, Infallible>(event(json!({"role":"assistant"}), Value::Null));
     match step {
@@ -196,8 +276,12 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
         yield Ok(event(json!({"content":text}), Value::Null));
         yield Ok(event(json!({}), json!("stop")));
       }
-      ModelStep::ToolCall { name, arguments } => {
-        yield Ok(event(json!({"tool_calls":[{"index":0,"id":format!("call_local_fixture_{request_number}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}), Value::Null));
+      ModelStep::ToolCalls(calls) => {
+        let calls: Vec<_> = calls.into_iter().enumerate().map(|(index, call)| {
+          let id = call.id.unwrap_or_else(|| fallback_tool_call_id(request_number, index));
+          json!({"index":index,"id":id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}})
+        }).collect();
+        yield Ok(event(json!({"tool_calls":calls}), Value::Null));
         yield Ok(event(json!({}), json!("tool_calls")));
       }
       ModelStep::Stall => {
@@ -214,13 +298,8 @@ async fn completion(State(inner): State<Arc<Inner>>, Json(request): Json<Value>)
 /// Codex uses the Responses wire API. Only inference is scripted: the real
 /// app-server still constructs prompts, executes tools and handles RPC input.
 async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) -> axum::response::Response {
-  let request_number = {
-    let mut requests = inner.requests.lock().unwrap();
-    requests.push(request);
-    requests.len()
-  };
-  inner.notify.notify_waiters();
-  let Some(step) = inner.steps.lock().unwrap().pop_front() else {
+  let (request_number, step) = inner.record_and_answer(&request);
+  let Some(step) = step else {
     return (
       axum::http::StatusCode::INTERNAL_SERVER_ERROR,
       Json(json!({"error":{"message":"Local model script exhausted","type":"test_script_error"}})),
@@ -228,6 +307,7 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
       .into_response();
   };
   let stream = async_stream::stream! {
+    let _gated_stream = step.gated_stream();
     let event = |body: Value| Event::default()
       .event(body["type"].as_str().expect("Responses event type"))
       .data(body.to_string());
@@ -248,8 +328,19 @@ async fn responses(State(inner): State<Arc<Inner>>, Json(request): Json<Value>) 
         yield Ok(event(json!({"type":"response.output_text.delta","item_id":item_id,"output_index":0,"content_index":0,"delta":text})));
         yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[{"type":"output_text","text":output}]}})));
       }
-      ModelStep::ToolCall { name, arguments } => {
-        yield Ok(event(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":format!("call_local_fixture_{request_number}"),"name":name,"arguments":arguments.to_string()}})));
+      ModelStep::ToolCalls(calls) => {
+        for (index, call) in calls.into_iter().enumerate() {
+          let mut item = json!({
+            "type": "function_call",
+            "call_id": call.id.unwrap_or_else(|| fallback_tool_call_id(request_number, index)),
+            "name": call.name,
+            "arguments": call.arguments.to_string(),
+          });
+          if let Some(namespace) = call.namespace {
+            item["namespace"] = json!(namespace);
+          }
+          yield Ok(event(json!({"type":"response.output_item.done","output_index":index,"item":item})));
+        }
       }
       ModelStep::Stall => {
         yield Ok(event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":item_id,"content":[]}})));
@@ -273,7 +364,7 @@ mod tests {
     let arguments = json!({"questions":[{"id":"choice","question":"Choose","options":[]}]});
     let server = ModelServer::start(vec![
       step,
-      ModelStep::tool_call("request_user_input", arguments.clone()),
+      ModelStep::tool_call_with_id("shared_fixture_call", "request_user_input", arguments.clone()),
     ])
     .await?;
     let client = reqwest::Client::builder().no_proxy().build()?;
@@ -316,6 +407,7 @@ mod tests {
       .find(|value| value["item"]["type"] == "function_call")
       .ok_or("Responses stream omitted its function call")?;
     assert_eq!(call["item"]["name"], "request_user_input");
+    assert_eq!(call["item"]["call_id"], "shared_fixture_call");
     assert_eq!(
       serde_json::from_str::<Value>(call["item"]["arguments"].as_str().unwrap())?,
       arguments

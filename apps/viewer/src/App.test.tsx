@@ -36,6 +36,18 @@ it("returns to manual login when the login link is rejected", async () => {
   expect(screen.getByRole("button", { name: "Connect" })).toBeEnabled();
   expect(screen.getByLabelText("Access token")).toHaveValue("");
 });
+
+it("remounts the Viewer when a new login connects to the same address", async () => {
+  const first = new RemoteClient(window.location.origin, "first-token");
+  const second = new RemoteClient(window.location.origin, "second-token");
+  vi.spyOn(RemoteClient, "connect").mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+  const view = render(<App initial_token="first-token" />);
+  const previous_view = await screen.findByText("Remote sessions");
+
+  view.rerender(<App initial_token="second-token" />);
+  await waitFor(() => expect(screen.getByText("Remote sessions")).not.toBe(previous_view));
+});
+
 it("reports connection failures, retries, and disconnects before switching machines", async () => {
   const client = new RemoteClient("http://selected-machine:5558", "secret");
   const close = vi.spyOn(client, "close");

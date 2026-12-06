@@ -46,7 +46,7 @@ function BrowserViewer({ initial_token }: { initial_token?: string }) {
     } catch (error) { setError(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }
-  if (client) return <ViewerPage key={client.endpoint} remote machine_label={client.endpoint} machine_key={client.endpoint} connection={
+  if (client) return <ViewerPage key={client.subscription_prefix} remote machine_label={client.endpoint} machine_key={client.endpoint} connection={
     <RemoteConnection name={client.endpoint} state={state}>
       <button onClick={() => { selectMachine(); setClient(undefined); setState("connecting"); }}>Change machine</button>
     </RemoteConnection>

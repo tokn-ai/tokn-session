@@ -7,6 +7,7 @@ use serde::Deserialize;
 use tokn_session_core::{ModelIdentity, ModelObservation, ModelOrigin};
 
 const MODEL_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+const HEADER_LOOKBEHIND_BYTES: u64 = 64 * 1024;
 
 /// Only fields that can establish main-thread model state. Ignored payloads
 /// are skipped by serde, without materializing transcript bodies or tool data.
@@ -163,11 +164,13 @@ pub(super) fn start(
 ) -> Result<u64, String> {
   let mut logical = lengths.iter().sum::<u64>();
   let mut remaining = turns;
-  let mut goal_boundary = None;
+  let mut boundary = None;
+  let mut goal_prelude = false;
+  let mut lookbehind = max_record_bytes as u64;
   for (file, length) in files.iter_mut().zip(lengths).rev() {
     logical -= length;
-    let lower = if goal_boundary.is_some() {
-      length.saturating_sub(max_record_bytes as u64)
+    let lower = if boundary.is_some() {
+      length.saturating_sub(lookbehind)
     } else {
       0
     };
@@ -175,18 +178,18 @@ pub(super) fn start(
     while let Some((offset, row)) = lines.next(stats)? {
       stats.boundary_rows_scanned += 1;
       let probe = serde_json::from_slice::<Probe>(&row);
-      if let Some(boundary) = goal_boundary {
-        // A user-set goal and its initial status precede Codex’s execution
-        // turn. Keep the source rows with that turn, including across segments.
-        let Ok(probe) = probe else { return Ok(boundary) };
+      if let Some(start) = boundary {
+        // Headers alone do not form an earlier turn. Keep a goal's authored
+        // prelude attached to its execution, including across segments.
+        let Ok(probe) = probe else { return Ok(start) };
         match (probe.kind.as_str(), probe.payload.kind.as_str()) {
           ("session_meta", _) => continue,
-          ("event_msg", "thread_goal_updated") => {
-            goal_boundary = Some(logical + offset);
-            lines.limit_goal_lookbehind(offset);
+          ("event_msg", "thread_goal_updated") if goal_prelude => {
+            boundary = Some(logical + offset);
+            lines.limit_lookbehind(offset, lookbehind);
             continue;
           }
-          ("response_item", "message") => {
+          ("response_item", "message") if goal_prelude => {
             if serde_json::from_slice::<PayloadProbe<GoalMessageProbe>>(&row).is_ok_and(|probe| {
               probe
                 .payload
@@ -194,12 +197,16 @@ pub(super) fn start(
                 .content_item_kinds[0]
                 == tokn_session_core::MessageEvent::CODEX_USER_GOAL
             }) {
-              return Ok(logical + offset);
+              boundary = Some(logical + offset);
+              goal_prelude = false;
+              lookbehind = HEADER_LOOKBEHIND_BYTES.min(max_record_bytes as u64);
+              lines.limit_lookbehind(offset, lookbehind);
+              continue;
             }
           }
           _ => {}
         }
-        return Ok(boundary);
+        return Ok(start);
       }
       let Ok(probe) = probe else { continue };
       if probe.kind == "event_msg"
@@ -212,22 +219,25 @@ pub(super) fn start(
       {
         remaining = remaining.saturating_sub(1);
         if remaining == 0 {
-          if serde_json::from_slice::<PayloadProbe<GoalTurnProbe>>(&row)
-            .is_ok_and(|probe| probe.payload.turn_attribution.turn_trigger == "goal")
-          {
-            goal_boundary = Some(logical + offset);
-            lines.limit_goal_lookbehind(offset);
+          boundary = Some(logical + offset);
+          goal_prelude = serde_json::from_slice::<PayloadProbe<GoalTurnProbe>>(&row)
+            .is_ok_and(|probe| probe.payload.turn_attribution.turn_trigger == "goal");
+          lookbehind = if goal_prelude {
+            max_record_bytes as u64
           } else {
-            return Ok(logical + offset);
-          }
+            HEADER_LOOKBEHIND_BYTES.min(max_record_bytes as u64)
+          };
+          lines.limit_lookbehind(offset, lookbehind);
         }
       }
     }
-    if let Some(boundary) = goal_boundary.filter(|_| lines.lower_bound > 0) {
-      return Ok(boundary);
+    if let Some(start) = boundary.filter(|_| lines.lower_bound > 0) {
+      return Ok(start);
     }
   }
-  Ok(goal_boundary.unwrap_or(0))
+  // Reaching the beginning through headers means the selected turn is the
+  // oldest one. Include those headers instead of offering an empty last page.
+  Ok(0)
 }
 
 pub(super) fn is_turn_start(line: &CodexLine) -> bool {
@@ -272,10 +282,10 @@ impl<'a> ReverseLines<'a> {
     }
   }
 
-  // The preceding row is optional. A goal-triggered turn must still open when
-  // the row before it is an unrelated, oversized record outside the window.
-  fn limit_goal_lookbehind(&mut self, end: u64) {
-    self.lower_bound = end.saturating_sub(self.max_record_bytes as u64).min(self.position);
+  // Optional preambles and headers never force loading an oversized unrelated
+  // record before the selected window.
+  fn limit_lookbehind(&mut self, end: u64, bytes: u64) {
+    self.lower_bound = end.saturating_sub(bytes).min(self.position);
   }
 
   fn next(&mut self, stats: &mut CodexHistoryReadStats) -> Result<Option<(u64, Vec<u8>)>, String> {

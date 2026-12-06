@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -66,7 +66,7 @@ impl ViewerProvider {
   }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionOrder {
   #[default]
@@ -74,7 +74,7 @@ pub enum SessionOrder {
   Project,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionQuery {
   #[serde(default)]
   pub order: SessionOrder,
@@ -85,7 +85,7 @@ pub struct SessionQuery {
   pub search: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionActivityFilter {
   #[default]
@@ -95,7 +95,7 @@ pub enum SessionActivityFilter {
   Unread,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ListSessionsRequest {
   #[serde(default)]
   pub query: SessionQuery,
@@ -104,7 +104,7 @@ pub struct ListSessionsRequest {
   pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ListSessionsResponse {
   pub sessions: Vec<SessionSummary>,
   pub next_cursor: Option<String>,
@@ -120,7 +120,7 @@ pub struct ListSessionsResponse {
 /// The sidebar loads these on demand rather than materializing an entire
 /// session family in the root listing. That keeps a single unusually broad
 /// delegation tree from making the initial IPC response unbounded.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ListSessionChildrenRequest {
   pub parent_session_key: String,
   pub cursor: Option<String>,
@@ -128,13 +128,13 @@ pub struct ListSessionChildrenRequest {
   pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ListSessionChildrenResponse {
   pub sessions: Vec<SessionSummary>,
   pub next_cursor: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SourceError {
   pub provider: ViewerProvider,
   pub message: String,
@@ -146,7 +146,7 @@ pub struct SourceError {
 /// error text remains part of the existing index-backed sidebar response, so
 /// a status-bar poll or progress event never leaks provider paths or causes a
 /// provider read.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SessionIndexProgress {
   /// A monotonic decimal string. Keeping this as text avoids JavaScript's
@@ -206,7 +206,7 @@ impl SessionIndexProgress {
   }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexActivity {
   Idle,
@@ -219,14 +219,14 @@ pub enum IndexActivity {
 /// A sanitized failure from the scheduler task itself rather than a single
 /// provider catalog/body job. It intentionally carries no platform error text
 /// or path information across the Tauri boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexWorkerError {
   RefreshFailed,
   TaskFailed,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CatalogIndexProgress {
   /// Whether this is a complete provider discovery pass or a targeted
@@ -243,14 +243,14 @@ pub struct CatalogIndexProgress {
   pub error_providers: Vec<ViewerProvider>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogRefreshScope {
   Full,
   Targeted,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BodyIndexProgress {
   /// At most one provider is actively loading a body job because the index
@@ -269,7 +269,7 @@ pub struct BodyIndexProgress {
   pub providers: Vec<ProviderBody>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ProviderBody {
   pub provider: ViewerProvider,
@@ -337,7 +337,7 @@ pub struct QuestionAttention {
   pub available_count: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct OutstandingQuestion {
   pub event_key: String,
   pub requires_input: bool,
@@ -362,7 +362,7 @@ impl From<SessionHistoryStatus> for HistoryStatus {
   }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageDirection {
   #[default]
@@ -370,7 +370,7 @@ pub enum PageDirection {
   Backward,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EventPageRequest {
   pub session_key: String,
   /// Retained windows are paged by user turns in the source cache. Omission
@@ -384,7 +384,7 @@ pub struct EventPageRequest {
   pub limit: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryWindowMode {
   Retained,
@@ -393,7 +393,7 @@ pub enum HistoryWindowMode {
 
 /// One desktop window/browser tab's short-lived cache lease. Candidates are
 /// already scoped by the sidebar's project and filters; they are not reads.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionViewRequest {
   pub view_id: String,
   pub revision: u64,
@@ -402,19 +402,21 @@ pub struct SessionViewRequest {
   pub candidate_session_keys: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionInputStatusRequest {
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInputStatus {
   pub available: bool,
   pub message: String,
   pub max_length: usize,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub delivery_modes: Option<Vec<tokn_interaction_core::DeliveryMode>>,
-  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub per_input_tool_visibility: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub resume_required: bool,
   pub images_available: bool,
   pub images_stageable: bool,
@@ -428,7 +430,7 @@ pub use tokn_interaction_core::admission::{
   InputDeliveryStatus, SubmitSessionInputRequest, SubmitSessionInputResponse,
 };
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EventPage {
   pub current_model: crate::models::SessionModelState,
   pub events: Vec<EventSummary>,
@@ -448,18 +450,18 @@ pub struct EventPage {
 /// Acknowledges the exact attention revision represented by an accepted event
 /// page. Revisions cross IPC as decimal strings so they never lose precision
 /// in JavaScript.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AcknowledgeSessionAttentionRequest {
   pub session_key: String,
   pub attention_revision: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AcknowledgeSessionAttentionResponse {
   pub changed: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct QuestionSelectionSummary {
   pub question_id: String,
   pub option_indices: Vec<usize>,
@@ -468,7 +470,7 @@ pub struct QuestionSelectionSummary {
   pub written_answer_truncated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GoalPresentation {
   Prompt,
@@ -479,7 +481,7 @@ pub enum GoalPresentation {
   },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EventSummary {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub goal: Option<GoalPresentation>,
@@ -535,13 +537,13 @@ pub struct EventSummary {
   pub agent_activity: Option<AgentActivityCardSummary>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelChangeSummary {
   pub previous: crate::models::ModelIdentity,
   pub current: crate::models::ModelIdentity,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CompactionCardSummary {
   pub state: String,
   pub trigger: Option<String>,
@@ -551,7 +553,7 @@ pub struct CompactionCardSummary {
   pub measurements: Vec<CompactionTokenSummary>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CompactionTokenSummary {
   pub scope: String,
   pub tokens: String,
@@ -565,11 +567,11 @@ pub struct CompactionTokenSummary {
 /// Timestamp strings come only from parseable provider event timestamps in
 /// source chronology. `duration_ms` is a decimal string so a renderer never
 /// loses precision when a provider reports a large interval.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TrajectoryCardSummary {
   /// Displayed work-segment state. Earlier segments can complete while their
   /// turn continues; unknown is not evidence of a running process.
-  pub status: &'static str,
+  pub status: Cow<'static, str>,
   pub event_count: usize,
   pub source_event_count: usize,
   pub reasoning_count: usize,
@@ -586,18 +588,18 @@ pub struct TrajectoryCardSummary {
   pub duration_ms: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TrajectoryToolPreview {
-  pub kind: &'static str,
+  pub kind: Cow<'static, str>,
   pub label: String,
-  pub status: &'static str,
+  pub status: Cow<'static, str>,
 }
 
 /// Bounded presentation metadata for one historical agent-activity record.
 ///
 /// Target navigation uses a verified direct child. Communication sender
 /// navigation uses a unique canonical session in the current task tree.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AgentActivityCardSummary {
   pub kind: String,
   pub event_id: Option<String>,
@@ -611,7 +613,7 @@ pub struct AgentActivityCardSummary {
 }
 
 /// Readable message bodies stay in lazy event detail, never in timeline pages.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AgentCommunicationCardSummary {
   pub has_text: bool,
   pub has_encrypted_content: bool,
@@ -622,7 +624,7 @@ pub struct AgentCommunicationCardSummary {
 ///
 /// Token counts intentionally cross the IPC boundary as decimal strings:
 /// JavaScript `number` cannot represent every `u64` exactly.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct UsageCardSummary {
   pub kind: String,
   pub input_tokens: String,
@@ -640,7 +642,7 @@ pub struct UsageCardSummary {
 /// Raw encrypted reasoning, signatures, and full reasoning text deliberately
 /// remain out of this projection. The viewer can use the boolean flags to
 /// select an appropriate disclosure state without exposing opaque payloads.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ReasoningCardSummary {
   pub preview: Option<String>,
   pub has_summary: bool,
@@ -649,7 +651,7 @@ pub struct ReasoningCardSummary {
   pub is_redacted: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ToolCardSummary {
   pub kind: String,
   pub tool_name: Option<String>,
@@ -674,7 +676,7 @@ pub struct ToolCardSummary {
   pub removed: Option<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LoadEventDetailRequest {
   pub session_key: String,
   pub event_key: String,
@@ -683,7 +685,7 @@ pub struct LoadEventDetailRequest {
 /// Loads a bounded page of the existing normalized entries represented by one
 /// synthetic trajectory item. The trajectory key is separate from a raw event
 /// key, so expanding an item never changes the detail identity of its children.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LoadTrajectoryEventPageRequest {
   pub session_key: String,
   pub trajectory_key: String,
@@ -694,7 +696,7 @@ pub struct LoadTrajectoryEventPageRequest {
   pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TrajectoryEventPage {
   pub events: Vec<EventSummary>,
   pub next_cursor: Option<String>,
@@ -702,7 +704,7 @@ pub struct TrajectoryEventPage {
   pub total_events: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EventDetail {
   pub event_key: String,
   pub event: Value,
@@ -714,7 +716,7 @@ pub struct EventDetail {
   pub tool_output: Option<ToolOutputPreview>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ToolOutputPreview {
   pub sections: Vec<ToolOutputSection>,
   pub truncated: bool,
@@ -722,7 +724,7 @@ pub struct ToolOutputPreview {
   pub source_event_key: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ToolOutputSection {
   pub label: Option<String>,
   pub text: String,
@@ -998,16 +1000,16 @@ mod tests {
   }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionQuestionStatusRequest {
   pub session_key: String,
   pub question_request_id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SessionQuestionStatus {
-  #[serde(skip_serializing_if = "Vec::is_empty")]
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub secret_question_ids: Vec<String>,
   pub available: bool,
   pub message: String,
@@ -1015,7 +1017,7 @@ pub struct SessionQuestionStatus {
   pub max_length: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionQuestionAnswer {
   pub question_id: String,
@@ -1023,7 +1025,7 @@ pub struct SessionQuestionAnswer {
   pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitSessionQuestionAnswersRequest {
   pub session_key: String,

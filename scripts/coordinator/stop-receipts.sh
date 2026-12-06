@@ -18,16 +18,21 @@ stop_turn_finished() {
 }
 
 stop_target_idle() {
-  local kind=$1 job=$2 native=$3
+  local kind=$1 job=$2 native=$3 snapshot=${4:-/dev/null} state
   if [[ $kind == worker ]]; then
-    project "$reviewer" job "$job" --local | jq -e --arg native "$native" '
-      .receipt.session_id == $native and .receipt.status == "idle" and .live.is_running != true
-    ' >/dev/null
+    state=$(project "$reviewer" job "$job" --local) || return 1
   else
-    project "$reviewer" coordinator status | jq -e --arg native "$native" '
-      .native_session_id == $native and .status == "idle"
-    ' >/dev/null
+    state=$(project "$reviewer" coordinator status) || return 1
   fi
+  jq --arg native "$native" --arg kind "$kind" '
+    if $kind == "worker" then
+      { session_matches: (.receipt.session_id == $native), status: .receipt.status, live_running: .live.is_running }
+    else
+      { session_matches: (.native_session_id == $native), status: .status }
+    end
+  ' <<<"$state" | tee "$snapshot" | jq -e '
+    .session_matches and .status == "idle" and .live_running != true
+  ' >/dev/null
 }
 
 lose_stop_reply() {
@@ -99,7 +104,8 @@ run_stop_target() {
   project "$reviewer" "${read_status[@]}" --request-id "$accepted" >"$prefix-accepted-status.json"
   verify_stop_result "$prefix-accepted-status.json" "$accepted" accepted
   wait "$first_process" || true
-  wait_for "the original $kind settles after its accepted Stop" 100 0.25 stop_target_idle "$kind" "$job" "$native"
+  wait_for "the original $kind settles after its accepted Stop" 100 0.25 \
+    stop_target_idle "$kind" "$job" "$native" "$prefix-after-accepted-stop.json"
   project "$reviewer" "${read_status[@]}" --request-id "$missing" >"$prefix-missing-after-stop.json"
   verify_stop_result "$prefix-missing-after-stop.json" "$missing" unknown
   stop_turn_audit "$original" GET >"$prefix-original-model.json"

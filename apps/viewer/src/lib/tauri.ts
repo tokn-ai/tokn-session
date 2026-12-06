@@ -19,6 +19,7 @@ import type {
   SessionIndexProgress,
   SessionInputStatus,
   SessionInputStatusRequest,
+  SessionInputReceiptHandle,
   SessionSubscriptionLoss,
   SessionSubscriptionReconnect,
   SessionSubscriptionRenewal,
@@ -326,6 +327,14 @@ export function listenForMachinePreferences(handler: (preferences: NativePrefere
 
 export function submitSessionInput(request: SubmitSessionInputRequest, send: CommandInvoker = invoke): Promise<SubmitSessionInputResponse> {
   return send<SubmitSessionInputResponse>("submit_session_input", { request });
+}
+
+export function prepareSessionInputReceipt(request: SubmitSessionInputRequest, send: CommandInvoker = invoke): Promise<SessionInputReceiptHandle> {
+  return send("prepare_session_input_receipt", { request });
+}
+
+export function lookupSessionInputReceipt(request: SessionInputReceiptHandle, send: CommandInvoker = invoke): Promise<SubmitSessionInputResponse> {
+  return send("lookup_session_input_receipt", { request });
 }
 
 export function getTranslationStatus(): Promise<TranslationStatus> {

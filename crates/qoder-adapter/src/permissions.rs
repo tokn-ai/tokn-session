@@ -122,6 +122,7 @@ impl Inner {
       kind: InteractionKind::Permission,
       title,
       questions: Vec::new(),
+      mcp_form: None,
       native: json!({"details":details,"permission_decisions":decisions,"response_pending":false}),
     };
     let outcome = {

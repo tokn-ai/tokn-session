@@ -15,6 +15,7 @@ pub(super) fn project(form: wire::current::FormRequest) -> PendingInteraction {
     },
     title: form.title.clone(),
     questions: questions.unwrap_or_default(),
+    mcp_form: None,
     native: serde_json::to_value(form).expect("native form serializes"),
   }
 }

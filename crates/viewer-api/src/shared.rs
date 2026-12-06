@@ -1,6 +1,6 @@
 //! Host-local projection for an already verified session-sharing grant.
 //!
-//! This endpoint has the same local API authentication as unrestricted reads.
+//! This hosted endpoint uses the same authentication as unrestricted reads.
 //! The connector alone maps a cryptographically verified grant into this shape;
 //! clients cannot supply the scope or principal through the remote route list.
 use super::*;
@@ -17,6 +17,9 @@ pub(super) struct SharedRequest {
 }
 
 pub(super) async fn command(State(state): State<ApiState>, Json(mut share): Json<SharedRequest>) -> Response {
+  if state.access.audience() == Audience::Local {
+    return unknown_route().into_response();
+  }
   if share.principal.is_empty() || share.principal.len() > 128 {
     return error(StatusCode::BAD_REQUEST, "Invalid sharing principal").into_response();
   }
@@ -600,6 +603,12 @@ mod tests {
     for command in [
       "select_session_model",
       "submit_session_input",
+      "prepare_session_input_receipt",
+      "lookup_session_input_receipt",
+      "get_session_input_receipt",
+      "lookup_session_interaction_receipt",
+      "lookup_session_cancel_receipt",
+      "sdk_info",
       "submit_session_question_answers",
       "respond_session_interaction",
       "set_session_control",
@@ -656,7 +665,7 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn shared_endpoint_keeps_local_auth_and_never_emits_global_events() {
+  async fn shared_endpoint_requires_hosted_auth_and_keeps_events_scoped() {
     let data = tempfile::tempdir().unwrap();
     let service = ViewerService::native(data.path().join("index.sqlite")).unwrap();
     let identity = br#"{"version":1,"provider":"codex","session_id":"shared","source_path":"/fixtures/shared.jsonl"}"#;
@@ -665,20 +674,18 @@ mod tests {
       identity.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
     );
     let (events, _) = broadcast::channel(16);
-    let app = router(
-      service,
-      events.clone(),
-      Some("local-secret".into()),
-      vec![],
-      CancellationToken::new(),
-    );
+    let app = ViewerApi::new(service, events.clone(), CancellationToken::new()).router(ViewerAccess::Hosted {
+      token: Some("hosted-secret".into()),
+      origins: vec![],
+      instance_id: None,
+    });
     let request = |command: &str, token: bool, payload: Value| {
       let mut request = Request::builder()
         .method("POST")
         .uri("/api/v1/shared")
         .header("content-type", "application/json");
       if token {
-        request = request.header("authorization", "Bearer local-secret");
+        request = request.header("authorization", "Bearer hosted-secret");
       }
       request
         .body(axum::body::Body::from(
@@ -866,7 +873,11 @@ mod tests {
     let data = tempfile::tempdir().unwrap();
     let service = ViewerService::native(data.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(4);
-    let app = router(service, events.clone(), None, vec![], CancellationToken::new());
+    let app = ViewerApi::new(service, events.clone(), CancellationToken::new()).router(ViewerAccess::Hosted {
+      token: None,
+      origins: vec![],
+      instance_id: None,
+    });
     let key = format!(
       "session.v1.{}",
       br#"{"version":1,"provider":"pi","session_id":"fixture","source_path":"/fixtures/fixture.jsonl"}"#
@@ -971,7 +982,11 @@ mod tests {
     let another = serde_json::from_value(json!({"subscription_id":"second:owner"})).unwrap();
     assert!(service.open_session_list(another).is_ok());
     let (events, _) = broadcast::channel(4);
-    let app = router(service, events, None, vec![], CancellationToken::new());
+    let app = ViewerApi::new(service, events, CancellationToken::new()).router(ViewerAccess::Hosted {
+      token: None,
+      origins: vec![],
+      instance_id: None,
+    });
     let identity = br#"{"version":1,"provider":"pi","session_id":"fixture","source_path":"/fixtures/one.jsonl"}"#;
     let key = format!(
       "session.v1.{}",

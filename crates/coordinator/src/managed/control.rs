@@ -1,9 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokn_interaction_core::{
   DeliveryMode,
-  admission::{SessionInputReceiptLookup, SubmitSessionInputRequest, input_fingerprint, validate_request},
+  admission::{
+    SessionInputReceiptLookup, SubmitSessionInputRequest, input_fingerprint, legacy_input_fingerprint, validate_request,
+  },
+};
+use tokn_session_sdk::{
+  Error, InputReceipt, Message,
+  viewer::{CancelSessionTurnRequest, ManagedSessionRequest},
 };
 use uuid::Uuid;
 
@@ -17,21 +22,40 @@ pub(crate) enum Delivery {
   Queue,
 }
 
-pub(crate) fn follow_up_fingerprint(request_id: Uuid, text: &str, delivery: Option<Delivery>) -> Result<[u8; 32]> {
+impl From<Delivery> for DeliveryMode {
+  fn from(delivery: Delivery) -> Self {
+    match delivery {
+      Delivery::Prompt => Self::Prompt,
+      Delivery::Steer => Self::Steer,
+      Delivery::Queue => Self::Queue,
+    }
+  }
+}
+
+pub(crate) struct FollowUpFingerprints {
+  pub(crate) intent: [u8; 32],
+  pub(crate) daemon: [u8; 32],
+}
+
+pub(crate) fn follow_up_fingerprints(
+  request_id: Uuid,
+  text: &str,
+  delivery: Option<Delivery>,
+) -> Result<FollowUpFingerprints> {
   let mut request = SubmitSessionInputRequest {
     request_id: request_id.to_string(),
     session_key: String::new(),
     text: text.into(),
     image_ids: Vec::new(),
     model_selection: None,
-    delivery: delivery.map(|delivery| match delivery {
-      Delivery::Prompt => DeliveryMode::Prompt,
-      Delivery::Steer => DeliveryMode::Steer,
-      Delivery::Queue => DeliveryMode::Queue,
-    }),
+    delivery: delivery.map(Into::into),
+    hidden_tools: Default::default(),
   };
   validate_request(&mut request).map_err(anyhow::Error::msg)?;
-  Ok(input_fingerprint(&request))
+  Ok(FollowUpFingerprints {
+    intent: legacy_input_fingerprint(&request),
+    daemon: input_fingerprint(&request),
+  })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -39,6 +63,20 @@ pub(crate) struct ControlResult {
   pub(crate) request_id: Uuid,
   pub(crate) status: ActionStatus,
   pub(crate) message: String,
+}
+
+impl ControlResult {
+  fn checked(request_id: Uuid, receipt: InputReceipt) -> Result<Self> {
+    ensure!(
+      Uuid::parse_str(&receipt.request_id).ok() == Some(request_id),
+      "The daemon replied for a different human action"
+    );
+    Ok(Self {
+      request_id,
+      status: receipt.status,
+      message: receipt.message,
+    })
+  }
 }
 
 impl Managed {
@@ -56,14 +94,8 @@ impl Managed {
       request_id: request_id.to_string(),
       fingerprint,
     };
-    let result: ControlResult = self
-      .request("lookup_session_input_receipt", serde_json::to_value(request)?)
-      .await?;
-    ensure!(
-      result.request_id == request_id,
-      "daemon replied for a different input receipt"
-    );
-    Ok(result)
+    let result = self.0.viewer().lookup_session_input_receipt(request).await?;
+    ControlResult::checked(request_id, result)
   }
 
   pub(crate) async fn send(
@@ -73,13 +105,16 @@ impl Managed {
     text: &str,
     delivery: Option<Delivery>,
   ) -> Result<ControlResult> {
-    self
-      .control(
-        "submit_session_input",
-        request_id,
-        input_request(receipt, request_id, text, delivery)?,
-      )
-      .await
+    let session_key = receipt
+      .session_key
+      .as_deref()
+      .context("the daemon has no verified native session yet")?;
+    let result = self
+      .0
+      .session_by_key(session_key)
+      .send(&message(request_id, text, delivery))
+      .await;
+    confirmed_or_unknown(request_id, result)
   }
 
   pub(crate) async fn input_receipt(
@@ -89,17 +124,16 @@ impl Managed {
     text: &str,
     delivery: Option<Delivery>,
   ) -> Result<ControlResult> {
-    let result: ControlResult = self
-      .request(
-        "get_session_input_receipt",
-        input_request(receipt, request_id, text, delivery)?,
-      )
+    let session_key = receipt
+      .session_key
+      .as_deref()
+      .context("the daemon has no verified native session yet")?;
+    let result = self
+      .0
+      .session_by_key(session_key)
+      .input_receipt(&message(request_id, text, delivery))
       .await?;
-    ensure!(
-      result.request_id == request_id,
-      "daemon replied for a different input receipt"
-    );
-    Ok(result)
+    ControlResult::checked(request_id, result)
   }
 
   pub(crate) async fn stop(&self, receipt: &Receipt, request_id: Uuid) -> Result<ControlResult> {
@@ -123,36 +157,42 @@ impl Managed {
       .session_key
       .as_deref()
       .context("the daemon has no verified native session yet")?;
-    let result: ControlResult = self
-      .request(
-        "lookup_session_cancel_receipt",
-        json!({"request_id": request_id, "session_key": session_key}),
-      )
+    let result = self
+      .0
+      .viewer()
+      .lookup_session_cancel_receipt(CancelSessionTurnRequest {
+        request_id: request_id.to_string(),
+        session_key: session_key.into(),
+      })
       .await?;
-    ensure!(
-      result.request_id == request_id,
-      "daemon replied for a different Stop receipt"
-    );
-    Ok(result)
+    ControlResult::checked(request_id, result)
   }
 
   pub(crate) async fn submit_stop(&self, receipt: &Receipt, request_id: Uuid) -> Result<ControlResult> {
     if let Some(session_key) = receipt.session_key.as_deref() {
-      return self
-        .control(
-          "cancel_session_turn",
-          request_id,
-          json!({"request_id": request_id, "session_key": session_key}),
-        )
+      let result = self
+        .0
+        .viewer()
+        .cancel_session_turn(CancelSessionTurnRequest {
+          request_id: request_id.to_string(),
+          session_key: session_key.into(),
+        })
         .await;
+      return confirmed_or_unknown(request_id, result);
     }
 
     let result = self
-      .request::<Receipt>("stop_managed_session", json!({"request_id": receipt.request_id}))
+      .0
+      .viewer()
+      .stop_managed_session(ManagedSessionRequest {
+        request_id: Some(receipt.request_id.to_string()),
+        session_key: None,
+      })
       .await;
     let Ok(stopped) = result else {
       return Ok(unconfirmed(request_id));
     };
+    let stopped = Receipt::try_from(stopped)?;
     ensure!(
       stopped.request_id == receipt.request_id
         && stopped.provider == receipt.provider
@@ -172,26 +212,22 @@ impl Managed {
         .unwrap_or_else(|| format!("Managed creation is {:?}", stopped.status)),
     })
   }
+}
 
-  async fn control(&self, command: &str, request_id: Uuid, payload: Value) -> Result<ControlResult> {
-    let result = self
-      .request::<ControlResult>(command, payload)
-      .await
-      .unwrap_or_else(|_| unconfirmed(request_id));
-    ensure!(
-      result.request_id == request_id,
-      "daemon replied for a different human action"
-    );
-    Ok(result)
+fn message(request_id: Uuid, text: &str, delivery: Option<Delivery>) -> Message {
+  let message = Message::new(request_id, text);
+  match delivery {
+    Some(delivery) => message.with_delivery(delivery.into()),
+    None => message,
   }
 }
 
-fn input_request(receipt: &Receipt, request_id: Uuid, text: &str, delivery: Option<Delivery>) -> Result<Value> {
-  let session_key = receipt
-    .session_key
-    .as_deref()
-    .context("the daemon has no verified native session yet")?;
-  Ok(json!({"request_id": request_id, "session_key": session_key, "text": text, "delivery": delivery}))
+fn confirmed_or_unknown(request_id: Uuid, result: Result<InputReceipt, Error>) -> Result<ControlResult> {
+  match result {
+    Ok(receipt) => ControlResult::checked(request_id, receipt),
+    Err(error @ Error::InvalidResponse(_)) => Err(error.into()),
+    Err(_) => Ok(unconfirmed(request_id)),
+  }
 }
 
 fn unconfirmed(request_id: Uuid) -> ControlResult {

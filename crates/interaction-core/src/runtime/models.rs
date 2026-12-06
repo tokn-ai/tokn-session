@@ -156,7 +156,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     let runtime_id = format!("rpc:{profile_id}");
     let existing = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      if state.quarantined.contains_key(&runtime_id) {
+      if state.profile_cleanup_unconfirmed(&profile_id) {
         return Err(InteractionError::unavailable(
           "Runtime cleanup was not confirmed; this profile remains reserved",
         ));
@@ -183,17 +183,10 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     if let Some(handle) = existing {
       return query_models(handle.adapter().as_ref()).await;
     }
-    let lease = if let Some(directory) = &self.0.lease_directory {
-      let path = directory.join(format!("{profile_id}.lock"));
-      Some(
-        tokio::task::spawn_blocking(move || RuntimeLease::acquire(&path))
-          .await
-          .map_err(|_| InteractionError::unavailable("Could not reserve model runtime ownership"))?
-          .map_err(InteractionError::unavailable)?,
-      )
-    } else {
-      None
-    };
+    let lease = self
+      .acquire_profile_lease(&profile_id)
+      .await
+      .map_err(InteractionError::unavailable)?;
     // Configuration deletion uses the same cross-process lease. Recheck after
     // acquiring it so a stale profile can never be launched by this probe.
     let manager = self.clone();
@@ -219,7 +212,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
             }))
         ) && descriptor.ownership == Ownership::Managed;
         if cleanup_unconfirmed {
-          self.retain_unconfirmed_start(None, lease, &resolved);
+          self.retain_unconfirmed_start(&runtime_id, None, lease, &descriptor);
         }
         let mut reason = match failed {
           Err(_) => "Model runtime startup timed out".into(),
@@ -242,7 +235,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     match tokio::time::timeout(CLEANUP_TIMEOUT, adapter.close()).await {
       Ok(Ok(())) => result,
       _ => {
-        self.retain_unconfirmed_start(Some(handle), lease, &resolved);
+        self.retain_unconfirmed_start(&runtime_id, Some(handle), lease, &descriptor);
         Err(InteractionError::unavailable(
           "Model discovery cleanup was not confirmed; this runtime profile remains reserved",
         ))

@@ -30,7 +30,7 @@ pub enum ImageTarget {
   Project { project_id: String },
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadImageChunkRequest {
   pub target: ImageTarget,
@@ -42,21 +42,21 @@ pub struct UploadImageChunkRequest {
   pub data_base64: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UploadImageChunkResponse {
   pub upload_id: String,
   pub received_bytes: usize,
   pub image_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseImageUploadRequest {
   pub target: ImageTarget,
   pub upload_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadSessionImageRequest {
   pub session_key: String,
@@ -72,7 +72,7 @@ pub enum ImageVariant {
   Full,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionImage {
   pub mime_type: String,
   pub data_base64: String,
@@ -82,13 +82,13 @@ pub struct SessionImage {
 
 /// UTF-16 offsets of one complete Markdown image node in canonical message text.
 /// JavaScript uses these host-derived ranges to bind inline images without paths.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MarkdownImageRange {
   pub start: usize,
   pub end: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MessageImageSummary {
   pub image_id: String,
   /// Exact source record owning this resource when its card is assembled
@@ -102,7 +102,7 @@ pub struct MessageImageSummary {
   pub availability: ImageAvailability,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageAvailability {
   Available,

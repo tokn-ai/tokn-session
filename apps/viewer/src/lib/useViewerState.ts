@@ -3,7 +3,7 @@ import { SessionDisplayCache } from "./sessionDisplayCache";
 import { useBackgroundUpdates } from "./useBackgroundUpdates";
 import type { ExpandedActivityState } from "./types";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { readReadingPosition, readingEventKey } from "./readingPosition";
+import { loadReadingWindow, readReadingPosition, readingEventKey } from "./readingPosition";
 import { refreshEventWindow, loadCompleteTrajectory } from "./liveEvents";
 import { SessionLists } from "./sessionLists";
 import { matchesSessionActivity } from "./sessionActivity";
@@ -1788,10 +1788,23 @@ export function useViewerState(visible = true) {
     const page = isLiveRefresh
       ? pushed ? Promise.resolve(pushed) : refreshEventWindow(selectedSessionKey, loadDisplayPage)
       : loadDisplayPage({ session_key: selectedSessionKey, window_mode: "retained", direction: "backward" });
+    // A recovered host can return only its initial recent turns even though
+    // this viewer has already loaded older history. Keep that range visible
+    // until the replacement includes its oldest prompt again.
+    const retainedStart = isLiveRefresh
+      ? eventsRef.current.find((event) => event.type === "message" && event.role === "user") ?? eventsRef.current[0]
+      : undefined;
     void page
       .then(async (response) => {
         if (eventsRequest.current !== requestId) {
           return;
+        }
+        if (retainedStart) {
+          response = await loadReadingWindow(selectedSessionKey, {
+            anchors: [{ slot_key: retainedStart.slot_key ?? retainedStart.event_key,
+              type: retainedStart.type, timestamp: retainedStart.timestamp, top: 0 }],
+          }, loadDisplayPage, () => eventsRequest.current === requestId, response);
+          if (eventsRequest.current !== requestId) return;
         }
         if (!isLiveRefresh) {
           const position = readReadingPosition(selectedSessionKey);

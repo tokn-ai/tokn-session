@@ -110,14 +110,16 @@ pub fn valid_host_uuid(host_id: &str) -> bool {
 }
 
 /// Exact paths prevent the gateway becoming a general loopback HTTP proxy.
-/// Some POSTs update viewer bookkeeping, but only input/answer submissions execute
-/// agent input and requires the connector's explicit control permission.
+/// Agent input and interaction writes, along with exact input receipt routes,
+/// require the connector's control permission.
 pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
   match (method, path) {
     ("GET", "/api/v1/health" | "/api/v1/events") => true,
     (
       "POST",
       "/api/v1/submit_session_input"
+      | "/api/v1/prepare_session_input_receipt"
+      | "/api/v1/lookup_session_input_receipt"
       | "/api/v1/submit_session_question_answers"
       | "/api/v1/respond_session_interaction"
       | "/api/v1/set_session_control"
@@ -128,6 +130,7 @@ pub fn allowed_route(method: &str, path: &str, allow_control: bool) -> bool {
     (
       "POST",
       "/api/v1/events"
+      | "/api/v1/sdk_info"
       | "/api/v1/list_sessions"
       | "/api/v1/list_session_children"
       | "/api/v1/open_session_list"
@@ -263,6 +266,8 @@ mod tests {
       "/api/v1/set_session_control",
       "/api/v1/cancel_session_turn",
       "/api/v1/respond_session_interaction",
+      "/api/v1/prepare_session_input_receipt",
+      "/api/v1/lookup_session_input_receipt",
     ] {
       assert!(allowed_route("POST", path, true));
       assert!(!allowed_route("POST", path, false));
@@ -338,6 +343,7 @@ mod tests {
         "/api/v1/get_machine_settings",
         "/api/v1/get_session_model_status",
         "/api/v1/list_session_models",
+        "/api/v1/sdk_info",
       ] {
         assert!(allowed_route("POST", path, allow_control));
         for method in ["GET", "PUT", "DELETE"] {

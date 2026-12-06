@@ -1,10 +1,15 @@
 //! Host configuration, adapter factories and viewer DTO mapping for shared runtimes.
+mod codex_app_tools;
 pub(crate) mod discovery;
 mod factory;
 mod resolver;
+pub(crate) mod session_mcp;
 #[cfg(test)]
 pub(crate) mod tests;
 mod workflow;
+pub(crate) mod zcode_session_identity;
+pub(crate) mod zcode_session_mcp;
+pub(crate) mod zcode_subagent_config;
 
 use crate::rpc_profiles::*;
 use serde::{Deserialize, Serialize};
@@ -13,9 +18,9 @@ use std::sync::atomic::Ordering;
 use std::{
   collections::BTreeMap,
   path::PathBuf,
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokn_interaction_core::runtime as core_runtime;
 use tokn_interaction_core::*;
 
@@ -35,13 +40,29 @@ pub struct RpcCloseRuntimeRequest {
   pub runtime_id: String,
   pub expected_instance_id: String,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcCloseRuntimeResponse {
   pub runtime_id: String,
   pub instance_id: String,
   pub closed: bool,
 }
-#[derive(Clone, Debug, Serialize)]
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpcOpenCodeMcpStatusRequest {
+  pub runtime_id: String,
+  pub expected_instance_id: String,
+}
+
+/// Native MCP connection states for one observed OpenCode runtime.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RpcOpenCodeMcpStatus {
+  pub runtime_id: String,
+  pub instance_id: String,
+  pub servers: Vec<RuntimeMcpServerStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcRuntimeInfo {
   pub runtime_id: String,
   pub instance_id: String,
@@ -55,7 +76,7 @@ pub struct RpcRuntimeInfo {
   pub session_count: usize,
   pub last_error: Option<String>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcRuntimeInventory {
   pub version: u32,
   pub runtimes: Vec<RpcRuntimeInfo>,
@@ -95,6 +116,9 @@ struct Inner {
 #[derive(Clone)]
 struct Host {
   resolver: resolver::RuntimeResolver,
+  creation_path: Option<PathBuf>,
+  creations: Weak<crate::session_supervisor::CreationManagerSlot>,
+  session_configuration_directory: Option<PathBuf>,
   codex_human_command_reviewer: Option<crate::CodexHumanCommandReviewer>,
   uncertain_tool_leases: Arc<Mutex<Vec<Arc<tokn_session_tools::ToolLease>>>>,
 }
@@ -207,6 +231,26 @@ impl RpcRuntimeManager {
     self.0.resolver.resolve_plan(provider, cwd, selected)
   }
 
+  /// Resolve a runtime plan for verified history without starting a process.
+  pub(crate) fn resolve_resume_plan(
+    &self,
+    provider: Provider,
+    cwd: &std::path::Path,
+    recorded_profile_id: Option<&str>,
+  ) -> Result<tokn_interaction_core::runtime_plan::RuntimePlan, String> {
+    self.ensure_open()?;
+    if provider == Provider::Pi {
+      return Err("Pi continuation requires its verified owned-session runtime".into());
+    }
+    if !cwd.is_absolute() {
+      return Err("This session has no verified working directory for RPC activation".into());
+    }
+    match recorded_profile_id {
+      Some(profile_id) => self.0.resolver.resolve_recorded_plan(provider, cwd, profile_id),
+      None => self.0.resolver.resolve_plan(provider, cwd, None),
+    }
+  }
+
   pub(crate) fn creation_selection(
     &self,
     provider: Provider,
@@ -240,6 +284,7 @@ impl RpcRuntimeManager {
       .unwrap_or_else(|error| error.into_inner()) = Some(environment);
   }
 
+  #[cfg(test)]
   pub(crate) async fn create_native_session(
     &self,
     provider: Provider,
@@ -252,6 +297,18 @@ impl RpcRuntimeManager {
       .0
       .runtimes
       .create_native(provider, cwd, selection, native_id, model)
+      .await
+  }
+  pub(crate) async fn create_native_session_with_options(
+    &self,
+    provider: Provider,
+    selection: Option<core_runtime::RuntimeSelection>,
+    request: core_runtime::CreateNativeSessionRequest,
+  ) -> Result<core_runtime::CreatedNativeSession, InteractionError> {
+    self
+      .0
+      .runtimes
+      .create_native_with_options(provider, selection, request)
       .await
   }
   pub(crate) async fn creation_models(
@@ -298,19 +355,21 @@ impl RpcRuntimeManager {
 
   #[cfg(test)]
   pub(crate) fn new(path: Option<PathBuf>, interactions: InteractionService) -> Self {
-    Self::new_with_tool_store(path, interactions, None, None)
+    Self::new_with_tool_store(path, interactions, None, None, Weak::new())
   }
 
   pub(crate) fn new_with_codex_human_command_reviewer(
     path: Option<PathBuf>,
     interactions: InteractionService,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
+    creations: Weak<crate::session_supervisor::CreationManagerSlot>,
   ) -> Self {
     Self::new_with_tool_store(
       path,
       interactions,
       reviewer,
       tokn_session_tools::ToolStore::for_host().ok(),
+      creations,
     )
   }
 
@@ -319,9 +378,12 @@ impl RpcRuntimeManager {
     interactions: InteractionService,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
     tool_store: Option<tokn_session_tools::ToolStore>,
+    creations: Weak<crate::session_supervisor::CreationManagerSlot>,
   ) -> Self {
     let parent = path.as_ref().and_then(|path| path.parent());
     let lease_directory = parent.map(|path| path.join("rpc-leases"));
+    let creation_path = parent.map(|path| path.join("session-creations.json"));
+    let session_configuration_directory = parent.map(PathBuf::from);
     let ownership = crate::session_ownership::SessionOwnership::new(parent.map(|path| path.join("session-leases")));
     let profiles = Arc::new(RpcProfileStore::configured(path));
     let resolver = resolver::RuntimeResolver {
@@ -333,8 +395,11 @@ impl RpcRuntimeManager {
     };
     let host = Host {
       resolver: resolver.clone(),
+      creation_path,
+      creations,
       codex_human_command_reviewer: reviewer,
       uncertain_tool_leases: Arc::new(Mutex::new(Vec::new())),
+      session_configuration_directory,
     };
     Self(Arc::new(Inner {
       resolver,
@@ -366,6 +431,21 @@ impl RpcRuntimeManager {
 
   pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<RuntimeEvent> {
     self.0.runtimes.subscribe_events()
+  }
+
+  pub(crate) fn subscribe_app_tool_invalidations(&self) -> watch::Receiver<()> {
+    self.0.runtimes.subscribe_app_tool_invalidations()
+  }
+
+  pub(crate) fn app_tool_notification_keys(&self, event: &RuntimeEvent) -> Vec<String> {
+    self.0.runtimes.app_tool_notification_keys(event)
+  }
+
+  pub(crate) fn interaction_notification_keys(&self, event: &RuntimeEvent) -> Vec<String> {
+    self
+      .0
+      .runtimes
+      .interaction_notification_keys(&event.runtime_id, &event.instance_id, event.session_id.as_deref())
   }
 
   pub(crate) fn record_live_output(&self, event: &RuntimeEvent) -> bool {
@@ -467,6 +547,23 @@ impl RpcRuntimeManager {
       })
   }
 
+  pub(crate) async fn opencode_mcp_status(
+    &self,
+    request: RpcOpenCodeMcpStatusRequest,
+  ) -> Result<RpcOpenCodeMcpStatus, InteractionError> {
+    let target = RuntimeTarget {
+      runtime_id: request.runtime_id,
+      expected_instance_id: request.expected_instance_id,
+      provider: Provider::OpenCode,
+    };
+    let status = self.0.runtimes.runtime_mcp_status(&target).await?;
+    Ok(RpcOpenCodeMcpStatus {
+      runtime_id: target.runtime_id,
+      instance_id: target.expected_instance_id,
+      servers: status.servers,
+    })
+  }
+
   pub(crate) fn instance_status(&self, instance_id: &str) -> Option<serde_json::Value> {
     let (runtime, bindings, snapshot) = self.0.runtimes.instance_state(instance_id)?;
     let sessions: Vec<_> = bindings
@@ -479,7 +576,7 @@ impl RpcRuntimeManager {
         let pending = snapshot.as_ref().map(|s| {
           s.pending_interactions
             .iter()
-            .filter(|request| &request.session_id == id)
+            .filter(|request| &request.session_id == id && request.kind != InteractionKind::McpForm)
             .map(|request| {
               serde_json::json!({
                 "interaction_id": request.interaction_id, "kind": request.kind, "title": request.title,
@@ -496,9 +593,15 @@ impl RpcRuntimeManager {
   pub(crate) fn binding(&self, key: &str) -> Option<RpcSessionBinding> {
     self.0.runtimes.binding(key).map(Into::into)
   }
+
   pub(crate) fn native_recovery(&self, provider: Provider, id: &str) -> Option<core_runtime::RuntimeRecovery> {
     self.0.runtimes.native_recovery(provider, id)
   }
+
+  pub(crate) fn binding_needs_recovery(&self, key: &str) -> bool {
+    self.0.runtimes.binding_needs_recovery(key)
+  }
+
   pub(crate) fn native_bindings(&self, provider: Provider, id: &str) -> Result<Vec<RpcSessionBinding>, String> {
     Ok(
       self

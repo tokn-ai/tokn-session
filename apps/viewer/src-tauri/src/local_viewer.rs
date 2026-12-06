@@ -2,13 +2,15 @@
 use serde_json::json;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 use tokn_session_daemon::{DaemonClient, DaemonEvents};
+use tokn_session_sdk::Client;
 
 #[derive(Default)]
 pub struct LocalViewer {
   connection: OnceCell<Connection>,
+  api_client: Mutex<Option<(DaemonClient, Client)>>,
   closed: CancellationToken,
 }
 
@@ -25,7 +27,7 @@ impl Drop for Connection {
 
 impl LocalViewer {
   /// The inventory can also see a daemon started from the CLI before this Viewer connected.
-  pub async fn existing(&self) -> Result<Option<DaemonClient>, String> {
+  async fn existing(&self) -> Result<Option<DaemonClient>, String> {
     if let Some(client) = self.connection.get().and_then(|state| state.client.borrow().clone()) {
       return Ok(Some(client));
     }
@@ -44,12 +46,39 @@ impl LocalViewer {
     }
   }
 
+  /// Use the same daemon as the Viewer's event subscription, and check the
+  /// SDK contract once for each instance.
+  pub async fn api_client(&self, app: &AppHandle) -> Result<Client, String> {
+    let daemon = self.service(app).await?;
+    self.client_for(daemon).await
+  }
+
+  /// Inspect an already running daemon without starting it.
+  pub async fn existing_api_client(&self) -> Result<Option<Client>, String> {
+    match self.existing().await? {
+      Some(daemon) => self.client_for(daemon).await.map(Some),
+      None => Ok(None),
+    }
+  }
+
+  async fn client_for(&self, daemon: DaemonClient) -> Result<Client, String> {
+    let mut cached = self.api_client.lock().await;
+    if let Some((_, client)) = cached.as_ref().filter(|(previous, _)| previous.same_instance(&daemon)) {
+      return Ok(client.clone());
+    }
+    let client = Client::from_daemon(daemon.clone())
+      .await
+      .map_err(|error| error.to_string())?;
+    *cached = Some((daemon, client.clone()));
+    Ok(client)
+  }
+
   async fn connect(&self, app: &AppHandle) -> Result<DaemonClient, String> {
     let connection = self
       .connection
       .get_or_try_init(|| async {
         let client = tokn_session_daemon::ensure().await?;
-        let stream = client.event_stream().await?;
+        let response = client.event_stream().await.map_err(|error| error.to_string())?;
         let (sender, client) = watch::channel(Some(client));
         let app = app.clone();
         let closed = self.closed.clone();
@@ -57,7 +86,7 @@ impl LocalViewer {
           tokio::select! {
             biased;
             _ = closed.cancelled() => {}
-            _ = forward_events(app, sender, stream) => {}
+            _ = forward_events(app, sender, response) => {}
           }
         });
         Ok::<_, String>(Connection { client, events })
@@ -87,9 +116,9 @@ impl LocalViewer {
   }
 }
 
-async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClient>>, mut stream: DaemonEvents) {
+async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClient>>, mut response: DaemonEvents) {
   loop {
-    while let Ok(Some(record)) = stream.next().await {
+    while let Ok(Some(record)) = response.next().await {
       if record.event == "ready" {
         continue;
       }
@@ -106,7 +135,7 @@ async fn forward_events(app: AppHandle, client: watch::Sender<Option<DaemonClien
       if let Ok(Some(next)) = tokn_session_daemon::discover().await
         && let Ok(events) = next.event_stream().await
       {
-        stream = events;
+        response = events;
         client.send_replace(Some(next));
         // A stream gap may cover the last delta to a now-idle session or list.
         crate::runtime_management::changed(&app);

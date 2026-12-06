@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::time::{Instant, sleep};
+use tokn_interaction_core::CoordinatorToolEndpoint;
 use tokn_session_storage::{acquire_private_lock, read_private_json, try_acquire_private_lock, update_private_json};
 use uuid::Uuid;
 
@@ -80,8 +81,12 @@ impl EndpointRecord {
       && self.private_key_der == other.private_key_der
   }
 
-  fn endpoint(&self, port: u16) -> Value {
-    json!({"port": port, "token": self.token, "certificate_der": self.certificate_der})
+  fn endpoint(&self, port: u16) -> CoordinatorToolEndpoint {
+    CoordinatorToolEndpoint {
+      port,
+      token: self.token.clone(),
+      certificate_der: self.certificate_der.clone(),
+    }
   }
 }
 
@@ -157,7 +162,11 @@ pub(super) fn revoke(path: &Path, binding: &Binding) -> Result<()> {
   Ok(())
 }
 
-pub(super) async fn ensure(path: &Path, binding: &Binding, context: &BrokerContext<'_>) -> Result<Option<Value>> {
+pub(super) async fn ensure(
+  path: &Path,
+  binding: &Binding,
+  context: &BrokerContext<'_>,
+) -> Result<Option<CoordinatorToolEndpoint>> {
   if !binding.tools {
     return Ok(None);
   }

@@ -26,7 +26,7 @@ const MAX_SESSIONS_PER_WINDOW: usize = 4096;
 const LEASE: Duration = Duration::from_secs(90);
 pub const SESSION_LIST_CAPACITY_ERROR: &str = "Live session list capacity exceeded";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OpenSessionListRequest {
   pub subscription_id: String,
   #[serde(default)]
@@ -38,19 +38,19 @@ pub struct OpenSessionListRequest {
   pub since: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SessionListSubscriptionRequest {
   pub subscription_id: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionListEntry {
   pub session: SessionSummary,
   /// SHA-256 of the session summary visible in this scope.
   pub revision: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionListUpdate {
   pub subscription_id: String,
   /// A null base replaces the window. Clients store synced_through with that list.

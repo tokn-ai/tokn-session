@@ -107,6 +107,7 @@ impl ViewerService {
         .map_err(|_| "Could not encode answers")?,
       image_ids: Vec::new(),
       model_selection: None,
+      hidden_tools: Default::default(),
     };
     if let Some(receipt) = self.input_broker.control_receipt(&broker_target, &message) {
       return Ok(Some(receipt));

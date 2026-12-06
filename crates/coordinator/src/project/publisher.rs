@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::StatusCode;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
-use tokn_session_daemon::DaemonEvents;
+use tokn_session_sdk::{Event, Events};
 use uuid::Uuid;
 
 use crate::dispatch::{self, Observation};
@@ -164,7 +164,7 @@ pub(super) async fn publish(
   }
 }
 
-async fn open_events() -> Option<DaemonEvents> {
+async fn open_events() -> Option<Events> {
   timeout(OPEN_EVENTS_TIMEOUT, async {
     let daemon = Managed::existing().await.ok()??;
     daemon.events().await.ok()
@@ -175,7 +175,7 @@ async fn open_events() -> Option<DaemonEvents> {
 }
 
 async fn wait_for_update(
-  events: &mut Option<DaemonEvents>,
+  events: &mut Option<Events>,
   interval: Duration,
   daemon_request_id: Uuid,
   session_key: Option<&str>,
@@ -197,7 +197,7 @@ async fn wait_for_update(
         }
         event = stream.next() => match event {
           Ok(Some(event)) if relevant(&event, daemon_request_id, session_key) => {
-            if event.event != "rpc-runtimes-changed" {
+            if !matches!(event, Event::RuntimesChanged | Event::InteractionsChanged { session_key: None }) {
               return true;
             }
             // Coalesce global hints while continuing to receive exact events.

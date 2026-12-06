@@ -12,7 +12,9 @@ use tokn_interaction_core::admission::MAX_INPUT_LENGTH;
 use tokn_session_storage::{acquire_private_lock, read_private_json, try_acquire_private_lock, update_private_json};
 use uuid::Uuid;
 
-use crate::managed::{ActionStatus, ControlResult, Delivery, Managed, Receipt, follow_up_fingerprint};
+use crate::managed::{
+  ActionStatus, ControlResult, Delivery, FollowUpFingerprints, Managed, Receipt, follow_up_fingerprints,
+};
 use crate::{print_json, print_line};
 
 use super::coordinator::TaskIntakeError;
@@ -43,6 +45,10 @@ struct Record {
   target: Target,
   created_at: u64,
   fingerprint: [u8; 32],
+  // Existing records retain the original intent digest. New admissions use
+  // the SDK protocol's digest when reading back the daemon receipt.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  daemon_fingerprint: Option<[u8; 32]>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   task_intake: Option<[u8; 32]>,
   session: [u8; 32],
@@ -53,7 +59,7 @@ impl Record {
   fn pending(
     target: Target,
     request_id: Uuid,
-    fingerprint: [u8; 32],
+    fingerprints: FollowUpFingerprints,
     task_intake: Option<[u8; 32]>,
     receipt: &Receipt,
   ) -> Result<Self> {
@@ -67,7 +73,8 @@ impl Record {
       request_id,
       target,
       created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-      fingerprint,
+      fingerprint: fingerprints.intent,
+      daemon_fingerprint: Some(fingerprints.daemon),
       task_intake,
       session: session_identity(receipt)?,
       status: ActionStatus::Unknown,
@@ -158,19 +165,19 @@ impl FollowUps {
   {
     let request_id = request_id.unwrap_or_else(Uuid::new_v4);
     ensure!(!request_id.is_nil(), "A follow-up request ID cannot be nil");
-    let fingerprint = follow_up_fingerprint(request_id, text, delivery)?;
+    let fingerprints = follow_up_fingerprints(request_id, text, delivery)?;
     let _operation = Operation(acquire_private_lock(&self.lock_path(request_id)).map_err(anyhow::Error::msg)?);
     if let Some(record) = self.read(request_id)? {
       record.verify_target(target)?;
       ensure!(
-        record.task_intake.is_none() && record.fingerprint == fingerprint,
+        record.task_intake.is_none() && record.fingerprint == fingerprints.intent,
         "This follow-up request already has different input or delivery"
       );
       return self.recover(record, || access(Access::Recover)).await;
     }
 
     let (daemon, receipt) = access(Access::Submit).await?;
-    let record = Record::pending(target, request_id, fingerprint, None, &receipt)?;
+    let record = Record::pending(target, request_id, fingerprints, None, &receipt)?;
     self.submit(&record, &daemon, &receipt, text, delivery).await
   }
 
@@ -207,9 +214,9 @@ impl FollowUps {
     }
 
     let (text, daemon, receipt) = prepare().await?;
-    let fingerprint = follow_up_fingerprint(request_id, &text, None)
+    let fingerprints = follow_up_fingerprints(request_id, &text, None)
       .map_err(|_| anyhow!("The composed task intake exceeds the coordinator's input limit or is invalid"))?;
-    let record = Record::pending(target, request_id, fingerprint, Some(task_intake), &receipt)?;
+    let record = Record::pending(target, request_id, fingerprints, Some(task_intake), &receipt)?;
     self
       .submit(&record, &daemon, &receipt, &text, None)
       .await
@@ -341,7 +348,11 @@ impl FollowUps {
     }
     let status = match access().await {
       Ok((daemon, receipt)) if session_identity(&receipt).is_ok_and(|identity| identity == record.session) => daemon
-        .lookup_input_receipt(&receipt, record.request_id, record.fingerprint)
+        .lookup_input_receipt(
+          &receipt,
+          record.request_id,
+          record.daemon_fingerprint.unwrap_or(record.fingerprint),
+        )
         .await
         .map_or(ActionStatus::Unknown, |result| result.status),
       _ => ActionStatus::Unknown,
@@ -461,7 +472,8 @@ mod tests {
       request_id,
       target,
       created_at: 1,
-      fingerprint: follow_up_fingerprint(request_id, PRIVATE_INPUT, None).unwrap(),
+      fingerprint: follow_up_fingerprints(request_id, PRIVATE_INPUT, None).unwrap().intent,
+      daemon_fingerprint: None,
       task_intake: None,
       session: [7; 32],
       status,
@@ -556,7 +568,7 @@ mod tests {
     let mut intake = record(target, ActionStatus::Pending);
     let request_id = intake.request_id;
     intake.version = TASK_INTAKE_VERSION;
-    intake.fingerprint = follow_up_fingerprint(request_id, text, None)?;
+    intake.fingerprint = follow_up_fingerprints(request_id, text, None)?.intent;
     intake.task_intake = Some(task_intake_fingerprint(request_id, &selector, outcome)?);
     ledger.save(None, &intake)?;
 
