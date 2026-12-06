@@ -1,13 +1,11 @@
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokn_session_sdk::Event;
+use tokn_session_sdk::{Event, SessionObservation, SessionObserver};
 use uuid::Uuid;
 
 use crate::dispatch::current_receipt;
-use crate::managed::{Attention, Live, Managed, Receipt, ReceiptMismatch, is_incompatible_daemon, verify_receipt};
+use crate::managed::{Attention, Live, Managed, Receipt, ReceiptMismatch, verify_receipt};
 use crate::runs::ManagedRun;
 
 #[derive(Serialize)]
@@ -64,56 +62,51 @@ pub(crate) async fn watch_receipt(
   mut lookup: impl AsyncFnMut(&Managed) -> Result<Option<Receipt>>,
   mut emit: impl FnMut(WatchUpdate) -> Result<()>,
 ) -> Result<()> {
+  let mut observer = SessionObserver::for_creation(request_id);
   let mut last: Option<Value> = None;
-  let mut delay = Duration::from_millis(250);
+  let mut activity = None;
   loop {
-    let daemon = match Managed::existing().await {
-      Ok(daemon) => daemon,
-      Err(error) if is_incompatible_daemon(&error) => return Err(error),
-      Err(_) => None,
-    };
-    if let Some(daemon) = daemon
-      && let Ok(mut stream) = daemon.events().await
-    {
-      let mut activity = None;
-      loop {
-        let current = match load_snapshot(&daemon, &mut lookup, &activity).await {
-          Ok(snapshot) => snapshot,
-          Err(error) if error.is::<ReceiptMismatch>() => return Err(error),
-          Err(_) => break,
-        };
-        delay = Duration::from_millis(250);
-        let session_key = current.receipt.as_ref().and_then(|receipt| receipt.session_key.clone());
-        emit_changed(&mut last, WatchUpdate::Snapshot(Box::new(current)), &mut emit)?;
-        let invalidated = loop {
-          match stream.next().await {
-            Ok(Some(event)) if relevant(&event, request_id, session_key.as_deref()) => {
-              if let Event::SessionNotification(notice) = event {
-                activity = Some((
-                  notice.session_key,
-                  Activity {
-                    latest_assistant_message: notice
-                      .latest_assistant_message
-                      .and_then(|message| message.preview)
-                      .map(|preview| ReplyPreview { preview }),
-                    is_running: Some(notice.is_running),
-                  },
-                ));
-              }
-              break true;
-            }
-            Ok(Some(_)) => continue,
-            Ok(None) | Err(_) => break false,
-          }
-        };
-        if !invalidated {
-          break;
+    let client = match observer.next().await? {
+      SessionObservation::Ready(client) | SessionObservation::Refresh(client) => client,
+      SessionObservation::Changed { client, event } => {
+        if let Event::SessionNotification(notice) = event {
+          activity = Some((
+            notice.session_key,
+            Activity {
+              latest_assistant_message: notice
+                .latest_assistant_message
+                .and_then(|message| message.preview)
+                .map(|preview| ReplyPreview { preview }),
+              is_running: Some(notice.is_running),
+            },
+          ));
         }
+        client
       }
+      SessionObservation::Stale => {
+        activity = None;
+        emit_changed(&mut last, WatchUpdate::Disconnected, &mut emit)?;
+        continue;
+      }
+    };
+    let current = match load_snapshot(&Managed::from_client(client), &mut lookup, &activity).await {
+      Ok(snapshot) => snapshot,
+      Err(error) if error.is::<ReceiptMismatch>() => return Err(error),
+      Err(_) => {
+        observer.refresh_failed();
+        continue;
+      }
+    };
+    if let Some(key) = current
+      .receipt
+      .as_ref()
+      .and_then(|receipt| receipt.session_key.as_deref())
+    {
+      observer
+        .pin_session(key)
+        .map_err(|error| ReceiptMismatch(error.to_string()))?;
     }
-    emit_changed(&mut last, WatchUpdate::Disconnected, &mut emit)?;
-    tokio::time::sleep(delay).await;
-    delay = (delay * 2).min(Duration::from_secs(5));
+    emit_changed(&mut last, WatchUpdate::Snapshot(Box::new(current)), &mut emit)?;
   }
 }
 

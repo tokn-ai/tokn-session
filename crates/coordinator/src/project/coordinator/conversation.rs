@@ -17,18 +17,35 @@ pub(in crate::project) struct Conversation {
 }
 
 impl Conversation {
-  pub(in crate::project) async fn resolve(&self) -> Result<Option<SessionSummary>> {
+  pub(in crate::project) fn request_id(&self) -> Result<Uuid> {
+    Ok(self.binding()?.request_id)
+  }
+
+  pub(in crate::project) async fn resolve(&self, managed: Option<&Managed>) -> Result<Option<SessionSummary>> {
     let binding = self.binding()?;
-    let managed = Managed::existing()
-      .await?
-      .context(TaskIntakeError::CoordinatorUnavailable)?;
+    let discovered;
+    let managed = match managed {
+      Some(managed) => managed,
+      None => {
+        discovered = Managed::existing()
+          .await?
+          .context(TaskIntakeError::CoordinatorUnavailable)?;
+        &discovered
+      }
+    };
     let Some((receipt, session)) = managed.conversation(binding.request_id).await? else {
       return Ok(None);
     };
-    binding.verify_receipt(&receipt).map_err(anyhow::Error::msg)?;
+    binding
+      .verify_receipt(&receipt)
+      .map_err(anyhow::Error::msg)
+      .context(TaskIntakeError::CoordinatorChanged)?;
     if session.is_some() {
       let current = self.binding()?;
-      current.verify_receipt(&receipt).map_err(anyhow::Error::msg)?;
+      current
+        .verify_receipt(&receipt)
+        .map_err(anyhow::Error::msg)
+        .context(TaskIntakeError::CoordinatorChanged)?;
       if current
         .observed
         .and_then(|identity| identity.session_key_digest)

@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tokn_session_sdk::Client as SdkClient;
 use tokn_viewer_core::model::SessionSummary;
 use uuid::Uuid;
 
-use crate::managed::{ActionStatus, ControlResult, is_incompatible_daemon};
+use crate::managed::{ActionStatus, ControlResult, Managed, ReceiptMismatch, is_incompatible_daemon};
 use crate::project::cli::Profile;
 use crate::project::coordinator::{
   self, BrokerContext, StartupError, StartupPlan, TaskIntakeError, TaskSelection, WorkspaceBroker, WorkspaceCoordinator,
@@ -197,15 +198,41 @@ impl WorkspaceConnection {
     coordinator_id: Uuid,
     state_dir: Option<&Path>,
   ) -> Result<Option<WorkspaceCoordinatorConversation>, WorkspaceError> {
+    self
+      .resolve_coordinator_conversation(coordinator_id, state_dir, None)
+      .await
+  }
+
+  /// Read the exact private conversation on the daemon already subscribed by the observer.
+  pub async fn coordinator_conversation_using(
+    &self,
+    coordinator_id: Uuid,
+    state_dir: Option<&Path>,
+    daemon: &SdkClient,
+  ) -> Result<Option<WorkspaceCoordinatorConversation>, WorkspaceError> {
+    let managed = Managed::from_client(daemon.clone());
+    self
+      .resolve_coordinator_conversation(coordinator_id, state_dir, Some(&managed))
+      .await
+  }
+
+  async fn resolve_coordinator_conversation(
+    &self,
+    coordinator_id: Uuid,
+    state_dir: Option<&Path>,
+    managed: Option<&Managed>,
+  ) -> Result<Option<WorkspaceCoordinatorConversation>, WorkspaceError> {
     let conversation = self.conversation_binding(coordinator_id, state_dir).await?;
     self.snapshot().await?;
-    let Some(session) = conversation.resolve().await.map_err(conversation_error)? else {
-      return Ok(None);
-    };
+    let session = conversation.resolve(managed).await.map_err(conversation_error)?;
     let request_id = self
-      .validate_coordinator_conversation(coordinator_id, &session.session_key, state_dir)
+      .authorize_coordinator_observation(
+        coordinator_id,
+        session.as_ref().map(|session| session.session_key.as_str()),
+        state_dir,
+      )
       .await?;
-    Ok(Some(WorkspaceCoordinatorConversation {
+    Ok(session.map(|session| WorkspaceCoordinatorConversation {
       coordinator_id,
       request_id,
       session,
@@ -219,12 +246,26 @@ impl WorkspaceConnection {
     session_key: &str,
     state_dir: Option<&Path>,
   ) -> Result<Uuid, WorkspaceError> {
-    self.snapshot().await?;
     self
-      .conversation_binding(coordinator_id, state_dir)
-      .await?
-      .validate_session_key(session_key)
-      .map_err(conversation_error)
+      .authorize_coordinator_observation(coordinator_id, Some(session_key), state_dir)
+      .await
+  }
+
+  /// Verify the current project member and exact local coordinator without calling the daemon.
+  /// Before history is available, the saved creation request is the only identity to observe.
+  pub async fn authorize_coordinator_observation(
+    &self,
+    coordinator_id: Uuid,
+    session_key: Option<&str>,
+    state_dir: Option<&Path>,
+  ) -> Result<Uuid, WorkspaceError> {
+    self.snapshot().await?;
+    let binding = self.conversation_binding(coordinator_id, state_dir).await?;
+    match session_key {
+      Some(session_key) => binding.validate_session_key(session_key),
+      None => binding.request_id(),
+    }
+    .map_err(conversation_error)
   }
 
   async fn conversation_binding(
@@ -385,6 +426,9 @@ fn task_status_error(error: anyhow::Error) -> WorkspaceError {
 fn conversation_error(error: anyhow::Error) -> WorkspaceError {
   if is_incompatible_daemon(&error) {
     return WorkspaceError::CoordinatorIncompatible;
+  }
+  if error.is::<ReceiptMismatch>() {
+    return WorkspaceError::CoordinatorChanged;
   }
   match error.downcast_ref::<TaskIntakeError>() {
     Some(TaskIntakeError::CoordinatorChanged) => WorkspaceError::CoordinatorChanged,
