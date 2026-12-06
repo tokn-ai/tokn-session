@@ -19,8 +19,8 @@ use tokn_interaction_core::{
   app_tools::{AppToolCall, AppToolReceiptStatus, AppToolResult},
   creation::ProviderCreationOptions,
   runtime::{
-    CreateNativeSessionRequest, NativeSessionDescriptor, ProfileDescriptor, RuntimeCoordinator, RuntimeHandle,
-    RuntimeHost, SessionBinding,
+    CreateNativeSessionRequest, NativeCreationError, NativeSessionDescriptor, ProfileDescriptor, RuntimeCoordinator,
+    RuntimeHandle, RuntimeHost, SessionBinding,
   },
   session_ownership::SessionOwnership,
 };
@@ -682,7 +682,7 @@ impl RuntimeHandle for FixtureHandle {
   fn create_native<'a>(
     &'a self,
     request: &'a CreateNativeSessionRequest,
-  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, InteractionError>> {
+  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, NativeCreationError>> {
     Box::pin(async move {
       self.probes.creations.fetch_add(1, Ordering::Relaxed);
       let tools: Option<Vec<CodexDynamicTool>> = request

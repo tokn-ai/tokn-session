@@ -8,7 +8,9 @@ mod suspended;
 #[cfg(test)]
 mod tests;
 mod workflow;
-pub use creation::{CreateNativeSessionRequest, CreatedNativeSession, NativeSessionDescriptor, RuntimeSelection};
+pub use creation::{
+  CreateNativeSessionRequest, CreatedNativeSession, NativeCreationError, NativeSessionDescriptor, RuntimeSelection,
+};
 pub use mcp::{PreparedSessionMcpApply, SessionMcpApplyStatus};
 pub(crate) use models::{creation_model_identity, validate_creation_model};
 
@@ -175,11 +177,11 @@ pub trait RuntimeHandle: Any + Send + Sync {
   fn create_native<'a>(
     &'a self,
     _request: &'a CreateNativeSessionRequest,
-  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, InteractionError>> {
+  ) -> AdapterFuture<'a, Result<NativeSessionDescriptor, NativeCreationError>> {
     Box::pin(async {
-      Err(InteractionError::unsupported(
+      Err(NativeCreationError::NotDispatched(InteractionError::unsupported(
         "This runtime cannot create native sessions",
-      ))
+      )))
     })
   }
 }
@@ -401,6 +403,17 @@ impl State {
       },
     );
     Ok(true)
+  }
+
+  /// The caller holds the exact session gate and installed this owner.
+  fn remove_matching_session_owner(&mut self, owner_key: &str, runtime_id: &str, instance_id: &str) {
+    if self
+      .binding_owners
+      .get(owner_key)
+      .is_some_and(|owner| owner.runtime_id == runtime_id && owner.instance_id == instance_id)
+    {
+      self.binding_owners.remove(owner_key);
+    }
   }
 
   fn owns_connected_handle(&self, info: &RuntimeInfo, handle: &Arc<dyn RuntimeHandle>) -> bool {
@@ -1486,13 +1499,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     if let Err(error) = handle.bind_history(&key, &native_id).await {
       if installed_owner && matches!(error, HistoryActivationError::NotActivated(_)) {
         let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state
-          .binding_owners
-          .get(&owner_key)
-          .is_some_and(|owner| owner.runtime_id == target.runtime_id && owner.instance_id == target.instance_id)
-        {
-          state.binding_owners.remove(&owner_key);
-        }
+        state.remove_matching_session_owner(&owner_key, &target.runtime_id, &target.instance_id);
       }
       return Err(error.into_message());
     }
