@@ -775,15 +775,23 @@ impl HistoryPublisher {
       };
       let roots = self.repository.file_session_roots(provider)?;
       let candidate = canonical.as_deref().unwrap_or(path);
-      if !roots
-        .iter()
-        .any(|root| candidate.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone())))
-      {
+      let Some(source_path) = roots.iter().find_map(|root| {
+        let resolved_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        candidate
+          .strip_prefix(resolved_root)
+          .ok()
+          .map(|suffix| root.join(suffix))
+      }) else {
         return Err("The new history is outside this machine's configured session sources. Add its history root in Settings, then check this creation again.".into());
-      }
+      };
       let Some(canonical) = canonical else {
         return Ok(None);
       };
+      // Discovery and the watcher use the configured root's spelling for source keys.
+      // Verify that spelling still resolves to the same file before reading its header.
+      if source_path.canonicalize().ok().as_ref() != Some(&canonical) {
+        return Err("The new session's history path changed before indexing".into());
+      }
       if provider == ViewerProvider::Codex {
         let native = tokn_session_codex::history_header(&canonical)?;
         let payload = &native.native()["payload"];
@@ -798,7 +806,7 @@ impl HistoryPublisher {
           return Err("The created Codex history does not match its native identity and project folder".into());
         }
       }
-      self.repository.session_header_at_path(provider, &canonical)?
+      self.repository.session_header_at_path(provider, &source_path)?
     } else {
       let matching = self
         .repository

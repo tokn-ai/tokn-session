@@ -435,14 +435,29 @@ async fn codex_delayed_history_reaches_a_passive_viewer_subscription_after_resta
 
 async fn assert_delayed_codex_history_publication(restart_before_publication: bool) {
   let directory = tempfile::tempdir().unwrap();
-  let history_root = directory.path().join("codex");
+  let physical_history_root = directory.path().canonicalize().unwrap().join("codex");
   let state_dir = directory.path().join("viewer");
-  std::fs::create_dir(&history_root).unwrap();
+  std::fs::create_dir(&physical_history_root).unwrap();
+  #[cfg(unix)]
+  let history_root = {
+    let alias = directory.path().join("codex-alias");
+    std::os::unix::fs::symlink(&physical_history_root, &alias).unwrap();
+    alias
+  };
+  #[cfg(not(unix))]
+  let history_root = physical_history_root.clone();
   let history = history_root.join("delayed.jsonl");
   let service = persistent_codex_fixture(&history_root, &state_dir);
   let project = project(&service, &directory.path().join("project"));
   let cwd = PathBuf::from(&project.folder_path);
-  let peer = CodexPeer::start_with_rollout(history.clone(), cwd.clone(), true, "test-model", false).await;
+  let peer = CodexPeer::start_with_rollout(
+    physical_history_root.join("delayed.jsonl"),
+    cwd.clone(),
+    true,
+    "test-model",
+    false,
+  )
+  .await;
   save_profile(&service, LiveProvider::Codex, peer.endpoint.clone(), None, true).await;
   let runtime = crate::runtime::ViewerRuntime::start(service.clone());
   let mut events = runtime.events.subscribe();
@@ -524,7 +539,7 @@ async fn assert_delayed_codex_history_publication(restart_before_publication: bo
   let locator = decode_session_key(key).unwrap();
   assert_eq!(locator.provider, ViewerProvider::Codex);
   assert_eq!(locator.session_id, "created-codex");
-  assert_eq!(locator.source_path, history.canonicalize().unwrap());
+  assert_eq!(locator.source_path, history);
   assert_eq!(peer.count("thread/start"), 1);
   assert_eq!(peer.count("turn/start"), 1);
   assert_eq!(peer.count("thread/resume"), 0);
