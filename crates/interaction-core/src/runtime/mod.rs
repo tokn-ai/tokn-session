@@ -1011,7 +1011,10 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         } else {
           None
         };
-        let terminated = match event {
+        // A terminal event fences control while the provider stream may still
+        // carry notifications for this retained instance until it closes.
+        let stream_closed = matches!(&event, Err(broadcast::error::RecvError::Closed));
+        match event {
           Ok(RuntimeEvent {
             kind: RuntimeEventKind::Native(_) | RuntimeEventKind::AppToolCallsChanged,
             ..
@@ -1021,6 +1024,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
             ..
           })
           | Err(broadcast::error::RecvError::Closed) => {
+            if record.info.status == "disconnected" {
+              if stream_closed {
+                return;
+              }
+              continue;
+            }
             record.info.status = "disconnected".into();
             record.info.last_error = Some("RPC connection ended; close this instance before reconnecting".into());
             record.info.disconnect = disconnect;
@@ -1033,9 +1042,11 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
             inner
               .interactions
               .invalidate_coordinator_runtime(&runtime, &instance, true);
-            true
           }
           Err(broadcast::error::RecvError::Lagged(_)) => {
+            if record.info.status == "disconnected" {
+              continue;
+            }
             record.suspension_epoch = record.suspension_epoch.wrapping_add(1);
             record.info.status = "recovery_required".into();
             record.info.last_error =
@@ -1050,13 +1061,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
             inner
               .interactions
               .invalidate_coordinator_runtime(&runtime, &instance, false);
-            false
           }
-          _ => false,
+          _ => {}
         };
         drop(state);
         let _ = inner.changes.send(());
-        if terminated {
+        if stream_closed {
           return;
         }
       }
