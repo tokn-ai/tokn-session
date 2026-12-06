@@ -1,4 +1,4 @@
-# Remote session viewer
+# Viewer API
 
 Tokn Desktop and CLI can bootstrap the remote API over SSH.
 See [SSH connections](ssh-connections.md).
@@ -9,18 +9,26 @@ Clients use [encrypted machine access](hub-e2ee.md), with decryption on the
 viewing device.
 
 The same frontend runs in Desktop and in a browser. Desktop forwards local Tauri
-commands to the per-user daemon and subscribes to its private event stream.
-The daemon also serves Desktop's optional Hub connector through a separately
-authenticated hosted router. The standalone `tokn-viewer-api` binary can host
-a browser frontend and its HTTP/SSE API independently.
+commands to the per-user daemon. The daemon also serves Desktop's optional Hub
+connector on a separate loopback listener. The standalone `tokn-viewer-api`
+binary can serve a browser frontend and the Viewer API independently.
 
 ```text
-Desktop → Tauri           → private daemon API ─┐
-CLI runtime commands      → private daemon API ─┼→ daemon-owned viewer-core
-Desktop's Hub connector   → hosted HTTP/SSE ────┘
-SSH → registered HTTP/SSE → daemon or standalone default viewer-api
-Browser → standalone viewer-api → viewer-core
+Desktop → Tauri           → local listener ─────┐
+CLI runtime commands      → local listener ─────┼→ daemon-owned Viewer API
+Desktop's Hub connector   → hosted listener ────┘
+SSH → registered hosted endpoint → daemon or standalone Viewer API
+Browser → standalone hosted listener → standalone Viewer API
 ```
+
+`ViewerApi::new` builds one Axum route table. The daemon shares it across
+listeners, each configured by the host with a `ViewerAccess` policy, its own
+credentials, and its own request and stream limits. Local access rejects
+requests with an `Origin` header, exposes private daemon commands, and streams
+NDJSON on `GET /api/v1/events`. Hosted access serves browser and remote clients
+with SSE and the hosted authorization policy, including scoped sharing. The
+standalone server and registered SSH endpoint use the same builder with hosted
+access.
 
 `viewer-core` owns index queries, semantic session updates, history, paging,
 trajectories, native Inspector detail, live input, and the indexer. Indexed
@@ -139,7 +147,9 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-`GET /api/v1/health` returns `{"version":4}`. Clients check this protocol revision before starting an event stream.
+Hosted `GET /api/v1/health` reports version `4`. Clients check this protocol
+revision before starting an event stream. `POST /api/v1/sdk_info` reports the
+SDK contract revision for both listener policies.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 `{}`. Responses use the shared viewer-core models. Supported commands:
@@ -154,14 +164,17 @@ Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 - `update_session_view`
 - `get_session_index_progress`, `retry_session_index`, `get_relay_status`
 - `get_session_input_status`, `submit_session_input`
+- `prepare_session_input_receipt`, `lookup_session_input_receipt`
 - `get_session_control`, `set_session_control`, `cancel_session_turn`
 - `get_session_question_status`, `submit_session_question_answers`
 
 Session keys are admitted against the server's index before any
 history access. A syntactically valid key containing an arbitrary source path
-does not grant access. The API allows at most 16 concurrent command requests,
-32 SSE clients, and 1 MiB request bodies. Error responses contain `error`;
-invalid JSON/body-limit responses may be plain text.
+does not grant access. Each listener admits up to 16 concurrent command
+requests and 32 event subscribers. Command request bodies have a 1 MiB limit.
+The hosted sharing envelope allows another 64 KiB.
+Error responses contain `error`. Invalid JSON and body-limit responses may be
+plain text.
 
 `open_session_list` watches sessions matching a `query`, or the direct
 children of a `parent_session_key`. Pass a `subscription_id`, `limit` and
@@ -271,13 +284,19 @@ exact `text`, with optional `delivery` for these explicit ZCode actions.
 Omitting delivery uses native guidance for ZCode and preserves other providers'
 existing behavior. Its receipt contains
 `request_id`, `status` (`accepted`, `not_sent`, `unknown`, or `pending`), and
-`message`. Acceptance means the owning app admitted the input; history/SSE
-remains authoritative for the resulting conversation. The backend resolves
-the catalog key and rechecks its source header before contacting the runtime.
-It caches up to 1,024 recent receipts in memory and rejects concurrent sends
-to the same owner. Repeating an identical request returns its cached receipt;
-changing its target, text or delivery mode is rejected. A disconnected caller does not cancel
-delivery already in progress. Never automatically retry an unknown outcome.
+`message`. Acceptance means the owning app admitted the input. History and
+events show the resulting conversation. The backend resolves the session key
+and rechecks its source header before contacting the runtime. It rejects
+concurrent sends to the same owner. Repeating an identical request returns
+its retained receipt. Changing its target, text or delivery mode is rejected.
+
+`prepare_session_input_receipt` accepts the exact Send request and returns a
+handle with `session_key`, `request_id`, and `fingerprint`. Use it with
+`lookup_session_input_receipt` after a lost response or reconnect. The lookup
+is read-only and takes the handle alone. Daemon listeners share durable
+receipts. The standalone server keeps its recent receipts in memory.
+Disconnecting leaves admitted delivery in progress. An unknown result should
+be checked before another send.
 
 `POST /api/v1/events` opens one SSE connection for a browser, desktop remote
 viewer, or Apell applet. The JSON body supplies `subscription_prefix`, a random

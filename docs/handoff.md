@@ -231,6 +231,13 @@ live state and pending requests across client exit. `runtime status <instance-id
 inspects an exact runtime after reconnect. `tokn-session daemon stop` drains the
 host, reaps managed agents and detaches external connections.
 
+The daemon builds one `ViewerApi` route table for its listeners. The host
+assigns each listener a `ViewerAccess` policy, separate credentials, and
+separate request and stream limits. Local access serves native commands and
+NDJSON events. Hosted access serves SSE with hosted command and share
+authorization. Standalone Viewer and registered SSH endpoints use the same
+builder with hosted access. See [Viewer API](viewer-api.md).
+
 `tokn-session-sdk` exposes the versioned Viewer API to Rust clients. It covers
 runtime profiles and lifecycle, prepared launches and
 durable session IDs, typed input receipts, events, and explicit replies to
@@ -980,9 +987,9 @@ while unrelated gateway failures remain unavailable. Visible
 clients refresh status every 15 seconds and on focus. It reuses `~/.tokn/sessions/hub` trust, offers Hub/name and
 remote-input settings, Start/Stop, status events, and an on-demand pairing
 reference/QR/URI/current-code display. Secrets stay in the local command response
-and are cleared from display when hidden. A token-protected ephemeral loopback
-API uses the daemon’s hosted router and shares its service and events. The Desktop
-connector keeps its scoped endpoint in memory. App exit stops hosting and leaves
+and are cleared from display when hidden. The Desktop connector uses an
+ephemeral loopback listener on the daemon's Viewer API with a separate hosted
+credential and keeps its endpoint in memory. App exit stops hosting and leaves
 the local daemon running.
 Shared `host_setup` prepares CLI/app profiles; connector ownership locks prevent
 updated processes from competing. The app also probes the saved Hub's secure

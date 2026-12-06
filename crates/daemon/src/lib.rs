@@ -11,7 +11,7 @@ pub use client::{
 };
 pub use events::{DaemonEvent, DaemonEvents};
 pub use tokn_session_relay::stdio::run_if_requested as run_relay_child_if_requested;
-pub use tokn_viewer_api::daemon::SDK_PROTOCOL_VERSION;
+pub use tokn_viewer_api::SDK_PROTOCOL_VERSION;
 
 use axum::{Router, extract::Path, http::StatusCode, routing::get};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -22,7 +22,7 @@ use std::net::Ipv4Addr;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokn_session_storage::{SessionPaths, runtime_control::RuntimeControlOwner};
-use tokn_viewer_api::ssh_host::PrivateViewerHost;
+use tokn_viewer_api::{HostedEndpoint, ViewerAccess, ViewerApi, ssh_host::PrivateViewerHost};
 use tokn_viewer_core::{ViewerService, relay_settings, runtime::ViewerRuntime};
 
 fn random_secret() -> Result<String, String> {
@@ -102,34 +102,30 @@ async fn serve_inner(desktop_binary: bool) -> Result<(), String> {
   }
   let shutdown = CancellationToken::new();
   let workers = ViewerRuntime::start(service.clone());
-  let private_api = tokn_viewer_api::daemon::router(
-    service.clone(),
-    workers.events.clone(),
-    token.clone(),
-    shutdown.clone(),
-    tokn_viewer_api::daemon::HostedEndpoint {
-      port: hosted_port,
-      token: hosted_token.clone(),
-    },
-  )
-  .merge(readiness_router(token.clone()));
-  let hosted_api = tokn_viewer_api::router(
-    service.clone(),
-    workers.events.clone(),
-    Some(hosted_token.clone()),
-    Vec::new(),
-    shutdown.clone(),
-  )
-  .merge(readiness_router(hosted_token));
+  let api = ViewerApi::new(service.clone(), workers.events.clone(), shutdown.clone());
+  let private_api = api
+    .router(ViewerAccess::Local {
+      token: token.clone(),
+      hosted: HostedEndpoint {
+        port: hosted_port,
+        token: hosted_token.clone(),
+      },
+    })
+    .merge(readiness_router(token));
+  let hosted_api = api
+    .router(ViewerAccess::Hosted {
+      token: Some(hosted_token.clone()),
+      origins: Vec::new(),
+      instance_id: None,
+    })
+    .merge(readiness_router(hosted_token));
   let signal = tokio::spawn(shutdown_on_signal(shutdown.clone()));
   let result = tokio::try_join!(
     tokn_viewer_api::serve_loopback(private_listener, private_api, shutdown.clone()),
     tokn_viewer_api::serve_loopback(hosted_listener, hosted_api, shutdown.clone()),
     async {
       if let Some(host) = &mut ssh {
-        host
-          .serve(service.clone(), workers.events.clone(), shutdown.clone())
-          .await?;
+        host.serve(&api).await?;
       }
       Ok(())
     },

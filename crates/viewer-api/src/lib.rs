@@ -10,6 +10,7 @@ use axum::{
   },
   routing::{any, get, post},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, broadcast};
@@ -21,7 +22,7 @@ use tower_http::{
   services::{ServeDir, ServeFile},
 };
 
-pub mod daemon;
+mod local;
 pub mod runtime_control;
 mod shared;
 pub mod ssh_host;
@@ -54,7 +55,7 @@ pub async fn serve_loopback(
 struct ApiState {
   service: ViewerService,
   events: broadcast::Sender<ViewerEvent>,
-  token: Option<Arc<String>>,
+  access: Arc<ViewerAccess>,
   requests: Arc<Semaphore>,
   subscribers: Arc<Semaphore>,
   shutdown: CancellationToken,
@@ -62,38 +63,121 @@ struct ApiState {
 
 pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
+/// Version of the SDK contract served by the Viewer API.
+pub const SDK_PROTOCOL_VERSION: u32 = 36;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct SdkInfo {
+  pub protocol_version: u32,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct HostedEndpoint {
+  pub port: u16,
+  pub token: String,
+}
+
+/// Access configured by the listener owner. Requests cannot select their own audience.
+pub enum ViewerAccess {
+  Local {
+    token: String,
+    hosted: HostedEndpoint,
+  },
+  Hosted {
+    token: Option<String>,
+    origins: Vec<HeaderValue>,
+    instance_id: Option<String>,
+  },
+}
+
+impl ViewerAccess {
+  fn audience(&self) -> Audience {
+    match self {
+      Self::Local { .. } => Audience::Local,
+      Self::Hosted { .. } => Audience::Hosted,
+    }
+  }
+}
+
 type ApiError = (StatusCode, Json<Value>);
 fn error(status: StatusCode, message: impl Into<String>) -> ApiError {
   (status, Json(json!({"error": message.into()})))
 }
 
-pub fn router(
+/// The Viewer API route table for one supervisor.
+pub struct ViewerApi {
+  routes: Router<ApiState>,
   service: ViewerService,
   events: broadcast::Sender<ViewerEvent>,
-  token: Option<String>,
-  origins: Vec<HeaderValue>,
   shutdown: CancellationToken,
-) -> Router {
-  router_with_instance(service, events, token, origins, shutdown, None)
 }
 
-fn router_with_instance(
-  service: ViewerService,
-  events: broadcast::Sender<ViewerEvent>,
-  token: Option<String>,
-  origins: Vec<HeaderValue>,
-  shutdown: CancellationToken,
-  instance_id: Option<String>,
-) -> Router {
-  let state = ApiState {
-    service,
-    events,
-    token: token.map(Arc::new),
-    requests: Arc::new(Semaphore::new(16)),
-    subscribers: Arc::new(Semaphore::new(32)),
-    shutdown,
+impl ViewerApi {
+  pub fn new(service: ViewerService, events: broadcast::Sender<ViewerEvent>, shutdown: CancellationToken) -> Self {
+    let routes = Router::new()
+      .route("/api/v1/health", get(health))
+      .route("/api/v1/sdk_info", post(sdk_info))
+      .route("/api/v1/events", get(general_events).post(scoped_events))
+      .route(
+        "/api/v1/shared",
+        post(shared::command).layer(DefaultBodyLimit::max(1024 * 1024 + 64 * 1024)),
+      )
+      .route("/api/v1/get_hosted_endpoint", post(local::hosted_endpoint))
+      .route("/api/v1/stop_daemon", post(local::stop))
+      .route("/api/v1/{command}", post(command))
+      .route("/api", any(api_not_found))
+      .route("/api/{*path}", any(api_not_found))
+      .layer(DefaultBodyLimit::max(1024 * 1024));
+    Self {
+      routes,
+      service,
+      events,
+      shutdown,
+    }
+  }
+
+  /// Mount the shared routes with this listener's credentials and request limits.
+  pub fn router(&self, access: ViewerAccess) -> Router {
+    let cors = match &access {
+      ViewerAccess::Local { .. } => None,
+      ViewerAccess::Hosted { origins, .. } => Some(
+        CorsLayer::new()
+          .allow_origin(origins.clone())
+          .allow_methods([Method::GET, Method::POST])
+          .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
+      ),
+    };
+    let state = ApiState {
+      service: self.service.clone(),
+      events: self.events.clone(),
+      access: Arc::new(access),
+      requests: Arc::new(Semaphore::new(16)),
+      subscribers: Arc::new(Semaphore::new(32)),
+      shutdown: self.shutdown.clone(),
+    };
+    let router = self
+      .routes
+      .clone()
+      .layer(middleware::from_fn_with_state(state.clone(), authenticate));
+    match cors {
+      Some(cors) => router.layer(cors),
+      None => router,
+    }
+    .with_state(state)
+  }
+}
+
+async fn sdk_info() -> Json<SdkInfo> {
+  Json(SdkInfo {
+    protocol_version: SDK_PROTOCOL_VERSION,
+  })
+}
+
+async fn health(State(state): State<ApiState>) -> Result<Json<Value>, ApiError> {
+  let ViewerAccess::Hosted { instance_id, .. } = state.access.as_ref() else {
+    return Err(unknown_route());
   };
-  let health = match instance_id {
+  Ok(Json(match instance_id {
     Some(instance_id) => json!({
       "version": VIEWER_PROTOCOL_VERSION,
       "instance_id": instance_id,
@@ -101,27 +185,7 @@ fn router_with_instance(
       "capabilities": ["runtime_management", "session_control"],
     }),
     None => json!({"version": VIEWER_PROTOCOL_VERSION}),
-  };
-  Router::new()
-    .route("/api/v1/health", get(move || async move { Json(health) }))
-    .route("/api/v1/sdk_info", post(daemon::sdk_info))
-    .route("/api/v1/events", get(general_events).post(scoped_events))
-    .route(
-      "/api/v1/shared",
-      post(shared::command).layer(DefaultBodyLimit::max(1024 * 1024 + 64 * 1024)),
-    )
-    .route("/api/v1/{command}", post(command))
-    .route("/api", any(api_not_found))
-    .route("/api/{*path}", any(api_not_found))
-    .layer(middleware::from_fn_with_state(state.clone(), authenticate))
-    .layer(DefaultBodyLimit::max(1024 * 1024))
-    .layer(
-      CorsLayer::new()
-        .allow_origin(origins)
-        .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
-    )
-    .with_state(state)
+  }))
 }
 
 /// Serve a Vite production build without allowing its SPA fallback to hide
@@ -138,11 +202,31 @@ pub fn with_web_ui(app: Router, web_root: PathBuf) -> Result<Router, String> {
 }
 
 async fn api_not_found() -> ApiError {
+  unknown_route()
+}
+
+fn unknown_route() -> ApiError {
   error(StatusCode::NOT_FOUND, "Unknown viewer API route")
 }
 
 async fn authenticate(State(state): State<ApiState>, request: Request, next: Next) -> Response {
-  if let Some(token) = &state.token {
+  let token = match state.access.as_ref() {
+    ViewerAccess::Local { token, .. } => {
+      if request.headers().contains_key(header::ORIGIN) {
+        return error(
+          StatusCode::FORBIDDEN,
+          "The local Viewer API accepts native client requests only",
+        )
+        .into_response();
+      }
+      if state.shutdown.is_cancelled() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "The daemon is shutting down").into_response();
+      }
+      Some(token.as_str())
+    }
+    ViewerAccess::Hosted { token, .. } => token.as_deref(),
+  };
+  if let Some(token) = token {
     let supplied = request
       .headers()
       .get(header::AUTHORIZATION)
@@ -163,33 +247,25 @@ fn same_token(left: &[u8], right: &[u8]) -> bool {
   difference == 0
 }
 
-async fn command(
-  State(state): State<ApiState>,
-  Path(command): Path<String>,
-  Json(payload): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-  serve_command(state, command, payload, Audience::Hosted).await
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Audience {
   Local,
   Hosted,
 }
 
-async fn serve_command(
-  state: ApiState,
-  command: String,
-  payload: Value,
-  audience: Audience,
+async fn command(
+  State(state): State<ApiState>,
+  Path(command): Path<String>,
+  Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+  let audience = state.access.audience();
   let permit = state
     .requests
     .clone()
     .try_acquire_owned()
     .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "Viewer is busy; retry shortly"))?;
   if audience == Audience::Local
-    && let Some(result) = daemon::local_command(&state, &command, &payload).await
+    && let Some(result) = local::command(&state, &command, &payload).await
   {
     return result.map(Json);
   }
@@ -406,14 +482,20 @@ struct StreamSubscription {
   subscription_prefix: String,
 }
 
-async fn general_events(State(state): State<ApiState>) -> Result<impl IntoResponse, ApiError> {
-  event_stream(state, None)
+async fn general_events(State(state): State<ApiState>) -> Result<Response, ApiError> {
+  match state.access.audience() {
+    Audience::Local => local::events(state),
+    Audience::Hosted => Ok(event_stream(state, None)?.into_response()),
+  }
 }
 
 async fn scoped_events(
   State(state): State<ApiState>,
   Json(request): Json<StreamSubscription>,
 ) -> Result<impl IntoResponse, ApiError> {
+  if state.access.audience() == Audience::Local {
+    return Err(error(StatusCode::METHOD_NOT_ALLOWED, "Use GET for local Viewer events"));
+  }
   event_stream(state, Some(request.into_prefix()?))
 }
 
@@ -495,12 +577,26 @@ mod tests {
   use axum::body::{Body, to_bytes};
   use tower::ServiceExt;
 
+  fn hosted_test_router(
+    service: ViewerService,
+    events: broadcast::Sender<ViewerEvent>,
+    token: Option<String>,
+    origins: Vec<HeaderValue>,
+    shutdown: CancellationToken,
+  ) -> Router {
+    ViewerApi::new(service, events, shutdown).router(ViewerAccess::Hosted {
+      token,
+      origins,
+      instance_id: None,
+    })
+  }
+
   #[tokio::test]
   async fn image_routes_keep_project_uploads_native_and_validate_read_catalog_scope() {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(service, events, None, vec![], CancellationToken::new());
+    let app = hosted_test_router(service, events, None, vec![], CancellationToken::new());
     let request = |command: &str, payload: Value| {
       Request::builder()
         .method(Method::POST)
@@ -544,7 +640,7 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(
+    let app = hosted_test_router(
       service,
       events,
       Some("administrator-token".into()),
@@ -641,7 +737,7 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(
+    let app = hosted_test_router(
       service,
       events,
       Some("machine-token".into()),
@@ -683,7 +779,7 @@ mod tests {
     let root = tempfile::tempdir().unwrap();
     let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(service, events, None, vec![], CancellationToken::new());
+    let app = hosted_test_router(service, events, None, vec![], CancellationToken::new());
     let response = app
       .oneshot(
         Request::builder()
@@ -708,7 +804,7 @@ mod tests {
     let data = tempfile::tempdir().unwrap();
     let service = ViewerService::native(data.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(service, events, None, vec![], CancellationToken::new());
+    let app = hosted_test_router(service, events, None, vec![], CancellationToken::new());
     let request = |command: &str, payload: Value| {
       Request::builder()
         .method("POST")
@@ -763,7 +859,7 @@ mod tests {
     let data = tempfile::tempdir().unwrap();
     let service = ViewerService::native(data.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(service, events.clone(), None, vec![], CancellationToken::new());
+    let app = hosted_test_router(service, events.clone(), None, vec![], CancellationToken::new());
     let scoped = |prefix: &str| {
       Request::post("/api/v1/events")
         .header(header::CONTENT_TYPE, "application/json")
@@ -838,7 +934,7 @@ mod tests {
     let service = ViewerService::native(data.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
     let app = with_web_ui(
-      router(
+      hosted_test_router(
         service,
         events,
         Some("test-secret".into()),
@@ -881,7 +977,7 @@ mod tests {
     let root = tempfile::tempdir().unwrap();
     let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(
+    let app = hosted_test_router(
       service,
       events,
       Some("test-secret".into()),
@@ -935,7 +1031,7 @@ mod tests {
     let root = tempfile::tempdir().unwrap();
     let service = ViewerService::native(root.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
-    let app = router(service, events, None, vec![], CancellationToken::new());
+    let app = hosted_test_router(service, events, None, vec![], CancellationToken::new());
     for (selected, candidates) in [
       (json!("../../private-file"), json!([])),
       (Value::Null, json!(["../../private-file"])),
@@ -1072,7 +1168,7 @@ mod tests {
     .unwrap();
     let direct = serde_json::to_value(service.list_sessions(ListSessionsRequest::default()).unwrap()).unwrap();
     let (events, _) = broadcast::channel(2);
-    let app = router(
+    let app = hosted_test_router(
       service.clone(),
       events.clone(),
       None,

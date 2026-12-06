@@ -91,7 +91,7 @@ impl DaemonClient {
   }
 
   pub async fn hosted_client(&self) -> Result<HostedClient, String> {
-    let endpoint: tokn_viewer_api::daemon::HostedEndpoint = self.call("get_hosted_endpoint", json!({})).await?;
+    let endpoint: tokn_viewer_api::HostedEndpoint = self.call("get_hosted_endpoint", json!({})).await?;
     if endpoint.port == 0 || endpoint.port == self.port || endpoint.token.len() != 43 || endpoint.token == self.token {
       return Err("Invalid hosted Viewer endpoint from the daemon".into());
     }
@@ -233,7 +233,7 @@ impl DaemonClient {
   }
 
   pub async fn protocol_version(&self) -> Result<u32, DaemonError> {
-    let info: tokn_viewer_api::daemon::SdkInfo = self.call_checked("sdk_info", json!({})).await?;
+    let info: tokn_viewer_api::SdkInfo = self.call_checked("sdk_info", json!({})).await?;
     Ok(info.protocol_version)
   }
 

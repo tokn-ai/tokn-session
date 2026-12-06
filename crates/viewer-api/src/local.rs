@@ -1,78 +1,25 @@
-//! Private native-client API of the per-user daemon. The Hub connector uses a
-//! separate listener with the hosted router and its own credential.
+//! Local-only Viewer operations and native event projection.
 use super::*;
 use axum::body::Body;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
-/// Version of the SDK contract served by the private and hosted listeners.
-pub const SDK_PROTOCOL_VERSION: u32 = 36;
-
-#[derive(Clone, Copy, serde::Deserialize, Serialize)]
-pub struct SdkInfo {
-  pub protocol_version: u32,
-}
-
-pub(super) async fn sdk_info() -> Json<SdkInfo> {
-  Json(SdkInfo {
-    protocol_version: SDK_PROTOCOL_VERSION,
-  })
-}
-
-#[derive(Clone, serde::Deserialize, Serialize)]
-pub struct HostedEndpoint {
-  pub port: u16,
-  pub token: String,
-}
-
-pub fn router(
-  service: ViewerService,
-  events: broadcast::Sender<ViewerEvent>,
-  token: String,
-  shutdown: CancellationToken,
-  hosted: HostedEndpoint,
-) -> Router {
-  let state = ApiState {
-    service,
-    events,
-    token: Some(Arc::new(token)),
-    requests: Arc::new(Semaphore::new(16)),
-    subscribers: Arc::new(Semaphore::new(32)),
-    shutdown,
-  };
-  Router::new()
-    .route("/api/v1/events", get(desktop_events))
-    .route("/api/v1/sdk_info", post(sdk_info))
-    .route("/api/v1/get_hosted_endpoint", post(move || async move { Json(hosted) }))
-    .route(
-      "/api/v1/stop_daemon",
-      post(|State(state): State<ApiState>| async move {
-        state.shutdown.cancel();
-        Json(Value::Null)
-      }),
-    )
-    .route(
-      "/api/v1/{command}",
-      post(|State(state), Path(command), Json(payload)| async move {
-        serve_command(state, command, payload, Audience::Local).await
-      }),
-    )
-    .layer(DefaultBodyLimit::max(1024 * 1024))
-    .layer(middleware::from_fn_with_state(state.clone(), local_auth))
-    .with_state(state)
-}
-
-async fn local_auth(state: State<ApiState>, request: Request, next: Next) -> Response {
-  if request.headers().contains_key(header::ORIGIN) {
-    return error(StatusCode::FORBIDDEN, "The daemon accepts native client requests only").into_response();
+pub(super) async fn hosted_endpoint(State(state): State<ApiState>) -> Result<Json<HostedEndpoint>, ApiError> {
+  match state.access.as_ref() {
+    ViewerAccess::Local { hosted, .. } => Ok(Json(hosted.clone())),
+    ViewerAccess::Hosted { .. } => Err(unknown_route()),
   }
-  if state.shutdown.is_cancelled() {
-    return error(StatusCode::SERVICE_UNAVAILABLE, "The daemon is shutting down").into_response();
-  }
-  authenticate(state, request, next).await
 }
 
-async fn desktop_events(State(state): State<ApiState>) -> Result<Response, ApiError> {
+pub(super) async fn stop(State(state): State<ApiState>) -> Result<Json<()>, ApiError> {
+  if state.access.audience() != Audience::Local {
+    return Err(unknown_route());
+  }
+  state.shutdown.cancel();
+  Ok(Json(()))
+}
+
+pub(super) fn events(state: ApiState) -> Result<Response, ApiError> {
   let permit = state
     .subscribers
     .try_acquire_owned()
@@ -122,7 +69,7 @@ fn encode(value: impl Serialize) -> Result<Value, ApiError> {
 
 /// These operations apply only to the local machine. Hosted clients continue
 /// to use the explicit HTTP command surface and its session/share projections.
-pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Value) -> Option<Result<Value, ApiError>> {
+pub(super) async fn command(state: &ApiState, command: &str, payload: &Value) -> Option<Result<Value, ApiError>> {
   macro_rules! request {
     ($field:literal) => {
       match argument(payload, $field) {
