@@ -447,6 +447,10 @@ event bridge. Browser, Apell, and remote desktop use the selected host's
 Viewer API through their respective transports. After a lost Send response,
 the composer checks the exact retained receipt and keeps its draft until
 admission is confirmed.
+The local SDK session observer subscribes before a caller reads its baseline.
+It reports stale state during disconnects, retains the pinned native key, and
+asks the caller to reread through the newly verified daemon connection after
+reconnect. It never starts a daemon or restores a runtime.
 When OpenCode refuses initial tool denials or ZCode cannot verify its initial
 session configuration before native creation, the daemon releases the lease
 acquired by that attempt. Earlier owners and requests with an uncertain
