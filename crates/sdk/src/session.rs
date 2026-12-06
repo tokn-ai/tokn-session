@@ -884,6 +884,10 @@ pub enum Event {
   AppToolCallsChanged {
     session_key: Option<String>,
   },
+  /// Refresh the history for this session, or for every session after a reset.
+  HistoryChanged {
+    session_key: Option<String>,
+  },
   RuntimesChanged,
 }
 
@@ -893,7 +897,9 @@ impl Event {
     match self {
       Self::ManagedSessionChanged(snapshot) => snapshot.session_key.as_deref(),
       Self::SessionNotification(notification) => Some(&notification.session_key),
-      Self::InteractionsChanged { session_key } | Self::AppToolCallsChanged { session_key } => session_key.as_deref(),
+      Self::InteractionsChanged { session_key }
+      | Self::AppToolCallsChanged { session_key }
+      | Self::HistoryChanged { session_key } => session_key.as_deref(),
       Self::Ready | Self::RuntimesChanged => None,
     }
   }
@@ -921,6 +927,7 @@ impl Events {
       if let Some(decoded) = decode_event(event)? {
         return Ok(Some(decoded));
       }
+      tokio::task::consume_budget().await;
     }
     Ok(None)
   }
@@ -964,6 +971,21 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
         ));
       }
       Event::AppToolCallsChanged {
+        session_key: change.session_key,
+      }
+    }
+    "relay-changed" => {
+      #[derive(Deserialize)]
+      struct RelayChange {
+        session_key: Option<String>,
+        reset: bool,
+      }
+      let change: RelayChange = serde_json::from_value(event.payload)
+        .map_err(|_| Error::InvalidResponse("Invalid history change event.".into()))?;
+      if !change.reset && change.session_key.is_none() {
+        return Ok(None);
+      }
+      Event::HistoryChanged {
         session_key: change.session_key,
       }
     }
@@ -1552,7 +1574,7 @@ mod tests {
       decode_event(raw("session-notification", json!({"is_running": false}))),
       Err(Error::InvalidResponse(_))
     ));
-    assert!(decode_event(raw("relay-changed", json!({}))).unwrap().is_none());
+    assert!(decode_event(raw("unrelated", json!({}))).unwrap().is_none());
     let attention = decode_event(raw("session-interactions-changed", json!({"session_key":"opaque"})))
       .unwrap()
       .unwrap();
@@ -1561,6 +1583,26 @@ mod tests {
       decode_event(raw("session-interactions-changed", json!({"session_key":null}))).unwrap(),
       Some(Event::InteractionsChanged { session_key: None })
     ));
+  }
+
+  #[test]
+  fn decodes_targeted_history_changes_and_global_resets() {
+    let decode = |payload| {
+      decode_event(DaemonEvent {
+        event: "relay-changed".into(),
+        payload,
+      })
+    };
+    let hint = decode(json!({"session_key": "opaque", "reset": false}))
+      .unwrap()
+      .unwrap();
+    assert!(matches!(hint, Event::HistoryChanged { .. }));
+    assert_eq!(hint.session_key(), Some("opaque"));
+    assert!(matches!(
+      decode(json!({"session_key": null, "reset": true})).unwrap(),
+      Some(Event::HistoryChanged { session_key: None })
+    ));
+    assert!(decode(json!({"session_key": null, "reset": false})).unwrap().is_none());
   }
 
   #[test]

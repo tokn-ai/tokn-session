@@ -850,6 +850,10 @@ SDK protocol 37 identifies the native Coordinator contract for launches with
 Coordinator tools and exact receipt lookup for interaction replies and
 cancellation. Run Coordinator, Desktop, and the local daemon from the same
 build.
+The local SDK session observer subscribes before a caller reads its baseline.
+It reports stale state during disconnects, retains the pinned native key, and
+asks the caller to reread through the newly verified daemon connection after
+reconnect. It never starts a daemon or restores a runtime.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

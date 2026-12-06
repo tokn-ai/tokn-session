@@ -136,6 +136,18 @@ fingerprint identifies the exact input, including attachment order, model
 intent, and delivery mode. A known or guessed message can be checked against
 the fingerprint, so the handle still needs private storage.
 
+Use `SessionObserver::for_creation(request_id)` to follow one local managed
+session, or `SessionObserver::for_session(session_key)` for a known native key.
+Each `Ready` follows a new subscription. Read the creation receipt, history,
+and pending interactions you need through the supplied `Client`. Once you
+verify a key from the retained creation receipt, call `pin_session` to follow
+changes to that exact session. `Changed` hints which data to reread, and
+`Refresh` periodically asks for a baseline in case a hint was missed.
+`Stale` tells the reader it may be showing outdated data while the observer
+looks for the daemon again. Wait for the next `Ready` before enabling controls
+that depend on live state. The observer neither starts the daemon nor replays
+input.
+
 The regular Viewer uses the same operations for Send and for checking delivery
 after an interrupted request. The daemon saves a private reservation before
 sending a follow-up and can recover admission status from the same journal
