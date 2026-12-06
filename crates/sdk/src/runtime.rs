@@ -1,6 +1,6 @@
 use crate::{Client, Error, Uuid};
 use serde_json::json;
-use tokn_viewer_core::rpc_runtime::{RpcCloseRuntimeRequest, RpcCloseRuntimeResponse, RpcStartRuntimeRequest};
+use tokn_viewer_core::rpc_runtime::{RpcCloseRuntimeRequest, RpcStartRuntimeRequest};
 
 pub use tokn_viewer_core::{
   rpc_profiles::{
@@ -46,34 +46,25 @@ impl Client {
     expected_revision: u64,
   ) -> Result<AgentRuntime, Error> {
     self
-      .request(
-        "start_rpc_runtime",
-        RpcStartRuntimeRequest {
-          request_id: request_id.to_string(),
-          profile_id: profile_id.into(),
-          expected_revision,
-        },
-      )
+      .viewer()
+      .start_rpc_runtime(RpcStartRuntimeRequest {
+        request_id: request_id.to_string(),
+        profile_id: profile_id.into(),
+        expected_revision,
+      })
       .await
   }
 
   /// Close the exact observed instance. Attached runtimes retain their external process.
   pub async fn close_runtime(&self, request_id: Uuid, runtime: &AgentRuntime) -> Result<bool, Error> {
-    let response: RpcCloseRuntimeResponse = self
-      .request(
-        "close_rpc_runtime",
-        RpcCloseRuntimeRequest {
-          request_id: request_id.to_string(),
-          runtime_id: runtime.runtime_id.clone(),
-          expected_instance_id: runtime.instance_id.clone(),
-        },
-      )
+    let response = self
+      .viewer()
+      .close_rpc_runtime(RpcCloseRuntimeRequest {
+        request_id: request_id.to_string(),
+        runtime_id: runtime.runtime_id.clone(),
+        expected_instance_id: runtime.instance_id.clone(),
+      })
       .await?;
-    if response.runtime_id != runtime.runtime_id || response.instance_id != runtime.instance_id {
-      return Err(Error::InvalidResponse(
-        "The daemon returned a close receipt for a different runtime".into(),
-      ));
-    }
     Ok(response.closed)
   }
 }

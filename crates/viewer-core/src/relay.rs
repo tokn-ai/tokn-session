@@ -29,7 +29,7 @@ use tokn_session_core::{LoadedSession, Provider, SessionHeader};
 
 use crate::model::{SessionLocator, ViewerProvider, encode_session_key};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
 pub struct RelayStatus {
   pub settings: RelaySettings,
   pub active_endpoint: Option<String>,

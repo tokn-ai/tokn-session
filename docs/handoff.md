@@ -440,10 +440,13 @@ matches the same set of names after restart. Saved permissions, ordinary
 child tools, and later prompts keep their existing native settings.
 Viewer API protocol 36 shares Send and exact input receipt preparation and
 lookup across local and authorized hosted connections. The SDK can bind to
-an authenticated remote command sender. Local Viewer uses the SDK through
-its existing daemon connection, and remote Viewer uses the same operations
-through the selected host. After a lost Send response, the composer checks
-the exact retained receipt and keeps its draft until admission is confirmed.
+an authenticated remote command sender. The desktop Viewer uses the SDK for
+local history, subscriptions, live interactions, session drafts, and runtime
+management. Its typed commands share the connection used by the desktop
+event bridge. Browser, Apell, and remote desktop use the selected host's
+Viewer API through their respective transports. After a lost Send response,
+the composer checks the exact retained receipt and keeps its draft until
+admission is confirmed.
 Explicit SDK attachment can refresh the exact session baseline on its
 still-connected runtime after an event gap. Recovery reads native state and
 pending interactions for the selected session, so its Codex app-tool calls

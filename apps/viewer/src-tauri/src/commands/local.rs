@@ -1,92 +1,86 @@
-//! The daemon validates and executes each command. Keep the native IPC names as
-//! an explicit allowlist so a webview can never select a private daemon method.
+//! The local webview uses typed SDK operations through an explicit IPC surface.
 use crate::local_viewer::LocalViewer;
-use serde_json::{Value, json};
-use tauri::{
-  AppHandle, State,
-  ipc::{InvokeBody, Request},
-};
-use tokn_session_sdk::{InputReceipt, InputReceiptLookup, Message, Uuid};
-use tokn_viewer_core::{model::SubmitSessionInputRequest, workspace::SessionCreationError};
+use tauri::{AppHandle, State};
+use tokn_session_sdk::{DaemonError, Error, InputReceipt, InputReceiptLookup, Message, Uuid, viewer::*};
+use tokn_viewer_core::model::SubmitSessionInputRequest;
 
 #[tauri::command]
 pub async fn initialize_local_viewer(app: AppHandle, state: State<'_, LocalViewer>) -> Result<(), String> {
-  state.service(&app).await.map(|_| ())
+  state.api_client(&app).await.map(|_| ())
 }
 
-fn payload(request: &Request<'_>) -> Result<Value, String> {
-  match request.body() {
-    InvokeBody::Json(value) => Ok(value.clone()),
-    InvokeBody::Raw(_) => Err("Expected a JSON Viewer request".into()),
-  }
-}
-
-macro_rules! daemon_commands {
-  ($($name:ident),+ $(,)?) => {
+macro_rules! viewer_commands {
+  ($($name:ident($($arg:ident: $input:ty $(=> $value:expr)?)?) -> $output:ty;)+) => {
     $(
       #[tauri::command]
-      pub async fn $name(app: AppHandle, state: State<'_, LocalViewer>, request: Request<'_>) -> Result<Value, String> {
-        let payload = payload(&request)?;
-        state.service(&app).await?.invoke(stringify!($name), payload).await
+      pub async fn $name(app: AppHandle, state: State<'_, LocalViewer>, $($arg: $input)?) -> Result<$output, String> {
+        state.api_client(&app).await?.viewer()
+          .$name($(viewer_commands!(@arg $arg $(=> $value)?))?).await
+          .map_err(|error| error.to_string())
       }
     )+
-  }
+  };
+  (@arg $arg:ident => $value:expr) => { $value };
+  (@arg $arg:ident) => { $arg };
 }
 
-daemon_commands!(
-  list_sessions,
-  list_session_children,
-  open_session_list,
-  renew_session_lists,
-  release_session_list,
-  open_session,
-  release_session,
-  renew_session_subscriptions,
-  subscribe_background_updates,
-  renew_background_subscriptions,
-  load_event_page,
-  load_event_detail,
-  load_trajectory_event_page,
-  acknowledge_session_attention,
-  update_session_view,
-  load_session_details,
-  inspect_session_event,
-  get_session_index_progress,
-  retry_session_index,
-  get_relay_status,
-  configure_relay,
-  get_machine_settings,
-  get_tool_inventory,
-  get_session_input_status,
-  get_session_question_status,
-  submit_session_question_answers,
-  list_session_interactions,
-  respond_session_interaction,
-  get_session_control,
-  set_session_control,
-  cancel_session_turn,
-  get_session_model_status,
-  list_session_models,
-  load_session_image,
-  upload_image_chunk,
-  release_image_upload,
-  get_session_creation_options,
-  list_session_creation_models,
-  list_registered_projects,
-  register_project,
-  get_managed_session,
-  stop_managed_session,
-  resume_managed_session,
-  respond_managed_session_dialog,
-  get_rpc_runtime_profiles,
-  validate_rpc_runtime_profile,
-  save_rpc_runtime_profile,
-  delete_rpc_runtime_profile,
-  list_rpc_runtimes,
-  start_rpc_runtime,
-  close_rpc_runtime,
-  restart_rpc_session_worker,
-);
+viewer_commands! {
+  list_sessions(request: ListSessionsRequest) -> ListSessionsResponse;
+  list_session_children(request: ListSessionChildrenRequest) -> ListSessionChildrenResponse;
+  open_session_list(request: OpenSessionListRequest) -> SessionListUpdate;
+  renew_session_lists(ids: Vec<String> => &ids) -> SessionSubscriptionRenewal;
+  release_session_list(request: SessionListSubscriptionRequest) -> bool;
+  open_session(request: OpenSessionRequest) -> SessionUpdate;
+  release_session(request: SessionReleaseRequest) -> SessionReleaseResponse;
+  renew_session_subscriptions(ids: Vec<String> => &ids) -> SessionSubscriptionRenewal;
+  subscribe_background_updates(request: BackgroundUpdatesRequest) -> BackgroundUpdatesSubscription;
+  renew_background_subscriptions(ids: Vec<String> => &ids) -> BackgroundSubscriptionRenewal;
+  load_event_page(request: EventPageRequest) -> EventPage;
+  load_event_detail(request: LoadEventDetailRequest) -> EventDetail;
+  load_trajectory_event_page(request: LoadTrajectoryEventPageRequest) -> TrajectoryEventPage;
+  acknowledge_session_attention(request: AcknowledgeSessionAttentionRequest) -> AcknowledgeSessionAttentionResponse;
+  update_session_view(request: SessionViewRequest) -> ();
+  load_session_details(request: SessionDetailsRequest) -> EventDetail;
+  inspect_session_event(request: LoadEventDetailRequest) -> EventDetail;
+  get_session_index_progress() -> SessionIndexProgress;
+  retry_session_index() -> SessionIndexProgress;
+  get_relay_status() -> RelayStatus;
+  configure_relay(settings: RelaySettings) -> RelayStatus;
+  get_machine_settings() -> MachineSettingsSnapshot;
+  get_tool_inventory() -> ToolInventory;
+
+  get_session_input_status(request: SessionInputStatusRequest) -> SessionInputStatus;
+  get_session_question_status(request: SessionQuestionStatusRequest) -> SessionQuestionStatus;
+  submit_session_question_answers(request: SubmitSessionQuestionAnswersRequest) -> InputReceipt;
+  list_session_interactions(request: SessionInteractionsRequest) -> SessionInteractions;
+  respond_session_interaction(request: RespondSessionInteractionRequest) -> InputReceipt;
+  get_session_control(request: SessionControlRequest) -> SessionControlStatus;
+  set_session_control(request: SetSessionControlRequest) -> SessionControlStatus;
+  cancel_session_turn(request: CancelSessionTurnRequest) -> InputReceipt;
+  get_session_model_status(request: SessionModelStatusRequest) -> SessionModelStatus;
+  list_session_models(request: ListSessionModelsRequest) -> ListSessionModelsResponse;
+  load_session_image(request: LoadSessionImageRequest) -> SessionImage;
+  upload_image_chunk(request: UploadImageChunkRequest) -> UploadImageChunkResponse;
+  release_image_upload(request: ReleaseImageUploadRequest) -> ();
+
+  get_session_creation_options(request: SessionCreationOptionsRequest) -> SessionCreationOptions;
+  list_session_creation_models(request: ListSessionCreationModelsRequest) -> SessionCreationModels;
+  list_registered_projects() -> ProjectWorkspaceSnapshot;
+  register_project(request: RegisterProjectRequest) -> RegisteredProject;
+  get_managed_session(request: ManagedSessionRequest) -> Option<ManagedSessionSnapshot>;
+  stop_managed_session(request: ManagedSessionRequest) -> ManagedSessionSnapshot;
+  resume_managed_session(request: ManagedSessionRequest) -> ManagedSessionSnapshot;
+  respond_managed_session_dialog(request: ManagedSessionDialogResponse) -> ManagedSessionSnapshot;
+
+  get_rpc_runtime_profiles() -> RpcRuntimeProfilesSnapshot;
+  validate_rpc_runtime_profile(request: RpcRuntimeProfileInput) -> RpcProfileValidation;
+  save_rpc_runtime_profile(request: RpcSaveProfileRequest) -> RpcRuntimeProfilesSnapshot;
+  delete_rpc_runtime_profile(request: RpcRemoveProfileRequest) -> RpcRuntimeProfilesSnapshot;
+  list_rpc_runtimes() -> RpcRuntimeInventory;
+  start_rpc_runtime(request: RpcStartRuntimeRequest) -> RpcRuntimeInfo;
+  close_rpc_runtime(request: RpcCloseRuntimeRequest) -> RpcCloseRuntimeResponse;
+  restart_rpc_session_worker(request: RuntimeRestartRequest) -> RuntimeRestartResponse;
+}
 
 fn session_message(request: SubmitSessionInputRequest) -> Result<(String, Message), String> {
   let request_id = Uuid::parse_str(&request.request_id).map_err(|_| "Invalid session input request ID")?;
@@ -111,7 +105,7 @@ pub async fn prepare_session_input_receipt(
 ) -> Result<InputReceiptLookup, String> {
   let (session_key, message) = session_message(request)?;
   state
-    .session_client(&app)
+    .api_client(&app)
     .await?
     .session_by_key(session_key)
     .prepare_input_receipt(&message)
@@ -127,7 +121,7 @@ pub async fn submit_session_input(
 ) -> Result<InputReceipt, String> {
   let (session_key, message) = session_message(request)?;
   state
-    .session_client(&app)
+    .api_client(&app)
     .await?
     .session_by_key(session_key)
     .send(&message)
@@ -142,7 +136,7 @@ pub async fn lookup_session_input_receipt(
   request: InputReceiptLookup,
 ) -> Result<InputReceipt, String> {
   state
-    .session_client(&app)
+    .api_client(&app)
     .await?
     .session_by_key(request.session_key())
     .lookup_input_receipt(&request)
@@ -154,21 +148,49 @@ pub async fn lookup_session_input_receipt(
 pub async fn create_project_session(
   app: AppHandle,
   state: State<'_, LocalViewer>,
-  request: Value,
-) -> Result<Value, SessionCreationError> {
-  let client = state.service(&app).await.map_err(|message| SessionCreationError {
+  request: CreateProjectSessionRequest,
+) -> Result<ManagedSessionSnapshot, SessionCreationError> {
+  let client = state.api_client(&app).await.map_err(|message| SessionCreationError {
     message,
     may_have_started: false,
   })?;
   client
-    .call("create_project_session", json!({ "request": request }))
+    .viewer()
+    .create_project_session(request)
     .await
-    .map_err(uncertain_creation)?
+    .map_err(creation_dispatch_error)?
 }
 
-fn uncertain_creation(message: String) -> SessionCreationError {
+fn creation_dispatch_error(error: Error) -> SessionCreationError {
   SessionCreationError {
-    message,
-    may_have_started: true,
+    message: error.to_string(),
+    may_have_started: !matches!(
+      error,
+      Error::InvalidRequest(_) | Error::Daemon(DaemonError::InvalidRequest(_) | DaemonError::Unavailable(_))
+    ),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn creation_preserves_uncertainty_after_dispatch() {
+    let not_sent = creation_dispatch_error(DaemonError::Unavailable("Unavailable".into()).into());
+    assert!(!not_sent.may_have_started);
+
+    let lost = creation_dispatch_error(DaemonError::DeliveryUnknown("Response lost".into()).into());
+    assert!(lost.may_have_started);
+    assert_eq!(lost.message, "Response lost");
+
+    let rejected = creation_dispatch_error(
+      DaemonError::Rejected {
+        status: 500,
+        message: "Could not encode the creation response".into(),
+      }
+      .into(),
+    );
+    assert!(rejected.may_have_started);
   }
 }

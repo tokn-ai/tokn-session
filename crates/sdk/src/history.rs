@@ -79,15 +79,13 @@ impl Client {
     limit: usize,
   ) -> Result<SessionPage, Error> {
     self
-      .request(
-        "list_sessions",
-        ListSessionsRequest {
-          query: query.clone(),
-          cursor: cursor.map(str::to_owned),
-          limit: Some(limit),
-          ..Default::default()
-        },
-      )
+      .viewer()
+      .list_sessions(ListSessionsRequest {
+        query: query.clone(),
+        cursor: cursor.map(str::to_owned),
+        limit: Some(limit),
+        ..Default::default()
+      })
       .await
   }
 }
@@ -98,15 +96,13 @@ impl Session {
   pub async fn children(&self, cursor: Option<&str>, limit: usize) -> Result<SessionChildrenPage, Error> {
     self
       .client
-      .request(
-        "list_session_children",
-        ListSessionChildrenRequest {
-          parent_session_key: self.session_key().await?,
-          cursor: cursor.map(str::to_owned),
-          offset: None,
-          limit: Some(limit),
-        },
-      )
+      .viewer()
+      .list_session_children(ListSessionChildrenRequest {
+        parent_session_key: self.session_key().await?,
+        cursor: cursor.map(str::to_owned),
+        offset: None,
+        limit: Some(limit),
+      })
       .await
   }
 

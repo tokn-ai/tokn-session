@@ -1,13 +1,13 @@
 //! Public machine configuration metadata. Viewer preferences and credentials
 //! belong to their respective owners and are never part of this projection.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokn_session_core::Provider;
 use tokn_session_relay::{ProviderRoot, providers::provider_roots};
 
 use crate::{ViewerService, model::ViewerProvider, relay::RelayStatus};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineSettingsSnapshot {
   pub version: u32,
   pub reader: MachineReaderSettings,
@@ -17,14 +17,14 @@ pub struct MachineSettingsSnapshot {
   pub hosting: MachineHostingCapability,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineReaderSettings {
   pub status: RelayStatus,
   pub editable: bool,
   pub edit_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineSourceSettings {
   pub provider: ViewerProvider,
   /// Host-environment discovery locations. An explicitly external reader may
@@ -33,21 +33,21 @@ pub struct MachineSourceSettings {
   pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineSourceLocation {
   pub path: PathBuf,
   pub kind: SourceLocationKind,
   pub exists: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceLocationKind {
   Directory,
   Database,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MachineHostingCapability {
   pub available: bool,
   pub editable: bool,

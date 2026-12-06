@@ -15,6 +15,7 @@ mod receipt;
 mod runtime;
 mod session;
 mod subagents;
+pub mod viewer;
 pub mod zcode;
 
 use std::{fmt, future::Future, path::Path, pin::Pin, sync::Arc};
@@ -214,25 +215,21 @@ impl Client {
       .filter(|folder| !folder.is_empty())
       .ok_or_else(|| Error::InvalidRequest("A nonempty UTF-8 project path is required.".into()))?;
     self
-      .request(
-        "register_project",
-        RegisterProjectRequest {
-          folder_path: folder.into(),
-          name: None,
-        },
-      )
+      .viewer()
+      .register_project(RegisterProjectRequest {
+        folder_path: folder.into(),
+        name: None,
+      })
       .await
   }
 
   /// Read creation availability and current runtime plans for an existing project.
   pub async fn launch_options(&self, project: &Project) -> Result<LaunchOptions, Error> {
     let options: LaunchOptions = self
-      .request(
-        "get_session_creation_options",
-        SessionCreationOptionsRequest {
-          project_id: project.project_id.clone(),
-        },
-      )
+      .viewer()
+      .get_session_creation_options(SessionCreationOptionsRequest {
+        project_id: project.project_id.clone(),
+      })
       .await?;
     if options.project_id != project.project_id {
       return Err(Error::InvalidResponse(

@@ -31,7 +31,7 @@ pub enum UpdateLevel {
   All,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OpenSessionRequest {
   pub subscription_id: String,
   pub session_key: String,
@@ -47,7 +47,7 @@ pub struct OpenSessionRequest {
 
 /// Identifies exactly the projection the client still holds. A revision alone
 /// can coincide across sessions, delivery levels and host restarts.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionResume {
   pub subscription_id: String,
   pub generation: String,
@@ -61,6 +61,12 @@ pub struct SessionReleaseRequest {
   pub session_key: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SessionReleaseResponse {
+  pub subscription_id: String,
+  pub unsubscribed: bool,
+}
+
 type SessionScope = Option<Arc<HashSet<String>>>;
 
 struct Opening {
@@ -71,13 +77,13 @@ struct Opening {
 
 /// Identity-only acknowledgement. Missing leases require registration and a
 /// fresh baseline before the client can rely on live source updates again.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionSubscriptionRenewal {
   pub renewed_ids: Vec<String>,
   pub missing_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct OrderEdit {
   pub start: usize,
   pub delete_count: usize,
@@ -106,7 +112,7 @@ impl OrderEdit {
   }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct OrderEdits {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub item_order: Option<OrderEdit>,
@@ -128,7 +134,7 @@ enum OrderChange<'a> {
   Delta(&'a OrderEdits),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SessionUpdate {
   pub subscription_id: String,
   pub session_key: String,
@@ -720,7 +726,7 @@ impl ViewerService {
     })
   }
 
-  pub fn release_session(&self, request: SessionReleaseRequest) -> Result<Value, String> {
+  pub fn release_session(&self, request: SessionReleaseRequest) -> Result<SessionReleaseResponse, String> {
     if !self.valid_subscription_id(&request.subscription_id) {
       return Err("Invalid session subscription identity".into());
     }
@@ -741,7 +747,10 @@ impl ViewerService {
     {
       store.release(id);
     }
-    Ok(json!({"subscription_id": id, "unsubscribed": true}))
+    Ok(SessionReleaseResponse {
+      subscription_id: request.subscription_id,
+      unsubscribed: true,
+    })
   }
 
   pub fn renew_session_subscriptions(&self, ids: &[String]) -> Result<SessionSubscriptionRenewal, String> {
