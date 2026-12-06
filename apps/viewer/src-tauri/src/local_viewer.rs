@@ -10,7 +10,7 @@ use tokn_session_sdk::Client;
 #[derive(Default)]
 pub struct LocalViewer {
   connection: OnceCell<Connection>,
-  session_client: Mutex<Option<(DaemonClient, Client)>>,
+  api_client: Mutex<Option<(DaemonClient, Client)>>,
   closed: CancellationToken,
 }
 
@@ -27,7 +27,7 @@ impl Drop for Connection {
 
 impl LocalViewer {
   /// The inventory can also see a daemon started from the CLI before this Viewer connected.
-  pub async fn existing(&self) -> Result<Option<DaemonClient>, String> {
+  async fn existing(&self) -> Result<Option<DaemonClient>, String> {
     if let Some(client) = self.connection.get().and_then(|state| state.client.borrow().clone()) {
       return Ok(Some(client));
     }
@@ -48,9 +48,21 @@ impl LocalViewer {
 
   /// Use the same daemon as the Viewer's event subscription, and check the
   /// SDK contract once for each instance.
-  pub async fn session_client(&self, app: &AppHandle) -> Result<Client, String> {
-    let mut cached = self.session_client.lock().await;
+  pub async fn api_client(&self, app: &AppHandle) -> Result<Client, String> {
     let daemon = self.service(app).await?;
+    self.client_for(daemon).await
+  }
+
+  /// Inspect an already running daemon without starting it.
+  pub async fn existing_api_client(&self) -> Result<Option<Client>, String> {
+    match self.existing().await? {
+      Some(daemon) => self.client_for(daemon).await.map(Some),
+      None => Ok(None),
+    }
+  }
+
+  async fn client_for(&self, daemon: DaemonClient) -> Result<Client, String> {
+    let mut cached = self.api_client.lock().await;
     if let Some((_, client)) = cached.as_ref().filter(|(previous, _)| previous.same_instance(&daemon)) {
       return Ok(client.clone());
     }

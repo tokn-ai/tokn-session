@@ -7077,6 +7077,7 @@ dependencies = [
  "tokn-opencode-protocol",
  "tokn-session-core",
  "tokn-session-daemon",
+ "tokn-session-tools",
  "tokn-viewer-core",
  "uuid",
 ]

@@ -21,6 +21,12 @@ same commands on both connections. The host applies its Viewer permissions
 to remote requests. Local shutdown and the local event stream use a native
 connection.
 
+Interactive clients can call `client.viewer()` for full Viewer API requests
+and responses, including retained history windows, list and session leases,
+managed draft snapshots, and runtime controls. Import those request and
+response types from `tokn_session_sdk::viewer`. Machine-local operations
+require a local connection.
+
 Use `runtime_profiles` to read the configuration revision and
 `save_runtime_profile` to record a managed executable or an attached endpoint.
 `runtime_inventory` shows the live instances and their capabilities.

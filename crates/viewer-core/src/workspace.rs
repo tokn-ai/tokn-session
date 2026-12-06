@@ -218,7 +218,7 @@ impl SessionCreationError {
   }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ManagedSessionSnapshot {
   pub revision: u64,
   pub request_id: String,

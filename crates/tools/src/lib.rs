@@ -12,7 +12,7 @@ use tokn_session_storage::SessionPaths;
 pub use discovery::{discover, launch_path};
 pub use store::{InstalledTool, ToolLease, ToolStore};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolGroup {
   Tokn,
@@ -87,7 +87,7 @@ pub enum ToolSource {
   External,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ToolCopy {
   pub source: ToolSource,
   pub path: PathBuf,
@@ -97,27 +97,27 @@ pub struct ToolCopy {
   pub selected: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolEntry {
   pub id: String,
   pub name: String,
   pub group: ToolGroup,
   pub installable: bool,
   /// Installing a Tokn copy would replace the current default for automatic launches.
-  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub install_changes_default: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub issue: Option<String>,
   pub copies: Vec<ToolCopy>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalEndpoint {
   pub name: String,
   pub url: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolInventory {
   pub tools: Vec<ToolEntry>,
   pub endpoints: Vec<ExternalEndpoint>,

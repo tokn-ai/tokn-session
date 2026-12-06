@@ -196,6 +196,11 @@ impl ViewerRepository for NativeRepository {
     };
     let metadata = std::fs::metadata(&source_path)
       .map_err(|error| format!("failed to inspect {}: {error}", locator.source_path.display()))?;
+    // Agents can create a rollout before writing its first metadata record.
+    // A later file revision will stage body indexing once data is available.
+    if metadata.len() == 0 {
+      return Ok(SessionBodyIndexing::CatalogOnly);
+    }
     let modified = metadata
       .modified()
       .map_err(|error| format!("failed to inspect {}: {error}", locator.source_path.display()))?;
@@ -259,6 +264,46 @@ mod tests {
       NativeRepository::default().session_body_indexing(&locator).unwrap(),
       SessionBodyIndexing::Ready
     );
+  }
+
+  #[test]
+  fn empty_jsonl_bodies_wait_for_initial_data_before_indexing() {
+    for provider in [ViewerProvider::Codex, ViewerProvider::Pi] {
+      let directory = tempfile::tempdir().unwrap();
+      let path = directory.path().join("unwritten.jsonl");
+      std::fs::write(&path, "").unwrap();
+      let locator = SessionLocator {
+        version: 1,
+        provider,
+        session_id: "unwritten".into(),
+        source_path: path.clone(),
+      };
+      let repository = NativeRepository::default();
+      assert_eq!(
+        repository.session_body_indexing(&locator).unwrap(),
+        SessionBodyIndexing::CatalogOnly
+      );
+      let header = match provider {
+        ViewerProvider::Codex => serde_json::json!({"type":"session_meta","payload":{"id":"unwritten"}}),
+        ViewerProvider::Pi => serde_json::json!({"type":"session","id":"unwritten"}),
+        _ => unreachable!(),
+      };
+      std::fs::write(&path, format!("{header}\n")).unwrap();
+      assert_eq!(
+        repository.session_body_indexing(&locator).unwrap(),
+        SessionBodyIndexing::Ready
+      );
+      let loaded = match provider {
+        ViewerProvider::Codex => tokn_session_codex::CodexSessionSource::new(Some(directory.path().into()))
+          .load_session_path(&path)
+          .unwrap(),
+        ViewerProvider::Pi => tokn_session_pi::PiSessionSource::new(Some(directory.path().into()))
+          .load_session_path(&path)
+          .unwrap(),
+        _ => unreachable!(),
+      };
+      assert_eq!(loaded.reference.id, "unwritten");
+    }
   }
 
   #[test]

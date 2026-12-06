@@ -61,7 +61,7 @@ pub struct RuntimeInventory {
 
 pub use tokn_interaction_core::managed_sessions::RuntimeRestartRequest;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeRestartResponse {
   pub request_id: String,
   pub runtime_id: String,

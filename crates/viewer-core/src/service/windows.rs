@@ -100,6 +100,9 @@ impl ViewerService {
         if before == current.event_offset && current.has_earlier {
           loaded = self.relay.load_earlier(&locator, before)?;
           info = self.relay.window_info(&locator, &loaded);
+          // A source replacement during backfill invalidates the old absolute
+          // cursor. Never reinterpret it as a recent-only history window.
+          decode_history_cursor(cursor, info.as_ref().map(|info| info.generation.as_str()))?;
         }
       }
     } else if request.cursor.is_some() {

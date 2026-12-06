@@ -48,6 +48,14 @@ fn latest_turn_does_not_materialize_old_payloads_and_expands_explicitly() {
 }
 
 #[test]
+fn an_oldest_turn_window_does_not_offer_a_header_only_earlier_page() {
+  let (_directory, path, source) = fixture(&(turn(0) + &turn(1) + &turn(2)));
+  let mut reader = CodexHistoryReader::new_window(path, false, 64 * 1024, 3);
+  let page = reader.poll(&source).unwrap().unwrap();
+  assert_eq!(page.source_start, Some(0));
+}
+
+#[test]
 fn malformed_omitted_history_is_reported_when_loaded() {
   let (_directory, path, source) = fixture(&("invalid json\n".to_string() + &turn(1)));
   let mut reader = CodexHistoryReader::new_window(path, false, 64 * 1024, 1);
@@ -64,7 +72,9 @@ fn incomplete_tail_is_retained_until_append_completes_it() {
   let split = partial.len() / 2;
   let (_directory, path, source) = fixture(&(turn(0) + &partial[..split]));
   let mut reader = CodexHistoryReader::new_window(path.clone(), false, 64 * 1024, 1);
-  assert_eq!(reader.poll(&source).unwrap().unwrap().records.len(), 3);
+  let initial = reader.poll(&source).unwrap().unwrap();
+  assert_eq!(initial.source_start, Some(0));
+  assert_eq!(initial.records.len(), 4);
   std::fs::OpenOptions::new()
     .append(true)
     .open(path)
@@ -86,7 +96,8 @@ fn tool_result_widens_the_window_to_its_invocation() {
   let (_directory, path, source) = fixture(&(turn(0) + &invocation + &turn(1) + &result));
   let mut reader = CodexHistoryReader::new_window(path, false, 64 * 1024, 1);
   let loaded = reader.poll(&source).unwrap().unwrap();
-  assert_eq!(loaded.records.len(), 8);
+  assert_eq!(loaded.source_start, Some(0));
+  assert_eq!(loaded.records.len(), 9);
   assert!(loaded.records.iter().flat_map(|record| &record.events).any(|event| matches!(event, AgentEvent::ToolCall(tool) if tool.record_kind == tokn_session_core::ToolRecordKind::Invocation)));
 }
 
@@ -159,7 +170,8 @@ fn late_result_for_omitted_invocation_widens_during_live_follow() {
     .unwrap();
   let widened = reader.poll(&source).unwrap().unwrap();
   assert!(widened.reset);
-  assert_eq!(widened.records.len(), 8);
+  assert_eq!(widened.source_start, Some(0));
+  assert_eq!(widened.records.len(), 9);
 }
 
 #[test]

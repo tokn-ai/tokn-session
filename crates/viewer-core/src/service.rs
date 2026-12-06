@@ -5249,7 +5249,7 @@ fn trajectory_card_summary(trajectory: &Trajectory, events: &[AgentEvent]) -> Tr
     .and_then(|((_, start), (_, end))| (end >= start).then(|| end.abs_diff(start).to_string()));
 
   TrajectoryCardSummary {
-    status,
+    status: status.into(),
     event_count: trajectory.entries.len(),
     source_event_count: indices.len(),
     reasoning_count,
@@ -5277,10 +5277,10 @@ fn trajectory_tool_previews(trajectory: &Trajectory) -> Vec<TrajectoryToolPrevie
       };
       let label = tool_operation_summary(operation, present_string(operation.tool_name.as_deref()));
       Some(TrajectoryToolPreview {
-        kind: tool_kind_label(operation.tool_kind),
+        kind: tool_kind_label(operation.tool_kind).into(),
         label: normalize_one_line_text(&label, MAX_TRAJECTORY_TOOL_LABEL_CHARS)
           .unwrap_or_else(|| "Tool operation".to_owned()),
-        status: tool_operation_status_label(operation),
+        status: tool_operation_status_label(operation).into(),
       })
     })
     .take(MAX_TRAJECTORY_TOOL_PREVIEWS)

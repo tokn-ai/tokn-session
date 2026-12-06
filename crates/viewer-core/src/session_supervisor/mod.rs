@@ -36,7 +36,7 @@ pub struct SessionControlRequest {
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSessionControlRequest {
   pub request_id: String,

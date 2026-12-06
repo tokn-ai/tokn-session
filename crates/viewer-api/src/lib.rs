@@ -442,7 +442,7 @@ fn dispatch(service: &ViewerService, command: &str, payload: Value, audience: Au
       let result = service
         .renew_background_subscriptions(&ids)
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
-      Ok(result)
+      serde_json::to_value(result)
     }
     "update_session_view" => call!(update_session_view),
     "load_event_detail" => call!(load_event_detail),

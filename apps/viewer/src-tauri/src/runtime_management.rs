@@ -26,8 +26,16 @@ pub fn public_endpoint(value: &str) -> Option<String> {
 }
 
 pub async fn inventory(app: &AppHandle) -> Result<RuntimeInventory, String> {
-  let mut runtimes = match app.state::<crate::local_viewer::LocalViewer>().existing().await? {
-    Some(client) => client.call("list_reader_runtimes", serde_json::json!({})).await?,
+  let mut runtimes = match app
+    .state::<crate::local_viewer::LocalViewer>()
+    .existing_api_client()
+    .await?
+  {
+    Some(client) => client
+      .viewer()
+      .list_reader_runtimes()
+      .await
+      .map_err(|error| error.to_string())?,
     None => vec![uninitialized_reader()],
   };
   runtimes.extend(app.state::<crate::local_host::LocalHost>().runtime_inventory().await);
@@ -105,13 +113,14 @@ pub async fn restart(app: AppHandle, request: RuntimeRestartRequest) -> RestartR
       } else if action_request.runtime_id == "reader" {
         match action_app
           .state::<crate::local_viewer::LocalViewer>()
-          .existing()
+          .existing_api_client()
           .await?
         {
           Some(client) => client
-            .invoke("restart_reader_runtime", serde_json::json!({"request":action_request}))
+            .viewer()
+            .restart_reader_runtime(action_request)
             .await
-            .map(|_| ()),
+            .map_err(|error| error.to_string()),
           None => Err("The local daemon is stopped".into()),
         }
       } else {
