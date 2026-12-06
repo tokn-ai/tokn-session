@@ -20,6 +20,8 @@ pub use tokn_interaction_core::session_supervisor::SessionTransport;
 use tokn_interaction_core::session_supervisor::{SessionCoordinator, SessionIdentity, SessionRouteHost};
 use tokn_interaction_core::{DeliveryMode, InteractionService, Provider};
 
+pub(crate) type CreationManagerSlot = OnceLock<Result<tokn_interaction_core::creation::CreationManager, String>>;
+
 pub(crate) fn rpc_message_delivery(provider: Provider) -> DeliveryMode {
   match provider {
     Provider::ZCode => DeliveryMode::Guide,
@@ -28,13 +30,13 @@ pub(crate) fn rpc_message_delivery(provider: Provider) -> DeliveryMode {
   }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionControlRequest {
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSessionControlRequest {
   pub request_id: String,
@@ -42,14 +44,14 @@ pub struct SetSessionControlRequest {
   pub transport: SessionTransport,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelSessionTurnRequest {
   pub request_id: String,
   pub session_key: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionControlStatus {
   pub session_key: String,
   pub provider: ViewerProvider,
@@ -75,7 +77,7 @@ pub(crate) struct VerifiedSession {
 }
 
 impl VerifiedSession {
-  fn provider(&self) -> Result<Provider, String> {
+  pub(crate) fn provider(&self) -> Result<Provider, String> {
     match self.input.provider {
       ViewerProvider::Codex => Ok(Provider::Codex),
       ViewerProvider::Pi => Ok(Provider::Pi),
@@ -118,7 +120,7 @@ impl VerifiedSession {
 pub(crate) struct SessionSupervisor {
   pub(crate) managed: ManagedSessions,
   pub(crate) runtimes: RpcRuntimeManager,
-  pub(crate) creations: Arc<OnceLock<Result<tokn_interaction_core::creation::CreationManager, String>>>,
+  pub(crate) creations: Arc<CreationManagerSlot>,
   pub(crate) creation_path: Option<PathBuf>,
   pub(crate) creation_routes: Result<tokn_interaction_core::creation::CreationRouteLedger, String>,
   #[cfg(test)]
@@ -143,18 +145,20 @@ impl SessionSupervisor {
       ownership.clone(),
     )
     .unwrap_or_else(ManagedSessions::disabled);
+    let creations = Arc::new(OnceLock::new());
     let runtimes = RpcRuntimeManager::new_with_codex_human_command_reviewer(
       directory
         .as_ref()
         .map(|path| path.join(crate::rpc_profiles::PROFILE_FILE)),
       interactions,
       reviewer,
+      Arc::downgrade(&creations),
     )
     .with_session_ownership(ownership.clone())?;
     Ok(Self {
       managed,
       runtimes,
-      creations: Arc::new(OnceLock::new()),
+      creations,
       creation_path: directory.as_ref().map(|path| path.join("session-creations.json")),
       creation_routes: tokn_interaction_core::creation::CreationRouteLedger::new(
         directory.as_ref().map(|path| path.join("session-creation-routes.json")),

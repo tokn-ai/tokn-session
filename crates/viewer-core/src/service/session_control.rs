@@ -57,13 +57,10 @@ impl ViewerService {
     if input.provider == ViewerProvider::ZCode && !input::zcode_is_directly_controllable(&header) {
       return Err("Control ZCode subagents through their parent session".into());
     }
-    if input.provider == ViewerProvider::Codex
-      && (header.parent_session_id.as_deref().is_some_and(|id| !id.is_empty())
-        || header
-          .agent_path
-          .as_deref()
-          .is_some_and(|path| !path.is_empty() && path != "/root"))
-    {
+    if input.provider == ViewerProvider::Grok && !tokn_session_grok::is_root_session(&header) {
+      return Err("Grok Build only supports direct control of independent sessions".into());
+    }
+    if input.provider == ViewerProvider::Codex && !input::codex_is_directly_controllable(&header) {
       return Err("Control Codex subagents through their parent thread".into());
     }
     let cwd = header
@@ -256,6 +253,7 @@ fn cancellation_control(request_id: &str, session_key: &str) -> SubmitSessionInp
     image_ids: Vec::new(),
     model_selection: None,
     delivery: None,
+    hidden_tools: Default::default(),
   }
 }
 
@@ -308,7 +306,7 @@ mod tests {
       InputDeliveryStatus::Unknown
     );
     assert_eq!(
-      service.get_session_input_receipt(control).unwrap().status,
+      service.get_session_input_receipt(control).await.unwrap().status,
       InputDeliveryStatus::Unknown
     );
 

@@ -1,14 +1,19 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tokn_interaction_core::{
   InteractionResponse, PermissionDecision as NativePermissionDecision, QuestionAnswer as NativeQuestionAnswer,
   admission::{SessionInputReceiptLookup, interaction_answer_fingerprint},
   runtime::RuntimeRecovery,
 };
+use tokn_session_sdk::viewer::{
+  ManagedSessionDialog, ManagedSessionDialogResponse, RespondSessionInteractionRequest, SessionInteraction,
+  SessionInteractionsRequest,
+};
 use uuid::Uuid;
 
 use super::{Managed, Receipt};
+
+pub(crate) use tokn_session_sdk::{InputDeliveryStatus as ActionStatus, InteractionKind};
 
 pub(crate) const MAX_ANSWER_LENGTH: usize = 16 * 1024;
 
@@ -82,17 +87,6 @@ pub(crate) struct Interaction {
   pub(crate) questions: Vec<Question>,
   pub(crate) permission_decisions: Vec<PermissionDecision>,
   pub(crate) response_pending: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum InteractionKind {
-  Question,
-  Permission,
-  Confirm,
-  Select,
-  Input,
-  Editor,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -223,48 +217,76 @@ pub(crate) struct PiAnswer {
   pub(crate) cancelled: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ActionStatus {
-  Accepted,
-  NotSent,
-  Pending,
-  Unknown,
-}
-
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ActionResult {
   pub(crate) request_id: Uuid,
   pub(crate) status: ActionStatus,
 }
 
-#[derive(Deserialize)]
-struct PiSnapshot {
-  #[serde(flatten)]
-  receipt: Receipt,
-  pending_dialog: Option<PiDialog>,
+impl From<ManagedSessionDialog> for PiDialog {
+  fn from(dialog: ManagedSessionDialog) -> Self {
+    Self {
+      dialog_id: dialog.dialog_id,
+      kind: dialog.kind,
+      title: dialog.title,
+      message: dialog.message,
+      options: dialog.options,
+    }
+  }
 }
 
-#[derive(Deserialize)]
-struct SessionInteractions {
-  session_key: String,
-  runtime_id: Option<String>,
-  instance_id: Option<String>,
-  interactions: Vec<Interaction>,
-  #[serde(default)]
-  runtime_recovery: Option<RuntimeRecovery>,
+impl From<SessionInteraction> for Interaction {
+  fn from(interaction: SessionInteraction) -> Self {
+    Self {
+      interaction_id: interaction.interaction_id,
+      kind: interaction.kind,
+      title: interaction.title,
+      details: interaction.details,
+      questions: interaction
+        .questions
+        .into_iter()
+        .map(|question| Question {
+          question_id: question.question_id,
+          prompt: question.prompt,
+          options: question
+            .options
+            .into_iter()
+            .map(|option| QuestionOption {
+              label: option.label,
+              description: option.description,
+            })
+            .collect(),
+          allows_free_text: question.allows_free_text,
+          allows_option_notes: question.allows_option_notes,
+          is_secret: question.is_secret,
+          multiple: question.multiple,
+        })
+        .collect(),
+      permission_decisions: interaction
+        .permission_decisions
+        .into_iter()
+        .filter_map(|decision| match decision {
+          NativePermissionDecision::AllowOnce => Some(PermissionDecision::AllowOnce),
+          NativePermissionDecision::Deny => Some(PermissionDecision::Deny),
+          NativePermissionDecision::AllowAlways | NativePermissionDecision::Cancel => None,
+        })
+        .collect(),
+      response_pending: interaction.response_pending,
+    }
+  }
 }
 
 impl Managed {
   pub(crate) async fn attention(&self, receipt: &Receipt) -> Result<Attention> {
     if receipt.provider == "pi" {
-      let current: Option<PiSnapshot> = self
-        .request("get_managed_session", json!({"request_id": receipt.request_id}))
-        .await?;
-      let current = current.context("The Pi dispatch receipt is no longer available")?;
-      verify_receipt(receipt, &current.receipt)?;
+      let mut current = self
+        .managed_snapshot(receipt.request_id)
+        .await?
+        .context("The Pi dispatch receipt is no longer available")?;
+      let dialog = current.pending_dialog.take().map(PiDialog::from);
+      verify_receipt(receipt, &Receipt::try_from(current)?)?;
       return Ok(Attention {
-        pi_dialog: current.pending_dialog,
+        pi_dialog: dialog,
         ..Attention::default()
       });
     }
@@ -283,8 +305,12 @@ impl Managed {
         ..Attention::default()
       });
     };
-    let current: SessionInteractions = self
-      .request("list_session_interactions", json!({"session_key": session_key}))
+    let current = self
+      .0
+      .viewer()
+      .list_session_interactions(SessionInteractionsRequest {
+        session_key: session_key.into(),
+      })
       .await?;
     ensure!(
       current.session_key == session_key,
@@ -303,7 +329,12 @@ impl Managed {
         .then_some("The daemon has no live request controls for this session"),
       runtime_id: current.runtime_id,
       instance_id: current.instance_id,
-      interactions: current.interactions,
+      interactions: current
+        .interactions
+        .into_iter()
+        .filter(|item| item.child_session_id.is_none())
+        .map(Interaction::from)
+        .collect(),
       pi_dialog: None,
       runtime_recovery: current.runtime_recovery,
     })
@@ -350,22 +381,25 @@ impl Managed {
           .as_deref()
           .context("The daemon has not verified this session")?;
         let result = self
-          .request::<ActionResult>(
-            "respond_session_interaction",
-            json!({
-              "session_key": session_key,
-              "request_id": request_id,
-              "runtime_id": runtime_id,
-              "instance_id": instance_id,
-              "interaction_id": interaction_id,
-              "response": response,
-            }),
-          )
+          .0
+          .viewer()
+          .respond_session_interaction(RespondSessionInteractionRequest {
+            session_key: session_key.into(),
+            request_id: request_id.to_string(),
+            runtime_id: runtime_id.clone(),
+            instance_id: instance_id.clone(),
+            interaction_id: interaction_id.clone(),
+            child_session_id: None,
+            response: response.native(),
+          })
           .await;
         // Transport failures and malformed acknowledgements are uncertain. Do
         // not propagate text that might quote an answer or send another write.
         Ok(match result {
-          Ok(result) if result.request_id == request_id => result,
+          Ok(result) if Uuid::parse_str(&result.request_id).ok() == Some(request_id) => ActionResult {
+            request_id,
+            status: result.status,
+          },
           _ => ActionResult {
             request_id,
             status: ActionStatus::Unknown,
@@ -378,19 +412,20 @@ impl Managed {
         // Pi fences the reply with its creation and dialog IDs. The separate
         // action ID correlates this client result and never replaces either.
         let result = self
-          .request::<Receipt>(
-            "respond_managed_session_dialog",
-            json!({
-              "request_id": current.request_id,
-              "dialog_id": dialog_id,
-              "value": response.value,
-              "confirmed": response.confirmed,
-              "cancelled": response.cancelled,
-            }),
-          )
-          .await;
+          .0
+          .viewer()
+          .respond_managed_session_dialog(ManagedSessionDialogResponse {
+            request_id: current.request_id.to_string(),
+            dialog_id: dialog_id.clone(),
+            value: response.value.clone(),
+            confirmed: response.confirmed,
+            cancelled: response.cancelled,
+          })
+          .await
+          .ok()
+          .and_then(|snapshot| Receipt::try_from(snapshot).ok());
         let status = match result {
-          Ok(updated) if verify_receipt(current, &updated).is_ok() => ActionStatus::Accepted,
+          Some(updated) if verify_receipt(current, &updated).is_ok() => ActionStatus::Accepted,
           _ => ActionStatus::Unknown,
         };
         Ok(ActionResult { request_id, status })
@@ -411,21 +446,23 @@ impl Managed {
         status: ActionStatus::Unknown,
       });
     };
-    let result: ActionResult = self
-      .request(
-        "lookup_session_interaction_receipt",
-        serde_json::to_value(SessionInputReceiptLookup {
-          session_key: session_key.clone(),
-          request_id: request_id.to_string(),
-          fingerprint,
-        })?,
-      )
+    let result = self
+      .0
+      .viewer()
+      .lookup_session_interaction_receipt(SessionInputReceiptLookup {
+        session_key: session_key.clone(),
+        request_id: request_id.to_string(),
+        fingerprint,
+      })
       .await?;
     ensure!(
-      result.request_id == request_id,
+      Uuid::parse_str(&result.request_id).ok() == Some(request_id),
       "The daemon replied for a different answer request"
     );
-    Ok(result)
+    Ok(ActionResult {
+      request_id,
+      status: result.status,
+    })
   }
 }
 
@@ -562,14 +599,17 @@ fn validate_pi_answer(dialog: &PiDialog, response: &PiAnswer) -> Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
 
   #[test]
   fn pi_projection_omits_initial_editor_text() {
-    let dialog: PiDialog = serde_json::from_value(json!({
-      "dialog_id": "dialog", "kind": "editor", "title": "Edit", "options": [],
-      "initial_value": "private draft"
-    }))
-    .unwrap();
+    let dialog = PiDialog::from(
+      serde_json::from_value::<ManagedSessionDialog>(json!({
+        "dialog_id": "dialog", "kind": "editor", "title": "Edit", "options": [],
+        "initial_value": "private draft"
+      }))
+      .unwrap(),
+    );
     assert!(!serde_json::to_string(&dialog).unwrap().contains("private draft"));
   }
 

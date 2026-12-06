@@ -2,24 +2,34 @@
 mod delivery;
 mod images;
 mod interactions;
+mod mcp_apply;
+mod mcp_replace;
+mod residency;
+mod subagent_config;
+mod subagents;
+mod tool_visibility;
 mod transport;
 mod turns;
 mod wire;
 
+use residency::{BindGeneration, Subscription};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
   collections::{BTreeMap, HashSet},
   path::{Path, PathBuf},
   sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+pub use subagent_config::ZCodeSubagentConfigurationStatus;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, watch};
+pub use tokn_interaction_core::validate_zcode_mcp_servers as validate_mcp_replacement;
 use tokn_interaction_core::*;
 use tokn_zcode_protocol::rpc::{NativeSession, SessionDirectory, Snapshot, is_response};
+use tool_visibility::{LaunchFiles, Probe, Verification};
 use transport::Transport;
 pub use turns::{TurnProgress, TurnResult};
 use wire::SnapshotExt;
@@ -59,13 +69,24 @@ struct Inner {
   sequence: Mutex<u64>,
   disconnected: AtomicBool,
   edit_supported: AtomicBool,
+  cli_018: OnceLock<Verification>,
   // Serialize residency transitions while allowing independent controls.
   binding: AsyncMutex<()>,
-  sessions: Mutex<HashSet<String>>,
+  sessions: Mutex<BTreeMap<String, Subscription>>,
+  session_mutation_gates: Mutex<BTreeMap<String, Weak<SessionMutationGate>>>,
+  mcp_activations: Mutex<BTreeMap<String, mcp_replace::Activation>>,
+  subagent_configurations: Mutex<BTreeMap<String, subagent_config::Activation>>,
   model_catalog: Mutex<Option<wire::CapturedCatalog>>,
   active_prompts: Mutex<HashSet<String>>,
   state_observations: Mutex<BTreeMap<String, StateObservation>>,
+  state_observation_clock: AtomicU64,
   interactions: Mutex<interactions::Interactions>,
+}
+
+#[derive(Default)]
+struct SessionMutationGate {
+  mcp_apply: AsyncRwLock<()>,
+  form_and_stop: AsyncMutex<()>,
 }
 
 #[derive(Default)]
@@ -81,6 +102,16 @@ pub struct ZCodeAdapter {
 
 impl ZCodeAdapter {
   pub async fn launch(options: LaunchOptions) -> Result<Self, InteractionError> {
+    Self::launch_native(options, Some(tool_visibility::VERSION_DEADLINE)).await
+  }
+
+  /// Start a temporary metadata reader with verified native workspace and storage.
+  /// CLI-version-gated controls remain unavailable on this instance.
+  pub async fn launch_for_metadata(options: LaunchOptions) -> Result<Self, InteractionError> {
+    Self::launch_native(options, None).await
+  }
+
+  async fn launch_native(options: LaunchOptions, probe_deadline: Option<Duration>) -> Result<Self, InteractionError> {
     if options.runtime_id.trim().is_empty()
       || !options.directory.is_absolute()
       || !options.directory.is_dir()
@@ -92,12 +123,20 @@ impl ZCodeAdapter {
         "ZCode requires an existing absolute working directory and an absolute database path",
       ));
     }
+    let launch_files = probe_deadline.map(|deadline| (LaunchFiles::read(&options), deadline));
+    let initial_probe = match &launch_files {
+      Some((Ok(files), deadline)) => files.probe(&options, *deadline).await,
+      _ => Probe::Complete(Verification::Unconfirmed),
+    };
+    let same_launch = launch_files
+      .as_ref()
+      .is_some_and(|(files, _)| files.as_ref().is_ok_and(LaunchFiles::matches));
     let (transport, stdout) = Transport::launch(&options)?;
     let (events, _) = broadcast::channel(128);
     let (storage, mut verified) = watch::channel(None);
     let inner = Arc::new(Inner {
       descriptor: RuntimeDescriptor {
-        runtime_id: options.runtime_id,
+        runtime_id: options.runtime_id.clone(),
         instance_id: uuid::Uuid::new_v4().to_string(),
         provider: Provider::ZCode,
         ownership: Ownership::Managed,
@@ -115,19 +154,24 @@ impl ZCodeAdapter {
             .with(Operation::Respond)
         },
       },
-      directory: options.directory,
-      history_path: options.history_path,
+      directory: options.directory.clone(),
+      history_path: options.history_path.clone(),
       transport,
       storage,
       events,
       sequence: Mutex::new(0),
       disconnected: AtomicBool::new(false),
       edit_supported: AtomicBool::new(false),
+      cli_018: OnceLock::new(),
       binding: AsyncMutex::new(()),
-      sessions: Mutex::new(HashSet::new()),
+      sessions: Mutex::new(BTreeMap::new()),
+      session_mutation_gates: Mutex::new(BTreeMap::new()),
+      mcp_activations: Mutex::new(BTreeMap::new()),
+      subagent_configurations: Mutex::new(BTreeMap::new()),
       model_catalog: Mutex::new(None),
       active_prompts: Mutex::new(HashSet::new()),
       state_observations: Mutex::new(BTreeMap::new()),
+      state_observation_clock: AtomicU64::new(1),
       interactions: Mutex::new(interactions::Interactions::default()),
     });
     inner.transport.start_reader(stdout, Arc::downgrade(&inner));
@@ -180,6 +224,26 @@ impl ZCodeAdapter {
       let _ = inner.transport.close().await;
       return Err(error);
     }
+    // Node can open the bundle after spawn returns. Recheck the original
+    // witness after native readiness and before treating any probe as evidence.
+    let version = match launch_files {
+      Some((Ok(files), deadline)) if same_launch && files.matches() => match initial_probe {
+        Probe::TimedOutReaped => files.probe(&options, deadline).await.verification(),
+        Probe::Complete(verification) => verification,
+      },
+      Some((Err(verification), _)) => verification,
+      _ => Verification::Unconfirmed,
+    };
+    if !inner.transport.is_live() {
+      let _ = inner.transport.close().await;
+      return Err(InteractionError::unavailable(
+        "ZCode app-server disconnected during startup",
+      ));
+    }
+    inner
+      .cli_018
+      .set(version)
+      .expect("CLI verification finishes once before publication");
     Ok(Self { inner })
   }
 
@@ -189,6 +253,16 @@ impl ZCodeAdapter {
     &self,
     session_id: &str,
     model: Option<ModelIdentity>,
+  ) -> Result<CreatedSession, InteractionError> {
+    self.create_session_native(session_id, model, None, None).await
+  }
+
+  async fn create_session_native(
+    &self,
+    session_id: &str,
+    model: Option<ModelIdentity>,
+    configuration: Option<mcp_replace::Configuration>,
+    subagents: Option<subagent_config::Prepared>,
   ) -> Result<CreatedSession, InteractionError> {
     validate_id(session_id)?;
     let _guard = self.inner.binding.lock().await;
@@ -200,8 +274,8 @@ impl ZCodeAdapter {
       // ledger; immediate creation is still lazy in native CLI 0.17.1.
       "persistence": "deferred",
     });
-    if let Some(model) = model {
-      let (selection, _) = self.inner.catalog_snapshot().await?.input_model(Some(&model), false)?;
+    let requested_selection = if let Some(model) = model.as_ref() {
+      let (selection, _) = self.inner.catalog_snapshot().await?.input_model(Some(model), false)?;
       if let Some(level) = selection
         .options
         .as_ref()
@@ -212,13 +286,66 @@ impl ZCodeAdapter {
         params["thoughtLevel"] = json!(level);
       }
       params["model"] =
-        serde_json::to_value(selection).map_err(|_| InteractionError::invalid("Invalid ZCode model selection"))?;
+        serde_json::to_value(&selection).map_err(|_| InteractionError::invalid("Invalid ZCode model selection"))?;
+      Some(selection)
+    } else {
+      None
+    };
+    let profile_activation = self.inner.begin_subagent_configuration(session_id, 1, subagents)?;
+    if let Some(configuration) = &configuration {
+      params["mcpServers"] = configuration.servers.clone();
+      self.inner.reserve_mcp_activation(session_id)?;
+    } else {
+      self.inner.require_inherited_mcp(session_id)?;
     }
-    let snapshot: Snapshot = wire::decode(self.inner.transport.call("session/create", params, true).await?, true)?;
+    if let Some(activation) = &profile_activation {
+      activation.dispatched();
+    }
+    let result = self.inner.transport.call("session/create", params, true).await;
+    let snapshot: Snapshot = wire::decode(
+      result.map_err(|error| {
+        if configuration.is_some() {
+          mcp_replace::unconfirmed_activation()
+        } else {
+          error
+        }
+      })?,
+      true,
+    )?;
     self.inner.verify_snapshot(&snapshot, session_id, true)?;
-    let created = self.inner.bind(session_id).await.map_err(|_| {
-      InteractionError::uncertain("ZCode created a session but its live event subscription could not be verified")
+    if configuration.is_some()
+      && requested_selection.as_ref().is_some_and(|expected| {
+        snapshot
+          .settings
+          .model
+          .current
+          .as_ref()
+          .is_none_or(|current| current.provider_id != expected.provider_id || current.model_id != expected.model_id)
+      })
+    {
+      return Err(InteractionError::uncertain(
+        "ZCode returned a different model after managed session creation",
+      ));
+    }
+    // A reserved new native ID has its first lifecycle generation at 1.
+    let generation = if configuration.is_some() || profile_activation.is_some() {
+      BindGeneration::Required(1)
+    } else {
+      BindGeneration::Optional { expected: Some(1) }
+    };
+    let created = self.inner.bind(session_id, generation).await.map_err(|_| {
+      if configuration.is_some() {
+        mcp_replace::unconfirmed_activation()
+      } else {
+        InteractionError::uncertain("ZCode created a session but its live event subscription could not be verified")
+      }
     })?;
+    if let Some(activation) = profile_activation {
+      activation.confirm()?;
+    }
+    if let Some(configuration) = &configuration {
+      self.inner.finish_mcp_activation(session_id, configuration, 1);
+    }
     self.inner.model_catalog.lock().unwrap().replace(wire::CapturedCatalog {
       source_session: session_id.into(),
       models: snapshot.settings.model.available,
@@ -227,27 +354,89 @@ impl ZCodeAdapter {
   }
 
   pub async fn resume_session(&self, session_id: &str) -> Result<CreatedSession, InteractionError> {
+    self.resume_session_native(session_id, None).await
+  }
+
+  async fn resume_session_native(
+    &self,
+    session_id: &str,
+    subagents: Option<subagent_config::Prepared>,
+  ) -> Result<CreatedSession, InteractionError> {
     validate_id(session_id)?;
     let _guard = self.inner.binding.lock().await;
     self.inner.check_capacity(session_id)?;
+    self.inner.require_inherited_mcp(session_id)?;
     self.inner.lookup_session(session_id).await?;
-    // This RPC avoids returning the entire restored transcript.
-    let result = self
-      .inner
-      .transport
-      .call(
-        "session/lifecycle/ensureReady",
-        json!({
-          "sessionId": session_id, "workspace": self.inner.workspace(),
-        }),
-        true,
-      )
-      .await?;
-    if result["completed"] != true {
-      return Err(InteractionError::uncertain("ZCode did not confirm session activation"));
+    let existing = self.inner.bound_generation(session_id);
+    let mut required_generation = None;
+    let mut profile_activation = None;
+    if let Some(generation) = existing {
+      self.inner.verify_subagent_configuration(
+        session_id,
+        generation.map(std::num::NonZeroU64::get),
+        subagents.as_ref(),
+      )?;
+    } else if subagents.is_some() {
+      use tokn_zcode_protocol::rpc::SessionLifecycleState;
+      let before = self.inner.lifecycle(session_id).await?;
+      if before.state != SessionLifecycleState::Unloaded {
+        return Err(InteractionError::new(
+          ErrorKind::Conflict,
+          "The selected ZCode session is already activating or resident",
+        ));
+      }
+      let generation = before
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| InteractionError::unavailable("ZCode returned an invalid native session generation"))?;
+      required_generation = Some(generation);
+      profile_activation = self
+        .inner
+        .begin_subagent_configuration(session_id, generation, subagents)?;
+    } else {
+      self.inner.verify_subagent_configuration(session_id, None, None)?;
+    }
+    if existing.is_none() || !self.inner.verified_cli_is_live() {
+      // This RPC avoids returning the entire restored transcript.
+      if let Some(activation) = &profile_activation {
+        activation.dispatched();
+      }
+      let result = self
+        .inner
+        .transport
+        .call(
+          "session/lifecycle/ensureReady",
+          json!({
+            "sessionId": session_id, "workspace": self.inner.workspace(),
+          }),
+          true,
+        )
+        .await?;
+      if result["completed"] != true {
+        return Err(InteractionError::uncertain("ZCode did not confirm session activation"));
+      }
     }
     let snapshot = self.inner.snapshot(session_id).await?;
-    let created = self.inner.bind(session_id).await?;
+    let created = if let Some(generation) = existing {
+      if let Some(generation) = generation {
+        self
+          .inner
+          .read_ready_generation(session_id, Some(generation.get()))
+          .await?;
+      }
+      self.inner.existing_session(session_id, generation)?
+    } else {
+      self
+        .inner
+        .bind(
+          session_id,
+          required_generation.map_or(BindGeneration::Optional { expected: None }, BindGeneration::Required),
+        )
+        .await?
+    };
+    if let Some(activation) = profile_activation {
+      activation.confirm()?;
+    }
     self.inner.publish(
       Some(session_id.into()),
       RuntimeEventKind::State(self.inner.session_state(&snapshot)),
@@ -257,13 +446,40 @@ impl ZCodeAdapter {
 }
 
 impl Inner {
+  fn verified_cli_is_live(&self) -> bool {
+    self.cli_018.get() == Some(&Verification::Verified) && self.transport.is_live()
+  }
+
+  fn require_verified_cli(&self, feature: &str) -> Result<(), InteractionError> {
+    if !self.transport.is_live() {
+      return Err(InteractionError::unavailable("ZCode app-server is disconnected"));
+    }
+    self
+      .cli_018
+      .get()
+      .copied()
+      .unwrap_or(Verification::Unconfirmed)
+      .require(feature)
+  }
+
   fn workspace(&self) -> Value {
     json!({"workspaceKey": self.directory, "workspacePath": self.directory})
   }
 
   fn check_capacity(&self, id: &str) -> Result<(), InteractionError> {
     let sessions = self.sessions.lock().unwrap();
-    if !sessions.contains(id) && sessions.len() >= MAX_SESSIONS {
+    let activations = self.mcp_activations.lock().unwrap();
+    let profiles = self.subagent_configurations.lock().unwrap();
+    let unbound_activations = activations.keys().filter(|id| !sessions.contains_key(*id)).count();
+    let unbound_profiles = profiles
+      .keys()
+      .filter(|id| !sessions.contains_key(*id) && !activations.contains_key(*id))
+      .count();
+    if !sessions.contains_key(id)
+      && !activations.contains_key(id)
+      && !profiles.contains_key(id)
+      && sessions.len() + unbound_activations + unbound_profiles >= MAX_SESSIONS
+    {
       return Err(InteractionError::unavailable(
         "ZCode app-server has reached its managed-session limit",
       ));
@@ -386,9 +602,15 @@ impl Inner {
   async fn catalog_snapshot(&self) -> Result<Snapshot, InteractionError> {
     // App-server has no sessionless catalog RPC. Reuse only an already bound
     // resident session in this verified project; inspection never activates one.
-    let id = self.sessions.lock().unwrap().iter().min().cloned().ok_or_else(|| {
-      InteractionError::unsupported("Connect a ZCode session first to read this runtime's model catalog")
-    })?;
+    let id = self
+      .sessions
+      .lock()
+      .unwrap()
+      .iter()
+      .find_map(|(id, subscription)| matches!(subscription, Subscription::Bound(..)).then(|| id.clone()))
+      .ok_or_else(|| {
+        InteractionError::unsupported("Connect a ZCode session first to read this runtime's model catalog")
+      })?;
     self.snapshot(&id).await
   }
 
@@ -405,35 +627,15 @@ impl Inner {
     state
   }
 
-  async fn bind(&self, id: &str) -> Result<CreatedSession, InteractionError> {
-    let session_is_new = self.sessions.lock().unwrap().insert(id.to_owned());
-    if session_is_new {
-      let subscribe = self
-        .transport
-        .call(
-          "session/subscribe",
-          json!({
-            "sessionId": id, "deliveryKind": "desktop-continuous", "includeSnapshot": false
-          }),
-          false,
-        )
-        .await;
-      let subscribed = match subscribe {
-        Ok(result) if result["sessionId"].as_str() == Some(id) => Ok(()),
-        Ok(_) => Err(InteractionError::unavailable(
-          "ZCode returned a different event subscription identity",
-        )),
-        Err(error) => Err(error),
-      };
-      if let Err(error) = subscribed {
-        self.sessions.lock().unwrap().remove(id);
-        return Err(error);
-      }
+  fn clear_session_subscription(&self, id: &str) {
+    self.sessions.lock().unwrap().remove(id);
+    self.active_prompts.lock().unwrap().remove(id);
+    self.retire_interactions(id, false);
+    let mut catalog = self.model_catalog.lock().unwrap();
+    if catalog.as_ref().is_some_and(|catalog| catalog.source_session == id) {
+      catalog.take();
     }
-    Ok(CreatedSession {
-      target: self.target(id),
-      working_directory: self.directory.clone(),
-    })
+    self.state_observations.lock().unwrap().remove(id);
   }
 
   fn check_target<'a>(&self, target: &'a SessionTarget) -> Result<&'a str, InteractionError> {
@@ -449,7 +651,7 @@ impl Inner {
     target
       .session_id
       .as_deref()
-      .filter(|id| self.sessions.lock().unwrap().contains(*id))
+      .filter(|id| self.bound_generation(id).is_some())
       .ok_or_else(|| InteractionError::new(ErrorKind::StaleTarget, "ZCode is not bound to this native session"))
   }
 
@@ -470,6 +672,8 @@ impl Inner {
 
   fn disconnect(&self, reason: &str) {
     self.transport.terminate();
+    self.sessions.lock().unwrap().clear();
+    self.subagent_configurations.lock().unwrap().clear();
     self.active_prompts.lock().unwrap().clear();
     self.state_observations.lock().unwrap().clear();
     self.model_catalog.lock().unwrap().take();
@@ -487,7 +691,16 @@ impl Inner {
     }
   }
 
+  #[cfg(test)]
   async fn receive(self: &Arc<Self>, frame: Value) -> Result<(), InteractionError> {
+    self.receive_frame(frame, None).await
+  }
+
+  async fn receive_frame(
+    self: &Arc<Self>,
+    frame: Value,
+    mcp_properties: Option<&[String]>,
+  ) -> Result<(), InteractionError> {
     let Some(method) = frame["method"].as_str() else {
       if is_response(&frame) {
         let id = frame["id"].clone();
@@ -505,7 +718,7 @@ impl Inner {
     }
     let params = &frame["params"];
     if let Some(id) = frame.get("id") {
-      return self.receive_callback(id, method, params).await;
+      return self.receive_callback(id, method, params, mcp_properties).await;
     }
     if method == "state.updated"
       && matches!(
@@ -530,12 +743,16 @@ impl Inner {
         self.storage.send_replace(Some(false));
       }
     }
+    if method == "session/lifecycle/changed" {
+      self.observe_subagent_configuration_lifecycle(params);
+    }
     if let Some(id) = params["sessionId"]
       .as_str()
-      .filter(|id| self.sessions.lock().unwrap().contains(*id))
+      .filter(|id| self.sessions.lock().unwrap().contains_key(*id))
     {
       if method == "session/event" {
         self.native_interaction_event(id, params);
+        self.observe_subagent_event(id, params);
         if let Some(progress) = turns::native_turn_progress(params) {
           self.publish(Some(id.into()), progress);
         }
@@ -562,15 +779,12 @@ impl Inner {
           _ => self.refresh_state(id),
         },
         ("session/event", Some("session.closed")) => {
-          self.retire_interactions(id, false);
-          self.sessions.lock().unwrap().remove(id);
-          self.active_prompts.lock().unwrap().remove(id);
-          let mut catalog = self.model_catalog.lock().unwrap();
-          if catalog.as_ref().is_some_and(|catalog| catalog.source_session == id) {
-            catalog.take();
+          self.clear_session_subscription(id);
+          self.retire_subagent_configuration(id);
+          if self.require_confirmed_residency(id).is_ok() {
+            self.publish_state(id, ExecutionState::Stopped);
+            self.state_observations.lock().unwrap().remove(id);
           }
-          self.publish_state(id, ExecutionState::Stopped);
-          self.state_observations.lock().unwrap().remove(id);
         }
         _ => {}
       }
@@ -581,7 +795,7 @@ impl Inner {
   fn publish_state(&self, id: &str, status: ExecutionState) {
     let mut observations = self.state_observations.lock().unwrap();
     let observation = observations.entry(id.into()).or_default();
-    observation.generation = observation.generation.saturating_add(1);
+    observation.generation = self.state_observation_clock.fetch_add(1, Ordering::Relaxed);
     self.publish(
       Some(id.into()),
       RuntimeEventKind::State(SessionState {
@@ -597,7 +811,7 @@ impl Inner {
   fn refresh_state(self: &Arc<Self>, id: &str) {
     let mut observations = self.state_observations.lock().unwrap();
     let observation = observations.entry(id.into()).or_default();
-    observation.generation = observation.generation.saturating_add(1);
+    observation.generation = self.state_observation_clock.fetch_add(1, Ordering::Relaxed);
     if observation.refreshing {
       return;
     }
@@ -649,6 +863,10 @@ impl Inner {
     input: MessageInput,
     delivery: DeliveryMode,
   ) -> Result<Reply, InteractionError> {
+    input.hidden_tools.validate_delivery(Some(delivery))?;
+    if !input.hidden_tools.is_empty() {
+      self.require_verified_cli("per-input tool visibility")?;
+    }
     if (input.text.trim().is_empty() && input.images.is_empty())
       || input.text.chars().count() > tokn_interaction_core::admission::MAX_INPUT_LENGTH
       || input
@@ -673,6 +891,15 @@ impl InteractionAdapter for ZCodeAdapter {
     if self.inner.edit_supported.load(Ordering::Acquire) {
       descriptor.capabilities = descriptor.capabilities.with(Operation::EditLastMessage);
     }
+    let version_verified = self.inner.verified_cli_is_live();
+    if version_verified {
+      descriptor.capabilities = descriptor
+        .capabilities
+        .with(Operation::ListSubagents)
+        .with(Operation::CancelSubagent);
+    }
+    descriptor.capabilities.per_input_tool_visibility = version_verified;
+    descriptor.capabilities.session_mcp_apply = version_verified;
     descriptor
   }
 
@@ -695,6 +922,39 @@ impl InteractionAdapter for ZCodeAdapter {
         }
       }
       let id = self.inner.check_target(&request.target)?;
+      let mutation_gate = matches!(
+        &request.command,
+        Command::Message { .. }
+          | Command::EditLastMessage { .. }
+          | Command::CancelTurn
+          | Command::Respond { .. }
+          | Command::ListSubagents
+          | Command::CancelSubagent { .. }
+      )
+      .then(|| self.inner.session_mutation_gate(id));
+      let _mutation = mutation_gate
+        .as_ref()
+        .map(|gate| gate.mcp_apply.try_read())
+        .transpose()
+        .map_err(|_| mcp_apply::mcp_apply_in_progress())?;
+      // Native Stop can leave the reverse form callback open. Hold this lane
+      // through either the form write or Stop's acknowledgement and retirement.
+      let orders_form_control = matches!(
+        &request.command,
+        Command::CancelTurn
+          | Command::Respond {
+            response: InteractionResponse::McpForm { .. },
+            ..
+          }
+      );
+      let _form_and_stop = match mutation_gate.as_ref().filter(|_| orders_form_control) {
+        Some(gate) => Some(gate.form_and_stop.lock().await),
+        None => None,
+      };
+      if mutation_gate.is_some() {
+        self.inner.check_target(&request.target)?;
+        self.inner.require_confirmed_residency(id)?;
+      }
       match request.command {
         Command::Metadata => {
           let snapshot = self.inner.snapshot(id).await?;
@@ -715,6 +975,29 @@ impl InteractionAdapter for ZCodeAdapter {
           self
             .inner
             .edit_last_message(id, &request.request_id, &expected_message_id, &text)
+            .await
+        }
+        Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+          "ZCode does not expose live session MCP listing or replacement",
+        )),
+        Command::PendingChildInteractions | Command::RespondChild { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose native child interactions",
+        )),
+        Command::ListSubagents => self.inner.list_subagents(&request.target).await.map(Reply::Subagents),
+        Command::CancelSubagent {
+          subagent_id,
+          child_session_id,
+          execution_id,
+        } => {
+          self
+            .inner
+            .stop_subagent(
+              &request.target,
+              &request.request_id,
+              &subagent_id,
+              &child_session_id,
+              execution_id.as_deref(),
+            )
             .await
         }
         Command::CancelTurn => self.inner.stop_turn(id, &request.request_id).await,
@@ -898,7 +1181,12 @@ mod tests {
     );
     let adapter = ZCodeAdapter::launch(options).await.unwrap();
     assert!(adapter.descriptor().capabilities.supports(Operation::EditLastMessage));
-    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    adapter
+      .inner
+      .sessions
+      .lock()
+      .unwrap()
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let target = adapter.inner.target("sess_fixture");
     let edit = |request_id: &str, expected_message_id: &str| InteractionRequest {
       request_id: request_id.into(),
@@ -943,7 +1231,12 @@ mod tests {
         "atRevision":7,"atLogEpoch":"log-epoch","hasMore":false
       }).to_string());
       let adapter = ZCodeAdapter::launch(options).await.unwrap();
-      adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+      adapter
+        .inner
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("sess_fixture".into(), Subscription::Bound(None, None));
       let failure = adapter
         .execute(InteractionRequest {
           request_id: "must-not-edit".into(),
@@ -1001,7 +1294,12 @@ mod tests {
       .environment
       .insert("FIXTURE_SNAPSHOT".into(), snapshot.to_string());
     let adapter = ZCodeAdapter::launch(options).await.unwrap();
-    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    adapter
+      .inner
+      .sessions
+      .lock()
+      .unwrap()
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let mut events = adapter.subscribe();
     adapter
       .inner
@@ -1072,7 +1370,12 @@ mod tests {
       .environment
       .insert("FIXTURE_NEW_SNAPSHOT".into(), current.to_string());
     let adapter = ZCodeAdapter::launch(options).await.unwrap();
-    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    adapter
+      .inner
+      .sessions
+      .lock()
+      .unwrap()
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let mut events = adapter.subscribe();
     adapter
       .inner
@@ -1124,7 +1427,12 @@ mod tests {
   #[tokio::test]
   async fn waits_for_the_native_ready_boundary_after_turn_completion_and_failure() {
     let adapter = ZCodeAdapter::launch(fixture_options(None)).await.unwrap();
-    adapter.inner.sessions.lock().unwrap().insert("sess_fixture".into());
+    adapter
+      .inner
+      .sessions
+      .lock()
+      .unwrap()
+      .insert("sess_fixture".into(), Subscription::Bound(None, None));
     let snapshot: Snapshot = wire::decode(
       json!({
         "protocol": {"name":"ZCode Protocol","version":1},

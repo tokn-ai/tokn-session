@@ -10,10 +10,14 @@ license.workspace = true
 
 [dependencies]
 tokn-interaction-core.workspace = true
+tokn-grok-protocol.workspace = true
 tokn-pi-adapter.workspace = true
 tokn-codex-adapter = { workspace = true, features = ["app-server"] }
+tokn-codex-protocol.workspace = true
 tokn-opencode-adapter.workspace = true
+tokn-opencode-protocol.workspace = true
 tokn-zcode-adapter.workspace = true
+tokn-zcode-protocol.workspace = true
 tokn-qoder-adapter.workspace = true
 tokn-grok-adapter.workspace = true
 tokn-dsh-adapter.workspace = true
@@ -22,13 +26,14 @@ chrono.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+jsonc-parser = { version = "0.33.0", features = ["cst"] }
 sha2 = "0.10"
 base64 = "0.22"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 pulldown-cmark = { version = "0.13.4", default-features = false }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokn-session-relay.workspace = true

@@ -9,13 +9,14 @@ use reqwest::Response;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
+  fmt,
   path::Path,
   process::{Command, Stdio},
   time::Duration,
 };
 use tokio::time::{Instant, sleep};
 use tokn_session_storage::{
-  SessionPaths,
+  SessionPaths, find_executable,
   runtime_control::{RuntimeControlEndpoint, RuntimeControlOwner, read_from},
   try_acquire_private_lock,
 };
@@ -23,6 +24,30 @@ use tokn_session_storage::{
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The error distinguishes a failed connection from a request whose outcome
+/// must be checked before retrying. A rejection means the daemon sent an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DaemonError {
+  InvalidRequest(String),
+  Unavailable(String),
+  DeliveryUnknown(String),
+  Rejected { status: u16, message: String },
+}
+
+impl fmt::Display for DaemonError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::InvalidRequest(message) | Self::Unavailable(message) | Self::DeliveryUnknown(message) => {
+        formatter.write_str(message)
+      }
+      Self::Rejected { status, message } => write!(formatter, "Daemon request failed ({status}): {message}"),
+    }
+  }
+}
+
+impl std::error::Error for DaemonError {}
 
 #[derive(Clone)]
 pub struct DaemonClient {
@@ -40,11 +65,20 @@ impl HostedClient {
     self.0.port
   }
 
+  /// Send one typed Viewer API command using the hosted credential.
+  pub async fn call_checked<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, DaemonError> {
+    self.0.call_checked(command, payload).await
+  }
+
   pub async fn request(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Response, String> {
     if !path.starts_with("/api/v1/") || !matches!(method, Method::GET | Method::POST) {
       return Err("Invalid hosted Viewer API route".into());
     }
-    self.0.request(method, path, Body::from(body)).await
+    self
+      .0
+      .request(method, path, Body::from(body))
+      .await
+      .map_err(|error| error.to_string())
   }
 }
 
@@ -57,7 +91,7 @@ impl DaemonClient {
   }
 
   pub async fn hosted_client(&self) -> Result<HostedClient, String> {
-    let endpoint: tokn_viewer_api::daemon::HostedEndpoint = self.call("get_hosted_endpoint", json!({})).await?;
+    let endpoint: tokn_viewer_api::HostedEndpoint = self.call("get_hosted_endpoint", json!({})).await?;
     if endpoint.port == 0 || endpoint.port == self.port || endpoint.token.len() != 43 || endpoint.token == self.token {
       return Err("Invalid hosted Viewer endpoint from the daemon".into());
     }
@@ -109,10 +143,20 @@ impl DaemonClient {
     .map_err(|_| "Timed out verifying the Tokn daemon")?
   }
 
-  async fn request(&self, method: Method, path: &str, body: Body) -> Result<Response, String> {
-    let mut connection = self.connection().await?;
-    let mut authorization =
-      header::HeaderValue::from_str(&format!("Bearer {}", self.token)).map_err(|_| "Invalid daemon credential")?;
+  async fn request(&self, method: Method, path: &str, body: Body) -> Result<Response, DaemonError> {
+    let mut connection = self.connection().await.map_err(DaemonError::Unavailable)?;
+    self.send(&mut connection, method, path, body).await
+  }
+
+  async fn send(
+    &self,
+    connection: &mut http1::SendRequest<Body>,
+    method: Method,
+    path: &str,
+    body: Body,
+  ) -> Result<Response, DaemonError> {
+    let mut authorization = header::HeaderValue::from_str(&format!("Bearer {}", self.token))
+      .map_err(|_| DaemonError::Unavailable("Invalid daemon credential".into()))?;
     authorization.set_sensitive(true);
     let request = Request::builder()
       .method(method)
@@ -121,12 +165,16 @@ impl DaemonClient {
       .header(header::AUTHORIZATION, authorization)
       .header(header::CONTENT_TYPE, "application/json")
       .body(body)
-      .map_err(|_| "Invalid daemon request")?;
+      .map_err(|_| DaemonError::InvalidRequest("Invalid daemon request".into()))?;
     connection
       .send_request(request)
       .await
       .map(|response| response.map(reqwest::Body::wrap).into())
-      .map_err(|_| "Lost the daemon response. Check the current state before retrying a change".into())
+      .map_err(|_| {
+        DaemonError::DeliveryUnknown(
+          "Lost the daemon response. Check the current state before retrying a change".into(),
+        )
+      })
   }
 
   pub async fn invoke(&self, command: &str, payload: Value) -> Result<Value, String> {
@@ -134,52 +182,84 @@ impl DaemonClient {
   }
 
   pub async fn call<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, String> {
+    self
+      .call_checked(command, payload)
+      .await
+      .map_err(|error| error.to_string())
+  }
+
+  /// Dispatch once to this instance and classify errors by the point of failure.
+  pub async fn call_checked<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, DaemonError> {
     if command.is_empty() || !command.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_') {
-      return Err("Invalid daemon command".into());
+      return Err(DaemonError::InvalidRequest("Invalid daemon command".into()));
     }
     let path = format!("/api/v1/{command}");
-    let body = Body::from(serde_json::to_vec(&payload).map_err(|error| error.to_string())?);
+    let body =
+      Body::from(serde_json::to_vec(&payload).map_err(|error| DaemonError::InvalidRequest(error.to_string()))?);
+    let mut connection = self.connection().await.map_err(DaemonError::Unavailable)?;
     let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, async {
-      let response = self.request(Method::POST, &path, body).await?;
+      let response = self.send(&mut connection, Method::POST, &path, body).await?;
       let status = response.status();
       let max_bytes = if status.is_success() {
         tokn_viewer_core::service_protocol::MAX_RETAINED_WINDOW_BYTES
       } else {
         64 * 1024
       };
-      Ok::<_, String>((status, bounded_body(response, max_bytes).await?))
+      Ok::<_, DaemonError>((
+        status,
+        bounded_body(response, max_bytes)
+          .await
+          .map_err(DaemonError::DeliveryUnknown)?,
+      ))
     })
     .await
-    .map_err(|_| "Timed out waiting for the daemon response. Check state before retrying a change")??;
+    .map_err(|_| {
+      DaemonError::DeliveryUnknown(
+        "Timed out waiting for the daemon response. Check state before retrying a change".into(),
+      )
+    })??;
     if status.is_success() {
-      serde_json::from_slice(&bytes).map_err(|_| "Invalid JSON response from the Tokn daemon".into())
+      serde_json::from_slice(&bytes)
+        .map_err(|_| DaemonError::DeliveryUnknown("Invalid JSON response from the Tokn daemon".into()))
     } else {
-      Err(
-        serde_json::from_slice::<Value>(&bytes)
+      Err(DaemonError::Rejected {
+        status: status.as_u16(),
+        message: serde_json::from_slice::<Value>(&bytes)
           .ok()
           .and_then(|value| value["error"].as_str().map(str::to_owned))
-          .unwrap_or_else(|| format!("The Tokn daemon rejected the request ({status})")),
-      )
+          .unwrap_or_else(|| "The Tokn daemon rejected the request".into()),
+      })
     }
+  }
+
+  pub async fn protocol_version(&self) -> Result<u32, DaemonError> {
+    let info: tokn_viewer_api::SdkInfo = self.call_checked("sdk_info", json!({})).await?;
+    Ok(info.protocol_version)
   }
 
   /// The private event stream carries one bounded JSON record per line.
   pub async fn events(&self) -> Result<Response, String> {
+    self.event_response().await.map_err(|error| error.to_string())
+  }
+
+  pub async fn event_stream(&self) -> Result<DaemonEvents, DaemonError> {
+    Ok(DaemonEvents::new(self.event_response().await?))
+  }
+
+  async fn event_response(&self) -> Result<Response, DaemonError> {
     let response = tokio::time::timeout(
       Duration::from_secs(5),
       self.request(Method::GET, "/api/v1/events", Body::empty()),
     )
     .await
-    .map_err(|_| "Timed out opening daemon events")??;
+    .map_err(|_| DaemonError::Unavailable("Timed out opening daemon events".into()))??;
     if !response.status().is_success() {
-      return Err(format!("Could not open daemon events ({})", response.status()));
+      return Err(DaemonError::Rejected {
+        status: response.status().as_u16(),
+        message: "Could not open daemon events".into(),
+      });
     }
     Ok(response)
-  }
-
-  /// Open a stream of decoded, bounded private daemon events.
-  pub async fn event_stream(&self) -> Result<DaemonEvents, String> {
-    self.events().await.map(DaemonEvents::new)
   }
 }
 
@@ -219,7 +299,8 @@ pub async fn ensure() -> Result<DaemonClient, String> {
   ensure_with_launcher(None).await
 }
 
-/// Reuse the local daemon or bootstrap it with an explicit Tokn Session CLI.
+/// The executable is used for a cold start. A client must verify the protocol
+/// after connecting because another installation can own the registry.
 pub async fn ensure_with_executable(executable: &Path) -> Result<DaemonClient, String> {
   ensure_with_launcher(Some(executable)).await
 }
@@ -255,14 +336,20 @@ async fn ensure_with_launcher(executable: Option<&Path>) -> Result<DaemonClient,
   Err("Timed out waiting for the Tokn daemon. Run `tokn-session daemon` to inspect startup and close any older Desktop that owns the registry.".into())
 }
 
-fn spawn_daemon(paths: &SessionPaths, launcher: Option<&Path>) -> Result<tokio::sync::oneshot::Receiver<()>, String> {
-  let executable = match launcher {
-    None => std::env::current_exe().map_err(|error| error.to_string())?,
-    Some(path) if path.components().count() == 1 => {
-      tokn_session_storage::find_executable(path, std::env::var_os("PATH").as_deref())
-        .ok_or("The configured Tokn Session CLI was not found on PATH")?
+fn spawn_daemon(paths: &SessionPaths, executable: Option<&Path>) -> Result<tokio::sync::oneshot::Receiver<()>, String> {
+  let executable = match executable {
+    Some(command) => {
+      let search = std::env::var_os("PATH");
+      let direct;
+      let command = if command.file_name() == Some(command.as_os_str()) {
+        command
+      } else {
+        direct = std::path::absolute(command).map_err(|error| error.to_string())?;
+        &direct
+      };
+      find_executable(command, search.as_deref()).ok_or("Could not locate the requested Tokn Session executable")?
     }
-    Some(path) => std::path::absolute(path).map_err(|error| error.to_string())?,
+    None => std::env::current_exe().map_err(|error| error.to_string())?,
   };
   let mut command = Command::new(executable);
   command
@@ -337,20 +424,79 @@ async fn stop_in(paths: &SessionPaths) -> Result<(), String> {
     }
     sleep(POLL_INTERVAL).await;
   };
-  client.invoke("stop_daemon", json!({})).await?;
-  let deadline = Instant::now() + REQUEST_TIMEOUT;
-  while read_from(paths)?.is_some_and(|endpoint| endpoint.token == client.token) {
-    if Instant::now() >= deadline {
-      return Err("Daemon shutdown is still in progress".into());
-    }
-    sleep(POLL_INTERVAL).await;
+  client.shutdown_in(paths).await.map_err(|error| error.to_string())
+}
+
+impl DaemonClient {
+  /// Stop the connected instance, even if a different one is registered later.
+  pub async fn shutdown(&self) -> Result<(), DaemonError> {
+    let paths = SessionPaths::discover().map_err(DaemonError::Unavailable)?;
+    self.shutdown_in(&paths).await
   }
-  Ok(())
+
+  async fn shutdown_in(&self, paths: &SessionPaths) -> Result<(), DaemonError> {
+    self.call_checked::<()>("stop_daemon", json!({})).await?;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    while read_from(paths)
+      .map_err(DaemonError::DeliveryUnknown)?
+      .is_some_and(|endpoint| endpoint.token == self.token)
+    {
+      if Instant::now() >= deadline {
+        return Err(DaemonError::DeliveryUnknown(
+          "Daemon shutdown is still in progress".into(),
+        ));
+      }
+      sleep(POLL_INTERVAL).await;
+    }
+    Ok(())
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn typed_errors_distinguish_a_missing_contract_and_an_unreadable_reply() {
+    use axum::{
+      Router,
+      extract::Path,
+      routing::{get, post},
+    };
+
+    let token = random_secret().unwrap();
+    let expected = token.clone();
+    let (listener, port) = crate::listener().await.unwrap();
+    let api = Router::new()
+      .route(
+        "/daemon/ready/{challenge}",
+        get(move |Path(challenge): Path<String>| {
+          let expected = expected.clone();
+          async move { readiness_proof(&expected, &challenge) }
+        }),
+      )
+      .route("/api/v1/mutate", post(|| async { "invalid JSON" }));
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let client = DaemonClient { port, token };
+    assert!(matches!(
+      client.protocol_version().await,
+      Err(DaemonError::Rejected { status: 404, .. })
+    ));
+    assert!(matches!(
+      client.call_checked::<()>("mutate", json!({})).await,
+      Err(DaemonError::DeliveryUnknown(_))
+    ));
+    assert!(matches!(
+      client.call_checked::<()>("invalid/command", json!({})).await,
+      Err(DaemonError::InvalidRequest(_))
+    ));
+    server.abort();
+    let _ = server.await;
+    assert!(matches!(
+      client.protocol_version().await,
+      Err(DaemonError::Unavailable(_))
+    ));
+  }
 
   #[tokio::test]
   async fn proof_on_a_closed_connection_cannot_authorize_another_socket() {

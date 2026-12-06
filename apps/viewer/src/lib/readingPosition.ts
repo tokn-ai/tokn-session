@@ -80,14 +80,15 @@ export function matchesReadingAnchor(event: EventSummary, anchor: ReadingAnchor)
     && event.type === anchor.type && event.timestamp === anchor.timestamp;
 }
 
-/** Load older retained turns before publishing a restored position to the UI. */
+/** Recover retained history before publishing a replacement page to the UI. */
 export async function loadReadingWindow(
   session_key: string,
-  position: ReadingPosition | null,
+  position: Pick<ReadingPosition, "anchors"> | null,
   load: (request: LoadEventPageRequest) => Promise<EventPageResponse>,
   is_current: () => boolean,
+  initial_page?: EventPageResponse,
 ): Promise<EventPageResponse> {
-  let page = await load({ session_key, window_mode: "retained", direction: "backward" });
+  let page = initial_page ?? await load({ session_key, window_mode: "retained", direction: "backward" });
   let fallback = page;
   const cursors = new Set<string>();
   while (position && is_current() && page.previous_cursor

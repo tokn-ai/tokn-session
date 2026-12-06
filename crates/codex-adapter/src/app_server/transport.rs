@@ -25,7 +25,29 @@ use tokn_interaction_core::{ErrorKind, InteractionError};
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PENDING: usize = 128;
 const MAX_INCOMING: usize = 1024;
+const PRIVATE_RPC_ID_PREFIX: &str = "tokn:private:";
 type CleanupResult = Option<Result<(), InteractionError>>;
+
+#[derive(Clone, Copy)]
+pub(super) enum ReplyMode {
+  Ordered,
+  PrivateRead,
+  PrivateOrdered,
+  PrivateThreadOpen,
+}
+
+impl ReplyMode {
+  fn id_prefix(self) -> &'static str {
+    match self {
+      Self::Ordered => "tokn:",
+      Self::PrivateRead | Self::PrivateOrdered | Self::PrivateThreadOpen => PRIVATE_RPC_ID_PREFIX,
+    }
+  }
+
+  pub(super) fn reconciles_snapshot(self) -> bool {
+    !matches!(self, Self::PrivateRead)
+  }
+}
 
 pub(super) enum Incoming {
   Notification {
@@ -44,6 +66,7 @@ pub(super) enum Incoming {
     params: Value,
     context: Option<u64>,
     mutation: bool,
+    reply_mode: ReplyMode,
     result: Result<Value, InteractionError>,
     reply: oneshot::Sender<Result<Value, InteractionError>>,
   },
@@ -63,14 +86,52 @@ struct Pending {
   params: Value,
   context: Option<u64>,
   mutation: bool,
+  reply_mode: ReplyMode,
   reply: oneshot::Sender<Result<Value, InteractionError>>,
+}
+
+pub(super) struct OwnedChild {
+  child: Child,
+  role_files: Option<super::subagents::RoleFiles>,
+}
+
+impl OwnedChild {
+  pub(super) fn new(child: Child, mut role_files: Option<super::subagents::RoleFiles>) -> Self {
+    if let Some(files) = &mut role_files {
+      files.retain_until_reaped();
+    }
+    Self { child, role_files }
+  }
+
+  pub(super) fn take_pipes(&mut self) -> Option<(tokio::process::ChildStdout, tokio::process::ChildStdin)> {
+    Some((self.child.stdout.take()?, self.child.stdin.take()?))
+  }
+
+  pub(super) async fn reap(mut self, allow_grace: bool) -> Result<(), InteractionError> {
+    let exited = allow_grace
+      && matches!(
+        tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await,
+        Ok(Ok(_))
+      );
+    if !exited {
+      let _ = self.child.start_kill();
+      tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+        .await
+        .map_err(|_| InteractionError::unavailable("Codex child cleanup timed out"))?
+        .map_err(|_| InteractionError::unavailable("Codex child cleanup failed"))?;
+    }
+    if let Some(files) = self.role_files {
+      files.remove_after_reap();
+    }
+    Ok(())
+  }
 }
 
 pub(super) struct Transport {
   writer: Arc<AsyncMutex<Option<Writer>>>,
   pending: Mutex<HashMap<RpcId, Pending>>,
   incoming: mpsc::Sender<Incoming>,
-  child: Mutex<Option<Child>>,
+  child: Mutex<Option<OwnedChild>>,
   tasks: Mutex<Vec<JoinHandle<()>>>,
   stderr: Mutex<StderrTail>,
   closed: AtomicBool,
@@ -83,7 +144,7 @@ impl Transport {
   pub(super) fn stdio<R, W>(
     reader: R,
     writer: W,
-    child: Option<Child>,
+    child: Option<OwnedChild>,
     request_timeout: Duration,
   ) -> (Arc<Self>, mpsc::Receiver<Incoming>)
   where
@@ -232,8 +293,12 @@ impl Transport {
     (transport, incoming)
   }
 
-  fn new(writer: Writer, mut child: Option<Child>, request_timeout: Duration) -> (Arc<Self>, mpsc::Receiver<Incoming>) {
-    let stderr = child.as_mut().and_then(|child| child.stderr.take());
+  fn new(
+    writer: Writer,
+    mut child: Option<OwnedChild>,
+    request_timeout: Duration,
+  ) -> (Arc<Self>, mpsc::Receiver<Incoming>) {
+    let stderr = child.as_mut().and_then(|child| child.child.stderr.take());
     let (incoming, receiver) = mpsc::channel(MAX_INCOMING + 1);
     let (cleanup, _) = watch::channel(None);
     let transport = Arc::new(Self {
@@ -270,6 +335,15 @@ impl Transport {
     (transport, receiver)
   }
 
+  pub(super) fn role_overlay(&self) -> Option<Arc<super::subagents::RoleOverlay>> {
+    let child = self.child.lock().unwrap_or_else(|error| error.into_inner());
+    child
+      .as_ref()?
+      .role_files
+      .as_ref()
+      .map(super::subagents::RoleFiles::overlay)
+  }
+
   fn track(&self, task: JoinHandle<()>) {
     let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
     if self.is_closed() {
@@ -298,6 +372,49 @@ impl Transport {
     mutation: bool,
     context: Option<u64>,
   ) -> Result<Value, InteractionError> {
+    self
+      .rpc_with_reply_mode(method, params, mutation, context, ReplyMode::Ordered)
+      .await
+  }
+
+  /// Deliver private reads in wire order without reconciling the session cache.
+  pub(super) async fn rpc_private(&self, method: &str, params: Value) -> Result<Value, InteractionError> {
+    self
+      .rpc_with_reply_mode(method, params, false, None, ReplyMode::PrivateRead)
+      .await
+  }
+
+  pub(super) async fn rpc_private_with_context(
+    &self,
+    method: &str,
+    params: Value,
+    mutation: bool,
+    context: Option<u64>,
+  ) -> Result<Value, InteractionError> {
+    self
+      .rpc_with_reply_mode(method, params, mutation, context, ReplyMode::PrivateOrdered)
+      .await
+  }
+
+  pub(super) async fn stage_thread_open(
+    &self,
+    method: &str,
+    params: Value,
+    context: Option<u64>,
+  ) -> Result<Value, InteractionError> {
+    self
+      .rpc_with_reply_mode(method, params, true, context, ReplyMode::PrivateThreadOpen)
+      .await
+  }
+
+  async fn rpc_with_reply_mode(
+    &self,
+    method: &str,
+    params: Value,
+    mutation: bool,
+    context: Option<u64>,
+    reply_mode: ReplyMode,
+  ) -> Result<Value, InteractionError> {
     let mut number = self.sequence.load(Ordering::Relaxed);
     loop {
       let next = number
@@ -311,7 +428,7 @@ impl Transport {
         Err(current) => number = current,
       }
     }
-    let id = RpcId::String(format!("tokn:{number}"));
+    let id = RpcId::String(format!("{}{number}", reply_mode.id_prefix()));
     let (reply, receive) = oneshot::channel();
     {
       let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
@@ -328,6 +445,7 @@ impl Transport {
           params: params.clone(),
           context,
           mutation,
+          reply_mode,
           reply,
         },
       );
@@ -367,6 +485,24 @@ impl Transport {
     self
       .write_value_checked(json!({"id":id,"result":result}), true, Some(cancellation))
       .await
+      .map(|_| ())
+  }
+
+  pub(super) async fn respond_to_dynamic_tool(
+    &self,
+    id: &RpcId,
+    result: Value,
+    cancellation: &watch::Receiver<bool>,
+  ) -> Result<bool, InteractionError> {
+    self
+      .write_value_checked(json!({"id":id,"result":result}), true, Some(cancellation))
+      .await
+  }
+
+  #[cfg(test)]
+  pub(super) async fn hold_writer(&self) -> impl FnOnce() + '_ {
+    let writer = self.writer.lock().await;
+    move || drop(writer)
   }
 
   pub(super) async fn respond_error(&self, id: &RpcId, code: i64, message: &str) -> Result<(), InteractionError> {
@@ -376,7 +512,7 @@ impl Transport {
   }
 
   async fn write_value(&self, value: Value, mutation: bool) -> Result<(), InteractionError> {
-    self.write_value_checked(value, mutation, None).await
+    self.write_value_checked(value, mutation, None).await.map(|_| ())
   }
 
   async fn write_value_checked(
@@ -384,7 +520,7 @@ impl Transport {
     value: Value,
     mutation: bool,
     cancellation: Option<&watch::Receiver<bool>>,
-  ) -> Result<(), InteractionError> {
+  ) -> Result<bool, InteractionError> {
     let bytes = serde_json::to_vec(&value).map_err(|_| InteractionError::invalid("Invalid Codex RPC request"))?;
     if bytes.len() > framing::MAX_FRAME_BYTES {
       return Err(InteractionError::invalid("Codex RPC request exceeds the 34 MiB limit"));
@@ -399,7 +535,7 @@ impl Transport {
       return Err(InteractionError::unavailable("Codex RPC input is closed"));
     };
     if cancellation.is_some_and(|cancel| *cancel.borrow() || cancel.has_changed().is_err()) {
-      return Ok(());
+      return Ok(false);
     }
     let mut guard = WriteGuard {
       transport: self,
@@ -421,7 +557,7 @@ impl Transport {
     .await;
     guard.complete = true;
     match result {
-      Ok(Ok(())) => Ok(()),
+      Ok(Ok(())) => Ok(true),
       _ => {
         self.disconnected("Codex RPC write failed; the connection is no longer usable".into());
         Err(transport_error(
@@ -468,9 +604,12 @@ impl Transport {
             params: pending.params,
             context: pending.context,
             mutation: pending.mutation,
+            reply_mode: pending.reply_mode,
             result: Ok(response.result),
             reply: pending.reply,
           })
+        } else if is_private_rpc_id(&response.id) {
+          Ok(())
         } else {
           self.deliver(Incoming::Native(native))
         }
@@ -491,12 +630,15 @@ impl Transport {
             params: pending.params,
             context: pending.context,
             mutation: pending.mutation,
+            reply_mode: pending.reply_mode,
             result: Err(InteractionError::new(
               ErrorKind::Rejected,
               format!("Codex RPC {}: {message}", error.error.code),
             )),
             reply: pending.reply,
           })
+        } else if is_private_rpc_id(&id) {
+          Ok(())
         } else {
           self.deliver(Incoming::Native(native))
         }
@@ -568,23 +710,8 @@ impl Transport {
           }
         }
       }
-      let result = if let Some(mut child) = child {
-        if matches!(
-          tokio::time::timeout(Duration::from_secs(2), child.wait()).await,
-          Ok(Ok(_))
-        ) {
-          Ok(())
-        } else {
-          let _ = child.start_kill();
-          tokio::time::timeout(Duration::from_secs(3), child.wait())
-            .await
-            .map_err(|_| InteractionError::unavailable("Codex child cleanup timed out"))
-            .and_then(|result| {
-              result
-                .map(|_| ())
-                .map_err(|_| InteractionError::unavailable("Codex child cleanup failed"))
-            })
-        }
+      let result = if let Some(child) = child {
+        child.reap(true).await
       } else {
         Ok(())
       };
@@ -619,10 +746,10 @@ impl Drop for Transport {
     }
     // Owned launch config also sets kill_on_drop. Attached endpoints store no child.
     if let Some(mut child) = self.child.get_mut().unwrap_or_else(|error| error.into_inner()).take() {
-      let _ = child.start_kill();
+      let _ = child.child.start_kill();
       if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
-          let _ = child.wait().await;
+          let _ = child.reap(false).await;
         });
       }
     }
@@ -658,6 +785,10 @@ impl Drop for WriteGuard<'_> {
         .disconnected("Codex RPC write was cancelled; the connection is no longer usable".into());
     }
   }
+}
+
+fn is_private_rpc_id(id: &RpcId) -> bool {
+  matches!(id, RpcId::String(value) if value.starts_with(PRIVATE_RPC_ID_PREFIX))
 }
 
 fn transport_error(mutation: bool, message: impl Into<String>) -> InteractionError {
@@ -752,6 +883,31 @@ mod tests {
     send(&mut writer, json!({"id":second["id"],"result":null})).await;
     complete_response(&mut incoming).await;
     assert!(request.await.unwrap().unwrap().is_null());
+    assert!(!transport.is_closed());
+    transport.close().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn cancelled_private_request_drops_late_results_and_errors() {
+    let (transport, mut incoming, reader, mut writer) = connection();
+    let mut reader = RpcReader::new(reader);
+    let caller = transport.clone();
+    let request = tokio::spawn(async move { caller.rpc_private("config/read", json!({})).await });
+    let first = reader.read_frame().await.unwrap().unwrap();
+    assert!(first["id"].as_str().unwrap().starts_with(PRIVATE_RPC_ID_PREFIX));
+    request.abort();
+    let _ = request.await;
+    assert!(transport.pending.lock().unwrap().is_empty());
+    send(&mut writer, json!({"id":first["id"],"result":{"private":"fixture"}})).await;
+    send(
+      &mut writer,
+      json!({"id":first["id"],"error":{"code":-32603,"message":"private fixture"}}),
+    )
+    .await;
+    send(&mut writer, json!({"method":"fixture/barrier"})).await;
+    assert!(
+      matches!(incoming.recv().await, Some(Incoming::Notification { method, .. }) if method == "fixture/barrier")
+    );
     assert!(!transport.is_closed());
     transport.close().await.unwrap();
   }
@@ -903,7 +1059,20 @@ mod tests {
   #[cfg(unix)]
   #[tokio::test]
   async fn cancelling_owned_close_preserves_shared_cleanup_and_reaps_child() {
-    use std::process::Stdio;
+    use std::{collections::BTreeMap, path::PathBuf, process::Stdio};
+
+    let project = tempfile::tempdir().unwrap();
+    let roles = [wire::CodexSubagent {
+      name: "explorer".into(),
+      description: "Harmless fixture description".into(),
+      developer_instructions: "Reply with a greeting.".into(),
+    }];
+    let files = super::super::subagents::RoleFiles::install(project.path(), &roles)
+      .unwrap()
+      .unwrap();
+    let mut config = BTreeMap::new();
+    files.overlay().apply(project.path(), &mut config).unwrap();
+    let role_path = PathBuf::from(config["agents"]["explorer"]["config_file"].as_str().unwrap());
 
     let mut child = tokio::process::Command::new("/bin/sh")
       .args(["-c", "exec /bin/sleep 60"])
@@ -917,7 +1086,12 @@ mod tests {
     let pid = child.id().unwrap();
     let reader = child.stdout.take().unwrap();
     let writer = child.stdin.take().unwrap();
-    let (transport, mut incoming) = Transport::stdio(reader, writer, Some(child), Duration::from_secs(2));
+    let (transport, mut incoming) = Transport::stdio(
+      reader,
+      writer,
+      Some(OwnedChild::new(child, Some(files))),
+      Duration::from_secs(2),
+    );
     let process_exists = || async {
       tokio::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
@@ -939,11 +1113,16 @@ mod tests {
     first_close.abort();
     assert!(first_close.await.unwrap_err().is_cancelled());
     assert!(process_exists().await);
+    assert!(
+      role_path.is_file(),
+      "private role files disappeared before the child was reaped"
+    );
     tokio::time::timeout(Duration::from_secs(10), transport.close())
       .await
       .expect("shared owned-process cleanup did not finish")
       .unwrap();
     assert!(!process_exists().await, "owned process was not killed and reaped");
+    assert!(!role_path.exists(), "private role files survived the reaped child");
     tokio::time::timeout(Duration::from_millis(200), transport.close())
       .await
       .expect("completed cleanup was not shared with later callers")

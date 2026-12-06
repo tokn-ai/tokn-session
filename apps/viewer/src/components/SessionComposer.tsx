@@ -110,10 +110,14 @@ export function SessionComposer({ session, on_accepted, input_refresh_key, model
     {status_text && <span>{status_text}</span>}
     {read_only && !shared_desktop_failure && !input.checking && input.availability?.message && input.availability.message !== status_text
       ? <span>{input.availability.message}</span> : null}
-    {input.delivery_uncertain && <button className="text-button" onClick={() => {
-      input.editMessage();
-      requestAnimationFrame(() => textarea.current?.focus());
-    }} type="button">Edit message</button>}
+    {input.delivery_uncertain && <>
+      <button className="text-button" onClick={input.checkDelivery} disabled={input.checking_delivery}
+        type="button">{input.checking_delivery ? "Checking delivery…" : "Check delivery"}</button>
+      <button className="text-button" type="button" onClick={() => {
+        input.editDraft();
+        requestAnimationFrame(() => textarea.current?.focus());
+      }}>Edit draft</button>
+    </>}
     {read_only && !shared_desktop_failure && <button className="text-button composer-read-only__retry" disabled={input.checking}
       onClick={(event) => retryAvailability(event.currentTarget)} type="button"><RefreshIcon />Retry availability</button>}
   </div>;

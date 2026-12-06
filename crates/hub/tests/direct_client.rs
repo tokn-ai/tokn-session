@@ -966,13 +966,20 @@ async fn native_direct_records_survive_hub_shutdown_and_keep_host_authorization(
     .await
     .unwrap();
   assert_eq!(response["received"], payload);
-  assert!(
-    manager
-      .request(&info.connection_id, "submit_session_input", json!({"text":"deny"}))
-      .await
-      .unwrap_err()
-      .contains("control")
-  );
+  for command in [
+    "submit_session_input",
+    "prepare_session_input_receipt",
+    "lookup_session_input_receipt",
+  ] {
+    assert!(
+      manager
+        .request(&info.connection_id, command, json!({"text":"deny"}))
+        .await
+        .unwrap_err()
+        .contains("control"),
+      "{command} must require control"
+    );
+  }
   harness.hub_state.tunnels.shutdown();
   harness.tasks[1].abort();
   let response = manager

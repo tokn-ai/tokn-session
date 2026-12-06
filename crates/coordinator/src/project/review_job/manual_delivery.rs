@@ -9,7 +9,7 @@ use tokn_session_storage::{read_private_json, update_private_json};
 use uuid::Uuid;
 
 use crate::{
-  managed::{ActionStatus, Delivery, Receipt, follow_up_fingerprint},
+  managed::{ActionStatus, Delivery, Receipt, follow_up_fingerprints},
   runs::{Run, absolute_destination},
 };
 
@@ -57,6 +57,8 @@ struct Attempt {
   feedback: [u8; 32],
   session: [u8; 32],
   input: [u8; 32],
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  daemon_input: Option<[u8; 32]>,
   phase: Phase,
 }
 
@@ -321,6 +323,7 @@ impl AttemptFile {
     );
     let repeating = previous.filter(|attempt| attempt.claim_revision == feedback.revision);
     let action_id = repeating.map_or_else(Uuid::new_v4, |attempt| attempt.action_id);
+    let fingerprints = follow_up_fingerprints(action_id, prompt, DELIVERY)?;
     let attempt = Attempt {
       version: VERSION,
       scope: self.scope,
@@ -329,15 +332,23 @@ impl AttemptFile {
       worker: worker_identity(run)?,
       feedback: feedback_identity(link, feedback)?,
       session: session_identity(receipt)?,
-      input: follow_up_fingerprint(action_id, prompt, DELIVERY)?,
+      input: fingerprints.intent,
+      daemon_input: Some(fingerprints.daemon),
       phase: Phase::Prepared,
     };
     if let Some(repeating) = repeating {
       ensure!(
-        repeating == attempt,
+        Attempt {
+          daemon_input: repeating.daemon_input.or(attempt.daemon_input),
+          ..repeating
+        } == attempt,
         "The saved feedback delivery changed before the claim was confirmed"
       );
-      return Ok(repeating);
+      if repeating.daemon_input.is_none() {
+        // Only an exact, still-prepared legacy attempt can adopt a new digest.
+        self.save(Some(&repeating), &attempt)?;
+      }
+      return Ok(attempt);
     }
     ensure!(
       previous.is_none_or(|saved| saved.claim_revision < feedback.revision),
@@ -428,7 +439,9 @@ impl Attempt {
     match self.phase {
       Phase::Prepared | Phase::NotSent => Ok(Some(DeliveryOutcome::NotSent)),
       Phase::Delivered => Ok(Some(DeliveryOutcome::Delivered)),
-      Phase::MayHaveSubmitted => Ok(action_outcome(lookup(self.action_id, self.input).await?)),
+      Phase::MayHaveSubmitted => Ok(action_outcome(
+        lookup(self.action_id, self.daemon_input.unwrap_or(self.input)).await?,
+      )),
     }
   }
 }

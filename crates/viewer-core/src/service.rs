@@ -40,9 +40,12 @@ mod agent_activity;
 mod compaction;
 mod event_filter;
 mod goal_projection;
+mod grok_project_override;
 mod image_resources;
 mod input;
 mod managed_sessions;
+mod mcp_capabilities;
+pub use mcp_capabilities::{SessionMcpAvailability, SessionMcpCapabilities, SessionMcpRuntime};
 #[cfg(test)]
 mod project_discovery_tests;
 mod session_creation;
@@ -57,11 +60,35 @@ mod rpc_questions;
 pub use bound_input::BoundInputRequest;
 mod rpc_runtimes;
 mod runtimes;
+mod session_app_tools;
+pub use session_app_tools::{RespondSessionAppToolCallRequest, SessionAppToolCalls};
 mod session_control;
+mod session_control_support;
+pub use session_control_support::{SessionControlAvailability, SessionControlRuntime};
+mod session_extensions;
 mod session_interactions;
+pub use session_extensions::{
+  CancelSessionSubagentRequest, CodexMcpServerStatus, CodexMcpServerStatusRequest, CompareSessionGrokSubagentsRequest,
+  CompareSessionMcpConfigurationRequest, ReplaceSessionMcpServersRequest, SessionAttachment,
+  SessionGrokSubagentConfiguration, SessionGrokSubagentConfigurationMatch, SessionMcpCatalog, SessionMcpConfiguration,
+  SessionMcpConfigurationMatch, SessionMcpReplacementReceipt, SessionSubagents, SetSessionGrokSubagentsRequest,
+  SetSessionMcpConfigurationRequest,
+};
 mod session_models;
+mod subagent_capabilities;
+pub use subagent_capabilities::SessionSubagentCapabilities;
 mod trajectory_state;
 mod windows;
+mod zcode_mcp_apply;
+mod zcode_subagent_config;
+pub use zcode_mcp_apply::{
+  PrepareSessionMcpApplyRequest, PreparedSessionMcpApply, SessionMcpApplyReceipt, SessionMcpApplyStatus,
+};
+pub use zcode_subagent_config::{
+  CompareSessionZCodeSubagentConfigurationRequest, SessionZCodeSubagentConfiguration,
+  SessionZCodeSubagentConfigurationMatch, SetSessionZCodeSubagentConfigurationRequest, ZCodeStockSubagentModels,
+  ZCodeSubagentAttachment, ZCodeSubagentConfiguration, ZCodeSubagentModel, ZCodeSubagentProfile, ZCodeSubagentSource,
+};
 
 use agent_activity::{ActivityTargets, agent_activity_card_summary};
 
@@ -763,6 +790,13 @@ impl ViewerService {
         .map_err(|error| error.to_string())?
         .join(session_directory)
     };
+    if owner == crate::runtimes::RuntimeOwnership::Daemon {
+      service.input_broker = crate::input::InputBroker(
+        tokn_interaction_core::admission::InputBroker::with_message_receipt_journal(
+          session_directory.join("input-receipts/receipts.sqlite3"),
+        ),
+      );
+    }
     service.sessions = crate::session_supervisor::SessionSupervisor::new_with_codex_human_command_reviewer(
       Some(session_directory),
       service.interactions.clone(),
@@ -5215,7 +5249,7 @@ fn trajectory_card_summary(trajectory: &Trajectory, events: &[AgentEvent]) -> Tr
     .and_then(|((_, start), (_, end))| (end >= start).then(|| end.abs_diff(start).to_string()));
 
   TrajectoryCardSummary {
-    status,
+    status: status.into(),
     event_count: trajectory.entries.len(),
     source_event_count: indices.len(),
     reasoning_count,
@@ -5243,10 +5277,10 @@ fn trajectory_tool_previews(trajectory: &Trajectory) -> Vec<TrajectoryToolPrevie
       };
       let label = tool_operation_summary(operation, present_string(operation.tool_name.as_deref()));
       Some(TrajectoryToolPreview {
-        kind: tool_kind_label(operation.tool_kind),
+        kind: tool_kind_label(operation.tool_kind).into(),
         label: normalize_one_line_text(&label, MAX_TRAJECTORY_TOOL_LABEL_CHARS)
           .unwrap_or_else(|| "Tool operation".to_owned()),
-        status: tool_operation_status_label(operation),
+        status: tool_operation_status_label(operation).into(),
       })
     })
     .take(MAX_TRAJECTORY_TOOL_PREVIEWS)
@@ -9451,7 +9485,7 @@ mod tests {
   /// Seeds only the durable metadata surface for tests that exercise sidebar
   /// behavior. It deliberately does not call the repository: that mirrors a
   /// fully indexed app startup and makes unexpected provider reads observable.
-  fn service_with_indexed_headers(
+  pub(super) fn service_with_indexed_headers(
     repository: Arc<dyn ViewerRepository>,
     provider_headers: Vec<(ViewerProvider, Vec<SessionHeader>)>,
   ) -> ViewerService {

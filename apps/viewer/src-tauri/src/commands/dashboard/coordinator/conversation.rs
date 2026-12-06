@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tauri::{Runtime, State, WebviewWindow};
 use tokn_coordinator::workspace::{WorkspaceConnection, WorkspaceCoordinatorConversation, WorkspaceError};
-use tokn_session_daemon::DaemonClient;
-use tokn_viewer_core::{
-  interactions::{InteractionResponse, PermissionDecision, SessionInteractions},
-  model::ViewerProvider,
+use tokn_session_sdk::{
+  Client, InputDeliveryStatus, InteractionResponse, PermissionDecision,
+  viewer::{
+    EventPage, EventPageRequest, HistoryWindowMode, PageDirection, RespondSessionInteractionRequest,
+    SessionInteractions, SessionInteractionsRequest, ViewerProvider,
+  },
 };
 use uuid::Uuid;
 
@@ -56,11 +57,9 @@ struct CoordinatorTimeline {
 }
 
 // Only the text and display metadata used by the private timeline cross IPC.
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 struct CoordinatorEvent {
   event_key: String,
-  #[serde(skip_serializing)]
-  slot_key: Option<String>,
   #[serde(rename = "type")]
   event_type: String,
   timestamp: Option<String>,
@@ -68,51 +67,40 @@ struct CoordinatorEvent {
   title: String,
   summary: String,
   summary_truncated: bool,
-  #[serde(skip_serializing)]
-  is_hidden: bool,
   is_bookkeeping: bool,
 }
 
-#[derive(Deserialize)]
-struct RecentEventPage {
-  events: Vec<CoordinatorEvent>,
-  previous_cursor: Option<String>,
-  total_events: usize,
-}
-
-impl From<RecentEventPage> for CoordinatorTimeline {
-  fn from(page: RecentEventPage) -> Self {
-    let mut events: Vec<_> = page.events.into_iter().filter(|event| !event.is_hidden).collect();
+impl From<EventPage> for CoordinatorTimeline {
+  fn from(page: EventPage) -> Self {
+    let events: Vec<_> = page.events.into_iter().filter(|event| !event.is_hidden).collect();
     let earlier_events = events.len().saturating_sub(RECENT_EVENTS);
-    events.drain(..earlier_events);
-    for event in &mut events {
-      // Only the display position is needed, so keep the source generation private.
-      if let Some(slot) = event.slot_key.take() {
-        event.event_key = slot;
-      }
-    }
     Self {
-      events,
+      events: events
+        .into_iter()
+        .skip(earlier_events)
+        .map(|event| CoordinatorEvent {
+          // A retained window uses its display position, keeping the source generation private.
+          event_key: event.slot_key.unwrap_or(event.event_key),
+          event_type: event.event_type,
+          timestamp: event.timestamp,
+          role: event.role,
+          title: event.title,
+          summary: event.summary,
+          summary_truncated: event.summary_truncated,
+          is_bookkeeping: event.is_bookkeeping,
+        })
+        .collect(),
       total_events: page.total_events,
       has_earlier: page.previous_cursor.is_some() || earlier_events > 0,
     }
   }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct CoordinatorInteractionReceipt {
   request_id: Uuid,
-  status: InteractionDelivery,
+  status: InputDeliveryStatus,
   message: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum InteractionDelivery {
-  Accepted,
-  NotSent,
-  Unknown,
-  Pending,
 }
 
 #[tauri::command]
@@ -135,15 +123,16 @@ pub(crate) async fn swarm_coordinator_conversation<R: Runtime>(
           return Ok(None);
         };
         let daemon = coordinator_daemon().await?;
-        let page: RecentEventPage = daemon
-          .call(
-            "load_event_page",
-            json!({"request": {
-              "session_key": conversation.session.session_key,
-              "window_mode": "retained",
-              "direction": "backward",
-            }}),
-          )
+        let page = daemon
+          .viewer()
+          .load_event_page(EventPageRequest {
+            session_key: conversation.session.session_key.clone(),
+            window_mode: Some(HistoryWindowMode::Retained),
+            cursor: None,
+            offset: None,
+            direction: PageDirection::Backward,
+            limit: None,
+          })
           .await
           .map_err(|_| WorkspaceError::CoordinatorUnavailable)?;
         verify_conversation(workspace, &conversation).await?;
@@ -219,32 +208,35 @@ pub(crate) async fn swarm_respond_coordinator_interaction<R: Runtime>(
           .ok_or(WorkspaceError::CoordinatorUnavailable)?;
         // The daemon checks the exact callback and runtime for new answers.
         // Retry receipts may remain available after the callback closes.
-        let receipt: CoordinatorInteractionReceipt = daemon
-          .call(
-            "respond_session_interaction",
-            json!({"request": {
-              "session_key": conversation.session.session_key,
-              "request_id": request.request_id,
-              "runtime_id": request.runtime_id,
-              "instance_id": request.instance_id,
-              "interaction_id": request.interaction_id,
-              "response": request.response,
-            }}),
-          )
+        let receipt = daemon
+          .viewer()
+          .respond_session_interaction(RespondSessionInteractionRequest {
+            session_key: conversation.session.session_key.clone(),
+            request_id: request.request_id.to_string(),
+            runtime_id: request.runtime_id,
+            instance_id: request.instance_id,
+            interaction_id: request.interaction_id,
+            child_session_id: None,
+            response: request.response,
+          })
           .await
           .map_err(|_| WorkspaceError::CoordinatorUnconfirmed)?;
-        if receipt.request_id != request.request_id {
+        if Uuid::parse_str(&receipt.request_id).ok() != Some(request.request_id) {
           return Err(WorkspaceError::CoordinatorUnconfirmed);
         }
         verify_conversation(workspace, &conversation).await?;
-        Ok(receipt)
+        Ok(CoordinatorInteractionReceipt {
+          request_id: request.request_id,
+          status: receipt.status,
+          message: receipt.message,
+        })
       },
     )
     .await
 }
 
-async fn coordinator_daemon() -> Result<DaemonClient, WorkspaceError> {
-  tokn_session_daemon::discover()
+async fn coordinator_daemon() -> Result<Client, WorkspaceError> {
+  Client::connect()
     .await
     .map_err(|_| WorkspaceError::CoordinatorUnavailable)?
     .ok_or(WorkspaceError::CoordinatorUnavailable)
@@ -263,12 +255,12 @@ async fn verify_conversation(
   Ok(())
 }
 
-async fn list_interactions(daemon: &DaemonClient, session_key: &str) -> Result<SessionInteractions, WorkspaceError> {
-  let interactions: SessionInteractions = daemon
-    .call(
-      "list_session_interactions",
-      json!({"request": {"session_key": session_key}}),
-    )
+async fn list_interactions(daemon: &Client, session_key: &str) -> Result<SessionInteractions, WorkspaceError> {
+  let interactions = daemon
+    .viewer()
+    .list_session_interactions(SessionInteractionsRequest {
+      session_key: session_key.to_owned(),
+    })
     .await
     .map_err(|_| WorkspaceError::CoordinatorUnavailable)?;
   if interactions.session_key != session_key {
@@ -294,23 +286,40 @@ fn permits_response(response: &InteractionResponse) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
+  use tokn_session_sdk::viewer::EventSummary;
+  use tokn_viewer_core::{model::HistoryStatus, models::SessionModelState};
+
+  fn page(events: Vec<EventSummary>, previous_cursor: Option<String>, total_events: usize) -> EventPage {
+    EventPage {
+      current_model: SessionModelState::unknown(),
+      events,
+      next_cursor: None,
+      previous_cursor,
+      total_events,
+      history_status: HistoryStatus::Complete,
+      follow_error: None,
+      attention_revision: None,
+      outstanding_questions: Vec::new(),
+    }
+  }
 
   #[test]
   fn coordinator_timeline_does_not_forward_related_session_locators() {
-    let page: RecentEventPage = serde_json::from_value(json!({
-      "events": [{
+    let events = serde_json::from_value(json!([
+      {
         "event_key": "window.v1.private.event.v1.3", "slot_key": "event.v1.3",
-        "type": "agent_activity", "title": "Started work", "summary": "Assigned work",
+        "provider": "grok", "type": "agent_activity", "title": "Started work", "summary": "Assigned work",
         "summary_truncated": false, "is_hidden": false, "is_bookkeeping": false,
-        "agent_activity": { "target": { "session_key": "unrelated local locator" } }
-      }, {
-        "event_key": "event.v1.4", "type": "message", "title": "Placeholder", "summary": "Hidden row",
+        "agent_activity": {"kind": "spawn", "target_session_id": "unrelated local locator"}
+      },
+      {
+        "event_key": "event.v1.4", "provider": "grok", "type": "message", "title": "Placeholder", "summary": "Hidden row",
         "summary_truncated": false, "is_hidden": true, "is_bookkeeping": false
-      }],
-      "previous_cursor": "events.v1.2",
-      "total_events": 3
-    }))
+      },
+    ]))
     .unwrap();
+    let page = page(events, Some("events.v1.2".into()), 3);
     let display = serde_json::to_value(CoordinatorTimeline::from(page)).unwrap();
     assert_eq!(display["events"].as_array().unwrap().len(), 1);
     assert_eq!(display["events"][0]["event_key"], "event.v1.3");
@@ -323,24 +332,16 @@ mod tests {
   #[test]
   fn coordinator_timeline_keeps_newest_visible_window() {
     let events = (0..RECENT_EVENTS + 3)
-      .map(|position| CoordinatorEvent {
-        event_key: position.to_string(),
-        slot_key: None,
-        event_type: "message".into(),
-        timestamp: None,
-        role: None,
-        title: String::new(),
-        summary: String::new(),
-        summary_truncated: false,
-        is_hidden: position == 1,
-        is_bookkeeping: false,
+      .map(|position| {
+        serde_json::from_value(json!({
+          "event_key": position.to_string(), "provider": "grok", "type": "message",
+          "title": "", "summary": "", "summary_truncated": false, "is_hidden": position == 1,
+          "is_bookkeeping": false
+        }))
+        .unwrap()
       })
       .collect();
-    let timeline = CoordinatorTimeline::from(RecentEventPage {
-      events,
-      previous_cursor: None,
-      total_events: RECENT_EVENTS + 3,
-    });
+    let timeline = CoordinatorTimeline::from(page(events, None, RECENT_EVENTS + 3));
     assert!(timeline.has_earlier);
     assert_eq!(timeline.events.len(), RECENT_EVENTS);
     assert_eq!(timeline.events[0].event_key, "3");

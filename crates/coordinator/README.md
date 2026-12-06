@@ -2,6 +2,8 @@
 
 `tokn-coordinator` shares live projects and runs local agent jobs through
 `tokn-session`. Dashboard is its team workspace in the Viewer desktop app.
+Use a matching `tokn-session` executable from the same build. Coordinator
+uses the version-checked local Session SDK for worker and coordinator sessions.
 
 Build both commands and put them on `PATH`, or pass `--tokn-session` with the
 path to the required session binary.

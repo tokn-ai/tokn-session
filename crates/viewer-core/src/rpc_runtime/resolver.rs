@@ -22,13 +22,7 @@ impl RuntimeResolver {
     cwd: &Path,
     selected: Option<&core_runtime::RuntimeSelection>,
   ) -> Result<RuntimePlan, String> {
-    if provider == Provider::Pi {
-      return Err("Pi uses its verified managed-session driver".into());
-    }
-    if !cwd.is_absolute() || !cwd.is_dir() {
-      return Err("This session needs an existing absolute working directory".into());
-    }
-    let canonical_cwd = std::fs::canonicalize(cwd).map_err(|_| "The session working directory is unavailable")?;
+    let canonical_cwd = resolve_directory(provider, cwd)?;
     let profile = if let Some(selection) = selected {
       self.resolve_profile(&selection.profile_id, selection.expected_revision)?
     } else {
@@ -36,17 +30,50 @@ impl RuntimeResolver {
       if let Some(profile) = select_profile(&saved, provider, &canonical_cwd)? {
         self.profiles.resolve_at_revision(&profile.profile_id, saved.revision)?
       } else {
-        let environment = self
-          .discovery_environment
-          .lock()
-          .unwrap_or_else(|error| error.into_inner())
-          .clone()
-          .unwrap_or_else(discovery::DiscoveryEnvironment::current);
-        let profile = discovery::builtin_profile(provider, &canonical_cwd, &environment, self.tool_store.as_ref())?;
+        let profile = self.discover(provider, &canonical_cwd)?;
         self.pin_builtin_profile(profile.clone())?;
         profile
       }
     };
+    self.plan_for_profile(provider, cwd, &canonical_cwd, profile)
+  }
+
+  pub fn resolve_recorded_plan(&self, provider: Provider, cwd: &Path, profile_id: &str) -> Result<RuntimePlan, String> {
+    let id =
+      uuid::Uuid::parse_str(profile_id).map_err(|_| "The runtime profile recorded for this session is invalid")?;
+    let canonical_cwd = resolve_directory(provider, cwd)?;
+    let saved = self.profiles.snapshot()?;
+    let profile = if saved.profiles.iter().any(|profile| profile.profile_id == profile_id) {
+      self.profiles.resolve_at_revision(profile_id, saved.revision)?
+    } else if id.get_version() == Some(uuid::Version::Custom) {
+      // Rediscovery follows a local executable upgrade while bypassing saved
+      // defaults. Pin the freshly discovered binary until activation.
+      let profile = self.discover(provider, &canonical_cwd)?;
+      self.pin_builtin_profile(profile.clone())?;
+      profile
+    } else {
+      return Err("The saved runtime profile for this session no longer exists".into());
+    };
+    self.plan_for_profile(provider, cwd, &canonical_cwd, profile)
+  }
+
+  fn discover(&self, provider: Provider, cwd: &Path) -> Result<RpcResolvedProfile, String> {
+    let environment = self
+      .discovery_environment
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .clone()
+      .unwrap_or_else(discovery::DiscoveryEnvironment::current);
+    discovery::builtin_profile(provider, cwd, &environment, self.tool_store.as_ref())
+  }
+
+  fn plan_for_profile(
+    &self,
+    provider: Provider,
+    cwd: &Path,
+    canonical_cwd: &Path,
+    profile: RpcResolvedProfile,
+  ) -> Result<RuntimePlan, String> {
     if profile.profile.provider != provider {
       return Err("The chosen runtime belongs to another agent".into());
     }
@@ -195,6 +222,16 @@ impl RuntimeResolver {
       expected_revision: 0,
     })
   }
+}
+
+fn resolve_directory(provider: Provider, cwd: &Path) -> Result<PathBuf, String> {
+  if provider == Provider::Pi {
+    return Err("Pi uses its verified managed-session driver".into());
+  }
+  if !cwd.is_absolute() || !cwd.is_dir() {
+    return Err("This session needs an existing absolute working directory".into());
+  }
+  std::fs::canonicalize(cwd).map_err(|_| "The session working directory is unavailable".into())
 }
 
 fn select_profile<'a>(

@@ -567,8 +567,10 @@ mod tests {
     assert_eq!(serialized["delivery_mode"], "queue");
     let recovered: ImportInput = serde_json::from_value(serialized)?;
     assert!(matches!(recovered.delivery(), Some(Delivery::Queue)));
-    let fingerprint =
-      |input: &ImportInput| crate::managed::follow_up_fingerprint(action, &input.prompt, input.delivery());
+    let fingerprint = |input: &ImportInput| {
+      crate::managed::follow_up_fingerprints(action, &input.prompt, input.delivery())
+        .map(|fingerprints| fingerprints.daemon)
+    };
     assert_eq!(fingerprint(&queued)?, fingerprint(&recovered)?);
 
     let grok: ImportInput = serde_json::from_value(json!({ "prompt": prompt, "routed": true }))?;

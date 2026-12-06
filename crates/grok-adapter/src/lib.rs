@@ -1,15 +1,20 @@
 //! Managed Grok CLI interaction through ACP v1.
 mod coordinator_mcp;
 mod grok;
+mod mcp;
 mod models;
 mod permissions;
+mod plugins;
+mod queue;
 mod session;
+mod subagents;
 mod transport;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
   collections::BTreeMap,
+  fmt,
   path::PathBuf,
   sync::{
     Arc, Mutex, Weak,
@@ -18,7 +23,7 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokn_acp_protocol as acp;
-use tokn_grok_protocol::acp as grok_acp;
+use tokn_grok_protocol::{GrokWebPolicy, acp as grok_acp, subagents::GrokSubagent};
 use tokn_interaction_core::*;
 
 pub struct LaunchOptions {
@@ -27,6 +32,35 @@ pub struct LaunchOptions {
   pub arguments: Vec<String>,
   pub directory: PathBuf,
   pub environment: BTreeMap<String, String>,
+}
+
+/// A startup failure with evidence that the runtime slot can be released.
+#[derive(Debug)]
+pub struct GrokLaunchError {
+  pub error: InteractionError,
+  /// The launch stopped before spawning, or the spawned child was reaped.
+  pub cleanup_confirmed: bool,
+}
+
+impl GrokLaunchError {
+  fn not_started(error: InteractionError) -> Self {
+    Self {
+      error,
+      cleanup_confirmed: true,
+    }
+  }
+}
+
+impl fmt::Display for GrokLaunchError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.error.fmt(formatter)
+  }
+}
+
+impl std::error::Error for GrokLaunchError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    Some(&self.error)
+  }
 }
 
 #[derive(Clone, Debug)]
@@ -50,21 +84,26 @@ impl Drop for Lease {
 }
 
 struct Prompt {
-  token: String,
-  admission: watch::Sender<Option<Result<Option<String>, InteractionError>>>,
+  delivery: DeliveryMode,
+  observed: bool,
+  admission: watch::Sender<Option<Result<InputDisposition, InteractionError>>>,
 }
 struct Session {
   state: SessionState,
   models: Vec<ModelChoice>,
   model_route: models::Route,
-  prompt: Option<Prompt>,
+  prompts: BTreeMap<String, Prompt>,
+  queue: Option<queue::NativeQueue>,
+  initial_mcp: Option<mcp::McpBaseline>,
 }
 struct Inner {
   descriptor: Mutex<RuntimeDescriptor>,
   directory: PathBuf,
   transport: transport::Transport,
+  package: Option<plugins::ProcessPackage>,
   native: Mutex<acp::AgentCapabilities>,
   agent: Mutex<Option<acp::AgentInfo>>,
+  root_questions: AtomicBool,
   sessions: Mutex<BTreeMap<String, Session>>,
   binding: AsyncMutex<()>,
   dispatch: Arc<AsyncMutex<()>>,
@@ -77,31 +116,73 @@ struct Inner {
 
 impl GrokAdapter {
   pub async fn launch(options: LaunchOptions) -> Result<Self, InteractionError> {
-    Self::launch_inner(options, None).await
+    Self::launch_with_web_policy(options, GrokWebPolicy::Inherit).await
+  }
+
+  /// Start an owned Grok process with the requested native web tool policy.
+  /// A non-default policy requires a verified Grok shell version.
+  pub async fn launch_with_web_policy(
+    options: LaunchOptions,
+    web_policy: GrokWebPolicy,
+  ) -> Result<Self, InteractionError> {
+    Self::launch_with_web_policy_and_cleanup(options, web_policy)
+      .await
+      .map_err(|failure| failure.error)
+  }
+
+  /// Start an owned Grok process and report whether cleanup was confirmed on failure.
+  pub async fn launch_with_web_policy_and_cleanup(
+    options: LaunchOptions,
+    web_policy: GrokWebPolicy,
+  ) -> Result<Self, GrokLaunchError> {
+    Self::launch_with_extensions_and_cleanup(options, web_policy, &[]).await
+  }
+
+  /// Start an owned process with native web settings and one private subagent package.
+  pub async fn launch_with_extensions_and_cleanup(
+    options: LaunchOptions,
+    web_policy: GrokWebPolicy,
+    subagents: &[GrokSubagent],
+  ) -> Result<Self, GrokLaunchError> {
+    Self::launch_inner(options, web_policy, subagents, None).await
   }
 
   /// Reserve a dedicated Grok process for one conversation using host-provided tools.
   pub async fn launch_coordinator(
     options: LaunchOptions,
     endpoint: CoordinatorToolEndpoint,
-  ) -> Result<Self, InteractionError> {
-    let coordinator_mcp = coordinator_mcp::CoordinatorMcp::new(endpoint)?;
-    Self::launch_inner(options, Some(coordinator_mcp)).await
+    web_policy: GrokWebPolicy,
+  ) -> Result<Self, GrokLaunchError> {
+    let coordinator_mcp = coordinator_mcp::CoordinatorMcp::new(endpoint).map_err(GrokLaunchError::not_started)?;
+    Self::launch_inner(options, web_policy, &[], Some(coordinator_mcp)).await
   }
 
   async fn launch_inner(
     options: LaunchOptions,
+    web_policy: GrokWebPolicy,
+    subagents: &[GrokSubagent],
     coordinator_mcp: Option<coordinator_mcp::CoordinatorMcp>,
-  ) -> Result<Self, InteractionError> {
+  ) -> Result<Self, GrokLaunchError> {
     if options.runtime_id.is_empty() || !options.directory.is_absolute() || !options.directory.is_dir() {
-      return Err(InteractionError::invalid(
+      return Err(GrokLaunchError::not_started(InteractionError::invalid(
         "Grok requires a runtime ID and absolute project directory",
-      ));
+      )));
     }
-    validate_arguments(&options.arguments)?;
+    validate_arguments(&options.arguments).map_err(GrokLaunchError::not_started)?;
     let directory = std::fs::canonicalize(&options.directory)
-      .map_err(|_| InteractionError::invalid("Grok project directory is unavailable"))?;
-    let (transport, stdout) = transport::Transport::launch(&options, coordinator_mcp.is_some())?;
+      .map_err(|_| GrokLaunchError::not_started(InteractionError::invalid("Grok project directory is unavailable")))?;
+    let package = plugins::ProcessPackage::install(&directory, subagents).map_err(GrokLaunchError::not_started)?;
+    // ACP launch can fail while installing async pipes after spawning.
+    let (transport, stdout) = transport::Transport::launch(
+      &options,
+      web_policy,
+      package.as_ref().map(plugins::ProcessPackage::path),
+      coordinator_mcp.is_some(),
+    )
+    .map_err(|error| GrokLaunchError {
+      error,
+      cleanup_confirmed: false,
+    })?;
     let (events, _) = broadcast::channel(256);
     let inner = Arc::new(Inner {
       descriptor: Mutex::new(RuntimeDescriptor {
@@ -113,8 +194,10 @@ impl GrokAdapter {
       }),
       directory,
       transport,
+      package,
       native: Mutex::new(Default::default()),
       agent: Mutex::new(None),
+      root_questions: AtomicBool::new(false),
       sessions: Mutex::new(BTreeMap::new()),
       binding: AsyncMutex::new(()),
       dispatch: Arc::new(AsyncMutex::new(())),
@@ -143,22 +226,40 @@ impl GrokAdapter {
       let metadata = grok_acp::ResponseMetadata::from_response(&value);
       grok::verify_directory(metadata, &inner.directory)?;
       let mut result = decode::<acp::InitializeResult>(value.clone(), false)?;
-      if result.agent_info.is_none() {
-        result.agent_info = grok::agent_info(metadata);
-      }
-      Ok(result)
-    });
-    let initialization = match initialization {
-      Ok(result) if result.protocol_version == acp::PROTOCOL_VERSION => result,
-      Ok(_) => {
-        inner.transport.close().await?;
+      if result.protocol_version != acp::PROTOCOL_VERSION {
         return Err(InteractionError::unsupported(
           "Grok requires an unsupported ACP version",
         ));
       }
+      if result.agent_info.is_none() {
+        result.agent_info = grok::agent_info(metadata);
+      }
+      let grok_shell = value["_meta"]["grokShell"] == true;
+      if !web_policy.is_inherited()
+        && !(grok_shell && metadata.agent_version == Some(grok_acp::TESTED_WEB_POLICY_VERSION))
+      {
+        return Err(InteractionError::unsupported(
+          "Disabling Grok's native web tools requires the verified Grok Build 1.0.96 shell",
+        ));
+      }
+      if inner.package.is_some() && !plugins::supported(grok_shell, metadata.agent_version) {
+        return Err(InteractionError::unsupported(
+          "Private subagent packages require the verified Grok Build 1.0.96 shell",
+        ));
+      }
+      let native_queue = queue::supported(grok_shell, metadata.agent_version);
+      let child_permissions = grok_shell && metadata.agent_version == Some(grok_acp::TESTED_CHILD_PERMISSION_VERSION);
+      let root_questions = grok_shell && metadata.agent_version == Some(grok_acp::TESTED_QUESTION_VERSION);
+      Ok((result, grok_shell, native_queue, child_permissions, root_questions))
+    });
+    let (initialization, grok_shell, native_queue, child_permissions, root_questions) = match initialization {
+      Ok(initialization) => initialization,
       Err(error) => {
-        let _ = inner.transport.close().await;
-        return Err(error);
+        let cleanup_confirmed = inner.close_transport().await.is_ok();
+        return Err(GrokLaunchError {
+          error,
+          cleanup_confirmed,
+        });
       }
     };
     let mut capabilities = Capabilities::default()
@@ -169,28 +270,154 @@ impl GrokAdapter {
       .with(Operation::CancelTurn)
       .with(Operation::PendingInteractions)
       .with(Operation::Respond);
+    if grok_shell {
+      capabilities = capabilities.with(Operation::ListMcpServers);
+      if inner.coordinator_mcp.is_none() {
+        capabilities = capabilities
+          .with(Operation::ReplaceMcpServers)
+          .with(Operation::ListSubagents)
+          .with(Operation::CancelSubagent);
+      }
+    }
+    if native_queue {
+      capabilities = capabilities.with(Operation::Queue);
+    }
+    if child_permissions && inner.coordinator_mcp.is_none() {
+      capabilities = capabilities.with(Operation::ChildInteractions);
+    }
     capabilities.image_input = initialization.agent_capabilities.prompt_capabilities.image;
     inner.descriptor.lock().unwrap().capabilities = capabilities;
     *inner.native.lock().unwrap() = initialization.agent_capabilities;
     *inner.agent.lock().unwrap() = initialization.agent_info;
+    inner.root_questions.store(root_questions, Ordering::Release);
     let lease = Arc::new(Lease(Arc::downgrade(&inner)));
     Ok(Self { inner, _lease: lease })
   }
 
-  pub async fn create_session(&self, model: Option<ModelIdentity>) -> Result<CreatedSession, InteractionError> {
-    self.inner.bind(None, model).await
+  /// Verify that these definitions match the isolated process configuration.
+  pub fn validate_startup_subagents(&self, subagents: &[GrokSubagent]) -> Result<(), InteractionError> {
+    self.inner.validate_startup_subagents(subagents)
   }
+
+  pub async fn create_session(&self, model: Option<ModelIdentity>) -> Result<CreatedSession, InteractionError> {
+    self.inner.bind(None, model, None, &[]).await
+  }
+  /// Configure client MCP servers on the native session creation request.
+  /// The first prompt waits for these endpoints to become ready.
+  pub async fn create_session_with_mcp(
+    &self,
+    model: Option<ModelIdentity>,
+    servers: &[McpServer],
+  ) -> Result<CreatedSession, InteractionError> {
+    self.inner.bind(None, model, Some(servers), &[]).await
+  }
+  /// Create a session with the stated MCP baseline and exact startup package.
+  pub async fn create_session_with_extensions(
+    &self,
+    model: Option<ModelIdentity>,
+    servers: &[McpServer],
+    subagents: &[GrokSubagent],
+  ) -> Result<CreatedSession, InteractionError> {
+    self.inner.bind(None, model, Some(servers), subagents).await
+  }
+
   pub async fn resume_session(&self, native_id: &str) -> Result<CreatedSession, InteractionError> {
     validate_id(native_id)?;
-    self.inner.bind(Some(native_id), None).await
+    self.inner.bind(Some(native_id), None, None, &[]).await
+  }
+  /// Restore the client MCP servers for an exact native identity.
+  /// Reusing a resident binding requires its original authorized baseline.
+  pub async fn resume_session_with_mcp(
+    &self,
+    native_id: &str,
+    servers: &[McpServer],
+  ) -> Result<CreatedSession, InteractionError> {
+    validate_id(native_id)?;
+    self.inner.bind(Some(native_id), None, Some(servers), &[]).await
+  }
+  /// Reattach an exact native session with its configured private subagent definitions.
+  /// Resident packages cannot be changed in place.
+  pub async fn resume_session_with_extensions(
+    &self,
+    native_id: &str,
+    servers: Option<&[McpServer]>,
+    subagents: &[GrokSubagent],
+  ) -> Result<CreatedSession, InteractionError> {
+    validate_id(native_id)?;
+    self.inner.bind(Some(native_id), None, servers, subagents).await
   }
   pub async fn close(&self) -> Result<(), InteractionError> {
     self.inner.disconnect("Grok runtime was closed");
-    self.inner.transport.close().await
+    let _binding = self.inner.binding.lock().await;
+    self.inner.close_transport().await
   }
 }
 
 impl Inner {
+  fn validate_startup_subagents(&self, subagents: &[GrokSubagent]) -> Result<(), InteractionError> {
+    plugins::ProcessPackage::check_definitions(self.package.as_ref(), subagents)
+  }
+
+  async fn close_transport(&self) -> Result<(), InteractionError> {
+    self.transport.close().await?;
+    if let Some(package) = &self.package {
+      package.remove_after_reap();
+    }
+    Ok(())
+  }
+
+  fn check_extension_operation(&self, operation: Operation) -> Result<(), InteractionError> {
+    if self.descriptor.lock().unwrap().capabilities.supports(operation) {
+      Ok(())
+    } else {
+      Err(InteractionError::unsupported(
+        "This Grok runtime does not expose the requested operation",
+      ))
+    }
+  }
+
+  fn supports_child_permissions(&self) -> bool {
+    self
+      .descriptor
+      .lock()
+      .unwrap()
+      .capabilities
+      .supports(Operation::ChildInteractions)
+  }
+
+  fn supports_root_questions(&self) -> bool {
+    self.root_questions.load(Ordering::Acquire)
+  }
+
+  async fn extension_call(
+    &self,
+    operation: Operation,
+    method: &str,
+    params: Value,
+    mutation: bool,
+  ) -> Result<Value, InteractionError> {
+    self.check_extension_operation(operation)?;
+    let result = self.transport.call(method, params, mutation).await;
+    if let Err(error) = &result
+      && error.kind == ErrorKind::Unsupported
+    {
+      self.descriptor.lock().unwrap().capabilities.operations.insert(
+        operation,
+        Capability::unavailable("This Grok version does not support the requested operation"),
+      );
+    }
+    let reply: grok_acp::ExtensionResult<Value> = decode(result?, mutation)?;
+    match (reply.result, reply.error) {
+      (Some(value), None) => Ok(value),
+      _ if mutation => Err(InteractionError::uncertain(
+        "Grok did not confirm the update; inspect current state before retrying",
+      )),
+      _ => Err(InteractionError::unavailable(
+        "Grok could not complete the requested operation",
+      )),
+    }
+  }
+
   fn check_target(&self, target: &SessionTarget) -> Result<(), InteractionError> {
     let descriptor = self.descriptor.lock().unwrap();
     if descriptor.runtime_id != target.runtime_id || descriptor.instance_id != target.instance_id {
@@ -251,17 +478,17 @@ impl Inner {
     let mut sessions = self.sessions.lock().unwrap();
     for session in sessions.values_mut() {
       session.state.status = ExecutionState::Stopped;
-      if let Some(prompt) = session.prompt.take() {
-        prompt.admission.send_replace(Some(Err(InteractionError::uncertain(
-          "Grok disconnected before prompt completion",
-        ))));
+      for prompt in std::mem::take(&mut session.prompts).into_values() {
+        prompt.admit(Err(InteractionError::uncertain(
+          "Grok disconnected before confirming the prompt",
+        )));
       }
     }
     drop(sessions);
     *self.permissions.lock().unwrap() = Default::default();
     self.publish(None, RuntimeEventKind::disconnected(reason));
   }
-  async fn receive(&self, frame: Value) -> Result<(), InteractionError> {
+  async fn receive(&self, mut frame: Value) -> Result<(), InteractionError> {
     if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
       return Err(InteractionError::unavailable("Grok sent an invalid ACP envelope"));
     }
@@ -286,19 +513,48 @@ impl Inner {
           .await;
       }
     }
-    if frame.get("method").and_then(Value::as_str) != Some("session/update") {
+    let method = frame.get("method").and_then(Value::as_str);
+    if method == Some(grok_acp::QUEUE_CHANGED_METHOD) {
+      self.observe_queue(frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null))?;
       return Ok(());
     }
-    let update: acp::SessionUpdate = decode(frame.get("params").cloned().unwrap_or(Value::Null), false)?;
+    if method == Some(grok_acp::SESSION_NOTIFICATION_METHOD)
+      && (self.supports_child_permissions() || self.supports_root_questions())
+    {
+      self.observe_permission_notification(frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null));
+      return Ok(());
+    }
+    if method != Some("session/update") {
+      return Ok(());
+    }
+    let params = frame.get_mut("params").map(std::mem::take).unwrap_or(Value::Null);
+    let generation = params["_meta"]["promptId"].as_str().map(str::to_owned);
+    let live_prompt = if self.supports_child_permissions() || self.supports_root_questions() {
+      grok_acp::live_permission_prompt(&params).map(str::to_owned)
+    } else {
+      None
+    };
+    let update: acp::SessionUpdate = decode(params, false)?;
+    if self.supports_child_permissions()
+      && let Some(prompt) = live_prompt.as_deref()
+    {
+      self.observe_child_permission_tool(&update.session_id, prompt, &update.update);
+    }
     self.observe_model_update(&update.session_id, &update.update)?;
     let token = self
       .sessions
       .lock()
       .unwrap()
       .get(&update.session_id)
-      .and_then(|session| session.prompt.as_ref().map(|prompt| prompt.token.clone()));
+      .and_then(|session| {
+        let active = session.active_managed_prompt()?;
+        if session.queue.is_some() && generation.as_deref() != Some(active) {
+          return None;
+        }
+        Some(active.to_owned())
+      });
     let kind = update.update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
-    if token.is_none() {
+    let Some(token) = token else {
       // An owned process may start autonomous work. Do not keep claiming idle.
       if matches!(
         kind,
@@ -306,7 +562,7 @@ impl Inner {
       ) {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(&update.session_id) {
-          if session.state.status == ExecutionState::Idle {
+          if session.queue.is_none() && session.state.status == ExecutionState::Idle {
             session.state.status = ExecutionState::Unknown;
           }
         }
@@ -314,8 +570,11 @@ impl Inner {
         self.publish_state(&update.session_id);
       }
       return Ok(());
+    };
+    if self.supports_root_questions() && live_prompt.as_deref() == Some(token.as_str()) {
+      self.observe_root_question_tool(&update.session_id, &token, &update.update);
     }
-    self.observe_permission_update(&update.session_id, &update.update);
+    self.observe_permission_update(&update.session_id, &token, &update.update);
     // Host-only live data includes a generation fence; public consumers must project safe fields.
     self.publish(
       Some(update.session_id),
@@ -396,9 +655,46 @@ impl InteractionAdapter for GrokAdapter {
           "Grok Build adapter does not support editing the last user message",
         )),
         Command::CancelTurn => self.inner.cancel(required_session(id)?).await,
+        Command::ListMcpServers => self
+          .inner
+          .list_mcp_servers(required_session(id)?)
+          .await
+          .map(Reply::McpServers),
+        Command::ReplaceMcpServers { servers } => {
+          self.inner.replace_mcp_servers(required_session(id)?, &servers).await?;
+          Ok(Reply::Acknowledged)
+        }
+        Command::ListSubagents => self
+          .inner
+          .list_subagents(required_session(id)?)
+          .await
+          .map(Reply::Subagents),
+        Command::CancelSubagent {
+          subagent_id,
+          child_session_id,
+          execution_id: None,
+        } => {
+          self
+            .inner
+            .cancel_subagent(required_session(id)?, &subagent_id, &child_session_id)
+            .await?;
+          Ok(Reply::Acknowledged)
+        }
+        Command::CancelSubagent { .. } => Err(InteractionError::invalid("Grok does not accept a child execution ID")),
         Command::PendingInteractions => Ok(Reply::Interactions(
           self.inner.pending_permissions(required_session(id)?),
         )),
+        Command::PendingChildInteractions => self.inner.pending_child_interactions(&request.target).await,
+        Command::RespondChild {
+          child_session_id,
+          interaction_id,
+          response,
+        } => {
+          self
+            .inner
+            .respond_child_permission(&request.target, &child_session_id, &interaction_id, response)
+            .await
+        }
         Command::Respond {
           interaction_id,
           response,
@@ -469,6 +765,7 @@ mod tests {
       "--cwd=other",
       "--workspace",
       "--config-dir",
+      "--disable-web-search",
       "--resume",
       "--fork-session",
       "-wother",

@@ -967,6 +967,12 @@ export interface SubmitSessionInputRequest {
   delivery?: SessionInputDeliveryMode;
 }
 
+export interface SessionInputReceiptHandle {
+  session_key: string;
+  request_id: string;
+  fingerprint: number[];
+}
+
 export interface SubmitSessionInputResponse {
   request_id: string;
   status: "accepted" | "not_sent" | "unknown" | "pending";

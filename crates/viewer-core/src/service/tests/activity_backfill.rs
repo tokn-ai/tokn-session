@@ -62,6 +62,72 @@ fn indexed_row(index: &SessionIndex, provider: ViewerProvider, header: &SessionH
 }
 
 #[test]
+fn empty_rollouts_do_not_fail_background_indexing_and_resume_when_written() {
+  struct PendingRolloutRepository {
+    inner: Arc<IndexingRepository>,
+    native: NativeRepository,
+  }
+  impl ViewerRepository for PendingRolloutRepository {
+    fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
+      self.inner.list_session_headers(provider)
+    }
+    fn session_body_indexing(&self, locator: &SessionLocator) -> Result<SessionBodyIndexing, String> {
+      self.native.session_body_indexing(locator)
+    }
+    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+      self.inner.load_session(locator)
+    }
+  }
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("unwritten.jsonl");
+  std::fs::write(&path, "").unwrap();
+  let header = indexed_header(path.clone(), "unwritten", None);
+  let inner = indexing_repository(vec![IndexedLoadSpec {
+    header: header.clone(),
+    messages: vec![],
+  }]);
+  let locator = locator_for_header(ViewerProvider::Codex, &header);
+  inner
+    .loads
+    .lock()
+    .unwrap()
+    .insert(locator.clone(), Err("missing Codex history metadata".into()));
+  let repository = Arc::new(PendingRolloutRepository {
+    inner: inner.clone(),
+    native: NativeRepository::default(),
+  });
+  let index = Arc::new(SessionIndex::open_in_memory().unwrap());
+  let service = ViewerService::new_with_index(repository, index.clone());
+  service.refresh_session_index().unwrap();
+  assert_eq!(inner.load_calls.load(Ordering::SeqCst), 0);
+  assert!(
+    service
+      .list_sessions(ListSessionsRequest::default())
+      .unwrap()
+      .source_errors
+      .is_empty()
+  );
+
+  std::fs::write(&path, "initialized rollout\n").unwrap();
+  inner.loads.lock().unwrap().insert(
+    locator,
+    Ok(IndexedLoadSpec {
+      header: header.clone(),
+      messages: vec![indexed_message(Role::Assistant, MessageDelivery::Final)],
+    }),
+  );
+  service.refresh_session_index().unwrap();
+  assert_eq!(inner.load_calls.load(Ordering::SeqCst), 1);
+  let row = indexed_row(&index, ViewerProvider::Codex, &header);
+  assert_eq!(
+    Activity::from_marker(row.attention_marker.as_deref())
+      .unwrap()
+      .final_count,
+    1
+  );
+}
+
+#[test]
 fn outcome_recovery_cursors_are_scoped_to_the_affected_providers() {
   let directory = tempfile::tempdir().unwrap();
   let path = directory.path().join("source.jsonl");

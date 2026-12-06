@@ -7,13 +7,14 @@ pub use routes::CreationRouteLedger;
 mod tests;
 
 use crate::runtime::{CreatedNativeSession, RuntimeSelection};
+use crate::runtime_plan::VerifiedSessionDescriptor;
 use crate::{AdapterFuture, ErrorKind, InteractionError, MessageInput, ModelIdentity, Provider};
 use persistence::{RequestLease, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
   collections::{BTreeMap, BTreeSet},
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
@@ -21,6 +22,41 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, oneshot};
 /// Providers whose private coordinator scope is stored with RPC creation.
 pub fn supports_coordinator_tools(provider: Provider) -> bool {
   matches!(provider, Provider::Grok | Provider::OpenCode)
+}
+
+/// A bounded, host-encoded provider creation configuration. Durable creation
+/// receipts retain its digest, while the host handles typed interpretation.
+#[derive(Clone)]
+pub struct ProviderCreationOptions(Box<[u8]>);
+
+impl ProviderCreationOptions {
+  const MAX_BYTES: usize = 512 * 1024;
+
+  /// Encode a validated provider-specific value in the host's canonical order.
+  pub fn encode<T: Serialize>(value: &T) -> Result<Self, InteractionError> {
+    let bytes =
+      serde_json::to_vec(value).map_err(|_| InteractionError::invalid("Invalid provider creation options"))?;
+    if bytes.len() > Self::MAX_BYTES {
+      return Err(InteractionError::invalid("Provider creation options exceed 512 KiB"));
+    }
+    Ok(Self(bytes.into_boxed_slice()))
+  }
+
+  pub fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, InteractionError> {
+    serde_json::from_slice(&self.0).map_err(|_| InteractionError::invalid("Invalid provider creation options"))
+  }
+
+  pub(crate) fn as_bytes(&self) -> &[u8] {
+    &self.0
+  }
+}
+
+impl std::fmt::Debug for ProviderCreationOptions {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("ProviderCreationOptions")
+      .finish_non_exhaustive()
+  }
 }
 
 /// Live payload only: never serialized into the ownership catalog.
@@ -38,6 +74,9 @@ pub struct CreationRequest {
   /// Creation-time intent, separate from generic model-on-message support.
   pub model: Option<ModelIdentity>,
   pub coordinator_tools: Option<crate::CoordinatorToolEndpoint>,
+  /// Session-scoped servers supplied before the first provider turn.
+  pub initial_mcp_servers: Vec<crate::McpServer>,
+  pub provider_options: Option<ProviderCreationOptions>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -84,6 +123,10 @@ pub struct CreationSnapshot {
   pub revision: u64,
   pub phase: CreationPhase,
   pub planned_native_id: Option<String>,
+  /// Provider-specific evidence needed before admitting input to this exact
+  /// native session, including when the create acknowledgement was lost.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub native_input_guard: Option<[u8; 32]>,
   pub created: Option<CreatedNativeSession>,
   pub first_input: FirstInputState,
   pub session_key: Option<String>,
@@ -92,11 +135,86 @@ pub struct CreationSnapshot {
   pub cancel_requested: bool,
 }
 
+impl CreationSnapshot {
+  fn awaits_history(&self) -> bool {
+    self.phase == CreationPhase::HistoryPending
+      && self.created.is_some()
+      && self.session_key.is_none()
+      && !self.cancel_requested
+  }
+}
+
+/// Read the base runtime profile recorded for an exact, verified native history.
+///
+/// The host must supply the same source-bound session key it verified with the
+/// descriptor. The published key supplies source identity for older receipts
+/// whose native acknowledgement omitted its history path. Any path separately
+/// recorded in the acknowledgement must also match. The profile can come
+/// from a confirmed native creation or a verified published planned identity
+/// whose create acknowledgement is uncertain. First-input status is separate.
+///
+/// This bounded, blocking read works before initializing a creation manager.
+/// It starts no process, creates no files, and does not replay work. The host
+/// must still resolve and validate the profile's current configuration.
+pub fn retained_session_profile(
+  state_path: &Path,
+  session_key: &str,
+  history: &VerifiedSessionDescriptor,
+) -> Result<Option<String>, String> {
+  persistence::retained_session_profile(state_path, session_key, history)
+}
+
+/// Read the private tool scope for an exact native session before starting its runtime.
+pub fn retained_coordinator_for_native(
+  state_path: &Path,
+  provider: Provider,
+  native_id: &str,
+) -> Result<Option<CreationSnapshot>, String> {
+  persistence::retained_coordinator_for_native(state_path, provider, native_id)
+}
+
+fn find_coordinator_receipt<'a>(
+  receipts: impl Iterator<Item = &'a CreationSnapshot>,
+  provider: Provider,
+  native_id: &str,
+) -> Result<Option<CreationSnapshot>, String> {
+  let mut matches = receipts.filter(|receipt| {
+    receipt.provider == provider
+      && receipt.coordinator_tools.is_some()
+      && receipt.created.as_ref().map_or_else(
+        || provider == Provider::OpenCode && receipt.planned_native_id.as_deref() == Some(native_id),
+        |created| created.native.native_id == native_id,
+      )
+  });
+  let receipt = matches.next().cloned();
+  if matches.next().is_some() {
+    return Err("Multiple coordinator receipts identify the same native session".into());
+  }
+  Ok(receipt)
+}
+
+/// Return an immutable input guard for the exact provider and preallocated
+/// native identity. A guarded session cannot switch profile or history key.
+pub fn retained_native_input_guard(
+  state_path: &Path,
+  provider: Provider,
+  native_id: &str,
+  session_key: Option<&str>,
+  profile_id: &str,
+) -> Result<Option<[u8; 32]>, String> {
+  persistence::retained_native_input_guard(state_path, provider, native_id, session_key, profile_id)
+}
+
 /// Implementations supply host policy and exact-source verification. Only
 /// `create_native` and `send_initial` may activate or mutate a native session.
 /// All methods must use bounded native operations; shutdown drains admitted work.
 pub trait CreationHost: Send + Sync + 'static {
   fn plan_native_id(&self, provider: Provider, request_id: &str) -> Result<Option<String>, String>;
+  /// Compute provider evidence to persist before dispatching native creation.
+  /// A guarded request must already have a host-selected runtime configuration.
+  fn native_input_guard(&self, _request: &CreationRequest) -> Result<Option<[u8; 32]>, InteractionError> {
+    Ok(None)
+  }
   fn create_native<'a>(
     &'a self,
     request: &'a CreationRequest,
@@ -231,19 +349,46 @@ impl CreationManager {
     native_id: &str,
   ) -> Result<Option<CreationSnapshot>, String> {
     let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-    let mut receipts = state.receipts.values().filter(|receipt| {
-      receipt.provider == provider
-        && receipt.coordinator_tools.is_some()
-        && receipt.created.as_ref().map_or_else(
-          || provider == Provider::OpenCode && receipt.planned_native_id.as_deref() == Some(native_id),
-          |created| created.native.native_id == native_id,
-        )
-    });
-    let receipt = receipts.next().cloned();
-    if receipts.next().is_some() {
-      return Err("Multiple coordinator receipts identify the same native session".into());
+    find_coordinator_receipt(state.receipts.values(), provider, native_id)
+  }
+
+  /// Settled requests whose acknowledged native session can still publish history.
+  pub fn pending_history_requests(&self) -> Vec<String> {
+    let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    if state.stopping {
+      return Vec::new();
     }
-    Ok(receipt)
+    state
+      .receipts
+      .values()
+      .filter(|receipt| receipt.awaits_history() && !state.running.contains(&receipt.request_id))
+      .map(|receipt| receipt.request_id.clone())
+      .collect()
+  }
+
+  /// Read a verified session's profile from this manager's authoritative store.
+  /// A manager without a configured state path uses its temporary receipt store.
+  pub fn retained_session_profile(
+    &self,
+    session_key: &str,
+    history: &VerifiedSessionDescriptor,
+  ) -> Result<Option<String>, String> {
+    self.0.store.retained_session_profile(session_key, history)
+  }
+
+  /// Read a native input guard from this manager's authoritative store,
+  /// including the temporary store used without a configured state path.
+  pub fn retained_native_input_guard(
+    &self,
+    provider: Provider,
+    native_id: &str,
+    session_key: Option<&str>,
+    profile_id: &str,
+  ) -> Result<Option<[u8; 32]>, String> {
+    self
+      .0
+      .store
+      .retained_native_input_guard(provider, native_id, session_key, profile_id)
   }
 
   /// Checks immutable intent before reading mutable project/configuration state.
@@ -330,6 +475,14 @@ impl CreationManager {
       .host
       .plan_native_id(request.provider, &request.request_id)
       .map_err(InteractionError::invalid)?;
+    let native_input_guard = self.0.host.native_input_guard(request)?;
+    if native_input_guard.is_some()
+      && (planned_native_id.is_none() || (request.runtime_plan.is_none() && request.runtime.is_none()))
+    {
+      return Err(InteractionError::invalid(
+        "Guarded creation requires a reserved native identity and selected runtime",
+      ));
+    }
     let receipt = CreationSnapshot {
       request_id: request.request_id.clone(),
       provider: request.provider,
@@ -344,6 +497,7 @@ impl CreationManager {
       revision: 1,
       phase: CreationPhase::Admitted,
       planned_native_id,
+      native_input_guard,
       created: None,
       first_input: FirstInputState::NotAttempted,
       session_key: None,
@@ -511,18 +665,11 @@ impl CreationManager {
       .await
       .map_err(|_| "Could not save creation progress".to_owned())
       .and_then(|result| result);
-    let published = {
-      let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      let mut published = receipt.clone();
-      // Cancellation is an immediate in-memory fence and can arrive while an
-      // earlier progress write is awaiting disk. Never erase that fence.
-      published.cancel_requested |= state
-        .receipts
-        .get(&receipt.request_id)
-        .is_some_and(|current| current.cancel_requested);
-      state.receipts.insert(receipt.request_id.clone(), published.clone());
-      published
-    };
+    // A published key must survive restart before clients can rely on it.
+    if result.is_err() && receipt.session_key.is_some() {
+      return result;
+    }
+    let published = self.remember_progress(receipt.clone());
     let _ = self.0.events.send(published);
     result
   }
@@ -556,15 +703,23 @@ impl CreationManager {
         if key.is_empty() || key.len() > 8192 {
           return Err("Invalid published history key".into());
         }
-        receipt.session_key = Some(key);
-        if receipt.phase == CreationPhase::HistoryPending {
-          receipt.phase = CreationPhase::Ready;
+        let mut published = receipt.clone();
+        published.session_key = Some(key);
+        if published.phase == CreationPhase::HistoryPending {
+          published.phase = CreationPhase::Ready;
+          if published.first_input == FirstInputState::Accepted {
+            published.message = None;
+          }
         }
-        self.save(receipt).await
+        self.save(&mut published).await?;
+        *receipt = published;
+        Ok(())
       }
       Ok(None) => Ok(()),
       Err(error) => {
-        if receipt.message.as_ref() == Some(&error) {
+        if receipt.message.as_ref() == Some(&error)
+          || (receipt.first_input == FirstInputState::Rejected && receipt.message.is_some())
+        {
           return Ok(());
         }
         receipt.message = Some(error);
@@ -578,6 +733,26 @@ impl CreationManager {
   pub async fn refresh(&self, request_id: &str) -> Result<Option<CreationSnapshot>, String> {
     validate_request_id(request_id)?;
     let _active = self.begin().map_err(|error| error.to_string())?;
+    self.refresh_history(request_id, false).await
+  }
+
+  /// Retry history publication for a settled request without interrupting a caller
+  /// that already owns its gate. Wait for admitted work during manager shutdown.
+  pub async fn reconcile_pending_history(&self, request_id: &str) -> Result<(), String> {
+    validate_request_id(request_id)?;
+    let active = self.begin().map_err(|error| error.to_string())?;
+    let manager = self.clone();
+    let id = request_id.to_owned();
+    tokio::spawn(async move {
+      // The outer worker can stop while a blocking publication or write is in flight.
+      let _active = active;
+      manager.refresh_history(&id, true).await.map(|_| ())
+    })
+    .await
+    .map_err(|_| "Creation history reconciliation was interrupted")?
+  }
+
+  async fn refresh_history(&self, request_id: &str, pending_only: bool) -> Result<Option<CreationSnapshot>, String> {
     // The admitted workflow already polls exact history while its first native
     // input awaits a reply. Reads must not wait on that same workflow gate: the
     // caller may need its published key to answer the question blocking input.
@@ -596,10 +771,20 @@ impl CreationManager {
       return Ok(None);
     }
     let gate = self.gate(request_id);
-    let _guard = gate.lock().await;
+    let _guard = if pending_only {
+      match gate.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return self.get(request_id),
+      }
+    } else {
+      gate.lock().await
+    };
     let Some(mut receipt) = self.get(request_id)? else {
       return Ok(None);
     };
+    if pending_only && !receipt.awaits_history() {
+      return Ok(Some(receipt));
+    }
     let store = self.0.store.clone();
     let id = request_id.to_owned();
     let _lease = match tokio::task::spawn_blocking(move || store.lease(&id))
@@ -613,21 +798,34 @@ impl CreationManager {
     };
     let store = self.0.store.clone();
     let id = request_id.to_owned();
-    if let Some(latest) = tokio::task::spawn_blocking(move || store.latest(&id))
+    let latest = tokio::task::spawn_blocking(move || store.latest(&id))
       .await
-      .map_err(|_| "Could not read creation progress")??
-    {
-      receipt = latest;
-      self
-        .0
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .receipts
-        .insert(receipt.request_id.clone(), receipt.clone());
+      .map_err(|_| "Could not read creation progress")??;
+    if let Some(latest) = latest {
+      receipt = self.remember_progress(latest);
+    } else if pending_only {
+      return Ok(Some(receipt));
+    }
+    if pending_only && !receipt.awaits_history() {
+      // A second host may publish while we wait for the durable request lease.
+      if receipt.session_key.is_some() {
+        let _ = self.0.events.send(receipt.clone());
+      }
+      return Ok(Some(receipt));
     }
     self.publish(&mut receipt).await?;
     Ok(Some(receipt))
+  }
+
+  fn remember_progress(&self, mut receipt: CreationSnapshot) -> CreationSnapshot {
+    let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(current) = state.receipts.get(&receipt.request_id) {
+      // A disk read can lag a locally visible error or an immediate Stop fence.
+      receipt.cancel_requested |= current.cancel_requested;
+      receipt.revision = receipt.revision.max(current.revision);
+    }
+    state.receipts.insert(receipt.request_id.clone(), receipt.clone());
+    receipt
   }
 
   fn cancelled(&self, request_id: &str) -> bool {
@@ -664,6 +862,10 @@ impl CreationManager {
       }
       state.running.contains(request_id)
     };
+    let gate = self.gate(request_id);
+    // A settled request may be publishing history. Wait for the same-process
+    // publisher before checking the lock that also distinguishes other hosts.
+    let guard = if locally_running { None } else { Some(gate.lock().await) };
     let _lease = if locally_running {
       None
     } else {
@@ -710,8 +912,10 @@ impl CreationManager {
         let _ = self.0.host.cancel_initial(created).await;
       }
     }
-    let gate = self.gate(request_id);
-    let _guard = gate.lock().await;
+    let _guard = match guard {
+      Some(guard) => guard,
+      None => gate.lock().await,
+    };
     let receipt = self.get(request_id)?.ok_or("Creation receipt is unavailable")?;
     if let Some(created) = &receipt.created {
       if receipt.first_input != FirstInputState::NotAttempted {
@@ -764,6 +968,12 @@ fn validate_request(request: &CreationRequest) -> Result<(), InteractionError> {
 fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
   validate_request_id(&request.request_id).map_err(InteractionError::invalid)?;
   crate::managed_sessions::validate_image_ids(&request.image_ids).map_err(InteractionError::invalid)?;
+  crate::validate_mcp_servers(&request.initial_mcp_servers)?;
+  if !request.input.hidden_tools.is_empty() && request.provider != Provider::ZCode {
+    return Err(InteractionError::unsupported(
+      "Hiding tools on the first input requires a ZCode session",
+    ));
+  }
   if request.project_id.is_empty()
     || request.project_id.len() > 128
     || request.project_id.chars().any(char::is_control)
@@ -784,6 +994,8 @@ fn validate_intent(request: &CreationRequest) -> Result<(), InteractionError> {
     if !supports_coordinator_tools(request.provider)
       || request.runtime.is_some()
       || request.model.is_some()
+      || !request.initial_mcp_servers.is_empty()
+      || request.provider_options.is_some()
       || !request
         .runtime_plan
         .as_ref()
@@ -824,7 +1036,6 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
     &request.runtime,
   );
   // Preserve pre-model receipts byte-for-byte when native defaults are chosen.
-  let mut digest = Sha256::new();
   let payload = match (&request.runtime_plan, &request.runtime_plan_id, &request.model) {
     (None, None, None) => serde_json::to_vec(&legacy),
     (None, None, Some(model)) => serde_json::to_vec(&(legacy, crate::runtime::creation_model_identity(model))),
@@ -836,13 +1047,32 @@ fn fingerprint(request: &CreationRequest) -> Result<String, InteractionError> {
     )),
   }
   .map_err(|_| InteractionError::invalid("Invalid creation intent"))?;
-  digest.update(payload);
+  let mut hash = Sha256::new();
+  hash.update(payload);
+  if !request.initial_mcp_servers.is_empty() {
+    hash.update(b"\0session-mcp-v1\0");
+    hash.update(
+      serde_json::to_vec(&request.initial_mcp_servers)
+        .map_err(|_| InteractionError::invalid("Invalid initial MCP configuration"))?,
+    );
+  }
+  if let Some(options) = &request.provider_options {
+    hash.update(b"\0provider-creation-options-v1\0");
+    hash.update(&options.0);
+  }
+  if !request.input.hidden_tools.is_empty() {
+    hash.update(b"\0initial-hidden-tools-v1\0");
+    hash.update(
+      serde_json::to_vec(&request.input.hidden_tools)
+        .map_err(|_| InteractionError::invalid("Invalid first-input hidden tools"))?,
+    );
+  }
   if let Some(endpoint) = &request.coordinator_tools {
     let scope = serde_json::to_vec(&("coordinator-tools-v1", endpoint))
       .map_err(|_| InteractionError::invalid("Invalid coordinator tool binding"))?;
-    digest.update(scope);
+    hash.update(scope);
   }
-  Ok(format!("{:x}", digest.finalize()))
+  Ok(format!("{:x}", hash.finalize()))
 }
 fn check_fingerprint(receipt: &CreationSnapshot, fingerprint: &str) -> Result<(), InteractionError> {
   if receipt.fingerprint == fingerprint {

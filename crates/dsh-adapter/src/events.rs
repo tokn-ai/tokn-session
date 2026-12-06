@@ -338,6 +338,7 @@ pub(crate) async fn ingest_native(inner: &Inner, frame: api::Request, native: Va
           kind: InteractionKind::Question,
           title: "Question".into(),
           questions: normalized,
+          mcp_form: None,
           native: serde_json::json!({"wire":native,"details":(!details.is_empty()).then(|| details.join("\n\n"))}),
         }
       } else {
@@ -354,6 +355,7 @@ pub(crate) async fn ingest_native(inner: &Inner, frame: api::Request, native: Va
             .unwrap_or("Permission requested")
             .into(),
           questions: Vec::new(),
+          mcp_form: None,
           native: serde_json::json!({"wire":native}),
         }
       };

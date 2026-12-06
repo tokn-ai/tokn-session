@@ -264,6 +264,7 @@ mod tests {
       session_id: "unknown".into(),
       status: "idle".into(),
       turn_count: 0,
+      target: None,
     };
     assert!(projection.matches_session("sess_expected"));
     projection.turn_count = 1;

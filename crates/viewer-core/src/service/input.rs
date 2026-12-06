@@ -5,6 +5,20 @@ use crate::model::{
   SubmitSessionInputResponse,
 };
 use tokn_interaction_core::admission::{SessionInputReceiptLookup, input_fingerprint};
+use tokn_interaction_core::{DeliveryMode, Operation};
+
+enum InputReply {
+  Delivery,
+  Reservation,
+}
+
+pub(super) fn codex_is_directly_controllable(header: &SessionHeader) -> bool {
+  header.parent_session_id.as_deref().is_none_or(str::is_empty)
+    && header
+      .agent_path
+      .as_deref()
+      .is_none_or(|path| path.is_empty() || path == "/root")
+}
 
 pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
   match header.agent_role.as_deref() {
@@ -19,40 +33,67 @@ pub(super) fn zcode_is_directly_controllable(header: &SessionHeader) -> bool {
 }
 
 impl ViewerService {
-  /// The authenticated native daemon can inspect an existing input receipt
-  /// without running discovery, activation or message delivery.
-  pub fn get_session_input_receipt(
+  /// Prepare a portable receipt for an exact input without reserving delivery.
+  pub async fn prepare_session_input_receipt(
     &self,
     mut request: SubmitSessionInputRequest,
-  ) -> Result<SubmitSessionInputResponse, String> {
-    self.check_managed_workspace()?;
-    let fingerprint = input::validate_request(&mut request)
-      .is_ok()
-      .then(|| input_fingerprint(&request));
-    Ok(self.retained_input_receipt(
-      &request.session_key,
-      request.request_id,
+  ) -> Result<SessionInputReceiptLookup, String> {
+    input::validate_request(&mut request)?;
+    self.control_target(request.session_key.clone()).await?;
+    let fingerprint = input_fingerprint(&request);
+    Ok(SessionInputReceiptLookup {
+      session_key: request.session_key,
+      request_id: request.request_id,
       fingerprint,
-      input::InputBroker::retained_message_receipt_by_fingerprint,
-    ))
+    })
   }
 
-  /// Recover an exact retained receipt without supplying or admitting an input.
-  /// For the authenticated native daemon route only.
-  pub fn lookup_session_input_receipt(
+  /// Check the exact retained receipt without supplying or resending a prompt.
+  /// The session may no longer have readable history or a live connection.
+  pub async fn lookup_session_input_receipt(
     &self,
     request: SessionInputReceiptLookup,
   ) -> Result<SubmitSessionInputResponse, String> {
     self.check_managed_workspace()?;
-    let fingerprint = uuid::Uuid::parse_str(&request.request_id)
-      .is_ok()
-      .then_some(request.fingerprint);
-    Ok(self.retained_input_receipt(
-      &request.session_key,
-      request.request_id,
-      fingerprint,
-      input::InputBroker::retained_message_receipt_by_fingerprint,
-    ))
+    if uuid::Uuid::parse_str(&request.request_id).is_ok()
+      && let Ok(locator) = decode_session_key(&request.session_key)
+      && let Some(receipt) = self
+        .input_broker
+        .message_receipt_by_fingerprint(&locator.into(), &request.request_id, &request.fingerprint)
+        .await?
+    {
+      return Ok(receipt);
+    }
+    Ok(SubmitSessionInputResponse {
+      model_result: None,
+      request_id: request.request_id,
+      status: InputDeliveryStatus::Unknown,
+      message: "The daemon has no retained receipt for this exact input".into(),
+    })
+  }
+
+  /// Recover the exact retained outcome using the original input. Native daemon only.
+  pub async fn get_session_input_receipt(
+    &self,
+    mut request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self.check_managed_workspace()?;
+    let Ok(()) = input::validate_request(&mut request) else {
+      return Ok(SubmitSessionInputResponse {
+        model_result: None,
+        request_id: request.request_id,
+        status: InputDeliveryStatus::Unknown,
+        message: "The daemon has no retained receipt for this exact input".into(),
+      });
+    };
+    let fingerprint = input_fingerprint(&request);
+    self
+      .lookup_session_input_receipt(SessionInputReceiptLookup {
+        session_key: request.session_key,
+        request_id: request.request_id,
+        fingerprint,
+      })
+      .await
   }
 
   /// Inspect an exact RPC interaction answer without checking or opening live state.
@@ -138,27 +179,61 @@ impl ViewerService {
         && self.sessions.transport(&target).await? == crate::session_supervisor::SessionTransport::Rpc
         && self.sessions.runtimes.binding(&target.session_key).is_none());
     let mut response = input_status_response(self.sessions.input_status(&target).await, resume_required, true);
-    if response.available && target.input.provider == ViewerProvider::ZCode {
-      use tokn_interaction_core::{DeliveryMode, Operation};
-      let mut modes = Vec::new();
-      if let Some(binding) = self.sessions.runtimes.binding(&target.session_key) {
-        for (operation, delivery) in [
-          (Operation::Guide, DeliveryMode::Guide),
-          (Operation::Queue, DeliveryMode::Queue),
-        ] {
-          if binding.capabilities.supports(operation) {
-            modes.push(delivery);
+    if response.available {
+      match target.input.provider {
+        ViewerProvider::ZCode => {
+          let mut modes = Vec::new();
+          if let Some(binding) = self.sessions.runtimes.binding(&target.session_key) {
+            for (operation, delivery) in [
+              (Operation::Guide, DeliveryMode::Guide),
+              (Operation::Queue, DeliveryMode::Queue),
+            ] {
+              if binding.capabilities.supports(operation) {
+                modes.push(delivery);
+              }
+            }
+            response.per_input_tool_visibility =
+              binding.capabilities.per_input_tool_visibility && modes.contains(&DeliveryMode::Queue);
           }
+          response.delivery_modes = Some(modes);
         }
+        ViewerProvider::Grok => {
+          response.delivery_modes = Some(if self.sessions.grok_queue_binding(&target).is_ok() {
+            vec![DeliveryMode::Queue]
+          } else {
+            Vec::new()
+          });
+        }
+        _ => {}
       }
-      response.delivery_modes = Some(modes);
     }
     Ok(response)
   }
 
   pub async fn submit_session_input(
     &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self
+      .submit_session_input_with_reply(request, InputReply::Delivery)
+      .await
+  }
+
+  /// Start verified delivery and return the broker's current receipt, allowing
+  /// an SDK client to handle interaction requests during native admission.
+  pub async fn begin_sdk_session_input(
+    &self,
+    request: SubmitSessionInputRequest,
+  ) -> Result<SubmitSessionInputResponse, String> {
+    self
+      .submit_session_input_with_reply(request, InputReply::Reservation)
+      .await
+  }
+
+  async fn submit_session_input_with_reply(
+    &self,
     mut request: SubmitSessionInputRequest,
+    reply: InputReply,
   ) -> Result<SubmitSessionInputResponse, String> {
     if let Err(message) = input::validate_request(&mut request) {
       return Ok(SubmitSessionInputResponse {
@@ -169,15 +244,10 @@ impl ViewerService {
       });
     }
     self.check_managed_workspace()?;
-    if let Ok(locator) = decode_session_key(&request.session_key) {
-      let receipt_target = InputTarget {
-        provider: locator.provider,
-        session_id: locator.session_id,
-        session_file: locator.source_path,
-      };
-      if let Some(receipt) = self.input_broker.receipt(&receipt_target, &request) {
-        return Ok(receipt);
-      }
+    if let Ok(locator) = decode_session_key(&request.session_key)
+      && let Some(receipt) = self.input_broker.message_receipt(&locator.into(), &request).await?
+    {
+      return Ok(receipt);
     }
     let target = match self.control_target(request.session_key.clone()).await {
       Ok(target) => target,
@@ -193,9 +263,44 @@ impl ViewerService {
     if target.input.provider == ViewerProvider::Grok {
       let _ = self.creation_manager();
     }
-    if let Some(receipt) = self.input_broker.receipt(&target.input, &request) {
+    if let Some(receipt) = self.input_broker.message_receipt(&target.input, &request).await? {
       return Ok(receipt);
     }
+    if !request.hidden_tools.is_empty()
+      && (target.input.provider != ViewerProvider::ZCode
+        || self
+          .sessions
+          .runtimes
+          .binding(&target.session_key)
+          .is_some_and(|binding| !binding.capabilities.per_input_tool_visibility))
+    {
+      return Ok(SubmitSessionInputResponse {
+        model_result: None,
+        request_id: request.request_id,
+        status: InputDeliveryStatus::NotSent,
+        message: if target.input.provider == ViewerProvider::ZCode {
+          input::UNVERIFIED_TOOL_VISIBILITY
+        } else {
+          "This session does not support per-input tool visibility."
+        }
+        .into(),
+      });
+    }
+    let grok_queue = if target.input.provider == ViewerProvider::Grok && request.delivery == Some(DeliveryMode::Queue) {
+      match self.sessions.grok_queue_binding(&target) {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+          return Ok(SubmitSessionInputResponse {
+            model_result: None,
+            request_id: request.request_id,
+            status: InputDeliveryStatus::NotSent,
+            message: error.message,
+          });
+        }
+      }
+    } else {
+      None
+    };
     let images = match self
       .resolve_message_images(&target.session_key, &request.image_ids, target.input.provider)
       .await
@@ -211,21 +316,36 @@ impl ViewerService {
       }
     };
     let expected_transport = self.sessions.transport(&target).await?;
-    let broker_target = InputTarget {
-      provider: target.input.provider,
-      session_id: target.input.session_id.clone(),
-      session_file: target.input.session_file.clone(),
-    };
+    let broker_target = target.input.clone();
     let sessions = self.sessions.clone();
-    let delivery = request.clone();
-    Ok(
-      self
-        .input_broker
-        .submit_custom(&broker_target, request, async move {
-          sessions.submit(target, delivery, images, expected_transport).await
-        })
-        .await,
-    )
+    let delivery_request = request.clone();
+    let native_queue = grok_queue.is_some();
+    let delivery = async move {
+      match grok_queue {
+        Some(binding) => sessions.submit_grok_queue(binding, delivery_request, images).await,
+        None => {
+          sessions
+            .submit(target, delivery_request, images, expected_transport)
+            .await
+        }
+      }
+    };
+    Ok(match (reply, native_queue) {
+      (InputReply::Delivery, true) => {
+        self
+          .input_broker
+          .submit_native_queue(&broker_target, request, delivery)
+          .await
+      }
+      (InputReply::Reservation, true) => {
+        self
+          .input_broker
+          .begin_native_queue(&broker_target, request, delivery)
+          .await
+      }
+      (InputReply::Delivery, false) => self.input_broker.submit_custom(&broker_target, request, delivery).await,
+      (InputReply::Reservation, false) => self.input_broker.begin_custom(&broker_target, request, delivery).await,
+    })
   }
 
   async fn resolve_message_images(
@@ -313,13 +433,7 @@ impl ViewerService {
         locator.provider
       ));
     }
-    if locator.provider == ViewerProvider::Codex
-      && (header.parent_session_id.as_deref().is_some_and(|id| !id.is_empty())
-        || header
-          .agent_path
-          .as_deref()
-          .is_some_and(|path| !path.is_empty() && path != "/root"))
-    {
+    if locator.provider == ViewerProvider::Codex && !codex_is_directly_controllable(&header) {
       return Err(
         "Codex subagents receive messages through their parent task. Select the parent task to send a message.".into(),
       );
@@ -418,6 +532,48 @@ mod tests {
     repository.0.lock().unwrap().agent_path = None;
     repository.0.lock().unwrap().id = "replaced".into();
     assert!(service.resolve_input_target(&key).unwrap_err().contains("has changed"));
+  }
+
+  #[tokio::test]
+  async fn prepares_the_exact_input_fingerprint_without_delivery() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("session.jsonl");
+    std::fs::write(&path, "fixture").unwrap();
+    let header: SessionHeader = serde_json::from_value(json!({"id":"session-one", "path":path})).unwrap();
+    let session_key = encode_session_key(&locator_for_header(ViewerProvider::Codex, &header)).unwrap();
+    let repository = Arc::new(HeaderRepository(Mutex::new(header)));
+    let service = ViewerService::new(repository);
+    let request = SubmitSessionInputRequest {
+      session_key,
+      request_id: uuid::Uuid::new_v4().to_string(),
+      text: "An exact private prompt.\n".into(),
+      image_ids: vec![uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string()],
+      model_selection: None,
+      delivery: Some(DeliveryMode::Prompt),
+      hidden_tools: Default::default(),
+    };
+    assert!(service.prepare_session_input_receipt(request.clone()).await.is_err());
+    service.refresh_provider_catalog(ViewerProvider::Codex).unwrap();
+    let lookup = service.prepare_session_input_receipt(request.clone()).await.unwrap();
+    assert_eq!(lookup.session_key, request.session_key);
+    assert_eq!(lookup.request_id, request.request_id);
+    assert_eq!(lookup.fingerprint, input_fingerprint(&request));
+    let wire = serde_json::to_value(&lookup).unwrap();
+    assert!(wire.get("text").is_none() && wire.get("image_ids").is_none());
+    assert_eq!(
+      service
+        .lookup_session_input_receipt(lookup.clone())
+        .await
+        .unwrap()
+        .status,
+      InputDeliveryStatus::Unknown
+    );
+    let scope = service
+      .scoped_to_sessions(std::slice::from_ref(&request.session_key))
+      .unwrap();
+    assert!(scope.prepare_session_input_receipt(request).await.is_err());
+    assert!(scope.lookup_session_input_receipt(lookup).await.is_err());
+    assert!(service.list_rpc_runtimes().await.unwrap().runtimes.is_empty());
   }
 
   #[tokio::test]
@@ -652,6 +808,7 @@ mod tests {
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "caption".into(),
       image_ids: vec![uuid::Uuid::new_v4().to_string()],
+      hidden_tools: Default::default(),
     };
     service
       .input_broker
@@ -666,7 +823,13 @@ mod tests {
       InputDeliveryStatus::NotSent
     );
     assert_eq!(
-      service.input_broker.receipt(&target, &request).unwrap().status,
+      service
+        .input_broker
+        .message_receipt(&target, &request)
+        .await
+        .unwrap()
+        .unwrap()
+        .status,
       InputDeliveryStatus::Unknown
     );
     let result = service
@@ -679,8 +842,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn session_input_receipt_requires_the_exact_retained_message_without_a_history_file() {
+  async fn session_input_receipt_recovers_the_exact_retained_message_without_a_history_file() {
     use crate::model::SessionLocator;
+    use sha2::{Digest, Sha256};
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("index.sqlite");
@@ -696,82 +860,158 @@ mod tests {
       request_id: uuid::Uuid::new_v4().to_string(),
       text: "Review this change.".into(),
       delivery: Some(tokn_interaction_core::DeliveryMode::Prompt),
-      image_ids: Vec::new(),
-      model_selection: None,
+      image_ids: vec![uuid::Uuid::new_v4().to_string()],
+      hidden_tools: Default::default(),
+      model_selection: Some(tokn_interaction_core::managed_sessions::MessageModelSelection {
+        model_input_mode: None,
+        model_provider: Some("example-provider".into()),
+        model_id: "example-model".into(),
+        expected_revision: "observed-revision".into(),
+        runtime_generation: Some("observed-instance".into()),
+      }),
     };
     let lookup = SessionInputReceiptLookup {
       session_key: request.session_key.clone(),
       request_id: request.request_id.clone(),
       fingerprint: input_fingerprint(&request),
     };
-    let wrong_target = SessionInputReceiptLookup {
-      session_key: crate::model::encode_session_key(&SessionLocator {
-        source_path: root.path().join("different-history.jsonl"),
-        ..locator.clone()
-      })
-      .unwrap(),
-      ..lookup.clone()
-    };
+    let wrong_session = crate::model::encode_session_key(&SessionLocator {
+      session_id: "other-worker".into(),
+      ..locator.clone()
+    })
+    .unwrap();
     assert_eq!(
-      service.get_session_input_receipt(request.clone()).unwrap().status,
+      service
+        .lookup_session_input_receipt(lookup.clone())
+        .await
+        .unwrap()
+        .status,
       InputDeliveryStatus::Unknown
     );
-    assert_eq!(
-      service.lookup_session_input_receipt(lookup.clone()).unwrap().status,
-      InputDeliveryStatus::Unknown
-    );
-    let target = InputTarget {
-      provider: locator.provider,
-      session_id: locator.session_id,
-      session_file: locator.source_path,
-    };
+    let target = locator.into();
     let accepted = service
       .input_broker
       .submit_custom(&target, request.clone(), async { Ok(input::Admission::Accepted) })
       .await;
     assert_eq!(accepted.status, InputDeliveryStatus::Accepted);
-    assert_eq!(
-      service.get_session_input_receipt(request.clone()).unwrap().status,
-      InputDeliveryStatus::Accepted
-    );
-    let found = service.lookup_session_input_receipt(lookup.clone()).unwrap();
-    assert_eq!(found.request_id, request.request_id);
+    let found = service.lookup_session_input_receipt(lookup.clone()).await.unwrap();
+    assert_eq!(found.request_id, lookup.request_id);
     assert_eq!(found.status, InputDeliveryStatus::Accepted);
+    // Both send timings recover the exact receipt before attempting to read
+    // the history file or connect the runtime.
+    let begun = service.begin_sdk_session_input(request.clone()).await.unwrap();
+    assert_eq!(begun.request_id, lookup.request_id);
+    assert_eq!(begun.status, InputDeliveryStatus::Accepted);
+
+    // A supplied final control digest must still pass through the message namespace.
+    let command = SubmitSessionInputRequest {
+      request_id: uuid::Uuid::new_v4().to_string(),
+      ..request.clone()
+    };
     assert_eq!(
-      service.lookup_session_input_receipt(wrong_target).unwrap().status,
-      InputDeliveryStatus::Unknown
+      service
+        .input_broker
+        .submit_control(&target, command.clone(), async { Ok(input::Admission::Accepted) })
+        .await
+        .status,
+      InputDeliveryStatus::Accepted,
     );
-    let mut different = request.clone();
-    different.text.push_str(" Different message.");
+    let control_fingerprint =
+      Sha256::digest([b"session-control:".as_slice(), &input_fingerprint(&command)].concat()).into();
     assert_eq!(
       service
         .lookup_session_input_receipt(SessionInputReceiptLookup {
-          fingerprint: input_fingerprint(&different),
+          request_id: command.request_id,
+          fingerprint: control_fingerprint,
           ..lookup.clone()
         })
+        .await
+        .unwrap()
+        .status,
+      InputDeliveryStatus::Unknown,
+    );
+
+    for mismatch in [
+      SessionInputReceiptLookup {
+        session_key: wrong_session,
+        ..lookup.clone()
+      },
+      SessionInputReceiptLookup {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        ..lookup.clone()
+      },
+      SessionInputReceiptLookup {
+        request_id: "not-a-uuid".into(),
+        ..lookup.clone()
+      },
+    ] {
+      assert_eq!(
+        service.lookup_session_input_receipt(mismatch).await.unwrap().status,
+        InputDeliveryStatus::Unknown
+      );
+    }
+    for mismatch in [
+      SubmitSessionInputRequest {
+        text: "Different text.".into(),
+        ..request.clone()
+      },
+      SubmitSessionInputRequest {
+        delivery: None,
+        ..request.clone()
+      },
+      SubmitSessionInputRequest {
+        image_ids: Vec::new(),
+        ..request.clone()
+      },
+      SubmitSessionInputRequest {
+        model_selection: None,
+        ..request.clone()
+      },
+    ] {
+      assert_eq!(
+        service
+          .lookup_session_input_receipt(SessionInputReceiptLookup {
+            fingerprint: input_fingerprint(&mismatch),
+            ..lookup.clone()
+          })
+          .await
+          .unwrap()
+          .status,
+        InputDeliveryStatus::Unknown
+      );
+    }
+    drop(service);
+    let restarted = ViewerService::native_daemon(&path, None).unwrap();
+    assert_eq!(
+      restarted
+        .lookup_session_input_receipt(lookup.clone())
+        .await
+        .unwrap()
+        .status,
+      InputDeliveryStatus::Accepted
+    );
+    let changed = SubmitSessionInputRequest {
+      text: "A mismatched retry.".into(),
+      ..request.clone()
+    };
+    assert_eq!(
+      restarted
+        .lookup_session_input_receipt(SessionInputReceiptLookup {
+          fingerprint: input_fingerprint(&changed),
+          ..lookup
+        })
+        .await
         .unwrap()
         .status,
       InputDeliveryStatus::Unknown
     );
     assert_eq!(
-      service.get_session_input_receipt(different).unwrap().status,
-      InputDeliveryStatus::Unknown
+      restarted.begin_sdk_session_input(request).await.unwrap().status,
+      InputDeliveryStatus::Accepted
     );
-    let mut different = request.clone();
-    different.delivery = None;
-    assert_eq!(
-      service.get_session_input_receipt(different).unwrap().status,
-      InputDeliveryStatus::Unknown
-    );
-    let restarted = ViewerService::native_daemon(&path, None).unwrap();
-    assert_eq!(
-      restarted.get_session_input_receipt(request).unwrap().status,
-      InputDeliveryStatus::Unknown
-    );
-    assert_eq!(
-      restarted.lookup_session_input_receipt(lookup).unwrap().status,
-      InputDeliveryStatus::Unknown
-    );
+    let conflict = restarted.submit_session_input(changed).await.unwrap();
+    assert_eq!(conflict.status, InputDeliveryStatus::NotSent);
+    assert!(conflict.message.contains("different message"));
   }
 
   #[tokio::test]
@@ -829,7 +1069,11 @@ mod tests {
     assert_eq!(exact.request_id, lookup.request_id);
     assert_eq!(exact.status, InputDeliveryStatus::Accepted);
     assert_eq!(
-      service.lookup_session_input_receipt(lookup.clone()).unwrap().status,
+      service
+        .lookup_session_input_receipt(lookup.clone())
+        .await
+        .unwrap()
+        .status,
       InputDeliveryStatus::Unknown
     );
     assert_eq!(
@@ -907,6 +1151,7 @@ mod tests {
         request_id: uuid::Uuid::new_v4().to_string(),
         text: "hello".into(),
         image_ids: Vec::new(),
+        hidden_tools: Default::default(),
       })
       .await
       .unwrap();
@@ -928,6 +1173,7 @@ fn input_status_response(
     message,
     max_length: MAX_INPUT_LENGTH,
     delivery_modes: None,
+    per_input_tool_visibility: false,
     resume_required: available && resume_required,
     images_available,
     images_stageable: available && image_staging_supported,

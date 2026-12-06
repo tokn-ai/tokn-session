@@ -121,6 +121,7 @@ pub(super) fn interaction(
       is_secret: false,
       multiple: false,
     }],
+    mcp_form: None,
     native,
   }
 }

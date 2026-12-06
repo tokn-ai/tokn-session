@@ -52,11 +52,8 @@ impl Drop for Transport {
 
 impl Transport {
   pub fn launch(options: &LaunchOptions) -> Result<(Self, ChildStdout), InteractionError> {
-    let mut child = Command::new(&options.executable)
-      .args(&options.arguments)
+    let mut child = configured_command(options)
       .args(["app-server", "--stdio"])
-      .envs(&options.environment)
-      .current_dir(&options.directory)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       // Native stderr can contain provider credentials, filesystem paths, and user input.
@@ -99,7 +96,10 @@ impl Transport {
         let Some(inner) = inner.upgrade() else { break };
         match frame {
           Ok(Some(frame)) => {
-            if let Err(error) = inner.receive(frame).await {
+            if let Err(error) = inner
+              .receive_frame(frame.message, frame.mcp_properties.as_deref())
+              .await
+            {
               inner.disconnect(&error.message);
               break;
             }
@@ -230,6 +230,15 @@ impl Transport {
   }
 }
 
+pub(super) fn configured_command(options: &LaunchOptions) -> Command {
+  let mut command = Command::new(&options.executable);
+  command
+    .args(&options.arguments)
+    .envs(&options.environment)
+    .current_dir(&options.directory);
+  command
+}
+
 struct WriteGuard<'a> {
   writer: &'a mut Option<ChildStdin>,
   transport: &'a Transport,
@@ -266,8 +275,13 @@ fn native_error(error: &Value, mutation: bool) -> InteractionError {
 
 struct FrameReader<R>(BufReader<R>);
 
+struct Frame {
+  message: Value,
+  mcp_properties: Option<Vec<String>>,
+}
+
 impl<R: AsyncRead + Unpin> FrameReader<R> {
-  async fn read(&mut self) -> Result<Option<Value>, ()> {
+  async fn read(&mut self) -> Result<Option<Frame>, ()> {
     let mut frame = Vec::new();
     loop {
       let available = self.0.fill_buf().await.map_err(|_| ())?;
@@ -286,8 +300,20 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
           frame.clear();
           continue;
         }
-        let value: Value = serde_json::from_slice(&frame).map_err(|_| ())?;
-        return value.is_object().then_some(Some(value)).ok_or(());
+        let message: Value = serde_json::from_slice(&frame).map_err(|_| ())?;
+        if !message.is_object() {
+          return Err(());
+        }
+        let mcp_properties =
+          if message["method"] == "interaction/requestUserInput" && message["params"]["toolName"] == "McpElicitation" {
+            tokn_zcode_protocol::rpc::mcp_form_property_order(&frame)
+          } else {
+            None
+          };
+        return Ok(Some(Frame {
+          message,
+          mcp_properties,
+        }));
       }
     }
   }
@@ -334,9 +360,12 @@ mod tests {
   async fn reads_adjacent_native_ndjson_frames_and_preserves_request_id_types() {
     let frames = b"\n{\"id\":1,\"result\":{}}\r\n{\"id\":\"callback\",\"method\":\"interaction/requestPermission\"}\n";
     let mut reader = FrameReader(BufReader::new(&frames[..]));
-    assert_eq!(reader.read().await.unwrap(), Some(json!({"id": 1, "result": {}})));
-    assert_eq!(reader.read().await.unwrap().unwrap()["id"], "callback");
-    assert_eq!(reader.read().await.unwrap(), None);
+    assert_eq!(
+      reader.read().await.unwrap().unwrap().message,
+      json!({"id": 1, "result": {}})
+    );
+    assert_eq!(reader.read().await.unwrap().unwrap().message["id"], "callback");
+    assert!(reader.read().await.unwrap().is_none());
   }
 
   #[tokio::test]

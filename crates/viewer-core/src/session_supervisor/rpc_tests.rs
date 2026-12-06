@@ -49,6 +49,7 @@ fn request() -> SubmitSessionInputRequest {
     text: "one supervisor prompt".into(),
     image_ids: Vec::new(),
     model_selection: None,
+    hidden_tools: Default::default(),
   }
 }
 

@@ -11,6 +11,9 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::broadcast, time::Instant};
+use tokn_interaction_core::creation::CreationManager;
+
+const APP_TOOL_CALLS_CHANGED_EVENT: &str = "session-app-tool-calls-changed";
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ViewerEvent {
@@ -34,6 +37,13 @@ impl ViewerEvent {
       payload,
       list_batch: None,
     }
+  }
+
+  fn app_tool_calls_changed(session_key: Option<String>) -> Self {
+    Self::new(
+      APP_TOOL_CALLS_CHANGED_EVENT,
+      serde_json::json!({ "session_key": session_key }),
+    )
   }
 
   /// All routes reading a page from the same cutoff share one broadcast slot.
@@ -66,7 +76,11 @@ impl ViewerEvent {
 
   fn for_delivery(mut self, local: bool, mut matches: impl FnMut(&str) -> bool) -> impl Iterator<Item = Self> {
     let batch = self.list_batch.take();
-    let single = batch.is_none().then_some(self);
+    let private = matches!(
+      self.event.as_str(),
+      "managed-session-changed" | "session-interactions-changed" | APP_TOOL_CALLS_CHANGED_EVENT
+    );
+    let single = (batch.is_none() && (local || !private)).then_some(self);
     let batch = batch.filter(|batch| batch.local == local);
     let count = batch.as_ref().map_or(0, |batch| batch.subscription_ids.len());
     single.into_iter().chain((0..count).filter_map(move |i| {
@@ -214,6 +228,36 @@ pub(crate) async fn publish_index_refresh(
   let _ = emit(events, "session-index-changed", refresh);
 }
 
+async fn reconcile_creation_history(creations: CreationManager) {
+  use tokio::time::Instant;
+
+  const FIRST_RETRY: Duration = Duration::from_secs(1);
+  const MAX_RETRY: Duration = Duration::from_secs(60);
+  const ATTEMPTS_PER_TICK: usize = 4;
+
+  let mut tick = tokio::time::interval(FIRST_RETRY);
+  tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+  let mut retries = BTreeMap::new();
+  loop {
+    tick.tick().await;
+    let pending: BTreeSet<_> = creations.pending_history_requests().into_iter().collect();
+    retries.retain(|id, _| pending.contains(id));
+    let now = Instant::now();
+    for id in pending {
+      retries.entry(id).or_insert((now, FIRST_RETRY));
+    }
+    let mut due: Vec<_> = retries.iter_mut().filter(|(_, (next, _))| *next <= now).collect();
+    due.sort_unstable_by_key(|(id, (next, _))| (*next, *id));
+    // Run one attempt at a time. Several providers verify a shared history
+    // source, so stale receipts should not trigger concurrent full reads.
+    for (id, (next, delay)) in due.into_iter().take(ATTEMPTS_PER_TICK) {
+      let _ = creations.reconcile_pending_history(id).await;
+      *next = Instant::now() + *delay;
+      *delay = (*delay * 2).min(MAX_RETRY);
+    }
+  }
+}
+
 /// Owns the shared background workers. Adapters subscribe and forward events.
 pub struct ViewerRuntime {
   pub service: ViewerService,
@@ -265,16 +309,53 @@ impl ViewerRuntime {
     }));
     let mut rpc_changes = service.sessions.runtimes.subscribe();
     let mut rpc_output_events = service.sessions.runtimes.subscribe_events();
+    let mut app_tool_invalidations = service.sessions.runtimes.subscribe_app_tool_invalidations();
     let rpc_output = service.sessions.runtimes.clone();
+    let interaction_events = events.clone();
     tasks.push(tokio::spawn(async move {
+      use tokn_interaction_core::RuntimeEventKind;
       let mut changed = false;
       let mut tick = tokio::time::interval(Duration::from_millis(100));
       tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
         tokio::select! {
+          result = app_tool_invalidations.changed() => {
+            if result.is_err() { return; }
+            let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(None));
+          }
           event = rpc_output_events.recv() => match event {
-            Ok(event) => changed |= rpc_output.record_live_output(&event),
-            Err(broadcast::error::RecvError::Lagged(_)) => { rpc_output.clear_live_output(); changed = true; }
+            Ok(event) if matches!(event.kind, RuntimeEventKind::AppToolCallsChanged) => {
+              let keys = rpc_output.app_tool_notification_keys(&event);
+              if keys.len() > 32 {
+                let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(None));
+              } else {
+                for key in keys {
+                  let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(Some(key)));
+                }
+              }
+            }
+            Ok(event) => {
+              if matches!(event.kind, RuntimeEventKind::InteractionRequested(_) | RuntimeEventKind::InteractionResolved { .. }) {
+                let keys = rpc_output.interaction_notification_keys(&event);
+                if keys.len() > 32 {
+                  let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":null}));
+                } else {
+                  for key in keys {
+                    let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":key}));
+                  }
+                }
+              } else if matches!(event.kind, RuntimeEventKind::Disconnected { .. }) {
+                // Runtime cleanup may have already removed its bindings.
+                let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":null}));
+              }
+              changed |= rpc_output.record_live_output(&event);
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+              rpc_output.clear_live_output();
+              let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":null}));
+              let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(None));
+              changed = true;
+            }
             Err(_) => return,
           },
           _ = tick.tick(), if changed => { changed = false; rpc_output.changed(); },
@@ -341,6 +422,7 @@ impl ViewerRuntime {
           }
         }
       }));
+      tasks.push(tokio::spawn(reconcile_creation_history(creations)));
     }
     let relay = service.relay.clone();
     let mut changes = relay.changes.subscribe();
@@ -1171,6 +1253,37 @@ mod tests {
     watcher_wake_after_backend_failure,
   };
   use crate::{model::ViewerProvider, watcher::WatchRequest};
+
+  #[test]
+  fn managed_and_interaction_events_stay_on_the_native_stream() {
+    for name in ["managed-session-changed", "session-interactions-changed"] {
+      let event = super::ViewerEvent::new(name, serde_json::json!({"session_key":"private"}));
+      assert!(event.clone().for_subscriptions(|_| true).next().is_none());
+      assert_eq!(
+        event.for_local_viewer().next().unwrap().payload["session_key"],
+        "private"
+      );
+    }
+  }
+
+  #[test]
+  fn app_tool_roster_hints_only_expose_an_opaque_key_or_reset_to_local_clients() {
+    for (key, payload) in [
+      (
+        Some("opaque".to_owned()),
+        serde_json::json!({ "session_key": "opaque" }),
+      ),
+      (None, serde_json::json!({ "session_key": null })),
+    ] {
+      let hint = super::ViewerEvent::app_tool_calls_changed(key);
+      assert!(hint.clone().for_subscriptions(|_| true).next().is_none());
+      let local = hint.for_local_viewer().next().unwrap();
+      assert_eq!(
+        serde_json::to_value(local).unwrap(),
+        serde_json::json!({ "event": "session-app-tool-calls-changed", "payload": payload })
+      );
+    }
+  }
 
   #[test]
   fn local_list_delivery_is_independent_of_subscription_id_spelling() {

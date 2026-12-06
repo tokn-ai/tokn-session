@@ -1,17 +1,18 @@
 import { createUuid } from "./id";
 import { useCallback, useEffect, useLayoutEffect, useSyncExternalStore } from "react";
-import { getSessionInputStatus, submitSessionInput } from "./tauri";
+import { getSessionInputStatus, lookupSessionInputReceipt, prepareSessionInputReceipt, submitSessionInput } from "./tauri";
 import { errorMessage } from "./state";
-import type { ModelChoice, SessionInputDeliveryMode, SessionInputStatus } from "./types";
+import type { ModelChoice, SessionInputDeliveryMode, SessionInputStatus, SubmitSessionInputRequest, SubmitSessionInputResponse } from "./types";
 import { captureTransport, viewerStorageScope, type CommandInvoker } from "./transport";
 import { sameModel } from "./sessionModels";
 import type { SessionModelController } from "./useSessionModel";
 import type { SessionControlController } from "./useSessionControl";
 import { addImageDrafts, disposeImageDrafts, imageLimits, releaseImageUploads, uploadImageDrafts, type ImageUploadReceipt } from "./imageDrafts";
-import { useSessionInputStore } from "./sessionInputWorkspace";
+import { useSessionInputStore, type InputAttempt } from "./sessionInputWorkspace";
 
 const DEFAULT_MAX_LENGTH = 16_384;
-const UNCONFIRMED_MESSAGE = "Delivery not confirmed. Check the conversation before sending again.";
+const RECEIPT_FINGERPRINT_LENGTH = 32;
+const UNCONFIRMED_MESSAGE = "Delivery not confirmed. Check delivery before sending again.";
 
 /** Keep drafts and in-flight results attached to their original session. */
 export function useSessionInput(session_key: string | null, on_accepted?: (session_key: string) => void, refresh_key = 0,
@@ -72,7 +73,7 @@ export function useSessionInput(session_key: string | null, on_accepted?: (sessi
         : revision_changed;
       return { ...old, control_revision: control?.revision, control_binding: control?.binding_key ?? old.control_binding,
         checking: true, checking_connection: false, check_id, availability: !control?.blocked && !revision_changed && !binding_changed ? old.availability : null,
-        model_draft: binding_changed ? null : old.model_draft };
+        model_draft: binding_changed && !old.sending && !old.attempt ? null : old.model_draft };
     });
     if (!control?.blocked) void checkAvailability(key, session_key);
   }, [session_key, scope, checkAvailability, refresh_key, control?.revision, control?.binding_key, control?.blocked, store, update]);
@@ -97,6 +98,76 @@ export function useSessionInput(session_key: string | null, on_accepted?: (sessi
     return () => { cancelled = true; unlisten?.(); window.removeEventListener("focus", refresh); };
   }, [checkAvailability, scope, session_key, supports_delivery_modes]);
 
+  function applyResult(key: string, attempt: InputAttempt, result: SubmitSessionInputResponse, send: CommandInvoker) {
+    if (!store.active || store.get(key).attempt !== attempt || result.request_id !== attempt.request.request_id) return false;
+    const source_session = attempt.request.session_key;
+    const same_machine = viewerStorageScope() === scope;
+    const accepted = result.status === "accepted";
+    const not_sent = result.status === "not_sent";
+    let refresh_model = attempt.per_input_model || attempt.refresh_delivery;
+    if (result.model_result && !attempt.per_input_model) {
+      const reset_model = accepted || result.model_result.outcome === "ignored_while_running";
+      if (reset_model) update(key, (value) => ({
+        ...value, model_draft: value.model_draft === attempt.model_draft ? null : value.model_draft,
+      }));
+      const applied = same_machine && session_key === source_session && model?.status?.runtime_generation === attempt.model_generation
+        && model?.acceptState(result.model_result.state, reset_model);
+      if (accepted) refresh_model ||= reset_model;
+      else if (reset_model && applied) void model?.refresh();
+      if (!model && reset_model && same_machine) void checkAvailability(key, source_session, send);
+    }
+    if (accepted) {
+      disposeImageDrafts(attempt.images);
+      update(key, (value) => ({
+        ...value, attempt: null, sending: false, resuming: false, delivery_uncertain: false, checking_delivery: false,
+        images: value.images === attempt.images ? [] : value.images,
+        draft: value.draft === attempt.request.text ? "" : value.draft,
+        model_draft: value.model_draft === attempt.model_draft ? null : value.model_draft,
+        availability: value.availability?.resume_required && value.check_id === attempt.check_id
+          ? { ...value.availability, resume_required: false, message: "" } : value.availability,
+        notice: result.message || "Message sent.",
+      }));
+      if (same_machine) {
+        // Read the live model rather than treating a queued model as current.
+        if (attempt.refresh_delivery) void checkAvailability(key, source_session, send);
+        void Promise.resolve().then(() => {
+          if (store.active && viewerStorageScope() === scope) return store.on_accepted?.(source_session, refresh_model);
+        }).catch(() => update(key, (value) => value.attempt || value.sending
+          ? value : { ...value, notice: "Message sent. The conversation could not refresh." }));
+      }
+    } else if (not_sent) {
+      update(key, (value) => ({
+        ...value, attempt: null, sending: false, resuming: false, delivery_uncertain: false, checking_delivery: false,
+        notice: result.message || "Message was not sent. Try again.",
+      }));
+      if (attempt.resume_required && same_machine) void checkAvailability(key, source_session, send);
+    }
+    return accepted || not_sent;
+  }
+
+  function markUnconfirmed(key: string, attempt: InputAttempt, reason: string) {
+    update(key, (value) => value.attempt !== attempt ? value : {
+      ...value, sending: false, resuming: false, delivery_uncertain: true,
+      notice: reason || !value.delivery_uncertain ? withDetail(UNCONFIRMED_MESSAGE, reason) : value.notice,
+    });
+  }
+
+  async function checkDelivery(key: string, attempt: InputAttempt, send: CommandInvoker) {
+    const current = store.get(key);
+    if (!store.active || viewerStorageScope() !== scope || current.attempt !== attempt || current.checking_delivery) return;
+    update(key, (value) => ({ ...value, checking_delivery: true }));
+    try {
+      const result = await lookupSessionInputReceipt(attempt.receipt, send);
+      if (applyResult(key, attempt, result, send)) return;
+      markUnconfirmed(key, attempt, result.request_id === attempt.request.request_id
+        ? result.message : "The server response did not match this message.");
+    } catch (error) {
+      markUnconfirmed(key, attempt, errorMessage(error));
+    } finally {
+      update(key, (value) => value.attempt === attempt ? { ...value, checking_delivery: false } : value);
+    }
+  }
+
   async function send(delivery?: SessionInputDeliveryMode) {
     if (!session_key || control?.blocked) return;
     const key = scopedKey(session_key);
@@ -120,96 +191,65 @@ export function useSessionInput(session_key: string | null, on_accepted?: (sessi
     } : undefined;
     const source_scope = scope;
     update(key, (value) => ({ ...value, sending: true, resuming: current.availability?.resume_required === true, notice: null }));
-    let requestId: string;
-    try {
-      requestId = createUuid();
-    } catch (error) {
-      // Preparing an ID cannot deliver anything, so the draft remains editable.
-      update(key, (value) => ({
-        ...value, sending: false, resuming: false,
-        notice: withDetail("Message was not sent. Could not prepare the message.", errorMessage(error)),
-      }));
-      return;
-    }
-    let accepted = false;
-    let refresh_model = per_input_model || supports_delivery_modes;
-    let provider_attempted = false;
-    const transport = images.length || model_selection || supports_delivery_modes ? captureTransport() : null;
+    const transport = captureTransport();
     const uploads: ImageUploadReceipt[] = [];
     let disconnected = false;
-    const releaseUploads = () => transport ? releaseImageUploads(uploads, transport.release) : Promise.resolve();
-    const unlisten = transport?.on_close(() => { disconnected = true; void releaseUploads(); });
+    let attempt: InputAttempt | null = null;
+    const is_current = () => store.active && viewerStorageScope() === source_scope && !disconnected;
+    const releaseUploads = () => releaseImageUploads(uploads, transport.release);
+    const unlisten = transport.on_close(() => {
+      disconnected = true;
+      if (attempt) markUnconfirmed(key, attempt, "");
+      void releaseUploads();
+    });
+    let stage: "message" | "images" | "delivery" = "message";
     try {
-      let image_ids: string[] = [];
-      if (transport) image_ids = await uploadImageDrafts(images, { type: "session", session_key: source_session }, transport.invoke,
-        () => store.active && viewerStorageScope() === source_scope && !disconnected, (receipt) => uploads.push(receipt));
-      if (!store.active || viewerStorageScope() !== source_scope || disconnected) throw new Error("The selected machine changed. Message was not sent.");
+      const request_id = createUuid();
+      stage = "images";
+      const image_ids = images.length ? await uploadImageDrafts(images, { type: "session", session_key: source_session },
+        transport.invoke, is_current, (receipt) => uploads.push(receipt)) : [];
+      stage = "delivery";
+      if (!is_current()) throw new Error("The selected machine changed. Message was not sent.");
+      const request: SubmitSessionInputRequest = { session_key: source_session, request_id, text,
+        ...(image_ids.length ? { image_ids } : {}), ...(model_selection ? { model_selection } : {}), ...(delivery ? { delivery } : {}) };
+      const receipt = await prepareSessionInputReceipt(request, transport.invoke);
+      if (receipt?.session_key !== source_session || receipt.request_id !== request_id
+        || !Array.isArray(receipt.fingerprint) || receipt.fingerprint.length !== RECEIPT_FINGERPRINT_LENGTH
+        || !receipt.fingerprint.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+        throw new Error("The server did not prepare a receipt for this message.");
+      }
+      if (!is_current()) throw new Error("The selected machine changed. Message was not sent.");
       if (delivery && !store.get(key)?.availability?.delivery_modes?.includes(delivery)) {
         update(key, (value) => ({ ...value, sending: false, resuming: false,
           notice: "This delivery mode is no longer available. Refresh availability before sending." }));
         return;
       }
-      provider_attempted = true;
-      const request = { session_key: source_session, request_id: requestId, text,
-        ...(image_ids.length ? { image_ids } : {}), ...(model_selection ? { model_selection } : {}), ...(delivery ? { delivery } : {}) };
-      const result = transport ? await submitSessionInput(request, transport.invoke) : await submitSessionInput(request);
-      if (!store.active) return;
-      const matchingResponse = result.request_id === requestId;
-      if (matchingResponse && result.model_result && !per_input_model) {
-        const reset_model = result.status === "accepted" || result.model_result.outcome === "ignored_while_running";
-        if (reset_model) update(key, (value) => ({ ...value, model_draft: value.model_draft === model_draft ? null : value.model_draft }));
-        const applied = model?.acceptState(result.model_result.state, reset_model);
-        if (result.status === "accepted") refresh_model ||= reset_model;
-        else if (reset_model && applied) void model?.refresh();
-        if (!model && reset_model && viewerStorageScope() === source_scope) void checkAvailability(key, source_session, transport?.invoke);
-      }
-      if (matchingResponse && result.status === "accepted") {
-        disposeImageDrafts(images);
-        update(key, (value) => ({
-          ...value, sending: false, resuming: false, images: value.images === images ? [] : value.images,
-          draft: value.draft === text ? "" : value.draft,
-          model_draft: value.model_draft === model_draft ? null : value.model_draft,
-          availability: value.availability?.resume_required && value.check_id === current.check_id
-            ? { ...value.availability, resume_required: false, message: "" } : value.availability,
-          notice: result.message || "Message sent.",
-        }));
-        accepted = true;
-      } else if (matchingResponse && result.status === "not_sent") {
-        update(key, (value) => ({ ...value, sending: false, resuming: false, notice: result.message || "Message was not sent. Try again." }));
-        // Resume can lose a process lease or fail its saved-folder checks after
-        // the initial capability read. Recheck without resending the draft.
-        if (current.availability.resume_required && viewerStorageScope() === source_scope) void checkAvailability(key, source_session, transport?.invoke);
-      } else {
-        update(key, (value) => ({
-          ...value, sending: false, resuming: false, delivery_uncertain: true,
-          notice: withDetail(UNCONFIRMED_MESSAGE, matchingResponse
-            ? result.message
-            : "The server response did not match this message."),
-        }));
-      }
+      attempt = { request, receipt, images, model_draft, model_generation: model?.status?.runtime_generation,
+        per_input_model, refresh_delivery: supports_delivery_modes,
+        resume_required: current.availability.resume_required === true, check_id: current.check_id };
+      update(key, (value) => ({ ...value, attempt }));
+      const result = await submitSessionInput(request, transport.invoke);
+      if (applyResult(key, attempt, result, transport.invoke)) return;
+      markUnconfirmed(key, attempt, result.request_id === request_id
+        ? result.message : "The server response did not match this message.");
     } catch (error) {
-      update(key, (value) => ({
-        ...value, sending: false, resuming: false, delivery_uncertain: provider_attempted,
-        notice: withDetail(provider_attempted ? UNCONFIRMED_MESSAGE
-          : images.length ? "Message was not sent. Could not upload images." : "Message was not sent. Could not prepare delivery.", errorMessage(error)),
-      }));
+      if (attempt) markUnconfirmed(key, attempt, errorMessage(error));
+      else {
+        const reason = stage === "message" ? "Could not prepare the message." : stage === "images" ? "Could not upload images." : "Could not prepare delivery.";
+        const detail = errorMessage(error);
+        const notice = stage === "delivery" && detail === "Unknown viewer command"
+          ? "Message was not sent. Update Tokn on the selected machine to send messages from this Viewer."
+          : withDetail(`Message was not sent. ${reason}`, detail);
+        update(key, (value) => ({ ...value, sending: false, resuming: false,
+          notice }));
+      }
     } finally {
-      unlisten?.();
+      unlisten();
       // Retained provider images survive release. Unused uploads are removed
       // after every outcome, including a host switch before provider input.
-      await releaseUploads();
+      void releaseUploads();
     }
-    // A refresh failure cannot change the provider's delivery acknowledgement.
-    if (accepted && store.active && viewerStorageScope() === source_scope) {
-      // A queued model choice belongs to its input. Read native state rather
-      // than displaying that choice as the session's current model.
-      if (supports_delivery_modes) void checkAvailability(key, source_session, transport?.invoke);
-      try {
-        await store.on_accepted?.(source_session, refresh_model);
-      } catch {
-        update(key, (value) => ({ ...value, notice: "Message sent. The conversation could not refresh." }));
-      }
-    }
+    if (attempt && is_current()) await checkDelivery(key, attempt, transport.invoke);
   }
 
   const can_deliver = !!session_key && !state.checking && !!state.availability?.available
@@ -261,8 +301,16 @@ export function useSessionInput(session_key: string | null, on_accepted?: (sessi
       if (session_key) update(scopedKey(session_key), (value) => value.sending || value.delivery_uncertain
         ? value : { ...value, draft: text, notice: null });
     },
-    editMessage() {
-      if (session_key) update(scopedKey(session_key), (value) => ({ ...value, delivery_uncertain: false, notice: null }));
+    checkDelivery() {
+      if (!key || !saved.attempt || !saved.delivery_uncertain) return;
+      void checkDelivery(key, saved.attempt, captureTransport().invoke);
+    },
+    editDraft() {
+      if (!key) return;
+      update(key, (value) => !value.delivery_uncertain ? value : {
+        ...value, attempt: null, delivery_uncertain: false, checking_delivery: false,
+        notice: "The previous message may still be delivered. Check the conversation before sending again.",
+      });
     },
     retryAvailability(checkControl = false) {
       // A quiet control read keeps the same binding active. Its regular busy

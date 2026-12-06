@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke, type CommandInvoker } from "./transport";
-import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadToolDetails, renewSessionSubscriptions, submitSessionInput, getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
+import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadToolDetails, renewSessionSubscriptions, prepareSessionInputReceipt, submitSessionInput, lookupSessionInputReceipt, getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
 import type { OpenSessionRequest, SessionUpdate } from "./types";
 
 vi.mock("./transport", () => ({ invoke: vi.fn(), listen: vi.fn(), isDesktop: () => false }));
@@ -44,13 +44,18 @@ it("routes model reads and mutation through the captured session machine without
   calls.mockResolvedValue({});
   const target = { session_key: "one" };
   const message = { ...target, request_id: "uuid", text: "next", model_selection: { model_provider: "anthropic", model_id: "sonnet", expected_revision: "revision", runtime_generation: "pi-runtime" } };
+  const receipt = { ...target, request_id: message.request_id, fingerprint: Array(32).fill(5) };
   await getSessionModelStatus(target, send);
   await listSessionModels(target, send);
+  await prepareSessionInputReceipt(message, send);
   await submitSessionInput(message, send);
+  await lookupSessionInputReceipt(receipt, send);
   expect(calls.mock.calls).toEqual([
     ["get_session_model_status", { request: target }],
     ["list_session_models", { request: target }],
+    ["prepare_session_input_receipt", { request: message }],
     ["submit_session_input", { request: message }],
+    ["lookup_session_input_receipt", { request: receipt }],
   ]);
   expect(invoke).not.toHaveBeenCalled();
 });

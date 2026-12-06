@@ -58,6 +58,7 @@ fn input() -> SubmitSessionInputRequest {
     text: "prompt".into(),
     image_ids: Vec::new(),
     model_selection: None,
+    hidden_tools: Default::default(),
   }
 }
 

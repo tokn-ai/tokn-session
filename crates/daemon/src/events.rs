@@ -1,3 +1,4 @@
+use crate::DaemonError;
 use axum::body::Bytes;
 use reqwest::Response;
 use serde::Deserialize;
@@ -23,7 +24,7 @@ impl DaemonEvents {
     }
   }
 
-  pub async fn next(&mut self) -> Result<Option<DaemonEvent>, String> {
+  pub async fn next(&mut self) -> Result<Option<DaemonEvent>, DaemonError> {
     loop {
       if let Some(event) = self.records.next()? {
         return Ok(Some(event));
@@ -32,12 +33,12 @@ impl DaemonEvents {
         .response
         .chunk()
         .await
-        .map_err(|_| "Lost the daemon event stream")?
+        .map_err(|_| stream_error("Lost the daemon event stream"))?
       else {
         return if self.records.partial.is_empty() {
           Ok(None)
         } else {
-          Err("Daemon event stream ended mid-record".into())
+          Err(stream_error("Daemon event stream ended mid-record"))
         };
       };
       self.records.chunk = chunk;
@@ -52,23 +53,28 @@ struct EventRecords {
 }
 
 impl EventRecords {
-  fn next(&mut self) -> Result<Option<DaemonEvent>, String> {
+  fn next(&mut self) -> Result<Option<DaemonEvent>, DaemonError> {
     if self.chunk.is_empty() {
       return Ok(None);
     }
     let end = self.chunk.iter().position(|byte| *byte == b'\n');
     let bytes = self.chunk.split_to(end.map_or(self.chunk.len(), |offset| offset + 1));
     if self.partial.len().saturating_add(bytes.len()) > tokn_viewer_core::service_protocol::MAX_RETAINED_WINDOW_BYTES {
-      return Err("Daemon event exceeds the size limit".into());
+      return Err(stream_error("Daemon event exceeds the size limit"));
     }
     self.partial.extend_from_slice(&bytes);
     if end.is_none() {
       return Ok(None);
     }
-    let event = serde_json::from_slice(&self.partial).map_err(|_| "Invalid JSON in daemon event stream")?;
+    let event =
+      serde_json::from_slice(&self.partial).map_err(|_| stream_error("Invalid JSON in daemon event stream"))?;
     self.partial.clear();
     Ok(Some(event))
   }
+}
+
+fn stream_error(message: &str) -> DaemonError {
+  DaemonError::Unavailable(message.into())
 }
 
 #[cfg(test)]

@@ -239,6 +239,7 @@ async fn opencode_explicit_queue_reaches_the_native_session_and_preserves_the_de
       text: format!("Fixture input for {expected}"),
       image_ids: Vec::new(),
       model_selection: None,
+      hidden_tools: Default::default(),
     };
     let admission = supervisor
       .submit(target, request.clone(), Vec::new(), SessionTransport::Rpc)

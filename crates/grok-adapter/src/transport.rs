@@ -1,7 +1,9 @@
 //! Provider launcher and error policy around the shared ACP transport.
 use super::{Inner, InteractionError, LaunchOptions};
 use serde_json::Value;
+use std::path::Path;
 use tokio::process::{ChildStdout, Command};
+use tokn_grok_protocol::GrokWebPolicy;
 use tokn_interaction_core::{
   AdapterFuture,
   acp_stdio::{AcpStdio, FrameHandler},
@@ -15,18 +17,37 @@ impl std::ops::Deref for Transport {
   }
 }
 impl Transport {
-  pub fn launch(options: &LaunchOptions, coordinator: bool) -> Result<(Self, ChildStdout), InteractionError> {
+  pub fn launch(
+    options: &LaunchOptions,
+    web_policy: GrokWebPolicy,
+    plugin_directory: Option<&Path>,
+    coordinator: bool,
+  ) -> Result<(Self, ChildStdout), InteractionError> {
+    let policy_args: &[&str] = match web_policy {
+      GrokWebPolicy::Inherit => &[],
+      GrokWebPolicy::DisableSearchAndFetch => &["--disable-web-search"],
+    };
     let mut command = Command::new(&options.executable);
-    command
-      .args(&options.arguments)
-      .envs(&options.environment)
-      .current_dir(&options.directory);
+    command.args(&options.arguments);
     if coordinator {
       // Grok subagents can inherit their parent's MCP server identity. The SDK
       // reverse wire has no session ID to distinguish an inherited request.
-      command.arg("--no-subagents").env("GROK_SUBAGENTS", "0");
+      command.arg("--no-subagents");
     }
-    command.args(["--no-auto-update", "agent", "--no-leader", "stdio"]);
+    command
+      .arg("--no-auto-update")
+      .args(policy_args)
+      .args(["agent", "--no-leader"]);
+    if let Some(directory) = plugin_directory {
+      command.arg("--plugin-dir").arg(directory);
+    }
+    command
+      .arg("stdio")
+      .envs(&options.environment)
+      .current_dir(&options.directory);
+    if coordinator {
+      command.env("GROK_SUBAGENTS", "0");
+    }
     let (transport, stdout) = AcpStdio::launch(command, native_error)?;
     Ok((Self(transport), stdout))
   }

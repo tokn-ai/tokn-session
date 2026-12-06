@@ -58,6 +58,10 @@ pub(crate) struct CodexPeer {
 
 impl CodexPeer {
   pub(crate) async fn start(gated: bool) -> Self {
+    Self::start_with_user_agent(gated, "viewer-test-codex").await
+  }
+
+  pub(crate) async fn start_with_user_agent(gated: bool, user_agent: &'static str) -> Self {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -110,7 +114,7 @@ impl CodexPeer {
                   "initialize" => {
                     let permit = gate.acquire().await.unwrap();
                     permit.forget();
-                    json!({"userAgent":"viewer-test-codex"})
+                    json!({"userAgent":user_agent})
                   }
                   "thread/resume" | "thread/read" => json!({
                     "thread":{
@@ -406,9 +410,16 @@ fn runtime_errors_redact_explicit_credentials_and_environment_values() {
       endpoint: Some("ws://127.0.0.1:1".into()),
       environment_keys: vec!["SECRET".into()],
       credential_kind: Some("bearer".into()),
+      grok_web_policy: GrokWebPolicy::Inherit,
+      codex_web_search_policy: CodexWebSearchPolicy::Inherit,
+      codex_view_image_policy: CodexViewImagePolicy::Inherit,
+      codex_mcp_servers: Vec::new(),
+      codex_subagent_names: Vec::new(),
       is_default: false,
     },
     environment: BTreeMap::from([("SECRET".into(), "private-env".into())]),
+    codex_mcp_servers: BTreeMap::new(),
+    codex_subagents: Vec::new(),
     credentials: RpcCredentials::Bearer {
       token: "private-token".into(),
     },

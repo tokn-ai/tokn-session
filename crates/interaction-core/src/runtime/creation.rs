@@ -17,6 +17,10 @@ pub struct CreateNativeSessionRequest {
   /// different identity returned by the native server.
   pub native_id: Option<String>,
   pub model: Option<ModelIdentity>,
+  pub initial_mcp_servers: Vec<crate::McpServer>,
+  pub provider_options: Option<crate::creation::ProviderCreationOptions>,
+  /// Require verified per-input visibility before creating a native session.
+  pub requires_per_input_tool_visibility: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -46,13 +50,36 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     native_id: Option<String>,
     model: Option<ModelIdentity>,
   ) -> Result<CreatedNativeSession, InteractionError> {
-    if !working_directory.is_absolute() || native_id.as_deref().is_some_and(|id| !valid_native_id(id)) {
+    self
+      .create_native_with_options(
+        provider,
+        selection,
+        CreateNativeSessionRequest {
+          working_directory,
+          native_id,
+          model,
+          initial_mcp_servers: Vec::new(),
+          provider_options: None,
+          requires_per_input_tool_visibility: false,
+        },
+      )
+      .await
+  }
+
+  pub async fn create_native_with_options(
+    &self,
+    provider: Provider,
+    selection: Option<RuntimeSelection>,
+    mut request: CreateNativeSessionRequest,
+  ) -> Result<CreatedNativeSession, InteractionError> {
+    if !request.working_directory.is_absolute() || request.native_id.as_deref().is_some_and(|id| !valid_native_id(id)) {
       return Err(InteractionError::invalid("Invalid native creation target"));
     }
-    if let Some(model) = &model {
+    if let Some(model) = &request.model {
       validate_creation_model(model)?;
     }
-    let model = model.as_ref().map(creation_model_identity);
+    request.model = request.model.as_ref().map(creation_model_identity);
+    crate::validate_mcp_servers(&request.initial_mcp_servers)?;
     {
       let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
       self.ensure_open().map_err(InteractionError::unavailable)?;
@@ -65,9 +92,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         id: String::new(),
         complete: true,
       };
-      manager
-        .create_native_inner(provider, working_directory, selection, native_id, model)
-        .await
+      manager.create_native_inner(provider, selection, request).await
     })
     .await
     .map_err(|_| InteractionError::uncertain("Native creation was interrupted; inspect its receipt before retrying"))?
@@ -76,11 +101,12 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
   async fn create_native_inner(
     &self,
     provider: Provider,
-    working_directory: PathBuf,
     selection: Option<RuntimeSelection>,
-    native_id: Option<String>,
-    model: Option<ModelIdentity>,
+    request: CreateNativeSessionRequest,
   ) -> Result<CreatedNativeSession, InteractionError> {
+    let working_directory = &request.working_directory;
+    let native_id = &request.native_id;
+    let model = &request.model;
     let (profile_id, revision) = match selection {
       Some(selection) => {
         validate_uuid(&selection.profile_id).map_err(InteractionError::invalid)?;
@@ -89,7 +115,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       None => self
         .0
         .host
-        .select_profile(provider, &working_directory)
+        .select_profile(provider, working_directory)
         .await
         .map_err(InteractionError::unavailable)?,
     };
@@ -121,19 +147,31 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         "The selected runtime belongs to another provider",
       ));
     }
+    let partition = self.0.host.creation_launch_partition(provider, &request)?;
     let info = self
-      .start_inner(StartRuntimeRequest {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        profile_id: profile_id.clone(),
-        expected_revision: revision,
-      })
+      .start_inner(&profile_id, revision, partition.as_ref(), Some(provider))
       .await
       .map_err(InteractionError::unavailable)?;
-    if let Some(id) = &native_id {
-      self.reserve_created_owner(provider, id, &info).await?;
+    if request.requires_per_input_tool_visibility
+      && !(info.capabilities.per_input_tool_visibility && info.capabilities.supports(Operation::Queue))
+    {
+      return Err(InteractionError::unsupported(
+        "The selected runtime has no verified per-input tool visibility for Queue delivery",
+      ));
     }
-    let gate = self.gate(&profile_id);
-    let guard = gate.lock().await;
+    let planned = native_id.as_deref().map(|id| (id, format!("{provider:?}:{id}")));
+    // Bind and recovery take the exact native session gate before the profile gate.
+    let session_gate = planned.as_ref().map(|(_, key)| self.gate(&format!("session:{key}")));
+    let session_guard = match &session_gate {
+      Some(gate) => Some(gate.lock().await),
+      None => None,
+    };
+    let planned_lease = match &planned {
+      Some((id, key)) => self.acquire_creation_lease(provider, id, key, &info).await?,
+      None => None,
+    };
+    let profile_gate = self.gate(&profile_id);
+    let profile_guard = profile_gate.lock().await;
     self.ensure_open().map_err(InteractionError::unavailable)?;
     let handle = {
       let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -145,7 +183,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         .ok_or_else(|| InteractionError::unavailable("The creation runtime disconnected"))?
     };
     let native = handle.adapter();
-    if let Some(model) = &model {
+    if let Some(model) = model {
       let choices = models::query_models(native.as_ref()).await?;
       if !choices
         .iter()
@@ -156,24 +194,37 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
         ));
       }
     }
-    let native = handle
-      .create_native(&CreateNativeSessionRequest {
-        working_directory: working_directory.clone(),
-        native_id: native_id.clone(),
-        model,
-      })
-      .await?;
-    drop(guard);
+    {
+      let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
+      self.ensure_open().map_err(InteractionError::unavailable)?;
+      if !state.owns_connected_handle(&info, &handle) {
+        return Err(InteractionError::unavailable(
+          "Runtime lost its live connection before native creation",
+        ));
+      }
+      if let Some((_, key)) = planned {
+        // Before dispatch, a failed preflight drops its local lease. After
+        // dispatch, even a lost reply can leave a native session to recover.
+        state.commit_session_owner(key, &info, planned_lease)?;
+      }
+    }
+    let native = handle.create_native(&request).await?;
+    drop(profile_guard);
+    drop(session_guard);
     if !valid_native_id(&native.native_id) {
       return Err(InteractionError::uncertain(
         "Native creation returned an invalid session identity",
       ));
     }
-    self
-      .reserve_created_owner(provider, &native.native_id, &info)
-      .await
-      .map_err(|_| InteractionError::uncertain("Native session was created but its ownership could not be reserved"))?;
-    if native.working_directory != working_directory
+    if native_id.as_deref() != Some(native.native_id.as_str()) {
+      self
+        .reserve_created_owner(provider, &native.native_id, &info, &handle)
+        .await
+        .map_err(|_| {
+          InteractionError::uncertain("Native session was created but its ownership could not be reserved")
+        })?;
+    }
+    if native.working_directory != *working_directory
       || native_id.as_ref().is_some_and(|id| id != &native.native_id)
       || native.history_path.as_ref().is_some_and(|path| !path.is_absolute())
     {
@@ -194,30 +245,22 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     })
   }
 
-  async fn reserve_created_owner(
+  /// The caller holds the gate for this provider/native ID until it commits or drops the lease.
+  async fn acquire_creation_lease(
     &self,
     provider: Provider,
     id: &str,
+    owner_key: &str,
     info: &RuntimeInfo,
-  ) -> Result<(), InteractionError> {
-    let owner_key = format!("{provider:?}:{id}");
-    let gate = self.gate(&format!("session:{owner_key}"));
-    let _guard = gate.lock().await;
+  ) -> Result<Option<SessionLease>, InteractionError> {
+    if !self
+      .0
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .needs_session_lease(owner_key, info)?
     {
-      let state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-      if let Some(owner) = state.binding_owners.get(&owner_key) {
-        return if owner.runtime_id == info.runtime_id && owner.instance_id == info.instance_id {
-          Ok(())
-        } else {
-          Err(InteractionError::new(
-            ErrorKind::Conflict,
-            "This native session already has another runtime owner",
-          ))
-        };
-      }
-      if state.binding_owners.len() >= 1024 {
-        return Err(InteractionError::unavailable("Runtime session-owner limit reached"));
-      }
+      return Ok(None);
     }
     let ownership = self
       .0
@@ -230,23 +273,25 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       .await
       .map_err(|_| InteractionError::unavailable("Could not reserve native session ownership"))?
       .map_err(InteractionError::unavailable)?;
+    Ok(Some(lease))
+  }
+
+  async fn reserve_created_owner(
+    &self,
+    provider: Provider,
+    id: &str,
+    info: &RuntimeInfo,
+    handle: &Arc<dyn RuntimeHandle>,
+  ) -> Result<(), InteractionError> {
+    let owner_key = format!("{provider:?}:{id}");
+    let gate = self.gate(&format!("session:{owner_key}"));
+    let _guard = gate.lock().await;
+    let lease = self.acquire_creation_lease(provider, id, &owner_key, info).await?;
     let mut state = self.0.state.lock().unwrap_or_else(|error| error.into_inner());
-    if !state
-      .runtimes
-      .get(&info.runtime_id)
-      .is_some_and(|record| record.info.instance_id == info.instance_id && record.info.status == "connected")
-    {
+    if !state.owns_connected_handle(info, handle) {
       return Err(InteractionError::unavailable("The creation runtime disconnected"));
     }
-    state.binding_owners.insert(
-      owner_key,
-      BindingOwner {
-        runtime_id: info.runtime_id.clone(),
-        instance_id: info.instance_id.clone(),
-        _lease: lease,
-      },
-    );
-    Ok(())
+    state.commit_session_owner(owner_key, info, lease).map(|_| ())
   }
 
   fn check_created(&self, created: &CreatedNativeSession) -> Result<(), InteractionError> {
@@ -291,15 +336,16 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       return self.read_created_baseline(created, request_id, command).await;
     }
     self.check_created(created)?;
-    self
-      .0
-      .interactions
-      .execute(InteractionRequest {
-        request_id,
-        target: created.target.clone(),
-        command,
-      })
-      .await
+    if requires_native_input_guard(&command) {
+      self.verify_guarded_input(&created.target, None).await?;
+      self.check_created(created)?;
+    }
+    let request = InteractionRequest {
+      request_id,
+      target: created.target.clone(),
+      command,
+    };
+    self.0.interactions.execute(request).await
   }
 
   async fn read_created_baseline(
@@ -357,8 +403,10 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
     // First-input validation may have failed before recovering live state.
     // Adopt only after obtaining a fresh baseline; this never resumes native work.
     self
-      .execute_created(created, uuid::Uuid::new_v4().to_string(), Command::State)
+      .recover_session_baseline(&created.target, "adopt", std::convert::identity)
       .await?;
+    self.check_created(created)?;
+    self.verify_guarded_input(&created.target, Some(&key)).await?;
     let binding = SessionBinding {
       session_key: key.clone(),
       profile_id: created.profile_id.clone(),
@@ -376,7 +424,7 @@ impl<H: RuntimeHost> RuntimeCoordinator<H> {
       }
       return Ok(existing.clone());
     }
-    if state.bindings.len() >= 1024 {
+    if !state.can_publish_binding(&key) {
       return Err(InteractionError::unavailable("Runtime session-binding limit reached"));
     }
     state.bindings.insert(key, binding.clone());

@@ -34,6 +34,7 @@ async fn qoder_rejects_strict_delivery_modes_before_runtime_activation() {
       image_ids: Vec::new(),
       model_selection: None,
       delivery: Some(delivery),
+      hidden_tools: Default::default(),
     };
     let error = supervisor
       .submit(
@@ -159,6 +160,7 @@ async fn transport_transition_excludes_both_message_and_control_admission() {
     text: "input".into(),
     image_ids: Vec::new(),
     model_selection: None,
+    hidden_tools: Default::default(),
   };
   assert_eq!(
     broker

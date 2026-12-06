@@ -1,12 +1,14 @@
 //! Rust control adapter for OpenCode's native V2 server, not its historical V1 store.
 
 mod api;
+mod child_interactions;
 mod coordinator_mcp;
 mod coordinator_runtime;
 mod forms;
 mod live;
 mod managed;
 mod normalize;
+mod subagents;
 mod transport;
 
 use base64::Engine;
@@ -30,7 +32,7 @@ use tokio::{
   task::JoinHandle,
 };
 use tokn_interaction_core::*;
-use tokn_opencode_protocol::rpc::{self as wire, Envelope};
+use tokn_opencode_protocol::rpc::{self as wire, Envelope, SessionToolDenials};
 pub use transport::Credentials;
 use transport::Transport;
 
@@ -71,6 +73,8 @@ struct Inner {
   workspace_id: Option<String>,
   version: Option<String>,
   dialect: api::Dialect,
+  has_runtime_mcp_status: bool,
+  has_session_tool_denials: bool,
   events: broadcast::Sender<RuntimeEvent>,
   live: Arc<live::LiveState>,
   closed: AtomicBool,
@@ -181,6 +185,8 @@ impl OpenCodeAdapter {
       ));
     }
     let capabilities = capabilities(&document, dialect)?;
+    let has_runtime_mcp_status = dialect == api::Dialect::Current && document["paths"]["/api/mcp"]["get"].is_object();
+    let has_session_tool_denials = dialect == api::Dialect::Current && api::has_session_tool_denials(&document);
     let descriptor = RuntimeDescriptor {
       runtime_id: options.runtime_id,
       instance_id: uuid::Uuid::new_v4().to_string(),
@@ -216,6 +222,8 @@ impl OpenCodeAdapter {
         workspace_id: options.workspace_id,
         version,
         dialect,
+        has_runtime_mcp_status,
+        has_session_tool_denials,
         events,
         live,
         closed: AtomicBool::new(false),
@@ -241,7 +249,7 @@ impl OpenCodeAdapter {
     model: Option<ModelIdentity>,
   ) -> Result<SessionTarget, InteractionError> {
     self
-      .create_session_inner(None, agent, model)
+      .create_session_inner(None, agent, model, None)
       .await
       .map(|created| created.target)
   }
@@ -254,6 +262,31 @@ impl OpenCodeAdapter {
     agent: Option<String>,
     model: Option<ModelIdentity>,
   ) -> Result<CreatedSession, InteractionError> {
+    Self::check_preallocated_id(session_id)?;
+    self.create_session_inner(Some(session_id), agent, model, None).await
+  }
+
+  /// Create with native persisted tool denials, and confirm them by reading back
+  /// the exact session before handing it to the host. A read-back failure after
+  /// POST leaves creation uncertain and never retries or repairs the mutation.
+  pub async fn create_session_with_id_and_tool_denials(
+    &self,
+    session_id: &str,
+    agent: Option<String>,
+    model: Option<ModelIdentity>,
+    denials: &SessionToolDenials,
+  ) -> Result<CreatedSession, InteractionError> {
+    Self::check_preallocated_id(session_id)?;
+    if denials.is_empty() {
+      return self.create_session_inner(Some(session_id), agent, model, None).await;
+    }
+    self.require_session_tool_denials()?;
+    self
+      .create_session_inner(Some(session_id), agent, model, Some(denials))
+      .await
+  }
+
+  fn check_preallocated_id(session_id: &str) -> Result<(), InteractionError> {
     if !session_id.starts_with("ses")
       || session_id.len() > 512
       || session_id.trim() != session_id
@@ -261,7 +294,17 @@ impl OpenCodeAdapter {
     {
       return Err(InteractionError::invalid("Invalid preallocated OpenCode session ID"));
     }
-    self.create_session_inner(Some(session_id), agent, model).await
+    Ok(())
+  }
+
+  fn require_session_tool_denials(&self) -> Result<(), InteractionError> {
+    if self.inner.has_session_tool_denials {
+      Ok(())
+    } else {
+      Err(InteractionError::unsupported(
+        "OpenCode native Current V2 creation and read-back of session tool permissions are required",
+      ))
+    }
   }
 
   async fn create_session_inner(
@@ -269,11 +312,12 @@ impl OpenCodeAdapter {
     session_id: Option<&str>,
     agent: Option<String>,
     model: Option<ModelIdentity>,
+    tool_denials: Option<&SessionToolDenials>,
   ) -> Result<CreatedSession, InteractionError> {
     self.ensure_open()?;
     self.check_child().await?;
     let agent = if let Some(scope) = &self.inner.coordinator {
-      if session_id != Some(scope.native_id.as_str()) || agent.is_some() {
+      if session_id != Some(scope.native_id.as_str()) || agent.is_some() || tool_denials.is_some() {
         return Err(InteractionError::invalid(
           "OpenCode coordinator creation requires its reserved session and agent",
         ));
@@ -294,7 +338,7 @@ impl OpenCodeAdapter {
           .ok_or_else(|| InteractionError::invalid("OpenCode models require a provider ID"))
       })
       .transpose()?;
-    let body = serde_json::to_value(wire::SessionCreateRequest {
+    let request = wire::SessionCreateRequest {
       id: session_id.map(str::to_owned),
       location: wire::Location {
         directory: self.inner.directory.clone(),
@@ -303,7 +347,11 @@ impl OpenCodeAdapter {
       },
       agent: agent.clone(),
       model,
-    })
+    };
+    let body = match tool_denials {
+      Some(denials) => serde_json::to_value(wire::SessionCreateWithToolDenialsRequest::new(request, denials)),
+      None => serde_json::to_value(request),
+    }
     .map_err(|_| InteractionError::invalid("Invalid OpenCode creation request"))?;
     self.ensure_open()?;
     let value = self.inner.transport.post(&["api", "session"], body).await?;
@@ -336,7 +384,16 @@ impl OpenCodeAdapter {
         "OpenCode may have created a session, but returned an unexpected envelope location",
       ));
     }
-    self.inner.live.remember_info(&session.data);
+    if let Some(denials) = tool_denials {
+      self
+        .verify_session_tool_denials(&session.data.id, &denials.fingerprint())
+        .await
+        .map_err(|_| {
+          InteractionError::uncertain("OpenCode may have created a session without confirmed tool denials")
+        })?;
+    } else {
+      self.inner.live.remember_info(&session.data);
+    }
     Ok(CreatedSession {
       target: SessionTarget {
         runtime_id: self.inner.descriptor.runtime_id.clone(),
@@ -397,15 +454,10 @@ impl OpenCodeAdapter {
     self.check_location(location)
   }
 
-  async fn session(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
+  async fn fetch_session(&self, id: &str) -> Result<Envelope<wire::SessionInfo>, InteractionError> {
     self.check_coordinator_target(id)?;
     let envelope: Envelope<wire::SessionInfo> = self.inner.transport.json(&["api", "session", id]).await?;
-    if envelope.data.id != id {
-      return Err(InteractionError::new(
-        ErrorKind::StaleTarget,
-        "OpenCode returned another session",
-      ));
-    }
+    Self::check_session_identity(&envelope.data, id)?;
     self.check_location(&envelope.data.location)?;
     if let Some(scope) = &self.inner.coordinator
       && envelope.data.agent.as_deref() != Some(scope.agent.as_str())
@@ -415,6 +467,29 @@ impl OpenCodeAdapter {
         "The OpenCode coordinator agent changed",
       ));
     }
+    Ok(envelope)
+  }
+
+  fn check_session_identity(info: &wire::SessionInfo, expected_id: &str) -> Result<(), InteractionError> {
+    if info.id != expected_id {
+      return Err(InteractionError::new(
+        ErrorKind::StaleTarget,
+        "OpenCode returned another session",
+      ));
+    }
+    Ok(())
+  }
+
+  async fn scoped_session_info(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
+    let envelope = self.fetch_session(id).await?;
+    if let Some(location) = &envelope.location {
+      self.check_location(location)?;
+    }
+    Ok(envelope.data)
+  }
+
+  async fn session(&self, id: &str) -> Result<wire::SessionInfo, InteractionError> {
+    let envelope = self.fetch_session(id).await?;
     self.inner.live.remember_info(&envelope.data);
     Ok(envelope.data)
   }
@@ -431,6 +506,38 @@ impl OpenCodeAdapter {
         "OpenCode coordinator tools belong to another session",
       ));
     }
+    Ok(())
+  }
+
+  /// Compare fresh native state against a durable witness before opening or
+  /// sending input to a restricted session. Current V2 has no atomic witness
+  /// check on prompt admission, so the read and any later write are separate.
+  pub async fn verify_session_tool_denials(
+    &self,
+    id: &str,
+    expected_fingerprint: &[u8; 32],
+  ) -> Result<(), InteractionError> {
+    self.require_session_tool_denials()?;
+    Self::check_preallocated_id(id)?;
+    self.ensure_open()?;
+    self.check_child().await?;
+    let envelope = self.fetch_session(id).await?;
+    if let Some(location) = &envelope.location {
+      self.check_location(location)?;
+    }
+    let observed = envelope
+      .data
+      .extra
+      .get("permissions")
+      .and_then(|permissions| SessionToolDenials::from_native_permissions(permissions).ok());
+    if !observed.is_some_and(|denials| &denials.fingerprint() == expected_fingerprint) {
+      return Err(InteractionError::new(
+        ErrorKind::Conflict,
+        "OpenCode session does not retain the expected tool denials",
+      ));
+    }
+    self.ensure_open()?;
+    self.inner.live.remember_info(&envelope.data);
     Ok(())
   }
 
@@ -776,13 +883,19 @@ impl OpenCodeAdapter {
         ("question", "reply", normalize::answer_body(request, answers)?)
       }
       (InteractionKind::Question, InteractionResponse::Reject) => ("question", "reject", json!({})),
-      (InteractionKind::Permission, InteractionResponse::Permission { decision }) => (
-        "permission",
-        "reply",
-        json!({"reply": match decision {
-          PermissionDecision::AllowOnce => "once", PermissionDecision::AllowAlways => "always", PermissionDecision::Deny => "reject",
-        }}),
-      ),
+      (InteractionKind::Permission, InteractionResponse::Permission { decision }) => {
+        let reply = match decision {
+          PermissionDecision::AllowOnce => "once",
+          PermissionDecision::AllowAlways => "always",
+          PermissionDecision::Deny => "reject",
+          PermissionDecision::Cancel => {
+            return Err(InteractionError::invalid(
+              "OpenCode does not offer a cancel permission decision",
+            ));
+          }
+        };
+        ("permission", "reply", json!({"reply": reply}))
+      }
       (InteractionKind::Permission, InteractionResponse::Reject) => ("permission", "reply", json!({"reply":"reject"})),
       _ => {
         return Err(InteractionError::invalid(
@@ -848,13 +961,35 @@ impl InteractionAdapter for OpenCodeAdapter {
       match request.command {
         Command::State => self.state(session).await.map(Reply::State),
         Command::PendingInteractions => self.pending(session).await.map(Reply::Interactions),
+        Command::PendingChildInteractions => self.pending_children(session).await.map(Reply::ChildInteractions),
         Command::Message { input, delivery } => self.message(session, &request.request_id, input, delivery).await,
         Command::Respond {
           interaction_id,
           response,
         } => self.respond(session, interaction_id, response).await,
+        Command::RespondChild {
+          child_session_id,
+          interaction_id,
+          response,
+        } => {
+          self
+            .respond_child(session, &child_session_id, interaction_id, response)
+            .await
+        }
         Command::EditLastMessage { .. } => Err(InteractionError::unsupported(
           "OpenCode adapter does not support editing the last user message",
+        )),
+        Command::ListMcpServers | Command::ReplaceMcpServers { .. } => Err(InteractionError::unsupported(
+          "This adapter does not expose MCP configuration for a single session",
+        )),
+        Command::ListSubagents => self.list_active_subagents(session).await.map(Reply::Subagents),
+        Command::CancelSubagent {
+          subagent_id,
+          child_session_id,
+          execution_id: None,
+        } => self.interrupt_subagent(session, &subagent_id, &child_session_id).await,
+        Command::CancelSubagent { .. } => Err(InteractionError::invalid(
+          "OpenCode does not accept a child execution ID",
         )),
         Command::CancelTurn => {
           self.require_v2_session(session).await?;
@@ -869,6 +1004,50 @@ impl InteractionAdapter for OpenCodeAdapter {
         }
         Command::Metadata | Command::Models => unreachable!(),
       }
+    })
+  }
+
+  fn runtime_mcp_status<'a>(
+    &'a self,
+    target: &'a RuntimeTarget,
+  ) -> AdapterFuture<'a, Result<RuntimeMcpStatus, InteractionError>> {
+    Box::pin(async move {
+      if !target.matches(&self.inner.descriptor) {
+        return Err(InteractionError::new(
+          ErrorKind::StaleTarget,
+          "OpenCode runtime instance changed",
+        ));
+      }
+      if !self.inner.has_runtime_mcp_status {
+        return Err(InteractionError::unsupported(
+          "This OpenCode server does not expose directory-scoped V2 MCP status",
+        ));
+      }
+      self.ensure_open()?;
+      self.check_child().await?;
+      let response: Envelope<Vec<wire::current::McpServerStatus>> = self.inner.transport.json(&["api", "mcp"]).await?;
+      self.check_envelope(&response)?;
+      self.ensure_open()?;
+      self.check_child().await?;
+      let status = RuntimeMcpStatus {
+        servers: response
+          .data
+          .into_iter()
+          .map(|server| RuntimeMcpServerStatus {
+            name: server.name,
+            state: match server.status {
+              wire::current::McpConnectionStatus::Connected => McpServerState::Ready,
+              wire::current::McpConnectionStatus::Pending => McpServerState::Starting,
+              wire::current::McpConnectionStatus::Disabled => McpServerState::Disabled,
+              wire::current::McpConnectionStatus::Failed => McpServerState::Unavailable,
+              wire::current::McpConnectionStatus::NeedsAuth => McpServerState::NeedsAuthentication,
+              wire::current::McpConnectionStatus::Unknown => McpServerState::Unresolved,
+            },
+          })
+          .collect(),
+      };
+      status.validate()?;
+      Ok(status)
     })
   }
 
@@ -957,6 +1136,24 @@ fn capabilities(document: &Value, dialect: api::Dialect) -> Result<Capabilities,
         Capability::unavailable("Required native V2 routes are unavailable on this server")
       },
     );
+  }
+  if dialect == api::Dialect::Current
+    && capabilities.supports(Operation::PendingInteractions)
+    && capabilities.supports(Operation::Respond)
+    && ["/api/session/{sessionID}", "/api/form", "/api/permission/request"]
+      .into_iter()
+      .all(|path| route(path, "get"))
+  {
+    capabilities = capabilities.with(Operation::ChildInteractions);
+  }
+  if dialect == api::Dialect::Current
+    && capabilities.supports(Operation::State)
+    && route("/api/session/{sessionID}", "get")
+  {
+    capabilities = capabilities.with(Operation::ListSubagents);
+    if capabilities.supports(Operation::CancelTurn) {
+      capabilities = capabilities.with(Operation::CancelSubagent);
+    }
   }
   Ok(capabilities)
 }

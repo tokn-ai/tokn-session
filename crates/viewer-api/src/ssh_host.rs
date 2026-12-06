@@ -1,14 +1,13 @@
-//! Full private viewer API registered by the process that owns the supervisor.
+//! Authenticated Viewer API registered for SSH by the supervisor owner.
+use crate::{ViewerAccess, ViewerApi, serve_loopback};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore, rngs::OsRng};
 use std::net::Ipv4Addr;
-use tokio::{net::TcpListener, sync::broadcast};
-use tokio_util::sync::CancellationToken;
+use tokio::net::TcpListener;
 use tokn_session_storage::{
   SessionPaths,
   viewer_host::{BOOTSTRAP_VERSION, ViewerHostEndpoint, ViewerHostOwner},
 };
-use tokn_viewer_core::{ViewerService, runtime::ViewerEvent};
 
 /// Keeps exclusive ownership until dropped, including after serving ends.
 pub struct PrivateViewerHost {
@@ -49,26 +48,19 @@ impl PrivateViewerHost {
 
   /// Serve the same supervisor used by the owner. The ready endpoint is
   /// withdrawn as soon as serving ends; the lease remains until self drops.
-  pub async fn serve(
-    &mut self,
-    service: ViewerService,
-    events: broadcast::Sender<ViewerEvent>,
-    shutdown: CancellationToken,
-  ) -> Result<(), String> {
+  pub async fn serve(&mut self, api: &ViewerApi) -> Result<(), String> {
     let listener = self.listener.take().ok_or("Private viewer API is already serving")?;
+    let shutdown = api.shutdown.clone();
     if shutdown.is_cancelled() {
       return Ok(());
     }
-    let router = super::router_with_instance(
-      service,
-      events,
-      Some(self.endpoint.token.clone()),
-      vec![],
-      shutdown.clone(),
-      Some(self.endpoint.instance_id.clone()),
-    );
+    let router = api.router(ViewerAccess::Hosted {
+      token: Some(self.endpoint.token.clone()),
+      origins: Vec::new(),
+      instance_id: Some(self.endpoint.instance_id.clone()),
+    });
     self.owner.publish(&self.endpoint)?;
-    let result = super::serve_loopback(listener, router, shutdown)
+    let result = serve_loopback(listener, router, shutdown)
       .await
       .map_err(|error| format!("Private viewer API stopped ({error})"));
     self.owner.withdraw();

@@ -111,13 +111,9 @@ impl Inner {
   }
 
   fn coordinator_prompt_is_running(&self) -> bool {
-    self
-      .sessions
-      .lock()
-      .unwrap()
-      .values()
-      .next()
-      .is_some_and(|session| session.prompt.is_some() && session.state.status == ExecutionState::Running)
+    self.sessions.lock().unwrap().values().next().is_some_and(|session| {
+      session.active_managed_prompt().is_some() && session.state.status == ExecutionState::Running
+    })
   }
 }
 

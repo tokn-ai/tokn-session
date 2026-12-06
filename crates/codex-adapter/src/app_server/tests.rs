@@ -1,6 +1,9 @@
 use super::*;
 use tokio::io::{AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 
+#[path = "tests_dynamic_tools.rs"]
+mod dynamic_tool_tests;
+
 struct Peer {
   reader: framing::RpcReader<ReadHalf<DuplexStream>>,
   writer: WriteHalf<DuplexStream>,
@@ -112,6 +115,14 @@ async fn stalled_unix_upgrade_times_out_and_releases_the_connection() {
 }
 
 async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
+  peer_with_user_agent(ownership, "test-codex/1.0").await
+}
+
+async fn peer_with_user_agent(ownership: Ownership, user_agent: &str) -> (CodexAdapter, Peer) {
+  peer_with_child(ownership, user_agent, None).await
+}
+
+async fn peer_with_child(ownership: Ownership, user_agent: &str, child: Option<OwnedChild>) -> (CodexAdapter, Peer) {
   let (adapter, native) = tokio::io::duplex(1024 * 1024);
   let (reader, writer) = tokio::io::split(adapter);
   let (native_reader, native_writer) = tokio::io::split(native);
@@ -124,7 +135,7 @@ async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
     if ownership == Ownership::Attached {
       CodexAdapter::attach(options, reader, writer).await
     } else {
-      let (transport, incoming) = Transport::stdio(reader, writer, None, options.request_timeout);
+      let (transport, incoming) = Transport::stdio(reader, writer, child, options.request_timeout);
       CodexAdapter::initialize(options, ownership, transport, incoming, None).await
     }
   });
@@ -133,7 +144,7 @@ async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
   assert_eq!(request["params"]["clientInfo"]["name"], "tokn_session");
   assert_eq!(request["params"]["capabilities"]["experimentalApi"], true);
   peer
-    .answer(&request, json!({"userAgent":"test-codex/1.0","future":"preserved"}))
+    .answer(&request, json!({"userAgent":user_agent,"future":"preserved"}))
     .await;
   let initialized = peer.next().await;
   assert_eq!(initialized["method"], "initialized");
@@ -146,6 +157,11 @@ async fn peer_with_ownership(ownership: Ownership) -> (CodexAdapter, Peer) {
 
 async fn attach_bound() -> (CodexAdapter, Peer) {
   let (adapter, mut peer) = attach().await;
+  bind_test_thread(&adapter, &mut peer).await;
+  (adapter, peer)
+}
+
+async fn bind_test_thread(adapter: &CodexAdapter, peer: &mut Peer) -> SessionTarget {
   let copy = adapter.clone();
   let resume = tokio::spawn(async move { copy.resume_thread("thread-one").await });
   let request = peer.next().await;
@@ -157,8 +173,744 @@ async fn attach_bound() -> (CodexAdapter, Peer) {
       json!({"thread":thread("thread-one","idle"),"model":"native-model","modelProvider":"local"}),
     )
     .await;
-  assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
-  (adapter, peer)
+  let target = resume.await.unwrap().unwrap();
+  assert_eq!(target.session_id.as_deref(), Some("thread-one"));
+  target
+}
+
+const NAMED_MCP_USER_AGENT: &str = "Codex Desktop/0.163.0-alpha.11 (Linux; arm64)";
+
+const ROSTER_PARENT: &str = "00000000-0000-7000-8000-000000000001";
+const ROSTER_ACTIVE_CHILD: &str = "00000000-0000-7000-8000-000000000002";
+const ROSTER_IDLE_CHILD: &str = "00000000-0000-7000-8000-000000000003";
+const ROSTER_OTHER_PARENT: &str = "00000000-0000-7000-8000-000000000004";
+const ROSTER_OTHER_CHILD: &str = "00000000-0000-7000-8000-000000000005";
+
+async fn bound_roster_fixture() -> (CodexAdapter, Peer, SessionTarget) {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  let copy = adapter.clone();
+  let bind = tokio::spawn(async move { copy.resume_thread(ROSTER_PARENT).await });
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/resume");
+  peer
+    .answer(&request, json!({"thread":thread(ROSTER_PARENT,"idle")}))
+    .await;
+  (adapter, peer, bind.await.unwrap().unwrap())
+}
+
+fn request_roster(adapter: &CodexAdapter, target: &SessionTarget) -> JoinHandle<Result<Reply, InteractionError>> {
+  let adapter = adapter.clone();
+  let target = target.clone();
+  tokio::spawn(async move {
+    adapter
+      .execute(InteractionRequest {
+        request_id: "fixture-codex-roster".into(),
+        target,
+        command: Command::ListSubagents,
+      })
+      .await
+  })
+}
+
+async fn roster_page(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::THREAD_LOADED_LIST);
+  assert_eq!(request["params"]["limit"], 16);
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+fn roster_thread(id: &str, parent: Option<&str>, status: Value) -> Value {
+  json!({
+    "thread": {
+      "id":id,"parentThreadId":parent,"status":status,"ephemeral":true,
+      "agentNickname":"Fixture","agentRole":"explorer","preview":"PRIVATE_FIXTURE",
+      "cwd":"/private/fixture","turns":[{"input":"PRIVATE_FIXTURE"}]
+    }
+  })
+}
+
+async fn roster_read(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/read");
+  assert_eq!(request["params"]["includeTurns"], false);
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+fn verify_resident_root(adapter: &CodexAdapter, target: &SessionTarget) -> JoinHandle<Result<(), InteractionError>> {
+  let adapter = adapter.clone();
+  let target = target.clone();
+  tokio::spawn(async move { adapter.verify_resident_session(&target).await })
+}
+
+#[tokio::test]
+async fn verifies_an_exact_resident_codex_root_using_only_private_metadata() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  for status in [
+    json!({"type":"idle"}),
+    json!({"type":"active","activeFlags":["waitingOnApproval"]}),
+  ] {
+    let verification = verify_resident_root(&adapter, &target);
+    let request = roster_read(&mut peer).await;
+    assert_eq!(request["params"], json!({"threadId":"thread-one","includeTurns":false}));
+    peer.answer(&request, roster_thread("thread-one", None, status)).await;
+    verification.await.unwrap().unwrap();
+  }
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn refuses_nonresident_or_unproven_codex_roots() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  let mut no_parent_evidence = roster_thread("thread-one", None, json!({"type":"idle"}));
+  no_parent_evidence["thread"]
+    .as_object_mut()
+    .unwrap()
+    .remove("parentThreadId");
+  for (reply, kind) in [
+    (
+      roster_thread("thread-one", None, json!({"type":"notLoaded"})),
+      ErrorKind::StaleTarget,
+    ),
+    (
+      roster_thread("thread-one", None, json!({"type":"systemError"})),
+      ErrorKind::Unavailable,
+    ),
+    (
+      roster_thread("thread-one", Some(ROSTER_PARENT), json!({"type":"idle"})),
+      ErrorKind::StaleTarget,
+    ),
+    (
+      roster_thread("another-thread", None, json!({"type":"idle"})),
+      ErrorKind::Unavailable,
+    ),
+    (
+      roster_thread("thread-one", None, json!({"type":"active"})),
+      ErrorKind::Unavailable,
+    ),
+    (no_parent_evidence, ErrorKind::Unavailable),
+  ] {
+    let verification = verify_resident_root(&adapter, &target);
+    let request = roster_read(&mut peer).await;
+    peer.answer(&request, reply).await;
+    let error = verification.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, kind);
+    assert!(!error.message.contains("PRIVATE_FIXTURE"));
+  }
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn refuses_residency_verification_for_attached_stale_or_unbound_targets_without_rpc() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  for wrong in [
+    SessionTarget {
+      instance_id: "previous-instance".into(),
+      ..target.clone()
+    },
+    SessionTarget {
+      session_id: Some("unbound-thread".into()),
+      ..target.clone()
+    },
+  ] {
+    assert_eq!(
+      adapter.verify_resident_session(&wrong).await.unwrap_err().kind,
+      ErrorKind::StaleTarget
+    );
+  }
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  adapter.close().await.unwrap();
+
+  let (attached, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&attached, &mut peer).await;
+  assert_eq!(
+    attached.verify_resident_session(&target).await.unwrap_err().kind,
+    ErrorKind::Unsupported
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  attached.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_a_codex_root_closed_before_the_residency_reply() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  let verification = verify_resident_root(&adapter, &target);
+  let request = roster_read(&mut peer).await;
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+    .await;
+  peer
+    .answer(&request, roster_thread("thread-one", None, json!({"type":"idle"})))
+    .await;
+  assert_eq!(verification.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_roster_reads_only_loaded_native_metadata_and_projects_active_exact_children() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  let operations = adapter.descriptor().capabilities;
+  assert!(operations.supports(Operation::ListSubagents));
+  assert!(!operations.supports(Operation::CancelSubagent));
+  let mut events = adapter.subscribe();
+  let roster = request_roster(&adapter, &target);
+  let first = roster_page(&mut peer).await;
+  assert!(first["params"].get("cursor").is_none());
+  peer
+    .answer(
+      &first,
+      json!({"data":[ROSTER_PARENT,ROSTER_ACTIVE_CHILD], "nextCursor":ROSTER_ACTIVE_CHILD}),
+    )
+    .await;
+  let second = roster_page(&mut peer).await;
+  assert_eq!(second["params"]["cursor"], ROSTER_ACTIVE_CHILD);
+  peer
+    .answer(
+      &second,
+      json!({"data":[ROSTER_IDLE_CHILD,ROSTER_OTHER_PARENT,ROSTER_OTHER_CHILD], "nextCursor":null}),
+    )
+    .await;
+  let mut expected = BTreeMap::from([
+    (
+      ROSTER_ACTIVE_CHILD,
+      (
+        Some(ROSTER_PARENT),
+        json!({"type":"active","activeFlags":["waitingOnUserInput","waitingOnApproval"]}),
+      ),
+    ),
+    (ROSTER_IDLE_CHILD, (Some(ROSTER_PARENT), json!({"type":"idle"}))),
+    (ROSTER_OTHER_PARENT, (None, json!({"type":"idle"}))),
+    (
+      ROSTER_OTHER_CHILD,
+      (Some(ROSTER_OTHER_PARENT), json!({"type":"active","activeFlags":[]})),
+    ),
+  ]);
+  for _ in 0..expected.len() {
+    let request = roster_read(&mut peer).await;
+    let id = request["params"]["threadId"].as_str().unwrap();
+    let (parent, status) = expected.remove(id).expect("exact listed candidate");
+    peer.answer(&request, roster_thread(id, parent, status)).await;
+  }
+  let parent = roster_read(&mut peer).await;
+  assert_eq!(parent["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .answer(&parent, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  let Reply::Subagents(children) = roster.await.unwrap().unwrap() else {
+    panic!("expected Codex child projection");
+  };
+  assert_eq!(
+    children,
+    [Subagent {
+      id: ROSTER_ACTIVE_CHILD.into(),
+      session_id: ROSTER_ACTIVE_CHILD.into(),
+      kind: "explorer".into(),
+      description: String::new(),
+      execution_id: None,
+      codex: Some(CodexChildStatus {
+        nickname: Some("Fixture".into()),
+        ephemeral: true,
+        waiting_on_approval: true,
+        waiting_on_user_input: true,
+      }),
+    }]
+  );
+  assert_eq!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .sessions
+      .keys()
+      .map(String::as_str)
+      .collect::<Vec<_>>(),
+    [ROSTER_PARENT]
+  );
+  assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn codex_roster_rejects_an_unbound_target_and_unsupported_versions_without_native_reads() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  let target = SessionTarget {
+    runtime_id: adapter.descriptor().runtime_id,
+    instance_id: adapter.descriptor().instance_id,
+    session_id: Some(ROSTER_PARENT.into()),
+  };
+  assert_eq!(
+    request_roster(&adapter, &target).await.unwrap().unwrap_err().kind,
+    ErrorKind::StaleTarget
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+
+  for user_agent in ["codex/0.162.0 (Linux)", "unnegotiated"] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, user_agent).await;
+    let descriptor = adapter.descriptor();
+    assert!(!descriptor.capabilities.supports(Operation::ListSubagents));
+    let target = SessionTarget {
+      runtime_id: descriptor.runtime_id,
+      instance_id: descriptor.instance_id,
+      ..target.clone()
+    };
+    assert_eq!(
+      request_roster(&adapter, &target).await.unwrap().unwrap_err().kind,
+      ErrorKind::Unsupported
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn codex_roster_fails_closed_on_repeated_or_exhausted_loaded_pages() {
+  for repeat in [true, false] {
+    let (adapter, mut peer, target) = bound_roster_fixture().await;
+    let roster = request_roster(&adapter, &target);
+    let page_count = if repeat { 2 } else { 8 };
+    let mut cursor = Value::Null;
+    for index in 0..page_count {
+      let request = roster_page(&mut peer).await;
+      assert_eq!(request["params"]["cursor"], cursor);
+      let id = if repeat {
+        ROSTER_PARENT.to_owned()
+      } else {
+        format!("00000000-0000-7000-8000-{:012x}", index + 1)
+      };
+      cursor = json!(id);
+      peer.answer(&request, json!({"data":[id],"nextCursor":id})).await;
+    }
+    let error = roster.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(error.message.contains("exceeds"), !repeat);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn codex_roster_rejects_inconsistent_metadata_or_a_parent_that_closes_during_read() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  let mut unknown_parent = roster_thread(ROSTER_ACTIVE_CHILD, Some(ROSTER_PARENT), json!({"type":"idle"}));
+  unknown_parent["thread"]
+    .as_object_mut()
+    .unwrap()
+    .remove("parentThreadId");
+  for reply in [
+    unknown_parent,
+    roster_thread(
+      ROSTER_IDLE_CHILD,
+      Some(ROSTER_PARENT),
+      json!({"type":"active","activeFlags":[]}),
+    ),
+    roster_thread(ROSTER_ACTIVE_CHILD, Some(ROSTER_PARENT), json!({"type":"notLoaded"})),
+  ] {
+    let roster = request_roster(&adapter, &target);
+    let page = roster_page(&mut peer).await;
+    peer
+      .answer(
+        &page,
+        json!({"data":[ROSTER_PARENT,ROSTER_ACTIVE_CHILD],"nextCursor":null}),
+      )
+      .await;
+    let read = roster_read(&mut peer).await;
+    assert_eq!(read["params"]["threadId"], ROSTER_ACTIVE_CHILD);
+    peer.answer(&read, reply).await;
+    let error = roster.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(!error.message.contains("PRIVATE_FIXTURE"));
+  }
+  let roster = request_roster(&adapter, &target);
+  let page = roster_page(&mut peer).await;
+  peer
+    .answer(&page, json!({"data":[ROSTER_PARENT],"nextCursor":null}))
+    .await;
+  let read = roster_read(&mut peer).await;
+  assert_eq!(read["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":ROSTER_PARENT}}))
+    .await;
+  peer
+    .answer(&read, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  assert_eq!(roster.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+}
+
+fn approval_callback(id: u64, session: &str) -> Value {
+  json!({
+    "id":id,"method":"item/commandExecution/requestApproval","params":{
+      "threadId":session,"turnId":"fixture-turn","itemId":"fixture-item","kind":"command","command":"printf fixture",
+      "availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicyAmendment":["printf"]}},"cancel"]
+    }
+  })
+}
+
+async fn verify_child_callback_read(peer: &mut Peer, child_parent: &str) {
+  let parent = roster_read(peer).await;
+  assert_eq!(parent["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .answer(&parent, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  let child = roster_read(peer).await;
+  assert_eq!(child["params"]["threadId"], ROSTER_ACTIVE_CHILD);
+  peer
+    .answer(
+      &child,
+      roster_thread(
+        ROSTER_ACTIVE_CHILD,
+        Some(child_parent),
+        json!({"type":"active","activeFlags":["waitingOnApproval"]}),
+      ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_child_callbacks_are_listed_only_for_a_fresh_exact_direct_relationship() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  assert!(adapter.descriptor().capabilities.supports(Operation::ChildInteractions));
+  let mut events = adapter.subscribe();
+  for (request_id, session) in [(12, ROSTER_ACTIVE_CHILD), (13, ROSTER_OTHER_CHILD), (14, ROSTER_PARENT)] {
+    peer.send(approval_callback(request_id, session)).await;
+    assert_eq!(next_interaction(&mut events).await.session_id.as_deref(), Some(session));
+  }
+  let listing = execute(
+    &adapter,
+    InteractionRequest {
+      request_id: "list-child-callbacks".into(),
+      target,
+      command: Command::PendingChildInteractions,
+    },
+  );
+  let parent = roster_read(&mut peer).await;
+  assert_eq!(parent["params"]["threadId"], ROSTER_PARENT);
+  peer
+    .answer(&parent, roster_thread(ROSTER_PARENT, None, json!({"type":"idle"})))
+    .await;
+  for _ in 0..2 {
+    let read = roster_read(&mut peer).await;
+    let id = read["params"]["threadId"].as_str().unwrap();
+    let parent = match id {
+      ROSTER_ACTIVE_CHILD => ROSTER_PARENT,
+      ROSTER_OTHER_CHILD => ROSTER_OTHER_PARENT,
+      _ => panic!("unexpected pending candidate"),
+    };
+    peer
+      .answer(
+        &read,
+        roster_thread(
+          id,
+          Some(parent),
+          json!({"type":"active","activeFlags":["waitingOnApproval"]}),
+        ),
+      )
+      .await;
+  }
+  let Reply::ChildInteractions(items) = listing.await.unwrap().unwrap() else {
+    panic!("expected addressed child callbacks");
+  };
+  assert_eq!(items.len(), 1);
+  assert_eq!(items[0].interaction_id, "request:12");
+  assert_eq!(items[0].session_id.as_deref(), Some(ROSTER_ACTIVE_CHILD));
+  assert_eq!(items[0].native["permission_decisions"], json!(["allow_once", "cancel"]));
+  assert_eq!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .bound
+      .iter()
+      .map(String::as_str)
+      .collect::<Vec<_>>(),
+    [ROSTER_PARENT]
+  );
+}
+
+#[tokio::test]
+async fn codex_child_callback_cancel_reuses_the_exact_address_without_binding_or_implied_denial() {
+  let (adapter, mut peer, target) = bound_roster_fixture().await;
+  let mut events = adapter.subscribe();
+  peer.send(approval_callback(25, ROSTER_ACTIVE_CHILD)).await;
+  let child_callback = next_interaction(&mut events).await;
+  let child_request = |request_id: &str, child: &str, response| InteractionRequest {
+    request_id: request_id.into(),
+    target: target.clone(),
+    command: Command::RespondChild {
+      child_session_id: child.into(),
+      interaction_id: child_callback.interaction_id.clone(),
+      response,
+    },
+  };
+  let cancel = InteractionResponse::Permission {
+    decision: PermissionDecision::Cancel,
+  };
+  let forged = adapter
+    .execute(child_request("forged-child", ROSTER_OTHER_CHILD, cancel.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(forged.kind, ErrorKind::StaleTarget);
+  let direct = adapter
+    .execute(request(
+      &adapter,
+      "direct-child",
+      Some(ROSTER_ACTIVE_CHILD),
+      Command::Respond {
+        interaction_id: child_callback.interaction_id.clone(),
+        response: cancel.clone(),
+      },
+    ))
+    .await
+    .unwrap_err();
+  assert_eq!(direct.kind, ErrorKind::StaleTarget);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+
+  let mismatch = execute(
+    &adapter,
+    child_request("mismatched-parent", ROSTER_ACTIVE_CHILD, cancel.clone()),
+  );
+  verify_child_callback_read(&mut peer, ROSTER_OTHER_PARENT).await;
+  assert_eq!(mismatch.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  for (id, response) in [
+    (
+      "explicit-deny",
+      InteractionResponse::Permission {
+        decision: PermissionDecision::Deny,
+      },
+    ),
+    ("generic-reject", InteractionResponse::Reject),
+  ] {
+    let deny = execute(&adapter, child_request(id, ROSTER_ACTIVE_CHILD, response));
+    verify_child_callback_read(&mut peer, ROSTER_PARENT).await;
+    assert_eq!(deny.await.unwrap().unwrap_err().kind, ErrorKind::Unsupported);
+  }
+  let cancel_request = child_request("exact-child-cancel", ROSTER_ACTIVE_CHILD, cancel);
+  let cancelled = execute(&adapter, cancel_request.clone());
+  verify_child_callback_read(&mut peer, ROSTER_PARENT).await;
+  assert_eq!(peer.next().await, json!({"id":25,"result":{"decision":"cancel"}}));
+  assert!(matches!(cancelled.await.unwrap().unwrap(), Reply::Acknowledged));
+  assert!(matches!(
+    adapter.execute(cancel_request).await.unwrap(),
+    Reply::Acknowledged
+  ));
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  assert_eq!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .bound
+      .iter()
+      .map(String::as_str)
+      .collect::<Vec<_>>(),
+    [ROSTER_PARENT]
+  );
+}
+
+async fn named_mcp_fixture() -> (CodexAdapter, Peer, SessionTarget) {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, NAMED_MCP_USER_AGENT).await;
+  assert!(adapter.descriptor().capabilities.named_mcp_server_status);
+  let target = bind_test_thread(&adapter, &mut peer).await;
+  (adapter, peer, target)
+}
+
+fn request_named_mcp(
+  adapter: &CodexAdapter,
+  target: &SessionTarget,
+) -> JoinHandle<Result<CodexMcpServerState, InteractionError>> {
+  let adapter = adapter.clone();
+  let target = target.clone();
+  tokio::spawn(async move { adapter.codex_mcp_server_status(&target, "fixture").await })
+}
+
+async fn named_mcp_rpc(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::MCP_SERVER_STATUS_LIST);
+  assert_eq!(
+    request["params"],
+    json!({"threadId":"thread-one","serverName":"fixture","detail":"toolsAndAuthOnly","limit":1})
+  );
+  request
+}
+
+#[tokio::test]
+async fn named_mcp_status_projects_only_exact_runtime_connection_states() {
+  let (adapter, mut peer, target) = named_mcp_fixture().await;
+  for (native, expected) in [
+    (Some("notStarted"), CodexMcpServerState::NotStarted),
+    (Some("starting"), CodexMcpServerState::Starting),
+    (Some("connected"), CodexMcpServerState::Connected),
+    (
+      Some("authenticationRequired"),
+      CodexMcpServerState::AuthenticationRequired,
+    ),
+    (Some("failed"), CodexMcpServerState::Failed),
+    (Some("cancelled"), CodexMcpServerState::Cancelled),
+    (Some("disabled"), CodexMcpServerState::Disabled),
+    (Some("futureStatus"), CodexMcpServerState::Unknown),
+    (None, CodexMcpServerState::Unknown),
+  ] {
+    let read = request_named_mcp(&adapter, &target);
+    let rpc = named_mcp_rpc(&mut peer).await;
+    peer
+      .answer(
+        &rpc,
+        json!({
+          "data": [{
+            "name":"fixture","runtimeStatus":native,"authStatus":"oAuth",
+            "tools":{"private_tool":{}},
+            "httpOrigin":"https://example.test",
+            "toolsError":"private diagnostic"
+          }],
+          "nextCursor":null
+        }),
+      )
+      .await;
+    assert_eq!(read.await.unwrap().unwrap(), expected);
+  }
+
+  let read = request_named_mcp(&adapter, &target);
+  let rpc = named_mcp_rpc(&mut peer).await;
+  peer.answer(&rpc, json!({"data":[],"nextCursor":null})).await;
+  assert_eq!(read.await.unwrap().unwrap(), CodexMcpServerState::NotReported);
+}
+
+#[tokio::test]
+async fn named_mcp_status_requires_versioned_support_and_exact_binding_before_writing() {
+  for user_agent in ["codex/0.158.0 (Linux)", "codex/not-a-version (Linux)", "unknown"] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Attached, user_agent).await;
+    assert!(!adapter.descriptor().capabilities.named_mcp_server_status);
+    let target = bind_test_thread(&adapter, &mut peer).await;
+    assert_eq!(
+      adapter
+        .codex_mcp_server_status(&target, "fixture")
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+
+  let (adapter, mut peer, target) = named_mcp_fixture().await;
+  for wrong in [
+    SessionTarget {
+      runtime_id: "other-runtime".into(),
+      ..target.clone()
+    },
+    SessionTarget {
+      instance_id: "other-instance".into(),
+      ..target.clone()
+    },
+    SessionTarget {
+      session_id: Some("unbound-thread".into()),
+      ..target.clone()
+    },
+  ] {
+    assert_eq!(
+      adapter
+        .codex_mcp_server_status(&wrong, "fixture")
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::StaleTarget
+    );
+  }
+  assert_eq!(
+    adapter
+      .codex_mcp_server_status(&target, "fixture\n")
+      .await
+      .unwrap_err()
+      .kind,
+    ErrorKind::InvalidRequest
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn named_mcp_status_sanitizes_native_errors_and_discards_a_closed_thread_reply() {
+  let (adapter, mut peer, target) = named_mcp_fixture().await;
+  let row = json!({"name":"fixture","runtimeStatus":"connected"});
+  for invalid in [
+    json!({"data":[{"name":"other","runtimeStatus":"connected"}],"nextCursor":null}),
+    json!({"data":[row.clone(),row.clone()],"nextCursor":null}),
+    json!({"data":[row.clone()],"nextCursor":"private cursor"}),
+    json!({"data":[{"name":"fixture","runtimeStatus":1234}],"nextCursor":null}),
+  ] {
+    let read = request_named_mcp(&adapter, &target);
+    let rpc = named_mcp_rpc(&mut peer).await;
+    peer.answer(&rpc, invalid).await;
+    let error = read.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(
+      error.message,
+      "Codex returned an incompatible named MCP status response"
+    );
+  }
+  let read = request_named_mcp(&adapter, &target);
+  let rpc = named_mcp_rpc(&mut peer).await;
+  peer
+    .send(json!({"id":rpc["id"],"error":{"code":-32601,"message":"private native diagnostic"}}))
+    .await;
+  let error = read.await.unwrap().unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unsupported);
+  assert!(!error.message.contains("private"));
+
+  let read = request_named_mcp(&adapter, &target);
+  let rpc = named_mcp_rpc(&mut peer).await;
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+    .await;
+  peer.answer(&rpc, json!({"data":[row],"nextCursor":null})).await;
+  assert_eq!(read.await.unwrap().unwrap_err().kind, ErrorKind::StaleTarget);
+  assert!(adapter.descriptor().capabilities.named_mcp_server_status);
+  adapter.close().await.unwrap();
+  assert!(!adapter.descriptor().capabilities.named_mcp_server_status);
 }
 
 #[test]
@@ -362,6 +1114,936 @@ async fn creation_preserves_native_history_descriptor_without_sending_input() {
       .is_err()
   );
   adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_web_search_policy_overrides_native_config_at_thread_start() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let creation = tokio::spawn(async move {
+    adapter
+      .create_thread_with_descriptor_and_web_search_policy(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          config: BTreeMap::from([
+            ("web_search".into(), json!("cached")),
+            ("model_reasoning_effort".into(), json!("low")),
+          ]),
+          ephemeral: Some(false),
+          ..Default::default()
+        },
+        wire::CodexWebSearchPolicy::Disabled,
+      )
+      .await
+  });
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  assert_eq!(
+    request["params"],
+    json!({"cwd":"/test/project","ephemeral":false,"config":{"web_search":"disabled","model_reasoning_effort":"low"}})
+  );
+  let mut created = thread("created-thread", "idle");
+  created["cwd"] = json!("/test/project");
+  created["path"] = json!("/native/history/session.jsonl");
+  created["ephemeral"] = json!(false);
+  peer
+    .answer(
+      &request,
+      json!({"thread":created,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  assert_eq!(
+    creation.await.unwrap().unwrap().target.session_id.as_deref(),
+    Some("created-thread")
+  );
+}
+
+#[tokio::test]
+async fn managed_web_search_policy_applies_to_both_native_resume_paths() {
+  for path in [None, Some("/fixture/verified rollout.jsonl")] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let resume = tokio::spawn(async move {
+      let policy = wire::CodexWebSearchPolicy::Disabled;
+      match path {
+        Some(path) => {
+          adapter
+            .resume_thread_from_rollout_with_web_search_policy("thread-one", Path::new(path), policy)
+            .await
+        }
+        None => adapter.resume_thread_with_web_search_policy("thread-one", policy).await,
+      }
+    });
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    let mut params = json!({"threadId":"thread-one","excludeTurns":true,"config":{"web_search":"disabled"}});
+    let mut resumed = thread("thread-one", "idle");
+    if let Some(path) = path {
+      params["path"] = json!(path);
+      resumed["path"] = json!(path);
+    }
+    assert_eq!(request["params"], params);
+    peer.answer(&request, json!({"thread":resumed})).await;
+    assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
+  }
+}
+
+fn disabled_view_image() -> ManagedThreadConfig<'static> {
+  ManagedThreadConfig {
+    view_image_policy: wire::CodexViewImagePolicy::Disabled,
+    ..Default::default()
+  }
+}
+
+async fn answer_view_image_requirements(peer: &mut Peer, requirements: Value) {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::CONFIG_REQUIREMENTS_READ);
+  assert_eq!(request["params"], Value::Null);
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  peer.answer(&request, json!({"requirements":requirements})).await;
+}
+
+async fn view_image_feature_request(peer: &mut Peer, id: &str) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::EXPERIMENTAL_FEATURE_LIST);
+  assert_eq!(request["params"], json!({"threadId":id,"limit":256}));
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+fn view_image_feature(enabled: bool) -> Value {
+  json!({"name":"view_image","stage":"stable","enabled":enabled})
+}
+
+async fn assert_unverified_view_image_cannot_send(adapter: &CodexAdapter, id: &str) {
+  let descriptor = adapter.descriptor();
+  let target = SessionTarget {
+    runtime_id: descriptor.runtime_id,
+    instance_id: descriptor.instance_id,
+    session_id: Some(id.into()),
+  };
+  let result = tokio::time::timeout(
+    Duration::from_secs(1),
+    adapter.execute(InteractionRequest {
+      request_id: format!("unverified-{id}"),
+      target,
+      command: Command::Message {
+        input: MessageInput {
+          text: "Fixture".into(),
+          ..Default::default()
+        },
+        delivery: DeliveryMode::Prompt,
+      },
+    }),
+  )
+  .await
+  .expect("unverified thread attempted native input")
+  .unwrap_err();
+  assert_eq!(result.kind, ErrorKind::StaleTarget);
+}
+
+#[tokio::test]
+async fn managed_view_image_policy_checks_effective_state_before_start_binding() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let creation = tokio::spawn(async move {
+    caller
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          ephemeral: Some(false),
+          config: BTreeMap::from([
+            ("features".into(), json!({"memories":true})),
+            ("model_reasoning_effort".into(), json!("low")),
+          ]),
+          ..Default::default()
+        },
+        ManagedThreadConfig {
+          web_search_policy: wire::CodexWebSearchPolicy::Disabled,
+          ..disabled_view_image()
+        },
+      )
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  assert_eq!(
+    request["params"]["config"],
+    json!({
+      "features.view_image":false, "features.memories":true, "model_reasoning_effort":"low", "web_search":"disabled"
+    })
+  );
+  let mut native = thread("view-image-start", "idle");
+  native["cwd"] = json!("/test/project");
+  native["ephemeral"] = json!(false);
+  native["path"] = json!("/test/history/session.jsonl");
+  peer
+    .answer(
+      &request,
+      json!({"thread":native,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  let check = view_image_feature_request(&mut peer, "view-image-start").await;
+  assert_unverified_view_image_cannot_send(&adapter, "view-image-start").await;
+  peer
+    .answer(&check, json!({"data":[view_image_feature(false)],"nextCursor":null}))
+    .await;
+  let thread = creation.await.unwrap().unwrap();
+  assert_eq!(thread.target.session_id.as_deref(), Some("view-image-start"));
+  assert!(
+    adapter
+      .inner
+      .snapshot
+      .lock()
+      .unwrap()
+      .bound
+      .contains("view-image-start")
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 0);
+}
+
+#[tokio::test]
+async fn managed_view_image_policy_checks_both_native_resume_paths() {
+  for path in [None, Some("/test/legacy/session.jsonl")] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let caller = adapter.clone();
+    let resume = tokio::spawn(async move {
+      caller
+        .resume_thread_with_managed_config(
+          "thread-one",
+          Some(Path::new("/test/project")),
+          path.map(Path::new),
+          disabled_view_image(),
+        )
+        .await
+    });
+    answer_view_image_requirements(&mut peer, json!({"featureRequirements":{"shell_tool":true}})).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    assert_eq!(request["params"]["cwd"], "/test/project");
+    assert_eq!(request["params"]["path"].as_str(), path);
+    assert_eq!(request["params"]["config"], json!({"features.view_image":false}));
+    let mut native = thread("thread-one", "idle");
+    native["cwd"] = json!("/test/project");
+    native["path"] = json!(path);
+    peer.answer(&request, json!({"thread":native})).await;
+    let check = view_image_feature_request(&mut peer, "thread-one").await;
+    assert!(!adapter.inner.snapshot.lock().unwrap().bound.contains("thread-one"));
+    peer
+      .answer(&check, json!({"data":[view_image_feature(false)],"nextCursor":null}))
+      .await;
+    assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
+    assert!(adapter.inner.snapshot.lock().unwrap().bound.contains("thread-one"));
+    let warm = adapter
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+      .unwrap_err();
+    assert!(matches!(warm, ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Conflict));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn ambiguous_enabled_or_stale_view_image_readback_never_authorizes_input() {
+  for (page, closed) in [
+    (json!({"data":[view_image_feature(true)],"nextCursor":null}), false),
+    (
+      json!({"data":[view_image_feature(false),view_image_feature(false)],"nextCursor":null}),
+      false,
+    ),
+    (json!({"data":[view_image_feature(false)],"nextCursor":"opaque"}), false),
+    (json!({"data":[],"nextCursor":null}), false),
+    (json!({"data":[view_image_feature(false)],"nextCursor":null}), true),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let caller = adapter.clone();
+    let resume = tokio::spawn(async move {
+      caller
+        .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+        .await
+    });
+    answer_view_image_requirements(&mut peer, Value::Null).await;
+    let request = peer.next().await;
+    peer
+      .answer(&request, json!({"thread":thread("thread-one", "idle")}))
+      .await;
+    let check = view_image_feature_request(&mut peer, "thread-one").await;
+    if closed {
+      peer
+        .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+        .await;
+    }
+    peer.answer(&check, page).await;
+    let error = resume.await.unwrap().unwrap_err();
+    assert!(matches!(error, ManagedThreadResumeError::Native(error) if error.kind == ErrorKind::Uncertain));
+    assert_unverified_view_image_cannot_send(&adapter, "thread-one").await;
+    if !closed {
+      assert_eq!(
+        adapter.resume_thread("thread-one").await.unwrap_err().kind,
+        ErrorKind::Conflict
+      );
+    }
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[tokio::test]
+async fn view_image_policy_rejects_unverified_or_conflicting_configuration_before_native_open() {
+  for (ownership, user_agent) in [
+    (Ownership::Attached, NAMED_MCP_USER_AGENT),
+    (Ownership::Managed, "codex/0.162.0 (Linux)"),
+    (Ownership::Managed, "unknown"),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(ownership, user_agent).await;
+    assert_eq!(
+      adapter
+        .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    let resume = adapter
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+      .unwrap_err();
+    assert!(matches!(resume, ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Unsupported));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  for (key, value) in [
+    ("features.view_image", json!(true)),
+    ("features.view_image.enabled", json!(true)),
+    ("features", json!({"view_image":false})),
+  ] {
+    let options = ThreadOptions {
+      config: BTreeMap::from([(key.into(), value)]),
+      ..Default::default()
+    };
+    assert_eq!(
+      adapter
+        .create_thread_with_managed_config(options, disabled_view_image())
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::InvalidRequest
+    );
+  }
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn view_image_policy_refuses_an_explicit_enterprise_requirement_before_open() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let create = tokio::spawn(async move {
+    caller
+      .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, json!({"featureRequirements":{"view_image":true}})).await;
+  let error = create.await.unwrap().unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Conflict);
+  assert_eq!(
+    error.message,
+    "Codex managed requirements require the stock image viewer"
+  );
+  let caller = adapter.clone();
+  let resume = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, json!({"featureRequirements":{"view_image":true}})).await;
+  assert!(
+    matches!(resume.await.unwrap().unwrap_err(), ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Conflict)
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 0);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn view_image_policy_retains_generic_native_open_errors_as_unconfirmed() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let create = tokio::spawn(async move {
+    caller
+      .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  peer
+    .send(json!({"method":"thread/started","params":{"thread":thread("unconfirmed-open", "idle")}}))
+    .await;
+  peer
+    .send(json!({"id":request["id"],"error":{"code":-32603,"message":"fixture-private error setting client info"}}))
+    .await;
+  let error = create.await.unwrap().unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Uncertain);
+  assert_eq!(
+    error.message,
+    "Codex did not confirm opening the thread with the managed image viewer policy"
+  );
+  assert_unverified_view_image_cannot_send(&adapter, "unconfirmed-open").await;
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 1);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn view_image_policy_bounds_unknown_opens_without_disabling_other_threads() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let caller = adapter.clone();
+  let rejected = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let rejected_native = peer.next().await;
+  peer
+    .send(
+      json!({"id":rejected_native["id"],"error":{"code":-32600,"message":"no rollout found for thread id thread-one"}}),
+    )
+    .await;
+  let ManagedThreadResumeError::Native(error) = rejected.await.unwrap().unwrap_err() else {
+    panic!("Expected native missing rollout result");
+  };
+  assert_eq!(
+    classify_thread_resume_failure("thread-one", &error),
+    ThreadResumeFailure::RolloutNotFound
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 0);
+
+  let caller = adapter.clone();
+  let staged = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  let request = peer.next().await;
+  peer
+    .answer(&request, json!({"thread":thread("thread-one", "idle")}))
+    .await;
+  let check = view_image_feature_request(&mut peer, "thread-one").await;
+  peer
+    .answer(&check, json!({"data":[view_image_feature(true)],"nextCursor":null}))
+    .await;
+  assert!(
+    matches!(staged.await.unwrap().unwrap_err(), ManagedThreadResumeError::Native(error) if error.kind == ErrorKind::Uncertain)
+  );
+  assert_eq!(adapter.inner.snapshot.lock().unwrap().unverified_policy_opens, 1);
+  peer
+    .send(json!({"method":"thread/closed","params":{"threadId":"thread-one"}}))
+    .await;
+  tokio::time::timeout(Duration::from_secs(1), async {
+    while adapter.inner.snapshot.lock().unwrap().unverified_policy_opens != 0 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap();
+
+  for _ in 0..view_image::MAX_UNVERIFIED_POLICY_OPENS {
+    let caller = adapter.clone();
+    let create = tokio::spawn(async move {
+      caller
+        .create_thread_with_managed_config(ThreadOptions::default(), disabled_view_image())
+        .await
+    });
+    answer_view_image_requirements(&mut peer, Value::Null).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/start");
+    peer.answer(&request, json!({"thread":{"id":null}})).await;
+    assert_eq!(create.await.unwrap().unwrap_err().kind, ErrorKind::Uncertain);
+  }
+  let caller = adapter.clone();
+  let capped = tokio::spawn(async move {
+    caller
+      .resume_thread_with_managed_config("thread-one", None, None, disabled_view_image())
+      .await
+  });
+  answer_view_image_requirements(&mut peer, Value::Null).await;
+  assert!(
+    matches!(capped.await.unwrap().unwrap_err(), ManagedThreadResumeError::NotActivated(error) if error.kind == ErrorKind::Unavailable)
+  );
+  assert!(
+    tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  let _target = bind_test_thread(&adapter, &mut peer).await;
+  assert_eq!(
+    adapter.inner.snapshot.lock().unwrap().unverified_policy_opens,
+    view_image::MAX_UNVERIFIED_POLICY_OPENS
+  );
+}
+
+const MANAGED_MCP_NAME: &str = "tokn_123456781234423482341234567890ab";
+
+fn managed_mcp_fixture() -> BTreeMap<String, Value> {
+  BTreeMap::from([(
+    MANAGED_MCP_NAME.into(),
+    json!({"url":"http://localhost/mcp", "env_http_headers":{"Authorization":"FIXTURE_AUTH"}}),
+  )])
+}
+
+fn managed_mcp_config(servers: &BTreeMap<String, Value>) -> ManagedThreadConfig<'_> {
+  ManagedThreadConfig {
+    web_search_policy: wire::CodexWebSearchPolicy::Disabled,
+    mcp_servers: Some(servers),
+    ..Default::default()
+  }
+}
+
+async fn request_managed_mcp_config(peer: &mut Peer) -> Value {
+  let request = peer.next().await;
+  assert_eq!(request["method"], wire::CONFIG_READ);
+  assert_eq!(request["params"], json!({"cwd":"/test/project","includeLayers":false}));
+  assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+  request
+}
+
+#[tokio::test]
+async fn managed_mcp_checks_exact_workspace_and_combines_native_start_overrides() {
+  let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+  let creation = tokio::spawn(async move {
+    adapter
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          ephemeral: Some(false),
+          ..Default::default()
+        },
+        managed_mcp_config(&managed_mcp_fixture()),
+      )
+      .await
+  });
+  let request = request_managed_mcp_config(&mut peer).await;
+  peer
+    .answer(
+      &request,
+      json!({"config":{"mcp_servers":{"existing":{"http_headers":{"Authorization":"PRIVATE_FIXTURE"}}}}}),
+    )
+    .await;
+  let request = peer.next().await;
+  assert_eq!(request["method"], "thread/start");
+  assert_eq!(
+    request["params"],
+    json!({"cwd":"/test/project","ephemeral":false,"config":{"web_search":"disabled","mcp_servers":managed_mcp_fixture()}})
+  );
+  let mut created = thread("created-thread", "idle");
+  created["cwd"] = json!("/test/project");
+  created["path"] = json!("/native/history/session.jsonl");
+  created["ephemeral"] = json!(false);
+  peer
+    .answer(
+      &request,
+      json!({"thread":created,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  assert_eq!(
+    creation.await.unwrap().unwrap().target.session_id.as_deref(),
+    Some("created-thread")
+  );
+}
+
+#[tokio::test]
+async fn managed_mcp_checks_native_and_host_verified_resume_workspaces() {
+  for path in [None, Some("/fixture/verified rollout.jsonl")] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let resume = tokio::spawn(async move {
+      adapter
+        .resume_thread_with_managed_config(
+          "thread-one",
+          path.map(|_| Path::new("/test/project")),
+          path.map(Path::new),
+          managed_mcp_config(&managed_mcp_fixture()),
+        )
+        .await
+    });
+    let mut resumed = thread("thread-one", "idle");
+    resumed["cwd"] = json!("/test/project");
+    if path.is_none() {
+      let read = peer.next().await;
+      assert_eq!(read["method"], "thread/read");
+      assert_eq!(read["params"], json!({"threadId":"thread-one","includeTurns":false}));
+      peer.answer(&read, json!({"thread":resumed})).await;
+    }
+    let preflight = request_managed_mcp_config(&mut peer).await;
+    peer.answer(&preflight, json!({"config":{"mcp_servers":{}}})).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    let mut params = json!({"threadId":"thread-one","excludeTurns":true,"cwd":"/test/project",
+                           "config":{"web_search":"disabled","mcp_servers":managed_mcp_fixture()}});
+    if let Some(path) = path {
+      params["path"] = json!(path);
+      resumed["path"] = json!(path);
+    }
+    assert_eq!(request["params"], params);
+    peer.answer(&request, json!({"thread":resumed})).await;
+    assert_eq!(resume.await.unwrap().unwrap().session_id.as_deref(), Some("thread-one"));
+  }
+}
+
+#[tokio::test]
+async fn managed_mcp_collision_and_malformed_config_never_reach_thread_resume() {
+  for (native, kind) in [
+    (
+      json!({"config":{"mcp_servers":{(MANAGED_MCP_NAME):{"command":"PRIVATE_FIXTURE"}}}}),
+      ErrorKind::InvalidRequest,
+    ),
+    (
+      json!({"config":{"mcp_servers":{"existing":"PRIVATE_FIXTURE"}}}),
+      ErrorKind::Unavailable,
+    ),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(Ownership::Managed, NAMED_MCP_USER_AGENT).await;
+    let copy = adapter.clone();
+    let resume = tokio::spawn(async move {
+      copy
+        .resume_thread_with_managed_config(
+          "thread-one",
+          Some(Path::new("/test/project")),
+          None,
+          managed_mcp_config(&managed_mcp_fixture()),
+        )
+        .await
+    });
+    let request = request_managed_mcp_config(&mut peer).await;
+    peer.answer(&request, native).await;
+    let ManagedThreadResumeError::NotActivated(error) = resume.await.unwrap().unwrap_err() else {
+      panic!("managed MCP failure must happen before native resume");
+    };
+    assert_eq!(error.kind, kind);
+    assert!(!error.message.contains("PRIVATE_FIXTURE"));
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+    adapter.close().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn managed_mcp_does_not_read_config_on_attached_or_incompatible_servers() {
+  for (ownership, user_agent) in [
+    (Ownership::Attached, NAMED_MCP_USER_AGENT),
+    (Ownership::Managed, "codex/0.162.0 (Linux)"),
+    (Ownership::Managed, "unknown"),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(ownership, user_agent).await;
+    let servers = managed_mcp_fixture();
+    let managed = ManagedThreadConfig {
+      mcp_servers: Some(&servers),
+      ..Default::default()
+    };
+    let error = adapter
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some("/test/project".into()),
+          ..Default::default()
+        },
+        managed,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+  }
+}
+
+#[cfg(unix)]
+fn child_with_managed_role(project: &Path) -> OwnedChild {
+  let definition = wire::CodexSubagent {
+    name: "explorer".into(),
+    description: "Private fixture description".into(),
+    developer_instructions: "Private fixture instructions\n[features]\nshell_tool = true".into(),
+  };
+  let files = subagents::RoleFiles::install(project, &[definition]).unwrap();
+  let child = tokio::process::Command::new("/bin/sleep")
+    .arg("60")
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+  OwnedChild::new(child, files)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_roles_compose_with_mcp_and_web_settings_on_start_and_both_resume_paths() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let project = tempfile::tempdir().unwrap();
+  let cwd = project.path().to_path_buf();
+  let child = child_with_managed_role(&cwd);
+  let (adapter, mut peer) = peer_with_child(Ownership::Managed, NAMED_MCP_USER_AGENT, Some(child)).await;
+  let copy = adapter.clone();
+  let start_cwd = cwd.clone();
+  let creation = tokio::spawn(async move {
+    copy
+      .create_thread_with_managed_config(
+        ThreadOptions {
+          cwd: Some(start_cwd),
+          ephemeral: Some(false),
+          config: BTreeMap::from([("model_reasoning_effort".into(), json!("low"))]),
+          ..Default::default()
+        },
+        managed_mcp_config(&managed_mcp_fixture()),
+      )
+      .await
+  });
+  let config_read = peer.next().await;
+  assert_eq!(config_read["method"], wire::CONFIG_READ);
+  assert_eq!(config_read["params"], json!({"cwd":cwd,"includeLayers":false}));
+  peer.answer(&config_read, json!({"config":{"mcp_servers":{}}})).await;
+  let start = peer.next().await;
+  assert_eq!(start["method"], "thread/start");
+  assert!(start["id"].as_str().unwrap().starts_with("tokn:private:"));
+  let agents = start["params"]["config"]["agents"].clone();
+  let role_path = PathBuf::from(agents["explorer"]["config_file"].as_str().unwrap());
+  assert!(role_path.is_absolute());
+  assert!(!role_path.starts_with(cwd.canonicalize().unwrap()));
+  assert_eq!(
+    std::fs::symlink_metadata(&role_path).unwrap().permissions().mode() & 0o777,
+    0o400
+  );
+  let private_dir = role_path.parent().unwrap();
+  assert_eq!(
+    std::fs::metadata(private_dir).unwrap().permissions().mode() & 0o777,
+    0o700
+  );
+  let document: toml::Table = toml::from_str(&std::fs::read_to_string(&role_path).unwrap()).unwrap();
+  assert_eq!(document.len(), 1);
+  assert_eq!(
+    document["developer_instructions"].as_str(),
+    Some("Private fixture instructions\n[features]\nshell_tool = true")
+  );
+  let mut thread = thread("thread-one", "idle");
+  thread["cwd"] = json!(cwd);
+  thread["ephemeral"] = json!(false);
+  thread["path"] = json!("/fixture/history.jsonl");
+  assert_eq!(
+    start["params"],
+    json!({"cwd":cwd,"ephemeral":false,"config":{
+      "agents":{"explorer":{"description":"Private fixture description","config_file":role_path}},
+      "web_search":"disabled","mcp_servers":managed_mcp_fixture(),"model_reasoning_effort":"low"
+    }})
+  );
+  assert!(!start.to_string().contains("Private fixture instructions"));
+  peer
+    .answer(
+      &start,
+      json!({"thread":thread,"model":"native-model","modelProvider":"local"}),
+    )
+    .await;
+  creation.await.unwrap().unwrap();
+
+  for rollout in [None, Some(PathBuf::from("/fixture/history.jsonl"))] {
+    let copy = adapter.clone();
+    let resume_cwd = cwd.clone();
+    let resume_rollout = rollout.clone();
+    let resume = tokio::spawn(async move {
+      copy
+        .resume_thread_with_managed_config(
+          "thread-one",
+          Some(&resume_cwd),
+          resume_rollout.as_deref(),
+          managed_mcp_config(&managed_mcp_fixture()),
+        )
+        .await
+    });
+    let config_read = peer.next().await;
+    assert_eq!(config_read["method"], wire::CONFIG_READ);
+    assert_eq!(config_read["params"], json!({"cwd":cwd,"includeLayers":false}));
+    peer.answer(&config_read, json!({"config":{"mcp_servers":{}}})).await;
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    assert!(request["id"].as_str().unwrap().starts_with("tokn:private:"));
+    let mut params = json!({"threadId":"thread-one","cwd":cwd,"excludeTurns":true,
+      "config":{"agents":agents,"web_search":"disabled","mcp_servers":managed_mcp_fixture()}});
+    if let Some(path) = rollout {
+      params["path"] = json!(path);
+    }
+    assert_eq!(request["params"], params);
+    peer.answer(&request, json!({"thread":thread})).await;
+    resume.await.unwrap().unwrap();
+  }
+  assert!(role_path.is_file());
+  adapter.close().await.unwrap();
+  assert!(!private_dir.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_roles_reject_raw_override_and_redact_native_errors() {
+  let project = tempfile::tempdir().unwrap();
+  let child = child_with_managed_role(project.path());
+  let (adapter, mut peer) = peer_with_child(Ownership::Managed, NAMED_MCP_USER_AGENT, Some(child)).await;
+  let error = adapter
+    .create_thread(ThreadOptions {
+      cwd: Some(project.path().into()),
+      config: BTreeMap::from([("agents.explorer.config_file".into(), json!("private.toml"))]),
+      ..Default::default()
+    })
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::InvalidRequest);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+  for (native_error, expected_failure) in [
+    ("a private fixture diagnostic", ThreadResumeFailure::Other),
+    (
+      "no rollout found for thread id thread-one",
+      ThreadResumeFailure::RolloutNotFound,
+    ),
+  ] {
+    let copy = adapter.clone();
+    let cwd = project.path().to_owned();
+    let resume = tokio::spawn(async move {
+      copy
+        .resume_thread_with_managed_config("thread-one", Some(&cwd), None, ManagedThreadConfig::default())
+        .await
+    });
+    let request = peer.next().await;
+    assert_eq!(request["method"], "thread/resume");
+    peer
+      .send(json!({"id":request["id"],"error":{"code":-32600,"message":native_error}}))
+      .await;
+    let ManagedThreadResumeError::Native(error) = resume.await.unwrap().unwrap_err() else {
+      panic!("expected a native resume rejection");
+    };
+    assert_eq!(classify_thread_resume_failure("thread-one", &error), expected_failure);
+    assert!(!error.message.contains("private fixture diagnostic"));
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn older_codex_with_private_roles_refuses_thread_requests() {
+  let project = tempfile::tempdir().unwrap();
+  let child = child_with_managed_role(project.path());
+  let (adapter, mut peer) = peer_with_child(Ownership::Managed, "codex/0.162.0 (Linux)", Some(child)).await;
+  let error = adapter
+    .create_thread(ThreadOptions {
+      cwd: Some(project.path().to_owned()),
+      ..Default::default()
+    })
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind, ErrorKind::Unsupported);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(30), peer.reader.read_frame())
+      .await
+      .is_err()
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_role_startup_reports_preparation_and_reaped_initialization_failures() {
+  let definitions = [wire::CodexSubagent {
+    name: "explorer".into(),
+    description: "Private fixture description".into(),
+    developer_instructions: "Private fixture instructions".into(),
+  }];
+  let project = tempfile::tempdir().unwrap();
+  let launch = |working_directory| LaunchOptions {
+    executable: PathBuf::from("/bin/sh"),
+    working_directory,
+    arguments: vec!["-c".into(), "exit 1".into()],
+    environment: BTreeMap::new(),
+  };
+  let rejected = CodexAdapter::spawn_with_subagents_and_cleanup(
+    EndpointOptions::new("test-role-artifact"),
+    launch(std::env::temp_dir().canonicalize().unwrap()),
+    None,
+    &definitions,
+  )
+  .await
+  .err()
+  .unwrap();
+  assert!(rejected.cleanup_confirmed);
+  assert!(rejected.error.message.contains("outside the selected checkout"));
+
+  let exited = CodexAdapter::spawn_with_subagents_and_cleanup(
+    EndpointOptions::new("test-role-initialize"),
+    launch(project.path().to_owned()),
+    None,
+    &definitions,
+  )
+  .await
+  .err()
+  .unwrap();
+  assert!(exited.cleanup_confirmed);
+  assert!(!exited.error.message.contains("Private fixture"));
+}
+
+#[tokio::test]
+async fn disabled_web_search_requires_a_supported_managed_app_server() {
+  for (ownership, user_agent) in [
+    (Ownership::Managed, "codex/0.81.0 (Linux)"),
+    (Ownership::Managed, "unknown"),
+    (Ownership::Attached, NAMED_MCP_USER_AGENT),
+  ] {
+    let (adapter, mut peer) = peer_with_user_agent(ownership, user_agent).await;
+    let policy = wire::CodexWebSearchPolicy::Disabled;
+    assert_eq!(
+      adapter
+        .create_thread_with_descriptor_and_web_search_policy(ThreadOptions::default(), policy)
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    assert_eq!(
+      adapter
+        .resume_thread_with_web_search_policy("thread-one", policy)
+        .await
+        .unwrap_err()
+        .kind,
+      ErrorKind::Unsupported
+    );
+    assert!(
+      tokio::time::timeout(Duration::from_millis(25), peer.reader.read_frame())
+        .await
+        .is_err()
+    );
+    bind_test_thread(&adapter, &mut peer).await;
+  }
 }
 
 #[tokio::test]
@@ -1014,9 +2696,11 @@ async fn approval_responses_never_widen_native_decisions() {
     )
     .await;
   let pending = next_interaction(&mut events).await;
+  assert_eq!(pending.native["permission_decisions"], json!(["deny"]));
   for (id, decision) in [
     ("not-offered", PermissionDecision::AllowOnce),
     ("permanent", PermissionDecision::AllowAlways),
+    ("cancel-not-offered", PermissionDecision::Cancel),
   ] {
     let result = adapter
       .execute(request(

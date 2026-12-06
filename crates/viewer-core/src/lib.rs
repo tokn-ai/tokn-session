@@ -2,7 +2,9 @@
 //! this crate; core owns snapshots and semantic delivery, while standalone
 //! Relay supplies provider feeds.
 pub mod background;
+pub mod codex_mcp;
 pub mod delivery;
+pub mod grok_project_override;
 pub mod images;
 mod index_queries;
 mod indexer;
@@ -12,6 +14,7 @@ pub mod live_output;
 pub(crate) mod managed_sessions;
 pub mod model;
 pub mod models;
+pub mod opencode_extensions;
 pub mod projects;
 mod questions;
 pub mod relay;

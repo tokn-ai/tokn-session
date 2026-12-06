@@ -1,10 +1,15 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use tokn_session_daemon::DaemonClient;
-use tokn_viewer_core::model::SessionSummary;
+use serde::{Deserialize, Serialize};
+use tokn_interaction_core::CoordinatorToolEndpoint;
+use tokn_session_sdk::{
+  Client, Events, Provider,
+  viewer::{
+    CreateProjectSessionRequest, ManagedSessionRequest, ManagedSessionSnapshot, SessionControlRequest, SessionTransport,
+  },
+};
+use tokn_viewer_core::{live_output::SessionLiveOutputKind, model::SessionSummary};
 use uuid::Uuid;
 
 use crate::worktree::{self, WorktreeTarget};
@@ -15,9 +20,11 @@ pub(crate) use attention::{
   ActionResult, ActionStatus, Answer, AnswerFingerprint, Attention, Interaction, InteractionKind, MAX_ANSWER_LENGTH,
   PermissionDecision, PiAnswer, PiDialog, Question, QuestionAnswer, RpcAnswer, verify_receipt,
 };
-pub(crate) use control::{ControlResult, Delivery, follow_up_fingerprint};
+pub(crate) use control::{ControlResult, Delivery, FollowUpFingerprints, follow_up_fingerprints};
 
-pub(crate) struct Managed(DaemonClient);
+pub(crate) use tokn_session_sdk::{CreationPhase, FirstInputState, ManagedSessionStatus as SessionStatus};
+
+pub(crate) struct Managed(Client);
 
 #[derive(Debug)]
 pub(crate) struct ReceiptMismatch(pub(crate) String);
@@ -59,14 +66,20 @@ pub(crate) struct Receipt {
   pub(crate) last_turn_error: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct ConversationReceipt {
-  #[serde(flatten)]
   receipt: Receipt,
   session: Option<SessionSummary>,
 }
 
 impl ConversationReceipt {
+  fn from_snapshot(mut snapshot: ManagedSessionSnapshot) -> Result<Self> {
+    let session = snapshot.session.take();
+    Ok(Self {
+      receipt: Receipt::try_from(snapshot)?,
+      session,
+    })
+  }
+
   fn verified_history(mut self) -> Result<(Receipt, Option<SessionSummary>)> {
     if let Some(summary) = &mut self.session {
       ensure!(
@@ -81,36 +94,24 @@ impl ConversationReceipt {
   }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SessionStatus {
-  Starting,
-  Running,
-  Idle,
-  Stopping,
-  Stopped,
-  Failed,
-}
+impl TryFrom<ManagedSessionSnapshot> for Receipt {
+  type Error = anyhow::Error;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CreationPhase {
-  Admitted,
-  NativeCreateUncertain,
-  NativeKnown,
-  FirstInputUncertain,
-  HistoryPending,
-  Ready,
-  Failed,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FirstInputState {
-  NotAttempted,
-  Uncertain,
-  Accepted,
-  Rejected,
+  fn try_from(snapshot: ManagedSessionSnapshot) -> Result<Self> {
+    Ok(Self {
+      revision: snapshot.revision,
+      request_id: Uuid::parse_str(&snapshot.request_id).context("Invalid managed session request ID")?,
+      project_id: snapshot.project_id,
+      provider: snapshot.provider,
+      status: snapshot.status,
+      session_id: snapshot.session_id,
+      session_key: snapshot.session_key,
+      creation_phase: snapshot.creation_phase,
+      creation_input_state: snapshot.creation_input_state,
+      message: snapshot.message,
+      last_turn_error: snapshot.last_turn_error,
+    })
+  }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -138,50 +139,17 @@ pub(crate) struct LivePart {
   pub(crate) status: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct RegisteredProject {
-  project_id: String,
-  folder_path: String,
-  available: bool,
-}
-
-#[derive(Deserialize)]
-struct CreationOptions {
-  project_id: String,
-  providers: Vec<ProviderOption>,
-}
-
-#[derive(Deserialize)]
-struct ProviderOption {
-  provider: String,
-  available: bool,
-  reason: Option<String>,
-  runtime_plan_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CreationError {
-  message: String,
-  may_have_started: bool,
-}
-
 impl Managed {
   pub(crate) async fn existing() -> Result<Option<Self>> {
-    tokn_session_daemon::discover()
-      .await
-      .map(|client| client.map(Self))
-      .map_err(anyhow::Error::msg)
+    Ok(Client::connect().await?.map(Self))
   }
 
-  pub(crate) async fn events(&self) -> Result<tokn_session_daemon::DaemonEvents> {
-    self.0.event_stream().await.map_err(anyhow::Error::msg)
+  pub(crate) async fn events(&self) -> Result<Events> {
+    Ok(self.0.events().await?)
   }
 
   pub(crate) async fn connect(tokn_session: &Path) -> Result<Self> {
-    tokn_session_daemon::ensure_with_executable(tokn_session)
-      .await
-      .map(Self)
-      .map_err(anyhow::Error::msg)
+    Ok(Self(Client::connect_or_start(tokn_session).await?))
   }
 
   pub(crate) async fn dispatch(
@@ -207,7 +175,7 @@ impl Managed {
     source: &str,
     cwd: &Path,
     prompt: &str,
-    coordinator_tools: Option<Value>,
+    coordinator_tools: Option<CoordinatorToolEndpoint>,
     verify_target: impl AsyncFnOnce(&str) -> Result<()>,
   ) -> Result<Receipt> {
     self
@@ -224,19 +192,22 @@ impl Managed {
     source: &str,
     folder: &Path,
     prompt: &str,
-    coordinator_tools: Option<Value>,
+    coordinator_tools: Option<CoordinatorToolEndpoint>,
     verify_target: impl AsyncFnOnce(&str) -> Result<()>,
   ) -> Result<Receipt> {
     let provider = match source {
-      "opencode" => "open_code",
-      "codex" | "pi" | "zcode" | "qoder" | "grok" | "dsh" => source,
+      "opencode" => Provider::OpenCode,
+      "codex" => Provider::Codex,
+      "pi" => Provider::Pi,
+      "zcode" => Provider::ZCode,
+      "qoder" => Provider::Qoder,
+      "grok" => Provider::Grok,
+      "dsh" => Provider::Dsh,
       _ => bail!("Unsupported managed agent provider {source}"),
     };
     // Use the daemon's canonical registration for this exact folder.
     let folder_path = checked_folder(folder)?;
-    let project: RegisteredProject = self
-      .request("register_project", json!({"folder_path": folder_path}))
-      .await?;
+    let project = self.0.register_project(folder).await?;
     ensure!(
       project.available && project.folder_path == folder_path,
       "The daemon did not register the exact agent working directory"
@@ -248,16 +219,7 @@ impl Managed {
       return matching_receipt(receipt, request_id, &project.project_id, source);
     }
 
-    let options: CreationOptions = self
-      .request(
-        "get_session_creation_options",
-        json!({"project_id": project.project_id}),
-      )
-      .await?;
-    ensure!(
-      options.project_id == project.project_id,
-      "The daemon returned a different project"
-    );
+    let options = self.0.launch_options(&project).await?;
     let option = options
       .providers
       .into_iter()
@@ -273,15 +235,21 @@ impl Managed {
     }
 
     verify_target(&project.project_id).await?;
-    let mut request = json!({
-      "request_id": request_id, "project_id": project.project_id, "provider": provider,
-      "runtime_plan_id": option.runtime_plan_id, "prompt": prompt,
-    });
-    if let Some(tools) = coordinator_tools {
-      request["coordinator_tools"] = tools;
-    }
-    let receipt: std::result::Result<Receipt, CreationError> = self
-      .request("create_project_session", request)
+    let receipt = self
+      .0
+      .viewer()
+      .create_project_session(CreateProjectSessionRequest {
+        request_id: request_id.to_string(),
+        project_id: project.project_id.clone(),
+        provider,
+        prompt: prompt.into(),
+        image_ids: Vec::new(),
+        runtime_profile_id: None,
+        runtime_revision: None,
+        runtime_plan_id: option.runtime_plan_id,
+        model: None,
+        coordinator_tools,
+      })
       .await
       .with_context(|| format!("Could not confirm dispatch {request_id}. Check its status before retrying"))?;
     let receipt = receipt.map_err(|error| {
@@ -294,55 +262,91 @@ impl Managed {
         anyhow!("{}", error.message)
       }
     })?;
-    matching_receipt(receipt, request_id, &project.project_id, source)
+    matching_receipt(Receipt::try_from(receipt)?, request_id, &project.project_id, source)
   }
 
   pub(crate) async fn status(&self, request_id: Uuid) -> Result<Option<Receipt>> {
-    let receipt: Option<Receipt> = self.managed_receipt(request_id).await?;
-    if receipt.as_ref().is_some_and(|receipt| receipt.request_id != request_id) {
-      return Err(ReceiptMismatch("The daemon returned a receipt for a different dispatch request".into()).into());
-    }
-    Ok(receipt)
+    self
+      .managed_snapshot(request_id)
+      .await?
+      .map(Receipt::try_from)
+      .transpose()
   }
 
   pub(crate) async fn conversation(&self, request_id: Uuid) -> Result<Option<(Receipt, Option<SessionSummary>)>> {
-    let Some(response): Option<ConversationReceipt> = self.managed_receipt(request_id).await? else {
+    let Some(response) = self.managed_snapshot(request_id).await? else {
       return Ok(None);
     };
-    response.verified_history().map(Some)
+    ConversationReceipt::from_snapshot(response)?
+      .verified_history()
+      .map(Some)
   }
 
-  async fn managed_receipt<T: DeserializeOwned>(&self, request_id: Uuid) -> Result<Option<T>> {
-    self
-      .request("get_managed_session", json!({"request_id": request_id}))
-      .await
+  async fn managed_snapshot(&self, request_id: Uuid) -> Result<Option<ManagedSessionSnapshot>> {
+    let snapshot = self
+      .0
+      .viewer()
+      .get_managed_session(ManagedSessionRequest {
+        request_id: Some(request_id.to_string()),
+        session_key: None,
+      })
+      .await?;
+    if snapshot
+      .as_ref()
+      .is_some_and(|receipt| Uuid::parse_str(&receipt.request_id).ok() != Some(request_id))
+    {
+      return Err(ReceiptMismatch("The daemon returned a receipt for a different dispatch request".into()).into());
+    }
+    Ok(snapshot)
   }
 
   pub(crate) async fn live(&self, receipt: &Receipt) -> Result<Option<Live>> {
     let Some(session_key) = receipt.session_key.as_deref() else {
       return Ok(None);
     };
-    let mut live: Live = self
-      .request("get_session_control", json!({"session_key": session_key}))
+    let live = self
+      .0
+      .viewer()
+      .get_session_control(SessionControlRequest {
+        session_key: session_key.into(),
+      })
       .await?;
     ensure!(
-      live.session_key == session_key && live.provider == receipt.provider,
+      live.session_key == session_key && live.provider.as_str() == receipt.provider,
       "The daemon returned control state for a different session"
     );
-    if let Some(output) = &mut live.live_output {
-      output
-        .parts
-        .retain(|part| matches!(part.kind.as_str(), "text" | "tool"));
-    }
-    Ok(Some(live))
-  }
-
-  async fn request<T: DeserializeOwned>(&self, command: &str, request: Value) -> Result<T> {
-    self
-      .0
-      .call(command, json!({"request": request}))
-      .await
-      .map_err(anyhow::Error::msg)
+    Ok(Some(Live {
+      session_key: live.session_key,
+      provider: live.provider.as_str().into(),
+      transport: match live.transport {
+        SessionTransport::Rpc => "rpc",
+        SessionTransport::Desktop => "desktop",
+      }
+      .into(),
+      can_cancel: live.can_cancel,
+      is_running: live.is_running,
+      available: live.available,
+      message: live.message,
+      live_output: live.live_output.map(|output| LiveOutput {
+        parts: output
+          .parts
+          .into_iter()
+          .filter_map(|part| {
+            let kind = match part.kind {
+              SessionLiveOutputKind::Text => "text",
+              SessionLiveOutputKind::Tool => "tool",
+              SessionLiveOutputKind::Reasoning => return None,
+            };
+            Some(LivePart {
+              kind: kind.into(),
+              text: part.text,
+              status: part.status,
+            })
+          })
+          .collect(),
+        truncated: output.truncated,
+      }),
+    }))
   }
 }
 
@@ -368,6 +372,7 @@ fn matching_receipt(receipt: Receipt, request_id: Uuid, project_id: &str, provid
 #[cfg(test)]
 mod tests {
   use super::*;
+  use serde_json::json;
 
   #[test]
   fn managed_conversation_accepts_only_summary_for_the_receipt_history() {
@@ -394,7 +399,7 @@ mod tests {
         "question_attention": {"required_count": 0, "available_count": 0},
       },
     });
-    let decode = |value| serde_json::from_value::<ConversationReceipt>(value).unwrap();
+    let decode = |value| ConversationReceipt::from_snapshot(serde_json::from_value(value).unwrap()).unwrap();
     let mut idle = response.clone();
     idle["session"]["is_running"] = true.into();
     let (_, summary) = decode(idle).verified_history().unwrap();
@@ -406,7 +411,7 @@ mod tests {
     assert!(summary.unwrap().is_running);
 
     let mut pending = response.clone();
-    pending["session"] = Value::Null;
+    pending["session"] = serde_json::Value::Null;
     let (_, summary) = decode(pending).verified_history().unwrap();
     assert!(summary.is_none());
     for (field, other_value) in [

@@ -35,7 +35,7 @@ pub enum BackgroundUpdateLevel {
   Messages,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackgroundUpdatesRequest {
   pub subscription_id: String,
@@ -47,6 +47,29 @@ pub struct BackgroundUpdatesRequest {
   pub session_keys: Vec<String>,
   #[serde(default)]
   pub unsubscribe: bool,
+}
+
+/// Lease acknowledgement. Unsubscribing returns only the ID and `unsubscribed`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BackgroundUpdatesSubscription {
+  pub subscription_id: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub scope: Option<BackgroundScope>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub level: Option<BackgroundUpdateLevel>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub generation: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub revision: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub subscribed: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub unsubscribed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BackgroundSubscriptionRenewal {
+  pub renewed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -284,7 +307,7 @@ impl BackgroundStore {
     &mut self,
     request: BackgroundUpdatesRequest,
     session_scope: Option<Arc<HashSet<String>>>,
-  ) -> Result<Value, String> {
+  ) -> Result<BackgroundUpdatesSubscription, String> {
     self.prune();
     let id = request.subscription_id;
     if self
@@ -296,7 +319,15 @@ impl BackgroundStore {
     }
     if request.unsubscribe {
       self.subscriptions.remove(&id);
-      return Ok(json!({"subscription_id":id,"unsubscribed":true}));
+      return Ok(BackgroundUpdatesSubscription {
+        subscription_id: id,
+        scope: None,
+        level: None,
+        generation: None,
+        revision: None,
+        subscribed: None,
+        unsubscribed: Some(true),
+      });
     }
     self.ensure_healthy()?;
     if !self.subscriptions.contains_key(&id) && self.subscriptions.len() >= MAX_SUBSCRIPTIONS {
@@ -320,10 +351,15 @@ impl BackgroundStore {
     subscription.level = request.level;
     subscription.keys = keys;
     subscription.accessed = Instant::now();
-    Ok(
-      json!({"subscription_id":id,"scope":subscription.scope,"level":subscription.level,"generation":subscription.generation,
-      "revision":subscription.revision.to_string(),"subscribed":true}),
-    )
+    Ok(BackgroundUpdatesSubscription {
+      subscription_id: id,
+      scope: Some(subscription.scope),
+      level: Some(subscription.level),
+      generation: Some(subscription.generation.clone()),
+      revision: Some(subscription.revision.to_string()),
+      subscribed: Some(true),
+      unsubscribed: None,
+    })
   }
 
   fn remember(&mut self, key: String, notification: &Value) -> Result<ObservationChanges, String> {
@@ -440,7 +476,10 @@ impl BackgroundStore {
 }
 
 impl ViewerService {
-  pub fn subscribe_background(&self, request: BackgroundUpdatesRequest) -> Result<Value, String> {
+  pub fn subscribe_background(
+    &self,
+    request: BackgroundUpdatesRequest,
+  ) -> Result<BackgroundUpdatesSubscription, String> {
     if !self.valid_subscription_id(&request.subscription_id)
       || request.session_keys.len() > MAX_SIDEBAR_KEYS
       || request.session_keys.iter().map(String::len).sum::<usize>() > 256 * 1024
@@ -465,12 +504,12 @@ impl ViewerService {
       .subscribe(request, self.session_scope.clone())
   }
 
-  pub fn renew_background_subscriptions(&self, ids: &[String]) -> Result<Value, String> {
+  pub fn renew_background_subscriptions(&self, ids: &[String]) -> Result<BackgroundSubscriptionRenewal, String> {
     if ids.len() > MAX_SUBSCRIPTIONS || ids.iter().any(|id| !self.valid_subscription_id(id)) {
       return Err("Invalid background subscription renewal".into());
     }
     if ids.is_empty() {
-      return Ok(json!({"renewed":true}));
+      return Ok(BackgroundSubscriptionRenewal { renewed: true });
     }
     if self.relay.status().settings.mode == crate::relay::RelayMode::External {
       return Err("Background updates unavailable in External reader mode".into());
@@ -491,7 +530,7 @@ impl ViewerService {
         subscription.accessed = Instant::now();
       }
     }
-    Ok(json!({"renewed":true}))
+    Ok(BackgroundSubscriptionRenewal { renewed: true })
   }
 
   pub(crate) fn has_background_subscriptions(&self) -> bool {
@@ -680,11 +719,11 @@ mod tests {
         None,
       )
       .unwrap();
-    assert_eq!(final_ack["level"], "final");
+    assert_eq!(final_ack.level, Some(BackgroundUpdateLevel::Final));
     let messages_ack = store
       .subscribe(request("messages", BackgroundScope::All, &[]), None)
       .unwrap();
-    assert_eq!(messages_ack["level"], "messages");
+    assert_eq!(messages_ack.level, Some(BackgroundUpdateLevel::Messages));
 
     let mut commentary = baseline.clone();
     commentary["latest_assistant_message"]["delivery"] = json!("commentary");
@@ -795,16 +834,16 @@ mod tests {
         None,
       )
       .unwrap();
-    assert_ne!(before["generation"], final_ack["generation"]);
-    assert_eq!(final_ack["revision"], "0");
+    assert_ne!(before.generation, final_ack.generation);
+    assert_eq!(final_ack.revision.as_deref(), Some("0"));
     assert!(store.publish(first).is_empty());
     let suppressed = notification("session", Some("Filtered live commentary"));
     assert!(store.publish(suppressed.clone()).is_empty());
     let messages_ack = store
       .subscribe(request("one", BackgroundScope::All, &[]), None)
       .unwrap();
-    assert_ne!(final_ack["generation"], messages_ack["generation"]);
-    assert_eq!(messages_ack["revision"], "0");
+    assert_ne!(final_ack.generation, messages_ack.generation);
+    assert_eq!(messages_ack.revision.as_deref(), Some("0"));
     assert!(
       store.publish(suppressed).is_empty(),
       "filtered messages stay in the shared silent baseline"
@@ -1015,8 +1054,8 @@ mod tests {
     let ack = store
       .subscribe(request("one", BackgroundScope::All, &[]), None)
       .unwrap();
-    assert_eq!(ack["revision"], "0");
-    assert!(ack.get("items").is_none());
+    assert_eq!(ack.revision.as_deref(), Some("0"));
+    assert!(serde_json::to_value(ack).unwrap().get("items").is_none());
     let update = store.publish(notification("never-opened", Some("Checking schema.")));
     assert_eq!(update.len(), 1);
     assert_eq!(update[0]["revision"], "1");
@@ -1116,7 +1155,7 @@ mod tests {
     let after = store
       .subscribe(request("one", BackgroundScope::Sidebar, &["listed"]), None)
       .unwrap();
-    assert_ne!(before["generation"], after["generation"]);
+    assert_ne!(before.generation, after.generation);
     assert!(store.publish(notification("other", Some("Hidden"))).is_empty());
     assert_eq!(
       store.publish(notification("listed", None))[0]["latest_assistant_message"],
