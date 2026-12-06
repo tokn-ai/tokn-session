@@ -3,12 +3,14 @@ use std::path::Path;
 use axum::{
   Router,
   body::{Body, to_bytes},
-  http::{Method, Request, StatusCode, header},
+  http::{HeaderValue, Method, Request, StatusCode, header},
 };
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tokn_viewer_core::ViewerService;
+use tokn_viewer_api::{HostedEndpoint, SDK_PROTOCOL_VERSION, ViewerAccess, ViewerApi};
+use tokn_viewer_core::{ViewerService, runtime::ViewerEvent};
 use tower::ServiceExt;
 
 const REQUEST_ID: &str = "9a1b2c3d-1234-4321-9876-0123456789ab";
@@ -27,7 +29,11 @@ impl Fixture {
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     let (events, _) = broadcast::channel(16);
     Self {
-      app: tokn_viewer_api::router(service, events, Some(TOKEN.into()), vec![], CancellationToken::new()),
+      app: ViewerApi::new(service, events, CancellationToken::new()).router(ViewerAccess::Hosted {
+        token: Some(TOKEN.into()),
+        origins: vec![],
+        instance_id: None,
+      }),
       directory,
     }
   }
@@ -69,6 +75,167 @@ fn session_key(provider: &str, path: &Path) -> String {
 
 fn submission(key: &str, text: &str) -> Value {
   json!({ "request": { "session_key": key, "request_id": REQUEST_ID, "text": text } })
+}
+
+#[tokio::test]
+async fn one_viewer_api_preserves_local_and_hosted_access_policies() {
+  const LOCAL_TOKEN: &str = "local-test-token";
+  const BROWSER_ORIGIN: &str = "https://viewer.example.test";
+  let directory = tempfile::tempdir().unwrap();
+  let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
+  let (events, _) = broadcast::channel(16);
+  let shutdown = CancellationToken::new();
+  let api = ViewerApi::new(service, events.clone(), shutdown.clone());
+  let local = api.router(ViewerAccess::Local {
+    token: LOCAL_TOKEN.into(),
+    hosted: HostedEndpoint {
+      port: 5678,
+      token: TOKEN.into(),
+    },
+  });
+  let hosted = api.router(ViewerAccess::Hosted {
+    token: Some(TOKEN.into()),
+    origins: vec![HeaderValue::from_static(BROWSER_ORIGIN)],
+    instance_id: Some("fixture-instance".into()),
+  });
+  let post = |app: &Router, command: &str, token: &str, origin: Option<&str>, payload: Value| {
+    let mut request = Request::post(format!("/api/v1/{command}"))
+      .header(header::AUTHORIZATION, format!("Bearer {token}"))
+      .header(header::CONTENT_TYPE, "application/json");
+    if let Some(origin) = origin {
+      request = request.header(header::ORIGIN, origin);
+    }
+    app
+      .clone()
+      .oneshot(request.body(Body::from(payload.to_string())).unwrap())
+  };
+
+  for (app, token, other_token) in [(&local, LOCAL_TOKEN, TOKEN), (&hosted, TOKEN, LOCAL_TOKEN)] {
+    let unauthorized = post(app, "sdk_info", other_token, None, json!({})).await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let info = post(app, "sdk_info", token, None, json!({})).await.unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    let info: Value = serde_json::from_slice(&to_bytes(info.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(info["protocol_version"], SDK_PROTOCOL_VERSION);
+  }
+
+  let blocked = post(&local, "sdk_info", LOCAL_TOKEN, Some(BROWSER_ORIGIN), json!({}))
+    .await
+    .unwrap();
+  assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+  let health = hosted
+    .clone()
+    .oneshot(
+      Request::get("/api/v1/health")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::ORIGIN, BROWSER_ORIGIN)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(health.status(), StatusCode::OK);
+  assert_eq!(health.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], BROWSER_ORIGIN);
+  let health: Value = serde_json::from_slice(&to_bytes(health.into_body(), 1024).await.unwrap()).unwrap();
+  assert_eq!(health["instance_id"], "fixture-instance");
+  let preflight = hosted
+    .clone()
+    .oneshot(
+      Request::options("/api/v1/submit_session_input")
+        .header(header::ORIGIN, BROWSER_ORIGIN)
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization, content-type")
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert!(preflight.status().is_success());
+  assert_eq!(preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], BROWSER_ORIGIN);
+
+  for command in ["get_hosted_endpoint", "stop_daemon"] {
+    let denied = post(&hosted, command, TOKEN, None, json!({})).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    assert!(!shutdown.is_cancelled());
+  }
+  let endpoint = post(&local, "get_hosted_endpoint", LOCAL_TOKEN, None, json!({}))
+    .await
+    .unwrap();
+  assert_eq!(endpoint.status(), StatusCode::OK);
+  let endpoint: Value = serde_json::from_slice(&to_bytes(endpoint.into_body(), 1024).await.unwrap()).unwrap();
+  assert_eq!(endpoint, json!({"port":5678,"token":TOKEN}));
+
+  let key = session_key("codex", &directory.path().join("shared.jsonl"));
+  let shared =
+    |command, payload| json!({"session_keys":[key],"principal":"recipient","command":command,"payload":payload});
+  let read = post(&hosted, "shared", TOKEN, None, shared("health", json!({})))
+    .await
+    .unwrap();
+  assert_eq!(read.status(), StatusCode::OK);
+  let prepare = shared("prepare_session_input_receipt", submission(&key, "private draft"));
+  let denied = post(&hosted, "shared", TOKEN, None, prepare).await.unwrap();
+  assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+  let absent = post(&local, "shared", LOCAL_TOKEN, None, shared("health", json!({})))
+    .await
+    .unwrap();
+  assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+
+  let scoped = post(
+    &local,
+    "events",
+    LOCAL_TOKEN,
+    None,
+    json!({"subscription_prefix":"scope"}),
+  )
+  .await
+  .unwrap();
+  assert_eq!(scoped.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+  let stream = |app: &Router, token: &str| {
+    app.clone().oneshot(
+      Request::get("/api/v1/events")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap(),
+    )
+  };
+  let local_stream = stream(&local, LOCAL_TOKEN).await.unwrap();
+  let hosted_stream = stream(&hosted, TOKEN).await.unwrap();
+  assert_eq!(local_stream.headers()[header::CONTENT_TYPE], "application/x-ndjson");
+  assert_eq!(hosted_stream.headers()[header::CONTENT_TYPE], "text/event-stream");
+  let mut local_records = local_stream.into_body();
+  let mut hosted_records = hosted_stream.into_body();
+  assert!(event_record(&mut local_records).await.contains(r#""event":"ready""#));
+  assert!(event_record(&mut hosted_records).await.contains("event: ready"));
+  events
+    .send(ViewerEvent::new("managed-session-changed", json!({})))
+    .unwrap();
+  events
+    .send(ViewerEvent::new("session-index-progress", json!({})))
+    .unwrap();
+  assert!(
+    event_record(&mut local_records)
+      .await
+      .contains("managed-session-changed")
+  );
+  assert!(
+    event_record(&mut hosted_records)
+      .await
+      .contains("session-index-progress")
+  );
+
+  let stopped = post(&local, "stop_daemon", LOCAL_TOKEN, None, json!({})).await.unwrap();
+  assert_eq!(stopped.status(), StatusCode::OK);
+  assert!(shutdown.is_cancelled());
+}
+
+async fn event_record(body: &mut Body) -> String {
+  let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+    .await
+    .expect("the event stream should deliver the next record")
+    .unwrap()
+    .unwrap();
+  String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap()
 }
 
 #[tokio::test]
@@ -157,10 +324,7 @@ async fn hosted_sdk_negotiation_and_receipt_routes_use_the_host_token() {
   assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
   let (status, info) = fixture.authorized("sdk_info", json!({})).await;
   assert_eq!(status, StatusCode::OK);
-  assert_eq!(
-    info,
-    json!({"protocol_version": tokn_viewer_api::daemon::SDK_PROTOCOL_VERSION})
-  );
+  assert_eq!(info, json!({"protocol_version": SDK_PROTOCOL_VERSION}));
 
   let path = fixture.directory.path().join("private-session.jsonl");
   let key = session_key("codex", &path);

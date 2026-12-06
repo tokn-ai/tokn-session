@@ -6,7 +6,7 @@ use std::{net::SocketAddr, path::PathBuf};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokn_session_storage::SessionPaths;
-use tokn_viewer_api::ssh_host::PrivateViewerHost;
+use tokn_viewer_api::{ViewerAccess, ViewerApi, ssh_host::PrivateViewerHost};
 use tokn_viewer_core::{
   ViewerService,
   relay::{RelayMode, RelaySettings},
@@ -110,13 +110,12 @@ async fn run(mut args: Args) -> Result<(), String> {
   };
   let (service, runtime) = start_supervisor(path, args.local, args.native)?;
   let shutdown = CancellationToken::new();
-  let app = tokn_viewer_api::router(
-    service.clone(),
-    runtime.events.clone(),
+  let api = ViewerApi::new(service.clone(), runtime.events.clone(), shutdown.clone());
+  let app = api.router(ViewerAccess::Hosted {
     token,
     origins,
-    shutdown.clone(),
-  );
+    instance_id: None,
+  });
   let app = if args.api_only {
     app
   } else {
@@ -127,7 +126,7 @@ async fn run(mut args: Args) -> Result<(), String> {
     "Viewer listening on http://{}",
     listener.local_addr().map_err(|error| error.to_string())?
   );
-  serve(service, runtime, Some((listener, app)), private, shutdown).await
+  serve(service, runtime, &api, Some((listener, app)), private, shutdown).await
 }
 
 fn same_index(candidate: &std::path::Path, default: &std::path::Path) -> bool {
@@ -147,7 +146,9 @@ async fn run_ssh_host() -> Result<(), String> {
     return Ok(());
   };
   let (service, runtime) = start_supervisor(paths.index_path(), false, false)?;
-  serve(service, runtime, None, Some(private), CancellationToken::new()).await
+  let shutdown = CancellationToken::new();
+  let api = ViewerApi::new(service.clone(), runtime.events.clone(), shutdown.clone());
+  serve(service, runtime, &api, None, Some(private), shutdown).await
 }
 
 fn start_supervisor(path: PathBuf, local: bool, native: bool) -> Result<(ViewerService, ViewerRuntime), String> {
@@ -167,6 +168,7 @@ fn start_supervisor(path: PathBuf, local: bool, native: bool) -> Result<(ViewerS
 async fn serve(
   service: ViewerService,
   runtime: ViewerRuntime,
+  api: &ViewerApi,
   public: Option<(TcpListener, Router)>,
   mut private: Option<PrivateViewerHost>,
   shutdown: CancellationToken,
@@ -190,9 +192,7 @@ async fn serve(
   };
   let private_serve = async {
     if let Some(host) = &mut private {
-      let result = host
-        .serve(service.clone(), runtime.events.clone(), shutdown.clone())
-        .await;
+      let result = host.serve(api).await;
       shutdown.cancel();
       result
     } else {

@@ -57,7 +57,7 @@ fn response<T: Serialize>(result: Result<T, String>) -> Result<Value, CommandErr
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::daemon::{HostedEndpoint, router};
+  use crate::{HostedEndpoint, SDK_PROTOCOL_VERSION, SdkInfo, ViewerAccess, ViewerApi};
   use axum::{
     body::Body,
     http::{Request, header},
@@ -67,18 +67,14 @@ mod tests {
   use tokio_util::sync::CancellationToken;
   use tower::ServiceExt;
 
-  fn app(service: ViewerService, shutdown: CancellationToken) -> axum::Router {
-    let events = broadcast::channel(8).0;
-    router(
-      service,
-      events,
-      "test-token".into(),
-      shutdown,
-      HostedEndpoint {
+  fn local_access() -> ViewerAccess {
+    ViewerAccess::Local {
+      token: "test-token".into(),
+      hosted: HostedEndpoint {
         port: 1,
         token: "hosted-only".into(),
       },
-    )
+    }
   }
 
   #[tokio::test]
@@ -86,7 +82,8 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let service = ViewerService::native(directory.path().join("index.sqlite")).unwrap();
     let shutdown = CancellationToken::new();
-    let app = app(service.clone(), shutdown.clone());
+    let api = ViewerApi::new(service.clone(), broadcast::channel(8).0, shutdown.clone());
+    let app = api.router(local_access());
     let ask = |command: &str, auth: &str, origin: bool| {
       let mut request = Request::post(format!("/api/v1/{command}"))
         .header(header::CONTENT_TYPE, "application/json")
@@ -178,9 +175,8 @@ mod tests {
     );
     let info = ask("sdk_info", "Bearer test-token", false).await.unwrap();
     assert_eq!(info.status(), StatusCode::OK);
-    let body: crate::daemon::SdkInfo =
-      serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
+    let body: SdkInfo = serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body.protocol_version, SDK_PROTOCOL_VERSION);
     assert_eq!(
       ask("get_session_input_receipt", "Bearer test-token", false)
         .await
@@ -262,13 +258,11 @@ mod tests {
       app.clone().oneshot(unsupported_launch).await.unwrap().status(),
       StatusCode::BAD_REQUEST
     );
-    let hosted = crate::router(
-      service.clone(),
-      broadcast::channel(8).0,
-      Some("hosted-only".into()),
-      vec![],
-      shutdown.clone(),
-    );
+    let hosted = api.router(ViewerAccess::Hosted {
+      token: Some("hosted-only".into()),
+      origins: vec![],
+      instance_id: None,
+    });
     for command in [
       "set_opencode_runtime_extensions",
       "compare_opencode_runtime_extensions",
@@ -390,7 +384,7 @@ done
       .await
       .unwrap();
     let shutdown = CancellationToken::new();
-    let router = app(service.clone(), shutdown.clone());
+    let router = ViewerApi::new(service.clone(), broadcast::channel(8).0, shutdown.clone()).router(local_access());
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
       .await
       .unwrap();
