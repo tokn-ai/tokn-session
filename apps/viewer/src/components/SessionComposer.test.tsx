@@ -1,12 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getSessionInputStatus, submitSessionInput } from "../lib/tauri";
+import { getSessionInputStatus, prepareSessionInputReceipt, lookupSessionInputReceipt, submitSessionInput } from "../lib/tauri";
 import type { SessionInputStatus, SessionSummary, SubmitSessionInputResponse } from "../lib/types";
 import { SessionComposer } from "./SessionComposer";
 import { SessionInputWorkspace } from "../lib/sessionInputWorkspace";
 import type { SessionControlController } from "../lib/useSessionControl";
 
-vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), submitSessionInput: vi.fn() }));
+vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), prepareSessionInputReceipt: vi.fn(), lookupSessionInputReceipt: vi.fn(), submitSessionInput: vi.fn() }));
 
 const SESSION: SessionSummary = {
   session_key: "codex:root", session_id: "root", parent_session_id: null,
@@ -184,6 +184,8 @@ it("does not advertise a pending availability check while a failed connection bl
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(prepareSessionInputReceipt).mockImplementation(async ({ session_key, request_id }) => ({ session_key, request_id, fingerprint: Array(32).fill(5) }));
+  vi.mocked(lookupSessionInputReceipt).mockImplementation(async ({ request_id }) => ({ request_id, status: "unknown", message: "" }));
   vi.mocked(getSessionInputStatus).mockResolvedValue(AVAILABLE);
   vi.mocked(submitSessionInput).mockImplementation(async (request) => ({
     request_id: request.request_id, status: "accepted", message: "Message sent.",
@@ -219,6 +221,7 @@ describe("SessionComposer", () => {
     send();
     expect(screen.getByRole("button", { name: "Resuming ZCode…" })).toBeDisabled();
     expect(screen.getByText("Resuming ZCode and sending your message…")).toBeVisible();
+    await waitFor(() => expect(submitSessionInput).toHaveBeenCalledOnce());
     const request = vi.mocked(submitSessionInput).mock.calls[0][0];
     await act(async () => pending.resolve({ request_id: request.request_id, status: "accepted", message: "Message sent." }));
   });
@@ -235,9 +238,9 @@ describe("SessionComposer", () => {
     draft("Continue after restart\nKeep the context");
     const form = screen.getByRole("form");
     act(() => { fireEvent.submit(form); fireEvent.submit(form); });
-    expect(submitSessionInput).toHaveBeenCalledExactlyOnceWith({
+    await waitFor(() => expect(submitSessionInput).toHaveBeenCalledExactlyOnceWith({
       session_key: OWNED_PI.session_key, request_id: expect.any(String), text: "Continue after restart\nKeep the context",
-    });
+    }, expect.any(Function)));
     expect(screen.getByRole("button", { name: "Resuming Pi…" })).toBeDisabled();
     expect(screen.getByText("Resuming Pi and sending your message…")).toBeInTheDocument();
     expect(textbox()).toHaveValue("Continue after restart\nKeep the context");
@@ -269,7 +272,7 @@ describe("SessionComposer", () => {
     expect(textbox()).toBeEnabled();
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     expect(submitSessionInput).toHaveBeenCalledOnce();
-    expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check delivery" })).not.toBeInTheDocument();
   });
 
   it("gates a preserved draft when automatic resume loses its process lease", async () => {
@@ -297,11 +300,11 @@ describe("SessionComposer", () => {
     await ready();
     draft("Check before resending");
     send();
-    await screen.findByText("Delivery not confirmed. Check the conversation before sending again. Reason: Connection lost during resume");
+    await screen.findByText("Delivery not confirmed. Check delivery before sending again. Reason: Connection lost during resume");
     expect(textbox()).toHaveValue("Check before resending");
     expect(textbox()).toBeDisabled();
     expect(submitSessionInput).toHaveBeenCalledOnce();
-    expect(screen.getByRole("button", { name: "Edit message" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Check delivery" })).toBeEnabled();
   });
 
   it.each([
@@ -386,9 +389,9 @@ describe("SessionComposer", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     draft("  First line\n第二行  ");
     send();
-    expect(submitSessionInput).toHaveBeenCalledExactlyOnceWith({
+    await waitFor(() => expect(submitSessionInput).toHaveBeenCalledExactlyOnceWith({
       session_key: SESSION.session_key, request_id: expect.any(String), text: "  First line\n第二行  ",
-    });
+    }, expect.any(Function)));
     expect(textbox()).toHaveValue("  First line\n第二行  ");
     expect(textbox()).toBeDisabled();
     expect(screen.getByRole("button", { name: "Sending…" })).toBeDisabled();
@@ -421,7 +424,7 @@ describe("SessionComposer", () => {
     fireEvent.keyDown(textbox(), { key: "Enter", [modifier]: true, keyCode: 229 });
     expect(submitSessionInput).not.toHaveBeenCalled();
     await act(async () => fireEvent.keyDown(textbox(), { key: "Enter", [modifier]: true }));
-    expect(submitSessionInput).toHaveBeenCalledOnce();
+    await waitFor(() => expect(submitSessionInput).toHaveBeenCalledOnce());
   });
 
   it("prevents duplicate form submissions before rendering the sending state", async () => {
@@ -431,7 +434,8 @@ describe("SessionComposer", () => {
     draft("Only once");
     const form = screen.getByRole("form");
     act(() => { fireEvent.submit(form); fireEvent.submit(form); });
-    expect(submitSessionInput).toHaveBeenCalledOnce();
+    expect(prepareSessionInputReceipt).toHaveBeenCalledOnce();
+    await waitFor(() => expect(submitSessionInput).toHaveBeenCalledOnce());
   });
 
   it("retains session drafts and scopes a completed send to its original target", async () => {
@@ -460,7 +464,7 @@ describe("SessionComposer", () => {
     expect(screen.getByText("Message sent.")).toBeInTheDocument();
   });
 
-  it.each(["unknown", "pending", "network", "mismatched"])("locks an unconfirmed %s result until explicit editing, with no automatic retry", async (status) => {
+  it.each(["unknown", "pending", "network", "mismatched"])("checks an unconfirmed %s result and keeps the draft locked without replay", async (status) => {
     vi.mocked(submitSessionInput).mockImplementation(async (request) => {
       if (status === "network") throw new Error("Connection lost");
       return { request_id: status === "mismatched" ? "different-request" : request.request_id,
@@ -470,21 +474,91 @@ describe("SessionComposer", () => {
     await ready();
     draft("Possibly sent");
     send();
-    const notice = await screen.findByText(/^Delivery not confirmed\. Check the conversation before sending again\./);
+    const notice = await screen.findByText(/^Delivery not confirmed\. Check delivery before sending again\./);
     if (status === "network") expect(notice).toHaveTextContent("Reason: Connection lost");
     if (status === "mismatched") expect(notice).toHaveTextContent("Reason: The server response did not match this message.");
     expect(textbox()).toHaveValue("Possibly sent");
     expect(textbox()).toBeDisabled();
     fireEvent.submit(screen.getByRole("form"));
     expect(submitSessionInput).toHaveBeenCalledOnce();
-    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
-    expect(textbox()).toBeEnabled();
+    const [{ session_key, request_id }] = vi.mocked(submitSessionInput).mock.calls[0];
+    const check = await screen.findByRole("button", { name: "Check delivery" });
+    expect(lookupSessionInputReceipt).toHaveBeenCalledExactlyOnceWith({
+      session_key, request_id, fingerprint: Array(32).fill(5),
+    }, expect.any(Function));
+    await act(async () => fireEvent.click(check));
+    expect(lookupSessionInputReceipt).toHaveBeenCalledTimes(2);
+    expect(textbox()).toBeDisabled();
     expect(submitSessionInput).toHaveBeenCalledOnce();
-    draft("Revised message");
-    await act(async () => send());
-    const requests = vi.mocked(submitSessionInput).mock.calls;
-    expect(requests).toHaveLength(2);
-    expect(requests[1][0].request_id).not.toBe(requests[0][0].request_id);
+  });
+
+  it("clears the original draft when a lost response is recovered as accepted", async () => {
+    vi.mocked(submitSessionInput).mockRejectedValue(new Error("Connection lost"));
+    vi.mocked(lookupSessionInputReceipt).mockImplementation(async ({ request_id }) => ({
+      request_id, status: "accepted", message: "Message sent.",
+    }));
+    const onAccepted = vi.fn();
+    render(<SessionComposer session={SESSION} on_accepted={onAccepted} />);
+    await ready();
+    draft("Only once");
+    send();
+    expect(await screen.findByText("Message sent.")).toBeInTheDocument();
+    expect(textbox()).toHaveValue("");
+    expect(submitSessionInput).toHaveBeenCalledOnce();
+    expect(lookupSessionInputReceipt).toHaveBeenCalledOnce();
+    expect(onAccepted).toHaveBeenCalledExactlyOnceWith(SESSION.session_key);
+  });
+
+  it("keeps the draft editable if receipt preparation fails before sending", async () => {
+    vi.mocked(prepareSessionInputReceipt).mockRejectedValue(new Error("Daemon unavailable"));
+    render(<SessionComposer session={SESSION} />);
+    await ready();
+    draft("Safe draft");
+    send();
+    await screen.findByText(/Message was not sent\. Could not prepare delivery/);
+    expect(textbox()).toHaveValue("Safe draft");
+    expect(textbox()).toBeEnabled();
+    expect(submitSessionInput).not.toHaveBeenCalled();
+    expect(lookupSessionInputReceipt).not.toHaveBeenCalled();
+  });
+
+  it("explains that an older Viewer server needs updating without sending the draft", async () => {
+    vi.mocked(prepareSessionInputReceipt).mockRejectedValue(new Error("Unknown viewer command"));
+    render(<SessionComposer session={SESSION} />);
+    await ready();
+    draft("Preserve this message");
+    send();
+    await screen.findByText(/Update Tokn on the selected machine/);
+    expect(textbox()).toHaveValue("Preserve this message");
+    expect(textbox()).toBeEnabled();
+    expect(submitSessionInput).not.toHaveBeenCalled();
+  });
+
+  it("allows explicitly editing an unresolved draft and ignores its late receipt after dismissal", async () => {
+    const lookup = deferred<SubmitSessionInputResponse>();
+    vi.mocked(submitSessionInput).mockRejectedValueOnce(new Error("Connection lost"));
+    vi.mocked(lookupSessionInputReceipt).mockReturnValueOnce(lookup.promise);
+    render(<SessionComposer session={SESSION} />);
+    await ready();
+    draft("Possibly sent");
+    send();
+    const edit = await screen.findByRole("button", { name: "Edit draft" });
+    expect(textbox()).toBeDisabled();
+    fireEvent.click(edit);
+    expect(textbox()).toHaveValue("Possibly sent");
+    expect(textbox()).toBeEnabled();
+    expect(screen.getByText(/The previous message may still be delivered/)).toBeInTheDocument();
+    expect(submitSessionInput).toHaveBeenCalledOnce();
+
+    const first = vi.mocked(submitSessionInput).mock.calls[0][0];
+    draft("Explicitly revised message");
+    await act(async () => lookup.resolve({ request_id: first.request_id, status: "accepted", message: "" }));
+    expect(textbox()).toHaveValue("Explicitly revised message");
+    send();
+    await waitFor(() => expect(submitSessionInput).toHaveBeenCalledTimes(2));
+    const second = vi.mocked(submitSessionInput).mock.calls[1][0];
+    expect(second.text).toBe("Explicitly revised message");
+    expect(second.request_id).not.toBe(first.request_id);
   });
 
   it.each(["unknown", "pending"] as const)("preserves backend diagnostics for %s delivery", async (status) => {
@@ -495,7 +569,7 @@ describe("SessionComposer", () => {
     await ready();
     draft("Keep this draft");
     send();
-    await screen.findByText("Delivery not confirmed. Check the conversation before sending again. Reason: Codex did not acknowledge the message before the connection closed.");
+    await screen.findByText("Delivery not confirmed. Check delivery before sending again. Reason: Codex did not acknowledge the message before the connection closed.");
     expect(textbox()).toHaveValue("Keep this draft");
     expect(textbox()).toBeDisabled();
     expect(submitSessionInput).toHaveBeenCalledOnce();
@@ -507,7 +581,7 @@ describe("SessionComposer", () => {
     await ready();
     draft("Still possibly sent");
     send();
-    await screen.findByText("Delivery not confirmed. Check the conversation before sending again. Reason: Session input task failed: connection reset");
+    await screen.findByText("Delivery not confirmed. Check delivery before sending again. Reason: Session input task failed: connection reset");
     expect(textbox()).toBeDisabled();
     expect(submitSessionInput).toHaveBeenCalledOnce();
   });
@@ -522,7 +596,7 @@ describe("SessionComposer", () => {
     expect(textbox()).toHaveValue("Not submitted");
     expect(textbox()).toBeEnabled();
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check delivery" })).not.toBeInTheDocument();
     expect(submitSessionInput).not.toHaveBeenCalled();
   });
 
@@ -537,7 +611,7 @@ describe("SessionComposer", () => {
     await screen.findByText("Session is no longer open.");
     expect(textbox()).toHaveValue("Still a draft");
     expect(textbox()).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check delivery" })).not.toBeInTheDocument();
   });
 
   it("ignores an older availability response after returning to a session", async () => {
@@ -577,13 +651,16 @@ describe("SessionComposer", () => {
     expect(textbox()).toHaveValue("Continue this task");
     fireEvent.submit(screen.getByRole("form"));
     await act(async () => pending.reject(new Error("Connection lost")));
-    await screen.findByRole("button", { name: "Edit message" });
+    await screen.findByRole("button", { name: "Check delivery" });
     view.rerender(workspace(false));
     view.rerender(workspace(true));
     expect(textbox()).toBeDisabled();
     fireEvent.submit(screen.getByRole("form"));
     expect(submitSessionInput).toHaveBeenCalledOnce();
-    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    vi.mocked(lookupSessionInputReceipt).mockImplementation(async ({ request_id }) => ({
+      request_id, status: "not_sent", message: "",
+    }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check delivery" })));
     await ready();
     expect(textbox()).toHaveValue("Continue this task");
   });
@@ -615,6 +692,7 @@ describe("SessionComposer", () => {
     await ready();
     draft("Message");
     send();
+    await waitFor(() => expect(submitSessionInput).toHaveBeenCalledOnce());
     view.unmount();
     const request = vi.mocked(submitSessionInput).mock.calls[0][0];
     await act(async () => pending.resolve({ request_id: request.request_id, status: "accepted", message: "Message sent." }));
@@ -630,7 +708,7 @@ describe("SessionComposer", () => {
     await screen.findByText("Message sent. The conversation could not refresh.");
     expect(textbox()).toHaveValue("");
     expect(textbox()).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check delivery" })).not.toBeInTheDocument();
     expect(submitSessionInput).toHaveBeenCalledOnce();
   });
 });

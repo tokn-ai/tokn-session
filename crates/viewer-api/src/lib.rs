@@ -104,6 +104,7 @@ fn router_with_instance(
   };
   Router::new()
     .route("/api/v1/health", get(move || async move { Json(health) }))
+    .route("/api/v1/sdk_info", post(daemon::sdk_info))
     .route("/api/v1/events", get(general_events).post(scoped_events))
     .route(
       "/api/v1/shared",
@@ -231,6 +232,8 @@ async fn serve_command(
     "get_session_question_status" => call!(get_session_question_status),
     "submit_session_question_answers" => call!(submit_session_question_answers),
     "submit_session_input" => call!(submit_session_input),
+    "prepare_session_input_receipt" => call!(prepare_session_input_receipt),
+    "lookup_session_input_receipt" => call!(lookup_session_input_receipt),
     "upload_image_chunk" => {
       let request: tokn_viewer_core::images::UploadImageChunkRequest =
         serde_json::from_value(request).map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;

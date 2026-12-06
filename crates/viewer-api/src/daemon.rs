@@ -5,12 +5,18 @@ use axum::body::Body;
 use serde::{Serialize, de::DeserializeOwned};
 use tokn_viewer_core::{relay::RelaySettings, relay_settings};
 
-/// Version of the typed SDK contract served by the private listener.
-pub const SDK_PROTOCOL_VERSION: u32 = 35;
+/// Version of the SDK contract served by the private and hosted listeners.
+pub const SDK_PROTOCOL_VERSION: u32 = 36;
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 pub struct SdkInfo {
   pub protocol_version: u32,
+}
+
+pub(super) async fn sdk_info() -> Json<SdkInfo> {
+  Json(SdkInfo {
+    protocol_version: SDK_PROTOCOL_VERSION,
+  })
 }
 
 #[derive(Clone, serde::Deserialize, Serialize)]
@@ -36,14 +42,7 @@ pub fn router(
   };
   Router::new()
     .route("/api/v1/events", get(desktop_events))
-    .route(
-      "/api/v1/sdk_info",
-      post(|| async {
-        Json(SdkInfo {
-          protocol_version: SDK_PROTOCOL_VERSION,
-        })
-      }),
-    )
+    .route("/api/v1/sdk_info", post(sdk_info))
     .route("/api/v1/get_hosted_endpoint", post(move || async move { Json(hosted) }))
     .route(
       "/api/v1/stop_daemon",
@@ -182,8 +181,6 @@ pub(super) async fn local_command(state: &ApiState, command: &str, payload: &Val
     "attach_session" => encode(state.service.attach_session(request!("request")).await),
     "submit_bound_input" => call!(submit_bound_input),
     "begin_sdk_session_input" => call!(begin_sdk_session_input),
-    "get_session_input_receipt" => call!(get_session_input_receipt),
-    "lookup_session_input_receipt" => call!(lookup_session_input_receipt),
     "list_session_mcp_servers" => encode(state.service.list_session_mcp_servers(request!("request")).await),
     "get_codex_mcp_server_status" => encode(state.service.get_codex_mcp_server_status(request!("request")).await),
     "session_mcp_capabilities" => encode(state.service.session_mcp_capabilities(request!("request")).await),

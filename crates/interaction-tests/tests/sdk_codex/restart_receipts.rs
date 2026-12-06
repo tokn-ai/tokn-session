@@ -4,7 +4,10 @@ use super::{
 };
 use std::{env, fs, path::PathBuf};
 use tokn_interaction_tests::{ModelServer, ModelStep, TestResult};
-use tokn_session_sdk::{Client, InputDeliveryStatus, InputReceiptLookup, Message, Uuid, codex::CodexWebSearchPolicy};
+use tokn_session_sdk::{
+  Client, DaemonError, Error, HostedClient, InputDeliveryStatus, InputReceiptLookup, Message, Uuid,
+  codex::CodexWebSearchPolicy,
+};
 
 const DEFAULT_PROFILE: &str = "Offline Codex receipt fixture default";
 const PROFILE: &str = "Offline Codex receipt fixture selected profile";
@@ -75,6 +78,8 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   let native = snapshot.session_id.ok_or("Missing exact native Codex thread")?;
   let key = snapshot.session_key.ok_or("Missing exact SDK session key")?;
   let runtime = only_runtime(&client, &profile.profile_id, profiles.revision).await?;
+  let hosted = hosted_client().await?;
+  let hosted_session = hosted.session_by_key(&key);
 
   let request_id = Uuid::new_v4();
   let upload = session.image_upload(Uuid::new_v4()).await?;
@@ -82,14 +87,20 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   let message = session
     .attach_images(Message::new(request_id, ATTACHED_PROMPT), std::slice::from_ref(&image))
     .await?;
-  let lookup = session.prepare_input_receipt(&message).await?;
+  let lookup = hosted_session.prepare_input_receipt(&message).await?;
   let saved_lookup = serde_json::to_string(&lookup)?;
+  assert_eq!(
+    saved_lookup,
+    serde_json::to_string(&session.prepare_input_receipt(&message).await?)?,
+    "Both daemon listeners must prepare the same input identity"
+  );
   assert!(!saved_lookup.contains(ATTACHED_PROMPT));
   assert!(!saved_lookup.contains(image.image_id()));
   assert_eq!(
     session.lookup_input_receipt(&lookup).await?.status,
     InputDeliveryStatus::Unknown
   );
+  assert_eq!(model.requests().len(), 1, "Preparing a receipt sent model input");
   let accepted = session.send(&message).await?;
   assert_eq!(accepted.status, InputDeliveryStatus::Accepted, "{accepted:?}");
   model.wait_for_requests(2).await?;
@@ -102,7 +113,7 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   );
   wait_idle(&session).await?;
   assert_eq!(
-    session.lookup_input_receipt(&lookup).await?.status,
+    hosted_session.lookup_input_receipt(&lookup).await?.status,
     InputDeliveryStatus::Accepted
   );
   upload.release().await?;
@@ -113,11 +124,13 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   assert_eq!(updated.revision, profiles.revision + 1);
   client.shutdown().await?;
   assert!(Client::connect().await?.is_none());
-  drop((client, session, upload));
+  drop((client, session, upload, hosted_session, hosted));
 
   let client = Client::connect_or_start(&cli).await?;
+  let hosted = hosted_client().await?;
   assert_cold(&client, &model).await?;
   let by_key = client.session_by_key(key.clone());
+  let hosted_by_key = hosted.session_by_key(&key);
   let by_request = client
     .recover_session(&draft, Some(&key))
     .await?
@@ -125,14 +138,14 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   let restored: InputReceiptLookup = serde_json::from_str(&saved_lookup)?;
   assert_eq!(restored.request_id(), request_id);
   assert_eq!(restored.session_key(), key);
-  let key_status = by_key.lookup_input_receipt(&restored).await?.status;
-  let request_status = by_request.lookup_input_receipt(&restored).await?.status;
+  for session in [&by_key, &by_request, &hosted_by_key] {
+    assert_eq!(
+      session.lookup_input_receipt(&restored).await?.status,
+      InputDeliveryStatus::Accepted,
+      "The retained receipt must survive restart on both daemon listeners"
+    );
+  }
   assert_cold(&client, &model).await?;
-  assert_eq!(
-    (key_status, request_status),
-    (InputDeliveryStatus::Accepted, InputDeliveryStatus::Accepted),
-    "A serialized exact receipt should survive restarting the daemon through both SDK locators",
-  );
   assert_eq!(
     by_request.input_receipt(&message).await?.status,
     InputDeliveryStatus::Accepted
@@ -141,6 +154,10 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   // Neither the original staged image nor a replacement upload exists now.
   // A retry must return the stored outcome before it tries to resolve either.
   assert_eq!(by_key.send(&message).await?.status, InputDeliveryStatus::Accepted);
+  assert_eq!(
+    hosted_by_key.send(&message).await?.status,
+    InputDeliveryStatus::Accepted
+  );
   assert_eq!(
     by_request.begin_send(&message).await?.status,
     InputDeliveryStatus::Accepted
@@ -152,7 +169,7 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   for changed in [&changed_text, &changed_image] {
     let lookup = by_key.prepare_input_receipt(changed).await?;
     assert_eq!(
-      by_key.lookup_input_receipt(&lookup).await?.status,
+      hosted_by_key.lookup_input_receipt(&lookup).await?.status,
       InputDeliveryStatus::Unknown
     );
     let conflict = by_key.send(changed).await?;
@@ -169,7 +186,33 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   );
 
   let fresh = Message::new(Uuid::new_v4(), FRESH_PROMPT);
-  assert_eq!(by_key.send(&fresh).await?.status, InputDeliveryStatus::Accepted);
+  let fresh_lookup = by_key.prepare_input_receipt(&fresh).await?;
+  let connection = hosted_connection().await?;
+  let lost_reply = Client::connect_remote(move |command, payload| {
+    let connection = connection.clone();
+    async move {
+      let reply: serde_json::Value = connection.call_checked(command, payload).await?;
+      if command == "submit_session_input" && reply["status"] == "accepted" {
+        return Err(DaemonError::DeliveryUnknown(
+          "Fixture lost the admitted Send response".into(),
+        ));
+      }
+      Ok(reply)
+    }
+  })
+  .await?;
+  assert!(matches!(
+    lost_reply.session_by_key(&key).send(&fresh).await,
+    Err(Error::Daemon(DaemonError::DeliveryUnknown(_)))
+  ));
+  assert_eq!(
+    hosted_by_key.lookup_input_receipt(&fresh_lookup).await?.status,
+    InputDeliveryStatus::Accepted
+  );
+  assert_eq!(
+    by_key.lookup_input_receipt(&fresh_lookup).await?.status,
+    InputDeliveryStatus::Accepted
+  );
   assert!(
     model_tools(&model, 3, FRESH_PROMPT)
       .await?
@@ -187,6 +230,15 @@ async fn sdk_recovers_codex_followup_receipts_after_daemon_restart() -> TestResu
   assert_eq!(fs::read_to_string(config_path)?, config);
   assert_eq!(fs::read_to_string(notes)?, project_bytes);
   Ok(())
+}
+
+async fn hosted_client() -> TestResult<Client> {
+  Ok(Client::from_hosted(hosted_connection().await?).await?)
+}
+
+async fn hosted_connection() -> TestResult<HostedClient> {
+  let daemon = tokn_session_daemon::discover().await?.ok_or("Missing fixture daemon")?;
+  Ok(daemon.hosted_client().await?)
 }
 
 async fn assert_cold(client: &Client, model: &ModelServer) -> TestResult {

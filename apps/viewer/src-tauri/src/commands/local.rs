@@ -6,7 +6,8 @@ use tauri::{
   AppHandle, State,
   ipc::{InvokeBody, Request},
 };
-use tokn_viewer_core::workspace::SessionCreationError;
+use tokn_session_sdk::{InputReceipt, InputReceiptLookup, Message, Uuid};
+use tokn_viewer_core::{model::SubmitSessionInputRequest, workspace::SessionCreationError};
 
 #[tauri::command]
 pub async fn initialize_local_viewer(app: AppHandle, state: State<'_, LocalViewer>) -> Result<(), String> {
@@ -57,7 +58,6 @@ daemon_commands!(
   get_machine_settings,
   get_tool_inventory,
   get_session_input_status,
-  submit_session_input,
   get_session_question_status,
   submit_session_question_answers,
   list_session_interactions,
@@ -87,6 +87,68 @@ daemon_commands!(
   close_rpc_runtime,
   restart_rpc_session_worker,
 );
+
+fn session_message(request: SubmitSessionInputRequest) -> Result<(String, Message), String> {
+  let request_id = Uuid::parse_str(&request.request_id).map_err(|_| "Invalid session input request ID")?;
+  Ok((
+    request.session_key,
+    Message {
+      request_id,
+      text: request.text,
+      delivery: request.delivery,
+      image_ids: request.image_ids,
+      model_selection: request.model_selection,
+      hidden_tools: request.hidden_tools,
+    },
+  ))
+}
+
+#[tauri::command]
+pub async fn prepare_session_input_receipt(
+  app: AppHandle,
+  state: State<'_, LocalViewer>,
+  request: SubmitSessionInputRequest,
+) -> Result<InputReceiptLookup, String> {
+  let (session_key, message) = session_message(request)?;
+  state
+    .session_client(&app)
+    .await?
+    .session_by_key(session_key)
+    .prepare_input_receipt(&message)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn submit_session_input(
+  app: AppHandle,
+  state: State<'_, LocalViewer>,
+  request: SubmitSessionInputRequest,
+) -> Result<InputReceipt, String> {
+  let (session_key, message) = session_message(request)?;
+  state
+    .session_client(&app)
+    .await?
+    .session_by_key(session_key)
+    .send(&message)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn lookup_session_input_receipt(
+  app: AppHandle,
+  state: State<'_, LocalViewer>,
+  request: InputReceiptLookup,
+) -> Result<InputReceipt, String> {
+  state
+    .session_client(&app)
+    .await?
+    .session_by_key(request.session_key())
+    .lookup_input_receipt(&request)
+    .await
+    .map_err(|error| error.to_string())
+}
 
 #[tauri::command]
 pub async fn create_project_session(

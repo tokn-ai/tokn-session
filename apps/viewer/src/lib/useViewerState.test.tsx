@@ -74,6 +74,9 @@ vi.mock("./tauri", () => ({
   getSessionInputStatus: vi.fn(),
   getSessionControl: vi.fn(async ({ session_key }: { session_key: string }) => ({ session_key, provider: "codex", transport: "rpc",
     can_select: true, can_cancel: true, available: true, message: "", runtime_id: "runtime", instance_id: "instance" })),
+  prepareSessionInputReceipt: vi.fn(async ({ session_key, request_id }: { session_key: string; request_id: string }) => ({
+    session_key, request_id, fingerprint: Array(32).fill(0),
+  })),
   submitSessionInput: vi.fn(),
   listSessionChildren: vi.fn(() => new Promise(() => undefined)),
   listSessions: vi.fn(() => new Promise(() => undefined)),

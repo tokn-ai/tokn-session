@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SessionComposer } from "./SessionComposer";
 import { SessionInputWorkspace } from "../lib/sessionInputWorkspace";
 import { useSessionModel } from "../lib/useSessionModel";
-import { getSessionInputStatus, getSessionModelStatus, listSessionModels, submitSessionInput, uploadImageChunk, releaseImageUpload } from "../lib/tauri";
+import { getSessionInputStatus, prepareSessionInputReceipt, lookupSessionInputReceipt, getSessionModelStatus, listSessionModels, submitSessionInput, uploadImageChunk, releaseImageUpload } from "../lib/tauri";
 import { DEFAULT_IMAGE_LIMITS } from "../lib/imageDrafts";
 import type { SessionSummary, SubmitSessionInputResponse, SessionModelStatus } from "../lib/types";
 import type { SessionControlController } from "../lib/useSessionControl";
@@ -11,7 +11,7 @@ import type { SessionControlController } from "../lib/useSessionControl";
 const transport = vi.hoisted(() => ({ scope: "local", invoke: vi.fn() }));
 vi.mock("../lib/transport", () => ({ invoke: vi.fn(), listen: vi.fn(), viewerStorageScope: () => transport.scope,
   captureTransport: () => ({ invoke: transport.invoke, listen: async () => () => {}, on_close: () => () => {}, release: vi.fn() }) }));
-vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), getSessionModelStatus: vi.fn(), listSessionModels: vi.fn(),
+vi.mock("../lib/tauri", () => ({ getSessionInputStatus: vi.fn(), prepareSessionInputReceipt: vi.fn(), lookupSessionInputReceipt: vi.fn(), getSessionModelStatus: vi.fn(), listSessionModels: vi.fn(),
   submitSessionInput: vi.fn(), uploadImageChunk: vi.fn(), releaseImageUpload: vi.fn() }));
 const session = { session_key: "pi:one", provider: "pi" } as SessionSummary;
 const first = { model_provider: "anthropic", model_id: "first", display_name: "First model" };
@@ -35,6 +35,8 @@ beforeEach(() => {
     runtime_generation: "runtime", reason: null, updates_pi_default: true, supports_model_input: true };
   vi.mocked(getSessionModelStatus).mockImplementation(async () => actual);
   vi.mocked(listSessionModels).mockImplementation(async () => ({ status: actual, models: [first, second].map((model) => ({ model, supports_images: model === second })) }));
+  vi.mocked(prepareSessionInputReceipt).mockImplementation(async ({ session_key, request_id }) => ({ session_key, request_id, fingerprint: Array(32).fill(5) }));
+  vi.mocked(lookupSessionInputReceipt).mockImplementation(async ({ request_id }) => ({ request_id, status: "unknown", message: "" }));
   vi.mocked(getSessionInputStatus).mockImplementation(async () => ({ available: true, max_length: 1000, message: "",
     images_available: actual.state.model?.model_id === "second", images_stageable: true, ...DEFAULT_IMAGE_LIMITS }));
   vi.mocked(submitSessionInput).mockImplementation(async (request) => {

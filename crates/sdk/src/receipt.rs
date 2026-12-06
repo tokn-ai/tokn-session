@@ -52,13 +52,44 @@ impl Session {
   /// Prepare a receipt lookup for this exact message before sending it. Call
   /// this again if the text, model, delivery, hidden tools, or attachments change.
   pub async fn prepare_input_receipt(&self, message: &Message) -> Result<InputReceiptLookup, Error> {
-    InputReceiptLookup::prepare(self.session_key().await?, message)
+    let session_key = self.session_key().await?;
+    let lookup: InputReceiptLookup = self
+      .client
+      .request(
+        "prepare_session_input_receipt",
+        message.wire_request(session_key.clone()),
+      )
+      .await?;
+    if lookup.session_key != session_key || lookup.request_id != message.request_id {
+      return Err(Error::InvalidResponse(
+        "The Viewer API prepared a receipt for different input.".into(),
+      ));
+    }
+    Ok(lookup)
+  }
+
+  /// Inspect the receipt for this exact message without submitting anything.
+  /// An unknown receipt indicates the daemon cannot settle its delivery.
+  pub async fn input_receipt(&self, message: &Message) -> Result<InputReceipt, Error> {
+    let session_key = self.published_session_key().await?;
+    let lookup = InputReceiptLookup::prepare(session_key.clone(), message)?;
+    self.lookup_prepared_receipt(&session_key, &lookup).await
   }
 
   /// Read the receipt without providing the original message or resending it.
   /// Missing or conflicting receipt evidence is returned as an unknown status.
   pub async fn lookup_input_receipt(&self, lookup: &InputReceiptLookup) -> Result<InputReceipt, Error> {
-    let request = lookup.request_for(&self.published_session_key().await?)?;
+    self
+      .lookup_prepared_receipt(&self.published_session_key().await?, lookup)
+      .await
+  }
+
+  async fn lookup_prepared_receipt(
+    &self,
+    session_key: &str,
+    lookup: &InputReceiptLookup,
+  ) -> Result<InputReceipt, Error> {
+    let request = lookup.request_for(session_key)?;
     let receipt = self.client.request("lookup_session_input_receipt", request).await?;
     checked_input(lookup.request_id, receipt)
   }

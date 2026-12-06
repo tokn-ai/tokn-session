@@ -65,6 +65,11 @@ impl HostedClient {
     self.0.port
   }
 
+  /// Send one typed Viewer API command using the hosted credential.
+  pub async fn call_checked<T: DeserializeOwned>(&self, command: &str, payload: Value) -> Result<T, DaemonError> {
+    self.0.call_checked(command, payload).await
+  }
+
   pub async fn request(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Response, String> {
     if !path.starts_with("/api/v1/") || !matches!(method, Method::GET | Method::POST) {
       return Err("Invalid hosted Viewer API route".into());

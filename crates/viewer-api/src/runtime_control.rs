@@ -125,7 +125,7 @@ mod tests {
       "set_grok_project_subagent_configuration",
       "compare_grok_project_subagent_configuration",
       "begin_sdk_session_input",
-      "get_session_input_receipt",
+      "prepare_session_input_receipt",
       "lookup_session_input_receipt",
       "get_prepared_session_receipt",
       "get_prepared_session_with_extensions_receipt",
@@ -181,7 +181,16 @@ mod tests {
     let body: crate::daemon::SdkInfo =
       serde_json::from_slice(&info.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body.protocol_version, crate::daemon::SDK_PROTOCOL_VERSION);
+    assert_eq!(
+      ask("get_session_input_receipt", "Bearer test-token", false)
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::NOT_FOUND
+    );
     for command in [
+      "prepare_session_input_receipt",
+      "lookup_session_input_receipt",
       "list_sdk_session_interactions",
       "respond_sdk_session_interaction",
       "get_sdk_session_interaction_receipt",
@@ -261,7 +270,6 @@ mod tests {
       shutdown.clone(),
     );
     for command in [
-      "sdk_info",
       "set_opencode_runtime_extensions",
       "compare_opencode_runtime_extensions",
       "list_opencode_runtime_mcp_servers",
@@ -279,7 +287,6 @@ mod tests {
       "compare_grok_project_subagent_configuration",
       "begin_sdk_session_input",
       "get_session_input_receipt",
-      "lookup_session_input_receipt",
       "get_prepared_session_receipt",
       "get_prepared_session_with_extensions_receipt",
       "get_managed_session_receipt",

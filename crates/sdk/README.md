@@ -1,16 +1,25 @@
 # Tokn Session SDK
 
-Use `tokn-session-sdk` for daemon lifecycle, session discovery and history,
-managed sessions, native input, and interactions.
+Use `tokn-session-sdk` for the Tokn Viewer API. It covers daemon lifecycle,
+session discovery and history, managed sessions, native input, and interactions.
 
-The SDK and the installed `tokn-session` executable must support the same SDK
-protocol. Call `Client::connect()` to discover a daemon without starting it.
+The SDK and host must support the same Viewer API protocol. Call
+`Client::connect()` to discover a local daemon without starting it.
 Call `Client::connect_or_start()` with a CLI executable or a name on the local
 PATH for cold startup. If another daemon is already running, the SDK connects
 to it only after checking its protocol version. Dropping a client leaves the
 daemon and its managed runtimes alive. An explicit `client.shutdown()` stops
 that daemon instance and its owned runtimes. It waits for that instance's
 registration to retire before returning.
+
+To use an existing authenticated connection to a remote Viewer, call
+`Client::connect_remote` with its command sender. Keep that sender bound to
+one host. The SDK uses it to verify the protocol before sending session
+requests. `Client::from_hosted` accepts a hosted Viewer credential from
+`DaemonClient::hosted_client`. Send and input receipt operations use the
+same commands on both connections. The host applies its Viewer permissions
+to remote requests. Local shutdown and the local event stream use a native
+connection.
 
 Use `runtime_profiles` to read the configuration revision and
 `save_runtime_profile` to record a managed executable or an attached endpoint.
@@ -121,8 +130,10 @@ fingerprint identifies the exact input, including attachment order, model
 intent, and delivery mode. A known or guessed message can be checked against
 the fingerprint, so the handle still needs private storage.
 
-The daemon saves a private reservation before sending a follow-up. A new
-daemon can recover the admission status from the same journal. It returns a
+The regular Viewer uses the same operations for Send and for checking delivery
+after an interrupted request. The daemon saves a private reservation before
+sending a follow-up and can recover admission status from the same journal
+after restart. It returns a
 retained result for an exact retry and rejects reuse of the UUID with altered
 input or a different session. An interruption before admission was confirmed
 leaves the exact request protected from replay, with status `Unknown`.

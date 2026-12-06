@@ -77,6 +77,8 @@ async fn input_routes_require_authentication_before_parsing_or_target_validation
   for command in [
     "get_session_input_status",
     "submit_session_input",
+    "prepare_session_input_receipt",
+    "lookup_session_input_receipt",
     "get_session_control",
     "list_session_interactions",
     "respond_session_interaction",
@@ -122,6 +124,8 @@ async fn input_routes_reject_malformed_request_envelopes() {
   for command in [
     "get_session_input_status",
     "submit_session_input",
+    "prepare_session_input_receipt",
+    "lookup_session_input_receipt",
     "get_session_control",
     "set_session_control",
     "cancel_session_turn",
@@ -144,6 +148,40 @@ async fn input_routes_reject_malformed_request_envelopes() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"].is_string());
   }
+}
+
+#[tokio::test]
+async fn hosted_sdk_negotiation_and_receipt_routes_use_the_host_token() {
+  let fixture = Fixture::new();
+  let response = fixture.post("sdk_info", None, "{}".into()).await;
+  assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+  let (status, info) = fixture.authorized("sdk_info", json!({})).await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(
+    info,
+    json!({"protocol_version": tokn_viewer_api::daemon::SDK_PROTOCOL_VERSION})
+  );
+
+  let path = fixture.directory.path().join("private-session.jsonl");
+  let key = session_key("codex", &path);
+  let (status, prepared) = fixture
+    .authorized("prepare_session_input_receipt", submission(&key, "private draft"))
+    .await;
+  assert_eq!(status, StatusCode::BAD_REQUEST);
+  assert!(!prepared.to_string().contains("private-session"));
+  assert!(!prepared.to_string().contains("private draft"));
+  let fingerprint = [0_u8; 32];
+  let (status, received) = fixture
+    .authorized(
+      "lookup_session_input_receipt",
+      json!({"request":{
+        "session_key":key, "request_id":REQUEST_ID, "fingerprint":fingerprint
+      }}),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(received["request_id"], REQUEST_ID);
+  assert_eq!(received["status"], "unknown");
 }
 
 #[tokio::test]

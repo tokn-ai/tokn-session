@@ -2,13 +2,15 @@
 use serde_json::json;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 use tokn_session_daemon::{DaemonClient, DaemonEvents};
+use tokn_session_sdk::Client;
 
 #[derive(Default)]
 pub struct LocalViewer {
   connection: OnceCell<Connection>,
+  session_client: Mutex<Option<(DaemonClient, Client)>>,
   closed: CancellationToken,
 }
 
@@ -42,6 +44,21 @@ impl LocalViewer {
       _ = self.closed.cancelled() => Err("Local Viewer is closing".into()),
       result = self.connect(app) => result,
     }
+  }
+
+  /// Use the same daemon as the Viewer's event subscription, and check the
+  /// SDK contract once for each instance.
+  pub async fn session_client(&self, app: &AppHandle) -> Result<Client, String> {
+    let mut cached = self.session_client.lock().await;
+    let daemon = self.service(app).await?;
+    if let Some((_, client)) = cached.as_ref().filter(|(previous, _)| previous.same_instance(&daemon)) {
+      return Ok(client.clone());
+    }
+    let client = Client::from_daemon(daemon.clone())
+      .await
+      .map_err(|error| error.to_string())?;
+    *cached = Some((daemon, client.clone()));
+    Ok(client)
   }
 
   async fn connect(&self, app: &AppHandle) -> Result<DaemonClient, String> {

@@ -1,7 +1,7 @@
 use super::*;
 use std::{
   fs,
-  os::unix::fs::{DirBuilderExt, PermissionsExt},
+  os::unix::fs::{DirBuilderExt, symlink},
 };
 
 const SESSION_ID: &str = "sess_fixture";
@@ -16,9 +16,13 @@ impl Fixture {
   }
 
   async fn adapter(&self, version: &str, scenario: &str) -> ZCodeAdapter {
-    let executable = self.0.join("zcode");
+    // Exercise the supported Node bundle launch shape with a stable shell
+    // executable. The new script is read as data, even during concurrent forks.
+    let executable = self.0.join("node");
+    symlink("/bin/sh", &executable).unwrap();
+    let bundle = "zcode.cjs";
     let history_path = self.0.join("history.sqlite");
-    fs::write(&executable, r#"#!/bin/sh
+    fs::write(self.0.join(bundle), r#"
       if [ "$1" = --version ]; then
         printf '%s\n' "$FIXTURE_VERSION"
         exit 0
@@ -166,11 +170,10 @@ impl Fixture {
         esac
       done
     "#).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    ZCodeAdapter::launch(LaunchOptions {
+    let adapter = ZCodeAdapter::launch(LaunchOptions {
       runtime_id: "fixture".into(),
       executable,
-      arguments: Vec::new(),
+      arguments: vec![bundle.into()],
       directory: self.0.clone(),
       environment: BTreeMap::from([
         ("FIXTURE_VERSION".into(), version.into()),
@@ -184,7 +187,18 @@ impl Fixture {
       history_path,
     })
     .await
-    .unwrap()
+    .unwrap_or_else(|error| panic!("could not launch ZCode fixture {version} ({scenario}): {error:?}"));
+    let expected = if version == tokn_zcode_protocol::rpc::TESTED_TOOL_VISIBILITY_VERSION {
+      Verification::Verified
+    } else {
+      Verification::Incompatible
+    };
+    assert_eq!(
+      adapter.inner.cli_018.get(),
+      Some(&expected),
+      "unexpected CLI verification for ZCode fixture {version} ({scenario})"
+    );
+    adapter
   }
 
   fn frames(&self) -> Vec<Value> {
