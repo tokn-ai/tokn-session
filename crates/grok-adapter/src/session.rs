@@ -373,6 +373,17 @@ impl Inner {
       Err(error) => Err(error.clone()),
     };
     prompt.admit(admission);
+    // The exact terminal reply settles the active prompt even when Grok
+    // omits the empty queue snapshot after cancellation.
+    let settled_running = result.is_ok()
+      && !removed
+      && session.queue.as_mut().is_some_and(|queue| {
+        if queue.running.as_deref() != Some(token) {
+          return false;
+        }
+        queue.running = None;
+        true
+      });
     // A late terminal for A must not mark a newer B idle. Retain Running
     // through an empty handoff snapshot while a local prompt awaits delivery
     // or completion.
@@ -396,7 +407,7 @@ impl Inner {
         Err(_) => ExecutionState::Unknown,
       };
     } else {
-      session.project_queue_status(session.state.status == ExecutionState::Stopping);
+      session.project_queue_status(session.state.status == ExecutionState::Stopping && !settled_running);
     }
     drop(sessions);
     self.retire_permissions(id, token, None);

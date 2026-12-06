@@ -422,6 +422,29 @@ async fn foreign_queue_event_and_removed_terminal_do_not_confirm_admission() {
   assert!(active.await.unwrap().is_ok());
 }
 
+#[tokio::test]
+async fn queue_stop_settles_on_the_exact_terminal_reply_without_a_clear_snapshot() {
+  let (adapter, _directory) = launch("queue-stop-without-snapshot").await;
+  let mut events = adapter.subscribe();
+  let target = adapter.create_session(None).await.unwrap().target;
+  let sender = adapter.clone();
+  let input = message(&target, DeliveryMode::Prompt);
+  let token = input.request_id.clone();
+  let active = tokio::spawn(async move { sender.execute(input).await });
+  event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::InteractionRequested(_))
+  })
+  .await;
+  adapter.execute(request(&target, Command::CancelTurn)).await.unwrap();
+  assert!(active.await.unwrap().is_ok());
+  event(&mut events, |kind| {
+    matches!(kind, RuntimeEventKind::Native(value) if value["prompt_id"] == token && value["stop_reason"] == "cancelled")
+  })
+  .await;
+  idle(&mut events).await;
+  adapter.close().await.unwrap();
+}
+
 fn mcp_server() -> McpServer {
   McpServer {
     name: "docs".into(),

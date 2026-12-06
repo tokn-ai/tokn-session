@@ -54,7 +54,8 @@ fn prompt_terminal((rpc, prompt): &(String, String), stop: &str, removed: bool) 
   ));
 }
 
-fn queue_peer(observe_admission: bool) {
+fn queue_peer(scenario: &str) {
+  let observe_admission = scenario == "queue";
   let mut prompts: Vec<(String, String)> = Vec::new();
   let mut stopped = false;
   for line in io::stdin().lock().lines() {
@@ -114,7 +115,7 @@ fn queue_peer(observe_admission: bool) {
           queue_snapshot("fixture-session", Some(second), &[&prompts[2].1]);
           prompt_update(second, r#"{"sessionUpdate":"tool_call","toolCallId":"fixture-tool","status":"pending"}"#);
           permission(81);
-        } else {
+        } else if scenario == "queue-no-admission" {
           queue_snapshot("fixture-session", None, &[]);
         }
         prompt_terminal(&prompts[0], "cancelled", false);
@@ -223,8 +224,8 @@ fn main() {
   if scenario.starts_with("questions-") {
     return questions::run(&scenario);
   }
-  if matches!(scenario.as_str(), "queue" | "queue-no-admission") {
-    return queue_peer(scenario == "queue");
+  if matches!(scenario.as_str(), "queue" | "queue-no-admission" | "queue-stop-without-snapshot") {
+    return queue_peer(&scenario);
   }
   if scenario.starts_with("plugins") {
     return plugin_peer(&scenario);
