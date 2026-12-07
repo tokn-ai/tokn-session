@@ -8,34 +8,6 @@ const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 const MAX_PENDING_ARGUMENT_BYTES: usize = 512 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024;
 
-/// Codex can echo the logical plain path when reading its compressed sibling.
-/// Compare canonical location plus logical filename, including when only the
-/// sibling currently exists on disk.
-pub(super) fn logical_rollout_path(path: &Path) -> Option<PathBuf> {
-  if !path.is_absolute() || path.to_str().is_none() || normalize_rollout_path(path).is_none() {
-    return None;
-  }
-  let resolved = match path.canonicalize() {
-    Ok(path) => path,
-    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-      path.parent()?.canonicalize().ok()?.join(path.file_name()?)
-    }
-    Err(_) => return None,
-  };
-  normalize_rollout_path(&resolved)
-}
-
-fn normalize_rollout_path(path: &Path) -> Option<PathBuf> {
-  match path.extension()?.to_str()? {
-    "jsonl" => Some(path.to_owned()),
-    "zst" => {
-      let plain = path.with_extension("");
-      (plain.extension()?.to_str()? == "jsonl").then_some(plain)
-    }
-    _ => None,
-  }
-}
-
 type CallKey = (String, String); // native thread ID and native call ID
 type Digest32 = [u8; 32];
 

@@ -1,10 +1,12 @@
 //! Codex app-server interaction through its public bidirectional RPC boundary.
 mod child_interactions;
 mod dynamic_tools;
+mod external_queue;
 mod framing;
 mod human;
 mod mapping;
 mod mcp;
+mod rollout_path;
 mod roster;
 mod state;
 mod subagents;
@@ -178,6 +180,7 @@ enum ControlScope {
 pub enum ThreadResumeFailure {
   Archived,
   RolloutNotFound,
+  ActiveWriter,
   Other,
 }
 
@@ -192,6 +195,8 @@ pub fn classify_thread_resume_failure(session_id: &str, error: &InteractionError
   };
   if native == format!("no rollout found for thread id {session_id}") {
     ThreadResumeFailure::RolloutNotFound
+  } else if native == format!("thread {session_id} already has an active writer") {
+    ThreadResumeFailure::ActiveWriter
   } else if native
     == format!("session {session_id} is archived. Run `codex unarchive {session_id}` to unarchive it first.")
   {
@@ -689,7 +694,7 @@ impl CodexAdapter {
       Some(
         managed
           .dynamic_tools_history
-          .and_then(dynamic_tools::logical_rollout_path)
+          .and_then(rollout_path::logical_rollout_path)
           .ok_or_else(|| {
             NotActivated(InteractionError::invalid(
               "Managed Codex dynamic tools require an exact verified rollout source",
@@ -779,7 +784,7 @@ impl CodexAdapter {
     if dynamic_history.is_some_and(|expected| {
       result["thread"]["path"]
         .as_str()
-        .and_then(|path| dynamic_tools::logical_rollout_path(Path::new(path)))
+        .and_then(|path| rollout_path::logical_rollout_path(Path::new(path)))
         != Some(expected)
     }) {
       return Err(Native(InteractionError::uncertain(

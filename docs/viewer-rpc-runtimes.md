@@ -211,6 +211,11 @@ parent. OpenCode V1 history cannot bind to a V2 runtime.
 
 First Send can start/connect the selected runtime and resume/bind an existing
 session. Codex defaults to RPC; Desktop control must be explicitly selected.
+If a locally managed Codex app-server confirms another writer owns the exact
+thread, a plain-text Send can use Codex's native queue. The app-server verifies
+the same history before enqueuing, and the writer sharing that Codex queue can
+pick up the message when ready. It uses the writer's thread settings. Viewer
+reports queue admission and retains an uncertain reply for receipt lookup.
 Bound metadata and live callback answers use the common service. Runtime
 failures do not automatically select another transport or replay a prompt.
 Opening historical work remains view-only. Local desktop projects can create

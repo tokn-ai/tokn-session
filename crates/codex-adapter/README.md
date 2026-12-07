@@ -61,6 +61,12 @@ Supported commands:
   response API. Unknown command approval kinds reject. Unknown server requests
   receive a method-not-supported RPC error.
 
+Hosts can use `queue_external_writer` after an exact native writer-conflict
+rejection. It verifies the current rollout over a metadata read and sends one
+text-only `thread/queue/add` on that connection. A matching receipt confirms
+queue admission. The host provides request deduplication and retains uncertain
+receipts for reconciliation.
+
 Hosts with a trusted human presentation channel can explicitly use
 `CodexAdapter::spawn_with_human_command_reviewer`. The callback receives exact native command, cwd,
 reason, environment, additional permissions and original thread/turn/item/approval

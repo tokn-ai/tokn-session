@@ -451,6 +451,11 @@ The local SDK session observer subscribes before a caller reads its baseline.
 It reports stale state during disconnects, retains the pinned native key, and
 asks the caller to reread through the newly verified daemon connection after
 reconnect. It never starts a daemon or restores a runtime.
+If locally managed Codex refuses to resume the exact thread because an
+existing writer owns it, plain-text Send can enqueue through the selected
+server's verified native history. The writer sharing the Codex queue
+consumes the message using its live thread settings. The daemon records queue
+admission and keeps uncertain replies fenced against replay.
 When OpenCode refuses initial tool denials or ZCode cannot verify its initial
 session configuration before native creation, the daemon releases the lease
 acquired by that attempt. Earlier owners and requests with an uncertain

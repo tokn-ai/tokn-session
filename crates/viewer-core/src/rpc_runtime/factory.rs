@@ -140,6 +140,18 @@ impl RuntimeHandle for InstalledHandle {
     self.handle.bind_history(key, id)
   }
 
+  fn queue_after_writer_conflict<'a>(
+    &'a self,
+    key: &'a str,
+    native_id: &'a str,
+    request_id: &'a str,
+    text: &'a str,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    self
+      .handle
+      .queue_after_writer_conflict(key, native_id, request_id, text)
+  }
+
   fn create_native<'a>(
     &'a self,
     request: &'a core_runtime::CreateNativeSessionRequest,
@@ -185,6 +197,9 @@ fn codex_resume_error(id: &str, error: &InteractionError) -> HistoryActivationEr
   match classify_thread_resume_failure(id, error) {
     ThreadResumeFailure::Archived => HistoryActivationError::NotActivated(CODEX_ARCHIVED.into()),
     ThreadResumeFailure::RolloutNotFound => HistoryActivationError::NotActivated(CODEX_ROLLOUT_NOT_FOUND.into()),
+    ThreadResumeFailure::ActiveWriter => HistoryActivationError::ExternalWriter(
+      "This thread already has an active Codex writer. Send plain text to queue it for that writer.".into(),
+    ),
     ThreadResumeFailure::Other => {
       let message = match error.kind {
         ErrorKind::Unavailable => {
@@ -785,6 +800,54 @@ pub(super) fn redact_error(_error: &str, profile: &RpcResolvedProfile) -> String
 }
 
 impl core_runtime::RuntimeHandle for Handle {
+  fn queue_after_writer_conflict<'a>(
+    &'a self,
+    key: &'a str,
+    native_id: &'a str,
+    request_id: &'a str,
+    text: &'a str,
+  ) -> AdapterFuture<'a, Result<(), InteractionError>> {
+    Box::pin(async move {
+      let Self::Codex {
+        adapter,
+        thread_settings,
+        app_tools,
+      } = self
+      else {
+        return Err(InteractionError::unsupported(
+          "This runtime cannot queue for the existing writer",
+        ));
+      };
+      let authorization = read_codex_app_tools(app_tools.as_ref(), native_id)
+        .await
+        .map_err(|error| InteractionError::unavailable(error.into_message()))?;
+      if authorization.is_some()
+        || adapter.has_managed_subagents()
+        || !thread_settings.web_search_policy.is_inherited()
+        || !thread_settings.view_image_policy.is_inherited()
+        || !thread_settings.mcp_servers.is_empty()
+      {
+        return Err(InteractionError::unsupported(
+          "The existing Codex writer cannot use this Tokn runtime's thread settings",
+        ));
+      }
+      let (history, _) = verified_codex_history(key, native_id, false)
+        .await
+        .map_err(InteractionError::unavailable)?;
+      adapter
+        .queue_external_writer(
+          native_id,
+          &history,
+          request_id,
+          &MessageInput {
+            text: text.into(),
+            ..Default::default()
+          },
+        )
+        .await
+    })
+  }
+
   fn adapter(&self) -> Arc<dyn InteractionAdapter> {
     Handle::adapter(self)
   }
