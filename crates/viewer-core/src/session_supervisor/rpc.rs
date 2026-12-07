@@ -3,7 +3,7 @@ use crate::models::{ListSessionModelsResponse, ModelInputMode, SessionModelState
 use crate::rpc_runtime::RpcSessionBinding;
 use tokn_interaction_core::{
   Command, ErrorKind, ImageInput, InputDisposition, InteractionError, MessageInput, ModelIdentity, Operation,
-  PendingInteraction, Reply,
+  PendingInteraction, Reply, runtime::SessionInputActivation,
 };
 
 impl SessionSupervisor {
@@ -117,10 +117,37 @@ impl SessionSupervisor {
       } else {
         None
       };
-      self
-        .ensure_rpc_binding(target, &request.request_id)
-        .await
-        .map_err(|error| DeliveryError::not_sent(error.message))?
+      if provider == Provider::Codex
+        && self.runtimes.binding(&target.session_key).is_none()
+        && images.is_empty()
+        && request.model_selection.is_none()
+        && request.hidden_tools.is_empty()
+      {
+        let (plan, descriptor) = self.resolve_session_resume(target).await.map_err(delivery_error)?;
+        match self
+          .runtimes
+          .activate_for_input(
+            &request.request_id,
+            &target.session_key,
+            plan,
+            descriptor,
+            request.text.clone(),
+          )
+          .await
+          .map_err(delivery_error)?
+        {
+          SessionInputActivation::Bound(binding) => binding.into(),
+          SessionInputActivation::Queued(receipt) => {
+            receipt.map_err(delivery_error)?;
+            return Ok(Admission::Queued);
+          }
+        }
+      } else {
+        self
+          .ensure_rpc_binding(target, &request.request_id)
+          .await
+          .map_err(|error| DeliveryError::not_sent(error.message))?
+      }
     };
     if !request.hidden_tools.is_empty() && !binding.capabilities.per_input_tool_visibility {
       return Err(DeliveryError::not_sent(input::UNVERIFIED_TOOL_VISIBILITY));

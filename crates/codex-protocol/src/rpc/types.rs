@@ -9,6 +9,7 @@ pub const MODEL_LIST: &str = "model/list";
 pub const THREAD_START: &str = "thread/start";
 pub const THREAD_RESUME: &str = "thread/resume";
 pub const THREAD_READ: &str = "thread/read";
+pub const THREAD_QUEUE_ADD: &str = "thread/queue/add";
 pub const TURN_START: &str = "turn/start";
 pub const TURN_STEER: &str = "turn/steer";
 pub const TURN_INTERRUPT: &str = "turn/interrupt";
@@ -255,6 +256,28 @@ impl UserInput {
       fields: Map::from_iter([("url".into(), Value::String(url.into()))]),
     }
   }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadQueueAddParams {
+  pub thread_id: String,
+  pub input: Vec<UserInput>,
+  pub client_user_message_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadQueueAddResponse {
+  pub queued_submission: QueuedSubmissionReceipt,
+}
+
+/// Admission IDs are correlated independently of optional submission details.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedSubmissionReceipt {
+  pub id: String,
+  pub client_user_message_id: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

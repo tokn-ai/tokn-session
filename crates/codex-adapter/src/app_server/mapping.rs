@@ -26,7 +26,7 @@ pub(super) fn status(value: &Value) -> ExecutionState {
   }
 }
 
-pub(super) fn input(input: &MessageInput) -> Result<Vec<Value>, InteractionError> {
+pub(super) fn input(input: &MessageInput) -> Result<Vec<wire::UserInput>, InteractionError> {
   if input.text.len() > 256 * 1024
     || input.text.contains('\0')
     || input.text.trim().is_empty() && input.images.is_empty()
@@ -57,10 +57,13 @@ pub(super) fn input(input: &MessageInput) -> Result<Vec<Value>, InteractionError
         "Codex image exceeds the 8 MiB per-image or 24 MiB batch limit",
       ));
     }
-    result.push(json!({"type":"image","url":format!("data:{};base64,{}", image.mime_type,image.data)}));
+    result.push(wire::UserInput::image(format!(
+      "data:{};base64,{}",
+      image.mime_type, image.data
+    )));
   }
   if !input.text.is_empty() {
-    result.push(json!({"type":"text","text":input.text,"text_elements":[]}));
+    result.push(wire::UserInput::text(&input.text));
   }
   Ok(result)
 }

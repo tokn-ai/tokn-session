@@ -552,6 +552,172 @@ mod tests {
     service.shutdown_managed_sessions().await;
   }
 
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn viewer_send_queues_for_the_exact_codex_writer_and_retains_the_original_receipt() {
+    use crate::rpc_runtime::{RpcBindSessionRequest, RpcSessionBindingRequest, RpcStartRuntimeRequest};
+    use std::os::unix::fs::PermissionsExt;
+    use tokn_interaction_core::Provider;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().canonicalize().unwrap();
+    let history = directory.join("rollout.jsonl");
+    let index = directory.join("session-index.sqlite");
+    let executable = directory.join("codex-peer.sh");
+    let log = directory.join("requests.jsonl");
+    let native_id = "fixture-thread";
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let row = json!({
+      "timestamp":"2026-10-01T12:00:00Z",
+      "type":"session_meta",
+      "payload":{"id":native_id,"cwd":directory}
+    });
+    std::fs::write(&history, format!("{row}\n")).unwrap();
+    let header: SessionHeader = serde_json::from_value(json!({
+      "id":native_id,"cwd":directory,"path":history
+    }))
+    .unwrap();
+    let session_key = encode_session_key(&locator_for_header(ViewerProvider::Codex, &header)).unwrap();
+    let repository = Arc::new(HeaderRepository(Mutex::new(header)));
+    let mut service = ViewerService::native_daemon(&index, None).unwrap();
+    service.repository = repository.clone();
+    service.refresh_provider_catalog(ViewerProvider::Codex).unwrap();
+    std::fs::write(
+      &executable,
+      r#"#!/bin/sh
+while IFS= read -r request; do
+  printf '%s\n' "$request" >> "$TOKN_TEST_REQUESTS"
+  request_id=$(printf '%s' "$request" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
+  [ -n "$request_id" ] || continue
+  case "$request" in
+    *'"method":"initialize"'*) payload='"result":{"userAgent":"tokn-test"}' ;;
+    *'"method":"thread/resume"'*) payload='"error":{"code":-32600,"message":"thread fixture-thread already has an active writer"}' ;;
+    *'"method":"thread/read"'*) payload="$TOKN_TEST_THREAD" ;;
+    *'"method":"thread/queue/add"'*) payload="$TOKN_TEST_QUEUE_RECEIPT" ;;
+    *) payload='"error":{"code":-32601,"message":"Unexpected fixture method"}' ;;
+  esac
+  printf '{"id":%s,%s}\n' "$request_id" "$payload"
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let thread = json!({
+      "thread":{"id":native_id,"path":history,"cwd":directory,"status":{"type":"notLoaded"},"turns":[]}
+    });
+    let queued = json!({
+      "queuedSubmission":{"id":"queued-fixture","clientUserMessageId":request_id}
+    });
+    let profiles = service
+      .save_rpc_runtime_profile(
+        serde_json::from_value(json!({
+          "expected_revision":0,
+          "profile":{
+            "name":"Managed Codex fixture",
+            "provider":"codex",
+            "mode":"managed",
+            "executable":executable,
+            "working_directory":directory,
+            "environment":{
+              "TOKN_TEST_REQUESTS":log,
+              "TOKN_TEST_THREAD":format!("\"result\":{thread}"),
+              "TOKN_TEST_QUEUE_RECEIPT":format!("\"result\":{queued}")
+            },
+            "is_default":true
+          }
+        }))
+        .unwrap(),
+      )
+      .await
+      .unwrap();
+    let profile_id = profiles.profiles[0].profile_id.clone();
+    let runtime = service
+      .start_rpc_runtime(RpcStartRuntimeRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        profile_id: profile_id.clone(),
+        expected_revision: profiles.revision,
+      })
+      .await
+      .unwrap();
+    let attach_error = service
+      .bind_rpc_session(RpcBindSessionRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        session_key: session_key.clone(),
+        profile_id,
+        expected_instance_id: runtime.instance_id,
+      })
+      .await
+      .unwrap_err();
+    assert!(attach_error.contains("writer"), "{attach_error}");
+    let request: SubmitSessionInputRequest = serde_json::from_value(json!({
+      "session_key":session_key,"request_id":request_id,"text":"Send this once"
+    }))
+    .unwrap();
+    let lookup = service.prepare_session_input_receipt(request.clone()).await.unwrap();
+    let receipt = service.submit_session_input(request.clone()).await.unwrap();
+    assert_eq!(receipt.status, InputDeliveryStatus::Accepted, "{}", receipt.message);
+    assert_eq!(receipt.message, "Message queued by the agent.");
+    assert_eq!(receipt.request_id, request_id);
+    assert!(
+      service
+        .get_rpc_session_binding(RpcSessionBindingRequest { session_key })
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+      service
+        .sessions
+        .runtimes
+        .native_bindings(Provider::Codex, native_id)
+        .unwrap()
+        .is_empty()
+    );
+    let expected_receipt = serde_json::to_value(receipt).unwrap();
+    assert_eq!(
+      serde_json::to_value(service.submit_session_input(request.clone()).await.unwrap()).unwrap(),
+      expected_receipt
+    );
+    service.shutdown_managed_sessions().await;
+    drop(service);
+
+    let mut reopened = ViewerService::native_daemon(&index, None).unwrap();
+    reopened.repository = repository;
+    let retained = reopened.lookup_session_input_receipt(lookup).await.unwrap();
+    // The durable journal preserves identity and admission, with a generic message.
+    assert_eq!(retained.request_id, request_id);
+    assert_eq!(retained.status, InputDeliveryStatus::Accepted);
+    assert_eq!(
+      serde_json::to_value(reopened.submit_session_input(request).await.unwrap()).unwrap(),
+      serde_json::to_value(retained).unwrap()
+    );
+    let requests: Vec<serde_json::Value> = std::fs::read_to_string(log)
+      .unwrap()
+      .lines()
+      .map(|line| serde_json::from_str(line).unwrap())
+      .collect();
+    let methods: Vec<_> = requests
+      .iter()
+      .filter_map(|request| request["method"].as_str())
+      .collect();
+    assert_eq!(
+      methods,
+      [
+        "initialize",
+        "initialized",
+        "thread/resume",
+        "thread/resume",
+        "thread/read",
+        "thread/queue/add"
+      ]
+    );
+    let params = &requests.last().unwrap()["params"];
+    assert_eq!(params["threadId"], native_id);
+    assert_eq!(params["clientUserMessageId"], request_id);
+    assert_eq!(params["input"][0]["text"], "Send this once");
+    reopened.shutdown_managed_sessions().await;
+  }
+
   #[tokio::test]
   async fn dsh_subagent_origin_without_parent_cannot_gain_root_controls() {
     let root = tempfile::tempdir().unwrap();

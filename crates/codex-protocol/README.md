@@ -139,6 +139,8 @@ or native JSON. `UserInput` uses `text_elements` for text and `url` for images.
 `turn/start` acknowledges start-or-steer admission without distinguishing the
 two outcomes. Model overrides can change future thread settings even when a
 prompt steers an active turn. `turn/steer` checks `expectedTurnId`.
+Experimental `thread/queue/add` returns the queued item's ID and echoes the
+request's `clientUserMessageId` for correlation.
 
 `item/tool/requestUserInput` uses `isBlocking` to distinguish blocking and
 nonblocking questions. Older peers default to blocking. Replies use the
