@@ -676,7 +676,7 @@ pub fn tool_summary_for_kind_io(kind: ToolKind, input: Option<&Value>, output: O
     ToolKind::Shell => Some(ToolSummary::Shell {
       command: input.and_then(shell_command_from_value),
       cwd: input.and_then(|input| string_field(input, "cwd").or_else(|| string_field(input, "workdir"))),
-      exit_code: output.and_then(output_exit_code),
+      exit_code: output.and_then(tool_output_exit_code),
     }),
     ToolKind::Terminal => Some(ToolSummary::Terminal {
       session_id: input.and_then(terminal_session_id),
@@ -746,14 +746,16 @@ pub fn shell_command_from_value(value: &Value) -> Option<String> {
     .or_else(|| string_array_field(value, "command").map(|parts| parts.join(" ")))
 }
 
-fn output_exit_code(value: &Value) -> Option<i64> {
+/// Shell exit code used for summaries, including providers that wrap a
+/// result in a nested details object.
+pub fn tool_output_exit_code(value: &Value) -> Option<i64> {
   value
     .get("metadata")
     .and_then(|metadata| metadata.get("exit"))
     .and_then(Value::as_i64)
     .or_else(|| value.get("exit_code").and_then(Value::as_i64))
     .or_else(|| value.get("exitCode").and_then(Value::as_i64))
-    .or_else(|| value.get("details").and_then(output_exit_code))
+    .or_else(|| value.get("details").and_then(tool_output_exit_code))
 }
 
 fn terminal_session_id(value: &Value) -> Option<String> {

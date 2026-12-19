@@ -4,6 +4,7 @@
 pub mod background;
 pub mod codex_mcp;
 pub mod delivery;
+mod display_session;
 pub mod grok_project_override;
 pub mod images;
 mod index_queries;

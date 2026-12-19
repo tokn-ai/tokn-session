@@ -78,6 +78,12 @@ pub enum Frame {
     edit: tokn_session_engine::RecordEdit,
     record: Box<RelayRecord>,
   },
+  /// The embedded Viewer already verified the page's common session identity.
+  /// It can move compact records without individual Relay envelopes.
+  #[serde(skip)]
+  DisplayBatch {
+    rows: Vec<(tokn_session_core::NormalizedRecord, usize)>,
+  },
   /// Local readers can share immutable payloads across adjacent pages.
   /// This variant can neither enter nor leave a socket.
   #[serde(skip)]
@@ -96,6 +102,9 @@ pub enum Frame {
 
 #[test]
 fn sharing_a_retained_window_never_adds_a_socket_frame() {
+  let frame = Frame::DisplayBatch { rows: Vec::new() };
+  assert!(serde_json::to_vec(&frame).is_err());
+  assert!(serde_json::from_str::<Frame>(r#"{"type":"display_batch","rows":[]}"#).is_err());
   let frame = Frame::Retained { events: Box::default() };
   assert!(serde_json::to_vec(&frame).is_err());
   assert!(serde_json::from_str::<Frame>(r#"{"type":"retained","events":[]}"#).is_err());

@@ -382,24 +382,27 @@ mod tests {
     use tokn_session_core::{SessionHistoryStatus, SessionRef};
     use tokn_session_engine::SessionState;
     let mut session = cached(SessionPriority::Background, accessed, 1);
-    session.loaded = Some(Arc::new(SessionState {
-      reference: SessionRef {
-        model_baseline: None,
-        id: "cached".into(),
-        parent_session_id: None,
-        agent_path: None,
-        agent_nickname: None,
-        agent_role: None,
-        title: None,
-        preview: None,
-        path: PathBuf::from("/tmp/cached.jsonl"),
-        cwd: None,
-        timestamp: None,
-        message_count: 0,
+    session.loaded = Some(Arc::new(crate::display_session::DisplaySession::new(
+      SessionState {
+        reference: SessionRef {
+          model_baseline: None,
+          id: "cached".into(),
+          parent_session_id: None,
+          agent_path: None,
+          agent_nickname: None,
+          agent_role: None,
+          title: None,
+          preview: None,
+          path: PathBuf::from("/tmp/cached.jsonl"),
+          cwd: None,
+          timestamp: None,
+          message_count: 0,
+        },
+        events: Default::default(),
+        history_status: SessionHistoryStatus::Complete,
       },
-      events: Default::default(),
-      history_status: SessionHistoryStatus::Complete,
-    }));
+      None,
+    )));
     session
   }
 
@@ -659,7 +662,7 @@ mod tests {
     std::fs::write(path, text).unwrap();
   }
 
-  fn user_count(loaded: &tokn_session_engine::SessionState) -> usize {
+  fn user_count(loaded: &crate::display_session::DisplaySession) -> usize {
     loaded.events.iter().filter(|event| matches!(event, tokn_session_core::AgentEvent::Message(message) if message.role == tokn_session_core::Role::User)).count()
   }
 
@@ -692,8 +695,8 @@ mod tests {
     let expanded_window = manager.window_info(&target, &expanded).unwrap();
     assert_eq!(expanded_window.generation, initial_window.generation);
     assert!(expanded_window.event_offset < initial_window.event_offset);
-    assert!(manager.native(&target, 0, &expanded).is_some());
-    assert!(manager.native(&target, 0, &initial).is_none());
+    assert!(manager.native(&target, 0, &mut expanded.inspect()).unwrap().is_some());
+    assert!(manager.native(&target, 0, &mut initial.inspect()).unwrap().is_none());
     assert_eq!(
       manager.window_info(&target, &initial).unwrap().event_offset,
       initial_window.event_offset,

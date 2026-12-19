@@ -37,7 +37,7 @@ fn profile_local_codex_open() {
       provider: Provider::Codex,
       header: serde_json::from_value(serde_json::json!({"id": metadata["session_id"], "path": path})).unwrap(),
     },
-    false,
+    NativePayloads::Disabled,
     root,
     None,
     true,
@@ -380,7 +380,7 @@ fn cancelled_reader_skips_initial_source_access_and_later_polls() {
   missing.header.path = fixture.directory.path().join("missing.db");
   let error = SessionReader::open(
     missing,
-    false,
+    NativePayloads::Disabled,
     fixture.directory.path().into(),
     Some(cancelled),
     false,
@@ -395,7 +395,7 @@ fn cancelled_reader_skips_initial_source_access_and_later_polls() {
   let cancel = CancellationToken::new();
   let mut reader = SessionReader::open(
     entry,
-    false,
+    NativePayloads::Disabled,
     fixture.directory.path().into(),
     Some(cancel.clone()),
     false,
@@ -894,7 +894,7 @@ fn lazy_codex_prepend_preserves_existing_event_positions_across_pages() {
       provider: Provider::Codex,
       header: serde_json::from_value(serde_json::json!({"id":"lazy","path":path})).unwrap(),
     },
-    false,
+    NativePayloads::Disabled,
     directory.path().into(),
     None,
     true,
@@ -974,7 +974,7 @@ fn lazy_codex_turn_fixture(continuations: usize) -> (TempDir, PathBuf, SessionRe
       provider: Provider::Codex,
       header: serde_json::from_value(serde_json::json!({"id":"lazy","path":path})).unwrap(),
     },
-    false,
+    NativePayloads::Disabled,
     directory.path().into(),
     None,
     true,
@@ -982,6 +982,82 @@ fn lazy_codex_turn_fixture(continuations: usize) -> (TempDir, PathBuf, SessionRe
   )
   .unwrap();
   (directory, path, reader)
+}
+
+#[test]
+fn malformed_earlier_row_after_a_complete_batch_does_not_break_live_appends() {
+  use std::io::Write;
+  let (directory, path, initial) = lazy_codex_turn_fixture(0);
+  let entry = initial.snapshot.entry.clone();
+  drop(initial);
+  let mut body = std::fs::read_to_string(&path).unwrap();
+  let at = body.find("prompt-3").unwrap();
+  let at = at + body[at..].find('\n').unwrap() + 1;
+  let row = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":null}});
+  body.insert_str(at, &(format!("{row}\n").repeat(80) + "{invalid}\n"));
+  std::fs::write(&path, body).unwrap();
+  let mut reader = SessionReader::open(
+    entry,
+    NativePayloads::Disabled,
+    directory.path().into(),
+    None,
+    true,
+    PresentationSource::Provider,
+  )
+  .unwrap();
+  let before = reader.snapshot.clone();
+  assert!(reader.ensure_history(Some((None, Some(before.event_base)))).is_err());
+  assert!(before.records.same_journal(&reader.snapshot.records));
+  assert_eq!(reader.snapshot.revision, before.revision);
+  let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+  let later = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"later"}});
+  writeln!(file, "{later}").unwrap();
+  assert!(reader.poll().unwrap());
+  assert_eq!(reader.snapshot.generation, before.generation);
+  assert!(lazy_codex_prompt_positions(&reader).contains_key("later"));
+}
+
+#[test]
+fn first_window_moves_committed_rows_once_and_discards_them_after_a_poll() {
+  use std::io::Write;
+
+  let take = |reader: &mut SessionReader| {
+    let Expansion::Unchanged(rows) = reader.ensure_window(Some((None, None)), None, true).unwrap() else {
+      panic!("expected a complete first window");
+    };
+    match rows {
+      WindowRows::Display(rows) => rows,
+      WindowRows::Full(rows) => {
+        assert!(rows.is_empty());
+        Vec::new()
+      }
+    }
+  };
+  let (_root, _, mut reader) = lazy_codex_turn_fixture(0);
+  let rows = take(&mut reader);
+  assert_eq!(rows.len(), reader.snapshot.records.len());
+  assert!(!rows.is_empty());
+  for (i, (row, start)) in rows.into_iter().enumerate() {
+    let (mut committed, offset, _) = reader.snapshot.records.read_sized(i).unwrap();
+    crate::display_session::WindowSource::trim_record(&mut committed.record);
+    assert_eq!(start, offset);
+    assert_eq!(
+      serde_json::to_value(row).unwrap(),
+      serde_json::to_value(committed.record).unwrap()
+    );
+  }
+  assert!(take(&mut reader).is_empty());
+
+  let (_root, path, mut raced) = lazy_codex_turn_fixture(0);
+  let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+  writeln!(
+    file,
+    "{}",
+    serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"later"}})
+  )
+  .unwrap();
+  assert!(raced.poll().unwrap());
+  assert!(take(&mut raced).is_empty());
 }
 
 fn lazy_codex_prompt_positions(reader: &SessionReader) -> std::collections::BTreeMap<String, usize> {
@@ -1078,7 +1154,7 @@ fn lazy_codex_sparse_checkpoints_keep_positions_only_for_the_same_source() {
         provider: Provider::Codex,
         header: serde_json::from_value(serde_json::json!({"id":"sparse","path":path})).unwrap(),
       },
-      false,
+      NativePayloads::Disabled,
       directory.path().into(),
       None,
       true,

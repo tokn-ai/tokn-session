@@ -45,15 +45,22 @@ fn routine_metadata(event: &MetadataEvent) -> bool {
     | (Provider::Dsh, MetadataKind::Session, "session/end-seed" | "session/title")
     | (Provider::WorkBuddy, MetadataKind::Session, "ai-title")
     | (Provider::OpenCode | Provider::ZCode, MetadataKind::Configuration, "runtime/bash_shell_selection") => true,
+    _ if metadata_needs_body(event) => !native_has_content(&event.native, false),
+    _ => false,
+  }
+}
+
+pub(crate) fn metadata_needs_body(event: &MetadataEvent) -> bool {
+  matches!(
+    (event.provider, event.kind, event.native_type.as_str()),
     (
       Provider::Codex,
       MetadataKind::Context,
       "event_msg.item_started.AgentMessage"
-      | "event_msg.item_completed.AgentMessage"
-      | "event_msg.item_started.SubAgentActivity",
-    ) => !native_has_content(&event.native, false),
-    _ => false,
-  }
+        | "event_msg.item_completed.AgentMessage"
+        | "event_msg.item_started.SubAgentActivity"
+    )
+  )
 }
 
 fn native_has_content(value: &Value, has_completion_echo: bool) -> bool {

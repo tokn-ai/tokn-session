@@ -708,7 +708,7 @@ pub struct TrajectoryEventPage {
   pub total_events: usize,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EventDetail {
   pub event_key: String,
   pub event: Value,
@@ -720,7 +720,7 @@ pub struct EventDetail {
   pub tool_output: Option<ToolOutputPreview>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ToolOutputPreview {
   pub sections: Vec<ToolOutputSection>,
   pub truncated: bool,
@@ -728,7 +728,7 @@ pub struct ToolOutputPreview {
   pub source_event_key: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ToolOutputSection {
   pub label: Option<String>,
   pub text: String,

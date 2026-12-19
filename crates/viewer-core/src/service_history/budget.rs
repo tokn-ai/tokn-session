@@ -96,6 +96,13 @@ pub(super) struct Charge {
 }
 
 impl Charge {
+  /// Release just the uncommitted tail after successfully truncating it.
+  pub fn release_disk(&mut self, bytes: usize) {
+    self.usage.disk_bytes -= bytes;
+    let mut state = self.budget.0.lock().unwrap_or_else(|error| error.into_inner());
+    state.usage.disk_bytes -= bytes;
+  }
+
   pub fn reserve(&self, usage: Usage) -> Result<Self, String> {
     self.budget.reserve(usage)
   }

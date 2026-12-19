@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
   collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+  io::BufWriter,
   sync::{Arc, Mutex, Weak},
   time::{Duration, Instant},
 };
@@ -249,6 +250,19 @@ fn update_item(mut envelope: Value, field: &str, body: Value) -> Arc<Value> {
   Arc::new(envelope)
 }
 
+/// An All response already owns the bounded JSON bodies. Serialize the
+/// smaller typed fields and move both trees into the resulting envelope.
+fn encode_detail(mut detail: crate::model::EventDetail) -> Result<Value, String> {
+  let event = detail.event.take();
+  let native = detail.native.take();
+  let mut encoded = serde_json::to_value(detail).map_err(|e| e.to_string())?;
+  encoded["event"] = event;
+  if let Some(native) = native {
+    encoded["native"] = native;
+  }
+  Ok(encoded)
+}
+
 fn weight(value: &Value) -> usize {
   match value {
     Value::String(value) => value.len().saturating_mul(2),
@@ -446,8 +460,11 @@ impl Subscription {
   ) -> String {
     let mut digest = Sha256::new();
     digest.update(b"tokn:session-projection:v1\0");
+    // Coalesce small serializer writes without materializing the entire
+    // All response in a second buffer.
+    let mut writer = BufWriter::new(digest);
     serde_json::to_writer(
-      &mut digest,
+      &mut writer,
       &(
         parent,
         &self.request.session_key,
@@ -461,6 +478,9 @@ impl Subscription {
       ),
     )
     .expect("projection contains only JSON values and an infallible hash writer");
+    let digest = writer
+      .into_inner()
+      .unwrap_or_else(|_| unreachable!("infallible hash writer"));
     format!("{:x}", digest.finalize())
   }
 
@@ -976,7 +996,10 @@ impl Projection {
     let semantic = semantic
       .into_iter()
       .map(|entry| match entry {
-        SemanticRow::Folded(summary) => Ok(Semantic::Folded(Arc::from(summary))),
+        SemanticRow::Folded(step) => Ok(Semantic::Folded(step)),
+        SemanticRow::Inline(summary) => serde_json::to_value(summary)
+          .map(Semantic::Ready)
+          .map_err(|e| e.to_string()),
         SemanticRow::Visible(index) => {
           let row = &mut rows[index];
           let DisplayRow::Summary(summary) = row else {
@@ -1008,17 +1031,14 @@ impl Projection {
         .into_iter()
         .map(|detail| {
           let key = detail.event_key.clone();
-          serde_json::to_value(detail)
-            .map(|detail| (key, detail))
-            .map_err(|e| e.to_string())
+          encode_detail(detail).map(|detail| (key, detail))
         })
         .collect::<Result<_, _>>()?,
       events: payloads
         .events
         .into_iter()
-        .map(serde_json::to_value)
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?,
+        .map(encode_detail)
+        .collect::<Result<_, _>>()?,
     })
   }
 }
@@ -1322,6 +1342,27 @@ impl ViewerService {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn all_detail_moves_json_bodies_without_changing_the_wire_shape() {
+    for native in [None, Some(Value::Null), Some(json!({"body":["δ",{"native":true}]}))] {
+      let detail = crate::model::EventDetail {
+        event_key: "event.v1.0".into(),
+        event: json!({"type":"tool_call","output":"first\nsecond"}),
+        content_revision: native.as_ref().map(|_| "revision".into()),
+        native,
+        is_hidden: false,
+        tool_output: Some(crate::model::ToolOutputPreview {
+          sections: Vec::new(),
+          truncated: false,
+          original_size_bytes: 12,
+          source_event_key: "event.v1.1".into(),
+        }),
+      };
+      let expected = json!(detail);
+      assert_eq!(encode_detail(detail).unwrap(), expected);
+    }
+  }
 
   fn subscription(level: UpdateLevel) -> Subscription {
     let mut sub = Subscription::new(

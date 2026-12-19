@@ -57,6 +57,26 @@ fn journal_retains_offsets_instead_of_history_payloads_and_keeps_committed_prefi
 }
 
 #[test]
+fn inspector_reads_a_single_record_or_an_explicitly_bounded_range() {
+  let mut history = History::new().unwrap();
+  let first = turn(0);
+  let mut rows = vec![first];
+  rows.extend((1..260).map(|i| record(i, json!([]))));
+  rows.push(turn(260));
+  history.append(&rows).unwrap();
+  assert_eq!(history.observations(1, false).unwrap().len(), 1);
+  assert_eq!(history.observations(1, true).unwrap().len(), rows.len());
+  assert_eq!(history.observations(4, true).unwrap().len(), 1);
+  assert!(history.observations(history.events, true).is_err());
+  let snapshot = history.clone();
+  history
+    .append(&(261..4097).map(|i| record(i, json!([]))).collect::<Vec<_>>())
+    .unwrap();
+  assert!(history.observations(1, true).unwrap().len() <= 128);
+  assert_eq!(snapshot.observations(1, true).unwrap().len(), rows.len());
+}
+
+#[test]
 fn batch_reads_honor_snapshot_bounds_large_records_and_replacement_sizes() {
   let mut history = History::new().unwrap();
   let mut rows: Vec<_> = (0..192).map(|id| record(id, json!([]))).collect();
@@ -79,6 +99,15 @@ fn batch_reads_honor_snapshot_bounds_large_records_and_replacement_sizes() {
   history.append(&[turn(193)]).unwrap();
 
   for snapshot in [&old, &history] {
+    for sequential in [false, true] {
+      let observations = snapshot.observations(0, sequential).unwrap();
+      assert_eq!(observations.len(), if sequential { snapshot.len() - 192 } else { 1 });
+      for (i, (record, start, size)) in observations.iter().enumerate() {
+        let expected = snapshot.read_sized(192 + i).unwrap();
+        assert_eq!(json!(record), json!(expected.0.record));
+        assert_eq!((*start, *size), (expected.1, expected.2));
+      }
+    }
     assert_eq!(snapshot.read_batch_until(138, snapshot.len()).unwrap().len(), 1);
     let mut start = 0;
     while start < snapshot.len() {
@@ -292,7 +321,7 @@ fn journal_encoding_and_fingerprints_preserve_wire_bytes_and_ignore_context() {
       record.record.native = native;
       record.path = "/tmp/汉字\".jsonl".into();
       record.topic = "quoted\"topic".into();
-      let (encoded, fingerprint) = encode_record(&record, budget::MAX_RECORD_BYTES).unwrap();
+      let (encoded, fingerprint) = encode_record(&record, budget::MAX_RECORD_BYTES, Vec::new()).unwrap();
       assert_eq!(encoded, serde_json::to_vec(&record).unwrap());
       assert_eq!(
         fingerprint.is_none(),
@@ -391,6 +420,36 @@ fn test_budget(disk_bytes: usize) -> Budget {
 }
 
 #[test]
+fn cancelled_or_rejected_prefix_rolls_back_all_batches_and_charges() {
+  let pool = test_budget(1024 * 1024);
+  let mut history = History::with_budget(pool.clone()).unwrap();
+  history.append(&[turn(2)]).unwrap();
+  let before = pool.usage();
+  for cancelled in [false, true] {
+    let mut draft = Prefix::new(&history).unwrap();
+    draft.append(vec![turn(0)], None).unwrap();
+    draft.append(vec![turn(1)], None).unwrap();
+    assert_eq!(draft.prompts(), 2);
+    assert!(pool.usage().disk_bytes > before.disk_bytes);
+    assert_eq!(history.read(0).unwrap().0.record.record_id, "row:2");
+    if cancelled {
+      let cancel = CancellationToken::new();
+      cancel.cancel();
+      assert!(draft.commit(None, Some(&cancel)).is_err());
+    } else {
+      drop(draft);
+    }
+    let after = pool.usage();
+    assert_eq!(after.disk_bytes, before.disk_bytes);
+    assert_eq!(after.index_bytes, before.index_bytes);
+    assert_eq!(after.records, before.records);
+    assert_eq!(history.journal.lock().unwrap().disk_bytes(), before.disk_bytes as u64);
+  }
+  history.append(&[turn(3)]).unwrap();
+  assert_eq!(history.read(1).unwrap().0.record.record_id, "row:3");
+}
+
+#[test]
 fn prepends_reuse_physical_rows_and_preserve_old_view_offsets_across_appends() {
   let pool = test_budget(1024 * 1024);
   let mut first = History::with_budget(pool.clone()).unwrap();
@@ -453,12 +512,17 @@ fn prefix_failure_releases_staged_indexes_and_keeps_the_live_writer_usable() {
 #[test]
 fn journal_storage_is_independent_of_a_record_or_snapshot_buffer_budget() {
   let rows = (0..6).map(|id| record(id, json!([]))).collect::<Vec<_>>();
-  let record_bytes = encode_record(&rows[0], budget::MAX_RECORD_BYTES).unwrap().0.len();
+  let record_bytes = encode_record(&rows[0], budget::MAX_RECORD_BYTES, Vec::new())
+    .unwrap()
+    .0
+    .len();
   let legacy_snapshot_budget = record_bytes * 2;
   let pool = test_budget(record_bytes * 8);
   let mut history = History::with_budget(pool.clone()).unwrap();
   history
-    .append_encoded(&rows, record_bytes, None, |record| encode_record(record, record_bytes))
+    .append_encoded(&rows, record_bytes, None, |record, buffer| {
+      encode_record(record, record_bytes, buffer)
+    })
     .unwrap();
   assert!(history.bytes > legacy_snapshot_budget);
   assert_eq!(history.len(), rows.len());
@@ -470,7 +534,10 @@ fn journal_storage_is_independent_of_a_record_or_snapshot_buffer_budget() {
 #[test]
 fn shared_journal_disk_budget_rolls_back_copies_and_follows_last_snapshot_owner() {
   let rows = (0..2).map(|id| record(id, json!([]))).collect::<Vec<_>>();
-  let record_bytes = encode_record(&rows[0], budget::MAX_RECORD_BYTES).unwrap().0.len();
+  let record_bytes = encode_record(&rows[0], budget::MAX_RECORD_BYTES, Vec::new())
+    .unwrap()
+    .0
+    .len();
   let pool = test_budget(record_bytes * 3);
   let mut original = History::with_budget(pool.clone()).unwrap();
   original.append(&rows).unwrap();
@@ -561,8 +628,8 @@ fn record_encoding_and_late_cancellation_leave_no_charged_suffix() {
   let before = pool.usage();
   let rows = [record(1, json!([])), record(2, json!([]))];
   let cancel = CancellationToken::new();
-  let result = history.append_encoded(&rows, budget::MAX_RECORD_BYTES, Some(&cancel), |record| {
-    let encoded = encode_record(record, budget::MAX_RECORD_BYTES)?;
+  let result = history.append_encoded(&rows, budget::MAX_RECORD_BYTES, Some(&cancel), |record, buffer| {
+    let encoded = encode_record(record, budget::MAX_RECORD_BYTES, buffer)?;
     cancel.cancel();
     Ok(encoded)
   });
@@ -576,15 +643,19 @@ fn record_encoding_and_late_cancellation_leave_no_charged_suffix() {
   large.record.native = Some(json!({"text":"x".repeat(2000)}));
   for provider in [Provider::Codex, Provider::OpenCode] {
     large.session.provider = provider;
-    assert!(encode_record(&large, 512).unwrap_err().contains("encoding size"));
+    assert!(
+      encode_record(&large, 512, Vec::new())
+        .unwrap_err()
+        .contains("encoding size")
+    );
   }
   assert!(
     history
-      .append_encoded(&rows, budget::MAX_RECORD_BYTES, None, |record| {
+      .append_encoded(&rows, budget::MAX_RECORD_BYTES, None, |record, buffer| {
         if record.record.record_id == "row:2" {
           Err("fixture encoding failure".into())
         } else {
-          encode_record(record, budget::MAX_RECORD_BYTES)
+          encode_record(record, budget::MAX_RECORD_BYTES, buffer)
         }
       })
       .is_err()
@@ -630,7 +701,7 @@ fn benchmark_journal_initial_load_and_appends() {
         .sum();
       black_box(charged);
       history
-        .append_encoded(records, budget::MAX_RECORD_BYTES, None, |record| {
+        .append_encoded(records, budget::MAX_RECORD_BYTES, None, |record, _| {
           let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
           let fingerprint = History::fingerprint(&record.record)?;
           Ok((bytes, Some(fingerprint)))

@@ -5,16 +5,33 @@ use crate::model::{HistoryWindowMode, SessionViewRequest, hex_decode, hex_encode
 use std::cell::OnceCell;
 use tokn_session_index::IndexRevision;
 
+#[cfg(test)]
+mod display_tests;
+mod folded;
+pub(crate) use folded::{FoldedWork, WorkMember};
+
 /// A visible summary already belongs to the page. Only entries folded into
 /// work groups require another summary in the semantic order.
 pub(crate) enum SemanticRow {
   Visible(usize),
-  Folded(Box<EventSummary>),
+  Inline(Box<EventSummary>),
+  Folded(FoldedWork),
+}
+
+#[cfg(test)]
+impl SemanticRow {
+  pub fn value(&self, page: &EventPage) -> Value {
+    match self {
+      Self::Visible(i) => json!(page.events[*i]),
+      Self::Inline(card) => json!(card),
+      Self::Folded(step) => json!(step.summary()),
+    }
+  }
 }
 
 #[derive(Clone)]
 pub(crate) struct DisplayImage {
-  pub source: std::sync::Weak<SessionState>,
+  pub source: std::sync::Weak<DisplaySession>,
   pub targets: Option<LinkRevision>,
 }
 
@@ -31,7 +48,7 @@ struct Links<'a> {
   service: &'a ViewerService,
   locator: &'a SessionLocator,
   index: OnceCell<Option<IndexRevision>>,
-  resolved: OnceCell<(ActivityTargets, Option<LinkRevision>)>,
+  resolved: OnceCell<(Arc<ActivityTargets>, Option<LinkRevision>)>,
 }
 
 impl<'a> Links<'a> {
@@ -54,18 +71,18 @@ impl<'a> Links<'a> {
     })
   }
 
-  fn resolve(&self) -> &(ActivityTargets, Option<LinkRevision>) {
+  fn resolve(&self) -> &(Arc<ActivityTargets>, Option<LinkRevision>) {
     self.resolved.get_or_init(|| {
       // Sample before the lookup so a racing write forces revalidation.
       let index = self.index();
       let Ok(targets) = self.service.read_delegation_targets(self.locator) else {
-        return (ActivityTargets::default(), None);
+        return (Arc::default(), None);
       };
       let revision = index.map(|index| LinkRevision {
         index,
         signature: targets.signature(),
       });
-      (targets, revision)
+      (Arc::new(targets), revision)
     })
   }
 
@@ -94,7 +111,7 @@ pub(crate) struct UpdatePayloads {
 
 struct RetainedWindow {
   locator: SessionLocator,
-  loaded: Arc<SessionState>,
+  loaded: Arc<DisplaySession>,
   identity: WindowIdentity,
   source_revision: Option<String>,
   start: usize,
@@ -146,14 +163,14 @@ impl ViewerService {
   pub(super) fn window_identity(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<SessionState>,
+    loaded: &Arc<DisplaySession>,
     scoped: bool,
   ) -> Result<WindowIdentity, String> {
     match self.relay.window_info(locator, loaded) {
-      Some(info) => Ok(WindowIdentity {
-        event_offset: info.event_offset,
-        generation: scoped.then_some(info.generation),
-      }),
+      Some(info) => Ok(WindowIdentity::new(
+        info.event_offset,
+        scoped.then_some(&info.generation),
+      )),
       None if self.relay.covers(locator.provider) => Err("Session unloaded; reload its history".into()),
       None => Ok(WindowIdentity::default()),
     }
@@ -263,16 +280,13 @@ impl ViewerService {
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
   ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
-    let mut loaded = SessionState::from(super::tests::loaded_session(vec![]));
+    let mut loaded = DisplaySession::new(super::tests::loaded_session(vec![]).into(), None);
     loaded.events = events;
     self.project_window(
       RetainedWindow {
         locator: decode_session_key(&super::tests::key_for("fixture"))?,
         loaded: Arc::new(loaded),
-        identity: WindowIdentity {
-          event_offset: 0x3000,
-          generation: Some("test".into()),
-        },
+        identity: WindowIdentity::new(0x3000, Some("test")),
         source_revision: Some(format!("test:{revision}")),
         start: 0,
         has_earlier: true,
@@ -334,7 +348,7 @@ impl ViewerService {
     let has_targets = entries
       .iter()
       .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events));
-    let empty = ActivityTargets::default();
+    let empty = Arc::default();
     let (targets, target_revision) = if has_targets {
       let (targets, revision) = links.resolve();
       (targets, *revision)
@@ -349,6 +363,11 @@ impl ViewerService {
     // Intermediate assistant messages and individual tool operations remain
     // semantic objects even when the current UI folds them into a trajectory.
     let semantic = if include_semantic {
+      let work = Arc::new(folded::WorkWindow {
+        loaded: loaded.clone(),
+        targets: targets.clone(),
+        identity: identity.clone(),
+      });
       let visible: HashMap<_, _> = entries
         .iter()
         .enumerate()
@@ -360,7 +379,16 @@ impl ViewerService {
         .filter(|entry| entry.anchor() >= start)
         .map(|entry| match visible.get(&entry.anchor()) {
           Some(&row) => SemanticRow::Visible(row),
-          None => SemanticRow::Folded(Box::new(summarize(entry))),
+          None => {
+            if !include_all
+              && !models.is_change(entry.anchor())
+              && let Some(step) = work.defer(entry)
+            {
+              SemanticRow::Folded(step)
+            } else {
+              SemanticRow::Inline(Box::new(summarize(entry)))
+            }
+          }
         })
         .collect()
     } else {
@@ -372,11 +400,7 @@ impl ViewerService {
     let invalidated_keys = previous
       .and_then(|cursor| loaded.events.changes_from(&cursor.revision))
       .map(|changes| {
-        let mut keys: Vec<_> = changes
-          .affected
-          .iter()
-          .map(|&i| identity.key(&encode_event_key(i)))
-          .collect();
+        let mut keys: Vec<_> = changes.affected.iter().map(|&i| identity.event_key(i)).collect();
         // Inspector envelopes include their observations, even when the visible
         // card has exactly the same summary or only a native field changed.
         if !changes.affected.is_empty() {
@@ -410,31 +434,49 @@ impl ViewerService {
       ..Default::default()
     };
     if include_all {
+      let mut inspection = loaded.inspect_all();
       // Source rows stay individual even when tools/compaction/work are folded.
       // Keep the same generation and absolute positions as display identities.
-      for index in start.max(projection_start)..loaded.events.len() {
+      let first = start.max(projection_start);
+      for index in first..loaded.events.len() {
         let event = &loaded.events[index];
+        let event = inspection.detail_event(index, event)?;
         let mut detail = source_event_detail(encode_event_key(index), event)?;
         if event.allows_native_detail()
-          && let Some(native) = self.relay.native(&locator, index, &loaded)
+          && let Some(native) = self.relay.native(&locator, index, &mut inspection)?
         {
           detail.native = Some(bounded_detail_value(native, "native")?);
         }
         payloads.events.push(identity.detail(detail, false));
       }
       for entry in base.into_iter().filter(|entry| entry.anchor() >= start) {
+        // All has already bounded, redacted and translated the original.
+        // Only assembled items and previews need another detail projection.
+        if let TimelineEntry::Event {
+          source_event_index: index,
+        } = &entry
+          && *index >= first
+          && !matches!(
+            loaded.events[*index],
+            AgentEvent::ToolCall(_) | AgentEvent::Compaction(_)
+          )
+          && loaded.events.text_sources(*index).is_none()
+        {
+          payloads.details.push(payloads.events[*index - first].clone());
+          continue;
+        }
         let (detail, envelope) = if let TimelineEntry::Event { source_event_index } = &entry
           && matches!(loaded.events[*source_event_index], AgentEvent::Compaction(_))
         {
-          self.load_event_detail_local(&locator, &loaded, encode_event_key(*source_event_index))?
+          self.load_event_detail_local(&locator, &mut inspection, encode_event_key(*source_event_index))?
         } else {
-          self.timeline_entry_detail(&locator, &loaded, entry)?
+          self.timeline_entry_detail(&locator, &mut inspection, entry)?
         };
         payloads.details.push(identity.detail(detail, envelope));
       }
       for entry in entries {
         if let TimelineEntry::Trajectory { .. } = entry {
-          let (detail, envelope) = self.timeline_entry_detail(&locator, &loaded, entry.clone())?;
+          let (detail, envelope) = self.timeline_entry_detail(&locator, &mut inspection, entry.clone())?;
           payloads.details.push(identity.detail(detail, envelope));
         }
       }
@@ -445,8 +487,7 @@ impl ViewerService {
         total_events: events.len(),
         events,
         next_cursor: None,
-        previous_cursor: has_earlier
-          .then(|| encode_history_cursor(identity.generation.as_deref(), identity.event_offset + start)),
+        previous_cursor: has_earlier.then(|| identity.history_cursor(start)),
         history_status: loaded.history_status.into(),
         follow_error: self.page_follow_error(&locator),
         attention_revision,
@@ -467,13 +508,6 @@ fn turn_start(events: &Events, before: usize) -> usize {
     .unwrap_or(0)
 }
 
-fn encode_history_cursor(generation: Option<&str>, start: usize) -> String {
-  format!(
-    "history.v1.{}.{start:x}",
-    hex_encode(generation.unwrap_or("").as_bytes())
-  )
-}
-
 fn decode_history_cursor(cursor: &str, generation: Option<&str>) -> Result<usize, String> {
   let (encoded, start) = cursor
     .strip_prefix("history.v1.")
@@ -485,28 +519,48 @@ fn decode_history_cursor(cursor: &str, generation: Option<&str>) -> Result<usize
   usize::from_str_radix(start, 16).map_err(|_| "Invalid history position".into())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct WindowIdentity {
   event_offset: usize,
-  generation: Option<String>,
+  generation_hex: Option<String>,
 }
 
 impl WindowIdentity {
-  fn scoped(&self, key: String) -> String {
-    match &self.generation {
-      Some(generation) => format!("window.v1.{}.{}", hex_encode(generation.as_bytes()), key),
-      None => key,
+  fn new(event_offset: usize, generation: Option<&str>) -> Self {
+    Self {
+      event_offset,
+      generation_hex: generation.map(|id| hex_encode(id.as_bytes())),
+    }
+  }
+
+  fn history_cursor(&self, start: usize) -> String {
+    format!(
+      "history.v1.{}.{:x}",
+      self.generation_hex.as_deref().unwrap_or(""),
+      self.event_offset + start
+    )
+  }
+
+  fn event_key(&self, index: usize) -> String {
+    let position = self.event_offset.checked_add(index).expect("valid source position");
+    match &self.generation_hex {
+      Some(generation) => format!("window.v1.{generation}.event.v1.{position:x}"),
+      None => encode_event_key(position),
     }
   }
 
   fn unscoped<'a>(&self, key: &'a str) -> Result<&'a str, String> {
     if let Some(rest) = key.strip_prefix("window.v1.") {
       let (generation, key) = rest.split_once('.').ok_or("Invalid window identity")?;
-      if Some(hex_decode(generation)?.as_slice()) != self.generation.as_ref().map(|value| value.as_bytes()) {
+      if !self
+        .generation_hex
+        .as_ref()
+        .is_some_and(|expected| expected.eq_ignore_ascii_case(generation))
+      {
         return Err("History changed; reload the session before opening this item".into());
       }
       Ok(key)
-    } else if self.generation.is_some() {
+    } else if self.generation_hex.is_some() {
       Err("Missing history generation".into())
     } else {
       Ok(key)
@@ -515,7 +569,14 @@ impl WindowIdentity {
 
   /// Only locally generated identities enter this function.
   pub(super) fn key(&self, key: &str) -> String {
-    self.scoped(translate_key(key, |index| index.checked_add(self.event_offset)).expect("valid source position"))
+    if key.starts_with("event.v1.") {
+      return self.event_key(decode_event_key(key).expect("valid source position"));
+    }
+    let key = translate_key(key, |index| index.checked_add(self.event_offset)).expect("valid source position");
+    match &self.generation_hex {
+      Some(generation) => format!("window.v1.{generation}.{key}"),
+      None => key,
+    }
   }
 
   pub(super) fn local_key(&self, key: &str) -> Result<String, String> {
@@ -523,7 +584,7 @@ impl WindowIdentity {
   }
 
   pub(super) fn summary(&self, mut summary: EventSummary) -> EventSummary {
-    if self.generation.is_some() {
+    if self.generation_hex.is_some() {
       summary.slot_key = Some(
         translate_key(&summary.event_key, |index| index.checked_add(self.event_offset)).expect("valid source position"),
       );
@@ -646,10 +707,7 @@ mod tests {
     }]))
     .unwrap();
     let operations = assemble_tool_operations(&events);
-    let identity = WindowIdentity {
-      event_offset: 12,
-      generation: Some("image-window".into()),
-    };
+    let identity = WindowIdentity::new(12, Some("image-window"));
     let summary = identity.summary(tool_operation_event_summary(0, &operations[0]));
     let source_key = summary.images.unwrap()[0].source_event_key.clone().unwrap();
     assert_eq!(source_key, identity.key(&encode_event_key(0)));
@@ -659,10 +717,7 @@ mod tests {
       true,
     );
     assert_eq!(detail.event["images"][0]["source_event_key"], source_key);
-    let other = WindowIdentity {
-      event_offset: 12,
-      generation: Some("different".into()),
-    };
+    let other = WindowIdentity::new(12, Some("different"));
     assert!(other.local_key(&source_key).is_err());
     let mut shifted = operations[0].clone();
     shifted.images[0].source_event_index += 20;
@@ -1457,14 +1512,8 @@ mod tests {
 
   #[test]
   fn prepending_history_preserves_event_and_trajectory_identity() {
-    let first = WindowIdentity {
-      event_offset: 100,
-      generation: Some("same".into()),
-    };
-    let earlier = WindowIdentity {
-      event_offset: 40,
-      generation: Some("same".into()),
-    };
+    let first = WindowIdentity::new(100, Some("same"));
+    let earlier = WindowIdentity::new(40, Some("same"));
     for (one, two) in [
       ("event.v1.5", "event.v1.41"),
       ("trajectory.v1.5", "trajectory.v1.41"),
@@ -1478,28 +1527,19 @@ mod tests {
 
   #[test]
   fn stale_generation_cannot_open_reused_source_position_or_page_history() {
-    let old = WindowIdentity {
-      event_offset: 0,
-      generation: Some("old".into()),
-    };
-    let fresh = WindowIdentity {
-      event_offset: 0,
-      generation: Some("fresh".into()),
-    };
+    let old = WindowIdentity::new(0, Some("old"));
+    let fresh = WindowIdentity::new(0, Some("fresh"));
     assert!(fresh.local_key(&old.key("event.v1.2")).is_err());
-    assert!(decode_history_cursor(&encode_history_cursor(Some("old"), 12), Some("fresh")).is_err());
+    assert!(decode_history_cursor(&old.history_cursor(12), Some("fresh")).is_err());
     assert_eq!(
-      decode_history_cursor(&encode_history_cursor(Some("fresh"), 12), Some("fresh")).unwrap(),
+      decode_history_cursor(&fresh.history_cursor(12), Some("fresh")).unwrap(),
       12
     );
   }
 
   #[test]
   fn inspector_translates_all_operation_positions_but_never_provider_native_keys() {
-    let identity = WindowIdentity {
-      event_offset: 100,
-      generation: Some("same".into()),
-    };
+    let identity = WindowIdentity::new(100, Some("same"));
     let native = json!({"source_event_count":1, "source_records":[{"event_key":"provider-key"}]});
     let detail = EventDetail {
       event_key: "event.v1.2".into(),

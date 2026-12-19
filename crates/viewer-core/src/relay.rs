@@ -17,6 +17,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use crate::display_session::DisplaySession;
 use crate::{
   service_client::{Connection, RelaySubscription, load_catalog_from},
   service_protocol::CatalogEntry,
@@ -26,7 +27,6 @@ use serde::Serialize;
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use tokn_session_core::{Provider, SessionHeader};
-use tokn_session_engine::SessionState;
 
 use crate::model::{SessionLocator, ViewerProvider, encode_session_key};
 
@@ -64,7 +64,7 @@ impl Drop for PreviousSubscription {
 }
 
 struct SnapshotIdentity {
-  loaded: Weak<SessionState>,
+  loaded: Weak<DisplaySession>,
   window: WindowInfo,
 }
 
@@ -77,8 +77,8 @@ struct EarlierRead {
 
 struct CachedSession {
   earlier: Option<EarlierRead>,
-  loaded: Option<Arc<SessionState>>,
-  displayed: Option<Arc<SessionState>>,
+  loaded: Option<Arc<DisplaySession>>,
+  displayed: Option<Arc<DisplaySession>>,
   error: Option<String>,
   generation: String,
   window: WindowInfo,
@@ -571,7 +571,7 @@ impl ViewerRelay {
     Ok(())
   }
 
-  pub(crate) fn load(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<SessionState>, String> {
+  pub(crate) fn load(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<DisplaySession>, String> {
     self.ensure_session(locator, SessionPriority::Explicit, None)?;
     self.wait_for_snapshot(locator, None)
   }
@@ -580,7 +580,7 @@ impl ViewerRelay {
     &self,
     locator: &SessionLocator,
     before_event: Option<usize>,
-  ) -> Result<Arc<SessionState>, String> {
+  ) -> Result<Arc<DisplaySession>, String> {
     let mut state = self.state.lock().unwrap();
     let deadline = Instant::now() + Duration::from_secs(12);
     let epoch = state.epoch;
@@ -632,7 +632,7 @@ impl ViewerRelay {
     self: &Arc<Self>,
     locator: &SessionLocator,
     before_event: usize,
-  ) -> Result<Arc<SessionState>, String> {
+  ) -> Result<Arc<DisplaySession>, String> {
     self.load(locator)?;
     {
       let state = self.state.lock().unwrap();
@@ -646,7 +646,7 @@ impl ViewerRelay {
     self.wait_for_snapshot(locator, Some(before_event))
   }
 
-  pub(crate) fn window_info(&self, locator: &SessionLocator, loaded: &Arc<SessionState>) -> Option<WindowInfo> {
+  pub(crate) fn window_info(&self, locator: &SessionLocator, loaded: &Arc<DisplaySession>) -> Option<WindowInfo> {
     let state = self.state.lock().ok()?;
     let session = state.sessions.get(locator)?;
     session.identities.iter().find_map(|identity| {
@@ -660,7 +660,7 @@ impl ViewerRelay {
 
   /// A duplicate wake can arrive after open has already advanced the display.
   /// Only the exact immutable image is reusable, and only while healthy.
-  pub(crate) fn is_current_display(&self, locator: &SessionLocator, image: &Weak<SessionState>) -> bool {
+  pub(crate) fn is_current_display(&self, locator: &SessionLocator, image: &Weak<DisplaySession>) -> bool {
     let Some(image) = image.upgrade() else { return false };
     let Ok(state) = self.state.lock() else { return false };
     state.sessions.get(locator).is_some_and(|session| {
@@ -783,10 +783,14 @@ impl ViewerRelay {
       });
       (session.map(|s| s.window.event_offset).or(retain_from), retained)
     };
-    let mut subscription = RelaySubscription::open_window(connection, key, retain_from, before_event, retained).await?;
+    let local = crate::service_client::LocalWindow {
+      display_only: true,
+      retained,
+    };
+    let mut subscription = RelaySubscription::open_window(connection, key, retain_from, before_event, local).await?;
     let mut opening_earlier = before_event.is_some();
     loop {
-      let snapshot = subscription.next_snapshot().await?;
+      let (snapshot, source) = subscription.next_display().await?;
       let reset = {
         let mut state = self.state.lock().unwrap();
         if state.epoch != epoch || cancel.is_cancelled() {
@@ -805,7 +809,7 @@ impl ViewerRelay {
           generation: snapshot.generation,
         };
         session.estimated_bytes = snapshot.estimated_bytes;
-        let loaded = Arc::new(snapshot.loaded);
+        let loaded = Arc::new(DisplaySession::new(snapshot.loaded, source));
         session.identities.retain(|identity| identity.loaded.strong_count() > 0);
         session.identities.push(SnapshotIdentity {
           loaded: Arc::downgrade(&loaded),
@@ -832,20 +836,24 @@ impl ViewerRelay {
     &self,
     locator: &SessionLocator,
     index: usize,
-    loaded: &Arc<SessionState>,
-  ) -> Option<serde_json::Value> {
-    let state = self.state.lock().ok()?;
-    let session = state.sessions.get(locator)?;
-    if !Arc::ptr_eq(session.displayed.as_ref()?, loaded) {
-      return None;
+    inspection: &mut crate::display_session::Inspection<'_>,
+  ) -> Result<Option<serde_json::Value>, String> {
+    let state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
+    if !state
+      .sessions
+      .get(locator)
+      .and_then(|session| session.displayed.as_ref())
+      .is_some_and(|current| std::ptr::eq(current.as_ref(), inspection.display))
+    {
+      return Ok(None);
     }
     drop(state);
-    loaded.events.native(index).cloned()
+    inspection.native(index)
   }
 
   /// Only newest-page requests advance the displayed snapshot. Pagination,
   /// expanded trajectories and Inspector requests remain on that same image.
-  pub(crate) fn advance(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<SessionState>, String> {
+  pub(crate) fn advance(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<DisplaySession>, String> {
     self.load(locator)?;
     let mut state = self.state.lock().unwrap();
     let session = state
@@ -1101,9 +1109,14 @@ mod tests {
     );
     let latest = manager.advance(&locator).unwrap();
     assert_eq!(latest.events.len(), initial_count + 1);
-    assert!(manager.native(&locator, initial_count, &latest).is_some());
     assert!(
-      manager.native(&locator, 0, &initial).is_none(),
+      manager
+        .native(&locator, initial_count, &mut latest.inspect())
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+      manager.native(&locator, 0, &mut initial.inspect()).unwrap().is_none(),
       "native payload cannot cross snapshots"
     );
     server.abort();

@@ -15,11 +15,12 @@ use tokn_session_engine::RecordEdit;
 
 use crate::{
   RelayConfig,
-  service_client::RetainedWindow,
+  display_session::WindowSource,
+  service_client::{Delivery, LocalWindow, RetainedWindow},
   service_history::SizedRecord,
   service_metadata::PresentationCache,
   service_protocol::*,
-  service_source::{Expansion, PresentationSource, SessionReader, Snapshot},
+  service_source::{Expansion, NativePayloads, PresentationSource, SessionReader, Snapshot, WindowRows},
 };
 
 mod source_watch;
@@ -29,8 +30,8 @@ use source_watch::SourceWatch;
 /// before the subscription starts, in which case we read the current journal.
 struct WindowJoin {
   revision: u64,
-  prefix: Vec<SizedRecord>,
-  suffix: RetainedWindow,
+  prefix: WindowRows,
+  suffix: Option<RetainedWindow>,
 }
 
 struct FollowedSession {
@@ -82,7 +83,8 @@ async fn wait_for_reader_poll(wake: &mut watch::Receiver<()>, cancel: &Cancellat
 pub struct Service {
   index: Option<Arc<tokn_session_index::SessionIndex>>,
   config: RelayConfig,
-  sessions: Mutex<HashMap<String, Weak<FollowedSession>>>,
+  // Share the reader only with subscribers that need the same native rows.
+  sessions: Mutex<HashMap<(String, NativePayloads), Weak<FollowedSession>>>,
   catalog: Mutex<Option<(std::time::Instant, Arc<Vec<CatalogEntry>>, Vec<String>)>>,
   metadata: Arc<PresentationCache>,
   #[cfg(test)]
@@ -202,8 +204,12 @@ impl Service {
     for hint in hints {
       let key = serde_json::to_string(&(hint.provider, &hint.path, &hint.session_id))
         .expect("session source identity is serializable");
-      if let Some(session) = sessions.get(&key).and_then(Weak::upgrade) {
-        session.wake.send_replace(());
+      for ((id, _), reader) in sessions.iter() {
+        if *id == key
+          && let Some(session) = reader.upgrade()
+        {
+          session.wake.send_replace(());
+        }
       }
     }
   }
@@ -257,13 +263,25 @@ impl Service {
 
   #[cfg(test)]
   async fn follow(self: &Arc<Self>, key: &str) -> Result<Arc<FollowedSession>, String> {
-    self.follow_mode(key, false).await
+    self
+      .follow_mode(
+        key,
+        false,
+        NativePayloads::for_reader(self.config.include_native, false),
+      )
+      .await
   }
 
-  async fn follow_mode(self: &Arc<Self>, key: &str, window: bool) -> Result<Arc<FollowedSession>, String> {
+  async fn follow_mode(
+    self: &Arc<Self>,
+    key: &str,
+    window: bool,
+    native: NativePayloads,
+  ) -> Result<Arc<FollowedSession>, String> {
     let session = {
       let mut sessions = self.sessions.lock().await;
-      if let Some(session) = sessions.get(key).and_then(Weak::upgrade) {
+      let reader_key = (key.to_owned(), native);
+      if let Some(session) = sessions.get(&reader_key).and_then(Weak::upgrade) {
         session
       } else {
         sessions.retain(|_, value| value.strong_count() > 0);
@@ -281,7 +299,7 @@ impl Service {
         });
         // Reserve this key before any I/O. The weak entry counts in-flight
         // loads toward the limit without making unused readers resident.
-        sessions.insert(key.to_owned(), Arc::downgrade(&session));
+        sessions.insert(reader_key, Arc::downgrade(&session));
         let service = self.clone();
         let key = key.to_owned();
         let worker = Arc::downgrade(&session);
@@ -291,7 +309,7 @@ impl Service {
         tokio::spawn(async move {
           let result = tokio::select! {
             _ = cancel.cancelled() => return,
-            result = service.initialize_reader(&key, &cancel, window, notify) => result,
+            result = service.initialize_reader(&key, &cancel, window, native, notify) => result,
           };
           let Some(session) = worker.upgrade() else {
             return;
@@ -338,6 +356,7 @@ impl Service {
     key: &str,
     cancel: &CancellationToken,
     window: bool,
+    native: NativePayloads,
     notify: watch::Sender<()>,
   ) -> Result<(SessionReader, Option<SourceWatch>), String> {
     #[cfg(test)]
@@ -363,7 +382,6 @@ impl Service {
     } else {
       "Unknown Relay session; refresh the catalog"
     })?;
-    let native = self.config.include_native;
     let root = self
       .config
       .roots
@@ -465,14 +483,16 @@ impl Service {
     if request.version != PROTOCOL_VERSION {
       return Err("Unsupported Relay protocol version".into());
     }
-    self.respond(request.action, &mut Output::Socket(stream), None).await
+    self
+      .respond(request.action, &mut Output::Socket(stream), LocalWindow::default())
+      .await
   }
 
   pub(crate) async fn respond(
     self: &Arc<Self>,
     action: Action,
     stream: &mut Output<'_>,
-    retained: Option<RetainedWindow>,
+    local: LocalWindow,
   ) -> Result<(), String> {
     let mut providers = Vec::new();
     for root in &self.config.roots {
@@ -507,8 +527,10 @@ impl Service {
           } => (session_key, Some((retain_from, before_event))),
           _ => unreachable!(),
         };
-        let session = self.follow_mode(&session_key, window.is_some()).await?;
+        let native = NativePayloads::for_reader(self.config.include_native, local.display_only);
+        let session = self.follow_mode(&session_key, window.is_some(), native).await?;
         let selected = session.clone();
+        let LocalWindow { display_only, retained } = local;
         let mut join = tokio::task::spawn_blocking(move || {
           let mut reader = selected
             .reader
@@ -530,8 +552,9 @@ impl Service {
                     && current.records.record_at_event(start) + previous.events.records().len() == current.records.len()
                 })
           });
-          let prefix = match reader.ensure_window(window, retained.as_ref().map(|previous| &previous.events))? {
-            Expansion::Unchanged => Vec::new(),
+          let prefix = match reader.ensure_window(window, retained.as_ref(), display_only)? {
+            Expansion::Unchanged(page) if retained.is_none() => page,
+            Expansion::Unchanged(_) => WindowRows::default(),
             Expansion::Prepended(page) => {
               // This moves only the left boundary. New subscribers see the
               // expanded image. Existing readers need no duplicate reset.
@@ -547,10 +570,10 @@ impl Service {
               return Ok(None);
             }
           };
-          Ok::<_, String>(retained.map(|suffix| WindowJoin {
+          Ok::<_, String>((!prefix.is_empty() || retained.is_some()).then_some(WindowJoin {
             revision: reader.snapshot.revision,
             prefix,
-            suffix,
+            suffix: retained,
           }))
         })
         .await
@@ -607,14 +630,21 @@ impl Service {
           )
           .await?;
           if window.is_some() {
-            send(
-              stream,
+            let mut delivery = Delivery::new(
               Frame::Window {
                 event_offset,
                 has_earlier: snapshot.has_earlier || local_offset > 0,
               },
-            )
-            .await?;
+              0,
+            );
+            if display_only && snapshot.entry.provider == Provider::Codex {
+              delivery.source = Some(Box::new(WindowSource {
+                history: snapshot.records.clone(),
+                offset: local_offset,
+                include_native: self.config.include_native,
+              }));
+            }
+            send_delivery(stream, delivery).await?;
           }
           if reset {
             first_record = if window.is_some() {
@@ -646,21 +676,36 @@ impl Service {
           let joined = join.take().filter(|page| {
             reset
               && page.revision == snapshot.revision
-              && page.suffix.generation == snapshot.generation
-              && event_offset <= page.suffix.event_offset
-              && page.suffix.events.records().len() <= snapshot.records.len() - position
+              && page.suffix.as_ref().is_none_or(|suffix| {
+                suffix.generation == snapshot.generation
+                  && event_offset <= suffix.event_offset
+                  && suffix.events.records().len() <= snapshot.records.len() - position
+              })
           });
           let mut end = snapshot.records.len();
           let mut suffix = None;
           if let Some(page) = joined {
-            end -= page.suffix.events.records().len();
+            if let Some(retained) = page.suffix {
+              end -= retained.events.records().len();
+              suffix = Some(retained.events);
+            }
             // Skip any extra context before the requested window. There can
             // still be older journal rows between this page and the suffix.
-            for row in page.prefix.into_iter().take(end).skip(position) {
-              send_record(stream, row, local_offset, RecordEdit::Append).await?;
-              position += 1;
+            match page.prefix {
+              WindowRows::Full(rows) => {
+                for row in rows.into_iter().take(end).skip(position) {
+                  send_record(stream, row, local_offset, RecordEdit::Append).await?;
+                  position += 1;
+                }
+              }
+              WindowRows::Display(mut rows) if display_only && position < end.min(rows.len()) => {
+                rows.truncate(end);
+                rows.drain(..position);
+                position += rows.len();
+                send(stream, Frame::DisplayBatch { rows }).await?;
+              }
+              WindowRows::Display(_) => {}
             }
-            suffix = Some(page.suffix.events);
           }
           while position < end {
             let history = snapshot.records.clone();
@@ -769,7 +814,7 @@ async fn send_record(
 
 pub(crate) enum Output<'a> {
   Socket(&'a mut (dyn tokio::io::AsyncWrite + Send + Unpin)),
-  Local(tokio::sync::mpsc::Sender<(Frame, usize)>),
+  Local(tokio::sync::mpsc::Sender<Delivery>),
 }
 
 async fn send(stream: &mut Output<'_>, frame: Frame) -> Result<(), String> {
@@ -777,13 +822,17 @@ async fn send(stream: &mut Output<'_>, frame: Frame) -> Result<(), String> {
 }
 
 async fn send_sized(stream: &mut Output<'_>, frame: Frame, bytes: usize) -> Result<(), String> {
+  send_delivery(stream, Delivery::new(frame, bytes)).await
+}
+
+async fn send_delivery(stream: &mut Output<'_>, delivery: Delivery) -> Result<(), String> {
   // Embedded readers already validated and charged the journal encoding.
   // Move the typed value through a bounded channel, without a JSON round trip.
   tokio::time::timeout(Duration::from_secs(10), async {
     match stream {
-      Output::Socket(writer) => write_frame(writer, &frame).await,
+      Output::Socket(writer) => write_frame(writer, &delivery.frame).await,
       Output::Local(sender) => sender
-        .send((frame, bytes))
+        .send(delivery)
         .await
         .map_err(|_| "Session reader closed".to_owned()),
     }
@@ -849,7 +898,93 @@ mod tests {
   }
 
   async fn session_cancel(service: &Service, key: &str) -> CancellationToken {
-    service.sessions.lock().await[key].upgrade().unwrap().cancel.clone()
+    service.sessions.lock().await[&(key.to_owned(), NativePayloads::Disabled)]
+      .upgrade()
+      .unwrap()
+      .cancel
+      .clone()
+  }
+
+  #[tokio::test]
+  async fn inspector_omits_eventless_native_bodies_without_changing_raw_subscriptions_or_offsets() {
+    use serde_json::json;
+    use std::io::Write;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rollout-inspection.jsonl");
+    let prompt = |ordinal: u64| {
+      json!({
+        "ordinal":ordinal,"type":"event_msg","payload":{"type":"item_completed","thread_id":"inspection","turn_id":"turn",
+          "item":{"type":"UserMessage","id":format!("prompt-{ordinal}"),"content":[{"type":"text","text":"hello"}]}}
+      })
+    };
+    let duplicate = |ordinal: u64, size: usize| {
+      json!({
+        "ordinal":ordinal,"type":"response_item","payload":{"type":"message","role":"user",
+          "content":[{"type":"input_text","text":"x".repeat(size)}]}
+      })
+    };
+    let mut file = std::fs::File::create(&path).unwrap();
+    for row in [
+      json!({"ordinal":0,"type":"session_meta","payload":{"id":"inspection","history_mode":"paginated"}}),
+      json!({"ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+      prompt(2),
+      duplicate(3, 32),
+    ] {
+      writeln!(file, "{row}").unwrap();
+    }
+    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().to_owned())]);
+    config.include_native = true;
+    config.poll_interval = Duration::from_secs(60);
+    let service = Service::new(config).unwrap();
+    let key = service.catalog().await.unwrap().0[0].key.clone();
+    let connection = Connection::Embedded(service.clone());
+    let mut display = RelaySubscription::open_window(
+      &connection,
+      &key,
+      None,
+      None,
+      LocalWindow {
+        display_only: true,
+        retained: None,
+      },
+    )
+    .await
+    .unwrap();
+    let (initial, source) = display.next_display().await.unwrap();
+    let source = source.unwrap();
+    let mut raw = RelaySubscription::connect_window_from(&connection, &key, None, None)
+      .await
+      .unwrap();
+    let full = raw.next_snapshot().await.unwrap();
+    let record = full.loaded.events.records().last().unwrap();
+    assert_eq!(record.native, Some(&duplicate(3, 32)));
+    assert!(record.range.is_empty());
+    assert_eq!(
+      initial.loaded.events.records().len(),
+      full.loaded.events.records().len()
+    );
+    assert_eq!(initial.loaded.events.len(), full.loaded.events.len());
+    let earlier = source.history.iter().last().unwrap().record;
+    assert_eq!(earlier.record_id, record.record_id);
+    assert!(earlier.native.is_none());
+    drop(raw);
+
+    // The same record limit still applies. No Inspector can address this
+    // duplicate, but it must not prevent the following prompt from arriving.
+    writeln!(file, "{}", duplicate(4, MAX_NORMALIZED_RECORD_BYTES)).unwrap();
+    writeln!(file, "{}", prompt(5)).unwrap();
+    service.invalidate().await;
+    let (later, source) = tokio::time::timeout(Duration::from_secs(10), display.next_display())
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(later.generation, initial.generation);
+    assert_eq!(later.loaded.events.len(), initial.loaded.events.len() + 1);
+    let rows = source.unwrap().history;
+    assert_eq!(rows.len(), 6);
+    assert!(rows.read(4).unwrap().0.record.native.is_none());
+    assert_eq!(rows.read(5).unwrap().0.record.native, Some(prompt(5)));
   }
 
   #[tokio::test]
@@ -896,7 +1031,7 @@ mod tests {
     config.poll_interval = Duration::from_secs(60);
     let service = Service::from_index(config, index.clone()).unwrap();
     let key = serde_json::to_string(&(Provider::Codex, &path, "history")).unwrap();
-    let session = service.follow_mode(&key, true).await.unwrap();
+    let session = service.follow_mode(&key, true, NativePayloads::Disabled).await.unwrap();
     let mut changes = session.snapshots().subscribe();
     let cold = changes.borrow_and_update().clone();
     assert_eq!(cold.entry.header.title.as_deref(), Some("Indexed title"));
@@ -1042,7 +1177,7 @@ mod tests {
     let key = keys[0].clone();
     let second = tokio::spawn(async move { loader.follow(&key).await });
     tokio::time::timeout(Duration::from_secs(2), async {
-      while service.sessions.lock().await[&keys[0]].strong_count() < 2 {
+      while service.sessions.lock().await[&(keys[0].clone(), NativePayloads::Disabled)].strong_count() < 2 {
         tokio::task::yield_now().await;
       }
     })
@@ -1078,7 +1213,11 @@ mod tests {
     tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
       .await
       .expect("client drop must release the handler and cancel the reader");
-    assert!(service.sessions.lock().await[&keys[0]].upgrade().is_none());
+    assert!(
+      service.sessions.lock().await[&(keys[0].clone(), NativePayloads::Disabled)]
+        .upgrade()
+        .is_none()
+    );
 
     let mut fast = RelaySubscription::connect_window_from(&connection, &keys[1], None, None)
       .await

@@ -1,6 +1,7 @@
 //! Selection is orthogonal to richness. Unloaded work is represented by inner
 //! group summaries; complete child membership is delivered only for interests.
 use super::{DisplayRow, Projection};
+use crate::service::{FoldedWork, WorkMember};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,38 +35,28 @@ fn key(value: &Value) -> &str {
 #[derive(Clone)]
 pub(super) enum Semantic {
   Ready(Value),
-  Folded(std::sync::Arc<crate::model::EventSummary>),
-}
-
-struct Member<'a> {
-  kind: &'a str,
-  tool: Option<&'a str>,
-  status: Option<&'a str>,
-  exit_code: Option<i64>,
-  routine: bool,
-  error: bool,
-  hidden: bool,
+  Folded(FoldedWork),
 }
 
 impl Semantic {
   pub(super) fn into_value(self) -> Value {
     match self {
       Self::Ready(value) => value,
-      Self::Folded(card) => json!(card.as_ref()),
+      Self::Folded(step) => json!(step.summary()),
     }
   }
 
   fn key(&self) -> &str {
     match self {
       Self::Ready(value) => key(value),
-      Self::Folded(card) => &card.event_key,
+      Self::Folded(step) => &step.key,
     }
   }
 
   fn kind(&self) -> &str {
     match self {
       Self::Ready(value) => value["type"].as_str().unwrap_or("event"),
-      Self::Folded(card) => &card.event_type,
+      Self::Folded(step) => step.kind(),
     }
   }
 
@@ -73,13 +64,13 @@ impl Semantic {
     self.kind() == "message"
       && match self {
         Self::Ready(item) => item["role"] == "user" && item["is_hidden"] != true && item["prompt_continuation"] != true,
-        Self::Folded(card) => card.role.as_deref() == Some("user") && !card.is_hidden && !card.prompt_continuation,
+        Self::Folded(_) => false,
       }
   }
 
-  fn member(&self) -> Member<'_> {
+  fn member(&self) -> WorkMember<'_> {
     match self {
-      Self::Ready(value) => Member {
+      Self::Ready(value) => WorkMember {
         kind: self.kind(),
         tool: value["tool"]["kind"].as_str(),
         status: value["tool"]["status"].as_str(),
@@ -88,23 +79,20 @@ impl Semantic {
         error: value["is_error"] == true,
         hidden: value["is_hidden"] == true,
       },
-      Self::Folded(card) => Member {
-        kind: &card.event_type,
-        tool: card.tool.as_ref().map(|tool| tool.kind.as_str()),
-        status: card.tool.as_ref().map(|tool| tool.status.as_str()),
-        exit_code: card.tool.as_ref().and_then(|tool| tool.exit_code),
-        routine: card.is_bookkeeping,
-        error: card.is_error == Some(true),
-        hidden: card.is_hidden,
-      },
+      Self::Folded(step) => step.member(),
     }
   }
 }
 
-fn group_summary(members: &[&Semantic]) -> Value {
-  let mut summary = match members[0] {
+fn group_summary<'a>(members: impl IntoIterator<Item = &'a Semantic>) -> Value {
+  let mut members = members.into_iter().peekable();
+  let first = *members.peek().expect("nonempty activity group");
+  let mut summary = match first {
     Semantic::Ready(value) => json!({"provider": value["provider"], "timestamp": value["timestamp"]}),
-    Semantic::Folded(card) => json!({"provider":card.provider,"timestamp":card.timestamp}),
+    Semantic::Folded(step) => {
+      let (provider, timestamp) = step.origin();
+      json!({"provider":provider,"timestamp":timestamp})
+    }
   };
   let mut routine = true;
   let mut substantive = 0;
@@ -156,7 +144,7 @@ fn group_summary(members: &[&Semantic]) -> Value {
     })
     .collect::<Vec<_>>()
     .join(", ");
-  summary["event_key"] = json!(format!("activity:{}", members[0].key()));
+  summary["event_key"] = json!(format!("activity:{}", first.key()));
   summary["type"] = json!("activity_group");
   summary["title"] = json!("Activity");
   summary["summary"] = json!(text);
@@ -165,12 +153,6 @@ fn group_summary(members: &[&Semantic]) -> Value {
   summary["is_error"] = json!(failed);
   summary["is_hidden"] = json!(false);
   summary["is_bookkeeping"] = json!(routine);
-  summary["child_keys"] = Value::Array(
-    members
-      .iter()
-      .map(|item| Value::String(item.key().to_owned()))
-      .collect(),
-  );
   if substantive == 1
     && let Some(tool) = single_tool
   {
@@ -249,11 +231,11 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
     scope.turn_key = semantic.get(start).map(|item| item.key().to_owned());
   }
   let selected = &semantic[start..];
-  let by_key: HashMap<_, _> = selected.iter().map(|item| (item.key(), item)).collect();
+  let by_key: HashMap<_, _> = selected.iter().enumerate().map(|(i, item)| (item.key(), i)).collect();
   let interests: HashSet<_> = scope.group_keys.iter().map(String::as_str).collect();
   // Resolve membership first and then walk the semantic order once. A
   // question, message or error inside an expanded group still has one ID.
-  let mut folded = HashSet::new();
+  let mut folded = vec![false; selected.len()];
   let mut groups = HashMap::new();
   let mut roots = Vec::new();
   for row in std::mem::take(&mut projection.rows) {
@@ -272,44 +254,47 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
       }
       continue;
     }
-    let children = root["child_keys"]
-      .as_array()
-      .into_iter()
-      .flatten()
-      .filter_map(|id| by_key.get(id.as_str()?).copied());
+    // Reuse the trajectory's owned keys in each activity group. Membership
+    // uses the semantic position so it never needs another copy of the key.
+    let Value::Array(children) = root["child_keys"].take() else {
+      continue;
+    };
     let mut outer_keys = Vec::new();
     let mut block = Vec::new();
-    let mut flush = |block: &mut Vec<&Semantic>, outer_keys: &mut Vec<String>| {
-      if block.is_empty() {
-        return;
-      }
-      let group = group_summary(block);
+    let mut flush = |block: &mut Vec<(usize, Value)>, outer_keys: &mut Vec<Value>| {
+      let Some(&(first, _)) = block.first() else { return };
+      let mut group = group_summary(block.iter().map(|(position, _)| &selected[*position]));
       let group_key = key(&group);
-      outer_keys.push(group_key.to_owned());
+      outer_keys.push(Value::String(group_key.to_owned()));
       if !include_all && !interests.contains(group_key) {
-        folded.extend(
-          block
-            .iter()
-            .filter(|item| !matches!(item.kind(), "question_request" | "question_reply" | "error"))
-            .map(|item| item.key().to_owned()),
-        );
+        for &(position, _) in block.iter() {
+          if !matches!(
+            selected[position].kind(),
+            "question_request" | "question_reply" | "error"
+          ) {
+            folded[position] = true;
+          }
+        }
       }
-      groups.insert(block[0].key().to_owned(), Semantic::Ready(group));
-      block.clear();
+      group["child_keys"] = Value::Array(block.drain(..).map(|(_, id)| id).collect());
+      groups.insert(first, Semantic::Ready(group));
     };
-    for child in children {
-      if child.kind() == "message" {
+    for id in children {
+      let Some(&position) = id.as_str().and_then(|key| by_key.get(key)) else {
+        continue;
+      };
+      if selected[position].kind() == "message" {
         flush(&mut block, &mut outer_keys);
-        outer_keys.push(child.key().to_owned());
+        outer_keys.push(id);
       } else {
-        block.push(child);
+        block.push((position, id));
       }
     }
     flush(&mut block, &mut outer_keys);
     if outer_keys.is_empty() {
       continue;
     }
-    root["child_keys"] = json!(outer_keys);
+    root["child_keys"] = Value::Array(outer_keys);
     roots.push(DisplayRow::Summary(root));
   }
   let mut delivered = Vec::new();
@@ -341,9 +326,9 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
   }
   // Move each selected item once. Standalone and unfamiliar shapes stay
   // visible. An inner group occupies its first member's position.
-  for item in semantic.into_iter().skip(start) {
-    let group = groups.remove(item.key());
-    if !folded.contains(item.key()) {
+  for (position, item) in semantic.into_iter().skip(start).enumerate() {
+    let group = groups.remove(&position);
+    if !folded[position] {
       delivered.push(item);
     }
     delivered.extend(group);
@@ -458,14 +443,14 @@ mod tests {
       json!({"type":"lifecycle","is_bookkeeping":true,"is_error":true}),
     ] {
       assert!(
-        group_summary(&[&Semantic::Ready(command.clone()), &Semantic::Ready(sibling)])
+        group_summary([&Semantic::Ready(command.clone()), &Semantic::Ready(sibling)])
           .get("single_tool_key")
           .is_none()
       );
     }
     command["is_hidden"] = json!(true);
     assert!(
-      group_summary(&[&Semantic::Ready(command)])
+      group_summary([&Semantic::Ready(command)])
         .get("single_tool_key")
         .is_none()
     );

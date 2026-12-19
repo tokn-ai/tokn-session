@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::display_session::{DisplaySession, Inspection, encoded_size};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,7 +17,7 @@ use tokn_session_core::{
 };
 #[cfg(test)]
 use tokn_session_core::{LoadedSession, assemble_tool_operations};
-use tokn_session_engine::{ActivitySummary, Events, SessionState};
+use tokn_session_engine::{ActivitySummary, Events};
 use tokn_session_index::{
   IndexedSession, SessionBaselineCompletionRequest, SessionIndex, SessionIndexError, SessionKey as IndexedSessionKey,
   SessionMetadata, SessionProgress, SourceCursorPrecondition, SourceKey, SourceReplacement, SourceState,
@@ -42,6 +43,7 @@ use tokn_session_engine::Activity;
 mod agent_activity;
 mod compaction;
 mod event_filter;
+pub(crate) use event_filter::metadata_needs_body;
 mod goal_projection;
 mod grok_project_override;
 mod image_resources;
@@ -84,7 +86,7 @@ mod timeline;
 use timeline::*;
 mod trajectory_state;
 mod windows;
-pub(crate) use windows::{DisplayImage, SemanticRow, UpdatePayloads};
+pub(crate) use windows::{DisplayImage, FoldedWork, SemanticRow, UpdatePayloads, WorkMember};
 mod zcode_mcp_apply;
 mod zcode_subagent_config;
 pub use zcode_mcp_apply::{
@@ -371,7 +373,7 @@ impl IndexProgressStore {
 struct CachedSession {
   locator: SessionLocator,
   source_revision: SourceRevision,
-  loaded: Arc<SessionState>,
+  loaded: Arc<DisplaySession>,
   retained_start: Option<usize>,
 }
 
@@ -3168,23 +3170,24 @@ impl ViewerService {
     let loaded = self.load_verified(&locator)?;
     let identity = self.window_identity(&locator, &loaded, request.event_key.starts_with("window.v1."))?;
     let local_key = identity.local_key(&request.event_key)?;
-    let (detail, native_envelope) = self.load_event_detail_local(&locator, &loaded, local_key)?;
+    let (detail, native_envelope) = self.load_event_detail_local(&locator, &mut loaded.inspect(), local_key)?;
     Ok(identity.detail(detail, native_envelope))
   }
 
   fn load_event_detail_local(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<SessionState>,
+    inspection: &mut Inspection<'_>,
     event_key: String,
   ) -> Result<(EventDetail, bool), String> {
+    let loaded = inspection.display;
     if event_key.starts_with("trajectory.v1.") {
       let start_source_event_index = decode_trajectory_key(&event_key)?;
       let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
       let trajectory = trajectory_for_start_with_models(&loaded.events, start_source_event_index, &models)
         .ok_or_else(|| "trajectory key is outside the session".to_string())?;
-      let mut detail = trajectory_detail(event_key, &trajectory, &loaded.events)?;
-      if let Some(native) = self.relay_native_detail(locator, loaded, &trajectory.sources)? {
+      let mut detail = trajectory_detail(event_key, &trajectory, inspection)?;
+      if let Some(native) = self.relay_native_detail(locator, inspection, &trajectory.sources)? {
         detail.native = Some(native);
       }
       return Ok((detail, true));
@@ -3195,11 +3198,10 @@ impl ViewerService {
       let mut detail = event_detail(
         encode_event_key(source_event_index),
         &AgentEvent::Compaction(operation.event),
-        &loaded.events,
         source_event_index,
       )?;
       let mut native_envelope = false;
-      if let Some(native) = self.relay_native_detail(locator, loaded, &operation.source_event_indices)? {
+      if let Some(native) = self.relay_native_detail(locator, inspection, &operation.source_event_indices)? {
         detail.native = Some(native);
         native_envelope = true;
       }
@@ -3208,32 +3210,29 @@ impl ViewerService {
     let entry = base_timeline_entry_for_source(&loaded.events, source_event_index)
       .ok_or_else(|| "event key is outside the session".to_string())?;
 
-    self.timeline_entry_detail(&locator, &loaded, entry)
+    self.timeline_entry_detail(locator, inspection, entry)
   }
 
   fn timeline_entry_detail(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<SessionState>,
+    inspection: &mut Inspection<'_>,
     entry: TimelineEntry,
   ) -> Result<(EventDetail, bool), String> {
+    let loaded = inspection.display;
     match entry {
       TimelineEntry::Event { source_event_index } => {
-        let event = loaded.events.display_event(source_event_index);
-        let mut detail = event_detail(
-          encode_event_key(source_event_index),
-          event,
-          &loaded.events,
-          source_event_index,
-        )?;
+        let display = loaded.events.display_event(source_event_index);
+        let event = inspection.detail_event(source_event_index, display)?;
+        let mut detail = event_detail(encode_event_key(source_event_index), event, source_event_index)?;
         if self.relay.covers(locator.provider) && event.allows_native_detail() {
           if let Some(range) = loaded.events.text_sources(source_event_index)
-            && let Some(native) = self.relay_native_detail(locator, loaded, &range.collect::<Vec<_>>())?
+            && let Some(native) = self.relay_native_detail(locator, inspection, &range.collect::<Vec<_>>())?
           {
             detail.native = Some(native);
             return Ok((detail, true));
           }
-          if let Some(native) = self.relay.native(locator, source_event_index, loaded) {
+          if let Some(native) = self.relay.native(locator, source_event_index, inspection)? {
             detail.native = Some(bounded_detail_value(native, "native")?);
           }
         }
@@ -3243,8 +3242,9 @@ impl ViewerService {
         source_event_index,
         operation,
       } => {
+        let operation = inspection.detail_tool(&operation)?;
         let mut detail = tool_operation_detail(encode_event_key(source_event_index), &operation, &loaded.events)?;
-        if let Some(native) = self.relay_native_detail(locator, loaded, &operation.source_event_indices)? {
+        if let Some(native) = self.relay_native_detail(locator, inspection, &operation.source_event_indices)? {
           detail.native = Some(native);
         }
         Ok((detail, true))
@@ -3253,9 +3253,9 @@ impl ViewerService {
         let mut detail = trajectory_detail(
           encode_trajectory_key(trajectory.start_source_event_index),
           &trajectory,
-          &loaded.events,
+          inspection,
         )?;
-        if let Some(native) = self.relay_native_detail(locator, loaded, &trajectory.sources)? {
+        if let Some(native) = self.relay_native_detail(locator, inspection, &trajectory.sources)? {
           detail.native = Some(native);
         }
         Ok((detail, true))
@@ -3266,7 +3266,7 @@ impl ViewerService {
   fn relay_native_detail(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<SessionState>,
+    inspection: &mut Inspection<'_>,
     indices: &[usize],
   ) -> Result<Option<Value>, String> {
     if !self.relay.covers(locator.provider) {
@@ -3276,7 +3276,7 @@ impl ViewerService {
     let mut bytes: usize = 0;
     let mut truncated = indices.len() > MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS;
     for &index in indices.iter().take(MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS) {
-      let Some(native) = self.relay.native(locator, index, loaded) else {
+      let Some(native) = self.relay.native(locator, index, inspection)? else {
         continue;
       };
       let record = bounded_detail_value_with_limit(
@@ -3301,7 +3301,7 @@ impl ViewerService {
     .map(Some)
   }
 
-  fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<SessionState>, String> {
+  fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<DisplaySession>, String> {
     self.check_session_scope(&encode_session_key(locator)?)?;
     if self.relay.covers(locator.provider) {
       return self.relay.load(locator);
@@ -3320,7 +3320,7 @@ impl ViewerService {
     }
 
     let revision_before = source_revision(locator);
-    let loaded = Arc::new(SessionState::from(self.repository.load_session(locator)?));
+    let loaded = Arc::new(DisplaySession::new(self.repository.load_session(locator)?.into(), None));
     if loaded.reference.id != locator.session_id {
       return Err("session key no longer matches its source record".to_string());
     }
@@ -3345,15 +3345,10 @@ impl ViewerService {
   }
 }
 
-fn event_detail(
-  event_key: String,
-  event: &AgentEvent,
-  events: &Events,
-  source_event_index: usize,
-) -> Result<EventDetail, String> {
+fn event_detail(event_key: String, event: &AgentEvent, source_event_index: usize) -> Result<EventDetail, String> {
   let mut detail = source_event_detail(event_key, event)?;
   if !detail.is_hidden && detail.event.get("redacted") != Some(&Value::Bool(true)) {
-    detail.tool_output = tool_output_preview(events, source_event_index);
+    detail.tool_output = tool_output_preview(event, source_event_index);
   }
   Ok(detail)
 }
@@ -3444,7 +3439,12 @@ fn tool_operation_detail(event_key: String, operation: &ToolOperation, events: &
 /// Builds one bounded inspector payload over all raw source records represented
 /// by a synthetic trajectory. Source rows retain their own ordinary event keys
 /// so this aggregate never becomes a second identity layer for those records.
-fn trajectory_detail(event_key: String, trajectory: &Trajectory, events: &Events) -> Result<EventDetail, String> {
+fn trajectory_detail(
+  event_key: String,
+  trajectory: &Trajectory,
+  inspection: &mut Inspection<'_>,
+) -> Result<EventDetail, String> {
+  let events = &inspection.display.events;
   let source_event_indices = trajectory.sources.as_ref();
   let source_event_count = source_event_indices.len();
   let mut normalized_records = Vec::new();
@@ -3465,7 +3465,8 @@ fn trajectory_detail(event_key: String, trajectory: &Trajectory, events: &Events
       native_truncated = true;
       continue;
     };
-    let detail = event_detail(encode_event_key(source_event_index), event, events, source_event_index)?;
+    let event = inspection.detail_event(source_event_index, event)?;
+    let detail = event_detail(encode_event_key(source_event_index), event, source_event_index)?;
     let normalized_record = bounded_detail_value_with_limit(
       json!({
         "event_key": detail.event_key,
@@ -3551,9 +3552,7 @@ fn trajectory_detail_record_budget() -> usize {
 }
 
 fn serialized_value_size(value: &Value, representation: &'static str) -> Result<usize, String> {
-  serde_json::to_vec(value)
-    .map(|value| value.len())
-    .map_err(|error| format!("failed to size {representation}: {error}"))
+  encoded_size(value).map_err(|error| format!("failed to size {representation}: {error}"))
 }
 
 fn tool_operation_native_detail(operation: &ToolOperation, events: &Events) -> Option<Value> {
@@ -4610,6 +4609,22 @@ fn message_content_revision(text: &str) -> String {
   format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+fn tool_operation_timestamp(operation: &ToolOperation) -> Option<&str> {
+  if operation.is_finished() {
+    operation.updated_at.as_deref().or(operation.started_at.as_deref())
+  } else {
+    operation.started_at.as_deref().or(operation.updated_at.as_deref())
+  }
+}
+
+fn tool_operation_error(operation: &ToolOperation) -> Option<bool> {
+  // A failed assembled operation is the only case where a missing provider
+  // error flag becomes true.
+  operation
+    .is_error
+    .or(matches!(operation.status, ToolOperationStatus::Failed).then_some(true))
+}
+
 fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOperation) -> EventSummary {
   let tool = tool_operation_card_summary(operation);
   let title = truncate(
@@ -4637,11 +4652,7 @@ fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOpera
     event_key: encode_event_key(source_event_index),
     event_type: "tool_call".to_string(),
     provider: viewer_provider(operation.provider),
-    timestamp: if operation.is_finished() {
-      operation.updated_at.clone().or_else(|| operation.started_at.clone())
-    } else {
-      operation.started_at.clone().or_else(|| operation.updated_at.clone())
-    },
+    timestamp: tool_operation_timestamp(operation).map(str::to_owned),
     // A logical operation has an explicit derived status. Exposing the source
     // record phase here would recreate the old `finished` ambiguity.
     delivery: None,
@@ -4653,11 +4664,7 @@ fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOpera
     content_revision: image_resources::operation_image_revision(operation),
     is_hidden: false,
     is_bookkeeping: false,
-    // Preserve an unspecified provider error state. A failed assembled
-    // operation is the only case where we need to synthesize `true`.
-    is_error: operation
-      .is_error
-      .or(matches!(operation.status, ToolOperationStatus::Failed).then_some(true)),
+    is_error: tool_operation_error(operation),
     tool: Some(Box::new(tool)),
     usage: None,
     reasoning: None,
@@ -5106,8 +5113,8 @@ fn present_string(value: Option<&str>) -> Option<&str> {
   value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn tool_output_preview(events: &Events, index: usize) -> Option<ToolOutputPreview> {
-  let origin = events.get(index).and_then(tool_event)?;
+fn tool_output_preview(event: &AgentEvent, index: usize) -> Option<ToolOutputPreview> {
+  let origin = tool_event(event)?;
   projected_event_output(origin).map(|sections| bound_tool_output(sections, index))
 }
 
@@ -5479,9 +5486,7 @@ fn bounded_detail_value_with_limit(
   limit_bytes: usize,
 ) -> Result<Value, String> {
   crate::images::sanitize_display_value(&mut value);
-  let original_size_bytes = serde_json::to_vec(&value)
-    .map_err(|error| format!("failed to size {representation} detail: {error}"))?
-    .len();
+  let original_size_bytes = serialized_value_size(&value, representation)?;
   if original_size_bytes <= limit_bytes {
     return Ok(value);
   }
@@ -11095,7 +11100,7 @@ mod tests {
       Phase::Finished,
       Some(Value::String(text.clone())),
     );
-    let output = tool_output_preview(&project(std::slice::from_ref(&event)), 0).unwrap();
+    let output = tool_output_preview(&event, 0).unwrap();
 
     assert!(output.truncated);
     assert_eq!(output.original_size_bytes, text.len());

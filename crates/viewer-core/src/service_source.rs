@@ -10,20 +10,25 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tokn_session_core::{NormalizedRecord, Provider, SessionHeader, SessionRef};
-use tokn_session_engine::{Events, PromptTracker};
+use tokn_session_engine::PromptTracker;
 use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSessionSource};
 
 use crate::{
+  service_client::RetainedWindow,
   service_history::{History, SizedRecord, check_cancelled},
   service_protocol::CatalogEntry,
 };
 use tokn_session_relay::{JsonlReader as FileState, RecordOperation, RelayRecord, SessionContext};
+
+mod codex_page;
+use codex_page::{CodexEnvelope, WindowPage};
 
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone)]
 pub(crate) struct Snapshot {
+  native: NativePayloads,
   pub generation: String,
   pub revision: u64,
   pub records: History,
@@ -34,9 +39,40 @@ pub(crate) struct Snapshot {
   pub has_earlier: bool,
 }
 
+/// A prepared page is either a complete Relay delivery or compact local
+/// observations with journal-relative event starts. Only the latter can be
+/// moved as one batch, under the source verified at the window boundary.
+pub(crate) enum WindowRows {
+  Full(Vec<SizedRecord>),
+  Display(Vec<(NormalizedRecord, usize)>),
+}
+
+impl Default for WindowRows {
+  fn default() -> Self {
+    Self::Full(Vec::new())
+  }
+}
+
+impl WindowRows {
+  fn anchor(&self, base: usize) -> Option<(String, usize)> {
+    let id = match self {
+      Self::Full(rows) => &rows.first()?.0.record.record_id,
+      Self::Display(rows) => &rows.first()?.0.record_id,
+    };
+    Some((id.clone(), base))
+  }
+
+  pub fn is_empty(&self) -> bool {
+    match self {
+      Self::Full(rows) => rows.is_empty(),
+      Self::Display(rows) => rows.is_empty(),
+    }
+  }
+}
+
 pub(crate) enum Expansion {
-  Unchanged,
-  Prepended(Vec<SizedRecord>),
+  Unchanged(WindowRows),
+  Prepended(WindowRows),
   Rebuilt,
 }
 
@@ -51,26 +87,14 @@ fn prompt_count(records: &[NormalizedRecord], limit: usize) -> usize {
     .count()
 }
 
-fn codex_records(reference: &SessionRef, records: Vec<NormalizedRecord>) -> Vec<RelayRecord> {
-  let context = SessionContext::from_session_ref(Provider::Codex, reference);
-  let topic = format!("codex.{}", context.session_id);
-  records
-    .into_iter()
-    .map(|record| RelayRecord {
-      path: reference.path.clone(),
-      topic: topic.clone(),
-      session: context.clone(),
-      operation: RecordOperation::Upsert,
-      record,
-    })
-    .collect()
+type RecordShape = ([u8; 32], usize);
+
+fn shape(record: &NormalizedRecord) -> RecordShape {
+  (Sha256::digest(record.record_id.as_bytes()).into(), record.events.len())
 }
 
-fn shapes(records: &[NormalizedRecord]) -> Vec<([u8; 32], usize)> {
-  records
-    .iter()
-    .map(|record| (Sha256::digest(record.record_id.as_bytes()).into(), record.events.len()))
-    .collect()
+fn shapes(records: &[NormalizedRecord]) -> Vec<RecordShape> {
+  records.iter().map(shape).collect()
 }
 
 fn generation() -> String {
@@ -92,6 +116,25 @@ pub(crate) enum PresentationSource {
   Index,
 }
 
+/// Inspector can only address a native payload through a displayed event.
+/// A raw subscriber can also address the records with no events.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NativePayloads {
+  Disabled,
+  Records,
+  Inspector,
+}
+
+impl NativePayloads {
+  pub fn for_reader(enabled: bool, display_only: bool) -> Self {
+    match (enabled, display_only) {
+      (false, _) => Self::Disabled,
+      (true, false) => Self::Records,
+      (true, true) => Self::Inspector,
+    }
+  }
+}
+
 pub(crate) struct SessionReader {
   file: Option<FileState>,
   database: Option<OpenCodeSessionSource>,
@@ -103,10 +146,13 @@ pub(crate) struct SessionReader {
   root: PathBuf,
   version: Vec<Option<FileVersion>>,
   codex_history: Option<tokn_session_codex::CodexHistoryReader>,
+  // Single-use transfer, never part of a snapshot. A subsequent publish
+  // invalidates the page before any subscriber can take stale rows.
+  opening_rows: WindowRows,
   window_anchor: Option<(String, usize)>,
   // One full anchor per window. Compare the remaining identities without
   // retaining the same source path thousands of times.
-  window_shapes: Vec<([u8; 32], usize)>,
+  window_shapes: Vec<RecordShape>,
   cancel: Option<CancellationToken>,
   pub snapshot: Snapshot,
 }
@@ -114,18 +160,26 @@ pub(crate) struct SessionReader {
 impl SessionReader {
   #[cfg(test)]
   pub fn new(entry: CatalogEntry, native: bool, root: PathBuf) -> Result<Self, String> {
-    Self::open(entry, native, root, None, false, PresentationSource::Provider)
+    Self::open(
+      entry,
+      NativePayloads::for_reader(native, false),
+      root,
+      None,
+      false,
+      PresentationSource::Provider,
+    )
   }
 
   pub fn open(
     entry: CatalogEntry,
-    native: bool,
+    payloads: NativePayloads,
     root: PathBuf,
     cancel: Option<CancellationToken>,
     window: bool,
     presentation: PresentationSource,
   ) -> Result<Self, String> {
     check_cancelled(cancel.as_ref())?;
+    let native = payloads != NativePayloads::Disabled;
     let mut reader = Self {
       file: if entry.provider == Provider::Pi {
         Some(FileState::for_snapshot(
@@ -165,10 +219,12 @@ impl SessionReader {
           )
         }
       }),
+      opening_rows: WindowRows::default(),
       window_anchor: None,
       window_shapes: Vec::new(),
       cancel,
       snapshot: Snapshot {
+        native: payloads,
         generation: generation(),
         revision: 0,
         records: History::new()?,
@@ -179,7 +235,11 @@ impl SessionReader {
       },
     };
     let _stage = crate::timing::stage("initial_read");
-    reader.poll()?;
+    if window && reader.codex_history.is_some() {
+      reader.open_codex_window()?;
+    } else {
+      reader.poll()?;
+    }
     Ok(reader)
   }
 
@@ -193,17 +253,24 @@ impl SessionReader {
   #[cfg(test)]
   fn ensure_history(&mut self, window: Option<(Option<usize>, Option<usize>)>) -> Result<bool, String> {
     self
-      .ensure_window(window, None)
-      .map(|expansion| !matches!(expansion, Expansion::Unchanged))
+      .ensure_window(window, None, false)
+      .map(|expansion| !matches!(expansion, Expansion::Unchanged(_)))
   }
 
   pub fn ensure_window(
     &mut self,
     window: Option<(Option<usize>, Option<usize>)>,
-    retained_events: Option<&Events>,
+    retained_events: Option<&RetainedWindow>,
+    display_only: bool,
   ) -> Result<Expansion, String> {
+    // Opening rows have already shed cold fields. A full subscriber must
+    // always read the complete envelopes, even when it wins the first poll.
+    let mut opening = std::mem::take(&mut self.opening_rows);
+    if !display_only {
+      opening = WindowRows::default();
+    }
     if !self.snapshot.has_earlier {
-      return Ok(Expansion::Unchanged);
+      return Ok(Expansion::Unchanged(opening));
     }
     let retained = self.snapshot.records.retained_turns(0);
     let needed = match window {
@@ -216,11 +283,12 @@ impl SessionReader {
       None => usize::MAX,
     };
     if needed == 0 {
-      return Ok(Expansion::Unchanged);
+      return Ok(Expansion::Unchanged(opening));
     }
+    drop(opening);
     let _stage = crate::timing::stage("expand_history");
     if needed != usize::MAX
-      && let Some(prefix) = self.prepend_history(needed, retained_events)?
+      && let Some(prefix) = self.prepend_history(needed, retained_events, display_only)?
     {
       return Ok(Expansion::Prepended(prefix));
     }
@@ -228,7 +296,12 @@ impl SessionReader {
     Ok(Expansion::Rebuilt)
   }
 
-  fn prepend_history(&mut self, needed: usize, retained: Option<&Events>) -> Result<Option<Vec<SizedRecord>>, String> {
+  fn prepend_history(
+    &mut self,
+    needed: usize,
+    retained: Option<&RetainedWindow>,
+    display_only: bool,
+  ) -> Result<Option<WindowRows>, String> {
     check_cancelled(self.cancel.as_ref())?;
     let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
     let reader = self.codex_history.as_mut().ok_or("Missing lazy Codex reader")?;
@@ -238,30 +311,25 @@ impl SessionReader {
       check_cancelled(self.cancel.as_ref())?;
       let mut missing = 0;
       let mut fresh = None;
-      reader.try_prepend(&source, prompts, turns, |mut reference, records, start| {
+      let page = WindowPage::new(&self.snapshot, retained, self.cancel.as_ref(), display_only);
+      reader.try_prepend_into(&source, prompts, turns, page, |_, mut page, start| {
+        let staged = page.staged_prefix()?;
         if start > 0 {
-          missing = needed - prompt_count(&records, needed);
+          missing = needed.saturating_sub(staged.prompts());
           if missing > 0 {
             return Ok(false);
           }
         }
         let snapshot = &mut self.snapshot;
-        if reference.id != snapshot.entry.header.id {
-          return Err("Codex session identity changed while reading an earlier page".into());
-        }
-        reference.path = snapshot.entry.header.path.clone();
-        let mut prefix = shapes(&records);
         let base = snapshot
           .event_base
-          .checked_sub(prefix.iter().map(|(_, events)| events).sum::<usize>())
+          .checked_sub(staged.events())
           .ok_or("Codex history position overflow")?;
-        let anchor = records.first().map(|record| (record.record_id.clone(), base));
-        let records = codex_records(&reference, records);
-        let (history, page) = snapshot.records.with_prefix(records, retained, self.cancel.as_ref())?;
-        fresh = Some(page);
+        let (history, rows, mut prefix) = page.commit()?;
+        self.window_anchor = rows.anchor(base);
+        fresh = Some(rows);
         prefix.append(&mut self.window_shapes);
         self.window_shapes = prefix;
-        self.window_anchor = anchor;
         snapshot.records = history;
         snapshot.event_base = base;
         snapshot.has_earlier = start > 0;
@@ -454,6 +522,25 @@ impl SessionReader {
     result
   }
 
+  /// The reader is still private. A failed decode, journal write or final
+  /// validation drops the whole reader, including the unpublished page.
+  fn open_codex_window(&mut self) -> Result<(), String> {
+    let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
+    let mut page = WindowPage::new(&self.snapshot, None, self.cancel.as_ref(), true);
+    let reader = self.codex_history.as_mut().ok_or("Missing lazy Codex reader")?;
+    let update = reader.open_window_into(&source, &mut page)?;
+    let base = usize::try_from(update.source_start.unwrap_or(0)).map_err(|_| "Codex history position overflow")?;
+    let (history, rows, shapes) = page.commit()?;
+    self.snapshot.records = history;
+    self.snapshot.event_base = base;
+    self.snapshot.has_earlier = base > 0;
+    self.window_anchor = rows.anchor(base);
+    self.window_shapes = shapes;
+    self.opening_rows = rows;
+    self.publish_codex(update.reference);
+    Ok(())
+  }
+
   fn poll_codex_history(&mut self) -> Result<bool, String> {
     let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
     let Some(update) = self.codex_history.as_mut().unwrap().poll(&source)? else {
@@ -513,12 +600,18 @@ impl SessionReader {
       }
       anchor = update.records.first().map(|record| (record.record_id.clone(), base));
     }
-    let records = codex_records(&update.reference, update.records);
+    let envelope = CodexEnvelope::new(&update.reference, self.snapshot.native);
+    let records = update
+      .records
+      .into_iter()
+      .map(|row| envelope.wrap(row))
+      .collect::<Vec<_>>();
     let generation = self.snapshot.generation.clone();
     self.commit_records(&records, update.reset)?;
     if preserve {
       self.snapshot.generation = generation;
     }
+    self.opening_rows = WindowRows::default();
     self.snapshot.event_base = base;
     self.snapshot.has_earlier = update.source_start.is_some_and(|start| start > 0);
     self.window_anchor = anchor;
@@ -527,16 +620,20 @@ impl SessionReader {
     } else {
       self.window_shapes.extend(shapes);
     }
+    self.publish_codex(update.reference);
+    Ok(true)
+  }
+
+  fn publish_codex(&mut self, reference: SessionRef) {
     if self.presentation == PresentationSource::Provider {
-      self.snapshot.entry.header.title = update.reference.title;
-      self.snapshot.entry.header.preview = update.reference.preview;
+      self.snapshot.entry.header.title = reference.title;
+      self.snapshot.entry.header.preview = reference.preview;
     }
-    self.snapshot.entry.header.cwd = update.reference.cwd;
-    self.snapshot.entry.header.parent_session_id = update.reference.parent_session_id;
+    self.snapshot.entry.header.cwd = reference.cwd;
+    self.snapshot.entry.header.parent_session_id = reference.parent_session_id;
     self.snapshot.revision += 1;
     self.snapshot.error = None;
     self.file = None;
-    Ok(true)
   }
 
   fn poll_grouped_file(&mut self, version: Vec<Option<FileVersion>>) -> Result<bool, String> {

@@ -229,14 +229,11 @@ mod tests {
       assert!(!cards[0].compaction.as_ref().unwrap().has_summary);
       let semantic_cards: Vec<_> = semantic
         .iter()
-        .map(|row| match row {
-          crate::service::SemanticRow::Visible(i) => &page.events[*i],
-          crate::service::SemanticRow::Folded(summary) => summary.as_ref(),
-        })
-        .filter(|event| event.event_type == "compaction")
+        .map(|row| row.value(&page))
+        .filter(|event| event["type"] == "compaction")
         .collect();
       assert_eq!(semantic_cards.len(), 1);
-      assert_eq!(semantic_cards[0].event_key, stable_key);
+      assert_eq!(semantic_cards[0]["event_key"], stable_key);
       let detail = payloads
         .details
         .iter()

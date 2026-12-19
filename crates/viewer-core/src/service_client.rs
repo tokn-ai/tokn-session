@@ -1,10 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use tokio::net::TcpStream;
-use tokn_session_core::{Provider, SessionHistoryStatus, SessionRef};
-use tokn_session_engine::{Events, RecordEdit, SessionState};
+use tokn_session_core::{NormalizedRecord, Provider, SessionHistoryStatus, SessionRef};
+use tokn_session_engine::{Events, RecordEdit, SessionState, Transaction};
 
-use crate::service_protocol::*;
+use crate::{display_session::WindowSource, service_protocol::*};
 
 pub struct RelayCatalog {
   pub entries: Vec<CatalogEntry>,
@@ -19,8 +19,26 @@ enum Input {
 }
 
 struct LocalInput {
-  frames: tokio::sync::mpsc::Receiver<(Frame, usize)>,
+  frames: tokio::sync::mpsc::Receiver<Delivery>,
   handler: tokio::task::AbortHandle,
+}
+
+/// Only the embedded transport can attach a journal to a window boundary.
+/// Neither the journal nor its handle is part of the socket protocol.
+pub(crate) struct Delivery {
+  pub frame: Frame,
+  pub charge: usize,
+  pub source: Option<Box<WindowSource>>,
+}
+
+impl Delivery {
+  pub fn new(frame: Frame, charge: usize) -> Self {
+    Self {
+      frame,
+      charge,
+      source: None,
+    }
+  }
 }
 
 impl Drop for LocalInput {
@@ -30,10 +48,12 @@ impl Drop for LocalInput {
 }
 
 impl Input {
-  async fn next(&mut self) -> Result<(Frame, usize), String> {
+  async fn next(&mut self) -> Result<Delivery, String> {
     let received = tokio::time::timeout(Duration::from_secs(10), async {
       match self {
-        Input::Socket(stream) => read_sized_frame(stream).await,
+        Input::Socket(stream) => read_sized_frame(stream)
+          .await
+          .map(|(frame, bytes)| Delivery::new(frame, bytes)),
         Input::Local(input) => input
           .frames
           .recv()
@@ -44,7 +64,10 @@ impl Input {
     .await
     .map_err(|_| "Relay response timed out")??;
     match received {
-      (Frame::Error { message }, _) => Err(message),
+      Delivery {
+        frame: Frame::Error { message },
+        ..
+      } => Err(message),
       value => Ok(value),
     }
   }
@@ -54,6 +77,14 @@ impl Input {
 pub enum Connection {
   Tcp(String),
   Embedded(Arc<crate::service_server::Service>),
+}
+
+/// Only an embedded Viewer can accept compact rows and read their journal.
+/// Public snapshot readers and socket clients always receive complete rows.
+#[derive(Default)]
+pub(crate) struct LocalWindow {
+  pub display_only: bool,
+  pub retained: Option<RetainedWindow>,
 }
 
 /// Sent only to the in-process host that published this revision.
@@ -67,7 +98,7 @@ pub(crate) struct RetainedWindow {
 async fn connect(
   connection: &Connection,
   action: Action,
-  retained: Option<RetainedWindow>,
+  local: LocalWindow,
 ) -> Result<(Input, Vec<Provider>, bool), String> {
   let mut stream = match connection {
     Connection::Tcp(endpoint) => {
@@ -90,8 +121,8 @@ async fn connect(
       let service = service.clone();
       let handler = tokio::spawn(async move {
         let mut output = crate::service_server::Output::Local(sender.clone());
-        if let Err(message) = service.respond(action, &mut output, retained).await {
-          let _ = sender.send((Frame::Error { message }, 0)).await;
+        if let Err(message) = service.respond(action, &mut output, local).await {
+          let _ = sender.send(Delivery::new(Frame::Error { message }, 0)).await;
         }
       });
       Input::Local(LocalInput {
@@ -100,7 +131,7 @@ async fn connect(
       })
     }
   };
-  match stream.next().await?.0 {
+  match stream.next().await?.frame {
     Frame::Hello {
       version: PROTOCOL_VERSION,
       native,
@@ -115,11 +146,11 @@ pub async fn load_catalog(endpoint: &str) -> Result<RelayCatalog, String> {
 }
 
 pub async fn load_catalog_from(connection: &Connection) -> Result<RelayCatalog, String> {
-  let (mut stream, providers, native) = connect(connection, Action::Catalog, None).await?;
+  let (mut stream, providers, native) = connect(connection, Action::Catalog, LocalWindow::default()).await?;
   let mut entries = Vec::new();
   let mut bytes = 0usize;
   loop {
-    match stream.next().await?.0 {
+    match stream.next().await?.frame {
       Frame::Header { entry } => {
         bytes = bytes.saturating_add(serde_json::to_vec(&entry).map_err(|e| e.to_string())?.len());
         if bytes > MAX_CATALOG_PAYLOAD_BYTES {
@@ -160,6 +191,39 @@ pub struct SessionSnapshot {
   pub loaded: SessionState,
 }
 
+fn check_retained_bytes(pending: &Transaction, limit: usize) -> Result<(), String> {
+  if pending.retained_bytes() > limit {
+    return Err("Relay history window exceeds the retained payload budget".into());
+  }
+  Ok(())
+}
+
+async fn append_display_batch(
+  mut pending: Transaction,
+  rows: Vec<(NormalizedRecord, usize)>,
+  offset: usize,
+  limit: usize,
+) -> Result<Transaction, String> {
+  for (i, (mut record, start)) in rows.into_iter().enumerate() {
+    // One local transfer may contain thousands of rows. Give other
+    // subscriptions time to run without yielding on every observation.
+    if i > 0 && i % 1024 == 0 {
+      tokio::task::yield_now().await;
+    }
+    let skip = offset.saturating_sub(start);
+    if start.saturating_sub(offset) != pending.len() || (skip != 0 && (i != 0 || skip >= record.events.len())) {
+      return Err("Misaligned compact history batch".into());
+    }
+    if skip != 0 {
+      record.events.drain(..skip);
+    }
+    let charge = crate::display_session::encoded_size(&record).map_err(|e| e.to_string())?;
+    pending = pending.apply(RecordEdit::Append, record, charge)?;
+    check_retained_bytes(&pending, limit)?;
+  }
+  Ok(pending)
+}
+
 impl RelaySubscription {
   pub async fn connect(endpoint: &str, session_key: &str) -> Result<Self, String> {
     Self::connect_from(&Connection::Tcp(endpoint.into()), session_key).await
@@ -171,7 +235,7 @@ impl RelaySubscription {
       Action::Follow {
         session_key: session_key.into(),
       },
-      None,
+      LocalWindow::default(),
     )
     .await
   }
@@ -182,7 +246,14 @@ impl RelaySubscription {
     retain_from: Option<usize>,
     before_event: Option<usize>,
   ) -> Result<Self, String> {
-    Self::open_window(connection, session_key, retain_from, before_event, None).await
+    Self::open_window(
+      connection,
+      session_key,
+      retain_from,
+      before_event,
+      LocalWindow::default(),
+    )
+    .await
   }
 
   pub(crate) async fn open_window(
@@ -190,7 +261,7 @@ impl RelaySubscription {
     session_key: &str,
     retain_from: Option<usize>,
     before_event: Option<usize>,
-    retained: Option<RetainedWindow>,
+    local: LocalWindow,
   ) -> Result<Self, String> {
     Self::connect_action(
       connection,
@@ -199,18 +270,14 @@ impl RelaySubscription {
         retain_from,
         before_event,
       },
-      retained,
+      local,
     )
     .await
   }
 
-  async fn connect_action(
-    connection: &Connection,
-    action: Action,
-    retained: Option<RetainedWindow>,
-  ) -> Result<Self, String> {
+  async fn connect_action(connection: &Connection, action: Action, local: LocalWindow) -> Result<Self, String> {
     let windowed = matches!(action, Action::FollowWindow { .. });
-    let (stream, _, _) = connect(connection, action, retained).await?;
+    let (stream, _, _) = connect(connection, action, local).await?;
     Ok(Self {
       windowed,
       stream,
@@ -229,8 +296,22 @@ impl RelaySubscription {
   }
 
   async fn next_snapshot_with_limit(&mut self, max_retained_bytes: usize) -> Result<SessionSnapshot, String> {
+    self
+      .read_snapshot(max_retained_bytes)
+      .await
+      .map(|(snapshot, _)| snapshot)
+  }
+
+  pub(crate) async fn next_display(&mut self) -> Result<(SessionSnapshot, Option<Box<WindowSource>>), String> {
+    self.read_snapshot(MAX_RETAINED_WINDOW_BYTES).await
+  }
+
+  async fn read_snapshot(
+    &mut self,
+    max_retained_bytes: usize,
+  ) -> Result<(SessionSnapshot, Option<Box<WindowSource>>), String> {
     let (generation, revision, reset, header) = loop {
-      match self.stream.next().await?.0 {
+      match self.stream.next().await?.frame {
         Frame::Begin {
           generation,
           revision,
@@ -259,10 +340,15 @@ impl RelaySubscription {
     let mut event_offset = if reset { 0 } else { self.event_offset };
     let mut has_earlier = !reset && self.has_earlier;
     let mut saw_window = false;
+    let mut source = None;
     let mut saw_record = false;
     let mut joined = false;
     loop {
-      let (frame, charge) = self.stream.next().await?;
+      let Delivery {
+        frame,
+        charge,
+        source: window,
+      } = self.stream.next().await?;
       match frame {
         Frame::Window {
           event_offset: offset,
@@ -280,17 +366,21 @@ impl RelaySubscription {
             return Err("Relay history window changed without reset".into());
           }
           saw_window = true;
+          source = window;
           event_offset = offset;
           has_earlier = earlier;
         }
+        Frame::DisplayBatch { rows } if reset && saw_window && !saw_record && !joined => {
+          let source = source.as_ref().ok_or("Unexpected compact history without a journal")?;
+          saw_record = true;
+          pending = append_display_batch(pending, rows, source.offset, max_retained_bytes).await?;
+        }
         Frame::Retained { events } if reset && saw_window && !joined => {
           pending = pending.append_retained(&events)?;
-          if pending.retained_bytes() > max_retained_bytes {
-            return Err("Relay history window exceeds the retained payload budget".into());
-          }
+          check_retained_bytes(&pending, max_retained_bytes)?;
           joined = true;
         }
-        Frame::Record { edit, record } if !joined => {
+        Frame::Record { edit, mut record } if !joined => {
           if self.windowed && !saw_window {
             return Err("Missing Relay history window metadata".into());
           }
@@ -301,10 +391,12 @@ impl RelaySubscription {
           if record.operation != tokn_session_relay::RecordOperation::Upsert || (reset && edit != RecordEdit::Append) {
             return Err("Unexpected record operation in a Relay transaction".into());
           }
+          let charge = match &source {
+            Some(source) => source.compact(&mut record.record)?,
+            None => charge,
+          };
           pending = pending.apply(edit, record.record, charge)?;
-          if pending.retained_bytes() > max_retained_bytes {
-            return Err("Relay history window exceeds the retained payload budget".into());
-          }
+          check_retained_bytes(&pending, max_retained_bytes)?;
         }
         Frame::Commit {
           generation: end_generation,
@@ -321,37 +413,45 @@ impl RelaySubscription {
     event_offset
       .checked_add(pending.len())
       .ok_or("Relay history window position overflow")?;
+    if let Some(source) = &source
+      && source.offset.checked_add(pending.len()) != Some(source.history.events)
+    {
+      return Err("Displayed history does not match its journal".into());
+    }
     let bytes = pending.retained_bytes();
     self.events = pending.commit();
     self.event_offset = event_offset;
     self.has_earlier = has_earlier;
     self.generation = generation.clone();
     self.revision = sequence;
-    Ok(SessionSnapshot {
-      generation,
-      revision,
-      event_offset,
-      has_earlier,
-      estimated_bytes: bytes,
-      loaded: SessionState {
-        reference: SessionRef {
-          model_baseline: None,
-          id: header.id,
-          parent_session_id: header.parent_session_id,
-          agent_path: header.agent_path,
-          agent_nickname: header.agent_nickname,
-          agent_role: header.agent_role,
-          title: header.title,
-          preview: header.preview,
-          path: header.path,
-          cwd: header.cwd,
-          timestamp: header.timestamp,
-          message_count: self.events.message_count(),
+    Ok((
+      SessionSnapshot {
+        generation,
+        revision,
+        event_offset,
+        has_earlier,
+        estimated_bytes: bytes,
+        loaded: SessionState {
+          reference: SessionRef {
+            model_baseline: None,
+            id: header.id,
+            parent_session_id: header.parent_session_id,
+            agent_path: header.agent_path,
+            agent_nickname: header.agent_nickname,
+            agent_role: header.agent_role,
+            title: header.title,
+            preview: header.preview,
+            path: header.path,
+            cwd: header.cwd,
+            timestamp: header.timestamp,
+            message_count: self.events.message_count(),
+          },
+          events: self.events.clone(),
+          history_status: SessionHistoryStatus::Complete,
         },
-        events: self.events.clone(),
-        history_status: SessionHistoryStatus::Complete,
       },
-    })
+      source,
+    ))
   }
 }
 
@@ -397,6 +497,32 @@ mod tests {
       events: Events::default(),
       event_offset: 0,
       has_earlier: false,
+    }
+  }
+
+  #[tokio::test]
+  async fn display_batch_checks_contiguous_slots_after_clipping_and_charges_every_record() {
+    let Frame::Record { record, .. } = fixture_record() else {
+      unreachable!()
+    };
+    let row = record.record;
+    let mut first = row.clone();
+    first.events.extend(row.events.clone());
+    let batch = |start| vec![(first.clone(), 8), (row.clone(), start)];
+    let charge = crate::display_session::encoded_size(&row).unwrap();
+    let read = |start, limit| append_display_batch(Events::default().transaction(), batch(start), 9, limit);
+    let loaded = read(10, 2 * charge).await.unwrap().commit();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded.retained_bytes(), 2 * charge);
+    assert!(
+      read(10, 2 * charge - 1)
+        .await
+        .err()
+        .unwrap()
+        .contains("retained payload budget")
+    );
+    for start in [7, 9, 11, usize::MAX] {
+      assert!(read(start, usize::MAX).await.err().unwrap().contains("Misaligned"));
     }
   }
 
@@ -671,6 +797,69 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn embedded_codex_charges_visible_payloads_and_inspects_the_original_after_replacement() {
+    use crate::display_session::DisplaySession;
+    use std::io::Write;
+    use tokn_session_relay::{ProviderRoot, RelayConfig};
+
+    const LIMIT: usize = 4096;
+    let root = tempfile::TempDir::new().unwrap();
+    let path = root.path().join("rollout-fixture.jsonl");
+    let header = json!({"type":"session_meta","payload":{"id":"fixture"}});
+    let user = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+    let mut initial = user("first");
+    initial["extra"] = json!("x".repeat(2 * LIMIT));
+    std::fs::write(&path, format!("{header}\n{initial}\n")).unwrap();
+    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    config.include_native = true;
+    let service = crate::service_server::Service::new(config).unwrap();
+    let connection = Connection::Embedded(service.clone());
+    let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
+    let open = || RelaySubscription::connect_window_from(&connection, &key, None, None);
+    let mut live = RelaySubscription::open_window(
+      &connection,
+      &key,
+      None,
+      None,
+      LocalWindow {
+        display_only: true,
+        retained: None,
+      },
+    )
+    .await
+    .unwrap();
+    let (first, source) = live.read_snapshot(LIMIT).await.unwrap();
+    assert!(first.estimated_bytes < LIMIT);
+    let display = DisplaySession::new(first.loaded, source);
+    let index = display
+      .events
+      .iter()
+      .position(|e| matches!(e, AgentEvent::Message(_)))
+      .unwrap();
+    assert!(display.events.native(index).is_none());
+    assert_eq!(display.inspect().native(index).unwrap().as_ref(), Some(&initial));
+    let mut public = open().await.unwrap();
+    assert!(
+      public
+        .next_snapshot_with_limit(LIMIT)
+        .await
+        .unwrap_err()
+        .contains("retained payload budget")
+    );
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", user(&"a".repeat(2 * LIMIT))).unwrap();
+    drop(file);
+    service.invalidate().await;
+    let err = live.read_snapshot(LIMIT).await.err().unwrap();
+    assert!(err.contains("retained payload budget"), "{err}");
+    assert_eq!(live.events.len(), display.events.len());
+    drop(live);
+    drop(public);
+    std::fs::write(&path, format!("{header}\n{}\n", user("replacement"))).unwrap();
+    assert_eq!(display.inspect().native(index).unwrap(), Some(initial));
+  }
+
+  #[tokio::test]
   async fn lazy_codex_expansion_keeps_live_subscribers_and_legacy_full_reads_consistent() {
     use std::io::Write;
     use tokn_session_relay::{ProviderRoot, RelayConfig};
@@ -704,12 +893,15 @@ mod tests {
       &key,
       None,
       Some(initial.event_offset),
-      Some(RetainedWindow {
-        generation: initial.generation.clone(),
-        revision: initial.revision.parse().unwrap(),
-        event_offset: initial.event_offset,
-        events: initial.loaded.events.clone(),
-      }),
+      LocalWindow {
+        display_only: false,
+        retained: Some(RetainedWindow {
+          generation: initial.generation.clone(),
+          revision: initial.revision.parse().unwrap(),
+          event_offset: initial.event_offset,
+          events: initial.loaded.events.clone(),
+        }),
+      },
     )
     .await
     .unwrap();

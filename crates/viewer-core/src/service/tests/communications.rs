@@ -68,7 +68,7 @@ fn communication_detail_is_readable_without_native_and_summary_has_no_body() {
   assert!(card.communication.as_ref().unwrap().has_encrypted_content);
   assert_eq!(card.communication.as_ref().unwrap().trigger_turn, Some(false));
   assert!(!serde_json::to_string(&summary).unwrap().contains("**Ready**"));
-  let detail = event_detail("event-0".into(), &event, &project(events), 0).unwrap();
+  let detail = event_detail("event-0".into(), &event, 0).unwrap();
   assert_eq!(detail.event["communication"]["text"], "## Review\n\n- **Ready**\n");
   assert!(detail.native.is_none());
 }

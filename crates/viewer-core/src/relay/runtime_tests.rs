@@ -104,7 +104,7 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
     .await
     .unwrap()
     .unwrap();
-  let user_count = |loaded: &SessionState| {
+  let user_count = |loaded: &DisplaySession| {
     loaded
       .events
       .iter()
@@ -125,7 +125,7 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
   assert_eq!(user_count(&pinned), 6);
   let expanded_window = relay.window_info(&locator, &pinned).unwrap();
   assert!(expanded_window.event_offset < initial_window.event_offset);
-  let native = relay.native(&locator, 0, &pinned).unwrap();
+  let native = relay.native(&locator, 0, &mut pinned.inspect()).unwrap().unwrap();
   let previous = relay.runtime_info();
 
   relay.restart_runtime(&previous.instance_id).await.unwrap();
@@ -145,7 +145,10 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
   assert_eq!(retained_window.has_earlier, expanded_window.has_earlier);
   assert_eq!(retained_window.generation, expanded_window.generation);
   assert_eq!(retained_window.revision, expanded_window.revision);
-  assert_eq!(relay.native(&locator, 0, &pinned), Some(native.clone()));
+  assert_eq!(
+    relay.native(&locator, 0, &mut pinned.inspect()).unwrap(),
+    Some(native.clone())
+  );
   // Append before any post-restart load: replacement must restore the source
   // follow without requiring the conversation to be reopened.
   let mut updates = relay.changes.subscribe();
@@ -174,7 +177,7 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
   .await
   .expect("the replacement reader must follow source appends");
   assert!(Arc::ptr_eq(&pinned, &relay.load(&locator).unwrap()));
-  assert_eq!(relay.native(&locator, 0, &pinned), Some(native));
+  assert_eq!(relay.native(&locator, 0, &mut pinned.inspect()).unwrap(), Some(native));
   let latest = relay.advance(&locator).unwrap();
   assert_eq!(latest.events.len(), pinned.events.len() + 1);
   assert_eq!(user_count(&latest), 7);
@@ -186,7 +189,7 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
   let events = serde_json::to_string(&latest.events).unwrap();
   assert!(events.contains("before restart 1"));
   assert!(events.contains("after restart"));
-  assert!(relay.native(&locator, 0, &latest).is_some());
+  assert!(relay.native(&locator, 0, &mut latest.inspect()).unwrap().is_some());
   relay.shutdown().await;
 }
 

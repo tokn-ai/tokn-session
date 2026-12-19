@@ -7,6 +7,7 @@ use std::{
   sync::{Arc, Mutex},
 };
 
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tokn_session_core::{AgentEvent, NormalizedRecord, Phase, Provider, Role, ToolRecordKind};
@@ -16,7 +17,9 @@ use tokn_session_relay::{RecordOperation, SessionContext};
 use crate::RelayRecord;
 
 mod budget;
+mod prefix;
 use budget::{Budget, Charge, Usage};
+pub(crate) use prefix::Prefix;
 
 pub(crate) const HISTORY_TURNS: usize = 3;
 pub(crate) const INITIAL_HISTORY_TURNS: usize = 3;
@@ -42,7 +45,7 @@ struct RecordIndex {
   fingerprint: Option<[u8; 32]>,
 }
 
-pub(crate) type SizedRecord = (RelayRecord, usize, usize);
+pub(crate) type SizedRecord<T = RelayRecord> = (T, usize, usize);
 
 type EncodedRecord = (Vec<u8>, Option<[u8; 32]>);
 
@@ -172,7 +175,7 @@ impl History {
     if matches!(record.session.provider, Provider::Codex | Provider::Pi) {
       return Ok(false);
     }
-    let (bytes, fingerprint) = encode_fingerprinted(record, budget::MAX_RECORD_BYTES)?;
+    let (bytes, fingerprint) = encode_fingerprinted(record, budget::MAX_RECORD_BYTES, Vec::new())?;
     let old = self.patches.get(&position);
     let size = self.patch_bytes - old.map_or(0, |p| p.bytes.capacity()) + bytes.capacity();
     if size > MAX_PATCH_BYTES || (old.is_none() && self.patches.len() >= MAX_PATCH_RECORDS) {
@@ -219,97 +222,27 @@ impl History {
     records: &[RelayRecord],
     cancel: Option<&CancellationToken>,
   ) -> Result<(), String> {
-    self.append_encoded(records, budget::MAX_RECORD_BYTES, cancel, |record| {
-      encode_record(record, budget::MAX_RECORD_BYTES)
+    let _stage = crate::timing::stage("journal_append");
+    self.append_batch(records, cancel)
+  }
+
+  fn append_batch(&mut self, records: &[RelayRecord], cancel: Option<&CancellationToken>) -> Result<(), String> {
+    self.append_encoded(records, budget::MAX_RECORD_BYTES, cancel, |record, buffer| {
+      encode_record(record, budget::MAX_RECORD_BYTES, buffer)
     })
   }
 
-  /// A widened journal is private until its new prefix and the complete
-  /// previous range commit. Reuse the exact bytes already on disk. Replaying
-  /// only the index operations closes dependencies across the new boundary.
-  /// Hand the freshly decoded rows and their exact charges to the caller.
-  /// No snapshot keeps a second copy of their bodies.
+  #[cfg(test)]
   pub fn with_prefix(
     &self,
     prefix: Vec<RelayRecord>,
     retained: Option<&tokn_session_engine::Events>,
     cancel: Option<&CancellationToken>,
   ) -> Result<(Self, Vec<SizedRecord>), String> {
-    let _stage = crate::timing::stage("journal_prepend");
-    check_cancelled(cancel)?;
-    let (mut target, suffix) = {
-      let source = self.journal.lock().map_err(|e| e.to_string())?;
-      if !self.patches.is_empty() || self.length != source.index.len() {
-        return Err("Only a current append-only journal can be widened".into());
-      }
-      let mut charge = source.charge.duplicate()?;
-      charge.merge(source.reserve_index(&prefix)?);
-      (Journal::new(source.storage.clone(), charge), source.index.clone())
-    };
-    let mut questions = tokn_session_engine::Questions::default();
-    let mut position = 0;
-    let mut observe = |event: &AgentEvent| {
-      target.observe(&mut questions, event, position);
-      position += 1;
-    };
-    for row in &prefix {
-      for event in &row.record.events {
-        observe(event);
-      }
-    }
-    let added = prefix.iter().map(|row| row.record.events.len()).sum::<usize>();
-    let read_until = self
-      .length
-      .checked_sub(retained.map_or(0, |events| events.records().len()))
-      .ok_or("Invalid retained history length")?;
-    let mut cursor = 0;
-    while cursor < read_until {
-      check_cancelled(cancel)?;
-      let rows = self.read_batch_until(cursor, read_until)?;
-      cursor += rows.len();
-      for (record, _, _) in rows {
-        for event in &record.record.events {
-          observe(event);
-        }
-      }
-    }
-    if let Some(retained) = retained {
-      for event in retained.iter() {
-        observe(event);
-      }
-    }
-    if position != added + self.events {
-      return Err("Invalid retained history layout".into());
-    }
-    // Finish all fallible work before advancing the shared file cursor.
-    let (mut index, bytes) = target.storage.lock().map_err(|e| e.to_string())?.write(
-      self.bytes,
-      0,
-      &prefix,
-      budget::MAX_RECORD_BYTES,
-      cancel,
-      |record| encode_record(record, budget::MAX_RECORD_BYTES),
-    )?;
-    let fresh = prefix
-      .into_iter()
-      .zip(&index)
-      .map(|(record, entry)| (record, entry.event_start, entry.length))
-      .collect();
-    index.extend(suffix.into_iter().map(|mut record| {
-      record.event_start += added;
-      record
-    }));
-    target.index = index;
-    let widened = Self {
-      length: target.index.len(),
-      journal: Arc::new(Mutex::new(target)),
-      patches: Default::default(),
-      patch_bytes: 0,
-      events: position,
-      bytes,
-      questions: Arc::new(questions),
-    };
-    Ok((widened, fresh))
+    let mut draft = Prefix::new(self)?;
+    let page = draft.append(prefix, cancel)?;
+    let widened = draft.commit(retained, cancel)?;
+    Ok((widened, page))
   }
 
   fn append_encoded(
@@ -317,10 +250,9 @@ impl History {
     records: &[RelayRecord],
     max_record_bytes: usize,
     cancel: Option<&CancellationToken>,
-    encode: impl FnMut(&RelayRecord) -> Result<EncodedRecord, String>,
+    encode: impl FnMut(&RelayRecord, Vec<u8>) -> Result<EncodedRecord, String>,
   ) -> Result<(), String> {
     let mut journal = self.journal.lock().map_err(|e| e.to_string())?;
-    let _stage = crate::timing::stage("journal_append");
     // A snapshot may share an older immutable prefix. It cannot overwrite a
     // newer committed suffix belonging to the same physical journal.
     if self.length != journal.index.len() {
@@ -449,17 +381,42 @@ impl History {
     self.read_sized(position).map(|(record, start, _)| (record, start))
   }
 
+  /// The normalized fields are flattened into the journal envelope. Inspector
+  /// reads can skip its path, topic and session context entirely.
+  pub fn observations(&self, event: usize, sequential: bool) -> Result<Vec<SizedRecord<NormalizedRecord>>, String> {
+    let position = self.record_at_event(event);
+    if !sequential {
+      return self.read_rows(position, position + 1);
+    }
+    let mut rows = self.read_rows(position, self.length)?;
+    // All walks the same events again for tool operations and trajectories.
+    // Keep small requests in one pass, limiting the encoded input and the
+    // number of objects independently. Large histories use one batch.
+    const INSPECTION_ROWS: usize = 4096;
+    const INSPECTION_BYTES: usize = 16 * 1024 * 1024;
+    if self.length <= INSPECTION_ROWS && self.bytes.saturating_add(self.patch_bytes) <= INSPECTION_BYTES {
+      while position + rows.len() < self.length {
+        rows.extend(self.read_rows(position + rows.len(), self.length)?);
+      }
+    }
+    Ok(rows)
+  }
+
+  pub fn read_batch_until(&self, position: usize, end: usize) -> Result<Vec<SizedRecord>, String> {
+    self.read_rows(position, end)
+  }
+
   /// Read adjacent committed entries in a single bounded I/O. Patches have
   /// independent storage and a different encoded length. A large first row
   /// is always eligible so callers can advance even past the batch target.
-  pub fn read_batch_until(&self, position: usize, end: usize) -> Result<Vec<SizedRecord>, String> {
+  fn read_rows<T: DeserializeOwned>(&self, position: usize, end: usize) -> Result<Vec<SizedRecord<T>>, String> {
     const BATCH_BYTES: usize = 256 * 1024;
     const BATCH_RECORDS: usize = 128;
     if position >= end || end > self.length {
       return Err("History record outside committed snapshot".into());
     }
-    if self.patches.contains_key(&position) {
-      return self.read_sized(position).map(|row| vec![row]);
+    if end - position == 1 || self.patches.contains_key(&position) {
+      return self.read_row(position).map(|row| vec![row]);
     }
     let journal = self.journal.lock().map_err(|e| e.to_string())?;
     let offset = journal.index[position].offset;
@@ -496,6 +453,10 @@ impl History {
   }
 
   pub fn read_sized(&self, position: usize) -> Result<SizedRecord, String> {
+    self.read_row(position)
+  }
+
+  fn read_row<T: DeserializeOwned>(&self, position: usize) -> Result<SizedRecord<T>, String> {
     if position >= self.length {
       return Err("History record outside committed snapshot".into());
     }
@@ -528,6 +489,15 @@ impl History {
   pub fn iter(&self) -> impl Iterator<Item = RelayRecord> + '_ {
     (0..self.length).map(|position| self.read(position).unwrap().0)
   }
+}
+
+fn sized_records(records: Vec<RelayRecord>, index: &[RecordIndex]) -> Vec<SizedRecord> {
+  debug_assert_eq!(records.len(), index.len());
+  records
+    .into_iter()
+    .zip(index)
+    .map(|(record, entry)| (record, entry.event_start, entry.length))
+    .collect()
 }
 
 pub(crate) fn check_cancelled(cancel: Option<&CancellationToken>) -> Result<(), String> {
@@ -623,6 +593,10 @@ fn index_cost(records: &[RelayRecord]) -> Result<usize, String> {
 }
 
 fn encode_bounded(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, String> {
+  encode_into(value, limit, Vec::new())
+}
+
+fn encode_into(value: &impl serde::Serialize, limit: usize, mut bytes: Vec<u8>) -> Result<Vec<u8>, String> {
   struct BoundedBytes {
     bytes: Vec<u8>,
     limit: usize,
@@ -640,31 +614,33 @@ fn encode_bounded(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>
       Ok(())
     }
   }
-  let mut writer = BoundedBytes {
-    bytes: Vec::new(),
-    limit,
-  };
+  bytes.clear();
+  let mut writer = BoundedBytes { bytes, limit };
   serde_json::to_writer(&mut writer, value).map_err(|error| error.to_string())?;
   Ok(writer.bytes)
 }
 
-fn encode_record(record: &RelayRecord, max_bytes: usize) -> Result<EncodedRecord, String> {
+fn encode_record(record: &RelayRecord, max_bytes: usize, buffer: Vec<u8>) -> Result<EncodedRecord, String> {
   if matches!(
     record.session.provider,
     Provider::Codex | Provider::Pi | Provider::OpenCode | Provider::ZCode
   ) {
     // File cursors verify appends. SQLite checkpoints already fingerprint
     // source rows and return the previous journal positions for unchanged data.
-    return Ok((encode_bounded(record, max_bytes)?, None));
+    return Ok((encode_into(record, max_bytes, buffer)?, None));
   }
-  let (bytes, fingerprint) = encode_fingerprinted(record, max_bytes)?;
+  let (bytes, fingerprint) = encode_fingerprinted(record, max_bytes, buffer)?;
   Ok((bytes, Some(fingerprint)))
 }
 
-fn encode_fingerprinted(record: &RelayRecord, max_bytes: usize) -> Result<(Vec<u8>, [u8; 32]), String> {
+fn encode_fingerprinted(
+  record: &RelayRecord,
+  max_bytes: usize,
+  buffer: Vec<u8>,
+) -> Result<(Vec<u8>, [u8; 32]), String> {
   let normalized = encode_bounded(&record.record, max_bytes)?;
   let fingerprint = Sha256::digest(&normalized).into();
-  let mut bytes = encode_bounded(
+  let mut bytes = encode_into(
     &RecordEnvelope {
       path: &record.path,
       topic: &record.topic,
@@ -672,6 +648,7 @@ fn encode_fingerprinted(record: &RelayRecord, max_bytes: usize) -> Result<(Vec<u
       operation: record.operation,
     },
     max_bytes,
+    buffer,
   )?;
   if bytes.len().saturating_add(normalized.len()).saturating_sub(1) > max_bytes {
     return Err("History record exceeds the encoding size limit".into());
@@ -697,7 +674,7 @@ impl Storage {
     records: &[RelayRecord],
     max_record_bytes: usize,
     cancel: Option<&CancellationToken>,
-    mut encode: impl FnMut(&RelayRecord) -> Result<EncodedRecord, String>,
+    mut encode: impl FnMut(&RelayRecord, Vec<u8>) -> Result<EncodedRecord, String>,
   ) -> Result<(Vec<RecordIndex>, usize), String> {
     if expected_bytes != self.bytes {
       return Err("Cannot append to an older history snapshot".into());
@@ -713,11 +690,12 @@ impl Storage {
       let file = &mut self.file;
       let capacity = if records.len() > 1 { 64 * 1024 } else { 0 };
       let mut writer = BufWriter::with_capacity(capacity, file);
+      let mut buffer = Vec::new();
       for record in records {
         check_cancelled(cancel)?;
         // Bound encoding before allocation and charge the actual bytes before
         // writing them. No transcript-sized buffer or session-size gate exists.
-        let (bytes, fingerprint) = encode(record)?;
+        let (bytes, fingerprint) = encode(record, buffer)?;
         if bytes.len() > max_record_bytes {
           return Err("History record exceeds the encoding size limit".into());
         }
@@ -734,6 +712,7 @@ impl Storage {
           fingerprint,
         });
         offset += bytes.len() as u64;
+        buffer = bytes;
         events = events
           .checked_add(record.record.events.len())
           .ok_or("History event index overflow")?;

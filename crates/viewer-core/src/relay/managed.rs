@@ -398,7 +398,10 @@ mod tests {
       .unwrap()
       .unwrap();
       assert!(!loaded.events.is_empty());
-      assert_eq!(configured.native(&locator, 0, &loaded).is_some(), native);
+      assert_eq!(
+        configured.native(&locator, 0, &mut loaded.inspect()).unwrap().is_some(),
+        native
+      );
       configured
         .configure(RelaySettings {
           mode: RelayMode::Local,
@@ -427,7 +430,7 @@ mod tests {
       .unwrap()
       .unwrap();
     assert!(!loaded.events.is_empty());
-    assert!(manager.native(&locator, 0, &loaded).is_some());
+    assert!(manager.native(&locator, 0, &mut loaded.inspect()).unwrap().is_some());
     // Metadata backfill reaches an already followed snapshot without reopening
     // or replaying its event history, even with no Relay records arriving.
     let mut updates = manager.changes.subscribe();
@@ -542,7 +545,7 @@ mod tests {
     assert!(manager.status().active_endpoint.is_none());
     assert!(manager.covers(ViewerProvider::Pi));
     assert!(Arc::ptr_eq(&pinned, &manager.load(&locator).unwrap()));
-    assert!(manager.native(&locator, 0, &pinned).is_some());
+    assert!(manager.native(&locator, 0, &mut pinned.inspect()).unwrap().is_some());
 
     std::fs::write(
       &path,
@@ -574,8 +577,8 @@ mod tests {
     assert!(Arc::ptr_eq(&pinned, &manager.load(&locator).unwrap()));
     let latest = manager.advance(&locator).unwrap();
     assert_eq!(latest.events.len(), pinned.events.len() + 1);
-    assert!(manager.native(&locator, 0, &pinned).is_none());
-    assert!(manager.native(&locator, 0, &latest).is_some());
+    assert!(manager.native(&locator, 0, &mut pinned.inspect()).unwrap().is_none());
+    assert!(manager.native(&locator, 0, &mut latest.inspect()).unwrap().is_some());
     manager
       .configure(RelaySettings {
         mode: RelayMode::Local,
