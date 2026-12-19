@@ -175,7 +175,7 @@ impl ViewerService {
           .session(&index_session_key(&decode_session_key(&target.session_key)?)?)
           .map_err(|error| error.to_string())?
           .is_some_and(|row| {
-            Activity::from_marker(row.attention_marker.as_deref()).is_some_and(|activity| activity.running)
+            ActivitySummary::parse(row.attention_marker.as_deref()).is_some_and(|activity| activity.running)
           })
         {
           return Err("Wait for Codex Desktop to finish this session before switching transport".into());

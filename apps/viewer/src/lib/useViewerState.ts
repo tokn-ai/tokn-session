@@ -35,10 +35,12 @@ import {
   errorMessage,
   eventButtonId,
   findKnownSession,
+  isVisiblePrompt,
   mergeEvents,
   mergeSessions,
   preserveEventSelection,
   preserveSessionSelection,
+  workingTrajectoryEvent,
 } from "./state";
 import {
   PROVIDERS,
@@ -314,7 +316,7 @@ export function useViewerState(visible = true) {
     new Map(),
   );
   const trajectoryPageGeneration = useRef(0);
-  const trajectoryPageRequests = useRef(new Map<string, number>());
+  const trajectoryPageRequests = useRef(new Map<string, symbol>());
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const inspectorTriggerRef = useRef<HTMLElement | null>(null);
@@ -778,15 +780,15 @@ export function useViewerState(visible = true) {
       if (delivered) return delivered;
       displayCache.current.resources.set(sessionKey, "tool", eventKey, { status: "loading" });
       const detail = await loadToolDetails({ session_key: sessionKey, event_key: eventKey });
-      if (detailGeneration.current !== generation) throw new Error("Tool changed while loading; retry its details");
+      if (detailGeneration.current !== generation || detailLoads.current.get(cacheKey) !== request) throw new Error("Tool changed while loading; retry its details");
       displayCache.current.resources.set(sessionKey, "tool", eventKey, { status: "complete", ...displayCache.current.coverageVersion(sessionKey, conversationUpdateLevelRef.current) }, detail);
       return detail;
     };
     request = load().catch((error: unknown) => {
-      if (detailGeneration.current === generation) displayCache.current.resources.set(sessionKey, "tool", eventKey, { status: "failed", error: errorMessage(error) });
+      if (detailGeneration.current === generation && detailLoads.current.get(cacheKey) === request) displayCache.current.resources.set(sessionKey, "tool", eventKey, { status: "failed", error: errorMessage(error) });
       throw error;
     }).then((response) => {
-      if (detailGeneration.current === generation) {
+      if (detailGeneration.current === generation && detailLoads.current.get(cacheKey) === request) {
         writeCachedDetail(detailCache.current, cacheKey, response);
       }
       return response;
@@ -810,12 +812,12 @@ export function useViewerState(visible = true) {
     const generation = detailGeneration.current;
     displayCache.current.resources.set(sessionKey, "inspect", eventKey, { status: "loading" });
     const request = inspectSessionEvent({ session_key: sessionKey, event_key: eventKey }).then((detail) => {
-      if (generation !== detailGeneration.current) throw new Error("Event changed while inspecting; retry inspection");
+      if (generation !== detailGeneration.current || detailLoads.current.get(cacheKey) !== request) throw new Error("Event changed while inspecting; retry inspection");
       displayCache.current.resources.set(sessionKey, "inspect", eventKey,
         { status: "complete", ...displayCache.current.coverageVersion(sessionKey, conversationUpdateLevelRef.current) }, detail);
       return detail;
     }).catch((error: unknown) => {
-      if (generation === detailGeneration.current) displayCache.current.resources.set(sessionKey, "inspect", eventKey,
+      if (generation === detailGeneration.current && detailLoads.current.get(cacheKey) === request) displayCache.current.resources.set(sessionKey, "inspect", eventKey,
         { status: "failed", error: errorMessage(error) });
       throw error;
     }).finally(() => { if (detailLoads.current.get(cacheKey) === request) detailLoads.current.delete(cacheKey); });
@@ -880,16 +882,30 @@ export function useViewerState(visible = true) {
   }, []);
 
   const invalidateTrajectoryPages = useCallback((reload: boolean, changed?: ReadonlySet<string>) => {
-    trajectoryPageGeneration.current += 1;
-    trajectoryPageRequests.current.clear();
-    const retained = new Map([...trajectoryPagesRef.current].map(([sessionKey, pages]) => [
-      sessionKey,
-      new Map([...pages].map(([key, page]) => [key, {
-        ...page,
-        has_loaded: reload && (!changed || changed.has(key) || page.events.some((event) => changed.has(event.event_key))) ? false : page.has_loaded,
-        is_loading: false,
-      }])),
-    ]));
+    if (!changed) {
+      trajectoryPageGeneration.current += 1;
+      trajectoryPageRequests.current.clear();
+    }
+    let retained: typeof trajectoryPagesRef.current | undefined;
+    for (const [sessionKey, pages] of trajectoryPagesRef.current) {
+      if (changed && sessionKey !== selectedSessionKeyRef.current) continue;
+      let updated: typeof pages | undefined;
+      for (const [key, page] of pages) {
+        if (changed && !changed.has(key) && !page.events.some((event) => changed.has(event.event_key))) continue;
+        trajectoryPageRequests.current.delete(trajectoryRequestKey(sessionKey, key));
+        updated ??= new Map(pages);
+        const local = changed && reload && displayCache.current.trajectoryGroup(sessionKey, key);
+        updated.set(key, local
+          ? { ...emptyTrajectoryEventPageState(), events: local.events, total_events: local.total_events, has_loaded: true }
+          : { ...page, has_loaded: reload ? false : page.has_loaded, is_loading: false });
+        if (!local && reload && key === expandedEventKeyRef.current) setDetailRevision((revision) => revision + 1);
+      }
+      if (updated) {
+        retained ??= new Map(trajectoryPagesRef.current);
+        retained.set(sessionKey, updated);
+      }
+    }
+    if (!retained) return;
     // Cancelled requests cannot clear their own loading flags. Keep rows usable
     // if the parent refresh fails, without accepting obsolete child responses.
     trajectoryPagesRef.current = retained;
@@ -985,7 +1001,7 @@ export function useViewerState(visible = true) {
         // source replacement after this request resolved but before its caller.
         return;
       }
-      const previousFinal = update.level === "final" ? displayCache.current.get(update.session_key, "final") : null;
+      const newFinals = displayCache.current.newFinalCount(update);
       const page = applyDisplayUpdate(update, lease_acknowledged);
       if (update.session_key === selectedSessionKeyRef.current) {
         if (update.level === conversationUpdateLevelRef.current && update.state.error) setEventsError(update.state.error);
@@ -1012,16 +1028,35 @@ export function useViewerState(visible = true) {
           if (question.requires_input) question_attention.required_count += question.unanswered_count;
           else question_attention.available_count += question.unanswered_count;
         }
-        const newFinals = update.snapshot || update.level !== "final" ? 0 : update.items.filter((item) => item.kind === "assistant_message" && item.level === "final"
-          && !previousFinal?.events.some((event) => event.event_key === item.item_id)).length;
-        const live_attention = !displayCache.current.needsBaseline([update.subscription_id]);
-        const updateSummary = (session: SessionSummary) => session.session_key === update.session_key
-          ? { ...session, question_attention: live_attention ? question_attention : session.question_attention, has_unread: newFinals > 0 || session.has_unread, unread_final_count: Math.max(session.unread_final_count ?? 0, newFinals) } : session;
-        setSessions((current) => current.map(updateSummary));
+        const liveAttention = !displayCache.current.needsBaseline([update.subscription_id]);
+        const updateSummary = (session: SessionSummary) => {
+          if (session.session_key !== update.session_key) return session;
+          const before = session.question_attention;
+          const attentionChanged = liveAttention && (question_attention.required_count !== (before?.required_count ?? 0)
+            || question_attention.available_count !== (before?.available_count ?? 0));
+          if (!attentionChanged && (!newFinals || session.has_unread && (session.unread_final_count ?? 0) >= newFinals)) return session;
+          return { ...session, question_attention: liveAttention ? question_attention : before,
+            has_unread: newFinals > 0 || session.has_unread, unread_final_count: Math.max(session.unread_final_count ?? 0, newFinals) };
+        };
+        const patch = (rows: SessionSummary[]) => {
+          const index = rows.findIndex((row) => row.session_key === update.session_key);
+          if (index === -1) return rows;
+          const changed = updateSummary(rows[index]);
+          if (changed === rows[index]) return rows;
+          const next = rows.slice();
+          next[index] = changed;
+          return next;
+        };
+        setSessions(patch);
         setSelectedSessionMetadata((current) => current ? updateSummary(current) : current);
-        const children = new Map(sessionChildrenRef.current);
-        for (const [key, child] of children) children.set(key, { ...child, sessions: child.sessions.map(updateSummary) });
-        sessionChildrenRef.current = children; setSessionChildren(children);
+        let children: typeof sessionChildrenRef.current | undefined;
+        for (const [key, child] of sessionChildrenRef.current) {
+          const sessions = patch(child.sessions);
+          if (sessions === child.sessions) continue;
+          children ??= new Map(sessionChildrenRef.current);
+          children.set(key, { ...child, sessions });
+        }
+        if (children) { sessionChildrenRef.current = children; setSessionChildren(children); }
       }
       if (update.level !== conversationUpdateLevelRef.current || update.session_key !== selectedSessionKeyRef.current) return;
       pushedPage.current = page;
@@ -1124,7 +1159,7 @@ export function useViewerState(visible = true) {
 
   useEffect(() => {
     if (eventsOwnerKey !== selectedSessionKey) return;
-    const active = [...events].reverse().find((event) => event.trajectory?.status === "working")?.event_key ?? null;
+    const active = workingTrajectoryEvent(events)?.event_key ?? null;
     const previous = workingTrajectory.current;
     if (active !== previous) {
       workingTrajectory.current = active;
@@ -1159,7 +1194,7 @@ export function useViewerState(visible = true) {
 
       const generation = trajectoryPageGeneration.current;
       const requestKey = trajectoryRequestKey(sessionKey, trajectoryKey);
-      const requestId = (trajectoryPageRequests.current.get(requestKey) ?? 0) + 1;
+      const requestId = Symbol("trajectory request");
       trajectoryPageRequests.current.set(requestKey, requestId);
       updateTrajectoryPage(sessionKey, trajectoryKey, (existing) => {
         const page = existing ?? emptyTrajectoryEventPageState();
@@ -1750,7 +1785,7 @@ export function useViewerState(visible = true) {
     pendingLiveReset.current = false;
     uncommittedLiveReset.current = reset;
     if (!isLiveRefresh) clearTrajectoryPages();
-    else invalidateTrajectoryPages(false);
+    else if (reset || !selectedSessionKey || !semanticLive.current.has(selectedSessionKey)) invalidateTrajectoryPages(false);
     if (!ownsSession) {
       eventsOwnerKeyRef.current = selectedSessionKey;
       setEventsOwnerKey(selectedSessionKey);
@@ -1792,7 +1827,7 @@ export function useViewerState(visible = true) {
     // this viewer has already loaded older history. Keep that range visible
     // until the replacement includes its oldest prompt again.
     const retainedStart = isLiveRefresh
-      ? eventsRef.current.find((event) => event.type === "message" && event.role === "user") ?? eventsRef.current[0]
+      ? eventsRef.current.find(isVisiblePrompt) ?? eventsRef.current[0]
       : undefined;
     void page
       .then(async (response) => {
@@ -1814,7 +1849,7 @@ export function useViewerState(visible = true) {
           setIsFollowingLive(following);
           setPendingLiveActivity(!!position && !!last && position.last_event !== readingEventKey(last));
         }
-        const active = [...response.events].reverse().find((event) => event.trajectory?.status === "working");
+        const active = reset ? workingTrajectoryEvent(response.events) : undefined;
         let replacement: { trajectory_key: string; page: TrajectoryEventPageResponse } | null = null;
         let finishedExpandedTurn = false;
         while (isLiveRefresh && reset) {
@@ -1879,24 +1914,25 @@ export function useViewerState(visible = true) {
         }
         const changed = displayCache.current.commit(selectedSessionKey, response);
         displayCache.current.rememberLoadedPage(selectedSessionKey, response);
-        if (conversationUpdateLevel !== "final" && !displayCache.current.hasFragmentedAssistantPreview(selectedSessionKey)) {
+        if (conversationUpdateLevel !== "final") {
           backgroundUpdates.rememberPage(selectedSessionKey, displayCache.current.assistantPreview(selectedSessionKey), previewReadToken);
         }
-        const keptWindow = isLiveRefresh && !reset && response.events === eventsRef.current;
-        if (!keptWindow && isLiveRefresh && !reset && semanticLive.current.has(selectedSessionKey)) {
-          const previousEvents = new Map(events.map((event) => [event.event_key, event]));
-          for (const key of changed ?? []) detailCache.current.delete(`${selectedSessionKey}:${key}`);
-          for (const event of response.events) {
-            if (previousEvents.get(event.event_key) !== event) detailCache.current.delete(`${selectedSessionKey}:${event.event_key}`);
+        if (isLiveRefresh && !reset && changed && semanticLive.current.has(selectedSessionKey)) {
+          // An unrelated update must not cancel in-flight inspection. Every
+          // request checks ownership of its own slot before publishing.
+          for (const key of changed) {
+            const cacheKey = `${selectedSessionKey}:${key}`;
+            detailCache.current.delete(cacheKey);
+            detailLoads.current.delete(cacheKey);
+            detailLoads.current.delete(`inspect:${cacheKey}`);
           }
-          detailGeneration.current += 1;
-          detailLoads.current.clear();
-          setDetailRevision((revision) => revision + 1);
-        } else if (!keptWindow) invalidateEventDetails(isLiveRefresh && !reset);
-        if (isLiveRefresh && !reset && !keptWindow) {
-          // Invalidate in-flight child reads, but retain their displayed rows
-          // until a fresh bounded child page arrives (no loading flicker).
-          invalidateTrajectoryPages(true, semanticLive.current.has(selectedSessionKey) ? changed ?? undefined : undefined);
+          if (activeDetailKeys.current.some((key) => changed.has(key))) setDetailRevision((revision) => revision + 1);
+          if (changed.size) invalidateTrajectoryPages(true, changed);
+        } else {
+          // Without an active subscription, a fresh read can have the same
+          // summaries while expanded tool output or group members have changed.
+          invalidateEventDetails(isLiveRefresh && !reset);
+          if (isLiveRefresh && !reset) invalidateTrajectoryPages(true);
         }
         const sourceError = (response as import("./types").EventPageResponse & { error?: string }).error;
         if (sourceError) setEventsError(sourceError);

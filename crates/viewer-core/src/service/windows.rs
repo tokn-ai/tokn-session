@@ -3,12 +3,32 @@
 use super::*;
 use crate::model::{HistoryWindowMode, SessionViewRequest, hex_decode, hex_encode};
 
+/// A visible summary already belongs to the page. Only entries folded into
+/// work groups require another summary in the semantic order.
+pub(crate) enum SemanticRow {
+  Visible(usize),
+  Folded(Box<EventSummary>),
+}
+
 #[derive(Default)]
 pub(crate) struct UpdatePayloads {
+  pub revision: Option<tokn_session_engine::Revision>,
+  pub suffix: Option<usize>,
+  pub invalidated_keys: Option<Vec<String>>,
   pub source_revision: Option<String>,
   pub is_running: bool,
   pub details: Vec<EventDetail>,
   pub events: Vec<EventDetail>,
+}
+
+struct RetainedWindow {
+  locator: SessionLocator,
+  loaded: Arc<SessionState>,
+  identity: WindowIdentity,
+  source_revision: Option<String>,
+  start: usize,
+  has_earlier: bool,
+  attention_revision: Option<String>,
 }
 
 impl ViewerService {
@@ -44,7 +64,7 @@ impl ViewerService {
   pub(super) fn window_identity(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<LoadedSession>,
+    loaded: &Arc<SessionState>,
     scoped: bool,
   ) -> Result<WindowIdentity, String> {
     match self.relay.window_info(locator, loaded) {
@@ -58,23 +78,27 @@ impl ViewerService {
   }
 
   pub(super) fn load_retained_event_page(&self, request: EventPageRequest) -> Result<EventPage, String> {
-    self.load_retained_pages(request, false, false).map(|(page, _, _)| page)
+    self
+      .load_retained_pages(request, false, false, None)
+      .map(|(page, _, _)| page)
   }
 
+  #[cfg(test)]
   pub(crate) fn load_update_pages(
     &self,
     request: EventPageRequest,
     include_all: bool,
-  ) -> Result<(EventPage, Vec<EventSummary>, UpdatePayloads), String> {
-    self.load_retained_pages(request, true, include_all)
+  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
+    self.load_retained_pages(request, true, include_all, None)
   }
 
-  fn load_retained_pages(
+  pub(crate) fn load_retained_pages(
     &self,
     request: EventPageRequest,
     include_semantic: bool,
     include_all: bool,
-  ) -> Result<(EventPage, Vec<EventSummary>, UpdatePayloads), String> {
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
     if request.offset.is_some() || !matches!(request.direction, PageDirection::Backward) {
       return Err("History windows require backward pagination without an offset".into());
     }
@@ -125,10 +149,7 @@ impl ViewerService {
       } else {
         previous.unwrap_or_else(|| turn_start(&loaded.events, loaded.events.len()))
       };
-      let mut questions = crate::questions::Questions::default();
-      for (index, event) in loaded.events.iter().enumerate() {
-        questions.observe(event, index);
-      }
+      let questions = loaded.events.activity().questions();
       let start = questions.first_index().map_or(start, |question| start.min(question));
       if let Some(cache) = cached {
         cache.retained_start = Some(start);
@@ -136,13 +157,79 @@ impl ViewerService {
       (start, start > 0)
     };
     let identity = self.window_identity(&locator, &loaded, true)?;
+    self.project_window(
+      RetainedWindow {
+        locator,
+        loaded,
+        identity,
+        source_revision: info.map(|info| format!("{}:{}", info.generation, info.revision)),
+        start,
+        has_earlier,
+        attention_revision,
+      },
+      include_semantic,
+      include_all,
+      previous,
+    )
+  }
+
+  #[cfg(test)]
+  pub(crate) fn project_test_window(
+    &self,
+    events: Events,
+    revision: usize,
+    include_all: bool,
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
+    let mut loaded = SessionState::from(super::tests::loaded_session(vec![]));
+    loaded.events = events;
+    self.project_window(
+      RetainedWindow {
+        locator: decode_session_key(&super::tests::key_for("fixture"))?,
+        loaded: Arc::new(loaded),
+        identity: WindowIdentity {
+          event_offset: 0x3000,
+          generation: Some("test".into()),
+        },
+        source_revision: Some(format!("test:{revision}")),
+        start: 0,
+        has_earlier: true,
+        attention_revision: None,
+      },
+      true,
+      include_all,
+      previous,
+    )
+  }
+
+  fn project_window(
+    &self,
+    window: RetainedWindow,
+    include_semantic: bool,
+    include_all: bool,
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
+    let RetainedWindow {
+      locator,
+      loaded,
+      identity,
+      source_revision,
+      start,
+      has_earlier,
+      attention_revision,
+    } = window;
     let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-    let goals = goal_projection::GoalProjection::new(&loaded.events);
-    let timeline = timeline_entries_with_models(&loaded.events, &models, &goals);
-    let entries: Vec<_> = timeline
-      .iter()
-      .filter(|entry| timeline_entry_start_source_event_index(entry).is_some_and(|index| index >= start))
-      .collect();
+    let previous = previous.filter(|_| source_revision.is_some());
+    let suffix = previous.and_then(|cursor| {
+      let start = loaded.events.replay_start(&cursor.revision)?;
+      let absolute = identity.event_offset.checked_add(start)?;
+      (absolute > cursor.pinned_after?).then_some(start)
+    });
+    let projection_start = suffix.unwrap_or_default();
+    let goals = goal_projection::GoalProjection::from_position(&loaded.events, projection_start);
+    let base = base_timeline_from(&loaded.events, projection_start);
+    let timeline = fold_timeline(&loaded.events, &models, &goals, &base);
+    let entries: Vec<_> = timeline.iter().filter(|entry| entry.anchor() >= start).collect();
     let targets = entries
       .iter()
       .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events))
@@ -155,49 +242,73 @@ impl ViewerService {
     let events = entries.iter().map(|entry| summarize(entry)).collect::<Vec<_>>();
     // Intermediate assistant messages and individual tool operations remain
     // semantic objects even when the current UI folds them into a trajectory.
-    let base = if include_semantic {
-      base_timeline_entries(&loaded.events)
-    } else {
-      Vec::new()
-    };
     let semantic = if include_semantic {
+      let visible: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !matches!(entry, TimelineEntry::Trajectory { .. }))
+        .map(|(row, entry)| (entry.anchor(), row))
+        .collect();
       base
         .iter()
-        .filter(|entry| timeline_entry_start_source_event_index(entry).is_some_and(|index| index >= start))
-        .map(summarize)
+        .filter(|entry| entry.anchor() >= start)
+        .map(|entry| match visible.get(&entry.anchor()) {
+          Some(&row) => SemanticRow::Visible(row),
+          None => SemanticRow::Folded(Box::new(summarize(entry))),
+        })
         .collect()
     } else {
       Vec::new()
     };
     // Session state follows normalized source chronology, independently of
     // retained history, visible work groups, and subscription detail levels.
-    let mut activity = Activity::default();
-    for event in &loaded.events {
-      activity.observe(event);
-    }
+    let activity = loaded.events.activity();
+    let invalidated_keys = previous
+      .and_then(|cursor| loaded.events.changes_from(&cursor.revision))
+      .map(|changes| {
+        let mut keys: Vec<_> = changes
+          .affected
+          .iter()
+          .map(|&i| identity.key(&encode_event_key(i)))
+          .collect();
+        // Inspector envelopes include their observations, even when the visible
+        // card has exactly the same summary or only a native field changed.
+        if !changes.affected.is_empty() {
+          for entry in &entries {
+            if let TimelineEntry::Trajectory { trajectory } = entry
+              && changes
+                .affected
+                .iter()
+                .any(|i| trajectory.sources.binary_search(i).is_ok())
+            {
+              keys.push(identity.key(&encode_trajectory_key(trajectory.start_source_event_index)));
+            }
+          }
+        }
+        keys
+      });
     let mut payloads = UpdatePayloads {
-      source_revision: info
-        .as_ref()
-        .map(|info| format!("{}:{}", info.generation, info.revision)),
+      revision: Some(loaded.events.revision()),
+      suffix: suffix.map(|start| identity.event_offset + start),
+      invalidated_keys,
+      source_revision,
       is_running: activity.running,
       ..Default::default()
     };
     if include_all {
       // Source rows stay individual even when tools/compaction/work are folded.
       // Keep the same generation and absolute positions as display identities.
-      for (index, event) in loaded.events.iter().enumerate().skip(start) {
+      for index in start.max(projection_start)..loaded.events.len() {
+        let event = &loaded.events[index];
         let mut detail = source_event_detail(encode_event_key(index), event)?;
-        if !detail.is_hidden && detail.event.get("redacted") != Some(&Value::Bool(true)) {
-          if let Some(native) = self.relay.native(&locator, index, &loaded) {
-            detail.native = Some(bounded_detail_value(native, "native")?);
-          }
+        if event.allows_native_detail()
+          && let Some(native) = self.relay.native(&locator, index, &loaded)
+        {
+          detail.native = Some(bounded_detail_value(native, "native")?);
         }
         payloads.events.push(identity.detail(detail, false));
       }
-      for entry in base
-        .into_iter()
-        .filter(|entry| timeline_entry_start_source_event_index(entry).is_some_and(|index| index >= start))
-      {
+      for entry in base.into_iter().filter(|entry| entry.anchor() >= start) {
         let (detail, envelope) = if let TimelineEntry::Event { source_event_index } = &entry
           && matches!(loaded.events[*source_event_index], AgentEvent::Compaction(_))
         {
@@ -233,16 +344,12 @@ impl ViewerService {
   }
 }
 
-fn turn_start(events: &[AgentEvent], before: usize) -> usize {
-  events[..before.min(events.len())]
-    .iter()
-    .enumerate()
+fn turn_start(events: &Events, before: usize) -> usize {
+  events
+    .prompt_positions()
     .rev()
-    .filter(
-      |(_, event)| matches!(event, AgentEvent::Message(message) if message.role == Role::User && !event.is_hidden()),
-    )
+    .filter(|&index| index < before)
     .nth(2)
-    .map(|(index, _)| index)
     .unwrap_or(0)
 }
 
@@ -434,7 +541,7 @@ mod tests {
     assert_eq!(source_key, identity.key(&encode_event_key(0)));
     assert_eq!(identity.local_key(&source_key).unwrap(), encode_event_key(0));
     let detail = identity.detail(
-      tool_operation_detail(encode_event_key(0), &operations[0], &events).unwrap(),
+      tool_operation_detail(encode_event_key(0), &operations[0], &project(&events)).unwrap(),
       true,
     );
     assert_eq!(detail.event["images"][0]["source_event_key"], source_key);

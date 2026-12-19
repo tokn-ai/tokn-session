@@ -1,14 +1,9 @@
 use super::*;
 use crate::model::{CompactionCardSummary, CompactionTokenSummary};
-use tokn_session_core::{CompactionOperation, compaction_operations};
+use tokn_session_core::CompactionOperation;
 
-pub(super) fn for_source(events: &[AgentEvent], index: usize) -> Option<CompactionOperation> {
-  if !matches!(events.get(index), Some(AgentEvent::Compaction(_))) {
-    return None;
-  }
-  compaction_operations(events)
-    .into_iter()
-    .find(|operation| operation.source_event_indices.first() == Some(&index))
+pub(super) fn for_source(events: &Events, index: usize) -> Option<CompactionOperation> {
+  events.compaction(index).cloned()
 }
 
 pub(super) fn card(event: &AgentEvent) -> Option<CompactionCardSummary> {
@@ -112,7 +107,11 @@ mod tests {
   async fn retained_projection(
     service: &ViewerService,
     session_key: &str,
-  ) -> (EventPage, Vec<EventSummary>, super::super::windows::UpdatePayloads) {
+  ) -> (
+    EventPage,
+    Vec<crate::service::SemanticRow>,
+    super::super::windows::UpdatePayloads,
+  ) {
     let service = service.clone();
     let session_key = session_key.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -230,6 +229,10 @@ mod tests {
       assert!(!cards[0].compaction.as_ref().unwrap().has_summary);
       let semantic_cards: Vec<_> = semantic
         .iter()
+        .map(|row| match row {
+          crate::service::SemanticRow::Visible(i) => &page.events[*i],
+          crate::service::SemanticRow::Folded(summary) => summary.as_ref(),
+        })
         .filter(|event| event.event_type == "compaction")
         .collect();
       assert_eq!(semantic_cards.len(), 1);

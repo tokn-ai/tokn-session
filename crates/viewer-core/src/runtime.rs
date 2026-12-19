@@ -18,7 +18,8 @@ const APP_TOOL_CALLS_CHANGED_EVENT: &str = "session-app-tool-calls-changed";
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ViewerEvent {
   pub event: String,
-  pub payload: serde_json::Value,
+  /// Broadcast receivers filter interests before serializing or editing the payload.
+  pub payload: Arc<serde_json::Value>,
   #[serde(skip)]
   list_batch: Option<Arc<ListBatch>>,
 }
@@ -34,7 +35,7 @@ impl ViewerEvent {
   pub fn new(event: impl Into<String>, payload: serde_json::Value) -> Self {
     Self {
       event: event.into(),
-      payload,
+      payload: Arc::new(payload),
       list_batch: None,
     }
   }
@@ -55,7 +56,7 @@ impl ViewerEvent {
     let payload = serde_json::to_value(update).map_err(|error| error.to_string())?;
     Ok(Self {
       event: "session-list-updated".into(),
-      payload: serde_json::Value::Null,
+      payload: Arc::new(serde_json::Value::Null),
       list_batch: Some(Arc::new(ListBatch {
         subscription_ids,
         payload,
@@ -71,7 +72,26 @@ impl ViewerEvent {
   }
 
   pub fn for_local_viewer(self) -> impl Iterator<Item = Self> {
-    self.for_delivery(true, |_| true)
+    self.for_local_subscriptions(None)
+  }
+
+  /// A local owner can subscribe to its own timelines and lists while still
+  /// receiving general notifications. List batches are filtered before expansion.
+  pub fn for_local_subscriptions(self, prefix: Option<&str>) -> impl Iterator<Item = Self> {
+    let matches = move |id: &str| prefix.is_none_or(|p| id.split_once(':').is_some_and(|(head, _)| head == p));
+    let addressed = matches!(
+      self.event.as_str(),
+      "session-updated" | "background-session-updated" | "session-list-updated" | "session-subscription-invalidated"
+    );
+    let include = prefix.is_none()
+      || self.list_batch.is_some()
+      || !addressed
+      || self
+        .payload
+        .get("subscription_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(matches);
+    self.for_delivery(true, matches).filter(move |_| include)
   }
 
   fn for_delivery(mut self, local: bool, mut matches: impl FnMut(&str) -> bool) -> impl Iterator<Item = Self> {
@@ -314,7 +334,7 @@ impl ViewerRuntime {
     let interaction_events = events.clone();
     tasks.push(tokio::spawn(async move {
       use tokn_interaction_core::RuntimeEventKind;
-      let mut changed = false;
+      let mut outputs = crate::live_output::PendingOutputs::default();
       let mut tick = tokio::time::interval(Duration::from_millis(100));
       tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
@@ -348,17 +368,21 @@ impl ViewerRuntime {
                 // Runtime cleanup may have already removed its bindings.
                 let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":null}));
               }
-              changed |= rpc_output.record_live_output(&event);
+              if rpc_output.record_live_output(&event) { outputs.mark(&event); }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
               rpc_output.clear_live_output();
               let _ = emit(&interaction_events, "session-interactions-changed", serde_json::json!({"session_key":null}));
               let _ = interaction_events.send(ViewerEvent::app_tool_calls_changed(None));
-              changed = true;
+              outputs.invalidate_all();
             }
             Err(_) => return,
           },
-          _ = tick.tick(), if changed => { changed = false; rpc_output.changed(); },
+          _ = tick.tick(), if !outputs.is_empty() => {
+            for key in outputs.drain(|r,i,s| rpc_output.output_keys(r,i,s)) {
+              let _ = emit(&interaction_events, "session-live-output-changed", serde_json::json!({"session_key":key}));
+            }
+          },
         }
       }
     }));
@@ -1264,6 +1288,39 @@ mod tests {
   use crate::{model::ViewerProvider, watcher::WatchRequest};
 
   #[test]
+  fn scoped_local_streams_share_payloads_and_reject_other_interests() {
+    let event = super::ViewerEvent::new(
+      "session-updated",
+      serde_json::json!({
+        "subscription_id":"screen:timeline","items":[{"text":"x".repeat(100_000)}]
+      }),
+    );
+    let own = event.clone().for_local_subscriptions(Some("screen")).next().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&event.payload, &own.payload));
+    for foreign in ["other", "scree", "screen2"] {
+      assert!(event.clone().for_local_subscriptions(Some(foreign)).next().is_none());
+    }
+
+    for name in [
+      "session-updated",
+      "session-list-updated",
+      "background-session-updated",
+      "session-subscription-invalidated",
+    ] {
+      for payload in [
+        serde_json::json!({}),
+        serde_json::json!({"subscription_id":"screen"}),
+        serde_json::json!({"subscription_id":42}),
+      ] {
+        let event = super::ViewerEvent::new(name, payload);
+        assert!(event.for_local_subscriptions(Some("screen")).next().is_none());
+      }
+    }
+    let reset = super::ViewerEvent::new("relay-changed", serde_json::json!({"session_key":null,"reset":true}));
+    assert!(reset.for_local_subscriptions(Some("screen")).next().is_some());
+  }
+
+  #[test]
   fn managed_and_interaction_events_stay_on_the_native_stream() {
     for name in ["managed-session-changed", "session-interactions-changed"] {
       let event = super::ViewerEvent::new(name, serde_json::json!({"session_key":"private"}));
@@ -1462,7 +1519,7 @@ mod tests {
     while let Ok(event) = receiver.try_recv() {
       match event.event.as_str() {
         "relay-changed" => changes += 1,
-        "relay-status" => statuses.push(event.payload),
+        "relay-status" => statuses.push(std::sync::Arc::unwrap_or_clone(event.payload)),
         _ => panic!("unexpected event"),
       }
     }

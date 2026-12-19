@@ -51,7 +51,7 @@ impl BackgroundFixture {
         SourceReplacement::baseline(
           SourceState::new(
             source_key,
-            completed_body_cursor(&source_cursor(ViewerProvider::Codex, &spec.header.path).unwrap()),
+            source_cursor(ViewerProvider::Codex, &spec.header.path).unwrap(),
             0,
           ),
           vec![metadata],
@@ -71,7 +71,7 @@ impl BackgroundFixture {
           .to_string(),
       );
       replacements.push(SourceReplacement::baseline(
-        SourceState::new(source_key, completed_body_cursor("historical"), 0),
+        SourceState::new(source_key, "historical", 0),
         vec![metadata],
       ));
     }
@@ -104,6 +104,13 @@ impl BackgroundFixture {
   }
 
   fn append(&self) -> [IndexRefresh; 2] {
+    [
+      self.stage_append(),
+      self.service.refresh_pending_session_index().unwrap(),
+    ]
+  }
+
+  fn stage_append(&self) -> IndexRefresh {
     let header = &self.headers["child"];
     writeln!(
       std::fs::OpenOptions::new().append(true).open(&header.path).unwrap(),
@@ -121,16 +128,13 @@ impl BackgroundFixture {
         ],
       }),
     );
-    [
-      self
-        .service
-        .refresh_changed_file_catalogs(BTreeMap::from([(
-          ViewerProvider::Codex,
-          BTreeSet::from([header.path.clone()]),
-        )]))
-        .unwrap(),
-      self.service.refresh_pending_session_index().unwrap(),
-    ]
+    self
+      .service
+      .refresh_changed_file_catalogs(BTreeMap::from([(
+        ViewerProvider::Codex,
+        BTreeSet::from([header.path.clone()]),
+      )]))
+      .unwrap()
   }
 }
 
@@ -138,7 +142,7 @@ fn emitted(receiver: &mut broadcast::Receiver<ViewerEvent>, event: &str) -> Vec<
   let mut values = Vec::new();
   while let Ok(update) = receiver.try_recv() {
     if update.event == event {
-      values.push(update.payload);
+      values.push(std::sync::Arc::unwrap_or_clone(update.payload));
     }
   }
   values
@@ -166,8 +170,8 @@ async fn default_all_append_checks_only_changed_session_and_ancestors_without_hi
       );
       assert_eq!(
         notifications_after.rows_loaded - notifications_before.rows_loaded,
-        if body_completed { historical_sessions + 4 } else { 0 },
-        "one provider metadata snapshot serves both relation attention and compact messages"
+        if body_completed { 3 } else { 0 },
+        "the changed session and its two ancestors supply all attention and compact messages"
       );
     }
     let after = fixture.service.background_work_stats();
@@ -203,7 +207,7 @@ fn targeted_notifications_cover_only_canonical_ancestors_from_one_provider_snaps
   );
   let after = fixture.service.notification_work_stats();
   assert_eq!(after.provider_snapshots - before.provider_snapshots, 1);
-  assert_eq!(after.rows_loaded - before.rows_loaded, 1_004);
+  assert_eq!(after.rows_loaded - before.rows_loaded, 3);
 }
 
 #[tokio::test]
@@ -366,6 +370,35 @@ async fn benchmark_background_append_publication() {
       historical_sessions + 4,
       median(&mut legacy),
       median(&mut targeted),
+    );
+  }
+}
+
+#[tokio::test]
+#[ignore = "synthetic SQLite indexing measurement"]
+async fn benchmark_single_session_index_append() {
+  for historical in [1_000, 5_000] {
+    let fixture = BackgroundFixture::new(historical);
+    let mut staging = Vec::new();
+    let mut completion = Vec::new();
+    for _ in 0..7 {
+      let before = fixture.repository.load_calls.load(Ordering::SeqCst);
+      let now = Instant::now();
+      let staged = fixture.stage_append();
+      staging.push(now.elapsed());
+      assert!(staged.has_pending_body_jobs);
+      let now = Instant::now();
+      let committed = fixture.service.refresh_pending_session_index().unwrap();
+      completion.push(now.elapsed());
+      assert!(!committed.has_pending_body_jobs);
+      assert_eq!(fixture.repository.load_calls.load(Ordering::SeqCst), before + 1);
+      assert_eq!(committed.updated_session_keys.len(), 1);
+    }
+    eprintln!(
+      "{} indexed sessions, one file append, seven trials, staging median {:?}, body completion median {:?}",
+      historical + 4,
+      median(&mut staging),
+      median(&mut completion)
     );
   }
 }

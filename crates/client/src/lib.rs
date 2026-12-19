@@ -5,6 +5,7 @@ mod source;
 use std::path::{Path, PathBuf};
 
 use tokn_session_core::{LoadedSession, LoadedSessionTree, SessionRef};
+use tokn_session_engine::SessionState;
 
 pub use print::{AppendAction, AppendSessionRequest, CreateSessionRequest};
 pub use source::Source;
@@ -105,7 +106,13 @@ impl AgentClient {
     session_source::session_source(source, session_dir)?.list_sessions()
   }
 
-  pub fn load_session(source: Source, session_dir: Option<PathBuf>, session: &str) -> Result<LoadedSession, String> {
+  /// A materialized historical conversation for display and navigation.
+  pub fn load_session(source: Source, session_dir: Option<PathBuf>, session: &str) -> Result<SessionState, String> {
+    Self::read_history(source, session_dir, session).map(SessionState::from)
+  }
+
+  /// Individual normalized observations for exports and source readers.
+  pub fn read_history(source: Source, session_dir: Option<PathBuf>, session: &str) -> Result<LoadedSession, String> {
     session_source::session_source(source, session_dir)?.load_session(session)
   }
 

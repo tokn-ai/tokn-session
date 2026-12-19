@@ -32,6 +32,7 @@ impl OpenCodeNormalizer {
           match content.item() {
             ContentItem::Text(text) if content.native()["type"] == "reasoning" => {
               events.push(AgentEvent::Reasoning(ReasoningEvent {
+                text_update: tokn_session_core::TextUpdate::Snapshot,
                 provenance: None,
                 provider: self.provider,
                 session_id: Some(self.session_id.clone()),
@@ -336,11 +337,12 @@ impl OpenCodeNormalizer {
     id: &str,
     role: Role,
     text: String,
-    images: Vec<MessageImage>,
+    images: Vec<RecordedImage>,
     phase: Phase,
     time: Option<i64>,
   ) -> AgentEvent {
     AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       provenance: None,
       provider: self.provider,
@@ -370,14 +372,14 @@ impl OpenCodeNormalizer {
   }
 }
 
-fn v2_images(files: &[FileAttachment], owner: &str) -> Vec<MessageImage> {
+fn v2_images(files: &[FileAttachment], owner: &str) -> Vec<RecordedImage> {
   files
     .iter()
     .enumerate()
     .filter(|(_, file)| file.mime.starts_with("image/") || file.uri.starts_with("data:image/"))
     .map(|(index, file)| {
       if file.uri.is_empty() {
-        return MessageImage {
+        return RecordedImage {
           image_id: format!("{owner}:file:{index}"),
           mime_type: Some(file.mime.clone()),
           name: file.name.clone(),
@@ -385,11 +387,11 @@ fn v2_images(files: &[FileAttachment], owner: &str) -> Vec<MessageImage> {
             .extra
             .get("data")
             .and_then(Value::as_str)
-            .map(|data| MessageImageSource::Base64 { data: data.into() })
-            .unwrap_or(MessageImageSource::Unavailable { reference: None }),
+            .map(|data| RecordedImageSource::Base64 { data: data.into() })
+            .unwrap_or(RecordedImageSource::Unavailable { reference: None }),
         };
       }
-      MessageImage::from_url(
+      RecordedImage::from_url(
         format!("{owner}:file:{index}"),
         file.uri.clone(),
         Some(file.mime.clone()),

@@ -9,13 +9,7 @@ description = "Isolated real-agent RPC capture and replay tests."
 
 [dependencies]
 tokn-interaction-core.workspace = true
-tokn-codex-adapter = { workspace = true, features = ["app-server"] }
-tokn-pi-adapter.workspace = true
-tokn-pi-protocol.workspace = true
-tokn-opencode-adapter.workspace = true
 tokn-opencode-protocol.workspace = true
-tokn-dsh-adapter.workspace = true
-tokn-dsh-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process"] }
@@ -29,6 +23,12 @@ uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 
 [dev-dependencies]
+tokn-codex-adapter = { workspace = true, features = ["app-server"] }
+tokn-dsh-adapter.workspace = true
+tokn-dsh-protocol.workspace = true
+tokn-opencode-adapter.workspace = true
+tokn-pi-adapter.workspace = true
+tokn-pi-protocol.workspace = true
 tokn-session-daemon.workspace = true
 tokn-session-sdk.workspace = true
 tokn-zcode-adapter.workspace = true

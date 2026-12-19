@@ -13,6 +13,20 @@ components, session caches and interaction UI with desktop. Standalone native
 mobile targets are removed. See [the Apell applet](../../docs/viewer-apell.md) for
 packaging, host prerequisites and verification.
 
+## Reading a session
+
+The [Rust engine](../../crates/session-engine/README.md) assembles messages,
+tools, turns and activity on the host. The Viewer opens three turns and adds
+earlier turns or expanded work to the same subscription. Use a matching
+Viewer protocol 5 host.
+
+[sessionReplica.ts](src/lib/sessionReplica.ts) applies a complete update to
+persistent item and order maps. It verifies the generation, predecessor,
+references and order edits before publishing a view. A gap requires a new
+snapshot. [sessionDisplayCache.ts](src/lib/sessionDisplayCache.ts) retains
+unchanged cards and clears details when their source changes. See the
+[delivery contract](../../docs/viewer-session-updates.md).
+
 ## Relay lifetime and data modes
 
 By default the viewer uses **Automatic Relay**. Indexed Automatic and Local
@@ -69,6 +83,10 @@ pnpm tauri dev
 
 The WASM bindings CLI version must match `wasm-bindgen` in `Cargo.lock`.
 The development commands generate the Hub WASM bindings before starting Vite.
+
+Run `pnpm run bench:session` here to compare a full refresh and a single
+changed reply on a retained timeline. See [Viewer measurements](../../docs/viewer-performance.md#viewer-update-cost)
+for the fixture, checks and timing boundaries.
 
 `pnpm run dev:web` builds and starts the API, starts Vite with HMR, and prints
 a `#token=…` login link. Open it to connect automatically; the browser removes

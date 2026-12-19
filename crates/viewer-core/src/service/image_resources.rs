@@ -14,7 +14,10 @@ impl ViewerService {
     let identity = self.window_identity(&locator, &loaded, request.event_key.starts_with("window.v1."))?;
     let local = identity.local_key(&request.event_key)?;
     let index = decode_event_key(&local)?;
-    let event = loaded.events.get(index).ok_or("Image event is no longer available")?;
+    let event = loaded
+      .events
+      .get_display(index)
+      .ok_or("Image event is no longer available")?;
     if event.is_hidden() {
       return Err("Image event is unavailable".into());
     }

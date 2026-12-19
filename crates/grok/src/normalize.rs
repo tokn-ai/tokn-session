@@ -265,6 +265,7 @@ impl Normalizer<'_> {
         .unwrap_or_else(|| format!("row:{position}"));
       let event = if kind == "agent_thought_chunk" {
         AgentEvent::Reasoning(ReasoningEvent {
+          text_update: tokn_session_core::TextUpdate::Snapshot,
           provenance,
           provider: Provider::Grok,
           session_id: Some(self.reference.id.clone()),
@@ -280,6 +281,7 @@ impl Normalizer<'_> {
         })
       } else {
         AgentEvent::Message(MessageEvent {
+          text_update: tokn_session_core::TextUpdate::Snapshot,
           provenance,
           response_metadata: if kind == "agent_message_chunk" {
             ResponseMetadata::new(self.response_model.clone(), None)

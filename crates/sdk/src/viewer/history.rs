@@ -1,5 +1,5 @@
 use super::ViewerClient;
-use crate::Error;
+use crate::{Error, SessionDelta};
 use serde_json::json;
 
 pub use tokn_viewer_core::{
@@ -17,8 +17,8 @@ pub use tokn_viewer_core::{
   },
   session_list::{OpenSessionListRequest, SessionListEntry, SessionListSubscriptionRequest, SessionListUpdate},
   updates::{
-    HistoryScope, OpenSessionRequest, OrderEdit, OrderEdits, SessionReleaseRequest, SessionReleaseResponse,
-    SessionResume, SessionSubscriptionRenewal, SessionUpdate, UpdateLevel, UpdateScope,
+    HistoryScope, OpenSessionRequest, OrderEdit, OrderEdits, ResourceDelta, SessionReleaseRequest,
+    SessionReleaseResponse, SessionResume, SessionSubscriptionRenewal, UpdateLevel, UpdateScope,
   },
 };
 
@@ -49,7 +49,7 @@ impl ViewerClient<'_> {
   }
 
   /// Open a session projection and obtain its baseline or changes from a retained revision.
-  pub async fn open_session(&self, request: OpenSessionRequest) -> Result<SessionUpdate, Error> {
+  pub async fn open_session(&self, request: OpenSessionRequest) -> Result<SessionDelta, Error> {
     self.client.request("open_session", request).await
   }
 

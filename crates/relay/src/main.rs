@@ -1046,6 +1046,7 @@ mod tests {
       topic: "pi.session-1".to_string(),
       session: session_context(),
       event: AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: Vec::new(),
         provenance: None,

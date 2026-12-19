@@ -1,14 +1,29 @@
 # Event classification
 
-`AgentEvent` is a display-oriented, provider-neutral stream. Native detail is
-retained where useful; it is not an exact reconstruction of provider context.
+`AgentEvent` is one normalized observation. A provider record may yield
+several observations or none. The [session engine](../crates/session-engine/README.md)
+retains their source order and materializes logical display items separately.
+
+## Text updates
+
+Messages and reasoning require `text_update`. Providers declare the meaning
+of their text independently of the lifecycle `phase`.
+
+- `append` carries a fragment. Codex deltas and unassembled DSH chunks use
+  this mode. The engine joins contiguous matching fragments and keeps the
+  first source key.
+- `snapshot` carries the whole block. This includes OpenCode and ZCode
+  records with a delta phase. Multiple complete blocks can share a message
+  ID. A mutable row replaces its source position through a record edit.
+- A matching identified terminal snapshot can finish an open stream. Hidden
+  content, redacted reasoning, images and unrelated items stop text assembly.
+  JSONL export preserves each observation and its original update mode.
 
 ## Images
 
 Messages and tool calls carry optional `images` arrays of `RecordedImage`
-references. `MessageImage` and `MessageImageSource` remain compatibility aliases
-for the shared image types. Missing arrays decode as empty; empty arrays are
-omitted from normalized source JSON. References are base64 data, data URLs,
+references. Missing arrays decode as empty. Empty arrays are omitted from
+normalized source JSON. References are base64 data, data URLs,
 recorded local files, or explicit unavailable/opaque references. Normalization
 never reads image files or fetches URLs.
 

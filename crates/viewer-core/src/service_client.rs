@@ -1,12 +1,8 @@
-use std::{
-  pin::Pin,
-  sync::Arc,
-  task::{Context, Poll},
-  time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use tokio::net::TcpStream;
-use tokn_session_core::{AgentEvent, LoadedSession, Provider, SessionHistoryStatus, SessionRef};
+use tokn_session_core::{Provider, SessionHistoryStatus, SessionRef};
+use tokn_session_engine::{Events, RecordEdit, SessionState};
 
 use crate::service_protocol::*;
 
@@ -17,43 +13,40 @@ pub struct RelayCatalog {
   pub warnings: Vec<String>,
 }
 
-trait SessionIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> SessionIo for T {}
+enum Input {
+  Socket(Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+  Local(LocalInput),
+}
 
-/// An embedded subscription owns its server handler, including queued initial
-/// work. Dropping the client releases its handler and any pending follow lease.
-struct EmbeddedIo {
-  stream: tokio::io::DuplexStream,
+struct LocalInput {
+  frames: tokio::sync::mpsc::Receiver<(Frame, usize)>,
   handler: tokio::task::AbortHandle,
 }
 
-impl Drop for EmbeddedIo {
+impl Drop for LocalInput {
   fn drop(&mut self) {
     self.handler.abort();
   }
 }
 
-impl tokio::io::AsyncRead for EmbeddedIo {
-  fn poll_read(
-    mut self: Pin<&mut Self>,
-    context: &mut Context<'_>,
-    buffer: &mut tokio::io::ReadBuf<'_>,
-  ) -> Poll<std::io::Result<()>> {
-    Pin::new(&mut self.stream).poll_read(context, buffer)
-  }
-}
-
-impl tokio::io::AsyncWrite for EmbeddedIo {
-  fn poll_write(mut self: Pin<&mut Self>, context: &mut Context<'_>, buffer: &[u8]) -> Poll<std::io::Result<usize>> {
-    Pin::new(&mut self.stream).poll_write(context, buffer)
-  }
-
-  fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-    Pin::new(&mut self.stream).poll_flush(context)
-  }
-
-  fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-    Pin::new(&mut self.stream).poll_shutdown(context)
+impl Input {
+  async fn next(&mut self) -> Result<(Frame, usize), String> {
+    let received = tokio::time::timeout(Duration::from_secs(10), async {
+      match self {
+        Input::Socket(stream) => read_sized_frame(stream).await,
+        Input::Local(input) => input
+          .frames
+          .recv()
+          .await
+          .ok_or_else(|| "Embedded session reader closed".to_owned()),
+      }
+    })
+    .await
+    .map_err(|_| "Relay response timed out")??;
+    match received {
+      (Frame::Error { message }, _) => Err(message),
+      value => Ok(value),
+    }
   }
 }
 
@@ -63,37 +56,39 @@ pub enum Connection {
   Embedded(Arc<crate::service_server::Service>),
 }
 
-async fn connect(connection: &Connection, action: Action) -> Result<(Box<dyn SessionIo>, Vec<Provider>, bool), String> {
-  let mut stream: Box<dyn SessionIo> = match connection {
-    Connection::Tcp(endpoint) => Box::new(
-      tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(local_endpoint(endpoint)?))
+async fn connect(connection: &Connection, action: Action) -> Result<(Input, Vec<Provider>, bool), String> {
+  let mut stream = match connection {
+    Connection::Tcp(endpoint) => {
+      let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(local_endpoint(endpoint)?))
         .await
         .map_err(|_| "Relay connection timed out")?
-        .map_err(|e| e.to_string())?,
-    ),
+        .map_err(|e| e.to_string())?;
+      write_frame(
+        &mut stream,
+        &Request {
+          version: PROTOCOL_VERSION,
+          action,
+        },
+      )
+      .await?;
+      Input::Socket(Box::new(stream))
+    }
     Connection::Embedded(service) => {
-      let (client, mut server) = tokio::io::duplex(64 * 1024);
+      let (sender, frames) = tokio::sync::mpsc::channel(4);
       let service = service.clone();
       let handler = tokio::spawn(async move {
-        if let Err(message) = service.handle(&mut server).await {
-          let _ = write_frame(&mut server, &Frame::Error { message }).await;
+        let mut output = crate::service_server::Output::Local(sender.clone());
+        if let Err(message) = service.respond(action, &mut output).await {
+          let _ = sender.send((Frame::Error { message }, 0)).await;
         }
       });
-      Box::new(EmbeddedIo {
-        stream: client,
+      Input::Local(LocalInput {
+        frames,
         handler: handler.abort_handle(),
       })
     }
   };
-  write_frame(
-    &mut stream,
-    &Request {
-      version: PROTOCOL_VERSION,
-      action,
-    },
-  )
-  .await?;
-  match receive(&mut stream).await? {
+  match stream.next().await?.0 {
     Frame::Hello {
       version: PROTOCOL_VERSION,
       native,
@@ -112,7 +107,7 @@ pub async fn load_catalog_from(connection: &Connection) -> Result<RelayCatalog, 
   let mut entries = Vec::new();
   let mut bytes = 0usize;
   loop {
-    match receive(&mut stream).await? {
+    match stream.next().await?.0 {
       Frame::Header { entry } => {
         bytes = bytes.saturating_add(serde_json::to_vec(&entry).map_err(|e| e.to_string())?.len());
         if bytes > MAX_CATALOG_PAYLOAD_BYTES {
@@ -135,14 +130,12 @@ pub async fn load_catalog_from(connection: &Connection) -> Result<RelayCatalog, 
 
 pub struct RelaySubscription {
   windowed: bool,
-  stream: Box<dyn SessionIo>,
+  stream: Input,
   generation: String,
   revision: u64,
-  events: Vec<AgentEvent>,
-  native: Vec<Option<Arc<serde_json::Value>>>,
+  events: Events,
   event_offset: usize,
   has_earlier: bool,
-  bytes: usize,
 }
 
 #[derive(Debug)]
@@ -152,9 +145,7 @@ pub struct SessionSnapshot {
   pub event_offset: usize,
   pub has_earlier: bool,
   pub estimated_bytes: usize,
-  pub loaded: LoadedSession,
-  /// Native record for each normalized event, used by the viewer Inspector.
-  pub native: Vec<Option<Arc<serde_json::Value>>>,
+  pub loaded: SessionState,
 }
 
 impl RelaySubscription {
@@ -197,11 +188,9 @@ impl RelaySubscription {
       stream,
       generation: String::new(),
       revision: 0,
-      events: Vec::new(),
-      native: Vec::new(),
+      events: Events::default(),
       event_offset: 0,
       has_earlier: false,
-      bytes: 0,
     })
   }
 
@@ -213,7 +202,7 @@ impl RelaySubscription {
 
   async fn next_snapshot_with_limit(&mut self, max_retained_bytes: usize) -> Result<SessionSnapshot, String> {
     let (generation, revision, reset, header) = loop {
-      match receive(&mut self.stream).await? {
+      match self.stream.next().await?.0 {
         Frame::Begin {
           generation,
           revision,
@@ -233,15 +222,18 @@ impl RelaySubscription {
     if !reset && (generation != self.generation || sequence <= self.revision) {
       return Err("Relay cursor mismatch; resnapshot required".into());
     }
-    let mut pending_events = Vec::new();
-    let mut pending_native = Vec::new();
+    let mut pending = if reset {
+      Events::default().transaction()
+    } else {
+      self.events.transaction()
+    };
     let mut event_offset = if reset { 0 } else { self.event_offset };
     let mut has_earlier = !reset && self.has_earlier;
     let mut saw_window = false;
     let mut saw_record = false;
-    let mut bytes = if reset { 0 } else { self.bytes };
     loop {
-      match receive(&mut self.stream).await? {
+      let (frame, charge) = self.stream.next().await?;
+      match frame {
         Frame::Window {
           event_offset: offset,
           has_earlier: earlier,
@@ -261,7 +253,7 @@ impl RelaySubscription {
           event_offset = offset;
           has_earlier = earlier;
         }
-        Frame::Record { record } => {
+        Frame::Record { edit, record } => {
           if self.windowed && !saw_window {
             return Err("Missing Relay history window metadata".into());
           }
@@ -269,23 +261,12 @@ impl RelaySubscription {
           if record.path != header.path || record.session.session_id != header.id {
             return Err("Relay snapshot contains a record outside its session".into());
           }
-          bytes = bytes.saturating_add(serde_json::to_vec(&record).map_err(|e| e.to_string())?.len());
-          if bytes > max_retained_bytes {
-            return Err("Relay history window exceeds the retained payload budget".into());
+          if record.operation != tokn_session_relay::RecordOperation::Upsert || (reset && edit != RecordEdit::Append) {
+            return Err("Unexpected record operation in a Relay transaction".into());
           }
-          let redacted = record
-            .record
-            .events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::Reasoning(reasoning) if reasoning.redacted == Some(true)));
-          let source = if redacted {
-            None
-          } else {
-            record.record.native.map(Arc::new)
-          };
-          for event in record.record.events {
-            pending_events.push(event);
-            pending_native.push(source.clone());
+          pending = pending.apply(edit, record.record, charge)?;
+          if pending.retained_bytes() > max_retained_bytes {
+            return Err("Relay history window exceeds the retained payload budget".into());
           }
         }
         Frame::Commit {
@@ -300,38 +281,22 @@ impl RelaySubscription {
         _ => return Err("Invalid Relay snapshot transaction".into()),
       }
     }
-    let retained_events = if reset { 0 } else { self.events.len() };
-    let event_count = retained_events
-      .checked_add(pending_events.len())
-      .ok_or("Relay history window size overflow")?;
     event_offset
-      .checked_add(event_count)
+      .checked_add(pending.len())
       .ok_or("Relay history window position overflow")?;
-    if reset {
-      self.events.clear();
-      self.native.clear();
-    }
-    self.events.extend(pending_events);
-    self.native.extend(pending_native);
+    let bytes = pending.retained_bytes();
+    self.events = pending.commit();
     self.event_offset = event_offset;
     self.has_earlier = has_earlier;
-    self.bytes = bytes;
     self.generation = generation.clone();
     self.revision = sequence;
-    let events = self.events.clone();
-    let native = self.native.clone();
-    let message_count = events
-      .iter()
-      .filter(|e| matches!(e, tokn_session_core::AgentEvent::Message(_)))
-      .count();
     Ok(SessionSnapshot {
       generation,
       revision,
       event_offset,
       has_earlier,
       estimated_bytes: bytes,
-      native,
-      loaded: LoadedSession {
+      loaded: SessionState {
         reference: SessionRef {
           model_baseline: None,
           id: header.id,
@@ -344,23 +309,12 @@ impl RelaySubscription {
           path: header.path,
           cwd: header.cwd,
           timestamp: header.timestamp,
-          message_count,
+          message_count: self.events.message_count(),
         },
-        events,
+        events: self.events.clone(),
         history_status: SessionHistoryStatus::Complete,
       },
     })
-  }
-}
-
-async fn receive(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Frame, String> {
-  let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(stream))
-    .await
-    .map_err(|_| "Relay response timed out")??;
-  if let Frame::Error { message } = frame {
-    Err(message)
-  } else {
-    Ok(frame)
   }
 }
 
@@ -369,6 +323,7 @@ mod tests {
   use super::*;
   use crate::RelayRecord;
   use serde_json::json;
+  use tokn_session_core::AgentEvent;
 
   fn fixture_header() -> tokn_session_core::SessionHeader {
     serde_json::from_value(json!({ "id": "fixture", "path": "/tmp/fixture.jsonl" })).unwrap()
@@ -376,6 +331,7 @@ mod tests {
 
   fn fixture_record() -> Frame {
     Frame::Record {
+      edit: RecordEdit::Append,
       record: Box::new(
         serde_json::from_value(json!({
           "path": "/tmp/fixture.jsonl", "topic": "pi.fixture", "operation": "upsert", "record_id": "jsonl:0",
@@ -398,14 +354,12 @@ mod tests {
     });
     RelaySubscription {
       windowed,
-      stream: Box::new(client),
+      stream: Input::Socket(Box::new(client)),
       generation: String::new(),
       revision: 0,
-      events: Vec::new(),
-      native: Vec::new(),
+      events: Events::default(),
       event_offset: 0,
       has_earlier: false,
-      bytes: 0,
     }
   }
 
@@ -429,16 +383,13 @@ mod tests {
       })
       .collect();
     let mut subscription = scripted_subscription(false, frames);
-    let Frame::Record { record } = fixture_record() else {
-      unreachable!()
-    };
-    let one_record = serde_json::to_vec(&record).unwrap().len();
+    let one_record = serde_json::to_vec(&fixture_record()).unwrap().len();
     let budget = one_record + one_record / 2;
     let first = subscription.next_snapshot_with_limit(budget).await.unwrap();
     let error = subscription.next_snapshot_with_limit(budget).await.err().unwrap();
     assert!(error.contains("retained payload budget"));
     assert_eq!(subscription.revision, 1);
-    assert_eq!(subscription.bytes, one_record);
+    assert_eq!(subscription.events.retained_bytes(), one_record);
     assert_eq!(subscription.events.len(), first.loaded.events.len());
   }
 
@@ -547,7 +498,11 @@ mod tests {
       assert_eq!(subscription.revision, 1, "{name}");
       assert_eq!(subscription.event_offset, 5, "{name}");
       assert!(subscription.has_earlier, "{name}");
-      assert_eq!(subscription.bytes, committed.estimated_bytes, "{name}");
+      assert_eq!(
+        subscription.events.retained_bytes(),
+        committed.estimated_bytes,
+        "{name}"
+      );
       assert_eq!(
         serde_json::to_value(&subscription.events).unwrap(),
         previous_events,
@@ -770,7 +725,7 @@ mod tests {
     assert_eq!(first.event_offset, 6);
     assert!(first.has_earlier);
     assert_eq!(first.loaded.events.len(), 3);
-    assert!(first.native.iter().all(Option::is_some));
+    assert!(first.loaded.events.records().all(|record| record.native.is_some()));
     let mut earlier =
       RelaySubscription::connect_window_from(&connection, &key, Some(first.event_offset), Some(first.event_offset))
         .await
@@ -780,7 +735,7 @@ mod tests {
     assert_eq!(expanded.loaded.events.len(), 6);
     assert_eq!(expanded.generation, first.generation);
     assert_eq!(
-      serde_json::to_value(&expanded.loaded.events[3..]).unwrap(),
+      serde_json::to_value(expanded.loaded.events.iter().skip(3).collect::<Vec<_>>()).unwrap(),
       serde_json::to_value(&first.loaded.events).unwrap()
     );
     drop(client);
@@ -868,7 +823,7 @@ mod tests {
       "path": "/tmp/fixture.jsonl", "topic": "pi.fixture", "operation": "upsert", "record_id": "jsonl:0",
       "session": { "provider": "pi", "session_id": "fixture" }, "native": { "private": "redacted source" },
       "events": [
-        { "type": "reasoning", "provider": "pi", "phase": "finished", "redacted": true },
+        { "type": "reasoning", "provider": "pi", "text_update": "snapshot", "phase": "finished", "redacted": true },
         { "type": "session_started", "provider": "pi", "session_id": "fixture" }
       ]
     }))
@@ -889,6 +844,7 @@ mod tests {
           header: header.clone(),
         },
         Frame::Record {
+          edit: RecordEdit::Append,
           record: Box::new(record.clone()),
         },
         Frame::Commit {
@@ -902,6 +858,7 @@ mod tests {
           header,
         },
         Frame::Record {
+          edit: RecordEdit::Append,
           record: Box::new(record),
         },
       ] {
@@ -912,13 +869,13 @@ mod tests {
     let mut subscription = RelaySubscription::connect(&endpoint, "fixture").await.unwrap();
     let first = subscription.next_snapshot().await.unwrap();
     assert_eq!(first.loaded.events.len(), 2);
-    assert!(first.native.iter().all(Option::is_none));
-    let bytes = subscription.bytes;
+    assert!(first.loaded.events.records().all(|record| record.native.is_none()));
+    let bytes = subscription.events.retained_bytes();
     assert!(subscription.next_snapshot().await.is_err());
     assert_eq!(subscription.generation, "first");
     assert_eq!(subscription.revision, 1);
     assert_eq!(subscription.events.len(), 2);
-    assert_eq!(subscription.bytes, bytes);
+    assert_eq!(subscription.events.retained_bytes(), bytes);
     server.await.unwrap();
   }
 }

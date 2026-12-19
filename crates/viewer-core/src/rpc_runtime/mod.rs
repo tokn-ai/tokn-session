@@ -349,16 +349,29 @@ impl RpcRuntimeManager {
       .interaction_notification_keys(&event.runtime_id, &event.instance_id, event.session_id.as_deref())
   }
 
+  pub(crate) fn output_keys(&self, runtime_id: &str, instance_id: &str, session_id: &str) -> Vec<String> {
+    self
+      .0
+      .runtimes
+      .bound_session_keys(runtime_id, instance_id, Some(session_id))
+  }
+
   pub(crate) fn record_live_output(&self, event: &RuntimeEvent) -> bool {
-    if !matches!(event.kind, RuntimeEventKind::Disconnected { .. })
-      && !self.inventory().runtimes.iter().any(|runtime| {
-        matches!(runtime.provider, Provider::Qoder | Provider::Grok)
-          && runtime.runtime_id == event.runtime_id
-          && runtime.instance_id == event.instance_id
-          && runtime.status == "connected"
-      })
-    {
-      return false;
+    match &event.kind {
+      RuntimeEventKind::Disconnected { .. } => {}
+      RuntimeEventKind::Native(value) if value["protocol"] != "acp" => return false,
+      RuntimeEventKind::State(_) | RuntimeEventKind::Native(_) => {
+        if !matches!(
+          self
+            .0
+            .runtimes
+            .connected_provider(&event.runtime_id, &event.instance_id),
+          Some(Provider::Qoder | Provider::Grok)
+        ) {
+          return false;
+        }
+      }
+      _ => return false,
     }
     self
       .0

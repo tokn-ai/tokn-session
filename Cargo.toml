@@ -2,6 +2,7 @@
 members = [
   "apps/viewer/src-tauri",
   "crates/core",
+  "crates/session-engine",
   "crates/interaction-core",
   "crates/interaction-tests",
   "crates/codex-adapter",
@@ -56,6 +57,8 @@ license = "MIT"
 repository = "https://github.com/tokn-ai/tokn-session"
 
 [workspace.dependencies]
+imbl = "7.0.2"
+tokn-session-engine = { version = "0.1.1", path = "crates/session-engine" }
 tokn-interaction-core = { version = "0.1.1", path = "crates/interaction-core" }
 tokn-codex-adapter = { version = "0.1.1", path = "crates/codex-adapter", default-features = false }
 tokn-pi-adapter = { version = "0.1.1", path = "crates/pi-adapter" }

@@ -1,5 +1,6 @@
 //! Selection is orthogonal to richness. Unloaded work is represented by inner
 //! group summaries; complete child membership is delivered only for interests.
+use super::{DisplayRow, Projection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,8 +29,8 @@ fn key(value: &Value) -> &str {
   value["event_key"].as_str().unwrap_or("")
 }
 
-fn group_summary(members: &[Value]) -> Value {
-  let mut summary = members[0].clone();
+fn group_summary(members: &[&Value]) -> Value {
+  let mut summary = json!({"provider": members[0]["provider"], "timestamp": members[0]["timestamp"]});
   let mut counts = BTreeMap::<&str, usize>::new();
   let mut running = false;
   let mut failed = false;
@@ -71,7 +72,7 @@ fn group_summary(members: &[Value]) -> Value {
     })
     .collect::<Vec<_>>()
     .join(", ");
-  summary["event_key"] = json!(format!("activity:{}", key(&members[0])));
+  summary["event_key"] = json!(format!("activity:{}", key(members[0])));
   summary["type"] = json!("activity_group");
   summary["title"] = json!("Activity");
   summary["summary"] = json!(text);
@@ -80,7 +81,7 @@ fn group_summary(members: &[Value]) -> Value {
   summary["is_error"] = json!(failed);
   summary["is_hidden"] = json!(false);
   summary["is_bookkeeping"] = json!(members.iter().all(|item| item["is_bookkeeping"] == true));
-  summary["child_keys"] = json!(members.iter().map(key).collect::<Vec<_>>());
+  summary["child_keys"] = json!(members.iter().copied().map(key).collect::<Vec<_>>());
   let mut substantive = members
     .iter()
     .filter(|item| item["is_bookkeeping"] != true || item["is_error"] == true);
@@ -105,14 +106,34 @@ fn group_summary(members: &[Value]) -> Value {
   summary
 }
 
-pub(super) fn project(
-  mut page: Value,
+#[cfg(test)]
+fn project(
+  page: Value,
   semantic: Vec<Value>,
-  mut events: Vec<Value>,
+  events: Vec<Value>,
   scope: &mut UpdateScope,
   include_all: bool,
 ) -> (Value, Vec<Value>, Vec<Value>) {
-  let start = if scope.history != HistoryScope::Retained {
+  let mut projection = Projection::fixture(page, semantic, Vec::new(), events);
+  project_from(&mut projection, scope, include_all);
+  projection.page["events"] = Value::Array(
+    projection
+      .rows
+      .into_iter()
+      .map(|row| match row {
+        DisplayRow::Summary(value) => value,
+        DisplayRow::Semantic(id) => projection.semantic.iter().find(|item| key(item) == id).unwrap().clone(),
+      })
+      .collect(),
+  );
+  (projection.page, projection.semantic, projection.events)
+}
+
+pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope, include_all: bool) {
+  let suffix = projection.suffix;
+  let semantic = std::mem::take(&mut projection.semantic);
+  let page = &mut projection.page;
+  let start = if suffix.is_none() && scope.history != HistoryScope::Retained {
     scope
       .turn_key
       .as_ref()
@@ -122,7 +143,12 @@ pub(super) fn project(
           .iter()
           .enumerate()
           .rev()
-          .filter(|(_, item)| item["type"] == "message" && item["role"] == "user")
+          .filter(|(_, item)| {
+            item["type"] == "message"
+              && item["role"] == "user"
+              && item["is_hidden"] != true
+              && item["prompt_continuation"] != true
+          })
           .nth(if scope.history == HistoryScope::RecentTurns {
             crate::service_history::INITIAL_HISTORY_TURNS - 1
           } else {
@@ -134,76 +160,80 @@ pub(super) fn project(
   } else {
     0
   };
-  if scope.history != HistoryScope::Retained {
+  if suffix.is_none() && scope.history != HistoryScope::Retained {
     scope.turn_key = semantic.get(start).map(|item| key(item).to_owned());
   }
   let selected = &semantic[start..];
   let allowed: HashSet<_> = selected.iter().map(key).collect();
   let by_key: HashMap<_, _> = selected.iter().map(|item| (key(item), item)).collect();
   let interests: HashSet<_> = scope.group_keys.iter().cloned().collect();
-  let mut delivered = selected
-    .iter()
-    .filter(|item| {
-      matches!(
-        item["type"].as_str(),
-        Some("message" | "question_request" | "question_reply" | "error")
-      )
-    })
-    .cloned()
-    .collect::<Vec<_>>();
-  let mut grouped = HashSet::new();
+  // Resolve membership first and then walk the semantic order once. A
+  // question, message or error inside an expanded group still has one ID.
+  let mut folded = HashSet::new();
+  let mut groups = HashMap::new();
   let mut roots = Vec::new();
-  for mut root in page["events"].as_array().cloned().unwrap_or_default() {
+  for row in std::mem::take(&mut projection.rows) {
+    let mut root = match row {
+      DisplayRow::Semantic(id) => {
+        if allowed.contains(id.as_str()) {
+          roots.push(DisplayRow::Semantic(id));
+        }
+        continue;
+      }
+      DisplayRow::Summary(value) => value,
+    };
     if root["type"] != "trajectory" {
       if allowed.contains(key(&root)) {
-        roots.push(root);
+        roots.push(DisplayRow::Summary(root));
       }
       continue;
     }
-    let children: Vec<_> = root["child_keys"]
+    let children = root["child_keys"]
       .as_array()
       .into_iter()
       .flatten()
-      .filter_map(|id| by_key.get(id.as_str()?))
-      .map(|item| (*item).clone())
-      .collect();
-    if children.is_empty() {
-      continue;
-    }
-    let mut outer_keys = Vec::<String>::new();
+      .filter_map(|id| by_key.get(id.as_str()?).copied());
+    let mut outer_keys = Vec::new();
     let mut block = Vec::new();
-    let flush = |block: &mut Vec<Value>, delivered: &mut Vec<Value>, outer_keys: &mut Vec<String>| {
+    let mut flush = |block: &mut Vec<&Value>, outer_keys: &mut Vec<String>| {
       if block.is_empty() {
         return;
       }
       let group = group_summary(block);
-      let group_key = key(&group).to_owned();
-      outer_keys.push(group_key.clone());
-      if include_all || interests.contains(group_key.as_str()) {
-        delivered.extend(block.iter().cloned());
+      let group_key = key(&group);
+      outer_keys.push(group_key.to_owned());
+      if !include_all && !interests.contains(group_key) {
+        folded.extend(
+          block
+            .iter()
+            .filter(|item| {
+              !matches!(
+                item["type"].as_str(),
+                Some("question_request" | "question_reply" | "error")
+              )
+            })
+            .map(|item| key(item).to_owned()),
+        );
       }
-      delivered.push(group);
+      groups.insert(key(block[0]).to_owned(), group);
       block.clear();
     };
     for child in children {
-      grouped.insert(key(&child).to_owned());
       if child["type"] == "message" {
-        flush(&mut block, &mut delivered, &mut outer_keys);
-        outer_keys.push(key(&child).to_owned());
+        flush(&mut block, &mut outer_keys);
+        outer_keys.push(key(child).to_owned());
       } else {
         block.push(child);
       }
     }
-    flush(&mut block, &mut delivered, &mut outer_keys);
-    root["child_keys"] = json!(outer_keys);
-    roots.push(root);
-  }
-  // Preserve unfamiliar standalone shapes and attention context outside work.
-  for item in selected {
-    if !grouped.contains(key(item)) && !delivered.iter().any(|known| key(known) == key(item)) {
-      delivered.push(item.clone());
+    flush(&mut block, &mut outer_keys);
+    if outer_keys.is_empty() {
+      continue;
     }
+    root["child_keys"] = json!(outer_keys);
+    roots.push(DisplayRow::Summary(root));
   }
+  let mut delivered = Vec::new();
   let outstanding: HashSet<_> = page["outstanding_questions"]
     .as_array()
     .into_iter()
@@ -212,7 +242,7 @@ pub(super) fn project(
     .collect();
   for item in &semantic[..start] {
     if outstanding.contains(key(item)) {
-      roots.push(item.clone());
+      roots.push(DisplayRow::Semantic(key(item).to_owned()));
       delivered.push(item.clone());
     }
   }
@@ -225,29 +255,31 @@ pub(super) fn project(
         .and_then(|(_, index)| usize::from_str_radix(index, 16).ok())
     };
     if let Some(before) = selected.first().and_then(|item| source_index(key(item))) {
-      events.retain(|event| source_index(key(event)).is_some_and(|index| index >= before));
+      projection
+        .events
+        .retain(|event| source_index(key(event)).is_some_and(|index| index >= before));
     }
   }
-  let positions: HashMap<_, _> = semantic
-    .iter()
-    .enumerate()
-    .map(|(index, item)| (key(item), index))
-    .collect();
-  delivered.sort_by_key(|item| {
-    positions
-      .get(key(item).strip_prefix("activity:").unwrap_or(key(item)))
-      .copied()
-      .unwrap_or(usize::MAX)
-  });
+  // Move each selected item once. Standalone and unfamiliar shapes stay
+  // visible. An inner group occupies its first member's position.
+  for item in semantic.into_iter().skip(start) {
+    let group = groups.remove(key(&item));
+    if !folded.contains(key(&item)) {
+      delivered.push(item);
+    }
+    delivered.extend(group);
+  }
   let available: HashSet<_> = delivered
     .iter()
     .filter(|item| item["type"] == "activity_group")
     .map(key)
     .collect();
-  scope.group_keys.retain(|id| available.contains(id.as_str()));
-  page["events"] = json!(roots);
+  scope.group_keys.retain(|id| {
+    available.contains(id.as_str()) || suffix.is_some_and(|start| super::position(id).is_some_and(|i| i < start))
+  });
+  projection.rows = roots;
   page["scope"] = serde_json::to_value(scope).expect("serializable scope");
-  (page, delivered, events)
+  projection.semantic = delivered;
 }
 
 #[cfg(test)]
@@ -292,6 +324,29 @@ mod tests {
   }
 
   #[test]
+  fn grouped_attention_and_errors_have_one_semantic_position() {
+    let page = json!({"events":[{"event_key":"work","type":"trajectory","child_keys":["q","err","cmd"]}]});
+    let members = vec![
+      json!({"event_key":"q","type":"question_request","question_selections":["private"]}),
+      json!({"event_key":"err","type":"error"}),
+      tool("cmd"),
+    ];
+    for (all, expanded) in [(false, false), (false, true), (true, false)] {
+      let mut scope = UpdateScope::default();
+      if expanded {
+        scope.group_keys.push("activity:q".into());
+      }
+      let (_, rows, _) = project(page.clone(), members.clone(), vec![], &mut scope, all);
+      let mut expected = vec!["q", "activity:q", "err"];
+      if expanded || all {
+        expected.push("cmd");
+      }
+      assert_eq!(rows.iter().map(key).collect::<Vec<_>>(), expected);
+      assert!(rows[1].get("question_selections").is_none());
+    }
+  }
+
+  #[test]
   fn only_one_visible_tool_with_routine_siblings_can_skip_its_group_control() {
     let routine = json!({"event_key":"routine","type":"lifecycle","is_bookkeeping":true});
     let mut command = tool("command");
@@ -323,14 +378,10 @@ mod tests {
       json!({"type":"reasoning"}),
       json!({"type":"lifecycle","is_bookkeeping":true,"is_error":true}),
     ] {
-      assert!(
-        group_summary(&[command.clone(), sibling])
-          .get("single_tool_key")
-          .is_none()
-      );
+      assert!(group_summary(&[&command, &sibling]).get("single_tool_key").is_none());
     }
     command["is_hidden"] = json!(true);
-    assert!(group_summary(&[command]).get("single_tool_key").is_none());
+    assert!(group_summary(&[&command]).get("single_tool_key").is_none());
   }
   #[test]
   fn recent_turns_include_three_prompts_and_pin_the_start_across_appends() {

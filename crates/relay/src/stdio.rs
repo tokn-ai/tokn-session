@@ -232,7 +232,7 @@ mod tests {
     serde_json::from_value(serde_json::json!({
       "path": "/tmp/active.jsonl", "topic": "pi.active", "operation": "upsert", "record_id": "jsonl:0",
       "session": {"provider": "pi", "session_id": id},
-      "events": [{"type": "message", "provider": "pi", "session_id": id, "role": "assistant", "delivery": "final", "phase": "finished", "text": text}]
+      "events": [{"type": "message", "provider": "pi", "session_id": id, "role": "assistant", "delivery": "final", "phase": "finished", "text_update": "snapshot", "text": text}]
     })).unwrap()
   }
 

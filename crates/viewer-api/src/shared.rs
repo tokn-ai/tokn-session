@@ -362,11 +362,13 @@ fn shared_event(mut event: ViewerEvent, keys: &[String], principal: &str, prefix
       return None;
     }
   }
-  event.payload["subscription_id"] = json!(id);
+  let id = json!(id);
+  let payload = Arc::make_mut(&mut event.payload);
+  payload["subscription_id"] = id;
   if family == "bg" {
-    event.payload["has_unread"] = json!(false);
-    event.payload["unread_final_count"] = json!(0);
-    event.payload["has_running_descendant"] = json!(false);
+    payload["has_unread"] = json!(false);
+    payload["unread_final_count"] = json!(0);
+    payload["has_running_descendant"] = json!(false);
   }
   stream_event(event, Some(prefix))
 }
@@ -517,10 +519,10 @@ mod tests {
       "screen:timeline"
     );
     let mut reset = rich;
-    reset.payload["snapshot"] = json!(true);
+    Arc::make_mut(&mut reset.payload)["snapshot"] = json!(true);
     let notice = shared_event(reset, &keys, "grant", "screen").unwrap();
     assert_eq!(notice.event, "session-subscriptions-lost");
-    assert_eq!(notice.payload, json!({"subscription_ids":["screen:timeline"]}));
+    assert_eq!(*notice.payload, json!({"subscription_ids":["screen:timeline"]}));
     let invalidated = event("session-subscription-invalidated", &timeline, "allowed");
     assert!(stream_event(invalidated.clone(), None).is_none());
     assert!(stream_event(invalidated.clone(), Some("screen")).is_none());

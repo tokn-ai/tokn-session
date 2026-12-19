@@ -511,15 +511,25 @@ fn native_only_changes_are_visible_only_when_requested() {
   let fixture = Fixture::new();
   let mut plain = fixture.reader(false);
   let mut native = fixture.reader(true);
-  let initial = native.snapshot.generation.clone();
+  let initial = native.snapshot.clone();
   fixture
     .database
     .execute_batch(r#"update message set data = '{"role":"user","future_field":42}' where id = 'm1'"#)
     .unwrap();
   assert!(!fixture.poll(&mut plain).unwrap());
   assert!(fixture.poll(&mut native).unwrap());
-  assert_ne!(native.snapshot.generation, initial);
-  let initial = native.snapshot.generation.clone();
+  assert_eq!(native.snapshot.generation, initial.generation);
+  assert!(native.snapshot.records.same_journal(&initial.records));
+  assert!(native.snapshot.revision > initial.revision);
+  assert!(
+    native
+      .snapshot
+      .records
+      .replacements_after(initial.revision)
+      .next()
+      .is_some()
+  );
+  assert!(initial.records.replacements_after(0).next().is_none());
   fixture
     .database
     .execute_batch("update session set time_updated = 2 where id = 'one'")
@@ -528,7 +538,7 @@ fn native_only_changes_are_visible_only_when_requested() {
   assert!(fixture.poll(&mut plain).unwrap(), "metadata-only commit");
   assert_eq!(plain.snapshot.generation, plain_generation);
   assert!(fixture.poll(&mut native).unwrap());
-  assert_ne!(native.snapshot.generation, initial);
+  assert_eq!(native.snapshot.generation, initial.generation);
 }
 
 #[test]
@@ -703,7 +713,7 @@ fn assembled_dsh_output_resets_prior_stream_batches() {
   std::fs::write(&path, fixture).unwrap();
   assert!(reader.poll_grouped_file(versions(&path, false)).unwrap());
   assert_ne!(reader.snapshot.generation, initial);
-  let history = AgentClient::load_session(Source::Dsh, Some(root.path().into()), "dsh-fixture").unwrap();
+  let history = AgentClient::read_history(Source::Dsh, Some(root.path().into()), "dsh-fixture").unwrap();
   let events: Vec<_> = reader
     .snapshot
     .records

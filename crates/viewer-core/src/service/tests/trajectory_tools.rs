@@ -4,7 +4,7 @@ fn tool_group(events: &[AgentEvent]) -> TrajectoryCardSummary {
   timeline_entries(events)
     .into_iter()
     .filter_map(|entry| match entry {
-      TimelineEntry::Trajectory { trajectory } => Some(trajectory_card_summary(&trajectory, events)),
+      TimelineEntry::Trajectory { trajectory } => Some(trajectory_card_summary(&trajectory, &project(events))),
       _ => None,
     })
     .find(|group| group.tool_count > 0)

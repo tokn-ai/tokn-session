@@ -5,10 +5,10 @@ use tokn_opencode_protocol::rollout::{
   v1::{FilePart, MessageItem, PartItem, TokenUsage, ToolState, ToolStateItem},
 };
 use tokn_session_core::{
-  AgentEvent, MessageDelivery, MessageEvent, MessageImage, MessageImageSource, MessageProvenance, MetadataEvent,
-  MetadataKind, ModelOrigin, Phase, Provider, ProviderChanged, ReasoningEvent, ResponseMetadata, Role, SessionStarted,
-  ToolCallEvent, ToolRecordKind, ToolTransport, UnknownEvent, UsageEvent, UsageKind, tool_kind_for_optional_name,
-  tool_summary_for_io,
+  AgentEvent, MessageDelivery, MessageEvent, MessageProvenance, MetadataEvent, MetadataKind, ModelOrigin, Phase,
+  Provider, ProviderChanged, ReasoningEvent, RecordedImage, RecordedImageSource, ResponseMetadata, Role,
+  SessionStarted, ToolCallEvent, ToolRecordKind, ToolTransport, UnknownEvent, UsageEvent, UsageKind,
+  tool_kind_for_optional_name, tool_summary_for_io,
 };
 
 mod v2;
@@ -363,6 +363,7 @@ impl OpenCodeNormalizer {
     let mut events = Vec::with_capacity(unknowns.len() + 1);
     if !text.is_empty() || !images.is_empty() {
       events.push(AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images,
         provenance,
@@ -443,6 +444,7 @@ impl OpenCodeNormalizer {
 
     match item {
       PartItem::Text(part) => vec![AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: Vec::new(),
         provenance: provenance.clone(),
@@ -457,6 +459,7 @@ impl OpenCodeNormalizer {
         timestamp: timestamp(time_created),
       })],
       PartItem::File(file) if is_image_file(&file) => vec![AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: vec![recorded_file_image(file, part_id)],
         provenance: provenance.clone(),
@@ -478,6 +481,7 @@ impl OpenCodeNormalizer {
           .and_then(Value::as_str)
           .map(str::to_string);
         vec![AgentEvent::Reasoning(ReasoningEvent {
+          text_update: tokn_session_core::TextUpdate::Snapshot,
           provenance: provenance.clone(),
           provider: self.provider,
           session_id: Some(self.session_id.clone()),
@@ -666,10 +670,10 @@ fn is_image_file(file: &FilePart) -> bool {
     || file.url.as_deref().is_some_and(|url| url.starts_with("data:image/"))
 }
 
-fn recorded_file_image(file: FilePart, part_id: String) -> MessageImage {
+fn recorded_file_image(file: FilePart, part_id: String) -> RecordedImage {
   let image_id = file.identity.id.unwrap_or(part_id);
   if let Some(url) = file.url {
-    return MessageImage::from_url(image_id, url, file.mime, file.filename);
+    return RecordedImage::from_url(image_id, url, file.mime, file.filename);
   }
   let path = file
     .source
@@ -677,13 +681,13 @@ fn recorded_file_image(file: FilePart, part_id: String) -> MessageImage {
     .filter(|source| source["type"] == "file")
     .and_then(|source| source.get("path"))
     .and_then(Value::as_str);
-  MessageImage {
+  RecordedImage {
     image_id,
     mime_type: file.mime,
     name: file.filename,
     source: path
-      .map(|path| MessageImageSource::LocalFile { path: path.into() })
-      .unwrap_or(MessageImageSource::Unavailable { reference: None }),
+      .map(|path| RecordedImageSource::LocalFile { path: path.into() })
+      .unwrap_or(RecordedImageSource::Unavailable { reference: None }),
   }
 }
 
@@ -1287,11 +1291,11 @@ mod tests {
       );
       assert_eq!(message.images[0].name.as_deref(), Some("picture.png"));
       assert!(
-        matches!(&message.images[1].source, tokn_session_core::MessageImageSource::LocalFile { path } if path.to_str() == Some("/tmp/a b.png"))
+        matches!(&message.images[1].source, tokn_session_core::RecordedImageSource::LocalFile { path } if path.to_str() == Some("/tmp/a b.png"))
       );
       assert!(matches!(
         &message.images[2].source,
-        tokn_session_core::MessageImageSource::Unavailable { .. }
+        tokn_session_core::RecordedImageSource::Unavailable { .. }
       ));
       assert_eq!(document.native_type.as_deref(), Some("part.file"));
       let events = normalizer.normalize_message(message_row(
@@ -1303,7 +1307,7 @@ mod tests {
         )],
       ));
       assert!(
-        matches!(&events[..], [AgentEvent::Message(message)] if message.role == Role::Assistant && matches!(&message.images[0].source, tokn_session_core::MessageImageSource::LocalFile { path } if path.to_str() == Some("relative.png")))
+        matches!(&events[..], [AgentEvent::Message(message)] if message.role == Role::Assistant && matches!(&message.images[0].source, tokn_session_core::RecordedImageSource::LocalFile { path } if path.to_str() == Some("relative.png")))
       );
     }
   }

@@ -2,9 +2,9 @@ use serde_json::Value;
 
 use crate::event::{PiContentBlock, PiMessage, PiMessageItem, PiSessionItem, PiSessionLine, PiUserContent};
 use tokn_session_core::{
-  AgentEvent, ErrorEvent, MessageDelivery, MessageEvent, MessageImage, MessageImageSource, MetadataEvent, MetadataKind,
-  ModelOrigin, Phase, Provider, ProviderChanged, ReasoningEvent, ResponseMetadata, Role, SessionStarted, ToolCallEvent,
-  ToolRecordKind, ToolTransport, UnknownEvent, UsageKind, tool_kind_for_name, tool_summary_for_input,
+  AgentEvent, ErrorEvent, MessageDelivery, MessageEvent, MetadataEvent, MetadataKind, ModelOrigin, Phase, Provider,
+  ProviderChanged, ReasoningEvent, RecordedImage, RecordedImageSource, ResponseMetadata, Role, SessionStarted,
+  ToolCallEvent, ToolRecordKind, ToolTransport, UnknownEvent, UsageKind, tool_kind_for_name, tool_summary_for_input,
   tool_summary_for_io,
 };
 
@@ -450,6 +450,7 @@ fn normalize_assistant_message(
         let redacted = content.redacted;
         if content.thinking.is_some() || content.thinking_signature.is_some() || redacted == Some(true) {
           events.push(AgentEvent::Reasoning(ReasoningEvent {
+            text_update: tokn_session_core::TextUpdate::Snapshot,
             provenance: None,
             provider: Provider::Pi,
             session_id: session_id.clone(),
@@ -531,16 +532,16 @@ fn normalize_assistant_message(
   events
 }
 
-fn recorded_image(index: usize, content: tokn_pi_protocol::rollout::ImageContent) -> MessageImage {
-  MessageImage {
+fn recorded_image(index: usize, content: tokn_pi_protocol::rollout::ImageContent) -> RecordedImage {
+  RecordedImage {
     image_id: format!("image.v1.{index}"),
     mime_type: content.mime_type,
     name: None,
     source: content
       .data
       .filter(|data| !data.is_empty())
-      .map(|data| MessageImageSource::Base64 { data })
-      .unwrap_or(MessageImageSource::Unavailable { reference: None }),
+      .map(|data| RecordedImageSource::Base64 { data })
+      .unwrap_or(RecordedImageSource::Unavailable { reference: None }),
   }
 }
 
@@ -627,6 +628,7 @@ fn message_event(
   timestamp: Option<String>,
 ) -> AgentEvent {
   AgentEvent::Message(MessageEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     response_metadata: None,
     images: Vec::new(),
     provenance: None,
@@ -803,14 +805,14 @@ mod tests {
     };
     assert!(user.text.is_empty());
     assert_eq!(user.images[0].image_id, "image.v1.0");
-    assert!(matches!(&user.images[0].source, MessageImageSource::Base64 { data } if data == "YQ=="));
+    assert!(matches!(&user.images[0].source, RecordedImageSource::Base64 { data } if data == "YQ=="));
     assert_eq!(assistant.text, "caption");
     assert_eq!(assistant.images[0].mime_type.as_deref(), Some("image/jpeg"));
     assert_eq!(assistant.images[0].image_id, "image.v1.1");
     assert_eq!(after.images[0].image_id, "image.v1.3");
     assert!(matches!(
       &after.images[0].source,
-      MessageImageSource::Unavailable { reference: None }
+      RecordedImageSource::Unavailable { reference: None }
     ));
   }
 

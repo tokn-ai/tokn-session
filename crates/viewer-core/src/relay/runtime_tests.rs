@@ -104,7 +104,7 @@ async fn indexed_automatic_restart_preserves_displayed_history_and_recovers_sour
     .await
     .unwrap()
     .unwrap();
-  let user_count = |loaded: &LoadedSession| {
+  let user_count = |loaded: &SessionState| {
     loaded
       .events
       .iter()

@@ -8,12 +8,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-  collections::{BTreeMap, HashMap, HashSet},
-  sync::Arc,
+  collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+  sync::{Arc, Mutex, Weak},
   time::{Duration, Instant},
 };
 
+#[cfg(test)]
+mod incremental_tests;
+mod order;
+use order::Order;
 mod scope;
+use tokn_session_engine::Revision;
+
+// Generated keys always end in the absolute hexadecimal source position,
+// including window, activity, detail and event namespaces.
+fn position(id: &str) -> Option<usize> {
+  usize::from_str_radix(id.rsplit_once('.')?.1, 16).ok()
+}
+
+pub(crate) struct ProjectionCursor {
+  pub revision: Revision,
+  pub pinned_after: Option<usize>,
+}
 pub use scope::{HistoryScope, UpdateScope};
 
 const MAX_SUBSCRIPTIONS: usize = 24;
@@ -134,8 +150,15 @@ enum OrderChange<'a> {
   Delta(&'a OrderEdits),
 }
 
+/// Inspection changes are valid only for the exact source image named here.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ResourceDelta {
+  pub base_source_revision: String,
+  pub invalidated_keys: Vec<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
-pub struct SessionUpdate {
+pub struct SessionUpdate<Item = Arc<Value>, State = Value> {
   pub subscription_id: String,
   pub session_key: String,
   pub level: UpdateLevel,
@@ -147,10 +170,10 @@ pub struct SessionUpdate {
   pub snapshot: bool,
   /// Semantic objects: user_message, assistant_message, notification,
   /// tool_summary, or detail. Existing card summaries are a presentation adapter.
-  pub items: Vec<Value>,
+  pub items: Vec<Item>,
   /// Optional grouping adapter for the existing conversation UI; semantic
   /// consumers use items and semantic_order without knowing about folds.
-  pub groups: Vec<Value>,
+  pub groups: Vec<Item>,
   pub semantic_order: Option<Vec<String>>,
   /// Individual source records, including lifecycle and tool-result fragments.
   pub event_order: Option<Vec<String>>,
@@ -158,19 +181,24 @@ pub struct SessionUpdate {
   pub item_order: Option<Vec<String>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub order_edits: Option<OrderEdits>,
-  pub state: Value,
+  pub state: State,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub resource_delta: Option<ResourceDelta>,
 }
 
+#[derive(Clone)]
 struct Subscription {
   session_scope: SessionScope,
   request: OpenSessionRequest,
   generation: String,
   revision: u64,
   state_hash: String,
-  items: BTreeMap<String, Value>,
-  order: Vec<String>,
-  semantic_order: Vec<String>,
-  event_order: Vec<String>,
+  source: Option<Revision>,
+  items: imbl::OrdMap<String, Arc<Value>>,
+  item_bytes: usize,
+  order: Order,
+  semantic_order: Order,
+  event_order: Order,
   state: Value,
   accessed: Instant,
   bytes: usize,
@@ -178,6 +206,9 @@ struct Subscription {
 
 #[derive(Default)]
 pub(crate) struct UpdateStore {
+  // The registry lock is only for leases and installing prepared revisions.
+  // Each source serializes its own opens and publications independently.
+  gates: HashMap<String, Weak<Mutex<()>>>,
   subscriptions: HashMap<String, Subscription>,
   opening: HashMap<String, Arc<Opening>>,
   // Released projections share the active memory budget. They neither hold
@@ -204,6 +235,13 @@ fn classify(summary: &Value) -> (&'static str, UpdateLevel) {
     "tool_call" | "trajectory" | "activity_group" => ("tool_summary", UpdateLevel::Steps),
     _ => ("notification", UpdateLevel::Steps),
   }
+}
+
+// Move the prepared data into its envelope. The published update and the
+// retained subscription share one body even for large tool results.
+fn update_item(mut envelope: Value, field: &str, body: Value) -> Arc<Value> {
+  envelope[field] = body;
+  Arc::new(envelope)
 }
 
 fn weight(value: &Value) -> usize {
@@ -238,6 +276,16 @@ fn source_generation(page: &Value) -> Option<&str> {
 }
 
 impl UpdateStore {
+  fn gate(&mut self, key: &str) -> Arc<Mutex<()>> {
+    if let Some(gate) = self.gates.get(key).and_then(Weak::upgrade) {
+      return gate;
+    }
+    self.gates.retain(|_, gate| gate.strong_count() > 0);
+    let gate = Arc::new(Mutex::new(()));
+    self.gates.insert(key.to_owned(), Arc::downgrade(&gate));
+    gate
+  }
+
   fn begin_open(&mut self, request: &OpenSessionRequest, session_scope: &SessionScope) -> Result<Arc<Opening>, String> {
     let ticket = Arc::new(Opening {
       session_key: request.session_key.clone(),
@@ -272,29 +320,26 @@ impl UpdateStore {
     Ok(())
   }
 
-  fn open(
-    &mut self,
+  fn baseline(
+    &self,
     request: &OpenSessionRequest,
     session_scope: &SessionScope,
     resume: Option<&SessionResume>,
-  ) -> (&mut Subscription, Option<String>) {
-    let id = request.subscription_id.clone();
-    // Only reclaim an active interest under its own identity. A late release
-    // or an unrelated viewer using another active ID must remain independent.
-    let subscription = self.subscriptions.entry(id).or_insert_with(|| {
-      if let Some(proof) = resume
-        && self
+  ) -> (Subscription, Option<String>) {
+    // A dormant projection remains available until the open commits. Concurrent
+    // release or invalidation can still revoke the pending ticket.
+    let subscription = self
+      .subscriptions
+      .get(&request.subscription_id)
+      .or_else(|| {
+        let proof = resume?;
+        self
           .dormant
           .get(&proof.subscription_id)
-          .is_some_and(|s| s.session_scope == *session_scope && s.matches_resume(request, proof))
-      {
-        return self
-          .dormant
-          .remove(&proof.subscription_id)
-          .expect("verified dormant entry");
-      }
-      Subscription::new(request, session_scope.clone())
-    });
+          .filter(|s| s.session_scope == *session_scope && s.matches_resume(request, proof))
+      })
+      .cloned()
+      .unwrap_or_else(|| Subscription::new(request, session_scope.clone()));
     let cursor = resume
       .filter(|proof| subscription.matches_resume(request, proof))
       .map(|proof| proof.revision.clone());
@@ -361,10 +406,12 @@ impl Subscription {
       generation: uuid::Uuid::new_v4().to_string(),
       revision: 0,
       state_hash: String::new(),
-      items: BTreeMap::new(),
-      order: Vec::new(),
-      semantic_order: Vec::new(),
-      event_order: Vec::new(),
+      source: None,
+      item_bytes: 0,
+      items: Default::default(),
+      order: Default::default(),
+      semantic_order: Default::default(),
+      event_order: Default::default(),
       state: Value::Null,
       accessed: Instant::now(),
       bytes: 0,
@@ -386,7 +433,7 @@ impl Subscription {
   fn next_hash(
     &self,
     parent: Option<&str>,
-    upserts: &[&Value],
+    upserts: &[&Arc<Value>],
     removed: &[String],
     orders: OrderChange<'_>,
     state: &Value,
@@ -422,18 +469,17 @@ impl Subscription {
         .map(String::len)
         .sum::<usize>()
       + weight(&self.state)
-      + self
-        .items
-        .iter()
-        .map(|(key, value)| key.len() + weight(value))
-        .sum::<usize>()
-      + self
-        .order
-        .iter()
-        .chain(&self.semantic_order)
-        .chain(&self.event_order)
-        .map(|key| key.len() + std::mem::size_of::<String>())
-        .sum::<usize>();
+      + self.item_bytes
+      + self.order.bytes
+      + self.semantic_order.bytes
+      + self.event_order.bytes;
+  }
+
+  fn insert(&mut self, key: String, value: Arc<Value>) {
+    self.item_bytes += key.len() + weight(&value);
+    if let Some(old) = self.items.insert(key.clone(), value) {
+      self.item_bytes -= key.len() + weight(&old);
+    }
   }
 
   fn failure(&mut self, error: String) -> Option<SessionUpdate> {
@@ -443,7 +489,9 @@ impl Subscription {
       error
     };
     let id = "notification:source-error".to_string();
-    let item = json!({"item_id":id,"kind":"notification","level":"final","notification":{"type":"source_error","message":error}});
+    let item = Arc::new(
+      json!({"item_id":id,"kind":"notification","level":"final","notification":{"type":"source_error","message":error}}),
+    );
     if self.items.get(&id) == Some(&item) {
       return None;
     }
@@ -454,12 +502,12 @@ impl Subscription {
     self.state["error"] = json!(error);
     let empty_edits = OrderEdits::default();
     let orders = if snapshot {
-      OrderChange::Snapshot([&self.order, &self.semantic_order, &self.event_order])
+      OrderChange::Snapshot([&[], &[], &[]])
     } else {
       OrderChange::Delta(&empty_edits)
     };
     self.state_hash = self.next_hash(base_state_hash.as_deref(), &[&item], &[], orders, &self.state);
-    self.items.insert(id, item.clone());
+    self.insert(id, item.clone());
     self.measure_bytes();
     Some(SessionUpdate {
       subscription_id: self.request.subscription_id.clone(),
@@ -473,11 +521,12 @@ impl Subscription {
       snapshot,
       items: vec![item],
       groups: Vec::new(),
-      semantic_order: snapshot.then(|| self.semantic_order.clone()),
-      event_order: snapshot.then(|| self.event_order.clone()),
+      semantic_order: snapshot.then(|| self.semantic_order.snapshot()),
+      event_order: snapshot.then(|| self.event_order.snapshot()),
       removed_items: Vec::new(),
-      item_order: snapshot.then(|| self.order.clone()),
+      item_order: snapshot.then(|| self.order.snapshot()),
       order_edits: None,
+      resource_delta: None,
       state: self.state.clone(),
     })
   }
@@ -494,6 +543,7 @@ impl Subscription {
     self.update_with_events(page, semantic, details, Vec::new(), reset, cursor)
   }
 
+  #[cfg(test)]
   fn update_with_events(
     &mut self,
     page: Value,
@@ -503,20 +553,56 @@ impl Subscription {
     reset: bool,
     cursor: Option<&str>,
   ) -> SessionUpdate {
-    let (page, semantic, events) = if let Some(scope) = &mut self.request.scope {
-      scope::project(page, semantic, events, scope, self.request.level == UpdateLevel::All)
-    } else {
-      (page, semantic, events)
-    };
-    let mut state = page;
-    let summaries = state
-      .as_object_mut()
-      .unwrap()
-      .remove("events")
-      .unwrap()
+    self.apply_projection(Projection::fixture(page, semantic, details, events), reset, cursor)
+  }
+
+  fn projection_cursor(&self) -> Option<ProjectionCursor> {
+    let revision = self.source.clone()?;
+    let pinned_after = if self.state["outstanding_questions"]
       .as_array()
-      .unwrap()
-      .clone();
+      .is_some_and(|q| !q.is_empty())
+    {
+      None
+    } else {
+      self.request.scope.as_ref().map_or(Some(0), |scope| {
+        if scope.history == HistoryScope::Retained {
+          Some(0)
+        } else {
+          scope.turn_key.as_deref().and_then(position)
+        }
+      })
+    };
+    Some(ProjectionCursor { revision, pinned_after })
+  }
+
+  fn apply_projection(&mut self, mut projection: Projection, reset: bool, cursor: Option<&str>) -> SessionUpdate {
+    let all = self.request.level == UpdateLevel::All;
+    if !all {
+      projection.events.clear();
+      projection.details.clear();
+    }
+    if let Some(scope) = &mut self.request.scope {
+      scope::project_from(&mut projection, scope, all);
+    }
+    let Projection {
+      source,
+      suffix,
+      invalidated_keys,
+      page: mut state,
+      rows,
+      semantic,
+      details,
+      events,
+    } = projection;
+    let resource_delta =
+      self.state["source_revision"]
+        .as_str()
+        .zip(invalidated_keys)
+        .map(|(revision, invalidated_keys)| ResourceDelta {
+          base_source_revision: revision.to_owned(),
+          invalidated_keys,
+        });
+    self.source = source;
     let mut items = BTreeMap::new();
     let mut order = Vec::new();
     let mut semantic_order = Vec::new();
@@ -529,10 +615,19 @@ impl Subscription {
       semantic_order.push(item_id.clone());
       items.insert(
         item_id.clone(),
-        json!({"item_id":item_id,"kind":kind,"level":level,"summary":summary}),
+        update_item(json!({"item_id":item_id,"kind":kind,"level":level}), "summary", summary),
       );
     }
-    for summary in summaries {
+    for row in rows {
+      let summary = match row {
+        DisplayRow::Semantic(id) => {
+          if items.contains_key(&id) {
+            order.push(id);
+          }
+          continue;
+        }
+        DisplayRow::Summary(summary) => summary,
+      };
       let (_, level) = classify(&summary);
       if level > self.request.level {
         continue;
@@ -542,19 +637,26 @@ impl Subscription {
       if !items.contains_key(&item_id) {
         items.insert(
           item_id.clone(),
-          json!({"item_id":item_id,"kind":"work_summary","level":"steps","summary":summary}),
+          update_item(
+            json!({"item_id":item_id,"kind":"work_summary","level":"steps"}),
+            "summary",
+            summary,
+          ),
         );
       }
     }
-    state["total_events"] = json!(order.len());
     for (key, detail) in details {
-      if self.request.level == UpdateLevel::All && self.request.scope.is_some() && !items.contains_key(&key) {
+      if self.request.scope.is_some() && !items.contains_key(&key) {
         continue;
       }
       let item_id = format!("detail:{key}");
       items.insert(
         item_id.clone(),
-        json!({"item_id":item_id,"kind":"detail","level":"details","event_key":key,"detail":detail}),
+        update_item(
+          json!({"item_id":item_id,"kind":"detail","level":UpdateLevel::All,"event_key":key}),
+          "detail",
+          detail,
+        ),
       );
     }
     let mut event_order = Vec::new();
@@ -565,7 +667,11 @@ impl Subscription {
         event_order.push(item_id.clone());
         items.insert(
           item_id.clone(),
-          json!({"item_id":item_id,"kind":"event","level":"all","event_key":event_key,"event":event}),
+          update_item(
+            json!({"item_id":item_id,"kind":"event","level":"all","event_key":event_key}),
+            "event",
+            event,
+          ),
         );
       }
     }
@@ -573,38 +679,56 @@ impl Subscription {
     let reset = reset || self.revision == 0;
     let snapshot = reset || cursor != Some(old_revision.as_str());
     let base_state_hash = (!snapshot).then(|| self.state_hash.clone());
-    let edits = if reset {
-      OrderEdits::default()
-    } else {
-      OrderEdits {
-        item_order: OrderEdit::between(&self.order, &order),
-        semantic_order: OrderEdit::between(&self.semantic_order, &semantic_order),
-        event_order: OrderEdit::between(&self.event_order, &event_order),
-      }
+    debug_assert!(suffix.is_none() || !snapshot);
+    if reset {
+      self.items.clear();
+      self.item_bytes = 0;
+      self.order = Order::default();
+      self.semantic_order = Order::default();
+      self.event_order = Order::default();
+    }
+    let mut candidates = BTreeSet::new();
+    let edits = OrderEdits {
+      item_order: self.order.replace(order, suffix, &mut candidates),
+      semantic_order: self.semantic_order.replace(semantic_order, suffix, &mut candidates),
+      event_order: self.event_order.replace(event_order, suffix, &mut candidates),
     };
+    state["total_events"] = json!(self.order.len());
+
+    // Orders cover every displayed item. Details belong to the corresponding
+    // parent. Notifications from a failed read sit outside all three orders.
+    if suffix.is_none() {
+      candidates.extend(self.items.keys().cloned());
+    } else {
+      if all {
+        let details: Vec<_> = candidates.iter().map(|id| format!("detail:{id}")).collect();
+        candidates.extend(details);
+      }
+      candidates.insert("notification:source-error".to_owned());
+    }
+    let removed: Vec<String> = candidates
+      .into_iter()
+      .filter(|key| !items.contains_key(key) && self.items.contains_key(key))
+      .collect();
     let upserts: Vec<_> = items
       .iter()
-      .filter(|(key, value)| reset || self.items.get(*key) != Some(*value))
+      .filter(|(key, value)| self.items.get(*key) != Some(*value))
       .map(|(_, value)| value)
       .collect();
-    let removed: Vec<String> = if reset {
-      Vec::new()
-    } else {
-      self
-        .items
-        .keys()
-        .filter(|key| !items.contains_key(*key))
-        .cloned()
-        .collect()
-    };
     let changed = reset || !upserts.is_empty() || !removed.is_empty() || !edits.is_empty() || self.state != state;
     if reset && self.revision != 0 {
       self.generation = uuid::Uuid::new_v4().to_string();
     }
     if changed {
       self.revision += 1;
+      let full;
       let orders = if reset {
-        OrderChange::Snapshot([&order, &semantic_order, &event_order])
+        full = [
+          self.order.snapshot(),
+          self.semantic_order.snapshot(),
+          self.event_order.snapshot(),
+        ];
+        OrderChange::Snapshot([&full[0], &full[1], &full[2]])
       } else {
         OrderChange::Delta(&edits)
       };
@@ -617,8 +741,6 @@ impl Subscription {
       );
     }
     let additions = if snapshot && !reset {
-      // A cursor miss can require a full response from an existing generation.
-      // Its commitment still describes the same state as a successful resume.
       items.values().collect()
     } else {
       upserts
@@ -627,10 +749,16 @@ impl Subscription {
       .into_iter()
       .cloned()
       .partition(|item| item["kind"] == "work_summary");
-    self.event_order = event_order;
-    self.semantic_order = semantic_order;
-    self.items = items;
-    self.order = order;
+    for key in &removed {
+      if let Some(value) = self.items.remove(key) {
+        self.item_bytes -= key.len() + weight(&value);
+      }
+    }
+    for (key, value) in items {
+      if self.items.get(&key) != Some(&value) {
+        self.insert(key, value);
+      }
+    }
     self.state = state;
     self.measure_bytes();
     SessionUpdate {
@@ -645,22 +773,67 @@ impl Subscription {
       snapshot,
       groups,
       items: additions,
-      semantic_order: snapshot.then(|| self.semantic_order.clone()),
-      event_order: snapshot.then(|| self.event_order.clone()),
+      semantic_order: snapshot.then(|| self.semantic_order.snapshot()),
+      event_order: snapshot.then(|| self.event_order.snapshot()),
       removed_items: if snapshot { Vec::new() } else { removed },
-      item_order: snapshot.then(|| self.order.clone()),
+      item_order: snapshot.then(|| self.order.snapshot()),
       order_edits: (!snapshot && !edits.is_empty()).then_some(edits),
+      resource_delta: if snapshot { None } else { resource_delta },
       state: self.state.clone(),
     }
   }
 }
 
+/// Standalone rows reference the semantic item. Groups have a display-only
+/// summary and can be expanded without a second copy of their children.
+#[derive(Clone)]
+enum DisplayRow {
+  Semantic(String),
+  Summary(Value),
+}
+
 #[derive(Clone)]
 struct Projection {
+  source: Option<Revision>,
+  suffix: Option<usize>,
+  invalidated_keys: Option<Vec<String>>,
   page: Value,
+  rows: Vec<DisplayRow>,
   semantic: Vec<Value>,
   details: Vec<(String, Value)>,
   events: Vec<Value>,
+}
+
+impl ProjectionCursor {
+  fn shared<'a>(mut subscriptions: impl Iterator<Item = &'a Subscription>) -> Option<Self> {
+    let mut cursor = subscriptions.next()?.projection_cursor()?;
+    for sub in subscriptions {
+      let other = sub.projection_cursor()?;
+      if cursor.revision != other.revision {
+        return None;
+      }
+      cursor.pinned_after = cursor.pinned_after.zip(other.pinned_after).map(|(a, b)| a.max(b));
+    }
+    Some(cursor)
+  }
+}
+
+impl Projection {
+  fn for_level(&self, level: UpdateLevel) -> Self {
+    if level == UpdateLevel::All {
+      return self.clone();
+    }
+    Self {
+      source: self.source.clone(),
+      suffix: self.suffix,
+      invalidated_keys: self.invalidated_keys.clone(),
+      page: self.page.clone(),
+      rows: self.rows.clone(),
+      semantic: self.semantic.clone(),
+      details: Vec::new(),
+      events: Vec::new(),
+    }
+  }
 }
 
 impl ViewerService {
@@ -679,8 +852,9 @@ impl ViewerService {
     session_key: &str,
     include_all: bool,
     history_cursor: Option<&str>,
+    previous: Option<&ProjectionCursor>,
   ) -> Result<Projection, String> {
-    let (page, semantic, payloads) = self.load_update_pages(
+    let (page, semantic, payloads) = self.load_retained_pages(
       EventPageRequest {
         session_key: session_key.to_string(),
         window_mode: Some(if history_cursor.is_some() {
@@ -693,20 +867,81 @@ impl ViewerService {
         direction: PageDirection::Backward,
         limit: None,
       },
+      true,
       include_all,
+      previous,
     )?;
+    Projection::encode(page, semantic, payloads)
+  }
+}
+
+impl Projection {
+  #[cfg(test)]
+  fn fixture(mut page: Value, semantic: Vec<Value>, details: Vec<(String, Value)>, events: Vec<Value>) -> Self {
+    let Some(Value::Array(events_on_page)) = page.as_object_mut().unwrap().remove("events") else {
+      panic!("expected a test timeline")
+    };
+    let ids: HashSet<_> = semantic.iter().filter_map(|item| item["event_key"].as_str()).collect();
+    let rows = events_on_page
+      .into_iter()
+      .map(|summary| match summary["event_key"].as_str() {
+        Some(id) if ids.contains(id) => DisplayRow::Semantic(id.to_owned()),
+        _ => DisplayRow::Summary(summary),
+      })
+      .collect();
+    Self {
+      source: None,
+      suffix: None,
+      invalidated_keys: None,
+      page,
+      rows,
+      semantic,
+      details,
+      events,
+    }
+  }
+
+  fn encode(
+    mut page: crate::model::EventPage,
+    semantic: Vec<crate::service::SemanticRow>,
+    payloads: crate::service::UpdatePayloads,
+  ) -> Result<Self, String> {
+    use crate::service::SemanticRow;
+    let mut rows = page
+      .events
+      .drain(..)
+      .map(|summary| serde_json::to_value(summary).map(DisplayRow::Summary))
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|e| e.to_string())?;
+    let semantic = semantic
+      .into_iter()
+      .map(|entry| match entry {
+        SemanticRow::Folded(summary) => serde_json::to_value(summary).map_err(|e| e.to_string()),
+        SemanticRow::Visible(index) => {
+          let row = &mut rows[index];
+          let DisplayRow::Summary(summary) = row else {
+            return Err("Repeated semantic row".to_owned());
+          };
+          let id = summary["event_key"].as_str().expect("summary key").to_owned();
+          let value = summary.take();
+          *row = DisplayRow::Semantic(id);
+          Ok(value)
+        }
+      })
+      .collect::<Result<Vec<_>, _>>()?;
     let mut page = serde_json::to_value(page).map_err(|e| e.to_string())?;
+    page.as_object_mut().unwrap().remove("events");
     page["is_running"] = json!(payloads.is_running);
     if let Some(revision) = payloads.source_revision {
       page["source_revision"] = json!(revision);
     }
     Ok(Projection {
+      source: payloads.revision,
+      suffix: payloads.suffix,
+      invalidated_keys: payloads.invalidated_keys,
       page,
-      semantic: semantic
-        .into_iter()
-        .map(serde_json::to_value)
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?,
+      rows,
+      semantic,
       details: payloads
         .details
         .into_iter()
@@ -725,7 +960,9 @@ impl ViewerService {
         .map_err(|e| e.to_string())?,
     })
   }
+}
 
+impl ViewerService {
   pub fn release_session(&self, request: SessionReleaseRequest) -> Result<SessionReleaseResponse, String> {
     if !self.valid_subscription_id(&request.subscription_id) {
       return Err("Invalid session subscription identity".into());
@@ -793,48 +1030,61 @@ impl ViewerService {
 
     // Reserve the identity before the cold source read. Release or a newer
     // request can cancel this ticket without waiting for another session's I/O.
-    let ticket = self
-      .updates
-      .lock()
-      .map_err(|_| "Update store lock poisoned")?
-      .begin_open(&request, &self.session_scope)?;
-    let warmed = self.validate_session_key(&request.session_key).and_then(|()| {
+    let (ticket, gate) = {
+      let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
+      (
+        store.begin_open(&request, &self.session_scope)?,
+        store.gate(&request.session_key),
+      )
+    };
+    let id = request.subscription_id.clone();
+    let prepared = (|| {
+      self.validate_session_key(&request.session_key)?;
       let locator = crate::model::decode_session_key(&request.session_key)?;
       if self.relay.covers(locator.provider) {
         self.relay.load(&locator)?;
       }
-      Ok(())
+      Ok::<_, String>(())
+    })();
+    // Never wait for a source while holding the registry. Publication also
+    // acquires this source's gate before selecting a revision to diff against.
+    let _guard = gate.lock().map_err(|_| "Session update lock poisoned")?;
+    let result = prepared.and_then(|()| {
+      let projection = self.prepare_projection(
+        &request.session_key,
+        request.level == UpdateLevel::All,
+        request.history_cursor.as_deref(),
+        None,
+      )?;
+      let (mut subscription, cursor) = {
+        let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
+        store.expire_leases(Instant::now());
+        store.baseline(&request, &self.session_scope, resume.as_ref())
+      };
+      let generation = source_generation(&projection.page);
+      let reset =
+        subscription.revision == 0 || generation.is_none() || source_generation(&subscription.state) != generation;
+      subscription.request = request;
+      let update = subscription.apply_projection(projection, reset, cursor.as_deref());
+      Ok::<_, String>((subscription, update))
     });
     let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
-    store.finish_open(&request.subscription_id, &ticket)?;
-    warmed?;
+    store.finish_open(&id, &ticket)?;
+    let (mut subscription, update) = result?;
     store.expire_leases(Instant::now());
-    if !store.subscriptions.contains_key(&request.subscription_id) && store.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+    if !store.subscriptions.contains_key(&id) && store.subscriptions.len() >= MAX_SUBSCRIPTIONS {
       return Err("Too many session subscriptions".into());
     }
-    // Snapshot and registration share this lock with publication. Later
-    // changes necessarily diff against the same state returned to the reader.
-    let projection = self.prepare_projection(
-      &request.session_key,
-      request.level == UpdateLevel::All,
-      request.history_cursor.as_deref(),
-    )?;
-    let (subscription, cursor) = store.open(&request, &self.session_scope, resume.as_ref());
-    let generation = source_generation(&projection.page);
-    // Repository-only embeddings have no source generation to validate cached
-    // detail and inspection identities after a replacement.
-    let reset =
-      subscription.revision == 0 || generation.is_none() || source_generation(&subscription.state) != generation;
-    subscription.request = request;
+    if let Some(proof) = resume
+      && store
+        .dormant
+        .get(&proof.subscription_id)
+        .is_some_and(|s| s.session_scope == self.session_scope && s.matches_resume(&subscription.request, &proof))
+    {
+      store.dormant.remove(&proof.subscription_id);
+    }
     subscription.accessed = Instant::now();
-    let update = subscription.update_with_events(
-      projection.page,
-      projection.semantic,
-      projection.details,
-      projection.events,
-      reset,
-      cursor.as_deref(),
-    );
+    store.subscriptions.insert(id, subscription);
     store.enforce_budget();
     Ok(update)
   }
@@ -846,6 +1096,9 @@ impl ViewerService {
     store.expire_leases(Instant::now());
     let affected = |sub: &Subscription| key.is_none_or(|key| key == sub.request.session_key);
     store.dormant.retain(|_, sub| !affected(sub));
+    store
+      .opening
+      .retain(|_, open| key.is_some_and(|key| key != open.session_key));
     let mut guest_interests = Vec::new();
     store.subscriptions.retain(|id, sub| {
       if !affected(sub) {
@@ -864,75 +1117,105 @@ impl ViewerService {
   }
 
   pub(crate) fn publish_session_updates(&self, key: Option<&str>) -> Vec<SessionUpdate> {
-    let Ok(mut store) = self.updates.lock() else {
-      return Vec::new();
+    let keys: HashSet<_> = {
+      let Ok(mut store) = self.updates.lock() else {
+        return Vec::new();
+      };
+      store.expire_leases(Instant::now());
+      // Include pending opens so a commit during preparation cannot disappear
+      // between snapshot selection and installation of the new interest.
+      store
+        .subscriptions
+        .values()
+        .map(|s| &s.request.session_key)
+        .chain(store.opening.values().map(|s| &s.session_key))
+        .filter(|session| key.is_none_or(|k| k == session.as_str()))
+        .cloned()
+        .collect()
     };
-    store.expire_leases(Instant::now());
     let mut result = Vec::new();
-    let all_sessions: std::collections::HashSet<_> = store
-      .subscriptions
-      .values()
-      .filter(|subscription| subscription.session_scope.is_none() && subscription.request.level == UpdateLevel::All)
-      .map(|subscription| subscription.request.session_key.clone())
-      .collect();
-    let mut projections = HashMap::new();
-    for subscription in store.subscriptions.values_mut() {
-      if key.is_some_and(|key| key != subscription.request.session_key) {
-        continue;
-      }
-      // A grant can hide related sessions and host diagnostics. Reproject
-      // its updates with the original grant, including while the owner worker
-      // publishes. Unrestricted clients can reuse their richer projection.
-      let key = &subscription.request.session_key;
+    for key in keys {
+      self.publish_one_session(&key, &mut result);
+    }
+    result
+  }
+
+  fn publish_one_session(&self, key: &str, result: &mut Vec<SessionUpdate>) {
+    let gate = {
+      let Ok(mut store) = self.updates.lock() else { return };
+      store.gate(key)
+    };
+    let Ok(_guard) = gate.lock() else { return };
+    let subscriptions: Vec<_> = {
+      let Ok(mut store) = self.updates.lock() else { return };
+      store.expire_leases(Instant::now());
+      store
+        .subscriptions
+        .values()
+        .filter(|s| s.request.session_key == key)
+        .cloned()
+        .collect()
+    };
+    let include_all = subscriptions
+      .iter()
+      .any(|s| s.session_scope.is_none() && s.request.level == UpdateLevel::All);
+    let cursor = ProjectionCursor::shared(subscriptions.iter().filter(|sub| sub.session_scope.is_none()));
+    let mut unrestricted = None;
+    let mut remaining = subscriptions.iter().filter(|s| s.session_scope.is_none()).count();
+    let mut prepared = Vec::new();
+    for mut subscription in subscriptions {
+      // Permission-scoped reads must use the original visibility rules. Only
+      // unrestricted readers share the same prepared page.
       let projection = if subscription.session_scope.is_some() {
         let mut service = self.clone();
         service.session_scope = subscription.session_scope.clone();
-        service
-          .prepare_projection(key, subscription.request.level == UpdateLevel::All, None)
-          .map(Arc::new)
+        service.prepare_projection(
+          key,
+          subscription.request.level == UpdateLevel::All,
+          None,
+          subscription.projection_cursor().as_ref(),
+        )
       } else {
-        projections
-          .entry(key.clone())
-          .or_insert_with(|| {
-            self
-              .prepare_projection(key, all_sessions.contains(key), None)
-              .map(Arc::new)
-          })
-          .clone()
-      };
-      let projection = match projection {
-        Ok(projection) => projection,
-        Err(error) => {
-          if let Some(update) = subscription.failure(error) {
-            result.push(update);
-          }
-          continue;
+        let page = unrestricted.get_or_insert_with(|| self.prepare_projection(key, include_all, None, cursor.as_ref()));
+        remaining -= 1;
+        if remaining == 0 {
+          unrestricted.take().unwrap()
+        } else {
+          page
+            .as_ref()
+            .map(|p| p.for_level(subscription.request.level))
+            .map_err(Clone::clone)
         }
       };
       let cursor = subscription.revision.to_string();
-      let reset = source_generation(&subscription.state) != source_generation(&projection.page);
-      let update = subscription.update_with_events(
-        projection.page.clone(),
-        projection.semantic.clone(),
-        if subscription.request.level == UpdateLevel::All {
-          projection.details.clone()
-        } else {
-          Vec::new()
-        },
-        if subscription.request.level == UpdateLevel::All {
-          projection.events.clone()
-        } else {
-          Vec::new()
-        },
-        reset,
-        Some(&cursor),
-      );
-      if update.snapshot || update.revision != cursor {
-        result.push(update);
+      let update = match projection {
+        Ok(page) => {
+          let reset = source_generation(&subscription.state) != source_generation(&page.page);
+          let update = subscription.apply_projection(page, reset, Some(&cursor));
+          (update.snapshot || update.revision != cursor).then_some(update)
+        }
+        Err(error) => subscription.failure(error),
+      };
+      if let Some(update) = update {
+        prepared.push((subscription, update));
       }
     }
+    let Ok(mut store) = self.updates.lock() else { return };
+    store.expire_leases(Instant::now());
+    for (mut subscription, update) in prepared {
+      let Some(active) = store.subscriptions.get_mut(&subscription.request.subscription_id) else {
+        continue;
+      };
+      // Release, invalidation and renewals are deliberately concurrent. An
+      // invalidation can retire an interest while its source is being read.
+      if active.request.session_key != key || active.session_scope != subscription.session_scope {
+        continue;
+      }
+      subscription.accessed = active.accessed;
+      *active = subscription;
+      result.push(update);
+    }
     store.enforce_budget();
-    result
   }
 }
 
@@ -941,9 +1224,8 @@ mod tests {
   use super::*;
 
   fn subscription(level: UpdateLevel) -> Subscription {
-    Subscription {
-      session_scope: None,
-      request: OpenSessionRequest {
+    let mut sub = Subscription::new(
+      &OpenSessionRequest {
         subscription_id: "view".into(),
         session_key: "session".into(),
         level,
@@ -951,17 +1233,10 @@ mod tests {
         scope: None,
         history_cursor: None,
       },
-      generation: "initial".into(),
-      revision: 0,
-      state_hash: String::new(),
-      items: BTreeMap::new(),
-      order: Vec::new(),
-      semantic_order: Vec::new(),
-      event_order: Vec::new(),
-      state: Value::Null,
-      accessed: Instant::now(),
-      bytes: 0,
-    }
+      None,
+    );
+    sub.generation = "initial".into();
+    sub
   }
 
   fn message(id: &str, role: &str, delivery: &str, text: &str) -> Value {
@@ -1107,10 +1382,11 @@ mod tests {
       revision: "4".into(),
       state_hash: String::new(),
     };
-    let (opened, cursor) = store.open(&request, &None, Some(&stale));
+    let (mut opened, cursor) = store.baseline(&request, &None, Some(&stale));
     assert!(cursor.is_none());
     assert_ne!(opened.generation, "initial");
     opened.bytes = MEMORY_TARGET;
+    store.subscriptions.insert(request.subscription_id, opened);
     store.enforce_budget();
     assert!(store.dormant.is_empty());
     assert!(store.subscriptions.contains_key("reopen"));
@@ -1159,12 +1435,12 @@ mod tests {
     let guest = received.try_recv().unwrap();
     assert_eq!(guest.event, "session-subscription-invalidated");
     assert_eq!(
-      guest.payload,
+      *guest.payload,
       json!({"subscription_id":"guest","session_key":"replaced"})
     );
     let owner = received.try_recv().unwrap();
     assert_eq!(owner.event, "relay-changed");
-    assert_eq!(owner.payload, json!({"session_key":"replaced","reset":true}));
+    assert_eq!(*owner.payload, json!({"session_key":"replaced","reset":true}));
     assert!(received.try_recv().is_err());
     {
       let store = service.updates.lock().unwrap();

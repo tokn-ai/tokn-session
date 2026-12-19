@@ -133,10 +133,11 @@ turn window. Replay-window CLI flags apply only to live feeds.
 It does not start a PUB socket: pets can continue using an independently
 configured `zeromq` process on port 5556, without changing their wire format.
 
-This endpoint is **length-prefixed JSON over TCP, not ZeroMQ**. Each frame is
-a big-endian u32 byte length followed by UTF-8 JSON. Version 1 requests are
-`{"version":1,"action":"catalog"}` or
-`{"version":1,"action":"follow","session_key":"<catalog key>"}`.
+TCP uses snapshot protocol 2. A big-endian u32 byte length precedes each
+UTF-8 JSON frame. A typical request is
+`{"version":2,"action":"follow_window","session_key":"<session-key>"}`.
+Embedded readers exchange the same typed frames through a bounded channel.
+Both readers validate the same transaction and charge retained payload bytes.
 The server answers `hello` with its version, providers and native capability.
 Catalog responses contain `header` frames followed by `catalog_end`, including
 discovery warnings. Follow requests accept only keys from the discovered
@@ -182,11 +183,22 @@ message records reuse disk-journal positions and compact normalization checkpoin
 model state recompute dependent records until the state converges. SQLite rows
 are still scanned because timestamps/counts cannot reliably identify edits.
 Unrelated writes and WAL checkpoints publish nothing when the session is
-unchanged. A true appended suffix stays in the same generation; edits,
-deletions, reordering or database replacement reset the snapshot. Header-only
-changes can commit without record frames. With `--native`, changes to existing
-native data (including session update timestamps) also require a reset under
-the v1 append/reset protocol. This does not change stdout/ZeroMQ loading.
+unchanged. Header-only changes can commit without record frames.
+
+Each `record` frame carries an `edit`. During a reset every edit is
+`{"type":"append"}`. For an existing window the service sends ordered
+`{"type":"replace","position":n}` edits before appends. Position is the
+zero-based record number in the reader's retained window, independent of the
+number of observations each record produced. The latest replacement per
+position and every new record cover coalesced revisions.
+
+OpenCode and ZCode can replace native payloads and compatible assistant,
+reasoning and tool snapshots without changing generation or detail keys.
+Replacements must keep record identity, event layout and dependencies.
+Reordering, deletion, database replacement, a changed prompt or an incompatible
+edit requires a new image. A bounded overlay holds up to 128 changed records
+and 4 MiB per history. Exceeding it rebuilds the journal and resets readers.
+The stdout and ZeroMQ transports are separate.
 
 WorkBuddy also invalidates followed snapshots on catalog DB/WAL changes.
 WorkBuddy/DSH share the append/reset reconciliation: an unchanged prefix keeps

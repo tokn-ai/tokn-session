@@ -331,11 +331,7 @@ pub struct SessionSummary {
   pub question_attention: QuestionAttention,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct QuestionAttention {
-  pub required_count: u64,
-  pub available_count: u64,
-}
+pub use tokn_session_engine::QuestionAttention;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct OutstandingQuestion {
@@ -486,7 +482,7 @@ pub struct EventSummary {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub goal: Option<GoalPresentation>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub model_change: Option<ModelChangeSummary>,
+  pub model_change: Option<Box<ModelChangeSummary>>,
   /// Provider-recorded metadata for a finished final assistant reply.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub response_metadata: Option<tokn_session_core::ResponseMetadata>,
@@ -498,11 +494,17 @@ pub struct EventSummary {
   /// Ordered semantic children of a work group; independent of Inspector limits.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub child_keys: Option<Vec<String>>,
+  /// A group containing a single visible tool and optional bookkeeping.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub single_tool_key: Option<String>,
+  /// Additional visible content from the same provider prompt.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub prompt_continuation: bool,
   /// Positional presentation slot across generation replacement. Never use
   /// this as a detail/cache identity; event_key owns that generation.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub slot_key: Option<String>,
-  pub compaction: Option<CompactionCardSummary>,
+  pub compaction: Option<Box<CompactionCardSummary>>,
   pub event_key: String,
   #[serde(rename = "type")]
   pub event_type: String,
@@ -524,17 +526,19 @@ pub struct EventSummary {
   /// diagnostics, and exceptional lifecycle outcomes remain visible.
   pub is_bookkeeping: bool,
   pub is_error: Option<bool>,
-  pub tool: Option<ToolCardSummary>,
-  pub usage: Option<UsageCardSummary>,
+  // Keep infrequent card data out of the inline footprint of every message.
+  // In particular, an activity can itself include two session summaries.
+  pub tool: Option<Box<ToolCardSummary>>,
+  pub usage: Option<Box<UsageCardSummary>>,
   pub reasoning: Option<ReasoningCardSummary>,
   /// Aggregate metadata for a synthetic, contiguous work trajectory. The
   /// individual normalized entries remain available through the trajectory
   /// page and retain their own `event.v1.*` detail keys.
-  pub trajectory: Option<TrajectoryCardSummary>,
+  pub trajectory: Option<Box<TrajectoryCardSummary>>,
   /// Safe historical activity metadata. A target is present only when the
   /// activity's provider-native target ID resolves to a canonical direct child
   /// of the session being viewed.
-  pub agent_activity: Option<AgentActivityCardSummary>,
+  pub agent_activity: Option<Box<AgentActivityCardSummary>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -3,29 +3,29 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use tokn_codex_protocol::rollout::{ContentItem, ResponseItem, RolloutItem};
-use tokn_session_core::{MessageImage, MessageImageSource, RecordedImage, RecordedImageSource};
+use tokn_session_core::{RecordedImage, RecordedImageSource};
 
 fn image_id(index: usize) -> String {
   format!("image.v1.{index}")
 }
 
-pub(super) fn content_image(content: &Value, index: usize) -> Option<MessageImage> {
+pub(super) fn content_image(content: &Value, index: usize) -> Option<RecordedImage> {
   match content.get("type").and_then(Value::as_str)? {
     "image" | "input_image" | "output_image" => {
       if let Some(url) = content.get("image_url").and_then(Value::as_str) {
-        Some(MessageImage::from_url(image_id(index), url.into(), None, None))
+        Some(RecordedImage::from_url(image_id(index), url.into(), None, None))
       } else {
-        Some(MessageImage {
+        Some(RecordedImage {
           image_id: image_id(index),
           mime_type: None,
           name: None,
-          source: MessageImageSource::Unavailable {
+          source: RecordedImageSource::Unavailable {
             reference: content.get("file_id").and_then(Value::as_str).map(str::to_owned),
           },
         })
       }
     }
-    "local_image" => Some(MessageImage {
+    "local_image" => Some(RecordedImage {
       image_id: image_id(index),
       mime_type: None,
       name: None,
@@ -33,8 +33,8 @@ pub(super) fn content_image(content: &Value, index: usize) -> Option<MessageImag
         .get("path")
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
-        .map(|path| MessageImageSource::LocalFile { path: path.into() })
-        .unwrap_or(MessageImageSource::Unavailable { reference: None }),
+        .map(|path| RecordedImageSource::LocalFile { path: path.into() })
+        .unwrap_or(RecordedImageSource::Unavailable { reference: None }),
     }),
     _ => None,
   }
@@ -162,7 +162,7 @@ fn is_base64(value: &str) -> bool {
       .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
 }
 
-pub(super) fn response_images(content: &[ContentItem]) -> Vec<MessageImage> {
+pub(super) fn response_images(content: &[ContentItem]) -> Vec<RecordedImage> {
   content
     .iter()
     .enumerate()
@@ -170,7 +170,7 @@ pub(super) fn response_images(content: &[ContentItem]) -> Vec<MessageImage> {
     .collect()
 }
 
-pub(super) fn legacy_user_images(payload: &Value) -> Vec<MessageImage> {
+pub(super) fn legacy_user_images(payload: &Value) -> Vec<RecordedImage> {
   let inline = strings(payload.get("images"));
   let files = strings(payload.get("file_ids"));
   let mut inline = inline.into_iter();
@@ -181,7 +181,7 @@ pub(super) fn legacy_user_images(payload: &Value) -> Vec<MessageImage> {
       match kind.as_str() {
         Some("inline") => {
           if let Some(url) = inline.next() {
-            ordered.push(MessageImage::from_url(image_id(ordered.len()), url, None, None));
+            ordered.push(RecordedImage::from_url(image_id(ordered.len()), url, None, None));
           }
         }
         Some("file") => {
@@ -194,28 +194,28 @@ pub(super) fn legacy_user_images(payload: &Value) -> Vec<MessageImage> {
     }
   }
   for url in inline {
-    ordered.push(MessageImage::from_url(image_id(ordered.len()), url, None, None));
+    ordered.push(RecordedImage::from_url(image_id(ordered.len()), url, None, None));
   }
   for reference in files {
     ordered.push(unavailable(ordered.len(), reference));
   }
   for path in strings(payload.get("local_images")) {
-    ordered.push(MessageImage {
+    ordered.push(RecordedImage {
       image_id: image_id(ordered.len()),
       mime_type: None,
       name: None,
-      source: MessageImageSource::LocalFile { path: path.into() },
+      source: RecordedImageSource::LocalFile { path: path.into() },
     });
   }
   ordered
 }
 
-fn unavailable(index: usize, reference: String) -> MessageImage {
-  MessageImage {
+fn unavailable(index: usize, reference: String) -> RecordedImage {
+  RecordedImage {
     image_id: image_id(index),
     mime_type: None,
     name: None,
-    source: MessageImageSource::Unavailable {
+    source: RecordedImageSource::Unavailable {
       reference: Some(reference),
     },
   }

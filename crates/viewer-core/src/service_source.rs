@@ -469,39 +469,64 @@ impl SessionReader {
       != version.first().and_then(Option::as_ref).map(|v| v.identity);
     #[cfg(not(unix))]
     let replaced = false;
-    let reset = force_reset || replaced || prefix < self.snapshot.records.len();
+    let original_len = self.snapshot.records.len();
+    let edited = prefix < original_len;
+    let mut reset = force_reset || replaced || records.len() < original_len || (edited && self.database.is_none());
     if self.presentation == PresentationSource::Index {
       header.title.clone_from(&self.snapshot.entry.header.title);
       header.preview.clone_from(&self.snapshot.entry.header.preview);
     }
     let header_changed = header != self.snapshot.entry.header;
-    let changed =
-      reset || records.len() != self.snapshot.records.len() || header_changed || self.snapshot.error.is_some();
+    let changed = reset || edited || records.len() != original_len || header_changed || self.snapshot.error.is_some();
     if !changed {
       self.version = version;
       return Ok(false);
     }
     let context = SessionContext::from_session_ref(self.snapshot.entry.provider, &reference);
+    let envelope = |record| RelayRecord {
+      path: reference.path.clone(),
+      topic: format!(
+        "{}.{}",
+        tokn_session_relay::providers::source(context.provider).as_str(),
+        context.session_id
+      ),
+      session: context.clone(),
+      operation: RecordOperation::Upsert,
+      record,
+    };
+    let mut staged = self.snapshot.records.clone();
+    if edited && !reset {
+      for (position, record) in records.iter().enumerate().take(original_len).skip(prefix) {
+        check_cancelled(self.cancel.as_ref())?;
+        let compatible = match record {
+          CompactRecord::Reused(old) => *old == position,
+          CompactRecord::Changed(row) => {
+            staged.matches(position, row)?
+              || staged.replace(position, &envelope(row.as_ref().clone()), self.snapshot.revision + 1)?
+          }
+        };
+        if !compatible {
+          reset = true;
+          break;
+        }
+      }
+    }
+    if reset {
+      staged = History::new()?;
+    }
     let mut additions = Vec::new();
-    for record in records.iter().skip(if reset { 0 } else { prefix }) {
+    for record in records.iter().skip(if reset { 0 } else { original_len }) {
       let normalized = match record {
         CompactRecord::Reused(previous) => self.snapshot.records.read(*previous)?.0.record,
         CompactRecord::Changed(record) => record.as_ref().clone(),
       };
-      let record = RelayRecord {
-        path: reference.path.clone(),
-        topic: format!(
-          "{}.{}",
-          tokn_session_relay::providers::source(context.provider).as_str(),
-          context.session_id
-        ),
-        session: context.clone(),
-        operation: RecordOperation::Upsert,
-        record: normalized,
-      };
-      additions.push(record);
+      additions.push(envelope(normalized));
     }
-    self.commit_records(&additions, reset)?;
+    staged.append_cancellable(&additions, self.cancel.as_ref())?;
+    if reset {
+      self.snapshot.generation = generation();
+    }
+    self.snapshot.records = staged;
     self.snapshot.entry.header = header;
     self.snapshot.revision += 1;
     self.snapshot.error = None;

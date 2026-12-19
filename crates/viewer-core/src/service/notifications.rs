@@ -48,7 +48,8 @@ impl ViewerService {
         let Ok(Some(_)) = self.session_index.source_state(&index_catalog_source_key(provider)) else {
           continue;
         };
-        let Ok(rows) = self.session_index.list_all_sessions_for_provider(provider.as_str()) else {
+        let ids: Vec<_> = locators.iter().map(|locator| locator.session_id.as_str()).collect();
+        let Ok(rows) = self.session_index.related_sessions(provider.as_str(), &ids) else {
           continue;
         };
         #[cfg(test)]

@@ -25,7 +25,7 @@ Browser → standalone hosted listener → standalone Viewer API
 listeners, each configured by the host with a `ViewerAccess` policy, its own
 credentials, and its own request and stream limits. Local access rejects
 requests with an `Origin` header, exposes private daemon commands, and streams
-NDJSON on `GET /api/v1/events`. Hosted access serves browser and remote clients
+NDJSON on `GET /api/v1/events` or a scoped `POST /api/v1/events`. Hosted access serves browser and remote clients
 with SSE and the hosted authorization policy, including scoped sharing. The
 standalone server and registered SSH endpoint use the same builder with hosted
 access.
@@ -147,9 +147,9 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-Hosted `GET /api/v1/health` reports version `4`. Clients check this protocol
-revision before starting an event stream. `POST /api/v1/sdk_info` reports the
-SDK contract revision for both listener policies.
+Hosted `GET /api/v1/health` reports Viewer protocol `5`. Clients check it
+before starting an event stream. `POST /api/v1/sdk_info` reports SDK protocol
+`37` on both listeners. Deploy matching builds of the host and clients.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 `{}`. Responses use the shared viewer-core models. Supported commands:
@@ -241,10 +241,15 @@ For example, appending a ninetieth message to the display order sends
 Edits to an existing message send its updated item. They require an order
 splice only if its position or membership changes.
 
-The history compatibility API requests `load_event_page` with `window_mode: "retained"` and
-`direction: "backward"` to receive the complete resident history window,
-initially the latest three turns. `window_mode: "earlier"` with its `previous_cursor`
-extends that window by three turns and returns the complete expanded window.
+If `resource_delta.base_source_revision` matches the retained source revision,
+discard the details and images named by `invalidated_keys`. Clear all cached
+resources when the source changes without a matching base. A content-only
+revision can change an inspector even when the timeline text is identical.
+
+For a one-shot read, use `load_event_page` with `window_mode: "retained"` and
+`direction: "backward"` to receive the full retained window, initially the
+latest three turns. `window_mode: "earlier"` with the previous cursor extends
+that window by three turns and returns the expanded window.
 Both window modes require explicit `direction: "backward"` and omit `offset`;
 omitting direction selects the legacy default `forward` and is rejected.
 `total_events` counts projected rows in this retained window; a non-null
@@ -298,6 +303,17 @@ receipts. The standalone server keeps its recent receipts in memory.
 Disconnecting leaves admitted delivery in progress. An unknown result should
 be checked before another send.
 
+On the private daemon listener, `GET /api/v1/events` delivers local NDJSON.
+The SDK opens `POST /api/v1/events` with `{"subscription_prefix":"<id>"}`
+before requesting a session. This stream includes general notifications and
+updates for that prefix. Wait for `ready` before opening the subscription.
+Use a fresh prefix per stream and a colon before the per-subscription ID.
+If the transport closes, reconnect and open a fresh view.
+
+Qoder and Grok can emit `session-live-output-changed` before their history is
+durable. Reread control status for the matching `session_key`. A null key
+requests a refresh after the host lost the specific target.
+
 `POST /api/v1/events` opens one SSE connection for a browser, desktop remote
 viewer, or Apell applet. The JSON body supplies `subscription_prefix`, a random
 ID for this viewer connection. Each timeline or sidebar subscription uses
@@ -319,11 +335,11 @@ visible stale-data warning until recovery. The browser shows its
 connection state and preserves last-received data during temporary outages.
 Ctrl-C closes event streams and stops background readers.
 
-The legacy local snapshot/follow protocol now lives in viewer-core and can be
-started with `tokn-viewer-api snapshot --bind tcp://127.0.0.1:5557 [--native]`.
-It remains loopback-only and is used by desktop External mode. The old
-`tokn-session-relay serve` command reports migration guidance. This endpoint is
-separate from the browser HTTP API and retains its version-1 framed protocol.
+External mode uses the loopback snapshot/follow service in viewer-core.
+Start it with `tokn-viewer-api snapshot --bind <loopback-address> [--native]`.
+Protocol `2` carries ordered record edits and a commit. Embedded readers use
+the same transactions over bounded in-process channels. See the
+[snapshot protocol](relay.md#local-snapshotfollow-service).
 
 Session summaries include `is_running`, `has_running_descendant`,
 `unread_final_count`, and `unread_descendant_count`. These are additive to the

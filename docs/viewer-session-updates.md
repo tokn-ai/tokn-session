@@ -1,14 +1,21 @@
 # Session delivery
 
-Viewer-core owns normalized provider history, turn/group membership, stable
-identities, revisions, and live subscription baselines. The frontend owns
-loaded history and per-resource display coverage. Delivery levels are
-projections: they control filtering as well as payload richness. Existing
-`final`, `messages`, `steps`, and `all` are predefined projections; they do
-not describe the frontend's mixed cache contents. `final` selects user messages,
-final assistant replies, and attention; `messages` also selects intermediate
-assistant replies; `steps` adds activity summaries; `all` includes every source
-event. Display details and source inspection load independently.
+The [session engine](../crates/session-engine/README.md) owns normalized
+observations, logical items, user turns, tool correlation and activity.
+Viewer-core projects one committed revision into work groups, attention,
+resource identities and subscription updates. The frontend owns loaded history,
+display preferences and per-resource coverage.
+
+| Delivery level | What the client receives |
+| --- | --- |
+| `final` | User prompts, final replies and attention |
+| `messages` | Also intermediate assistant messages |
+| `steps` | Also work groups and requested activity summaries |
+| `all` | Also complete group membership, logical details and individual source observations |
+
+Each level has its own revision. Each item's `level` gives its minimum
+delivery level. Both `detail` and `event` items require `all`. An inspector
+can request a detail separately without changing levels.
 
 ## Loading and live delivery
 
@@ -16,8 +23,13 @@ The viewer opens one event stream per machine connection. Direct browsers,
 remote desktop, Hub web and Apell use `POST /api/v1/events` with a fresh
 connection prefix. The host sends general notifications plus timeline and
 sidebar updates whose IDs belong to that prefix. Desktop Local receives the
-same event families through Tauri. Clients establish listeners before reading
-the catalog so they can buffer events that precede a command response.
+same event families through Tauri. Clients establish listeners before listing
+sessions so they can buffer events that precede a command response.
+
+The SDK's `Session::follow` opens a scoped NDJSON stream on the private
+daemon listener. It waits for `ready` before opening the timeline, renews
+the lease while reading and reopens on a revision gap. See the
+[SDK example](../crates/sdk/README.md#follow-a-conversation).
 
 `open_session` registers live interest and returns a coherent timeline in
 one command. A cold open defaults to Steps and the latest three turns with
@@ -30,9 +42,24 @@ timeline items. A missing or invalid baseline produces a snapshot in the same
 response. A separate `history_cursor` extends the retained history window.
 Opening a group changes the requested group membership through the same command.
 
-The host captures the baseline under the same lock used for live publication.
-The client checks that a queued delta's generation, base revision and base hash
-match the cached timeline before applying its edits.
+Each session has its own publication lock. The registry tracks leases, open
+tickets and baseline identities. Source reads, projection and diffing run
+outside that registry lock. Releasing an interest or superseding an open
+invalidates the old ticket. A pending open participates in publication so an
+append cannot fall between choosing the source and installing the baseline.
+
+Both clients stage items, removals and three order splices as one revision.
+The display order contains folded cards, semantic order includes messages
+inside work, and source order preserves individual observations. Clients check
+the subscription, generation, predecessor revision and state hash before
+applying the next revision. Duplicate IDs, invalid splices and dangling
+references require another baseline. The prior displayed page remains intact.
+
+A delta may carry `resource_delta` for a specific `base_source_revision`.
+Inspector and tool entries are invalidated by key even for a native-only
+change. Gaps and unverified bases invalidate the session's affected cache in
+full. The same resource can be shared by multiple coverage levels.
+
 After a connection interruption it reopens its retained interest with its last
 accepted revision and hash. A reader reset sends one `relay-changed` invalidation to
 the owner and a targeted notice to affected shared viewers. A replacement
@@ -165,7 +192,7 @@ in addition to the existing bounded display replicas.
 
 ## Adapters and limits
 
-Viewer protocol revision 4 uses the same open, release, resource and renewal
+Viewer protocol revision 5 uses the same open, release, resource and renewal
 commands on Tauri and HTTP. The Hub transports HTTP-shaped commands and SSE
 through the encrypted connection. Shared grants restrict access to their
 explicit session keys and namespace subscription IDs per recipient and grant.
@@ -227,12 +254,10 @@ the same page share this cost. Different filters, page boundaries or grants
 can still require separate queries. Lease renewal and transport heartbeats
 do not run them.
 
-Other providers and Codex correctness fallbacks still normalize full history.
-Codex source windows can be broader than the selected projection when dependencies
-require earlier context. Initial delivery covers the latest three turns and required context. Earlier
-source-window expansion can resend the retained window between source service
-and viewer-core. Projection still rebuilds retained timelines and tool assembly
-before comparison, under the shared subscription lock; this work has not been
-made incremental. Embedded source transport still uses JSON framing. This
-change removes automatic history backfill, unrelated browser session traffic,
-and repeated data-fetching heartbeats; it does not eliminate all backend scans.
+A direct append folds the new observations and rebuilds the affected suffix
+after a verified turn boundary. A late result can move that boundary back.
+Open questions, related sessions, missed revisions, changed interests and
+history expansion can require a full projection of the retained window.
+A single long turn can therefore still be expensive. SQLite readers still
+scan source rows for undetectable edits. Other providers and Codex fallback
+paths may normalize full histories. See [performance notes](viewer-performance.md).

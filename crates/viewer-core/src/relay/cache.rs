@@ -363,9 +363,7 @@ mod tests {
   fn cached(priority: SessionPriority, accessed: Instant, estimated_bytes: usize) -> CachedSession {
     CachedSession {
       loaded: None,
-      native: Vec::new(),
       displayed: None,
-      displayed_native: Vec::new(),
       error: None,
       generation: String::new(),
       window: WindowInfo::default(),
@@ -380,9 +378,10 @@ mod tests {
   }
 
   fn settled_background(accessed: Instant) -> CachedSession {
-    use tokn_session_core::{LoadedSession, SessionHistoryStatus, SessionRef};
+    use tokn_session_core::{SessionHistoryStatus, SessionRef};
+    use tokn_session_engine::SessionState;
     let mut session = cached(SessionPriority::Background, accessed, 1);
-    session.loaded = Some(Arc::new(LoadedSession {
+    session.loaded = Some(Arc::new(SessionState {
       reference: SessionRef {
         model_baseline: None,
         id: "cached".into(),
@@ -397,7 +396,7 @@ mod tests {
         timestamp: None,
         message_count: 0,
       },
-      events: Vec::new(),
+      events: Default::default(),
       history_status: SessionHistoryStatus::Complete,
     }));
     session
@@ -659,7 +658,7 @@ mod tests {
     std::fs::write(path, text).unwrap();
   }
 
-  fn user_count(loaded: &tokn_session_core::LoadedSession) -> usize {
+  fn user_count(loaded: &tokn_session_engine::SessionState) -> usize {
     loaded.events.iter().filter(|event| matches!(event, tokn_session_core::AgentEvent::Message(message) if message.role == tokn_session_core::Role::User)).count()
   }
 

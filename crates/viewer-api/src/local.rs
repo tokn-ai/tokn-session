@@ -19,7 +19,7 @@ pub(super) async fn stop(State(state): State<ApiState>) -> Result<Json<()>, ApiE
   Ok(Json(()))
 }
 
-pub(super) fn events(state: ApiState) -> Result<Response, ApiError> {
+pub(super) fn events(state: ApiState, prefix: Option<String>) -> Result<Response, ApiError> {
   let permit = state
     .subscribers
     .try_acquire_owned()
@@ -38,7 +38,7 @@ pub(super) fn events(state: ApiState) -> Result<Response, ApiError> {
       if event.event == "session-subscription-invalidated" {
         continue;
       }
-      for event in event.for_local_viewer() {
+      for event in event.for_local_subscriptions(prefix.as_deref()) {
         let Ok(mut record) = serde_json::to_vec(&event) else { return };
         record.push(b'\n');
         yield Ok(record);

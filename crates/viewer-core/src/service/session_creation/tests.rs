@@ -106,7 +106,7 @@ impl ViewerRepository for Repository {
   }
 
   fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
-    tokn_session_client::AgentClient::load_session(
+    tokn_session_client::AgentClient::read_history(
       locator.provider.source(),
       Some(self.location.clone()),
       &locator.session_id,
@@ -581,7 +581,7 @@ async fn wait_for_creation_event(
           && event.payload["request_id"] == request_id
           && event.payload["creation_phase"] == phase
         {
-          return event.payload;
+          return std::sync::Arc::unwrap_or_clone(event.payload);
         }
       }
     }

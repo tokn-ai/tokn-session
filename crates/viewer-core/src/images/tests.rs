@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use tokn_session_core::{MessageImage, MessageImageSource};
+use tokn_session_core::{RecordedImage, RecordedImageSource};
 
 fn png(width: u32, height: u32) -> Vec<u8> {
   let mut output = Cursor::new(Vec::new());
@@ -180,13 +180,13 @@ fn previews_validate_rasters_and_bound_thumbnail_dimensions() {
   let full = image_response(bytes.clone(), ImageVariant::Full).unwrap();
   assert_eq!(STANDARD.decode(full.data_base64).unwrap(), bytes);
   assert!(image_response(b"not an image".to_vec(), ImageVariant::Full).is_err());
-  let mut image = MessageImage::from_url("0".into(), "https://example.com/private.png".into(), None, None);
+  let mut image = RecordedImage::from_url("0".into(), "https://example.com/private.png".into(), None, None);
   assert!(read_source(&image).is_err());
-  image.source = MessageImageSource::LocalFile {
+  image.source = RecordedImageSource::LocalFile {
     path: "relative.png".into(),
   };
   assert!(read_source(&image).is_err());
-  image.source = MessageImageSource::DataUrl {
+  image.source = RecordedImageSource::DataUrl {
     url: format!("data:image/jpeg;base64,{}", STANDARD.encode(png(2, 2))),
   };
   assert!(read_source(&image).is_err());

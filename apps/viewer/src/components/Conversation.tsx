@@ -15,10 +15,10 @@ import type {
   SessionModelState,
   TrajectoryEventPageState,
 } from "../lib/types";
-import { eventButtonId } from "../lib/state";
+import { eventButtonId, isVisiblePrompt } from "../lib/state";
 import { InspectorIcon, PanelIcon, SendIcon } from "./Icons";
 import { EventCard } from "./EventCard";
-import { isVisiblePrompt, PromptNavigator } from "./PromptNavigator";
+import { PromptNavigator } from "./PromptNavigator";
 import { sessionActivity } from "../lib/sessionActivity";
 import "./ConversationHeader.css";
 import { LoadingRows, StateView } from "./StateView";

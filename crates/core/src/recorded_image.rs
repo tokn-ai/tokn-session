@@ -30,12 +30,6 @@ pub enum RecordedImageSource {
   },
 }
 
-/// Compatibility name for image references recorded in message events.
-pub type MessageImage = RecordedImage;
-
-/// Compatibility name for message image sources. The serialized shape is unchanged.
-pub type MessageImageSource = RecordedImageSource;
-
 impl RecordedImage {
   pub fn from_url(image_id: String, reference: String, mime_type: Option<String>, name: Option<String>) -> Self {
     let embedded_mime = reference
@@ -176,7 +170,7 @@ mod tests {
 
   #[test]
   fn classifies_recorded_references_without_fetching() {
-    let image = |url: &str| MessageImage::from_url("image.v1.0".into(), url.into(), None, None);
+    let image = |url: &str| RecordedImage::from_url("image.v1.0".into(), url.into(), None, None);
     assert!(matches!(
       image("data:image/png;base64,YQ==").source,
       RecordedImageSource::DataUrl { .. }
@@ -244,16 +238,13 @@ mod tests {
   }
 
   #[test]
-  fn canonical_and_compatibility_names_keep_the_recorded_image_wire_shape() {
+  fn recorded_image_round_trips_with_the_source_discriminator() {
     let image = RecordedImage {
       image_id: "output.v1.0".into(),
       mime_type: Some("image/png".into()),
       name: Some("diagram.png".into()),
       source: RecordedImageSource::Base64 { data: "YQ==".into() },
     };
-    let legacy: MessageImage = image.clone();
-    let source: MessageImageSource = RecordedImageSource::Base64 { data: "YQ==".into() };
-    assert_eq!(legacy.source, source);
     let serialized = serde_json::to_value(&image).unwrap();
     assert_eq!(
       serialized,
@@ -262,7 +253,7 @@ mod tests {
         "source":{"type":"base64", "data":"YQ=="}
       })
     );
-    assert_eq!(serde_json::from_value::<MessageImage>(serialized).unwrap(), image);
+    assert_eq!(serde_json::from_value::<RecordedImage>(serialized).unwrap(), image);
   }
 
   #[test]
@@ -276,10 +267,10 @@ mod tests {
   }
 
   #[test]
-  fn legacy_messages_default_to_no_images() {
+  fn messages_without_attachments_omit_images() {
     let event: crate::MessageEvent = serde_json::from_value(serde_json::json!({
       "provider":"pi", "session_id":null, "message_id":null, "parent_id":null,
-      "role":"user", "delivery":"unspecified", "phase":"finished", "text":"hello", "timestamp":null
+      "role":"user", "delivery":"unspecified", "phase":"finished", "text_update":"snapshot", "text":"hello", "timestamp":null
     }))
     .unwrap();
     assert!(event.images.is_empty());

@@ -67,7 +67,8 @@ fn duplicate_hints_skip_header_reads_and_preserve_pending_body_checkpoint() {
         .changed
     );
     let staged = index.source_state(&source_key).unwrap();
-    assert!(pending_body_raw_cursor(&staged.as_ref().unwrap().cursor).is_some());
+    assert_eq!(staged.as_ref().unwrap().cursor, source_cursor(provider, &path).unwrap());
+    assert_eq!(index.session_progress().unwrap()[0].pending_sessions, 1);
     assert!(
       !service
         .refresh_changed_file_provider_catalog(provider, &paths)

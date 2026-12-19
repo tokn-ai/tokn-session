@@ -9,7 +9,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
-use tokn_session_core::{AgentEvent, LifecycleScope, NormalizedRecord, Phase, Provider, Role, ToolRecordKind};
+use tokn_session_core::{AgentEvent, NormalizedRecord, Phase, Provider, Role, ToolRecordKind};
+use tokn_session_engine::{PromptPosition, PromptTracker};
 use tokn_session_relay::{RecordOperation, SessionContext};
 
 use crate::RelayRecord;
@@ -21,6 +22,17 @@ pub(crate) const HISTORY_TURNS: usize = 3;
 pub(crate) const INITIAL_HISTORY_TURNS: usize = 3;
 const FALLBACK_EVENTS: usize = 300;
 
+// Mutable rows share the base journal. Charge their encoded replacement
+// against the shared memory budget and rebuild on large structural edits.
+const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PATCH_RECORDS: usize = 128;
+struct Patch {
+  revision: u64,
+  bytes: Vec<u8>,
+  fingerprint: [u8; 32],
+  _charge: Charge,
+}
+
 struct RecordIndex {
   offset: u64,
   length: usize,
@@ -30,11 +42,6 @@ struct RecordIndex {
 }
 
 type EncodedRecord = (Vec<u8>, Option<[u8; 32]>);
-
-struct TurnIndex {
-  start: usize,
-  user_event: usize,
-}
 
 type ToolKey = (Provider, String, Option<String>, String);
 type CompactionKey = (Provider, Option<String>, String);
@@ -49,9 +56,8 @@ struct Journal {
   budget: Budget,
   charge: Charge,
   index: Vec<RecordIndex>,
-  turns: Vec<TurnIndex>,
-  pending_turn: Option<usize>,
-  last_user_id: Option<String>,
+  turns: Vec<PromptPosition>,
+  prompts: PromptTracker,
   tools: HashMap<ToolKey, ToolAnchor>,
   compactions: HashMap<CompactionKey, usize>,
   // (later observation, original context); no event bodies are retained.
@@ -61,10 +67,12 @@ struct Journal {
 #[derive(Clone)]
 pub(crate) struct History {
   journal: Arc<Mutex<Journal>>,
+  patches: imbl::OrdMap<usize, Arc<Patch>>,
+  patch_bytes: usize,
   length: usize,
   pub events: usize,
   pub bytes: usize,
-  questions: Arc<crate::questions::Questions>,
+  questions: Arc<tokn_session_engine::Questions>,
 }
 
 impl History {
@@ -81,12 +89,13 @@ impl History {
         charge,
         index: Vec::new(),
         turns: Vec::new(),
-        pending_turn: None,
-        last_user_id: None,
+        prompts: PromptTracker::default(),
         tools: HashMap::new(),
         compactions: HashMap::new(),
         dependencies: Vec::new(),
       })),
+      patches: Default::default(),
+      patch_bytes: 0,
       length: 0,
       events: 0,
       bytes: 0,
@@ -112,6 +121,9 @@ impl History {
       return Ok(false);
     }
     let fingerprint = Self::fingerprint(record)?;
+    if let Some(patch) = self.patches.get(&position) {
+      return Ok(patch.fingerprint == fingerprint);
+    }
     let stored = self.journal.lock().map_err(|e| e.to_string())?.index[position].fingerprint;
     let stored = if let Some(stored) = stored {
       stored
@@ -123,6 +135,74 @@ impl History {
       stored
     };
     Ok(stored == fingerprint)
+  }
+
+  /// Replacements preserve all compact journal indexes. Only edits that
+  /// keep record identity, layout and dependency edges qualify.
+  pub fn replace(&mut self, position: usize, record: &RelayRecord, revision: u64) -> Result<bool, String> {
+    let (previous, start) = self.read(position)?;
+    if !tokn_session_engine::can_replace_record(&previous.record, &record.record) {
+      return Ok(false);
+    }
+    // Closing the mutable assistant row retires outstanding questions. Only
+    // advance that state at the tail. A later question or turn would require
+    // replaying the intervening records in their original order.
+    let completed = previous
+      .record
+      .events
+      .iter()
+      .zip(&record.record.events)
+      .rposition(|(old, new)| !old.is_final_reply() && new.is_final_reply());
+    if let Some(i) = completed
+      && (position + 1 != self.length
+        || record.record.events[i + 1..].iter().any(|event| {
+          matches!(
+            event,
+            AgentEvent::Lifecycle(_) | AgentEvent::QuestionRequest(_) | AgentEvent::QuestionReply(_)
+          )
+        }))
+    {
+      return Ok(false);
+    }
+    let (bytes, fingerprint) = encode_record(record, budget::MAX_RECORD_BYTES)?;
+    let Some(fingerprint) = fingerprint else {
+      return Ok(false);
+    };
+    let old = self.patches.get(&position);
+    let size = self.patch_bytes - old.map_or(0, |p| p.bytes.capacity()) + bytes.capacity();
+    if size > MAX_PATCH_BYTES || (old.is_none() && self.patches.len() >= MAX_PATCH_RECORDS) {
+      return Ok(false);
+    }
+    let budget = self.journal.lock().map_err(|e| e.to_string())?.budget.clone();
+    let Ok(charge) = budget.reserve(Usage {
+      index_bytes: bytes.capacity() + 256,
+      ..Usage::default()
+    }) else {
+      return Ok(false);
+    };
+    self.patches.insert(
+      position,
+      Arc::new(Patch {
+        revision,
+        bytes,
+        fingerprint,
+        _charge: charge,
+      }),
+    );
+    self.patch_bytes = size;
+    if let Some(i) = completed {
+      Arc::make_mut(&mut self.questions).observe(&record.record.events[i], start + i);
+    }
+    Ok(true)
+  }
+
+  /// A watch receiver can skip any number of commits. The latest edit at
+  /// each position is sufficient to bring its retained image up to date.
+  pub fn replacements_after(&self, revision: u64) -> impl Iterator<Item = usize> + '_ {
+    self
+      .patches
+      .iter()
+      .filter_map(move |(&position, patch)| (patch.revision > revision).then_some(position))
   }
 
   #[cfg(test)]
@@ -204,28 +284,8 @@ impl History {
     for record in records {
       for event in &record.record.events {
         Arc::make_mut(&mut self.questions).observe(event, event_position);
-        match event {
-          AgentEvent::Lifecycle(event)
-            if matches!(event.scope, LifecycleScope::Turn) && event.phase == Phase::Started =>
-          {
-            journal.pending_turn = Some(event_position);
-          }
-          AgentEvent::Lifecycle(event)
-            if matches!(event.scope, LifecycleScope::Turn) && event.phase == Phase::Finished =>
-          {
-            journal.pending_turn = None;
-          }
-          AgentEvent::Message(message) if message.role == Role::User && !event.is_hidden() => {
-            if message.message_id.is_none() || journal.last_user_id != message.message_id {
-              let start = journal.pending_turn.take().unwrap_or(event_position);
-              journal.turns.push(TurnIndex {
-                start,
-                user_event: event_position,
-              });
-              journal.last_user_id.clone_from(&message.message_id);
-            }
-          }
-          _ => {}
+        if let Some(prompt) = journal.prompts.observe(event, event_position) {
+          journal.turns.push(prompt);
         }
         journal.observe_dependency(event, event_position);
         event_position += 1;
@@ -334,16 +394,33 @@ impl History {
   }
 
   pub fn read(&self, position: usize) -> Result<(RelayRecord, usize), String> {
+    self.read_sized(position).map(|(record, start, _)| (record, start))
+  }
+
+  pub fn read_sized(&self, position: usize) -> Result<(RelayRecord, usize, usize), String> {
     if position >= self.length {
       return Err("History record outside committed snapshot".into());
     }
     let mut journal = self.journal.lock().map_err(|e| e.to_string())?;
     let index = &journal.index[position];
     let (offset, length, event_start) = (index.offset, index.length, index.event_start);
+    if let Some(patch) = self.patches.get(&position) {
+      drop(journal);
+      return Ok((
+        serde_json::from_slice(&patch.bytes).map_err(|e| e.to_string())?,
+        event_start,
+        patch.bytes.len(),
+      ));
+    }
     let mut bytes = vec![0; length];
     journal.file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     journal.file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-    Ok((serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, event_start))
+    drop(journal);
+    Ok((
+      serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+      event_start,
+      length,
+    ))
   }
 
   #[cfg(test)]

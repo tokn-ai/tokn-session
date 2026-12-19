@@ -4,26 +4,15 @@ This file is the front door for AI agents working in this repo. Read it before e
 
 ## Goal
 
-`tokn-session` is a provider-agnostic session layer for agent tools.
+Tokn is a provider-agnostic session engine built around the Viewer. Users
+discover conversations, read and follow turns, expand work, and inspect the
+source observations behind each item. Creation, input and runtime control
+remain separate from reading history.
 
-It should let users:
-
-- list existing sessions across providers
-- show sessions as a normalized event stream
-- create new provider sessions through one CLI
-- attach to or resume existing sessions
-- preserve enough provider-native detail to keep displays useful and debugging possible
-
-The long-term command shape is:
-
-```sh
-tokn-session list --source codex
-tokn-session show --source opencode <session-id>
-tokn-session create --source opencode "create a todo app"
-tokn-session attach <session-id>
-```
-
-The core abstraction is `AgentEvent`: provider-native historical sessions and live streams should normalize into this IR for display/export.
+Normalize provider records to `AgentEvent` observations. The session engine
+commits them into immutable `SessionState` revisions. Viewer and CLI render
+logical items from this state. Keep raw observations available for inspection
+and export. See [session engine](crates/session-engine/README.md).
 
 ## Stable Shape
 
@@ -38,6 +27,7 @@ The core abstraction is `AgentEvent`: provider-native historical sessions and li
 ## Workspace
 
 - `crates/core`: shared historical/display IR types such as `AgentEvent`, `SessionRef`, and `LoadedSession`.
+- `crates/session-engine` owns record transactions, logical items, turn boundaries, activity, questions and revision invalidation.
 - `crates/interaction-core`: provider-independent live contracts, managed-session and durable multi-provider creation orchestration, runtime lifecycle/bind recovery, native ownership, pending interactions, and bounded admission receipts.
 - `crates/interaction-tests`: private real-agent RPC capture/replay harness and loopback scripted model server.
 - `crates/{codex,pi,opencode,zcode,dsh,qoder,grok,workbuddy}-protocol`: provider wire types. Each `rollout` module describes persisted records. `rpc` describes native live control, `acp` describes provider extensions, and OpenCode also has a `run` module for one-shot command output.

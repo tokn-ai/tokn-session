@@ -11,6 +11,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tokn_session_client::AgentClient;
 use tokn_session_core::Provider;
+use tokn_session_engine::RecordEdit;
 
 use crate::{
   RelayConfig,
@@ -434,6 +435,10 @@ impl Service {
     if request.version != PROTOCOL_VERSION {
       return Err("Unsupported Relay protocol version".into());
     }
+    self.respond(request.action, &mut Output::Socket(stream)).await
+  }
+
+  pub(crate) async fn respond(self: &Arc<Self>, action: Action, stream: &mut Output<'_>) -> Result<(), String> {
     let mut providers = Vec::new();
     for root in &self.config.roots {
       if !providers.contains(&root.provider) {
@@ -449,7 +454,7 @@ impl Service {
       },
     )
     .await?;
-    match request.action {
+    match action {
       Action::Catalog => {
         let (entries, warnings) = self.catalog().await?;
         for entry in entries.iter() {
@@ -486,6 +491,8 @@ impl Service {
         let mut changes = session.snapshots().subscribe();
         let mut previous_generation = String::new();
         let mut previous_length = 0;
+        let mut previous_revision = 0;
+        let mut first_record = 0;
         let mut event_offset: usize = 0;
         let mut base = 0;
         let mut retained_turns = 0;
@@ -542,48 +549,49 @@ impl Service {
             )
             .await?;
           }
-          let mut position = if reset {
-            if window.is_some() {
+          if reset {
+            first_record = if window.is_some() {
               snapshot.records.record_at_event(local_offset)
             } else {
               0
-            }
+            };
           } else {
-            previous_length
-          };
+            for index in snapshot.records.replacements_after(previous_revision) {
+              if index < first_record || index >= previous_length {
+                continue;
+              }
+              let history = snapshot.records.clone();
+              let row = tokio::task::spawn_blocking(move || history.read_sized(index))
+                .await
+                .map_err(|e| e.to_string())??;
+              send_record(
+                stream,
+                row,
+                local_offset,
+                RecordEdit::Replace {
+                  position: index - first_record,
+                },
+              )
+              .await?;
+            }
+          }
+          let mut position = if reset { first_record } else { previous_length };
           while position < snapshot.records.len() {
             let history = snapshot.records.clone();
             let end = (position + 32).min(history.len());
             let records = tokio::task::spawn_blocking(move || {
               (position..end)
-                .map(|index| history.read(index))
+                .map(|index| history.read_sized(index))
                 .collect::<Result<Vec<_>, String>>()
             })
             .await
             .map_err(|e| e.to_string())??;
-            for (mut record, start) in records {
-              if start < local_offset {
-                // A redacted sibling may be trimmed out of this window, but
-                // its shared native payload must remain withheld.
-                if record.record.events.iter().any(|event| {
-                  matches!(event,
-                  tokn_session_core::AgentEvent::Reasoning(reasoning) if reasoning.redacted == Some(true))
-                }) {
-                  record.record.native = None;
-                }
-                let skip = (local_offset - start).min(record.record.events.len());
-                record.record.events.drain(..skip);
-              }
-              send(
-                stream,
-                Frame::Record {
-                  record: Box::new(record),
-                },
-              )
-              .await?;
+            for row in records {
+              send_record(stream, row, local_offset, RecordEdit::Append).await?;
             }
             position = end;
           }
+          previous_revision = snapshot.revision;
           send(
             stream,
             Frame::Commit {
@@ -646,10 +654,51 @@ fn poll_reader(
   Ok(changed)
 }
 
-async fn send(stream: &mut (impl tokio::io::AsyncWrite + Unpin), frame: Frame) -> Result<(), String> {
-  tokio::time::timeout(Duration::from_secs(10), write_frame(stream, &frame))
-    .await
-    .map_err(|_| "Relay subscriber is too slow; reconnect for a fresh snapshot")?
+async fn send_record(
+  stream: &mut Output<'_>,
+  (mut record, start, bytes): (crate::RelayRecord, usize, usize),
+  offset: usize,
+  edit: RecordEdit,
+) -> Result<(), String> {
+  record.record.redact_native();
+  if start < offset {
+    let skip = (offset - start).min(record.record.events.len());
+    record.record.events.drain(..skip);
+  }
+  send_sized(
+    stream,
+    Frame::Record {
+      edit,
+      record: Box::new(record),
+    },
+    bytes,
+  )
+  .await
+}
+
+pub(crate) enum Output<'a> {
+  Socket(&'a mut (dyn tokio::io::AsyncWrite + Send + Unpin)),
+  Local(tokio::sync::mpsc::Sender<(Frame, usize)>),
+}
+
+async fn send(stream: &mut Output<'_>, frame: Frame) -> Result<(), String> {
+  send_sized(stream, frame, 0).await
+}
+
+async fn send_sized(stream: &mut Output<'_>, frame: Frame, bytes: usize) -> Result<(), String> {
+  // Embedded readers already validated and charged the journal encoding.
+  // Move the typed value through a bounded channel, without a JSON round trip.
+  tokio::time::timeout(Duration::from_secs(10), async {
+    match stream {
+      Output::Socket(writer) => write_frame(writer, &frame).await,
+      Output::Local(sender) => sender
+        .send((frame, bytes))
+        .await
+        .map_err(|_| "Session reader closed".to_owned()),
+    }
+  })
+  .await
+  .map_err(|_| "Relay subscriber is too slow; reconnect for a fresh snapshot")?
 }
 
 #[cfg(test)]

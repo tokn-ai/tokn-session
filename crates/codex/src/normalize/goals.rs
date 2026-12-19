@@ -233,6 +233,7 @@ fn user_goal(item: &MessageItem, session: &str, timestamp: Option<&str>) -> Opti
     return None;
   }
   Some(AgentEvent::Message(MessageEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     provider: Provider::Codex,
     session_id: Some(session.into()),
     message_id: item.id.clone(),

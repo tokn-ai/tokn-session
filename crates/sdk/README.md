@@ -47,6 +47,45 @@ order, then pass `older_cursor` for earlier pages. `session.history_event()`
 loads the normalized payload behind a row. `session.children()` lists indexed
 direct child sessions. History reads are available without starting an agent.
 
+## Follow a conversation
+
+A local session can subscribe before reading history. `follow` opens the
+latest three turns. Keep calling `next` to receive complete revisions and
+renew the lease. `load_earlier` extends the same interest.
+
+```rust,no_run
+use tokn_session_sdk::{Error, Session, viewer::UpdateLevel};
+
+async fn read(session: &Session) -> Result<(), Error> {
+  let mut feed = session.follow(UpdateLevel::Steps).await?;
+  let first = feed.view().clone();
+  for row in first.timeline() {
+    println!("{}", row.summary);
+  }
+  if first.state().previous_cursor.is_some() {
+    feed.load_earlier().await?;
+  }
+  if let Some(view) = feed.next().await? {
+    println!("Updated to revision {}", view.cursor().revision);
+  }
+  feed.close().await
+}
+```
+
+Cloned views retain their data. `timeline()` returns display rows and
+`semantic()` includes messages inside work. Use `UpdateLevel::All` for
+`observations()` and `detail(event_key)`. An invalid predecessor causes
+the feed to reopen. After transport EOF reconnect the client and follow again.
+Explicitly close finished subscriptions. Abandoned leases expire on the host.
+
+For a shared event loop use `Event::SessionUpdated`, `Event::HistoryReset`
+and `Event::LiveOutputChanged`. The baseline from
+`client.viewer().open_session(request)` and later timeline events both carry
+`SessionDelta`. Call `SessionView::project(None, baseline)` on open and
+`SessionView::project(Some(&current), update)` as changes arrive. Maintain one
+baseline per subscription. Remote clients can also use `client.viewer()` to
+renew or release a subscription.
+
 ## Create and reconnect
 
 ```rust,no_run

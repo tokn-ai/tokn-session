@@ -1,0 +1,16 @@
+[package]
+name = "tokn-session-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Incremental, immutable session snapshots and logical conversation items."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+sha2 = "0.10"
+imbl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokn-session-core.workspace = true

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionSummary } from "./types";
 import {
   findKnownSession,
+  isVisiblePrompt,
   formatRecordedDuration,
   groupSessions,
   knownSessionAncestors,
@@ -132,4 +133,11 @@ describe("session identity", () => {
     expect(preserveSessionSelection("codex:child")).toBe("codex:child");
     expect(preserveSessionSelection(null)).toBeNull();
   });
+});
+
+it("navigates to the first visible block of each user prompt", () => {
+  const block = { type: "message", role: "user", is_hidden: false } as const;
+  expect(isVisiblePrompt(block)).toBe(true);
+  expect(isVisiblePrompt({ ...block, prompt_continuation: true })).toBe(false);
+  expect(isVisiblePrompt({ ...block, is_hidden: true })).toBe(false);
 });

@@ -78,10 +78,7 @@ impl ViewerService {
     }
     let locator = decode_session_key(&request.session_key)?;
     let loaded = self.load_verified(&locator)?;
-    let mut questions = crate::questions::Questions::default();
-    for event in &loaded.events {
-      questions.observe(event, 0);
-    }
+    let questions = loaded.events.activity().questions();
     let requests: Vec<_> = loaded
       .events
       .iter()

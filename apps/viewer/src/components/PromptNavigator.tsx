@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { readingEventKey } from "../lib/readingPosition";
-import { formatTimestamp } from "../lib/state";
+import { formatTimestamp, isVisiblePrompt } from "../lib/state";
 import type { EventSummary } from "../lib/types";
 import { useFloatingPanel } from "../lib/useFloatingPanel";
 import { ChevronIcon, PromptListIcon, SearchIcon } from "./Icons";
@@ -13,10 +13,6 @@ interface PromptNavigatorProps {
   timeline_ref: RefObject<HTMLDivElement | null>;
   on_older: () => void;
   on_jump: (row: HTMLElement, remember_position: boolean) => void;
-}
-
-export function isVisiblePrompt(event: EventSummary) {
-  return event.type === "message" && event.role === "user" && !event.is_hidden;
 }
 
 function showRow(list: HTMLElement, row: HTMLElement) {

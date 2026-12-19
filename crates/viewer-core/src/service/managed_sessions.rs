@@ -457,10 +457,7 @@ impl ViewerService {
     if source_cursor(ViewerProvider::Pi, &locator.source_path)? != before {
       return Ok(None);
     }
-    let source_changed = previous
-      .as_ref()
-      .and_then(|state| indexed_source_raw_cursor(&state.cursor))
-      != Some(before.as_str());
+    let source_changed = previous.as_ref().map(|state| state.cursor.as_str()) != Some(before.as_str());
     if self
       .session_index
       .has_other_present_session_source(&session_key)
@@ -476,7 +473,7 @@ impl ViewerService {
         .is_some();
       let metadata = catalog_session_metadata(&source_key, header.clone(), existing.as_ref(), ready, true)?;
       let replacement = SourceReplacement::new(
-        SourceState::new(source_key, pending_body_cursor(&before), current_time_ms()),
+        SourceState::new(source_key, before.clone(), current_time_ms()),
         vec![metadata],
       )
       .with_source_cursor_precondition(source_cursor_precondition(previous.as_ref()));

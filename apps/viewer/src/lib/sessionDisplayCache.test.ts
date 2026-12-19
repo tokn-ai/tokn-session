@@ -64,12 +64,38 @@ describe("session display replicas", () => {
     { start: 0, delete_count: 2, insert: [] },
     { start: 0.5, delete_count: 0, insert: [] },
     { start: 1, delete_count: 0, insert: ["unknown"] },
+    { start: 1, delete_count: 0, insert: ["a"] },
   ])("recovers from invalid order edits without publishing a partial page", (edit) => {
     const cache = new SessionDisplayCache();
     const initial = snapshot(cache, "one");
     cache.apply(initial);
     expect(cache.apply({ ...initial, ...delta("1", "2"), items: [], order_edits: { semantic_order: edit } })).toBeNull();
     expect(cache.request("one").resume).toBeUndefined();
+  });
+
+  it.each(["0", "01", "+1", "18446744073709551616"])("rejects invalid snapshot revision %s", (revision) => {
+    const cache = new SessionDisplayCache();
+    const initial = snapshot(cache, "one");
+    expect(cache.apply({ ...initial, revision })).toBeNull();
+    expect(cache.request("one").resume).toBeUndefined();
+  });
+
+  it("rejects skipped revisions even if the base hash and revision match", () => {
+    const cache = new SessionDisplayCache();
+    const initial = snapshot(cache, "one");
+    const page = cache.apply(initial)!;
+    expect(cache.apply({ ...initial, ...delta("1", "3"), items: [] })).toBeNull();
+    expect(cache.request("one").resume).toBeUndefined();
+    expect(page.events[0].event_key).toBe("a");
+  });
+
+  it("rejects item and payload identity mismatches before publishing", () => {
+    const cache = new SessionDisplayCache();
+    const initial = snapshot(cache, "one");
+    const page = cache.apply(initial)!;
+    expect(cache.apply({ ...initial, ...delta("1", "2"),
+      items: [{ ...initial.items[0], summary: summary("other") }] })).toBeNull();
+    expect(page.events[0].event_key).toBe("a");
   });
 
   it("requires an unchanged acknowledgement to contain no edits", () => {
@@ -345,10 +371,10 @@ describe("session display replicas", () => {
     const detail = { event_key: "a", event: { output: "old" }, native: null, is_hidden: false, tool_output: null };
     const initial: SessionUpdate = { ...snapshot(cache, "one"), ...steps,
       items: [ { item_id: group.event_key, kind: "work_summary", level: "steps", summary: group },
-        { item_id: "a", kind: "tool_summary", level: "steps", summary: summary("a", "old row") },
-        { item_id: "detail:a", kind: "detail", level: "details", event_key: "a", detail } ],
+        { item_id: "a", kind: "tool_summary", level: "steps", summary: summary("a", "old row") } ],
       item_order: [group.event_key], state: { ...snapshot(cache, "one").state, is_running: true, source_revision: "source:1" } };
     cache.apply(initial);
+    cache.resources.set("one", "tool", "a", { status: "complete" }, detail);
     cache.release("one", "steps");
     const all = cache.request("one", "all");
     const fresh = { ...detail, event: { output: "new" } };
@@ -356,7 +382,7 @@ describe("session display replicas", () => {
       { item_id: group.event_key, kind: "work_summary", level: "steps", summary: { ...group, child_keys: ["a", "b"] } },
       { item_id: "a", kind: "tool_summary", level: "steps", summary: summary("a", "new row") },
       { item_id: "b", kind: "tool_summary", level: "steps", summary: summary("b") },
-      { item_id: "detail:a", kind: "detail", level: "details", event_key: "a", detail: fresh } ],
+      { item_id: "detail:a", kind: "detail", level: "all", event_key: "a", detail: fresh } ],
       state: { ...initial.state, source_revision: "source:2" } });
     expect(cache.trajectoryGroup("one", group.event_key)?.events.map((event) => event.summary)).toEqual(["new row", "b"]);
     expect(cache.activityGroupForEvent("one", "b")).toBe(group.event_key);
@@ -405,33 +431,22 @@ describe("session display replicas", () => {
     expect(cache.assistantPreview("one")).toBe("Newest commentary.");
   });
 
-  it.each(["codex", "dsh", "opencode", "zcode"] as const)("uses provider-aware delta preview authority for %s", (provider) => {
+  it.each(["codex", "dsh", "opencode", "zcode"] as const)("uses the engine’s streaming preview for %s", (provider) => {
     const cache = new SessionDisplayCache();
-    const initial = snapshot(cache, "one", ["event.v1.1", "event.v1.2", "event.v1.3"]);
-    const fragments = provider === "codex" || provider === "dsh";
+    const initial = snapshot(cache, "one", ["event.v1.1", "event.v1.2"]);
     initial.items[0].summary = { ...summary("event.v1.1", "Last full response."), provider };
-    initial.items[1].summary = { ...summary("event.v1.2", fragments ? " working" : "Still working"), provider, phase: "delta" };
-    initial.items[2].summary = { ...summary("event.v1.3", fragments ? "..." : "Still working..."), provider, phase: "delta" };
+    initial.items[1].summary = { ...summary("event.v1.2", "Still working"), provider, phase: "delta" };
     cache.apply(initial);
-    expect(cache.assistantPreview("one")).toBe(fragments ? "Last full response." : "Still working...");
-    expect(cache.liveAssistantPreview("one")).toBe(fragments ? undefined : "Still working...");
-    expect(cache.hasFragmentedAssistantPreview("one")).toBe(fragments);
+    expect(cache.assistantPreview("one")).toBe("Still working");
+    const update = { ...initial, ...delta("1","2"), items: [{ ...initial.items[1],
+      summary: { ...initial.items[1].summary, summary: "Still working..." } }] };
+    const next = cache.apply(update)!;
+    expect(next.events).toHaveLength(2);
+    expect(cache.liveAssistantPreview("one")).toBe("Still working...");
+    cache.rememberLoadedPage("loaded", next);
   });
 
-  it.each(["codex", "dsh"] as const)("never treats legacy %s fragments as complete preview lines", (provider) => {
-    const cache = new SessionDisplayCache();
-    const page = { events: [{ ...summary("event.v1.1", "Last full response."), provider },
-      { ...summary("event.v1.2", " working"), provider, phase: "delta" },
-      { ...summary("event.v1.3", "..."), provider, phase: "delta" }], total_events: 3,
-      next_cursor: null, previous_cursor: null, history_status: "complete" as const };
-    cache.rememberLoadedPage("one", page);
-    expect(cache.assistantPreview("one")).toBe("Last full response.");
-    expect(cache.hasFragmentedAssistantPreview("one")).toBe(true);
-    cache.rememberLoadedPage("fragment-only", { ...page, events: page.events.slice(1) });
-    expect(cache.assistantPreview("fragment-only")).toBeNull();
-  });
-
-  it("retains bounded previews from loaded legacy pages and invalidates them", () => {
+  it("retains bounded previews from loaded pages and invalidates them", () => {
     const cache = new SessionDisplayCache();
     const page = { events: [summary("event.v1.1", "\nLoaded reply.\nDetails")], total_events: 1,
       next_cursor: null, previous_cursor: null, history_status: "complete" as const };
@@ -550,7 +565,53 @@ describe("session display replicas", () => {
   it("preserves references when a catch-up snapshot contains identical messages", () => {
     const cache = new SessionDisplayCache(); const initial = snapshot(cache, "one"); const first = cache.apply(initial)!;
     const next = cache.apply({ ...initial, items: [{ ...initial.items[0], summary: { ...initial.items[0].summary! } }] })!;
-    expect(next.events[0]).toBe(first.events[0]);
+    expect(next.events).toBe(first.events);
+  });
+
+  it("replaces only changed rows on a fresh snapshot and retires omitted rows", () => {
+    const cache = new SessionDisplayCache();
+    const initial = snapshot(cache, "one", ["a", "b", "c"]);
+    const first = cache.apply(initial)!;
+    cache.commit("one", first);
+    const second = structuredClone(initial);
+    second.revision = "2";
+    second.state_hash = "2".padStart(64, "0");
+    second.items[1].summary = summary("b", "new b");
+    const updated = cache.apply(second)!;
+    expect([...cache.commit("one", updated)!]).toEqual(["b"]);
+    expect(updated.events[0]).toBe(first.events[0]);
+    expect(updated.events[1].summary).toBe("new b");
+    expect(first.events[1].summary).toBe("b");
+    const reduced = { ...snapshot(cache, "one", ["c", "a"]), generation: "next" };
+    const last = cache.apply(reduced, true)!;
+    expect([...cache.commit("one", last)!]).toEqual(["b"]);
+    expect(last.events.map((row) => row.event_key)).toEqual(["c", "a"]);
+    expect(last.events[0]).toBe(first.events[2]);
+    const edit = { start: 2, delete_count: 0, insert: ["b"] };
+    expect(cache.apply({ ...reduced, ...delta("1", "2"), items: [], order_edits: { item_order: edit } })).toBeNull();
+  });
+
+  it("rejects a snapshot with an unchanged order that references an omitted row", () => {
+    const cache = new SessionDisplayCache();
+    const initial = snapshot(cache, "one", ["a", "b"]);
+    const first = cache.apply(initial)!;
+    expect(cache.apply({ ...initial, revision: "2", items: [initial.items[0]] })).toBeNull();
+    expect(first.events.map((row) => row.event_key)).toEqual(["a", "b"]);
+    expect(cache.request("one").resume).toBeUndefined();
+  });
+
+  it("counts a reply once when it first reaches the final view", () => {
+    const cache = new SessionDisplayCache();
+    const initial = { ...snapshot(cache, "one"), ...cache.request("one", "final") };
+    expect(cache.newFinalCount(initial)).toBe(0);
+    cache.apply(initial);
+    const edit = { start: 1, delete_count: 0, insert: ["b"] };
+    const updated = { ...initial, ...delta("1", "2"), order_edits: { item_order: edit, semantic_order: edit },
+      items: [{ ...initial.items[0], summary: summary("a", "edited") },
+        { ...initial.items[0], item_id: "b", summary: summary("b") }] };
+    expect(cache.newFinalCount(updated)).toBe(1);
+    cache.apply(updated);
+    expect(cache.newFinalCount(updated)).toBe(0);
   });
 
   it("evicts recent sessions by user access rather than background activity", () => {
@@ -603,18 +664,27 @@ describe("session display replicas", () => {
     expect([...cache.commit("one", third)!]).toEqual(["b"]);
   });
 
+  it("rejects a full detail item in a Steps update", () => {
+    const cache = new SessionDisplayCache();
+    const initial = { ...snapshot(cache, "one"), ...cache.request("one", "steps") };
+    const detail = { event_key: "a", event: {}, native: null, is_hidden: false, tool_output: null };
+    initial.items.push({ item_id: "detail:a", kind: "detail", level: "all", event_key: "a", detail });
+    expect(cache.apply(initial)).toBeNull();
+    expect(cache.request("one", "steps").resume).toBeUndefined();
+  });
+
   it("retains full source records separately from display groups and invalidates detail-only changes", () => {
     const cache = new SessionDisplayCache();
     const initial = snapshot(cache, "one");
     const detail = { event_key: "a", event: { output: "first" }, native: null, is_hidden: false, tool_output: null };
-    initial.items.push({ item_id: "detail:a", kind: "detail", level: "details", event_key: "a", detail },
+    initial.items.push({ item_id: "detail:a", kind: "detail", level: "all", event_key: "a", detail },
       { item_id: "event:result", kind: "event", level: "all", event_key: "result", event: { ...detail, event_key: "result", event: { type: "tool_result", text: "full output" } } });
     initial.event_order = ["event:result"];
     const first = cache.apply(initial)!; cache.commit("one", first);
     expect(first.events).toHaveLength(1);
     expect(cache.sourceEvents("one")[0].event).toEqual({ type: "tool_result", text: "full output" });
     const next = cache.apply({ ...initial, ...delta("1", "2"),
-      items: [{ item_id: "detail:a", kind: "detail", level: "details", event_key: "a", detail: { ...detail, event: { output: "updated" } } }] })!;
+      items: [{ item_id: "detail:a", kind: "detail", level: "all", event_key: "a", detail: { ...detail, event: { output: "updated" } } }] })!;
     expect(next.events[0]).toBe(first.events[0]);
     expect(cache.detail("one", "a")?.event).toEqual({ output: "updated" });
     expect([...cache.commit("one", next)!]).toEqual(["a"]);
@@ -709,4 +779,39 @@ describe("session display replicas", () => {
     expect(cache.resources.coverage("one", "inspect", "a").status).toBe("stale");
   });
 
+});
+
+it("retains unrelated inspector results across a verified append and invalidates edited native payloads", () => {
+  const cache = new SessionDisplayCache();
+  const initial = snapshot(cache, "one", ["a", "b"]);
+  initial.state.source_revision = "source:1";
+  const page = cache.apply(initial)!;
+  cache.commit("one", page);
+  for (const key of ["a","b"]) {
+    cache.resources.set("one", "inspect", key, {status:"complete"},
+      { event_key: key, event: { output:key }, native:null, is_hidden:false, tool_output:null });
+  }
+  const second = cache.apply({ ...initial, ...delta("1","2"), items:[],
+    state:{...initial.state, source_revision:"source:2"},
+    resource_delta:{base_source_revision:"source:1", invalidated_keys:["b"]} })!;
+  expect(second.events).toBe(page.events);
+  expect([...cache.commit("one",second)!]).toEqual(["b"]);
+  expect(cache.resources.detail("one","inspect","a")?.event).toEqual({output:"a"});
+  expect(cache.resources.detail("one","inspect","b")).toBeNull();
+  const third = cache.apply({...initial, ...delta("2","3"),items:[],
+    state:{...initial.state,source_revision:"source:3"},
+    resource_delta:{base_source_revision:"source:1",invalidated_keys:[]} })!;
+  cache.commit("one", third);
+  expect(cache.resources.detail("one","inspect","a")).toBeNull();
+});
+
+it("rejects broken child references without mutating the visible page", () => {
+  const cache = new SessionDisplayCache();
+  const initial = snapshot(cache,"one",["a","b"]);
+  initial.items[0].summary!.child_keys = ["b"];
+  const page = cache.apply(initial)!;
+  const edit = { start:1, delete_count:1, insert:[] };
+  expect(cache.apply({ ...initial, ...delta("1","2"),items:[],removed_items:["b"],
+    order_edits:{item_order:edit,semantic_order:edit} })).toBeNull();
+  expect(page.events.map((event) => event.event_key)).toEqual(["a","b"]);
 });

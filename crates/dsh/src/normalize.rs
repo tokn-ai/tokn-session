@@ -498,6 +498,11 @@ impl Normalizer {
     time: Option<String>,
   ) -> AgentEvent {
     AgentEvent::Message(MessageEvent {
+      text_update: if phase == Phase::Delta {
+        tokn_session_core::TextUpdate::Append
+      } else {
+        tokn_session_core::TextUpdate::Snapshot
+      },
       response_metadata: None,
       images: Vec::new(),
       provenance: None,
@@ -515,6 +520,11 @@ impl Normalizer {
 
   fn reasoning(&self, id: Option<String>, phase: Phase, text: String, time: Option<String>) -> AgentEvent {
     AgentEvent::Reasoning(ReasoningEvent {
+      text_update: if phase == Phase::Delta {
+        tokn_session_core::TextUpdate::Append
+      } else {
+        tokn_session_core::TextUpdate::Snapshot
+      },
       provenance: None,
       provider: Provider::Dsh,
       session_id: Some(self.session_id.clone()),

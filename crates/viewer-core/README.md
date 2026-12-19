@@ -7,6 +7,7 @@ Shared Rust domain for the desktop and browser session viewer.
 tokn-viewer-core = "0.1.1"
 ```
 
+The session engine owns immutable observations, turns, logical items and activity.
 `ViewerService` supplies discovery, session windows, event details, source
 inspection, and live update state. Runtime modules manage the metadata index,
 provider scheduling, snapshot/follow readers, and supervised Relay processes.

@@ -85,16 +85,29 @@ async fn compaction_appends_and_correlates_with_and_without_native_without_repla
     .unwrap();
     assert_eq!(updated.generation, initial.generation);
     assert_eq!(messages(&updated), ["hello"]);
-    let operations = tokn_session_core::compaction_operations(&updated.loaded.events);
+    let operations: Vec<_> = updated
+      .loaded
+      .events
+      .items()
+      .filter_map(|item| updated.loaded.events.compaction(item.anchor))
+      .collect();
     assert_eq!(operations.len(), 1);
     assert_eq!(operations[0].event.summary.as_deref(), Some("kept decisions"));
     for index in &operations[0].source_event_indices {
-      assert_eq!(updated.native[*index].is_some(), native);
+      assert_eq!(updated.loaded.events.native(*index).is_some(), native);
     }
     let mut reconnect = RelaySubscription::connect(&server.endpoint, &key).await.unwrap();
     let replay = snapshot(&mut reconnect).await;
     assert_eq!(replay.loaded.events.len(), updated.loaded.events.len());
-    assert_eq!(tokn_session_core::compaction_operations(&replay.loaded.events).len(), 1);
+    assert_eq!(
+      replay
+        .loaded
+        .events
+        .items()
+        .filter_map(|item| replay.loaded.events.compaction(item.anchor))
+        .count(),
+      1
+    );
   }
 }
 
@@ -229,7 +242,7 @@ async fn subscribers_share_snapshot_generation_and_follow_without_duplicate_hist
   let mut first = RelaySubscription::connect(&server.endpoint, key).await.unwrap();
   let initial = snapshot(&mut first).await;
   assert_eq!(messages(&initial), ["hello"]);
-  assert!(initial.native.iter().any(Option::is_some));
+  assert!(initial.loaded.events.records().any(|r| r.native.is_some()));
   let mut second = RelaySubscription::connect(&server.endpoint, key).await.unwrap();
   let other = snapshot(&mut second).await;
   assert_eq!(
@@ -269,7 +282,7 @@ async fn partial_records_wait_for_newline_and_replacement_starts_a_generation() 
   let next = snapshot(&mut subscription).await;
   assert_eq!(messages(&next), ["hello"]);
   assert_eq!(next.generation, initial.generation);
-  assert!(next.native.iter().all(Option::is_none));
+  assert!(next.loaded.events.records().all(|r| r.native.is_none()));
   let replacement = root.path().join("replacement");
   std::fs::write(&replacement, format!("{HEADER}{}", MESSAGE.replace("hello", "reset"))).unwrap();
   std::fs::rename(replacement, &path).unwrap();
@@ -544,7 +557,7 @@ async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
       let entry = catalog.entries.iter().find(|e| e.header.id == id).unwrap();
       let mut client = RelaySubscription::connect(&service.endpoint, &entry.key).await.unwrap();
       let initial = snapshot(&mut client).await;
-      let history = AgentClient::load_session(source, Some(root.path().into()), path.to_str().unwrap()).unwrap();
+      let history = AgentClient::read_history(source, Some(root.path().into()), path.to_str().unwrap()).unwrap();
       assert_eq!(
         serde_json::to_value(&initial.loaded.events).unwrap(),
         serde_json::to_value(&history.events).unwrap()
@@ -553,7 +566,7 @@ async fn workbuddy_and_dsh_catalog_follow_and_live_feed_preserve_history() {
       let changed = snapshot(&mut client).await;
       assert_eq!(initial.generation, changed.generation);
       assert_eq!(initial.loaded.events.len() + 1, changed.loaded.events.len());
-      assert_eq!(changed.native.last().unwrap().is_some(), native);
+      assert_eq!(changed.loaded.events.records().last().unwrap().native.is_some(), native);
       let update = tailer.scan_paths([path.clone()].into()).unwrap();
       assert!(update.warnings.is_empty());
       assert_eq!(update.records.len(), 1);
@@ -586,7 +599,7 @@ async fn embedded_snapshots_recover_history_and_wake_on_live_feed_hints() {
   let mut client = RelaySubscription::connect_from(&connection, key).await.unwrap();
   let initial = snapshot(&mut client).await;
   assert_eq!(messages(&initial), ["hello"]);
-  assert!(initial.native.iter().any(Option::is_some));
+  assert!(initial.loaded.events.records().any(|r| r.native.is_some()));
   append(
     &path,
     "{\"type\":\"message\",\"id\":\"two\",\"message\":{\"role\":\"user\",\"content\":\"again\"}}\n",
@@ -622,4 +635,88 @@ async fn embedded_catalog_discovers_codex_active_and_archive_roots_without_body_
   assert_eq!(catalog.entries.len(), 2);
   assert!(catalog.entries.iter().any(|entry| entry.header.id == "active-title"));
   assert!(catalog.entries.iter().any(|entry| entry.header.id == "archived-title"));
+}
+
+#[tokio::test]
+async fn sqlite_assistant_edits_keep_identity_for_local_and_socket_readers() {
+  use tokn_viewer_core::{
+    service_client::{Connection, load_catalog_from},
+    service_server::Service,
+  };
+  for provider in [Provider::OpenCode, Provider::ZCode] {
+    for native in [false, true] {
+      let root = TempDir::new().unwrap();
+      let path = root.path().join("mutable.db");
+      let db = rusqlite::Connection::open(&path).unwrap();
+      db.execute_batch(r#"
+        pragma journal_mode = wal;
+        create table session (id text primary key, parent_id text, directory text, title text, time_created integer, time_updated integer);
+        create table message (id text primary key, session_id text, time_created integer, data text);
+        create table part (id text primary key, message_id text, session_id text, time_created integer, data text);
+        insert into session values ('ses_1',null,'.',null,1,1);
+        insert into message values ('msg_1','ses_1',1,'{"role":"user"}');
+        insert into part values ('part_1','msg_1','ses_1',1,'{"type":"text","text":"hello"}');
+        insert into message values ('msg_2','ses_1',2,'{"role":"assistant","parentID":"msg_1","time":{"created":2}}');
+        insert into part values ('part_2','msg_2','ses_1',2,'{"type":"text","text":"first"}');
+      "#).unwrap();
+      let network = server(&path, provider, native).await;
+      let mut config = RelayConfig::new(vec![ProviderRoot::new(provider, path)]);
+      config.include_native = native;
+      config.poll_interval = Duration::from_millis(20);
+      let local = Service::new(config).unwrap();
+      let mut readers = Vec::new();
+      for connection in [
+        Connection::Tcp(network.endpoint.clone()),
+        Connection::Embedded(local.clone()),
+      ] {
+        let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
+        let mut reader = RelaySubscription::connect_window_from(&connection, &key, None, None)
+          .await
+          .unwrap();
+        let before = snapshot(&mut reader).await;
+        assert_eq!(messages(&before), ["hello", "first"]);
+        assert!(before.loaded.events.activity().running);
+        assert_eq!(before.loaded.events.activity().final_count, 0);
+        readers.push((reader, before, connection, key));
+      }
+      db.execute_batch(
+        r#"
+        begin;
+        update message set data='{"role":"assistant","parentID":"msg_1","time":{"created":2,"completed":3}}' where id='msg_2';
+        update part set data='{"type":"text","text":"updated"}' where id='part_2';
+        insert into message values ('msg_3','ses_1',3,'{"role":"user"}');
+        insert into part values ('part_3','msg_3','ses_1',3,'{"type":"text","text":"follow up"}');
+        commit;
+      "#,
+      )
+      .unwrap();
+      local.invalidate().await;
+      for (mut reader, before, connection, key) in readers {
+        let after = snapshot(&mut reader).await;
+        assert_eq!(before.generation, after.generation);
+        assert_eq!(after.loaded.events.activity().final_count, 1);
+        assert!(!after.loaded.events.activity().running);
+        assert_eq!(messages(&before), ["hello", "first"]);
+        assert_eq!(messages(&after), ["hello", "updated", "follow up"]);
+        assert!(
+          !after
+            .loaded
+            .events
+            .changes_since(&before.loaded.events)
+            .unwrap()
+            .replaced
+            .is_empty()
+        );
+        assert!(std::ptr::eq(&before.loaded.events[0], &after.loaded.events[0]));
+        let mut fresh = RelaySubscription::connect_window_from(&connection, &key, None, None)
+          .await
+          .unwrap();
+        let fresh = snapshot(&mut fresh).await;
+        assert!(fresh.loaded.events.iter().eq(after.loaded.events.iter()));
+        for i in 0..after.loaded.events.len() {
+          assert_eq!(fresh.loaded.events.native(i), after.loaded.events.native(i));
+        }
+      }
+    }
+  }
 }

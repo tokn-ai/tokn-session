@@ -16,6 +16,7 @@ pub mod model;
 pub mod models;
 pub mod opencode_extensions;
 pub mod projects;
+#[cfg(test)]
 mod questions;
 pub mod relay;
 pub mod relay_settings;

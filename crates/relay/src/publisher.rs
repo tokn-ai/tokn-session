@@ -51,6 +51,7 @@ mod tests {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let event = AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: Vec::new(),
       provenance: None,

@@ -322,7 +322,7 @@ async fn runtime_preview(
       let event = events.recv().await.unwrap();
       observed.push(json!({"event":event.event,"preview":event.payload["latest_assistant_message"]["preview"],"error":event.payload["worker_error"]}));
       if event.event == "background-session-updated" && event.payload["latest_assistant_message"]["preview"] == preview {
-        break event.payload;
+        break std::sync::Arc::unwrap_or_clone(event.payload);
       }
     }
   }).await.unwrap_or_else(|_| panic!("missing compact runtime preview {preview:?}; observed {observed:?}"))

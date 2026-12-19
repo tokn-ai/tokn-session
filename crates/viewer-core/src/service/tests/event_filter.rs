@@ -293,7 +293,7 @@ fn load_codex(records: &[Value]) -> LoadedSession {
   lines.extend_from_slice(records);
   let text = lines.iter().map(|line| format!("{line}\n")).collect::<String>();
   std::fs::write(&path, text).unwrap();
-  AgentClient::load_session(Source::Codex, Some(directory.path().into()), path.to_str().unwrap()).unwrap()
+  AgentClient::read_history(Source::Codex, Some(directory.path().into()), path.to_str().unwrap()).unwrap()
 }
 
 #[test]
@@ -372,13 +372,13 @@ fn synthetic_rows_stay_visible_and_projection_keeps_raw_page_boundaries() {
   let TimelineEntry::Trajectory { trajectory } = &timeline[0] else {
     panic!("expected trajectory")
   };
-  assert!(!trajectory_event_summary(trajectory, &events).is_bookkeeping);
+  assert!(!trajectory_event_summary(trajectory, &project(&events)).is_bookkeeping);
   let tool = trajectory
     .entries
     .iter()
     .find(|entry| matches!(entry, TimelineEntry::ToolOperation { .. }))
     .unwrap();
-  assert!(!timeline_entry_event_summary(tool, &events, &ActivityTargets::default()).is_bookkeeping);
+  assert!(!timeline_entry_event_summary(tool, &project(&events), &ActivityTargets::default()).is_bookkeeping);
 
   let service = service_with_session(loaded_session(vec![
     settings_event(),

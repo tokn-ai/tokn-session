@@ -229,7 +229,7 @@ impl ViewerRepository for NativeRepository {
         }
         Ok(loaded)
       }
-      ViewerProvider::OpenCode | ViewerProvider::ZCode => AgentClient::load_session(
+      ViewerProvider::OpenCode | ViewerProvider::ZCode => AgentClient::read_history(
         locator.provider.source(),
         Some(locator.source_path.clone()),
         &locator.session_id,
@@ -239,7 +239,7 @@ impl ViewerRepository for NativeRepository {
           .source_path
           .to_str()
           .ok_or_else(|| "session path is not valid UTF-8".to_string())?;
-        AgentClient::load_session(locator.provider.source(), None, path)
+        AgentClient::read_history(locator.provider.source(), None, path)
       }
     }
   }

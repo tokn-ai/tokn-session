@@ -3148,13 +3148,13 @@ describe("semantic session delivery", () => {
     expect(result.current.sessions[0].latest_assistant_preview).toBeNull();
   });
 
-  it.each([false, true])("uses the compact accumulated prefix when an accepted page ends with Codex fragments (semantic=%s)", async (semantic) => {
+  it.each([false, true])("keeps the same engine-composed preview on opening a streaming conversation (semantic=%s)", async (semantic) => {
     let emit!: (update: import("./types").BackgroundSessionUpdate) => void;
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("streaming")], next_cursor: null, source_errors: [], pending_providers: [] });
     const base = toolEventPage();
     const full = { ...base.events[0], event_key: "event.v1.1", type: "message", role: "assistant", provider: "codex" as const, phase: "finished", tool: null, summary: "Last full response." };
-    const page = { ...base, events: [full, { ...full, event_key: "event.v1.2", phase: "delta", summary: " working" }, { ...full, event_key: "event.v1.3", phase: "delta", summary: "..." }] };
+    const page = { ...base, events: [full, { ...full, event_key: "event.v1.2", phase: "delta", summary: "Still working..." }] };
     if (semantic) vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
     else vi.mocked(loadEventPage).mockResolvedValue(page);
     const { result } = renderHook(() => useViewerState());
@@ -3166,7 +3166,8 @@ describe("semantic session delivery", () => {
       has_unread: false, unread_final_count: 0, is_running: true, question_attention: { required_count: 0, available_count: 0 } }));
     act(() => result.current.selectSession("streaming"));
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
-    expect(result.current.events[2].summary).toBe("...");
+    expect(result.current.events).toHaveLength(2);
+    expect(result.current.events[1].summary).toBe("Still working...");
     expect(result.current.sessions[0].latest_assistant_preview).toBe("Still working...");
   });
 
@@ -3477,6 +3478,32 @@ describe("semantic session delivery", () => {
       items: [{ ...initial.items[0], summary: { ...page.events[0], summary: "changed" } }] }));
     await waitFor(() => expect(result.current.detail?.tool_output?.sections[0].text).toBe("updated inspection"));
     expect(loadToolDetails).not.toHaveBeenCalled();
+  });
+
+  it("keeps a pending work group read while a different row updates", async () => {
+    let emit!: (update: import("./types").SessionUpdate) => void;
+    vi.mocked(listenForSessionUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
+    const work = workingTrajectoryPage().events[0];
+    const tool = toolEventPage().events[0];
+    const page = { ...toolEventPage(), events: [tool, work], total_events: 2 };
+    const children = deferred<TrajectoryEventPageResponse>();
+    vi.mocked(loadTrajectoryEventPage).mockReturnValue(children.promise);
+    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, "live");
+    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledOnce());
+    const request = vi.mocked(openSession).mock.calls.find(([request]) => request.level === "steps")![0];
+    const initial = semanticSnapshot(request, page);
+    act(() => emit({ ...initial, snapshot: false, revision: "2", state_hash: "2".repeat(64),
+      base_revision: initial.revision, base_state_hash: initial.state_hash, item_order: null, semantic_order: null, event_order: null,
+      items: [{ ...initial.items[0], summary: { ...tool, summary: "updated" } }] }));
+    await waitFor(() => expect(result.current.events[0]?.summary).toBe("updated"));
+    const current = () => result.current.trajectoryPages.get("live")?.get(work.event_key);
+    expect(current()?.is_loading).toBe(true);
+    await act(async () => children.resolve(trajectoryChildPage()));
+    await waitFor(() => expect(current()?.events).toEqual(trajectoryChildPage().events));
+    expect(loadTrajectoryEventPage).toHaveBeenCalledOnce();
   });
 
   it("loads one complete inner group on demand without fetching its details", async () => {

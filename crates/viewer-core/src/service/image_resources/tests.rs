@@ -6,7 +6,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokn_session_core::{MessageImage, MessageImageSource, MessageProvenance, ToolRecordKind};
+use tokn_session_core::{MessageProvenance, RecordedImage, RecordedImageSource, ToolRecordKind};
 
 struct ImageRepository {
   sessions: HashMap<String, LoadedSession>,
@@ -36,10 +36,10 @@ fn png() -> Vec<u8> {
   bytes.into_inner()
 }
 
-fn image_message(source: MessageImageSource) -> AgentEvent {
+fn image_message(source: RecordedImageSource) -> AgentEvent {
   let mut event = message_event_with_role("", Role::User, MessageDelivery::Unspecified);
   if let AgentEvent::Message(message) = &mut event {
-    message.images.push(MessageImage {
+    message.images.push(RecordedImage {
       image_id: "image.v1.0".into(),
       mime_type: Some("image/png".into()),
       name: Some("picture.png".into()),
@@ -125,7 +125,7 @@ fn read_request(key: &str) -> LoadSessionImageRequest {
 fn recorded_image_reads_are_bound_to_catalog_event_and_attachment_identity() {
   let bytes = png();
   let (service, key, _, loads) = fixture(vec![
-    image_message(MessageImageSource::Base64 {
+    image_message(RecordedImageSource::Base64 {
       data: STANDARD.encode(&bytes),
     }),
     message_event_with_role("plain text", Role::Assistant, MessageDelivery::Final),
@@ -194,7 +194,7 @@ fn opencode_blob_images_require_the_exact_message_owner_and_verified_bytes() {
       )
       .unwrap();
   }
-  let mut message = image_message(MessageImageSource::Unavailable {
+  let mut message = image_message(RecordedImageSource::Unavailable {
     reference: Some(format!("media:{hash}")),
   });
   if let AgentEvent::Message(message) = &mut message {
@@ -244,7 +244,7 @@ fn zcode_artifact_images_are_lazy_owner_scoped_resources_in_messages_and_tools()
   std::fs::create_dir_all(cli.join("db")).unwrap();
   let database = cli.join("db/db.sqlite");
   std::fs::write(&database, []).unwrap();
-  let source = MessageImageSource::Unavailable {
+  let source = RecordedImageSource::Unavailable {
     reference: Some("zcode-artifact://sess_fixture/tool-result-image".into()),
   };
   let mut message = image_message(source.clone());
@@ -331,7 +331,7 @@ fn zcode_lazy_availability_requires_exact_provider_and_source_event_owner() {
       "zcode-artifact://fixture/../tool-result-image",
     ),
   ] {
-    let mut event = image_message(MessageImageSource::Unavailable {
+    let mut event = image_message(RecordedImageSource::Unavailable {
       reference: Some(reference.into()),
     });
     if let AgentEvent::Message(message) = &mut event {
@@ -359,7 +359,7 @@ fn zcode_lazy_availability_requires_exact_provider_and_source_event_owner() {
 
 #[tokio::test]
 async fn session_shares_can_read_only_their_exact_images_and_cannot_mutate_uploads() {
-  let (service, key, other, loads) = fixture(vec![image_message(MessageImageSource::Base64 {
+  let (service, key, other, loads) = fixture(vec![image_message(RecordedImageSource::Base64 {
     data: STANDARD.encode(png()),
   })]);
   let shared = service.scoped_to_sessions(std::slice::from_ref(&key)).unwrap();
@@ -399,7 +399,7 @@ async fn session_shares_can_read_only_their_exact_images_and_cannot_mutate_uploa
 
 #[test]
 fn hidden_unavailable_and_ambiguous_recorded_images_never_return_bytes() {
-  let mut hidden = image_message(MessageImageSource::Base64 {
+  let mut hidden = image_message(RecordedImageSource::Base64 {
     data: STANDARD.encode(png()),
   });
   if let AgentEvent::Message(message) = &mut hidden {
@@ -419,7 +419,7 @@ fn hidden_unavailable_and_ambiguous_recorded_images_never_return_bytes() {
       .unwrap_err()
       .contains("unavailable")
   );
-  let unavailable = image_message(MessageImageSource::Unavailable {
+  let unavailable = image_message(RecordedImageSource::Unavailable {
     reference: Some("https://example.com/image.png".into()),
   });
   assert!(matches!(
@@ -428,7 +428,7 @@ fn hidden_unavailable_and_ambiguous_recorded_images_never_return_bytes() {
   ));
   let (service, key, _, _) = fixture(vec![unavailable]);
   assert!(service.load_session_image(read_request(&key)).is_err());
-  let mut duplicate = image_message(MessageImageSource::Base64 {
+  let mut duplicate = image_message(RecordedImageSource::Base64 {
     data: STANDARD.encode(png()),
   });
   if let AgentEvent::Message(message) = &mut duplicate {
@@ -446,7 +446,7 @@ fn hidden_unavailable_and_ambiguous_recorded_images_never_return_bytes() {
 #[test]
 fn details_and_all_delivery_contain_image_metadata_without_image_bytes() {
   let encoded = STANDARD.encode(png());
-  let mut event = image_message(MessageImageSource::DataUrl {
+  let mut event = image_message(RecordedImageSource::DataUrl {
     url: format!("data:image/png;base64,{encoded}"),
   });
   if let AgentEvent::Message(message) = &mut event {
@@ -489,7 +489,7 @@ fn details_and_all_delivery_contain_image_metadata_without_image_bytes() {
 
 #[test]
 fn display_image_metadata_is_bounded_independently_of_native_names() {
-  let mut event = image_message(MessageImageSource::Unavailable { reference: None });
+  let mut event = image_message(RecordedImageSource::Unavailable { reference: None });
   if let AgentEvent::Message(message) = &mut event {
     message.images[0].name = Some(format!("bad\n{}", "x".repeat(1000)));
     message.images[0].mime_type = Some("image/not-real".into());
@@ -558,7 +558,7 @@ fn assembled_tool_images_read_their_exact_source_and_keep_binary_out_of_projecti
   let image = &summary.images.as_ref().unwrap()[0];
   assert_eq!(image.source_event_key.as_deref(), Some(encode_event_key(1).as_str()));
   let revision = summary.content_revision.clone().unwrap();
-  let detail = tool_operation_detail(encode_event_key(0), operation, &events).unwrap();
+  let detail = tool_operation_detail(encode_event_key(0), operation, &project(&events)).unwrap();
   assert_eq!(detail.content_revision.as_deref(), Some(revision.as_str()));
   let serialized = serde_json::to_string(&detail).unwrap();
   assert!(!serialized.contains(&encoded));
@@ -823,7 +823,7 @@ fn derived_markdown_resources_ignore_hidden_and_technical_messages() {
   }
   assert!(summary_images(&hidden).is_none());
   assert!(event_images(&hidden).is_empty());
-  let technical_image = image_message(MessageImageSource::Base64 {
+  let technical_image = image_message(RecordedImageSource::Base64 {
     data: STANDARD.encode(png()),
   });
   let mut technical_image = technical_image;

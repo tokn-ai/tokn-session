@@ -18,8 +18,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use tokn_session_client::{AgentClient, Source};
-use tokn_session_core::{AgentEvent, LoadedSession, SessionHistoryStatus, SessionRef};
-use tokn_session_render::{EventDisplay, display_event};
+use tokn_session_core::{SessionHistoryStatus, SessionRef};
+use tokn_session_engine::SessionState;
+use tokn_session_render::{EventDisplay, display_rows};
 
 use crate::session_control::{self, ControlKind, ControlOptions};
 use composer::{Composer, ComposerAction};
@@ -41,7 +42,7 @@ pub fn resume(
 fn resume_session(
   source: Source,
   control: &ControlOptions,
-  mut load_session: impl FnMut() -> Result<LoadedSession, String>,
+  mut load_session: impl FnMut() -> Result<SessionState, String>,
 ) -> Result<(), String> {
   let mut session = load_session()?;
   ensure_browsable_history(&session)?;
@@ -58,7 +59,7 @@ fn resume_sessions<F>(
   mut load_session: F,
 ) -> Result<(), String>
 where
-  F: FnMut(&str) -> Result<LoadedSession, String>,
+  F: FnMut(&str) -> Result<SessionState, String>,
 {
   let mut terminal = BrowserTerminal::enter()?;
   let result = SessionBrowser::new(sessions).run(&mut terminal.terminal, source, control, &mut load_session);
@@ -160,7 +161,7 @@ impl SessionBrowser {
     load_session: &mut F,
   ) -> Result<(), String>
   where
-    F: FnMut(&str) -> Result<LoadedSession, String>,
+    F: FnMut(&str) -> Result<SessionState, String>,
   {
     loop {
       terminal
@@ -310,10 +311,10 @@ impl SessionBrowser {
 }
 
 impl EventBrowser {
-  fn new(session: &LoadedSession) -> Self {
+  fn new(session: &SessionState) -> Self {
     Self {
       session_id: session.reference.id.clone(),
-      rows: session.events.iter().enumerate().map(EventRow::new).collect(),
+      rows: display_rows(session).map(EventRow::from).collect(),
       selected: 0,
       scroll: 0,
       expanded: BTreeSet::new(),
@@ -325,8 +326,8 @@ impl EventBrowser {
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     source: Source,
     control: &ControlOptions,
-    session: &mut LoadedSession,
-    mut load_session: impl FnMut() -> Result<LoadedSession, String>,
+    session: &mut SessionState,
+    mut load_session: impl FnMut() -> Result<SessionState, String>,
   ) -> Result<(), String> {
     let mut composer: Option<Composer> = None;
     let mut pending: Option<(Receiver<Result<String, String>>, Composer)> = None;
@@ -437,8 +438,8 @@ impl EventBrowser {
 
   fn refresh(
     &mut self,
-    session: &mut LoadedSession,
-    load_session: &mut impl FnMut() -> Result<LoadedSession, String>,
+    session: &mut SessionState,
+    load_session: &mut impl FnMut() -> Result<SessionState, String>,
   ) -> Result<(), String> {
     let updated = load_session()?;
     ensure_browsable_history(&updated)?;
@@ -448,7 +449,7 @@ impl EventBrowser {
     *session = updated;
     // Row indices can change after a native edit. Refresh the view when the
     // durable transcript differs and keep the selected index in range.
-    let rows: Vec<_> = session.events.iter().enumerate().map(EventRow::new).collect();
+    let rows: Vec<_> = display_rows(session).map(EventRow::from).collect();
     if self.rows != rows {
       self.rows = rows;
       self.expanded.clear();
@@ -611,11 +612,6 @@ struct EventRow {
 }
 
 impl EventRow {
-  fn new((index, event): (usize, &AgentEvent)) -> Self {
-    let _ = index;
-    Self::from(display_event(event))
-  }
-
   fn header_line(&self, index: usize, selected: bool, expanded: bool) -> Line<'static> {
     let cursor = if selected { ">" } else { " " };
     let fold = if expanded { "-" } else { "+" };
@@ -651,7 +647,7 @@ impl From<EventDisplay> for EventRow {
   }
 }
 
-fn ensure_browsable_history(session: &LoadedSession) -> Result<(), String> {
+fn ensure_browsable_history(session: &SessionState) -> Result<(), String> {
   if session.history_status == SessionHistoryStatus::SubagentBodyUnavailable {
     return Err(format!(
       "subagent session `{}` body is unavailable because no trigger-turn boundary was recorded",
@@ -697,7 +693,7 @@ mod tests {
 
   #[test]
   fn unavailable_subagent_history_is_not_browsed_as_an_empty_session() {
-    let session = LoadedSession {
+    let session = SessionState {
       reference: SessionRef {
         model_baseline: None,
         id: "child".to_string(),
@@ -712,7 +708,7 @@ mod tests {
         timestamp: None,
         message_count: 0,
       },
-      events: Vec::new(),
+      events: Default::default(),
       history_status: SessionHistoryStatus::SubagentBodyUnavailable,
     };
 

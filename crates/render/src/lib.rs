@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::Value;
@@ -6,8 +5,9 @@ use tokn_session_core::{
   AgentActivity, AgentEvent, LifecycleEvent, LifecycleOutcome, LifecycleScope, LiveSessionEvent, LoadedSession,
   LoadedSessionTree, Phase, RecordedImage, RecordedImageSource, Role, SessionHistoryStatus, SessionRef,
   SessionSettingsApplied, TerminalAction, ToolCallEvent, ToolKind, ToolOperation, ToolOperationStatus, ToolSummary,
-  UsageEvent, UsageKind, assemble_tool_operations, omit_image_resources,
+  UsageEvent, UsageKind, omit_image_resources,
 };
+use tokn_session_engine::SessionState;
 
 pub struct EventDisplay {
   pub kind: &'static str,
@@ -16,7 +16,7 @@ pub struct EventDisplay {
 }
 
 pub fn display_event(event: &AgentEvent) -> EventDisplay {
-  if event.is_hidden() {
+  if !event.allows_native_detail() {
     return EventDisplay {
       kind: event_type(event),
       summary: render_event_summary(event),
@@ -120,7 +120,29 @@ pub fn render_live_event_pretty(event: &LiveSessionEvent) -> String {
   output
 }
 
-pub fn render_pretty(session: &LoadedSession) -> String {
+/// The interactive reader and the linear report share the engine's order.
+/// Expanding a tool still shows each of its original input and result records.
+pub fn display_rows(session: &SessionState) -> impl DoubleEndedIterator<Item = EventDisplay> + '_ {
+  session.events.items().map(|item| {
+    if let Some(operation) = item.tool {
+      let mut detail = String::new();
+      for &index in &operation.source_event_indices {
+        detail.push_str(&render_event_pretty(&session.events[index]));
+      }
+      return EventDisplay {
+        kind: event_type(item.event()),
+        summary: render_tool_operation_summary(operation).unwrap_or_else(|| render_event_summary(item.event())),
+        detail,
+      };
+    }
+    if let Some(compaction) = item.compaction {
+      return display_event(&AgentEvent::Compaction(compaction.event.clone()));
+    }
+    display_event(item.event())
+  })
+}
+
+pub fn render_pretty(session: &SessionState) -> String {
   let mut output = String::new();
   output.push_str(&format!("Session {}\n", session.reference.id));
   if let Some(parent_session_id) = &session.reference.parent_session_id {
@@ -145,34 +167,19 @@ pub fn render_pretty(session: &LoadedSession) -> String {
   }
   output.push('\n');
 
-  let mut operations_by_timeline_source = HashMap::new();
-  let mut hidden_tool_sources = HashSet::new();
-  for operation in assemble_tool_operations(&session.events) {
-    let Some(source_event_index) = operation.timeline_source_event_index() else {
-      continue;
-    };
-    hidden_tool_sources.extend(
-      operation
-        .source_event_indices
-        .iter()
-        .copied()
-        .filter(|index| *index != source_event_index),
-    );
-    operations_by_timeline_source.insert(source_event_index, operation);
-  }
-
-  for (source_event_index, event) in session.events.iter().enumerate() {
-    if let Some(operation) = operations_by_timeline_source.remove(&source_event_index) {
-      render_tool_operation(&mut output, &operation);
-    } else if !hidden_tool_sources.contains(&source_event_index) {
-      output.push_str(&render_event_pretty(event));
+  for item in session.events.items() {
+    if let Some(operation) = item.tool {
+      render_tool_operation(&mut output, operation);
+    } else if let Some(compaction) = item.compaction {
+      output.push_str(&render_event_pretty(&AgentEvent::Compaction(compaction.event.clone())));
+    } else {
+      output.push_str(&render_event_pretty(item.event()));
     }
   }
-
   output
 }
 
-pub fn render_session_tree(tree: &LoadedSessionTree) -> String {
+pub fn render_session_tree(tree: LoadedSessionTree) -> String {
   let mut output = String::new();
   output.push_str("Session tree\n");
   output.push_str("selected ");
@@ -207,7 +214,7 @@ fn session_tree_identity(reference: &SessionRef) -> String {
   }
 }
 
-fn render_session_tree_node(output: &mut String, tree: &LoadedSessionTree, depth: usize) {
+fn render_session_tree_node(output: &mut String, tree: LoadedSessionTree, depth: usize) {
   if !output.is_empty() && !output.ends_with("\n\n") {
     output.push('\n');
   }
@@ -232,16 +239,16 @@ fn render_session_tree_node(output: &mut String, tree: &LoadedSessionTree, depth
   } else {
     output.push_str(&format!("=== Descendant {} ===\n\n", tree.session.reference.id));
   }
-  output.push_str(&render_pretty(&tree.session));
+  output.push_str(&render_pretty(&tree.session.into()));
 
-  for child in &tree.children {
+  for child in tree.children {
     render_session_tree_node(output, child, depth + 1);
   }
 }
 
 pub fn render_event_pretty(event: &AgentEvent) -> String {
-  if event.is_hidden() {
-    return "[hidden provider content]\n\n".into();
+  if !event.allows_native_detail() {
+    return format!("{}\n\n", render_event_summary(event));
   }
   let mut output = String::new();
   match event {
@@ -396,6 +403,9 @@ pub fn render_event_pretty(event: &AgentEvent) -> String {
 pub fn render_event_summary(event: &AgentEvent) -> String {
   if event.is_hidden() {
     return "[hidden provider content]".into();
+  }
+  if !event.allows_native_detail() {
+    return "Reasoning redacted by provider".into();
   }
   match event {
     AgentEvent::SessionStarted(event) => format!("session started {}", event.session_id),
@@ -1073,7 +1083,7 @@ mod tests {
       assert!(render_event_summary(&event).ends_with("#call [2 images]"));
       for pretty in [
         render_event_pretty(&event),
-        render_pretty(&loaded_session(vec![event.clone()])),
+        render_pretty(&loaded_session(vec![event.clone()]).into()),
       ] {
         assert!(pretty.contains("#call [2 images]\n"));
         assert!(pretty.contains("  [diagram.png]\n  [chart unavailable]\n"));
@@ -1129,7 +1139,7 @@ mod tests {
       let before = serde_json::to_value(&event).unwrap();
       for pretty in [
         render_event_pretty(&event),
-        render_pretty(&loaded_session(vec![event.clone()])),
+        render_pretty(&loaded_session(vec![event.clone()]).into()),
       ] {
         assert!(!pretty.contains("private-binary"));
         assert!(pretty.contains("[Image resource omitted]"));
@@ -1153,7 +1163,7 @@ mod tests {
       let event = image_output_event("image_generation", output.clone(), image.clone(), false);
       for pretty in [
         render_event_pretty(&event),
-        render_pretty(&loaded_session(vec![event.clone()])),
+        render_pretty(&loaded_session(vec![event.clone()]).into()),
       ] {
         assert!(!pretty.contains("generated-binary"));
         assert!(!pretty.contains("/private/output.png"));
@@ -1177,7 +1187,7 @@ mod tests {
     ] {
       let event = image_output_event(name, json!(output), source, true);
       assert!(render_event_pretty(&event).contains(output));
-      assert!(render_pretty(&loaded_session(vec![event])).contains(output));
+      assert!(render_pretty(&loaded_session(vec![event]).into()).contains(output));
     }
   }
 
@@ -1244,7 +1254,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.into());
 
     assert!(output.contains("shell pending cargo test #call\n"));
     assert!(!output.contains("input:"));
@@ -1280,6 +1290,7 @@ mod tests {
         timestamp: None,
       }),
       AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: Vec::new(),
         provenance: None,
@@ -1321,7 +1332,12 @@ mod tests {
       }),
     ]);
 
-    let output = render_pretty(&session);
+    let state: SessionState = session.into();
+    let rows = display_rows(&state).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].summary.contains("intervening commentary"));
+    assert!(rows[1].summary.contains("terminal wait session=90855"));
+    let output = render_pretty(&state);
 
     assert_eq!(output.matches("terminal wait").count(), 1);
     assert!(output.contains("terminal wait session=90855 wait=30000ms #call\n"));
@@ -1330,8 +1346,30 @@ mod tests {
   }
 
   #[test]
+  fn browser_and_report_fold_append_fragments_while_export_preserves_observations() {
+    let events = ["hello ", "world"]
+      .into_iter()
+      .map(|fragment| {
+        serde_json::from_value(json!({
+          "type":"message","provider":"codex","role":"assistant","message_id":"same",
+          "text":fragment,"text_update":"append","delivery":"commentary","phase":"delta"
+        }))
+        .unwrap()
+      })
+      .collect();
+    let history = loaded_session(events);
+    assert_eq!(render_session_jsonl(&history).unwrap().lines().count(), 2);
+    let state = history.into();
+    let rows = display_rows(&state).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].detail.contains("hello world"));
+    assert!(render_pretty(&state).contains("hello world"));
+  }
+
+  #[test]
   fn render_event_summary_handles_message_first_line() {
     let event = AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: Vec::new(),
       provenance: None,
@@ -1419,9 +1457,26 @@ mod tests {
   }
 
   #[test]
+  fn display_withholds_redacted_reasoning_and_its_provenance() {
+    let event: AgentEvent = serde_json::from_value(json!({
+      "type":"reasoning","provider":"codex","phase":"finished","text_update":"snapshot",
+      "redacted":true,"text":"private","summary":"private","signature":"private",
+      "provenance":{"source":"prompt","display":true}
+    }))
+    .unwrap();
+    let row = display_event(&event);
+    assert_eq!(row.summary, "Reasoning redacted by provider");
+    assert_eq!(row.detail, "Reasoning redacted by provider\n\n");
+    let report = render_pretty(&loaded_session(vec![event]).into());
+    assert!(report.contains("Reasoning redacted by provider"));
+    assert!(!report.contains("private"));
+  }
+
+  #[test]
   fn render_pretty_handles_reasoning_and_goal_updates() {
     let session = loaded_session(vec![
       AgentEvent::Reasoning(ReasoningEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         provenance: None,
         provider: Provider::Codex,
         session_id: Some("session".to_string()),
@@ -1449,7 +1504,7 @@ mod tests {
       }),
     ]);
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.into());
 
     assert!(output.contains("reasoning summary\n  summary\n"));
     assert!(output.contains("reasoning\n  thinking\n"));
@@ -1471,7 +1526,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.into());
 
     assert!(output.contains("[model] openai/gpt-5\n\n"));
     assert!(output.contains("[thinking] high\n\n"));
@@ -1575,7 +1630,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.into());
 
     assert!(output.contains("edit crates/core/src/agent_event.rs +4 -1 #call\n"));
   }
@@ -1604,7 +1659,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.into());
 
     assert!(output.contains("tool mystery #call\n"));
     assert!(output.contains("input: {\"value\":1}\n"));
@@ -1621,7 +1676,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.into());
 
     assert!(output.contains("unknown event_msg.new_native_event\n"));
     assert!(output.contains("native: {\"type\":\"new_native_event\",\"value\":123}\n"));
@@ -1715,6 +1770,7 @@ mod tests {
     let native = json!({"type":"custom_message","customType":"extension","display":false,"content":"secret content"});
     let events = vec![
       AgentEvent::Message(MessageEvent {
+        text_update: tokn_session_core::TextUpdate::Snapshot,
         response_metadata: None,
         images: Vec::new(),
         provider: Provider::Pi,
@@ -1758,7 +1814,7 @@ mod tests {
     session.reference.agent_nickname = Some("Hubble".to_string());
     session.reference.agent_role = Some("explorer".to_string());
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.into());
 
     assert!(output.contains("parent: parent\n"));
     assert!(output.contains("agent: /root/researcher\n"));
@@ -1782,7 +1838,7 @@ mod tests {
       }],
     };
 
-    let output = render_session_tree(&tree);
+    let output = render_session_tree(tree);
 
     assert!(output.contains("Session tree\nselected session\n"));
     assert!(output.contains("└─ Hubble (/root/researcher) [child]\n"));
@@ -1811,7 +1867,7 @@ mod tests {
       }],
     };
 
-    let output = render_session_tree(&tree);
+    let output = render_session_tree(tree);
 
     assert!(output.contains("=== Child session child ===\n\nSession child\n"));
     assert!(output.contains("=== Descendant descendant ===\n\nSession descendant\n"));
@@ -1833,7 +1889,7 @@ mod tests {
       }],
     };
 
-    let output = render_session_tree(&tree);
+    let output = render_session_tree(tree);
 
     assert!(output.contains("=== Subagent child ===\n\nSession child\n"));
   }
@@ -1843,7 +1899,7 @@ mod tests {
     let mut session = loaded_session(Vec::new());
     session.history_status = SessionHistoryStatus::SubagentBodyUnavailable;
 
-    let output = render_pretty(&session);
+    let output = render_pretty(&session.clone().into());
     let error = render_session_jsonl(&session).expect_err("unavailable history must not produce misleading jsonl");
 
     assert!(output.contains("warning: subagent body unavailable; no trigger-turn boundary was recorded\n"));

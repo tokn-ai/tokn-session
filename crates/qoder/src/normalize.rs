@@ -172,6 +172,7 @@ impl Normalizer<'_> {
           self.flush_message(row, role, &mut text, &mut images, &mut events);
           match block["type"].as_str() {
             Some("thinking") if block["thinking"].is_string() => events.push(AgentEvent::Reasoning(ReasoningEvent {
+              text_update: tokn_session_core::TextUpdate::Snapshot,
               provenance: provenance(row),
               provider: Provider::Qoder,
               session_id: Some(self.reference.id.clone()),
@@ -186,6 +187,7 @@ impl Normalizer<'_> {
               timestamp: time(row),
             })),
             Some("redacted_thinking") => events.push(AgentEvent::Reasoning(ReasoningEvent {
+              text_update: tokn_session_core::TextUpdate::Snapshot,
               provenance: provenance(row),
               provider: Provider::Qoder,
               session_id: Some(self.reference.id.clone()),
@@ -277,6 +279,7 @@ impl Normalizer<'_> {
       return;
     }
     events.push(AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: (role == Role::Assistant
         && row["isMeta"] != true
         && row["isApiErrorMessage"] != true

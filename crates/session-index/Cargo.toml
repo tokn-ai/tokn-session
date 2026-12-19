@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tokn-session-engine.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }
 
 [dev-dependencies]

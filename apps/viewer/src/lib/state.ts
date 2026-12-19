@@ -7,6 +7,16 @@ import type {
   ViewerProvider,
 } from "./types";
 
+export function isVisiblePrompt(event: Pick<EventSummary, "type" | "role" | "is_hidden" | "prompt_continuation">) {
+  return event.type === "message" && event.role === "user" && !event.is_hidden && !event.prompt_continuation;
+}
+
+export function workingTrajectoryEvent(events: readonly EventSummary[]): EventSummary | undefined {
+  for (let i = events.length - 1; i >= 0; --i) {
+    if (events[i].trajectory?.status === "working") return events[i];
+  }
+}
+
 export const SESSION_PAGE_SIZE = 60;
 export const EVENT_PAGE_SIZE = 80;
 export const UNTITLED_SESSION = "Untitled session";

@@ -1,19 +1,15 @@
+import { changedResources, projectSession, type SessionItems, type SessionProjection } from "./sessionReplica";
 import { SessionResources } from "./sessionResources";
 import { createUuid } from "./id";
-import type { EventPageResponse, EventSummary, TrajectoryEventPageResponse, SessionUpdate, SessionUpdateItem, OpenSessionRequest, SessionUpdateScope, ConversationUpdateLevel, ReleaseSessionRequest, SessionModelState } from "./types";
+import type { EventPageResponse, EventSummary, TrajectoryEventPageResponse, SessionUpdate, OpenSessionRequest, SessionUpdateScope, ConversationUpdateLevel, ReleaseSessionRequest, SessionModelState } from "./types";
 
-interface Replica {
+interface Replica extends SessionProjection {
   session_key: string;
   subscription_id: string;
   generation: string;
   revision: string;
   state_hash: string;
-  items: Map<string, SessionUpdateItem>;
-  order: string[];
-  semantic_order: string[];
-  event_order: string[];
   page: EventPageResponse & { error?: string };
-  bytes: number;
 }
 
 interface LiveLease {
@@ -27,46 +23,27 @@ function validStateHash(hash: unknown): boolean {
   return typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash);
 }
 
+function validRevision(revision: unknown): revision is string {
+  return typeof revision === "string" && /^[1-9][0-9]{0,19}$/.test(revision)
+    && (revision.length < 20 || revision <= "18446744073709551615");
+}
+
 function sourceGenerationFrom(revision?: string): string | undefined {
   const index = revision?.lastIndexOf(":") ?? -1;
   return index < 0 ? undefined : revision!.slice(0, index);
 }
 
-function equal(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
-  const a = Object.entries(left), b = Object.entries(right);
-  return a.length === b.length && a.every(([key, value]) => Object.prototype.hasOwnProperty.call(right, key)
-    && equal(value, (right as Record<string, unknown>)[key]));
+function previewLine(event: EventSummary) {
+  const line = event.summary.split(/\r?\n/).find((line) => line.trim())?.replace(/\s+/g, " ").trim();
+  return line ? [...line].slice(0, 240).join("") : null;
 }
 
-function weight(value: unknown): number {
-  if (typeof value === "string") return value.length * 2;
-  if (Array.isArray(value)) return value.reduce((size, item) => size + weight(item), 24);
-  if (value && typeof value === "object") return Object.values(value).reduce<number>((size, item) => size + weight(item), 32);
-  return 8;
-}
-
-function applyOrder(update: SessionUpdate, name: "item_order" | "semantic_order" | "event_order", previous: string[]): string[] | null {
-  const complete = update[name];
-  if (update.snapshot) return Array.isArray(complete) && update.order_edits == null ? complete : null;
-  if (complete != null) return null;
-  const edit = update.order_edits?.[name];
-  if (edit == null) return previous;
-  const { start, delete_count, insert } = edit;
-  if (!Number.isSafeInteger(start) || start < 0 || start > previous.length
-    || !Number.isSafeInteger(delete_count) || delete_count < 0 || delete_count > previous.length - start
-    || !Array.isArray(insert)) return null;
-  return previous.slice(0, start).concat(insert, previous.slice(start + delete_count));
-}
-
-function isAssistantFragment(event: EventSummary): boolean {
-  return event.phase === "delta" && (event.provider === "codex" || event.provider === "dsh");
-}
-
-interface AssistantPreviewProjection {
-  preview: string | null;
-  latest_is_fragment: boolean;
+interface PageChanges {
+  items: SessionItems;
+  base?: SessionItems;
+  changed: ReadonlySet<string>;
+  resource_delta?: SessionUpdate["resource_delta"];
+  level: ConversationUpdateLevel;
 }
 
 /** Each level has independent coverage. A final-only update never advances the
@@ -75,7 +52,7 @@ export class SessionDisplayCache {
   readonly resources = new SessionResources();
   runningRevision = 0;
   previewRevision = 0;
-  private loadedPreviews = new Map<string, AssistantPreviewProjection>();
+  private loadedPreviews = new Map<string, string | null>();
   private models = new Map<string, { state: SessionModelState; source_revision?: string }>();
   currentModel(session_key: string): SessionModelState | undefined { return this.models.get(session_key)?.state; }
 
@@ -116,15 +93,14 @@ export class SessionDisplayCache {
   private selected: string | null = null;
   private scopes = new Map<string, SessionUpdateScope>();
   private pending = new Map<string, SessionUpdate[]>();
-  private pageItems = new WeakMap<EventPageResponse, Map<string, SessionUpdateItem>>();
+  private pageItems = new WeakMap<EventPageResponse, PageChanges>();
   private acceptedSources = new Map<string, string>();
   private running = new Map<string, boolean>();
   private liveLeases = new Map<string, LiveLease>();
   private sourceRevisions = new Map<string, string>();
   private retiredGenerations = new Map<string, Set<string>>();
   private evictedSubscriptions: ReleaseSessionRequest[] = [];
-  private acceptedItems = new Map<string, Map<string, SessionUpdateItem>>();
-  private pageLevels = new WeakMap<EventPageResponse, ConversationUpdateLevel>();
+  private acceptedItems = new Map<string, SessionItems>();
   private key(session_key: string, level: ConversationUpdateLevel) { return JSON.stringify([session_key, level]); }
 
   request(session_key: string, level: ConversationUpdateLevel = "all"): OpenSessionRequest {
@@ -177,6 +153,19 @@ export class SessionDisplayCache {
     if (!replica) return null;
     this.replicas.delete(key); this.replicas.set(key, replica);
     return replica.page;
+  }
+
+  /** Compare a push with the last accepted final messages before applying it. */
+  newFinalCount(update: SessionUpdate): number {
+    if (update.snapshot || update.level !== "final" || !Array.isArray(update.items)) return 0;
+    const previous = this.replicas.get(this.key(update.session_key, "final"));
+    let count = 0;
+    for (const item of update.items) {
+      if (item?.kind !== "assistant_message" || item.level !== "final" || item.summary?.phase !== "finished") continue;
+      if (!previous?.semantic_order.positions.has(item.item_id)
+        || previous.items.get(item.item_id)?.summary?.phase !== "finished") ++count;
+    }
+    return count;
   }
 
   /** Indexed attention can lag the source stream. Only a live replica owns
@@ -302,23 +291,11 @@ export class SessionDisplayCache {
       return replica && this.subscriptions.get(key) === replica.subscription_id && this.hasLiveLease(replica);
     });
     if (!active) return undefined;
-    const projection = this.assistantPreviewProjection(session_key);
-    // Codex and DSH deltas are fragments, unlike OpenCode/ZCode snapshots.
-    // The compact producer accumulates those fragments with provider context.
-    return projection.latest_is_fragment ? undefined : projection.preview;
+    return this.assistantPreview(session_key);
   }
 
-  /** Best available assistant line from retained semantic summaries. Reading
-   * this projection never subscribes, loads history, or fetches tool details. */
+  /** The engine publishes complete logical text even during streaming. */
   assistantPreview(session_key: string): string | null {
-    return this.assistantPreviewProjection(session_key).preview;
-  }
-
-  hasFragmentedAssistantPreview(session_key: string): boolean {
-    return this.assistantPreviewProjection(session_key).latest_is_fragment;
-  }
-
-  private assistantPreviewProjection(session_key: string): AssistantPreviewProjection {
     const currentGeneration = this.sourceGeneration(session_key);
     const revision = (replica: Replica) => {
       const value = replica.page.source_revision?.split(":").pop();
@@ -334,36 +311,23 @@ export class SessionDisplayCache {
     // replicas must not resurrect it; newer final updates can still contribute.
     const replicas = eligible.filter((entry) => entry === complete || (entry.level === "final"
       && (!complete || revision(entry.replica) > revision(complete.replica))));
-    if (eligible.length === 0) return this.loadedPreviews.get(session_key) ?? { preview: null, latest_is_fragment: false };
+    if (eligible.length === 0) return this.loadedPreviews.get(session_key) ?? null;
     let preview: string | null = null;
     let position = -1;
-    let latestPosition = -1;
-    let latest_is_fragment = false;
     for (const { replica } of replicas) {
-      // Semantic messages belong to this session even when its display rows
-      // fold intermediate replies into work groups. Child sessions have their
-      // own replicas and never enter this preview.
-      const summaries = [...replica.items.values()].flatMap((item) => item.summary ? [item.summary] : []);
-      for (const [index, event] of summaries.entries()) {
-        if (event.type !== "message" || event.role !== "assistant" || event.is_hidden) continue;
-        // Absolute source slots preserve chronology across delivery levels and
-        // older-history expansion. Legacy pages retain their local ordering.
-        const slot = (event.slot_key ?? event.event_key).match(/(?:^|\.)event\.v1\.([0-9a-f]+)$/);
-        const sourcePosition = slot ? Number.parseInt(slot[1], 16) : index;
-        if (sourcePosition >= latestPosition) {
-          latestPosition = sourcePosition;
-          latest_is_fragment = isAssistantFragment(event);
-        }
-        if (isAssistantFragment(event)) continue;
-        const line = event.summary.split(/\r?\n/).find((line) => line.trim())?.replace(/\s+/g, " ").trim();
+      // The wire order covers folded replies and survives prepending history.
+      for (let i = replica.semantic_order.ids.size - 1; i >= 0; --i) {
+        const event = replica.items.get(replica.semantic_order.ids.get(i)!)?.summary;
+        if (!event || event.type !== "message" || event.role !== "assistant" || event.is_hidden) continue;
+        const line = previewLine(event);
         if (!line) continue;
-        if (sourcePosition >= position) {
-          position = sourcePosition;
-          preview = [...line].slice(0, 240).join("");
-        }
+        const slot = (event.slot_key ?? event.event_key).match(/(?:^|\.)event\.v1\.([0-9a-f]+)$/);
+        const sourcePosition = slot ? Number.parseInt(slot[1], 16) : i;
+        if (sourcePosition >= position) { position = sourcePosition; preview = line; }
+        break;
       }
     }
-    return { preview, latest_is_fragment };
+    return preview;
   }
 
   /** Record already accepted legacy pages; semantic pages are owned by their
@@ -371,15 +335,15 @@ export class SessionDisplayCache {
   rememberLoadedPage(session_key: string, page: EventPageResponse) {
     this.rememberCurrentModel(session_key, page);
     if (this.pageItems.has(page)) return;
-    const assistantEvents = [...page.events].reverse().filter((event) => event.type === "message" && event.role === "assistant" && !event.is_hidden);
-    const latest_is_fragment = !!assistantEvents[0] && isAssistantFragment(assistantEvents[0]);
-    const event = assistantEvents.find((event) => !isAssistantFragment(event) && event.summary.trim());
-    const line = event?.summary.split(/\r?\n/).find((line) => line.trim())?.replace(/\s+/g, " ").trim();
-    const preview = line ? [...line].slice(0, 240).join("") : null;
+    let preview: string | null = null;
+    for (let i = page.events.length - 1; i >= 0 && !preview; --i) {
+      const event = page.events[i];
+      if (event.type === "message" && event.role === "assistant" && !event.is_hidden) preview = previewLine(event);
+    }
     const previous = this.loadedPreviews.get(session_key);
     this.loadedPreviews.delete(session_key);
-    this.loadedPreviews.set(session_key, { preview, latest_is_fragment });
-    if (previous?.preview !== preview || previous?.latest_is_fragment !== latest_is_fragment) this.previewRevision += 1;
+    this.loadedPreviews.set(session_key, preview);
+    if (previous !== preview) this.previewRevision += 1;
     while (this.loadedPreviews.size > 8) {
       const oldest = [...this.loadedPreviews.keys()].find((key) => key !== this.selected);
       if (!oldest) break;
@@ -439,7 +403,7 @@ export class SessionDisplayCache {
 
   sourceEvents(session_key: string) {
     const replica = this.replicas.get(this.key(session_key, "all"));
-    return replica?.event_order.map((id) => replica.items.get(id)?.event).filter((event) => event !== undefined) ?? [];
+    return replica?.event_order.ids.map((id) => replica.items.get(id)!.event!).toArray() ?? [];
   }
 
   invalidate(session_key?: string) {
@@ -464,26 +428,23 @@ export class SessionDisplayCache {
   }
 
   commit(session_key: string, page: EventPageResponse): ReadonlySet<string> | null {
-    const items = this.pageItems.get(page);
-    if (!items) return null;
-    const acceptedKey = this.key(session_key, this.pageLevels.get(page) ?? "steps");
+    const applied = this.pageItems.get(page);
+    if (!applied) return null;
+    const { items, base, resource_delta, level } = applied;
+    const acceptedKey = this.key(session_key, level);
     const previous = this.acceptedItems.get(acceptedKey);
-    const changed = new Set<string>();
+    const changed = !previous || previous === items ? new Set<string>()
+      : previous === base ? new Set(applied.changed) : changedResources(previous, items);
     const previousSource = this.acceptedSources.get(session_key);
     if (page.source_revision) {
       if (previousSource && previousSource !== page.source_revision) {
-        for (const key of this.resources.payloadKeys(session_key)) changed.add(key);
+        // A suspended tab can skip arbitrarily many revisions. Only trust
+        // targeted invalidation when it starts at the committed source.
+        const keys = resource_delta?.base_source_revision === previousSource && Array.isArray(resource_delta.invalidated_keys)
+          ? resource_delta.invalidated_keys : this.resources.payloadKeys(session_key);
+        for (const key of keys) changed.add(key);
       }
       this.acceptedSources.set(session_key, page.source_revision);
-    }
-    const changedKey = (key: string, item: SessionUpdateItem) => item.kind === "event" ? null : item.event_key ?? key;
-    for (const [key, item] of items) {
-      const eventKey = changedKey(key, item);
-      if (eventKey && previous && !equal(previous.get(key), item)) changed.add(eventKey);
-    }
-    for (const [key, item] of previous ?? []) {
-      const eventKey = changedKey(key, item);
-      if (eventKey && !items.has(key)) changed.add(eventKey);
     }
     for (const key of changed) this.resources.invalidate(session_key, key);
     this.acceptedItems.set(acceptedKey, items);
@@ -492,6 +453,7 @@ export class SessionDisplayCache {
 
   stale(update: SessionUpdate): boolean {
     if (this.isRetiredSource(update) || this.isOlderSource(update)) return true;
+    if (!update.generation || !validRevision(update.revision)) return false;
     const previous = this.replicas.get(this.key(update.session_key, update.level));
     return previous?.generation === update.generation && (previous.revision.length > update.revision.length
       || (previous.revision.length === update.revision.length && previous.revision > update.revision)
@@ -530,11 +492,17 @@ export class SessionDisplayCache {
       return null;
     }
     const previous = this.replicas.get(key);
+    if (!update.generation || !validRevision(update.revision) || !Array.isArray(update.items)
+      || !Array.isArray(update.removed_items) || (update.groups != null && !Array.isArray(update.groups))) {
+      this.dropReplica(key, update.session_key);
+      return null;
+    }
     if (previous?.generation === update.generation
       && (previous.revision.length > update.revision.length
         || (previous.revision.length === update.revision.length && previous.revision > update.revision))) return previous.page;
     const sameRevision = previous?.generation === update.generation && previous.revision === update.revision;
     if (!validStateHash(update.state_hash)
+      || (update.snapshot && (update.base_revision !== null || update.removed_items.length > 0))
       || (update.snapshot ? update.base_state_hash !== null : !validStateHash(update.base_state_hash))
       || (sameRevision && previous.state_hash !== update.state_hash && !(leaseAcknowledged && update.snapshot))) {
       this.dropReplica(key, update.session_key);
@@ -563,36 +531,14 @@ export class SessionDisplayCache {
       return null;
     }
     if (!update.snapshot && (!previous || previous.generation !== update.generation
-      || previous.revision !== update.base_revision || previous.state_hash !== update.base_state_hash)) {
+      || previous.revision !== update.base_revision || previous.state_hash !== update.base_state_hash
+      || BigInt(previous.revision) + 1n !== BigInt(update.revision))) {
       this.dropReplica(key, update.session_key);
       return null;
     }
-    const items = new Map(update.snapshot ? [] : previous?.items);
-    let bytes = update.snapshot ? 0 : previous?.bytes ?? 0;
-    for (const id of update.removed_items) {
-      if (items.has(id)) bytes -= weight(items.get(id));
-      items.delete(id);
-    }
-    for (const item of [...update.items, ...(update.groups ?? [])]) {
-      if (items.has(item.item_id)) bytes -= weight(items.get(item.item_id));
-      const old = previous?.items.get(item.item_id);
-      const retained = old && equal(old, item) ? old : item;
-      items.set(item.item_id, retained); bytes += weight(retained);
-    }
-    const order = applyOrder(update, "item_order", previous?.order ?? []);
-    const semantic_order = applyOrder(update, "semantic_order", previous?.semantic_order ?? []);
-    const event_order = applyOrder(update, "event_order", previous?.event_order ?? []);
-    if (!order || !semantic_order || !event_order || order.some((id) => !items.get(id)?.summary)
-      || semantic_order.some((id) => !items.get(id)?.summary) || event_order.some((id) => !items.get(id)?.event)) {
-      this.dropReplica(key, update.session_key); return null;
-    }
-    const display_order = update.level === "messages" || update.level === "final" ? semantic_order : order;
-    const events = display_order.map((id) => items.get(id)?.summary).filter((event) => event !== undefined);
-    if (update.level === "all" && [...items.values()].some((item) =>
-      item.summary?.child_keys?.some((child) => !items.get(child)?.summary))) {
-      this.dropReplica(key, update.session_key); return null;
-    }
-    if (events.length !== display_order.length) { this.dropReplica(key, update.session_key); return null; }
+    const next = projectSession(update, previous);
+    if (!next) { this.dropReplica(key, update.session_key); return null; }
+    const { events, changed, projection } = next;
     const page: Replica["page"] = { ...update.state, events,
       ...(update.level === "messages" || update.level === "final" ? { total_events: events.length } : {}) };
     if (update.state.scope) {
@@ -618,10 +564,10 @@ export class SessionDisplayCache {
     }
     this.previewRevision += 1;
     if (!page.error && !page.follow_error) this.rememberCurrentModel(update.session_key, page);
-    this.pageItems.set(page, items);
-    this.pageLevels.set(page, update.level);
+    this.pageItems.set(page, { items: projection.items, base: previous?.items,
+      level: update.level, changed, resource_delta: update.snapshot ? undefined : update.resource_delta });
     this.replicas.delete(key);
-    this.replicas.set(key, { session_key: update.session_key, subscription_id: update.subscription_id, generation: update.generation, revision: update.revision, state_hash: update.state_hash, items, order, semantic_order, event_order, page, bytes });
+    this.replicas.set(key, { session_key: update.session_key, subscription_id: update.subscription_id, generation: update.generation, revision: update.revision, state_hash: update.state_hash, ...projection, page });
     if ((update.snapshot || leaseAcknowledged) && this.pending.has(key)) return this.drainPending(key);
     const sessions = () => new Set([...this.replicas.keys()].map((key) => JSON.parse(key)[0] as string));
     while (sessions().size > 8 || [...this.replicas.values()].reduce((size, replica) => size + replica.bytes, 0) > 64 * 1024 * 1024) {

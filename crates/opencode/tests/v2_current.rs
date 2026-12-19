@@ -1,7 +1,7 @@
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokn_session_core::{AgentEvent, CompactionState, MessageImageSource, Phase, Role};
+use tokn_session_core::{AgentEvent, CompactionState, Phase, RecordedImageSource, Role};
 use tokn_session_opencode::{
   CompactRecord, OpenCodeCompactCache, OpenCodeHistoryFormat, OpenCodeSessionCache, OpenCodeSessionSource,
   media_reference_hash,
@@ -58,7 +58,7 @@ fn current_metadata_and_ordered_parts_keep_native_shapes_and_mixed_inline_tail()
   assert_eq!(native["content"].as_array().unwrap().len(), 6);
   assert_eq!(native["content"][4]["opaque"]["preserved"], true);
   assert!(answer.events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("call_stream") && tool.phase==Phase::Started && tool.input.as_ref().is_some_and(Value::is_string) && tool.output.is_none())));
-  assert!(answer.events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("call_done") && tool.output.as_ref().unwrap()["metadata"]["fixture"]==true && matches!(&tool.images[0].source,MessageImageSource::Unavailable { reference:Some(reference) } if media_reference_hash(reference)==Some(HASH)))));
+  assert!(answer.events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("call_done") && tool.output.as_ref().unwrap()["metadata"]["fixture"]==true && matches!(&tool.images[0].source,RecordedImageSource::Unavailable { reference:Some(reference) } if media_reference_hash(reference)==Some(HASH)))));
   let events: Vec<_> = loaded.records.into_iter().flat_map(|record| record.events).collect();
   assert!(events.iter().any(|event| matches!(event,AgentEvent::ToolCall(tool) if tool.tool_call_id.as_deref()==Some("sh_fixture") && tool.phase==Phase::Finished && tool.output.as_ref().unwrap()["output"]=="shell")));
   for state in [
@@ -239,7 +239,7 @@ fn inline_user_bytes_and_unknown_current_messages_remain_visible() {
   let (_directory, connection, source) = fixture();
   connection.execute("update session_message set data=?1 where id='msg_user'",[json!({"text":"inline","files":[{"data":"Yg==","mime":"image/png","source":{"type":"inline"}}],"time":{"created":110}}).to_string()]).unwrap();
   let loaded = source.load_session_exact("ses_current").unwrap();
-  assert!(loaded.events.iter().any(|event| matches!(event,AgentEvent::Message(message) if message.role==Role::User && matches!(&message.images[0].source,MessageImageSource::Base64 { data } if data=="Yg=="))));
+  assert!(loaded.events.iter().any(|event| matches!(event,AgentEvent::Message(message) if message.role==Role::User && matches!(&message.images[0].source,RecordedImageSource::Base64 { data } if data=="Yg=="))));
   connection
     .execute(
       "insert into session_message values ('msg_future','ses_current','future',99,200,200,'{\"future\":true}')",

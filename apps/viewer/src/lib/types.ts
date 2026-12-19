@@ -907,6 +907,7 @@ export interface UploadImageChunkResponse {
 export interface ReleaseImageUploadRequest { target: ImageUploadTarget; upload_id: string }
 
 export interface EventSummary {
+  prompt_continuation?: boolean;
   /** Recorded goal associations for the prompt, its work, and its final reply. */
   goal?: { kind: "prompt" } | { kind: "work" } | { kind: "completed"; duration_ms?: string | null };
   model_change?: { previous: ModelIdentity; current: ModelIdentity };
@@ -1077,7 +1078,7 @@ export type ConversationUpdateLevel = "final" | "messages" | "steps" | "all";
 export interface SessionUpdateItem {
   item_id: string;
   kind: "user_message" | "assistant_message" | "notification" | "tool_summary" | "detail" | "work_summary" | "event";
-  level: ConversationUpdateLevel | "details";
+  level: ConversationUpdateLevel;
   summary?: EventSummary;
   event_key?: string;
   detail?: EventDetail;
@@ -1099,6 +1100,7 @@ export interface SessionUpdate {
   semantic_order?: string[] | null;
   event_order?: string[] | null;
   removed_items: string[];
+  resource_delta?: { base_source_revision: string; invalidated_keys: string[] };
   item_order?: string[] | null;
   order_edits?: Partial<Record<"item_order" | "semantic_order" | "event_order", SessionOrderEdit>> | null;
   state: Omit<EventPageResponse, "events"> & { is_running?: boolean; error?: string; scope?: SessionUpdateScope };

@@ -914,6 +914,7 @@ fn normalize_message(session_id: Option<String>, item: MessageItem, timestamp: O
   }
 
   vec![AgentEvent::Message(MessageEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     response_metadata: None,
     images,
     provenance: None,
@@ -937,6 +938,7 @@ fn normalize_reasoning(session_id: Option<String>, item: ReasoningItem, timestam
   }
 
   vec![AgentEvent::Reasoning(ReasoningEvent {
+    text_update: tokn_session_core::TextUpdate::Snapshot,
     provenance: None,
     provider: Provider::Codex,
     session_id,
@@ -1102,6 +1104,11 @@ fn normalize_reasoning_event(
     return Vec::new();
   };
   vec![AgentEvent::Reasoning(ReasoningEvent {
+    text_update: if phase == Phase::Delta {
+      tokn_session_core::TextUpdate::Append
+    } else {
+      tokn_session_core::TextUpdate::Snapshot
+    },
     provenance: None,
     provider: Provider::Codex,
     session_id,
@@ -1596,6 +1603,11 @@ fn message_event(
   timestamp: Option<String>,
 ) -> AgentEvent {
   AgentEvent::Message(MessageEvent {
+    text_update: if phase == Phase::Delta {
+      tokn_session_core::TextUpdate::Append
+    } else {
+      tokn_session_core::TextUpdate::Snapshot
+    },
     response_metadata: None,
     images: Vec::new(),
     provenance: None,
@@ -1829,18 +1841,18 @@ mod tests {
     assert!(message.text.is_empty());
     assert_eq!(message.images.len(), 4);
     assert!(
-      matches!(&message.images[0].source, tokn_session_core::MessageImageSource::Unavailable { reference: Some(reference) } if reference == "file-opaque")
+      matches!(&message.images[0].source, tokn_session_core::RecordedImageSource::Unavailable { reference: Some(reference) } if reference == "file-opaque")
     );
     assert!(matches!(
       &message.images[1].source,
-      tokn_session_core::MessageImageSource::DataUrl { .. }
+      tokn_session_core::RecordedImageSource::DataUrl { .. }
     ));
     assert!(matches!(
       &message.images[2].source,
-      tokn_session_core::MessageImageSource::Unavailable { .. }
+      tokn_session_core::RecordedImageSource::Unavailable { .. }
     ));
     assert!(
-      matches!(&message.images[3].source, tokn_session_core::MessageImageSource::LocalFile { path } if path.to_str() == Some("/tmp/local.png"))
+      matches!(&message.images[3].source, tokn_session_core::RecordedImageSource::LocalFile { path } if path.to_str() == Some("/tmp/local.png"))
     );
   }
 
@@ -1884,11 +1896,11 @@ mod tests {
     );
     assert!(matches!(
       &message.images[0].source,
-      tokn_session_core::MessageImageSource::Unavailable { .. }
+      tokn_session_core::RecordedImageSource::Unavailable { .. }
     ));
     assert!(matches!(
       &message.images[1].source,
-      tokn_session_core::MessageImageSource::LocalFile { .. }
+      tokn_session_core::RecordedImageSource::LocalFile { .. }
     ));
   }
 

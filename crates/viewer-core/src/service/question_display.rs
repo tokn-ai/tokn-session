@@ -1,8 +1,9 @@
 //! Read-only question presentation derived from provider-recorded identities.
 use crate::model::QuestionSelectionSummary;
 use tokn_session_core::{AgentEvent, QuestionReplyEvent};
+use tokn_session_engine::Events;
 
-pub(super) fn reply_text(events: &[AgentEvent], index: usize, reply: &QuestionReplyEvent) -> String {
+pub(super) fn reply_text(events: &Events, index: usize, reply: &QuestionReplyEvent) -> String {
   let rows: Vec<_> = reply
     .replies
     .iter()
@@ -59,11 +60,7 @@ pub(super) fn reply_text(events: &[AgentEvent], index: usize, reply: &QuestionRe
   }
 }
 
-pub(super) fn selections(
-  events: &[AgentEvent],
-  index: usize,
-  event: &AgentEvent,
-) -> Option<Vec<QuestionSelectionSummary>> {
+pub(super) fn selections(events: &Events, index: usize, event: &AgentEvent) -> Option<Vec<QuestionSelectionSummary>> {
   let AgentEvent::QuestionRequest(request) = event else {
     return None;
   };

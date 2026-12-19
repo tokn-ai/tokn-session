@@ -266,7 +266,10 @@ fn early_discovery_must_be_the_final_recorded_migration() {
   let path = directory.path().join("impossible.sqlite");
   let connection = fixture(&path);
   connection
-    .execute("INSERT INTO schema_migrations VALUES(14, 'unknown', 1014)", [])
+    .execute(
+      "INSERT INTO schema_migrations VALUES(14, ?1, 1014)",
+      [migration_checksum(crate::MIGRATION_014)],
+    )
     .unwrap();
   let before = data(&connection);
   let before_ledger = ledger(&connection);

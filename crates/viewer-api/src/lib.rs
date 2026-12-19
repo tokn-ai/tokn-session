@@ -64,7 +64,7 @@ struct ApiState {
 pub use tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION;
 
 /// Version of the SDK contract served by the Viewer API.
-pub const SDK_PROTOCOL_VERSION: u32 = 36;
+pub const SDK_PROTOCOL_VERSION: u32 = 37;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct SdkInfo {
@@ -484,7 +484,7 @@ struct StreamSubscription {
 
 async fn general_events(State(state): State<ApiState>) -> Result<Response, ApiError> {
   match state.access.audience() {
-    Audience::Local => local::events(state),
+    Audience::Local => local::events(state, None),
     Audience::Hosted => Ok(event_stream(state, None)?.into_response()),
   }
 }
@@ -492,11 +492,12 @@ async fn general_events(State(state): State<ApiState>) -> Result<Response, ApiEr
 async fn scoped_events(
   State(state): State<ApiState>,
   Json(request): Json<StreamSubscription>,
-) -> Result<impl IntoResponse, ApiError> {
-  if state.access.audience() == Audience::Local {
-    return Err(error(StatusCode::METHOD_NOT_ALLOWED, "Use GET for local Viewer events"));
+) -> Result<Response, ApiError> {
+  let prefix = Some(request.into_prefix()?);
+  match state.access.audience() {
+    Audience::Local => local::events(state, prefix),
+    Audience::Hosted => Ok(event_stream(state, prefix)?.into_response()),
   }
-  event_stream(state, Some(request.into_prefix()?))
 }
 
 impl StreamSubscription {
@@ -530,7 +531,7 @@ fn stream_event(mut event: ViewerEvent, prefix: Option<&str>) -> Option<ViewerEv
       || (event.event == "session-updated" && event.payload["snapshot"] == true)
     {
       event.event = "session-subscriptions-lost".into();
-      event.payload = json!({"subscription_ids":[id]});
+      event.payload = Arc::new(json!({"subscription_ids":[id]}));
     }
   }
   Some(event)

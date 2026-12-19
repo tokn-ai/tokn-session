@@ -25,7 +25,8 @@ use cache::{CachePolicy, SessionPriority};
 use serde::Serialize;
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
-use tokn_session_core::{LoadedSession, Provider, SessionHeader};
+use tokn_session_core::{Provider, SessionHeader};
+use tokn_session_engine::SessionState;
 
 use crate::model::{SessionLocator, ViewerProvider, encode_session_key};
 
@@ -63,15 +64,13 @@ impl Drop for PreviousSubscription {
 }
 
 struct SnapshotIdentity {
-  loaded: Weak<LoadedSession>,
+  loaded: Weak<SessionState>,
   window: WindowInfo,
 }
 
 struct CachedSession {
-  loaded: Option<Arc<LoadedSession>>,
-  native: Vec<Option<Arc<serde_json::Value>>>,
-  displayed: Option<Arc<LoadedSession>>,
-  displayed_native: Vec<Option<Arc<serde_json::Value>>>,
+  loaded: Option<Arc<SessionState>>,
+  displayed: Option<Arc<SessionState>>,
   error: Option<String>,
   generation: String,
   window: WindowInfo,
@@ -508,9 +507,7 @@ impl ViewerRelay {
     let previous_cancel = old.as_ref().map(|s| s.cancel.clone());
     let mut session = old.unwrap_or_else(|| CachedSession {
       loaded: None,
-      native: Vec::new(),
       displayed: None,
-      displayed_native: Vec::new(),
       error: None,
       generation: String::new(),
       window: WindowInfo::default(),
@@ -553,7 +550,7 @@ impl ViewerRelay {
     Ok(())
   }
 
-  pub(crate) fn load(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<LoadedSession>, String> {
+  pub(crate) fn load(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<SessionState>, String> {
     self.ensure_session(locator, SessionPriority::Explicit, None)?;
     self.wait_for_snapshot(locator, None)
   }
@@ -562,7 +559,7 @@ impl ViewerRelay {
     &self,
     locator: &SessionLocator,
     before_event: Option<usize>,
-  ) -> Result<Arc<LoadedSession>, String> {
+  ) -> Result<Arc<SessionState>, String> {
     let mut state = self.state.lock().unwrap();
     let deadline = Instant::now() + Duration::from_secs(12);
     let epoch = state.epoch;
@@ -580,7 +577,6 @@ impl ViewerRelay {
       });
       if session.displayed.is_none() || expanded {
         session.displayed = session.loaded.clone();
-        session.displayed_native = session.native.clone();
         session.displayed_bytes = session.estimated_bytes;
       }
       if (before_event.is_none() || expanded)
@@ -606,7 +602,7 @@ impl ViewerRelay {
     self: &Arc<Self>,
     locator: &SessionLocator,
     before_event: usize,
-  ) -> Result<Arc<LoadedSession>, String> {
+  ) -> Result<Arc<SessionState>, String> {
     self.load(locator)?;
     {
       let state = self.state.lock().unwrap();
@@ -620,7 +616,7 @@ impl ViewerRelay {
     self.wait_for_snapshot(locator, Some(before_event))
   }
 
-  pub(crate) fn window_info(&self, locator: &SessionLocator, loaded: &Arc<LoadedSession>) -> Option<WindowInfo> {
+  pub(crate) fn window_info(&self, locator: &SessionLocator, loaded: &Arc<SessionState>) -> Option<WindowInfo> {
     let state = self.state.lock().ok()?;
     let session = state.sessions.get(locator)?;
     session.identities.iter().find_map(|identity| {
@@ -736,7 +732,6 @@ impl ViewerRelay {
           window: session.window.clone(),
         });
         session.loaded = Some(loaded);
-        session.native = snapshot.native;
         session.error = None;
         if let Some(previous) = previous_cancel.take() {
           previous.cancel();
@@ -753,23 +748,20 @@ impl ViewerRelay {
     &self,
     locator: &SessionLocator,
     index: usize,
-    loaded: &Arc<LoadedSession>,
+    loaded: &Arc<SessionState>,
   ) -> Option<serde_json::Value> {
     let state = self.state.lock().ok()?;
     let session = state.sessions.get(locator)?;
     if !Arc::ptr_eq(session.displayed.as_ref()?, loaded) {
       return None;
     }
-    session
-      .displayed_native
-      .get(index)?
-      .as_ref()
-      .map(|value| value.as_ref().clone())
+    drop(state);
+    loaded.events.native(index).cloned()
   }
 
   /// Only newest-page requests advance the displayed snapshot. Pagination,
   /// expanded trajectories and Inspector requests remain on that same image.
-  pub(crate) fn advance(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<LoadedSession>, String> {
+  pub(crate) fn advance(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<SessionState>, String> {
     self.load(locator)?;
     let mut state = self.state.lock().unwrap();
     let session = state
@@ -777,7 +769,6 @@ impl ViewerRelay {
       .get_mut(locator)
       .ok_or("Relay connection changed; reload the session")?;
     session.displayed = session.loaded.clone();
-    session.displayed_native = session.native.clone();
     session.displayed_bytes = session.estimated_bytes;
     session
       .displayed

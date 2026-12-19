@@ -135,6 +135,22 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
     if (!session_key || (!live_activity && !watch_codex_rpc)) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let stopOutput: (() => void) | undefined;
+    if (provider === "qoder" || provider === "grok") {
+      void transport.listen<{ session_key: string | null }>("session-live-output-changed", ({ payload }) => {
+        if (!cancelled && (payload.session_key === null || payload.session_key === session_key)) void readStatus(true);
+      }).then((stop) => {
+        if (cancelled) stop();
+        else {
+          stopOutput = stop;
+          // The routing listener may have already refreshed while this
+          // listener was still connecting. Catch up on the missing interval.
+          if (unlisten) void readStatus(true);
+        }
+      }).catch(() => {
+        if (!cancelled) update(owner, (old) => ({ ...old, error: "Live output is unavailable. Refresh to check this session." }));
+      });
+    }
     void transport.listen("rpc-runtimes-changed", () => {
       if (!cancelled) void readStatus(watch_codex_rpc);
     }).then((stop) => {
@@ -143,8 +159,8 @@ export function useSessionControl(session: SessionSummary | null, refresh_key = 
     }).catch(() => {
       if (!cancelled) update(owner, (old) => ({ ...old, error: "Live control updates are unavailable. Retry control to check this session." }));
     });
-    return () => { cancelled = true; unlisten?.(); };
-  }, [owner, live_activity, watch_codex_rpc, readStatus, session_key, transport, update]);
+    return () => { cancelled = true; unlisten?.(); stopOutput?.(); };
+  }, [owner, provider, live_activity, watch_codex_rpc, readStatus, session_key, transport, update]);
 
   function actionStatus() {
     const current = latest_view.current;

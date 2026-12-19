@@ -2,6 +2,28 @@
 
 Read `AGENTS.md` first for the project goal, stable architecture, and working rules. This file tracks volatile implementation status and context a future AI would otherwise need to rediscover.
 
+## Viewer and session engine
+
+Begin with the [engine](../crates/session-engine/README.md), [source transactions](relay.md#local-snapshotfollow-service),
+[client delivery](viewer-session-updates.md) and [measurements](viewer-performance.md).
+Build the host, Viewer and SDK together. Snapshot protocol 2 carries ordered
+record edits, Viewer protocol 5 carries keyed resource and live-output updates,
+and SDK protocol 37 includes typed feeds. Normalized text declares `text_update`.
+
+`SessionState` owns the observations and logical items for a committed session.
+Embedded readers pass typed frames through a bounded channel. Compatible SQLite
+edits preserve identity. Unknown dependencies and structural edits fall back
+to a fresh projection or source image. The host serializes publication per
+session and keeps immutable subscription baselines. Browser and SDK readers
+apply items and order edits atomically. Pending native output is transient and
+scoped to the provider instance and session.
+
+The CLI and Viewer read the same messages, turns and assembled tools. Use
+`AgentClient::read_history` for an export, `AgentClient::load_session` for
+a static conversation, and SDK `Session::follow` for local live history.
+Keep provider data separate from disposable views. Full scans remain possible
+for SQLite change detection, history expansion and cross-session dependencies.
+
 ## Current Status
 
 The local desktop’s **Settings → Tools** and `tokn-session tools` group the host
@@ -438,7 +460,7 @@ first parent prompt through Queue admission. The daemon verifies support on
 the selected runtime before creating the native session. Prepared recovery
 matches the same set of names after restart. Saved permissions, ordinary
 child tools, and later prompts keep their existing native settings.
-Viewer API protocol 36 shares Send and exact input receipt preparation and
+SDK protocol 37 shares Send and exact input receipt preparation and
 lookup across local and authorized hosted connections. The SDK can bind to
 an authenticated remote command sender. The desktop Viewer uses the SDK for
 local history, subscriptions, live interactions, session drafts, and runtime
@@ -756,7 +778,7 @@ explicit publication step.
 versions already on crates.io. `--list` checks only; `--dry-run` verifies without
 uploading; the default publishes pending crates through Cargo.
 
-Viewer protocol revision 4 uses `open_session_list` for filtered root sessions
+Viewer protocol revision 5 uses `open_session_list` for filtered root sessions
 and expanded child lists. The host pushes changed summaries with SHA-256
 revisions in `sessions` and the keys of sessions leaving the window in
 `removed_keys`. The frontend sorts loaded sessions and reuses complete lists
@@ -781,7 +803,7 @@ and remote desktop each use one scoped SSE stream per machine connection.
 Desktop Local uses the same commands through Tauri. Opening defaults to the
 latest three user turns at Steps. Groups, tool display payloads and source
 inspection remain independently demand-loaded.
-Cold source startup runs outside the shared subscription lock, and initial
+Source I/O and projection run outside the subscription registry lock. Initial
 source windows now contain three user turns plus dependency/attention context.
 Codex window readers scan backward to explicit turn starts, normalize only the
 latest three turns, and prepend older turns on request. Split tool outputs widen
@@ -1262,9 +1284,8 @@ pages preserve the previously loaded count instead of reverting to 40 rows;
 old selection/detail identities are invalidated at that commit. Failed resets
 retain the view and retry as replacements. Native remains optional and bounded in
 Inspector. Automatic now uses durable indexed unread tracking; External unread
-tracking remains process-local. The v1 append/reset contract still
-requires replacement generations for mutable OpenCode records; avoiding those
-resets would need a record-update protocol and stable viewer event identities.
+tracking remains process-local. The snapshot service can patch compatible
+OpenCode and ZCode rows in place and preserve generation-scoped keys.
 
 `tokn-session-relay` follows Codex, Pi, OpenCode, ZCode, Qoder, Grok Build,
 WorkBuddy, and DSH. It requires an output subcommand:
@@ -1710,9 +1731,8 @@ expanded.
 Encrypted and provider-redacted reasoning remain opaque in the timeline; a
 redaction is visible metadata rather than a hidden event.
 
-The Tauri backend calls `tokn-session-client`, `tokn-session-core`, and
-`tokn-session-render` directly from async commands for local providers, and uses
-received Relay snapshots for covered providers. It does not parse CLI output.
+Desktop Local uses the daemon's Viewer service. The session engine projects
+provider history for both the native and HTTP command surfaces.
 The frontend receives source-neutral snake-case
 DTOs with opaque, source-aware session keys. Session and event pages keep IPC
 responses bounded, including tool-card command and query fields, while expanded
@@ -1774,11 +1794,10 @@ sessions`, `Checking for changes`, `Loading details`, `Queued`, or `Up to date`.
 an already indexed Codex or Pi rollout file says `Checking for changes`.
 Its bell opens a
 non-modal operational center with every provider's state, readable warnings,
-and a durable `completed / total` detail count for its current catalog
-baseline. Only the provider owning the current bounded body job is shown as
-loading; providers with work waiting behind it are queued. The fraction derives
-from staged source-cursor generations plus unbaselined rows, so it survives a
-viewer restart and resets cleanly when a catalog establishes fresh body work.
+and a durable `completed / total` detail count for current sessions.
+`session_progress` stores one row per provider. Transactional triggers maintain
+present and pending counts. Source cursors record provider revisions. A
+separate generation rejects stale writes from an earlier read.
 The normal progress label is intentionally not a live announcement on every
 count tick. Retrying queues a coalesced wake for the existing scheduler and
 forces its next pass to be a catalog pass; it never starts a second competing
@@ -2165,7 +2184,7 @@ with /root` unless an actor is independently known. The first Codex
 `session_meta` owns the rollout; later copied session headers do not replace
 the normalizer or relay session identity.
 
-Reusable display formatting lives in `crates/render`. It depends on `core`, not on terminal libraries. The CLI uses it for linear output and the interactive browser uses its `EventDisplay` rows for collapsed summaries and expanded detail.
+Reusable display formatting lives in `crates/render`. It uses `core` and the session engine. The CLI uses it for linear output and the interactive browser uses its `EventDisplay` rows for collapsed summaries and expanded detail.
 
 Pretty rendering also prefers compact semantic tool lines, such as:
 

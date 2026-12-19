@@ -13,6 +13,16 @@ pub struct NormalizedRecord {
   pub events: Vec<AgentEvent>,
 }
 
+impl NormalizedRecord {
+  /// The native payload belongs to all siblings. Apply this before slicing a
+  /// record so that a hidden sibling outside the selected range stays private.
+  pub fn redact_native(&mut self) {
+    if self.events.iter().any(|event| !event.allows_native_detail()) {
+      self.native = None;
+    }
+  }
+}
+
 #[derive(Debug)]
 pub struct LoadedSessionRecords {
   pub reference: SessionRef,

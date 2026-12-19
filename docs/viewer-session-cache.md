@@ -94,6 +94,13 @@ truncate staged data before releasing credit, and the last owner releases the
 journal. A quota error preserves the last committed history. These budgets are
 resource controls, not a maximum lifetime session size.
 
+Retained source revisions share observations and logical items with the
+preceding revision. Readers commit a complete batch of replacements and
+appends atomically. The source journal keeps at most 128 compatible edits
+and 4 MiB in its overlay. The shared index budget accounts for the encoded
+edits until the last reader drops them. Structural changes rebuild the journal.
+See [source delivery](relay.md#local-snapshotfollow-service).
+
 Initial reads and some source rewrites may transiently normalize the entire
 selected source. Codex/Pi normalizers keep
 their append cursors, while mutable SQLite providers still scan a consistent

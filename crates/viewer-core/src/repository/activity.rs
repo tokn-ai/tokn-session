@@ -2,11 +2,12 @@
 //! JSONL readers retain decoding cursors, never completed transcript records.
 use std::{collections::HashMap, time::Instant};
 
-use sha2::{Digest, Sha256};
-use tokn_session_core::{
-  AgentEvent, LifecycleScope, MessageDelivery, MessageEvent, Phase, Provider, Role, ToolRecordKind,
-};
-use tokn_session_index::SessionPresentation;
+use tokn_session_core::{AgentEvent, Provider, Role};
+#[cfg(test)]
+use tokn_session_core::{LifecycleScope, MessageDelivery, Phase};
+pub(crate) use tokn_session_engine::Activity;
+#[cfg(test)]
+use tokn_session_engine::ActivitySummary;
 
 use crate::{
   model::{SessionLocator, ViewerProvider},
@@ -14,275 +15,6 @@ use crate::{
 };
 
 const MAX_QUESTION_STATE_BYTES: usize = 8 * 1024 * 1024;
-
-/// Only the first nonempty display line survives streaming. Whitespace and
-/// line boundaries can cross chunks; no complete message text is retained.
-#[derive(Clone, Default)]
-struct AssistantLine {
-  text: String,
-  chars: usize,
-  pending_space: bool,
-  complete: bool,
-}
-
-impl AssistantLine {
-  fn append(&mut self, fragment: &str) {
-    if self.complete {
-      return;
-    }
-    for character in fragment.chars() {
-      if character == '\n' {
-        if !self.text.is_empty() {
-          self.complete = true;
-          break;
-        }
-        self.pending_space = false;
-      } else if character.is_whitespace() {
-        self.pending_space = !self.text.is_empty();
-      } else {
-        if self.pending_space && self.chars < 240 {
-          self.text.push(' ');
-          self.chars += 1;
-        }
-        self.pending_space = false;
-        if self.chars < 240 {
-          self.text.push(character);
-          self.chars += 1;
-        }
-        if self.chars == 240 {
-          self.complete = true;
-          break;
-        }
-      }
-    }
-  }
-
-  fn preview(&self) -> Option<&str> {
-    (!self.text.is_empty()).then_some(self.text.as_str())
-  }
-}
-
-#[derive(Clone)]
-struct AssistantStream {
-  provider: Provider,
-  // Exact identity matching stays bounded even if provider IDs are huge.
-  message_id: Option<[u8; 32]>,
-  delivery: MessageDelivery,
-  line: AssistantLine,
-}
-
-#[derive(Clone)]
-pub(crate) struct Activity {
-  pub final_count: u64,
-  pub running: bool,
-  active_turn: Option<[u8; 32]>,
-  last_final_id: Option<[u8; 32]>,
-  assistant_stream: Option<AssistantStream>,
-  pub presentation: SessionPresentation,
-  questions: crate::questions::Questions,
-  pub question_attention: crate::model::QuestionAttention,
-}
-
-impl Default for Activity {
-  fn default() -> Self {
-    Self {
-      final_count: 0,
-      running: false,
-      active_turn: None,
-      last_final_id: None,
-      assistant_stream: None,
-      presentation: SessionPresentation {
-        latest_message: Some("null".into()),
-        ..Default::default()
-      },
-      questions: Default::default(),
-      question_attention: Default::default(),
-    }
-  }
-}
-
-impl Activity {
-  pub fn from_loaded(loaded: tokn_session_core::LoadedSession, session_id: &str) -> Result<Self, String> {
-    if loaded.reference.id != session_id {
-      return Err("Session activity owner changed".into());
-    }
-    let mut activity = Self {
-      presentation: SessionPresentation {
-        title: loaded.reference.title.map(|v| v.chars().take(160).collect()),
-        preview: loaded.reference.preview.map(|v| v.chars().take(240).collect()),
-        latest_message: Some("null".into()),
-      },
-      ..Self::default()
-    };
-    for event in &loaded.events {
-      activity.observe(event);
-    }
-    Ok(activity)
-  }
-
-  pub fn observe(&mut self, event: &AgentEvent) {
-    if event.is_hidden() {
-      return;
-    }
-    let response_cancelled = event.is_response_cancelled();
-    if response_cancelled {
-      self.assistant_stream = None;
-    }
-    match event {
-      AgentEvent::Lifecycle(lifecycle) if lifecycle.phase == Phase::Started => self.assistant_stream = None,
-      AgentEvent::Message(message) if message.role == Role::User => self.assistant_stream = None,
-      AgentEvent::ToolCall(tool)
-        if tool.record_kind == ToolRecordKind::Invocation
-          && self
-            .assistant_stream
-            .as_ref()
-            .is_some_and(|stream| stream.message_id.is_none()) =>
-      {
-        self.assistant_stream = None
-      }
-      AgentEvent::Error(_) | AgentEvent::SessionStarted(_) => self.assistant_stream = None,
-      _ => {}
-    }
-    if let AgentEvent::Message(message) = event
-      && message.role == Role::Assistant
-    {
-      self.observe_assistant(message);
-    }
-    self.questions.observe(event, 0);
-    self.question_attention = self.questions.summary();
-    match event {
-      AgentEvent::Lifecycle(l) if matches!(l.scope, LifecycleScope::Turn) => {
-        let identity: [u8; 32] = Sha256::digest(l.turn_id.as_bytes()).into();
-        if l.phase == Phase::Started {
-          self.active_turn = Some(identity);
-          self.running = true;
-        } else if l.phase == Phase::Finished && self.active_turn.is_none_or(|id| id == identity) {
-          self.running = false;
-          self.active_turn = None;
-          self.assistant_stream = None;
-        }
-      }
-      AgentEvent::Message(m)
-        if m.role == Role::Assistant && m.delivery == MessageDelivery::Final && m.phase == Phase::Finished =>
-      {
-        let identity: Option<[u8; 32]> = m.message_id.as_ref().map(|id| Sha256::digest(id.as_bytes()).into());
-        if identity.is_none() || identity != self.last_final_id {
-          self.final_count = self.final_count.saturating_add(1);
-        }
-        self.last_final_id = identity;
-        self.running = false;
-        self.active_turn = None;
-      }
-      // Providers without turn lifecycle records can still expose active work.
-      AgentEvent::ToolCall(t) if matches!(t.record_kind, ToolRecordKind::Invocation | ToolRecordKind::Progress) => {
-        self.running = true
-      }
-      AgentEvent::Reasoning(_) => self.running = true,
-      _ if response_cancelled => {
-        self.running = false;
-        self.active_turn = None;
-      }
-      AgentEvent::Error(_) => {
-        self.running = false;
-        self.active_turn = None;
-      }
-      AgentEvent::Message(m)
-        if m.role == Role::Assistant && m.delivery == MessageDelivery::Final && m.phase != Phase::Finished =>
-      {
-        self.running = true
-      }
-      AgentEvent::Message(m) if m.role == Role::Assistant && m.delivery == MessageDelivery::Commentary => {
-        self.running = true
-      }
-      _ => {}
-    }
-  }
-
-  fn observe_assistant(&mut self, message: &MessageEvent) {
-    let fragments = matches!(message.provider, Provider::Codex | Provider::Dsh);
-    let identity: Option<[u8; 32]> = message
-      .message_id
-      .as_ref()
-      .map(|id| Sha256::digest(id.as_bytes()).into());
-    let mut stream = if fragments && message.phase == Phase::Delta {
-      self
-        .assistant_stream
-        .take()
-        .filter(|stream| stream.provider == message.provider && stream.message_id == identity)
-    } else {
-      None
-    }
-    .unwrap_or_else(|| AssistantStream {
-      provider: message.provider,
-      message_id: identity,
-      delivery: message.delivery,
-      line: AssistantLine::default(),
-    });
-    if message.delivery != MessageDelivery::Unspecified {
-      stream.delivery = message.delivery;
-    }
-    stream.line.append(&message.text);
-    // Codex/DSH deltas append fragments. OpenCode/ZCode deltas and all other
-    // providers contain snapshots, so they replace the compact line. A finished
-    // canonical snapshot replaces any partial accumulated stream as well.
-    self.presentation.latest_message = Some(
-      serde_json::json!({
-        "message_id": message.message_id.as_ref().map(|id| id.chars().take(256).collect::<String>()),
-        "delivery": stream.delivery,
-        "phase": message.phase,
-        "preview": stream.line.preview(),
-      })
-      .to_string(),
-    );
-    self.assistant_stream = (fragments && message.phase != Phase::Finished).then_some(stream);
-  }
-
-  pub fn marker(&self) -> String {
-    format!(
-      "session-activity.v4.{}.{}.{}.{}",
-      self.final_count,
-      u8::from(self.running),
-      self.question_attention.required_count,
-      self.question_attention.available_count
-    )
-  }
-
-  pub fn from_marker(marker: Option<&str>) -> Option<Self> {
-    let marker = marker?;
-    if let Some(body) = marker
-      .strip_prefix("session-activity.v4.")
-      .or_else(|| marker.strip_prefix("session-activity.v3."))
-    {
-      let parts: Vec<_> = body.split('.').collect();
-      if parts.len() != 4 {
-        return None;
-      }
-      return Some(Self {
-        final_count: parts[0].parse().ok()?,
-        running: match parts[1] {
-          "0" => false,
-          "1" => true,
-          _ => return None,
-        },
-        question_attention: crate::model::QuestionAttention {
-          required_count: parts[2].parse().ok()?,
-          available_count: parts[3].parse().ok()?,
-        },
-        ..Default::default()
-      });
-    }
-    let (count, running) = marker.strip_prefix("final-replies.v2.")?.split_once('.')?;
-    Some(Self {
-      final_count: count.parse().ok()?,
-      running: match running {
-        "0" => false,
-        "1" => true,
-        _ => return None,
-      },
-      ..Default::default()
-    })
-  }
-}
 
 enum Reader {
   Codex(Box<tokn_session_codex::CodexHistoryProjectionReader>),
@@ -381,7 +113,7 @@ impl ActivityReaders {
           for event in record.events {
             entry.activity.observe(&event);
             if matches!(event, AgentEvent::QuestionRequest(_) | AgentEvent::Lifecycle(_))
-              && entry.activity.questions.retained_bytes() > max_question_bytes
+              && entry.activity.questions().retained_bytes() > max_question_bytes
             {
               // Preserve the last published attention instead of silently
               // dropping unanswered identities to make the cache fit.
@@ -458,6 +190,7 @@ mod tests {
 
   fn message(role: Role, delivery: MessageDelivery, phase: Phase) -> AgentEvent {
     AgentEvent::Message(MessageEvent {
+      text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
       images: Vec::new(),
       provenance: None,
@@ -524,7 +257,7 @@ mod tests {
           activity.observe(&event);
         }
         assert!(!activity.running);
-        assert!(activity.active_turn.is_none());
+        assert!(!activity.has_active_turn());
         assert_eq!(activity.question_attention, Default::default());
         assert_eq!(activity.final_count, 0);
       }
@@ -552,7 +285,7 @@ mod tests {
         activity.observe(&event);
       }
       assert!(activity.running);
-      assert_eq!(activity.active_turn, Some(Sha256::digest(b"turn").into()));
+      assert!(activity.is_active_turn("turn"));
       assert_eq!(activity.question_attention.required_count, 1);
       assert_eq!(activity.final_count, 0);
     }
@@ -583,8 +316,8 @@ mod tests {
     }
     assert!(saw_work);
     assert!(!activity.running);
-    assert!(activity.active_turn.is_none());
-    assert!(activity.assistant_stream.is_none());
+    assert!(!activity.has_active_turn());
+    assert!(activity.streaming_first_line().is_none());
     assert_eq!(activity.final_count, 0);
   }
 
@@ -636,8 +369,8 @@ mod tests {
             !activity.running,
             "zcode={zcode}, cancelled={cancelled}, recovered={recovered}"
           );
-          assert!(activity.active_turn.is_none());
-          assert!(activity.assistant_stream.is_none());
+          assert!(!activity.has_active_turn());
+          assert!(activity.streaming_first_line().is_none());
           assert_eq!(activity.final_count, 0);
         }
       }
@@ -659,8 +392,9 @@ mod tests {
       .unwrap();
       activity.observe(&diagnostic);
       assert!(activity.running);
-      assert_eq!(activity.active_turn, Some(Sha256::digest(b"existing-turn").into()));
-      assert!(activity.assistant_stream.is_some());
+      assert!(activity.is_active_turn("existing-turn"));
+      assert_eq!(latest(&activity)["preview"], "Partial reply");
+      assert!(activity.streaming_first_line().is_none());
     }
     let tool = tokn_session_opencode::OpenCodeLiveNormalizer::normalize_line(
       &json!({
@@ -691,8 +425,8 @@ mod tests {
       activity.observe(&event);
     }
     assert!(!activity.running);
-    assert!(activity.active_turn.is_none());
-    assert!(activity.assistant_stream.is_none());
+    assert!(!activity.has_active_turn());
+    assert!(activity.streaming_first_line().is_none());
   }
 
   #[test]
@@ -766,6 +500,9 @@ mod tests {
     let mut event = message(Role::Assistant, MessageDelivery::Unspecified, phase);
     if let AgentEvent::Message(message) = &mut event {
       message.provider = provider;
+      if matches!(provider, Provider::Codex | Provider::Dsh) && phase == Phase::Delta {
+        message.text_update = tokn_session_core::TextUpdate::Append;
+      }
       message.message_id = id.map(str::to_owned);
       message.text = text.to_owned();
     }
@@ -804,7 +541,7 @@ mod tests {
       "Canonical final reply\nFull details",
     ));
     assert_eq!(latest(&activity)["preview"], "Canonical final reply");
-    assert!(activity.assistant_stream.is_none());
+    assert!(activity.streaming_first_line().is_none());
   }
 
   #[test]
@@ -844,7 +581,7 @@ mod tests {
       activity.observe(&text_message(provider, Some("same"), phase, "First"));
       activity.observe(&text_message(provider, Some("same"), phase, "First complete"));
       assert_eq!(latest(&activity)["preview"], "First complete");
-      assert!(activity.assistant_stream.is_none());
+      assert!(activity.streaming_first_line().is_none());
     }
   }
 
@@ -855,13 +592,10 @@ mod tests {
       activity.observe(&text_message(provider, None, Phase::Delta, "😀"));
       activity.observe(&text_message(provider, None, Phase::Delta, &"😀".repeat(1000)));
       assert_eq!(latest(&activity)["preview"].as_str().unwrap().chars().count(), 240);
-      let stream = activity.assistant_stream.as_ref().unwrap();
-      assert_eq!(stream.line.text.chars().count(), 240);
+      let stream = activity.streaming_first_line().unwrap();
+      assert_eq!(stream.chars().count(), 240);
       activity.observe(&text_message(provider, None, Phase::Delta, "never retained"));
-      assert_eq!(
-        activity.assistant_stream.as_ref().unwrap().line.text.chars().count(),
-        240
-      );
+      assert_eq!(activity.streaming_first_line().unwrap().chars().count(), 240);
     }
   }
 
@@ -883,7 +617,7 @@ mod tests {
     assert_eq!(activity.final_count, 1);
     activity.observe(&lifecycle("current", LifecycleScope::Turn, Phase::Finished));
     assert!(!activity.running);
-    let restored = Activity::from_marker(Some(&activity.marker())).unwrap();
+    let restored = ActivitySummary::parse(Some(&activity.marker())).unwrap();
     assert_eq!(restored.final_count, 1);
     assert!(!restored.running);
   }
@@ -906,14 +640,20 @@ mod tests {
   }
 
   #[test]
-  fn activity_markers_preserve_legacy_counts_while_writing_the_reconciled_version() {
-    for version in [3, 4] {
-      let activity = Activity::from_marker(Some(&format!("session-activity.v{version}.12.1.2.3"))).unwrap();
-      assert_eq!(activity.final_count, 12);
-      assert!(activity.running);
-      assert_eq!(activity.question_attention.required_count, 2);
-      assert_eq!(activity.question_attention.available_count, 3);
-      assert_eq!(activity.marker(), "session-activity.v4.12.1.2.3");
+  fn activity_totals_are_complete_current_and_read_only() {
+    let activity = ActivitySummary::parse(Some("session-activity.v4.12.1.2.3")).unwrap();
+    assert_eq!(activity.final_count, 12);
+    assert!(activity.running);
+    assert_eq!(activity.question_attention.required_count, 2);
+    assert_eq!(activity.question_attention.available_count, 3);
+    assert_eq!(activity.marker(), "session-activity.v4.12.1.2.3");
+    for marker in [
+      "session-activity.v3.12.1.2.3",
+      "session-activity.v4.1.0.0",
+      "session-activity.v4.1.0.0.0.0",
+      "session-activity.v4.0.2.1.0",
+    ] {
+      assert!(ActivitySummary::parse(Some(marker)).is_none());
     }
   }
 

@@ -44,11 +44,7 @@ fn seed_completed_marker(index: &SessionIndex, provider: ViewerProvider, header:
   let session = session_metadata_from_header(&source_key, header.clone(), Some(marker.into()), false).unwrap();
   index
     .replace_sources(&[SourceReplacement::new(
-      SourceState::new(
-        source_key,
-        completed_body_cursor(&source_cursor(provider, &header.path).unwrap()),
-        0,
-      ),
+      SourceState::new(source_key, source_cursor(provider, &header.path).unwrap(), 0),
       vec![session],
     )])
     .unwrap();
@@ -120,7 +116,7 @@ fn empty_rollouts_do_not_fail_background_indexing_and_resume_when_written() {
   assert_eq!(inner.load_calls.load(Ordering::SeqCst), 1);
   let row = indexed_row(&index, ViewerProvider::Codex, &header);
   assert_eq!(
-    Activity::from_marker(row.attention_marker.as_deref())
+    ActivitySummary::parse(row.attention_marker.as_deref())
       .unwrap()
       .final_count,
     1
@@ -252,7 +248,7 @@ fn provider_outcome_upgrade_repairs_unchanged_activity_once_without_unread_repli
     .unwrap();
     index
       .replace_sources(&[SourceReplacement::new(
-        SourceState::new(source, completed_body_cursor(&old_raw), 0),
+        SourceState::new(source, old_raw.clone(), 0),
         vec![metadata],
       )])
       .unwrap();
@@ -267,7 +263,7 @@ fn provider_outcome_upgrade_repairs_unchanged_activity_once_without_unread_repli
     let service = ViewerService::new_with_index(repository.clone(), index.clone());
     service.refresh_session_index().unwrap();
     let repaired = indexed_row(&index, provider, &header);
-    let activity = Activity::from_marker(repaired.attention_marker.as_deref()).unwrap();
+    let activity = ActivitySummary::parse(repaired.attention_marker.as_deref()).unwrap();
     assert_eq!(activity.running, expected_running, "{provider:?}");
     assert_eq!(activity.final_count, 0);
     assert_eq!(repaired.seen_at_ms, Some(123));
@@ -334,7 +330,7 @@ fn assert_pi_body_upgrade(old_prefix: &str) {
   .unwrap();
   index
     .replace_sources(&[SourceReplacement::new(
-      SourceState::new(source, completed_body_cursor(&old_raw), 0),
+      SourceState::new(source, old_raw.clone(), 0),
       vec![metadata],
     )])
     .unwrap();
@@ -349,7 +345,7 @@ fn assert_pi_body_upgrade(old_prefix: &str) {
   service.refresh_session_index().unwrap();
   let repaired = indexed_row(&index, ViewerProvider::Pi, &header);
   assert_eq!(repaired.body_title.as_deref(), Some("Existing name"));
-  let activity = Activity::from_marker(repaired.attention_marker.as_deref()).unwrap();
+  let activity = ActivitySummary::parse(repaired.attention_marker.as_deref()).unwrap();
   assert!(!activity.running);
   assert_eq!(activity.final_count, 0);
   assert_eq!(repaired.seen_at_ms, Some(123));
@@ -425,7 +421,7 @@ fn cold_large_source_completion_reconciles_activity_after_an_offline_append() {
 }
 
 #[test]
-fn legacy_running_marker_reconciles_even_when_the_completed_source_cursor_matches() {
+fn invalid_marker_reconciles_even_when_the_completed_source_cursor_matches() {
   let directory = tempfile::tempdir().unwrap();
   let path = directory.path().join("stale.jsonl");
   std::fs::write(&path, "completed source with an already-matching cursor").unwrap();
@@ -454,12 +450,12 @@ fn legacy_running_marker_reconciles_even_when_the_completed_source_cursor_matche
   assert_eq!(
     repository.inner.load_calls.load(Ordering::SeqCst),
     1,
-    "the legacy repair runs once"
+    "the repair runs once"
   );
 }
 
 #[test]
-fn legacy_running_marker_keeps_confirmed_active_work_running() {
+fn invalid_marker_keeps_confirmed_active_work_running() {
   let directory = tempfile::tempdir().unwrap();
   let path = directory.path().join("active.jsonl");
   std::fs::write(&path, "active source").unwrap();
@@ -486,7 +482,7 @@ fn legacy_running_marker_keeps_confirmed_active_work_running() {
 
 #[test]
 fn cold_idle_and_unbaselined_histories_do_not_require_body_reads() {
-  for marker in [Some("session-activity.v3.2.0.0.0"), None] {
+  for marker in [Some("session-activity.v4.2.0.0.0"), None] {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("historical.jsonl");
     std::fs::write(&path, "unrelated historical source").unwrap();

@@ -418,11 +418,7 @@ fn legacy_cached_paths_are_verified_before_registration_and_preserve_spaces() {
         vec![],
       ),
       SourceReplacement::new(
-        SourceState::new(
-          key.source_key(),
-          completed_body_cursor(&source_cursor(provider, &session.path).unwrap()),
-          0,
-        ),
+        SourceState::new(key.source_key(), source_cursor(provider, &session.path).unwrap(), 0),
         vec![cached],
       ),
     ])

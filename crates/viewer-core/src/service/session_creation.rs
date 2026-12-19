@@ -897,10 +897,7 @@ impl HistoryPublisher {
       .source_state(&index_catalog_source_key(provider))
       .map_err(|error| error.to_string())?
       .is_some();
-    let changed = previous
-      .as_ref()
-      .and_then(|state| indexed_source_raw_cursor(&state.cursor))
-      != Some(before.as_str());
+    let changed = previous.as_ref().map(|state| state.cursor.as_str()) != Some(before.as_str());
     let mut metadata = Vec::with_capacity(headers.len());
     for header in headers {
       let session_key = IndexedSessionKey::new(source.provider.clone(), source.source_key.clone(), header.id.clone());
@@ -916,11 +913,8 @@ impl HistoryPublisher {
     if source_cursor(provider, &path)? != before {
       return Ok(None);
     }
-    let replacement = SourceReplacement::new(
-      SourceState::new(source, pending_body_cursor(&before), current_time_ms()),
-      metadata,
-    )
-    .with_source_cursor_precondition(source_cursor_precondition(previous.as_ref()));
+    let replacement = SourceReplacement::new(SourceState::new(source, before.clone(), current_time_ms()), metadata)
+      .with_source_cursor_precondition(source_cursor_precondition(previous.as_ref()));
     match self.index.replace_sources(&[replacement]) {
       Ok(_) => {}
       Err(SessionIndexError::SourceCursorConflict { .. }) => return Ok(None),

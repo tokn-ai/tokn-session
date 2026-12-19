@@ -15,8 +15,8 @@ fn turn(id: usize) -> RelayRecord {
     id,
     json!([
       {"type":"lifecycle", "provider":"codex", "turn_id":format!("turn-{id}"), "scope":"turn", "phase":"started", "native":{}},
-      {"type":"message", "provider":"codex", "message_id":format!("user-{id}"), "role":"user", "delivery":"unspecified", "phase":"finished", "text":format!("prompt {id}")},
-      {"type":"message", "provider":"codex", "message_id":format!("assistant-{id}"), "role":"assistant", "delivery":"final", "phase":"finished", "text":"x".repeat(64 * 1024)},
+      {"type":"message","text_update":"snapshot", "provider":"codex", "message_id":format!("user-{id}"), "role":"user", "delivery":"unspecified", "phase":"finished", "text":format!("prompt {id}")},
+      {"type":"message","text_update":"snapshot", "provider":"codex", "message_id":format!("assistant-{id}"), "role":"assistant", "delivery":"final", "phase":"finished", "text":"x".repeat(64 * 1024)},
       {"type":"usage", "provider":"codex", "kind":"model_call", "input_tokens":10, "output_tokens":20, "native":{}}
     ]),
   )
@@ -34,7 +34,7 @@ fn journal_retains_offsets_instead_of_history_payloads_and_keeps_committed_prefi
   assert!(history.bytes > 640 * 1024);
   let journal = history.journal.lock().unwrap();
   let retained = journal.index.capacity() * std::mem::size_of::<RecordIndex>()
-    + journal.turns.capacity() * std::mem::size_of::<TurnIndex>();
+    + journal.turns.capacity() * std::mem::size_of::<PromptPosition>();
   assert!(retained < 4096, "journal retains only indexes, not old message bodies");
   drop(journal);
   history.append(&[turn(10)]).unwrap();
@@ -70,10 +70,46 @@ fn appended_prompt_cannot_change_an_older_snapshots_turn_boundaries() {
     .unwrap();
   let older = history.clone();
   history.append(&[record(5, json!([
-    {"type":"message", "provider":"codex", "message_id":"pending-user", "role":"user", "delivery":"unspecified", "phase":"finished", "text":"next"}
+    {"type":"message","text_update":"snapshot", "provider":"codex", "message_id":"pending-user", "role":"user", "delivery":"unspecified", "phase":"finished", "text":"next"}
   ]))]).unwrap();
   assert_eq!(older.window_start(None, None), 4);
   assert_eq!(history.window_start(None, None), 8);
+}
+
+#[test]
+fn finishing_the_tail_retires_questions_without_changing_an_earlier_reader() {
+  let question = record(
+    0,
+    json!([{
+      "type":"question_request","provider":"opencode","request_id":"r","phase":"finished",
+      "questions":[{"id":"q","question":"Choose?","allows_free_text":true,"is_secret":false}],"native":{}
+    }]),
+  );
+  let reply = |phase: &str| {
+    let mut row = record(
+      1,
+      json!([{
+        "type":"message","provider":"opencode","message_id":"m","role":"assistant",
+        "delivery":"final","phase":phase,"text_update":"snapshot","text":"complete"
+      }]),
+    );
+    row.session.provider = Provider::OpenCode;
+    row
+  };
+  let mut history = History::new().unwrap();
+  history.append(&[question.clone(), reply("delta")]).unwrap();
+  let old = history.clone();
+  assert!(history.replace(1, &reply("finished"), 2).unwrap());
+  assert_eq!(history.questions.first_index(), None);
+  assert_eq!(old.questions.first_index(), Some(0));
+  assert!(!history.replace(1, &reply("delta"), 3).unwrap());
+  assert_eq!(history.replacements_after(1).collect::<Vec<_>>(), [1]);
+
+  // A final reply recorded before a later question cannot retire that question.
+  let mut reordered = History::new().unwrap();
+  reordered.append(&[reply("delta"), question]).unwrap();
+  assert!(!reordered.replace(0, &reply("finished"), 2).unwrap());
+  assert_eq!(reordered.questions.first_index(), Some(1));
 }
 
 #[test]
@@ -89,7 +125,7 @@ fn outstanding_questions_retain_navigation_context_without_mutating_old_snapshot
     .append(&[record(0, serde_json::to_value(events).unwrap())])
     .unwrap();
   for index in 1..8 {
-    history.append(&[record(index, json!([{"type":"message","provider":"codex","message_id":format!("user-{index}"),"role":"user","delivery":"unspecified","phase":"finished","text":"ordinary follow-up"}]))]).unwrap();
+    history.append(&[record(index, json!([{"type":"message","text_update":"snapshot","provider":"codex","message_id":format!("user-{index}"),"role":"user","delivery":"unspecified","phase":"finished","text":"ordinary follow-up"}]))]).unwrap();
   }
   assert_eq!(history.window_start(None, None), 0);
   let before = history.clone();
@@ -193,7 +229,7 @@ fn replacement_keeps_expanded_turn_span_and_fallback_uses_complete_records() {
 fn hidden_users_do_not_count_and_no_user_history_is_paged() {
   let mut history = History::new().unwrap();
   let rows: Vec<_> = (0..650).map(|id| record(id, json!([
-    {"type":"message", "provider":"pi", "role":"user", "delivery":"unspecified", "phase":"finished", "text":"hidden", "provenance":{"source":null,"display":false}}
+    {"type":"message","text_update":"snapshot", "provider":"pi", "role":"user", "delivery":"unspecified", "phase":"finished", "text":"hidden", "provenance":{"source":null,"display":false}}
   ]))).collect();
   history.append(&rows).unwrap();
   assert_eq!(history.window_start(None, None), 350);

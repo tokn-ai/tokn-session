@@ -1,7 +1,7 @@
 //! Associate recorded goal work and its outcome with one explicit Codex turn.
 //! The prompt can precede task_started. The goal clock belongs to the goal
 //! receipt and can differ from the work disclosure's elapsed time.
-use super::{AgentEvent, EventSummary, MessageDelivery, Phase, Provider, Role, TimelineEntry};
+use super::{AgentEvent, EventSummary, Events, MessageDelivery, Phase, Provider, Role, TimelineEntry};
 use crate::model::GoalPresentation;
 use std::collections::{BTreeMap, HashMap};
 use tokn_session_core::LifecycleScope;
@@ -24,10 +24,18 @@ struct Turn<'a> {
 }
 
 impl GoalProjection {
-  pub(super) fn new(events: &[AgentEvent]) -> Self {
+  pub(super) fn new(events: &Events) -> Self {
+    Self::from_position(events, 0)
+  }
+
+  pub(super) fn from_position(events: &Events, start: usize) -> Self {
     let mut projection = Self::default();
     let mut turn: Option<Turn<'_>> = None;
-    for (index, event) in events.iter().enumerate().filter(|(_, e)| !e.is_hidden()) {
+    for index in start..events.len() {
+      let event = events.display_event(index);
+      if event.is_hidden() || events.anchor(index) != Some(index) {
+        continue;
+      }
       match event {
         AgentEvent::SessionStarted(_) => {
           projection.finish(turn.take(), index);

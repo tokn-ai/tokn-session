@@ -12,7 +12,7 @@ pub(super) struct ModelProjection {
 }
 
 impl ModelProjection {
-  pub fn new(events: &[AgentEvent], baseline: Option<&ModelObservation>) -> Self {
+  pub fn new(events: &Events, baseline: Option<&ModelObservation>) -> Self {
     let mut current = None;
     let mut catalog = None;
     let mut default_provider = None;
@@ -27,7 +27,7 @@ impl ModelProjection {
       }
       configured = current.is_some() && matches!(baseline.origin, ModelOrigin::Selection | ModelOrigin::Request);
     }
-    for (index, event) in events.iter().enumerate() {
+    for (index, event) in events.model_observations() {
       if event.is_hidden() {
         continue;
       }
@@ -120,7 +120,7 @@ impl ModelProjection {
         format!("{} → {}", change.previous.model_id, change.current.model_id)
       };
       summary.is_bookkeeping = false;
-      summary.model_change = Some(change.clone());
+      summary.model_change = Some(Box::new(change.clone()));
     }
     summary
   }
@@ -181,14 +181,14 @@ mod tests {
       fact(Some("second"), "same", ModelOrigin::Request),
       fact(Some("first"), "ignored", ModelOrigin::Catalog),
     ];
-    let projection = ModelProjection::new(&events, None);
+    let projection = ModelProjection::new(&project(&events), None);
     assert_eq!(projection.changes.len(), 1);
     assert!(projection.is_change(3));
     let current = projection.state.model.unwrap();
     assert_eq!(current.model_provider.as_deref(), Some("second"));
     assert_eq!(current.model_id, "same");
     assert_eq!(projection.state.source, ModelStateSource::Recorded);
-    let fallback = ModelProjection::new(&events[..1], None);
+    let fallback = ModelProjection::new(&project(&events[..1]), None);
     assert_eq!(fallback.state.source, ModelStateSource::Catalog);
     assert!(fallback.changes.is_empty());
   }
@@ -200,10 +200,10 @@ mod tests {
       fact(None, "same", ModelOrigin::Request),
       fact(None, "different", ModelOrigin::Request),
     ];
-    let unchanged = ModelProjection::new(&events[..2], None);
+    let unchanged = ModelProjection::new(&project(&events[..2]), None);
     assert_eq!(unchanged.state.model.unwrap().model_provider.as_deref(), Some("first"));
     assert!(unchanged.changes.is_empty());
-    let changed = ModelProjection::new(&events, None);
+    let changed = ModelProjection::new(&project(&events), None);
     assert!(changed.is_change(2));
     assert!(changed.state.model.unwrap().model_provider.is_none());
   }
@@ -217,9 +217,9 @@ mod tests {
       fact(Some("vendor"), "configured", ModelOrigin::Request),
       fact(Some("vendor"), "new-configured", ModelOrigin::Selection),
     ];
-    let fallback = ModelProjection::new(&events[..1], None);
+    let fallback = ModelProjection::new(&project(&events[..1]), None);
     assert_eq!(fallback.state.model.unwrap().model_id, "backend");
-    let projection = ModelProjection::new(&events, None);
+    let projection = ModelProjection::new(&project(&events), None);
     assert_eq!(projection.changes.len(), 1);
     assert!(projection.is_change(4));
     assert_eq!(projection.state.model.unwrap().model_id, "new-configured");
@@ -252,15 +252,15 @@ mod tests {
     }
     let events = [before, settings, after];
     let baseline = baseline(Some("vendor"), "prior", ModelOrigin::Selection);
-    let models = ModelProjection::new(&events, Some(&baseline));
+    let models = ModelProjection::new(&project(&events), Some(&baseline));
     assert!(models.is_change(1));
     let summary = models.summary(event_summary(&events, 1, &events[1]));
     assert_eq!(summary.event_key, encode_event_key(1));
     assert_eq!(summary.event_type, "model_changed");
     assert!(!summary.is_bookkeeping);
-    let group = trajectory_for_start_with_models(&events, 0, &models).unwrap();
-    assert_eq!(trajectory_source_event_indices(&group), vec![0]);
-    let later = trajectory_for_start_with_models(&events, 2, &models).unwrap();
-    assert_eq!(trajectory_source_event_indices(&later), vec![2]);
+    let group = trajectory_for_start_with_models(&project(&events), 0, &models).unwrap();
+    assert_eq!(group.sources.as_ref(), vec![0]);
+    let later = trajectory_for_start_with_models(&project(&events), 2, &models).unwrap();
+    assert_eq!(later.sources.as_ref(), vec![2]);
   }
 }

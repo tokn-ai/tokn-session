@@ -867,13 +867,20 @@ fn check_request_id(expected: Uuid, received: Uuid) -> Result<(), Error> {
   }
   Ok(())
 }
-/// Events hint that state changed. Read a new snapshot after reconnecting.
+/// Session updates carry revisioned data. Other events indicate which state to refresh.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
   Ready,
   ManagedSessionChanged(SessionSnapshot),
   SessionNotification(SessionNotification),
+  SessionUpdated(Box<crate::SessionDelta>),
+  HistoryReset {
+    session_key: Option<String>,
+  },
+  LiveOutputChanged {
+    session_key: Option<String>,
+  },
   /// Read pending interactions again. A missing key invalidates all observed sessions.
   InteractionsChanged {
     session_key: Option<String>,
@@ -892,7 +899,11 @@ impl Event {
     match self {
       Self::ManagedSessionChanged(snapshot) => snapshot.session_key.as_deref(),
       Self::SessionNotification(notification) => Some(&notification.session_key),
-      Self::InteractionsChanged { session_key } | Self::AppToolCallsChanged { session_key } => session_key.as_deref(),
+      Self::SessionUpdated(update) => Some(&update.session_key),
+      Self::HistoryReset { session_key }
+      | Self::LiveOutputChanged { session_key }
+      | Self::InteractionsChanged { session_key }
+      | Self::AppToolCallsChanged { session_key } => session_key.as_deref(),
       Self::Ready | Self::RuntimesChanged => None,
     }
   }
@@ -936,6 +947,36 @@ fn decode_event(event: DaemonEvent) -> Result<Option<Event>, Error> {
       serde_json::from_value(event.payload)
         .map_err(|_| Error::InvalidResponse("Invalid session notification.".into()))?,
     ),
+    "session-updated" => Event::SessionUpdated(
+      serde_json::from_value(event.payload).map_err(|_| Error::InvalidResponse("Invalid session update.".into()))?,
+    ),
+    "relay-changed" => {
+      #[derive(Deserialize)]
+      struct Change {
+        session_key: Option<String>,
+        reset: bool,
+      }
+      let change: Change =
+        serde_json::from_value(event.payload).map_err(|_| Error::InvalidResponse("Invalid history reset.".into()))?;
+      if !change.reset {
+        return Ok(None);
+      }
+      Event::HistoryReset {
+        session_key: change.session_key,
+      }
+    }
+    "session-live-output-changed" => {
+      #[derive(Deserialize)]
+      struct Change {
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        session_key: Option<String>,
+      }
+      let change: Change = serde_json::from_value(event.payload)
+        .map_err(|_| Error::InvalidResponse("Invalid live output notification.".into()))?;
+      Event::LiveOutputChanged {
+        session_key: change.session_key,
+      }
+    }
     "rpc-runtimes-changed" | "rpc-session-workers-changed" => Event::RuntimesChanged,
     "session-interactions-changed" => {
       #[derive(Deserialize)]
@@ -1551,7 +1592,30 @@ mod tests {
       decode_event(raw("session-notification", json!({"is_running": false}))),
       Err(Error::InvalidResponse(_))
     ));
-    assert!(decode_event(raw("relay-changed", json!({}))).unwrap().is_none());
+    assert!(
+      decode_event(raw("relay-changed", json!({"session_key":"opaque", "reset":false})))
+        .unwrap()
+        .is_none()
+    );
+    assert!(matches!(
+      decode_event(raw("relay-changed", json!({"session_key":null,"reset":true}))).unwrap(),
+      Some(Event::HistoryReset { session_key: None })
+    ));
+    for (event, payload) in [
+      ("relay-changed", json!({"session_key":"opaque","reset":true})),
+      ("session-live-output-changed", json!({"session_key":"opaque"})),
+    ] {
+      assert_eq!(
+        decode_event(raw(event, payload)).unwrap().unwrap().session_key(),
+        Some("opaque")
+      );
+    }
+    for name in ["session-updated", "session-live-output-changed", "relay-changed"] {
+      assert!(matches!(
+        decode_event(raw(name, json!({}))),
+        Err(Error::InvalidResponse(_))
+      ));
+    }
     let attention = decode_event(raw("session-interactions-changed", json!({"session_key":"opaque"})))
       .unwrap()
       .unwrap();

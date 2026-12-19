@@ -54,16 +54,19 @@ fn run() -> Result<(), String> {
       session_dir,
     } => {
       match scope {
-        ShowScope::SelfOnly => {
-          let loaded = AgentClient::load_session(source, session_dir, &session)?;
-          match format {
-            Format::Pretty => print!("{}", render_pretty(&loaded)),
-            Format::Jsonl => print!("{}", render_session_jsonl(&loaded)?),
+        ShowScope::SelfOnly => match format {
+          Format::Pretty => {
+            let state = AgentClient::load_session(source, session_dir, &session)?;
+            print!("{}", render_pretty(&state));
           }
-        }
+          Format::Jsonl => {
+            let history = AgentClient::read_history(source, session_dir, &session)?;
+            print!("{}", render_session_jsonl(&history)?);
+          }
+        },
         ShowScope::Tree => {
           let loaded = AgentClient::load_session_tree(source, session_dir, &session)?;
-          print!("{}", render_session_tree(&loaded));
+          print!("{}", render_session_tree(loaded));
         }
       }
       Ok(())
