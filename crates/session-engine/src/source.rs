@@ -25,7 +25,7 @@ pub(super) struct Record {
 pub(super) struct Source {
   pub events: Vector<Arc<AgentEvent>>,
   owners: Vector<usize>,
-  pub(super) records: Vector<Arc<Record>>,
+  pub(super) records: Vector<Record>,
   pub bytes: usize,
 }
 
@@ -121,12 +121,12 @@ impl Source {
       self.events.push_back(Arc::new(event));
       self.owners.push_back(self.records.len());
     }
-    self.records.push_back(Arc::new(Record {
+    self.records.push_back(Record {
       id: record.record_id.into(),
       range: start..self.events.len(),
       native,
       bytes,
-    }));
+    });
     Ok(())
   }
 
@@ -141,11 +141,9 @@ impl Source {
     let first = self.records.len();
     self.events.append(suffix.events.clone());
     self.owners.extend(suffix.owners.iter().map(|&owner| first + owner));
-    self.records.extend(suffix.records.iter().map(|record| {
-      Arc::new(Record {
-        range: base + record.range.start..base + record.range.end,
-        ..(**record).clone()
-      })
+    self.records.extend(suffix.records.iter().map(|record| Record {
+      range: base + record.range.start..base + record.range.end,
+      ..record.clone()
     }));
     Ok(())
   }
@@ -182,12 +180,12 @@ impl Source {
         changed = true;
       }
     }
-    self.records[position] = Arc::new(Record {
+    self.records[position] = Record {
       id: old.id.clone(),
       range: range.clone(),
       native,
       bytes,
-    });
+    };
     self.bytes = updated;
     Ok((range, changed))
   }

@@ -182,17 +182,18 @@ impl Events {
   }
 
   pub fn items_from(&self, position: usize) -> impl DoubleEndedIterator<Item = SessionItem<'_>> {
-    self
-      .projection
-      .order
-      .range(position..)
-      .map(|(&position, &anchor)| SessionItem {
+    let mut slots = self.projection.slots.focus();
+    (position..slots.len()).filter_map(move |position| {
+      let slot = *slots.index(position);
+      let anchor = slot.anchor;
+      slot.in_order.then(|| SessionItem {
         anchor,
         position,
         events: self,
         tool: self.tool(anchor),
         compaction: self.compaction(anchor),
       })
+    })
   }
 
   pub fn get_display(&self, index: usize) -> Option<&AgentEvent> {
@@ -214,7 +215,7 @@ impl Events {
   }
 
   pub fn anchor(&self, index: usize) -> Option<usize> {
-    self.projection.anchors.get(index).copied()
+    self.projection.slots.get(index).map(|slot| slot.anchor)
   }
 
   pub fn tool_anchor(&self, index: usize) -> Option<usize> {
@@ -235,7 +236,11 @@ impl Events {
   }
 
   pub fn has_item(&self, anchor: usize) -> bool {
-    self.tool(anchor).is_some() || self.projection.order.get(&anchor) == Some(&anchor)
+    self
+      .projection
+      .slots
+      .get(anchor)
+      .is_some_and(|slot| slot.anchor == anchor && (slot.in_order || self.tool(anchor).is_some()))
   }
 
   pub fn same_revision(&self, other: &Self) -> bool {
@@ -339,11 +344,19 @@ impl Transaction {
           // Dependencies may move on replay. Invalidate both the original
           // anchor and the one produced by the new observation.
           for i in range.clone() {
-            self.staged.changes.items_from = self.staged.changes.items_from.min(self.staged.projection.anchors[i]);
+            self.staged.changes.items_from = self
+              .staged
+              .changes
+              .items_from
+              .min(self.staged.projection.slots[i].anchor);
           }
         }
         for i in range.clone() {
-          self.staged.changes.affected.push(self.staged.projection.anchors[i]);
+          self
+            .staged
+            .changes
+            .affected
+            .push(self.staged.projection.slots[i].anchor);
         }
         if !range.is_empty() {
           self.staged.changes.replaced.push(range);
@@ -380,7 +393,7 @@ impl Transaction {
       next
         .changes
         .affected
-        .extend(range.clone().map(|i| next.projection.anchors[i]));
+        .extend(range.clone().map(|i| next.projection.slots[i].anchor));
     }
     next.changes.affected.sort_unstable();
     next.changes.affected.dedup();
@@ -432,7 +445,10 @@ impl fmt::Debug for Events {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Events")
       .field("observations", &self.len())
-      .field("items", &self.projection.order.len())
+      .field(
+        "items",
+        &self.projection.slots.iter().filter(|slot| slot.in_order).count(),
+      )
       .finish()
   }
 }

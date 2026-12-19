@@ -242,6 +242,35 @@ fn late_result_moves_the_item_but_keeps_the_invocation_identity() {
 }
 
 #[test]
+fn item_ranges_seek_across_joined_text_and_a_tool_that_moved_in_a_later_revision() {
+  let end = 3 * CHECKPOINT_INTERVAL;
+  let mut input = vec![tool(ToolRecordKind::Invocation)];
+  input.extend((1..end).map(|_| message("delta", Phase::Delta, TextUpdate::Append)));
+  let before: Events = input.into();
+  let next = append(&before, tool(ToolRecordKind::Result));
+  let next = append(&next, message("last", Phase::Finished, TextUpdate::Snapshot));
+  let positions = |events: &Events, start| {
+    events
+      .items_from(start)
+      .map(|item| (item.position, item.anchor))
+      .collect::<Vec<_>>()
+  };
+  assert_eq!(positions(&before, 0), [(0, 0), (1, 1)]);
+  assert_eq!(positions(&next, 0), [(1, 1), (end, 0), (end + 1, end + 1)]);
+  assert_eq!(positions(&next, end / 2), [(end, 0), (end + 1, end + 1)]);
+  let mut tail = next.items_from(2);
+  assert_eq!(tail.next_back().unwrap().anchor, end + 1);
+  assert_eq!(tail.next().unwrap().anchor, 0);
+  assert!(tail.next_back().is_none());
+  assert!(next.items_from(usize::MAX).next().is_none());
+  assert!(next.has_item(0));
+  assert!(!next.has_item(end));
+  assert_eq!(next.anchor(end), Some(0));
+  assert_eq!(next.anchor(end - 1), Some(1));
+  assert_eq!(next.anchor(end + 2), None);
+}
+
+#[test]
 fn native_only_edits_are_versioned_without_replaying_content() {
   let event = message("retained", Phase::Updated, TextUpdate::Snapshot);
   let before = append(&Events::default(), event.clone());

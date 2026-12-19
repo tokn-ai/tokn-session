@@ -40,6 +40,9 @@ every sibling if any observation is hidden or redacted. Append fragments form
 one text block while complete provider snapshots remain distinct. A tool
 keeps the first observation as its key even when a late result moves its
 display position. The Viewer adds the window generation and absolute offset.
+The engine stores each observation's item anchor and an order flag together
+in the persistent source-position index. Range reads seek to the requested
+position and skip fragments already represented by another item.
 
 Text aggregation stores a source range. Reading `SessionItem::event()` joins
 contiguous fragments once per revision or borrows the provider's terminal

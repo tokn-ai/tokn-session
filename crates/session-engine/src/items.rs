@@ -1,7 +1,7 @@
 //! Logical item identity is the first observation. A terminal tool result can
 //! move the item to the result's position while keeping that identity.
 use crate::Activity;
-use imbl::{HashMap, OrdMap, Vector};
+use imbl::{HashMap, Vector};
 use std::sync::{Arc, OnceLock};
 use tokn_session_core::{
   AgentEvent, CompactionAssembler, CompactionOperation, MessageDelivery, Phase, Role, TextUpdate, ToolOperation,
@@ -32,13 +32,20 @@ pub(super) struct TextBlock {
   pub end: usize,
 }
 
+/// Every observation has an anchor. At most one item occupies its position,
+/// so an ordered tree duplicates both the source order and the anchor index.
+#[derive(Clone, Copy)]
+pub(super) struct ItemSlot {
+  pub anchor: usize,
+  pub in_order: bool,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Projection {
   pub activity: Arc<Activity>,
   pub message_count: usize,
   pub turns: crate::turns::Turns,
-  pub order: OrdMap<usize, usize>,
-  pub anchors: Vector<usize>,
+  pub slots: Vector<ItemSlot>,
   pub tool_indices: HashMap<usize, usize>,
   pub tools: ToolOperationAssembler,
   pub compactions: HashMap<usize, Arc<CompactionOperation>>,
@@ -49,13 +56,13 @@ pub(super) struct Projection {
 
 impl Projection {
   pub fn observe(&mut self, index: usize, events: &Vector<Arc<AgentEvent>>) -> usize {
-    let anchor = self.observe_item(index, events);
-    self.anchors.push_back(anchor);
-    self.turns.observe(&events[index], index, anchor);
-    anchor
+    let slot = self.observe_item(index, events);
+    self.slots.push_back(slot);
+    self.turns.observe(&events[index], index, slot.anchor);
+    slot.anchor
   }
 
-  fn observe_item(&mut self, index: usize, events: &Vector<Arc<AgentEvent>>) -> usize {
+  fn observe_item(&mut self, index: usize, events: &Vector<Arc<AgentEvent>>) -> ItemSlot {
     let event = events[index].as_ref();
     Arc::make_mut(&mut self.activity).observe_at(event, index);
     let previous = self.last_text.take();
@@ -68,18 +75,22 @@ impl Projection {
         let position = operation
           .timeline_source_event_index()
           .expect("an observed tool has a position");
-        if position != anchor {
-          self.order.remove(&anchor);
+        if anchor != index {
+          self.slots[anchor].in_order = position == anchor;
         }
-        self.order.insert(position, anchor);
-        return anchor;
+        return ItemSlot {
+          anchor,
+          in_order: position == index,
+        };
       }
       AgentEvent::Compaction(value) => {
         let operation = self.compact.ingest(index, value);
         let anchor = operation.source_event_indices[0];
         self.compactions.insert(anchor, operation.clone());
-        self.order.insert(anchor, anchor);
-        return anchor;
+        return ItemSlot {
+          anchor,
+          in_order: index == anchor,
+        };
       }
       AgentEvent::Message(_) | AgentEvent::Reasoning(_) => {
         if matches!(event, AgentEvent::Message(_)) {
@@ -100,15 +111,20 @@ impl Projection {
               });
             }
             self.last_text = Some(anchor);
-            return anchor;
+            return ItemSlot {
+              anchor,
+              in_order: false,
+            };
           }
           self.last_text = Some(index);
         }
       }
       _ => {}
     }
-    self.order.insert(index, index);
-    index
+    ItemSlot {
+      anchor: index,
+      in_order: true,
+    }
   }
 }
 
