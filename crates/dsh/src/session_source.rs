@@ -181,11 +181,17 @@ impl DshSessionSource {
     } else {
       0
     };
+    let assembled = normalize::assembled_steps(&snapshot.rows, seed_length);
     let mut lines = Vec::new();
     let mut physical = Vec::new();
     let mut summary = DshSessionSummary::default();
     for (index, line) in snapshot.rows.into_iter().enumerate() {
       let native = include_native.then(|| line.native().clone());
+      if normalize::packed_step(&line).is_some_and(|step| assembled.contains(&step)) {
+        // Keep the original record coordinate and optional native payload.
+        physical.push((index, native, 0));
+        continue;
+      }
       let start = lines.len();
       for line in storage::expand(line)? {
         let direct = !line
@@ -204,7 +210,7 @@ impl DshSessionSource {
     reference.message_count = message_count(&lines);
     reference.title = summary.title;
     reference.preview = summary.preview;
-    let mut batches = normalize::normalize_batches(&header, lines).into_iter();
+    let mut batches = normalize::normalize_batches(&header, lines, assembled).into_iter();
     let mut records = vec![NormalizedRecord {
       record_id: format!("session:{}", header.id),
       native: native_header,
@@ -363,6 +369,10 @@ fn visit_session_records(
     0
   };
   for row in snapshot.rows {
+    // Session summaries use titles and complete messages only.
+    if normalize::packed_step(&row).is_some() {
+      continue;
+    }
     for line in storage::expand(row)? {
       // seedLength is immutable fork ancestry, unlike end-seed, which also
       // appears on every resume and must not hide the session's own past turns.

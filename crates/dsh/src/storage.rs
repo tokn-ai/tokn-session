@@ -61,24 +61,32 @@ pub(crate) fn snapshot(path: &Path, expected_id: Option<&str>, max_bytes: usize)
   let mut event_count = 0u64;
   let mut inherited_cut = None;
   for row in &rows {
-    for event in expand(row.clone())? {
-      let native = event.native();
-      if header.version >= 2 {
-        if native["seq"].as_u64() != Some(event_count)
-          || native["time"]
+    // Packed deltas have consecutive sequences and no seed markers. Validate
+    // the whole run here without allocating a JSON envelope per token.
+    let packed = packed_run(row)?;
+    let native = row.native();
+    if has_source_ranges(native) {
+      visit_source_ranges(native, |_| {})?;
+    }
+    if header.version >= 2 {
+      let valid = if let Some(run) = &packed {
+        run.seq == event_count
+      } else {
+        native["seq"].as_u64() == Some(event_count)
+          && native["time"]
             .as_i64()
-            .is_none_or(|time| !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&time))
-        {
-          return Err("Invalid DSH event envelope or sequence gap".into());
-        }
-        if native["type"] == "session/end-seed" && native["data"]["inherited"] == true {
-          inherited_cut = Some(event_count);
-        }
+            .is_some_and(|time| (-MAX_SAFE..=MAX_SAFE).contains(&time))
+      };
+      if !valid {
+        return Err("Invalid DSH event envelope or sequence gap".into());
       }
-      event_count += 1;
-      if event_count > 1_000_000 {
-        return Err("DSH snapshot exceeds its event count limit".into());
+      if native["type"] == "session/end-seed" && native["data"]["inherited"] == true {
+        inherited_cut = Some(event_count);
       }
+    }
+    event_count += packed.map_or(1, |run| run.members.len() as u64);
+    if event_count > 1_000_000 {
+      return Err("DSH snapshot exceeds its event count limit".into());
     }
   }
   if header.version >= 2 {
@@ -128,59 +136,76 @@ pub(crate) fn parse(line: &str, path: &Path, index: usize) -> Result<DshSessionL
   serde_json::from_str(line).map_err(|err| format!("invalid dsh JSON at {}:{index}: {err}", path.display()))
 }
 
-/// Expand the physical row representation before normalization. Unknown
-/// ordinary events pass through, but a malformed packed run must never silently
-/// lose its members. Validate before emitting any of them.
-pub(crate) fn expand(line: DshSessionLine) -> Result<Vec<DshSessionLine>, String> {
-  let mut line = line;
-  if let Some(sources) = line.native().get("sourceEventSeqs")
-    && sources
-      .as_array()
-      .is_some_and(|sources| sources.iter().any(Value::is_array))
-  {
-    let seq = line.native()["seq"].as_u64().ok_or("Invalid DSH source event owner")?;
-    let mut expanded = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let sources = sources.as_array().ok_or("Invalid DSH source event ranges")?;
-    let has_ranges = sources.iter().any(Value::is_array);
-    for source in sources {
-      let (start, end) = if let Some(range) = source.as_array() {
-        if range.len() != 2 {
-          return Err("Invalid DSH source event range".into());
-        }
-        (
-          range[0].as_u64().ok_or("Invalid DSH source event range")?,
-          range[1].as_u64().ok_or("Invalid DSH source event range")?,
-        )
-      } else {
-        let source = source.as_u64().ok_or("Invalid DSH source event coordinate")?;
-        (source, source)
-      };
-      if end < start
-        || end >= seq
-        || end - start >= 1_000_000
-        || expanded.len().saturating_add((end - start + 1) as usize) > 1_000_000
-      {
-        return Err("DSH source event range exceeds its owner or size limit".into());
+fn has_source_ranges(native: &Value) -> bool {
+  native
+    .get("sourceEventSeqs")
+    .and_then(Value::as_array)
+    .is_some_and(|sources| sources.iter().any(Value::is_array))
+}
+
+fn visit_source_ranges(native: &Value, mut visit: impl FnMut(std::ops::RangeInclusive<u64>)) -> Result<(), String> {
+  let seq = native["seq"].as_u64().ok_or("Invalid DSH source event owner")?;
+  let mut length = 0;
+  let mut last = None;
+  let sources = native["sourceEventSeqs"]
+    .as_array()
+    .ok_or("Invalid DSH source event ranges")?;
+  for source in sources {
+    let (start, end) = if let Some(range) = source.as_array() {
+      if range.len() != 2 {
+        return Err("Invalid DSH source event range".into());
       }
-      for source in start..=end {
-        if !seen.insert(source) || has_ranges && expanded.last().is_some_and(|last| *last >= source) {
-          return Err("Invalid duplicate or unordered DSH source event ranges".into());
-        }
-        expanded.push(source);
-      }
+      (
+        range[0].as_u64().ok_or("Invalid DSH source event range")?,
+        range[1].as_u64().ok_or("Invalid DSH source event range")?,
+      )
+    } else {
+      let source = source.as_u64().ok_or("Invalid DSH source event coordinate")?;
+      (source, source)
+    };
+    if end < start || end >= seq || end - start >= 1_000_000 || length + (end - start + 1) > 1_000_000 {
+      return Err("DSH source event range exceeds its owner or size limit".into());
     }
-    let mut native = line.into_native();
-    native["sourceEventSeqs"] = json!(expanded);
-    line = serde_json::from_value(native).map_err(|error| error.to_string())?;
+    if last.is_some_and(|last| last >= start) {
+      return Err("Invalid duplicate or unordered DSH source event ranges".into());
+    }
+    length += end - start + 1;
+    last = Some(end);
+    visit(start..=end);
   }
+  Ok(())
+}
+
+fn expand_source_ranges(line: DshSessionLine) -> Result<DshSessionLine, String> {
+  let mut expanded = Vec::new();
+  visit_source_ranges(line.native(), |range| expanded.extend(range))?;
+  let mut native = line.into_native();
+  native["sourceEventSeqs"] = json!(expanded);
+  serde_json::from_value(native).map_err(|error| error.to_string())
+}
+
+const MAX_SAFE: i64 = 9_007_199_254_740_991;
+
+struct PackedRun<'a> {
+  tag: &'a str,
+  seq: u64,
+  time: i64,
+  turn: u64,
+  step: u64,
+  index: u64,
+  dt: &'a [i64],
+  members: &'a [String],
+  call: Option<(&'a str, Option<&'a str>)>,
+}
+
+fn packed_run(line: &DshSessionLine) -> Result<Option<PackedRun<'_>>, String> {
   let native = line.native();
   let tag = native.get("type").and_then(Value::as_str).unwrap_or("");
   if !matches!(tag, "text-chunks" | "reasoning-chunks" | "tool-call-chunks") {
-    return Ok(vec![line]);
+    return Ok(None);
   }
   let malformed = || format!("malformed {tag} storage row");
-  let (seq, mut time, turn, step, index, dt, members, call) = match line.item() {
+  let (seq, time, turn, step, index, dt, members, call) = match line.item() {
     DshSessionItem::TextChunks(row) | DshSessionItem::ReasoningChunks(row) => {
       if !row.extra.is_empty() || !row.data.extra.is_empty() {
         return Err(malformed());
@@ -208,12 +233,11 @@ pub(crate) fn expand(line: DshSessionLine) -> Result<Vec<DshSessionLine>, String
         row.data.index,
         &row.data.dt,
         &row.data.args,
-        Some((&row.data.id, &row.data.name)),
+        Some((row.data.id.as_str(), row.data.name.as_deref())),
       )
     }
     _ => return Err(malformed()),
   };
-  const MAX_SAFE: i64 = 9_007_199_254_740_991;
   if members.is_empty()
     || dt.len() != members.len() - 1
     || seq
@@ -223,17 +247,55 @@ pub(crate) fn expand(line: DshSessionLine) -> Result<Vec<DshSessionLine>, String
   {
     return Err(malformed());
   }
+  let mut current = time;
+  for &gap in dt {
+    if !(-MAX_SAFE..=MAX_SAFE).contains(&gap) {
+      return Err(malformed());
+    }
+    current = current
+      .checked_add(gap)
+      .filter(|time| (-MAX_SAFE..=MAX_SAFE).contains(time))
+      .ok_or_else(malformed)?;
+  }
+  Ok(Some(PackedRun {
+    tag,
+    seq,
+    time,
+    turn,
+    step,
+    index,
+    dt,
+    members,
+    call,
+  }))
+}
+
+/// Materialize deltas only when a complete assistant message is missing.
+/// Unknown ordinary rows still pass through, including their native fields.
+pub(crate) fn expand(line: DshSessionLine) -> Result<Vec<DshSessionLine>, String> {
+  let line = if has_source_ranges(line.native()) {
+    expand_source_ranges(line)?
+  } else {
+    line
+  };
+  let Some(PackedRun {
+    tag,
+    seq,
+    mut time,
+    turn,
+    step,
+    index,
+    dt,
+    members,
+    call,
+  }) = packed_run(&line)?
+  else {
+    return Ok(vec![line]);
+  };
   let mut events = Vec::with_capacity(members.len());
   for (offset, member) in members.iter().enumerate() {
     if offset > 0 {
-      let gap = dt[offset - 1];
-      if !(-MAX_SAFE..=MAX_SAFE).contains(&gap) {
-        return Err(malformed());
-      }
-      time = time
-        .checked_add(gap)
-        .filter(|time| (-MAX_SAFE..=MAX_SAFE).contains(time))
-        .ok_or_else(malformed)?;
+      time += dt[offset - 1];
     }
     let chunk = if let Some((id, name)) = call {
       let mut chunk = json!({"type": "tool-call-delta", "index": index, "id": id, "argumentsDelta": member});

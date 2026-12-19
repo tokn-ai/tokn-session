@@ -320,11 +320,24 @@ fn relay_batches_match_history_and_retain_packed_native_in_compressed_logs() {
     let records = source.load_session_records_path(&path, native, 1_000_000).unwrap();
     assert!(records.records.iter().all(|r| r.native.is_some() == native));
     if native {
-      assert!(
-        records
-          .records
-          .iter()
-          .any(|r| r.native.as_ref().unwrap()["type"] == "reasoning-chunks")
+      let runs = records
+        .records
+        .iter()
+        .filter_map(|record| {
+          let row = record.native.as_ref().unwrap();
+          let tag = row["type"].as_str()?;
+          tag.ends_with("-chunks").then_some((tag, record.events.len()))
+        })
+        .collect::<Vec<_>>();
+      // The first three runs have an assembled reply. The last is still live.
+      assert_eq!(
+        runs,
+        [
+          ("reasoning-chunks", 0),
+          ("tool-call-chunks", 0),
+          ("text-chunks", 0),
+          ("text-chunks", 3)
+        ]
       );
     }
     let flattened: tokn_session_core::LoadedSession = records.into();
@@ -340,4 +353,22 @@ fn relay_batches_match_history_and_retain_packed_native_in_compressed_logs() {
       .unwrap_err()
       .contains("size limit")
   );
+}
+
+#[test]
+fn assembled_replies_do_not_hide_invalid_packed_data_or_sequence_gaps() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("session.v2.jsonl");
+  let source = DshSessionSource::new(Some(dir.path().into()));
+  let fixture = FIXTURE.replace(r#""version":0"#, r#""version":2,"isSeeded":false"#);
+  fs::write(&path, &fixture).unwrap();
+  source.load_session_records_path(&path, false, 1_000_000).unwrap();
+  for (from, to, expected) in [
+    (r#""dt":[1,-1]"#, r#""dt":[]"#, "malformed reasoning-chunks"),
+    (r#""seq0":7"#, r#""seq0":6"#, "sequence gap"),
+  ] {
+    fs::write(&path, fixture.replace(from, to)).unwrap();
+    let error = source.load_session_records_path(&path, false, 1_000_000).unwrap_err();
+    assert!(error.contains(expected), "{error}");
+  }
 }

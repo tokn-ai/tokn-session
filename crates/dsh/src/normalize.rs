@@ -14,13 +14,39 @@ use tokn_session_core::{
 mod response_metadata;
 mod turn_end;
 
+/// Only a valid, direct assembled message supersedes its packed deltas.
+/// Usage and unknown ordinary chunks still pass through the normalizer.
+pub(crate) fn assembled_steps(rows: &[DshSessionLine], seed_length: u64) -> HashSet<(u64, u64)> {
+  rows
+    .iter()
+    .filter_map(|line| {
+      let DshSessionItem::Event(SessionEvent::AssistantMessage(event)) = line.item() else {
+        return None;
+      };
+      (event.seq >= seed_length && valid_surface(line.native())).then_some((event.data.turn, event.data.step))
+    })
+    .collect()
+}
+
+pub(crate) fn packed_step(line: &DshSessionLine) -> Option<(u64, u64)> {
+  match line.item() {
+    DshSessionItem::TextChunks(row) | DshSessionItem::ReasoningChunks(row) => Some((row.data.turn, row.data.step)),
+    DshSessionItem::ToolCallChunks(row) => Some((row.data.turn, row.data.step)),
+    _ => None,
+  }
+}
+
 /// Historical log view, not a reconstruction of the compacted model surface.
 /// Assembled messages replace their redundant stream deltas for display, while
 /// unfinished steps still expose their partial text and reasoning.
-pub(crate) fn normalize_batches(header: &SessionHeader, lines: Vec<DshSessionLine>) -> Vec<Vec<AgentEvent>> {
+pub(crate) fn normalize_batches(
+  header: &SessionHeader,
+  lines: Vec<DshSessionLine>,
+  assembled: HashSet<(u64, u64)>,
+) -> Vec<Vec<AgentEvent>> {
   let mut state = Normalizer {
     session_id: header.id.clone(),
-    assembled: HashSet::new(),
+    assembled,
     usage_records: HashMap::new(),
     calls: HashMap::new(),
     emitted_calls: HashSet::new(),
@@ -45,7 +71,6 @@ pub(crate) fn normalize_batches(header: &SessionHeader, lines: Vec<DshSessionLin
     }
     match line.item() {
       DshSessionItem::Event(SessionEvent::AssistantMessage(event)) => {
-        state.assembled.insert((event.data.turn, event.data.step));
         if event.data.usage.is_some() {
           state
             .usage_records
