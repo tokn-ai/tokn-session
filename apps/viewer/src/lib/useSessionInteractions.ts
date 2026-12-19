@@ -1,3 +1,4 @@
+import { useSubscriptionRead } from "./useSubscriptionRead";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createUuid } from "./id";
 import { errorMessage } from "./state";
@@ -72,24 +73,24 @@ export function useSessionInteractions(session_key: string | null, refresh_key =
     });
     return () => { active.current = false; ++sequence.current; stop(); };
   }, [owner, transport, update]);
+  const readConnected = useSubscriptionRead(refresh, refresh_key, !!session_key);
   useEffect(() => {
     if (!session_key) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     void transport.listen("rpc-runtimes-changed", () => { if (!cancelled) void refresh(); }).then((stop) => {
       if (cancelled) stop();
-      else { unlisten = stop; update((before) => ({ ...before, live_error: null })); void refresh(); }
+      else { unlisten = stop; update((before) => ({ ...before, live_error: null })); void readConnected(); }
     }).catch(() => {
       if (!cancelled) {
         update((before) => ({ ...before, live_error: "Live request updates are unavailable. Refresh requests to check their status." }));
-        void refresh();
+        void readConnected();
       }
     });
     const focus = () => { if (!cancelled) void refresh(); };
     window.addEventListener("focus", focus);
     return () => { cancelled = true; unlisten?.(); window.removeEventListener("focus", focus); };
-  }, [refresh, session_key, transport, update]);
-  useEffect(() => { void refresh(); }, [refresh, refresh_key]);
+  }, [refresh, readConnected, session_key, transport, update]);
 
   const interactionKey = (interaction_id: string) => JSON.stringify([
     owner, value.snapshot?.runtime_id, value.snapshot?.instance_id, interaction_id,

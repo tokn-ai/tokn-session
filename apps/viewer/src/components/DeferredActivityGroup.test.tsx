@@ -50,6 +50,12 @@ it("defers complete rows until expansion, retains them, and reports actual visib
   expect(on_visibility).toHaveBeenLastCalledWith("activity:a", false);
   expect(on_load).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "2 commands" }));
+  rows.mockClear();
   rerender(<DeferredActivityGroup {...props} page={page} parent_visible={false} />);
   expect(on_visibility).toHaveBeenLastCalledWith("activity:a", false);
+  expect(screen.queryByText("b")).not.toBeInTheDocument();
+  expect(rows).not.toHaveBeenCalled();
+  rerender(<DeferredActivityGroup {...props} page={page} />);
+  expect(screen.getByText("b")).toBeVisible();
+  expect(on_load).toHaveBeenCalledTimes(1);
 });

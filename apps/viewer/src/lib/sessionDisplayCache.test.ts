@@ -354,7 +354,7 @@ describe("session display replicas", () => {
     cache.resources.set("one", "tool", "a", { status: "complete" }, detail);
     cache.resources.set("one", "inspect", "a", { status: "complete" }, detail);
     cache.resources.set("one", "group", "activity:a", { status: "complete" });
-    cache.includeGroup("one", "activity:a");
+    cache.includeGroups("one", ["activity:a"]);
     cache.includeHistory("one");
     cache.release("one", "steps");
     const final = cache.request("one", "final");
@@ -626,7 +626,7 @@ describe("session display replicas", () => {
     const cache = new SessionDisplayCache();
     const initial = snapshot(cache, "old");
     cache.apply(initial);
-    cache.includeHistory("old"); cache.includeGroup("old", "group-old");
+    cache.includeHistory("old"); cache.includeGroups("old", ["group-old"]);
     const steps = cache.request("old", "steps"), final = cache.request("old", "final"), messages = cache.request("old", "messages");
     cache.apply({ ...initial, ...steps });
     cache.apply({ ...initial, ...final });
@@ -722,6 +722,24 @@ describe("session display replicas", () => {
     expect(cache.trajectoryGroup("one", "work")?.events).toHaveLength(125);
   });
 
+  it.each(["steps", "all"] as const)("skips a late %s detail read after its work row disappears", (level) => {
+    const cache = new SessionDisplayCache();
+    const initial = { ...snapshot(cache, "one"), ...cache.request("one", level),
+      groups: [{ item_id: "work", kind: "work_summary", level: "steps",
+        summary: { ...summary("work"), type: "trajectory", child_keys: ["a"] } }], item_order: ["work"] } satisfies SessionUpdate;
+    expect(cache.apply(initial)).not.toBeNull();
+    expect(cache.supersededWork("one", level, "work")).toBe(false);
+    expect(cache.apply({ ...initial, ...delta("1", "2"), groups: [], items: [],
+      removed_items: ["work"], order_edits: { item_order: { start: 0, delete_count: 1, insert: ["a"] } } })).not.toBeNull();
+    expect(cache.supersededWork("one", level, "work")).toBe(true);
+    expect(cache.supersededWork("another", level, "work")).toBe(false);
+    expect(cache.supersededWork("one", "messages", "work")).toBe(false);
+    cache.suspendLive();
+    expect(cache.supersededWork("one", level, "work")).toBe(false);
+    cache.release("one", level);
+    expect(cache.supersededWork("one", level, "work")).toBe(false);
+  });
+
   it("falls back for legacy groups and requires recovery for incomplete membership", () => {
     const cache = new SessionDisplayCache();
     const initial = snapshot(cache, "one"); cache.apply(initial);
@@ -745,7 +763,7 @@ describe("session display replicas", () => {
     cache.apply(initial);
     expect(cache.trajectoryGroup("one", "work")?.events).toEqual([a, c]);
     expect(cache.trajectoryGroup("one", a.event_key)).toBeNull();
-    cache.includeGroup("one", a.event_key);
+    cache.includeGroups("one", [a.event_key]);
     expect(cache.request("one", "steps").scope).toEqual({ history: "recent_turns", turn_key: "user", group_keys: [a.event_key] });
     const update = { ...initial, ...delta("1", "2"), groups: [], item_order: null,
       items: ["a", "b"].map((id) => ({ item_id: id, kind: "tool_summary" as const, level: "steps" as const, summary: summary(id) })) };

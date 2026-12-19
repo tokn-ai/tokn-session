@@ -30,6 +30,9 @@ export function DeferredActivityGroup({ event, page, selected_event_key, on_load
   useEffect(() => {
     if (parent_visible && open && !page?.has_loaded && !page?.is_loading && !page?.error) on_load?.(event.event_key);
   }, [parent_visible, open, page, on_load, event.event_key]);
+  // Keep the disclosure state, but drop rows and their effects when the
+  // outer turn closes. Reopening uses the retained data without a read.
+  if (!parent_visible) return null;
   const contents = <>
     {page?.events.length ? children(page.events) : open && !page?.error
       ? <p role="status">{page?.has_loaded ? "No activity in this group." : "Loading activity…"}</p> : null}

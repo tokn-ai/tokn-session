@@ -1,5 +1,6 @@
 import { captureTransport, type CommandInvoker, type EventSubscriber } from "./transport";
 import { SessionDisplayCache } from "./sessionDisplayCache";
+import { WorkGroupReads } from "./workGroupReads";
 import { useBackgroundUpdates } from "./useBackgroundUpdates";
 import type { ExpandedActivityState } from "./types";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -300,7 +301,7 @@ export function useViewerState(visible = true) {
   const uncommittedLiveReset = useRef(false);
   const liveRefresh = useRef(false);
   const eventRefreshInFlight = useRef(false);
-  const liveUpdateQueued = useRef(false);
+  const queuedRefresh = useRef<"hint" | "refresh" | null>(null);
   const inputRefreshTimers = useRef<number[]>([]);
   const eventsRef = useRef<EventSummary[]>([]);
   eventsRef.current = events;
@@ -319,6 +320,10 @@ export function useViewerState(visible = true) {
   const trajectoryPageRequests = useRef(new Map<string, symbol>());
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  // Navigating saves the committed disclosure state. Opening the inspector
+  // must not replace the navigation callback on every conversation row.
+  const inspectorOpenRef = useRef(inspectorOpen);
+  useLayoutEffect(() => { inspectorOpenRef.current = inspectorOpen; }, [inspectorOpen]);
   const inspectorTriggerRef = useRef<HTMLElement | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [detail, setDetail] = useState<EventDetail | null>(null);
@@ -332,6 +337,18 @@ export function useViewerState(visible = true) {
   const displayCache = useRef(new SessionDisplayCache(transport.subscription_prefix));
   const pushedPage = useRef<import("./types").EventPageResponse | null>(null);
   const semanticLive = useRef(new Set<string>());
+  const finishEventRead = useCallback((sessionKey: string) => {
+    eventRefreshInFlight.current = false;
+    const refresh = queuedRefresh.current;
+    queuedRefresh.current = null;
+    // Opening a source can itself produce Relay and index hints. A healthy live
+    // subscription covers that revision and buffers concurrent pushes.
+    // A disconnected reader still needs the queued read.
+    if (!refresh || (refresh === "hint" && semanticLive.current.has(sessionKey))) return;
+    liveRefresh.current = true;
+    setPendingLiveActivity(!followingLive.current);
+    setEventsAttempt((attempt) => attempt + 1);
+  }, []);
   const sessionUpdatesReady = useRef<Promise<void> | null>(null);
   const onSessionUpdate = useRef<(update: import("./types").SessionUpdate, lease_acknowledged?: boolean) => void>(() => {});
   const [subscriptionRevision, setSubscriptionRevision] = useState(0);
@@ -411,6 +428,7 @@ export function useViewerState(visible = true) {
       return pending;
     }));
   }, [loadAcknowledgedUpdate, releaseSession]);
+  const groupReads = useRef(new WorkGroupReads());
   const loadWorkPage = useCallback(async (request: import("./types").LoadTrajectoryEventPageRequest) => {
     const epoch = readerLifetime.current;
     const selectionEpoch = projectionEpoch.current;
@@ -423,6 +441,9 @@ export function useViewerState(visible = true) {
       }
     };
     ensureGroupCurrent();
+    if (displayCache.current.supersededWork(request.session_key, conversationUpdateLevelRef.current, request.trajectory_key)) {
+      throw new SupersededSessionOpen("Work group changed before it was opened");
+    }
     const cached = displayCache.current.trajectoryGroup(request.session_key, request.trajectory_key);
     if (cached) {
       displayCache.current.resources.set(request.session_key, "group", request.trajectory_key,
@@ -430,14 +451,22 @@ export function useViewerState(visible = true) {
       return cached;
     }
     if (request.trajectory_key.startsWith("activity:")) {
-      displayCache.current.includeGroup(request.session_key, request.trajectory_key);
       displayCache.current.resources.set(request.session_key, "group", request.trajectory_key, { status: "loading" });
       try {
-        const source_generation = displayCache.current.sourceGeneration(request.session_key);
         groupRequest = displayCache.current.request(request.session_key, "steps");
-        const update = await loadAcknowledgedUpdate(groupRequest);
+        const { subscription_id } = groupRequest;
+        await groupReads.current.load(subscription_id, request.trajectory_key, async (keys) => {
+          ensureGroupCurrent();
+          if (!groupRequest || !displayCache.current.accepts(groupRequest)) {
+            throw new SupersededSessionOpen("Work group load was superseded");
+          }
+          displayCache.current.includeGroups(request.session_key, keys);
+          const update = await loadAcknowledgedUpdate(displayCache.current.request(request.session_key, "steps"));
+          ensureGroupCurrent();
+          if (!displayCache.current.acceptsSnapshot(update, snapshotSources.current.get(update))
+            || !applyDisplayUpdate(update, true)) throw new Error("Work group changed. Try again.");
+        });
         ensureGroupCurrent();
-        if (!displayCache.current.acceptsSnapshot(update, source_generation) || !applyDisplayUpdate(update, true)) throw new Error("Work group changed; try again");
         const group = displayCache.current.trajectoryGroup(request.session_key, request.trajectory_key);
         if (!group) throw new Error("Work group is no longer available");
         displayCache.current.resources.set(request.session_key, "group", request.trajectory_key, { status: "complete", ...displayCache.current.coverageVersion(request.session_key) });
@@ -560,7 +589,7 @@ export function useViewerState(visible = true) {
       sessionIndexRetryInFlight.current = false;
       sessionListInFlight.current = null;
       eventRefreshInFlight.current = false;
-      liveUpdateQueued.current = false;
+      queuedRefresh.current = null;
       for (const timer of inputRefreshTimers.current) window.clearTimeout(timer);
       inputRefreshTimers.current = [];
     };
@@ -711,7 +740,7 @@ export function useViewerState(visible = true) {
         // Older backends still send only attention_session_keys.
         liveRefresh.current = true;
         setPendingLiveActivity(!followingLive.current);
-        if (eventRefreshInFlight.current) liveUpdateQueued.current = true;
+        if (eventRefreshInFlight.current) queuedRefresh.current ??= "hint";
         else setEventsAttempt((attempt) => attempt + 1);
       }
     }).then((stop) => { if (disposed) stop(); else unlisten = stop; }).catch(() => {});
@@ -945,7 +974,7 @@ export function useViewerState(visible = true) {
       // bounded follow-up reads also cover delayed writes and missed signals.
       liveRefresh.current = true;
       setPendingLiveActivity(!followingLive.current);
-      if (eventRefreshInFlight.current) liveUpdateQueued.current = true;
+      if (eventRefreshInFlight.current) queuedRefresh.current = "refresh";
       else setEventsAttempt((attempt) => attempt + 1);
     };
     refresh();
@@ -959,7 +988,7 @@ export function useViewerState(visible = true) {
     followingLive.current = following;
     setIsFollowingLive(following);
     workingTrajectory.current = null;
-    liveUpdateQueued.current = false;
+    queuedRefresh.current = null;
     pendingLiveReset.current = false;
     uncommittedLiveReset.current = false;
     setPendingLiveActivity(false);
@@ -1063,7 +1092,7 @@ export function useViewerState(visible = true) {
       pendingLiveReset.current ||= update.snapshot;
       liveRefresh.current = true;
       setPendingLiveActivity(!followingLive.current);
-      if (eventRefreshInFlight.current) liveUpdateQueued.current = true;
+      if (eventRefreshInFlight.current) queuedRefresh.current = "refresh";
       else setEventsAttempt((attempt) => attempt + 1);
     };
     onSessionUpdate.current = handle;
@@ -1139,7 +1168,13 @@ export function useViewerState(visible = true) {
       if (!selectedSessionKeyRef.current) return;
       if (change.session_key === null && !change.reset) return;
       if (change.session_key !== null && change.session_key !== selectedSessionKeyRef.current) return;
-      if (change.session_key !== null && !change.reset && semanticLive.current.has(change.session_key)) return;
+      if (change.session_key !== null && !change.reset) {
+        if (semanticLive.current.has(change.session_key)) return;
+        if (eventRefreshInFlight.current) {
+          queuedRefresh.current ??= "hint";
+          return;
+        }
+      }
       if (change.reset) {
         pushedPage.current = null;
       }
@@ -1148,7 +1183,7 @@ export function useViewerState(visible = true) {
       // Keep tool/progress cards live while the reader is higher in the page.
       liveRefresh.current = true;
       setPendingLiveActivity(!followingLive.current);
-      if (eventRefreshInFlight.current) liveUpdateQueued.current = true;
+      if (eventRefreshInFlight.current) queuedRefresh.current = "refresh";
       else setEventsAttempt((attempt) => attempt + 1);
     }).then((stop) => {
       if (disposed) stop();
@@ -1288,7 +1323,7 @@ export function useViewerState(visible = true) {
     const previousKey = selectedSessionKeyRef.current;
     if (previousKey) {
       sessionDisclosures.current.delete(previousKey);
-      sessionDisclosures.current.set(previousKey, { expanded_event_key: expandedEventKeyRef.current, selected_event_key: selectedEventKeyRef.current, inspector_open: inspectorOpen, manual_expansion: manualExpansion.current });
+      sessionDisclosures.current.set(previousKey, { expanded_event_key: expandedEventKeyRef.current, selected_event_key: selectedEventKeyRef.current, inspector_open: inspectorOpenRef.current, manual_expansion: manualExpansion.current });
       while (sessionDisclosures.current.size > 8) sessionDisclosures.current.delete(sessionDisclosures.current.keys().next().value!);
       for (const level of ["final", "messages", "steps", "all"] as const) {
         const release = displayCache.current.release(previousKey, level);
@@ -1345,7 +1380,7 @@ export function useViewerState(visible = true) {
       applyExpandedEventKey(disclosure.expanded_event_key);
       applyEventSelection(disclosure.selected_event_key, disclosure.inspector_open);
     }
-  }, [applyEventSelection, applyExpandedEventKey, clearTrajectoryPages, inspectorOpen, releaseSession]);
+  }, [applyEventSelection, applyExpandedEventKey, clearTrajectoryPages, releaseSession]);
 
   const applyConversationUpdateLevel = useCallback((level: ConversationUpdateLevel) => {
     if (level === conversationUpdateLevelRef.current) return;
@@ -1368,7 +1403,7 @@ export function useViewerState(visible = true) {
       pendingLiveReset.current = false;
       uncommittedLiveReset.current = false;
       eventRefreshInFlight.current = false;
-      liveUpdateQueued.current = false;
+      queuedRefresh.current = null;
       liveRefresh.current = true;
       setEvents(cached?.events ?? []);
       setOlderCursor(cached?.previous_cursor ?? null);
@@ -1657,17 +1692,19 @@ export function useViewerState(visible = true) {
     applySessionOrder(sessionOrder);
   }, [applySessionOrder, sessionOrder]);
 
+  const sourceKey = selectedSession?.session_key;
+  const sourceId = selectedSession?.session_id;
+  const sourceProvider = selectedSession?.provider;
   const openRelatedSession = useCallback((sourceSessionKey: string, target: SessionSummary) => {
     // The target came from an activity event in this exact source timeline.
     // Ignore a stale card after the user has already selected another session.
-    if (selectedSessionKeyRef.current !== sourceSessionKey
-      || selectedSession?.session_key !== sourceSessionKey) {
+    if (selectedSessionKeyRef.current !== sourceSessionKey || sourceKey !== sourceSessionKey) {
       return;
     }
     const isDirectChild = target.session_key !== sourceSessionKey
-      && target.provider === selectedSession.provider
+      && target.provider === sourceProvider
       && target.is_subagent
-      && target.parent_session_id === selectedSession.session_id;
+      && target.parent_session_id === sourceId;
     if (isDirectChild) {
       updateSessionChildren(sourceSessionKey, (existing) => ({
         sessions: mergeSessions(existing?.sessions ?? [], [target]).sort(compareSessionChildren),
@@ -1682,7 +1719,7 @@ export function useViewerState(visible = true) {
     }
     applySessionSelection(target.session_key, target);
     setMobileSidebarOpen(false);
-  }, [applySessionSelection, requestSessionChildPage, selectedSession, updateSessionChildren]);
+  }, [applySessionSelection, requestSessionChildPage, sourceId, sourceKey, sourceProvider, updateSessionChildren]);
 
   const selectFromList = useRef(applySessionSelection);
   selectFromList.current = applySessionSelection;
@@ -1975,19 +2012,15 @@ export function useViewerState(visible = true) {
       })
       .finally(() => {
         if (eventsRequest.current === requestId) {
-          eventRefreshInFlight.current = false;
           setEventsLoading(false);
-          if (liveUpdateQueued.current) {
-            liveUpdateQueued.current = false;
-            liveRefresh.current = true;
-            setEventsAttempt((attempt) => attempt + 1);
-          }
+          finishEventRead(selectedSessionKey);
         }
       });
   }, [
     applyEventSelection,
     applyExpandedEventKey,
     applyQuestionPage,
+    finishEventRead,
     clearTrajectoryPages,
     eventsAttempt,
     invalidateEventDetails,
@@ -2361,6 +2394,8 @@ export function useViewerState(visible = true) {
     });
   }, []);
 
+  const retryExpandedDetail = useCallback(() => setExpandedDetailAttempt((attempt) => attempt + 1), []);
+
   const retryExpandedTrajectoryDetail = useCallback((trajectoryKey: string, eventKey: string) => {
     setExpandedTrajectoryEvent({ trajectory_key: trajectoryKey, event_key: eventKey });
     setExpandedActivityKeys((current) => new Set(current).add(eventKey));
@@ -2460,16 +2495,11 @@ export function useViewerState(visible = true) {
       })
       .finally(() => {
         if (eventsRequest.current === requestGeneration) {
-          eventRefreshInFlight.current = false;
           setOlderLoading(false);
-          if (liveUpdateQueued.current) {
-            liveUpdateQueued.current = false;
-            liveRefresh.current = true;
-            setEventsAttempt((attempt) => attempt + 1);
-          }
+          finishEventRead(selectedSessionKey);
         }
       });
-  }, [applyQuestionPage, invalidateEventDetails, olderCursor, olderLoading, selectedSessionKey, loadDisplayPage]);
+  }, [applyQuestionPage, finishEventRead, invalidateEventDetails, olderCursor, olderLoading, selectedSessionKey, loadDisplayPage]);
 
   const loadNewerEvents = useCallback(() => {
     if (
@@ -2589,7 +2619,7 @@ export function useViewerState(visible = true) {
     expandedDetailLoading: expandedDetailTargetKey !== null
       && (!expandedDetailIsOwned || expandedDetailLoading),
     expandedDetailError: expandedDetailIsOwned ? expandedDetailError : null,
-    retryExpandedDetail: () => setExpandedDetailAttempt((attempt) => attempt + 1),
+    retryExpandedDetail,
     eventsLoading: selectedSessionKey !== null && (!eventsAreOwned || eventsLoading),
     olderLoading: eventsAreOwned && olderLoading,
     newerLoading: eventsAreOwned && newerLoading,

@@ -2501,6 +2501,20 @@ describe("useViewerState related-session navigation", () => {
     expect(result.current.sessionChildren).toBe(initialTree);
   });
 
+  it("keeps row navigation stable across inspector changes on the same session", async () => {
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, root.session_key);
+    await waitFor(() => expect(result.current.events.length).toBeGreaterThan(0));
+    const navigate = result.current.openRelatedSession;
+    act(() => result.current.selectEvent(result.current.events[0].event_key));
+    expect(result.current.inspectorOpen).toBe(true);
+    expect(result.current.openRelatedSession).toBe(navigate);
+    act(() => result.current.closeInspector());
+    expect(result.current.openRelatedSession).toBe(navigate);
+    act(() => navigate(root.session_key, source));
+    await waitFor(() => expect(result.current.selectedSession).toEqual(source));
+  });
+
   it("ignores a sender button from a previously selected task", async () => {
     const sibling = { ...session("codex:sibling"), is_subagent: true, parent_session_id: root.session_id };
     const { result } = renderHook(() => useViewerState());
@@ -2922,6 +2936,65 @@ function semanticSnapshot(request: import("./types").OpenSessionRequest, page: E
 }
 
 describe("semantic session delivery", () => {
+  it("does not reload a timeline for its own initial reader notification", async () => {
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
+    let emit: ((change: RelayChange) => void) | undefined;
+    let indexChange: ((change: SessionIndexChangedEvent) => void) | undefined;
+    vi.mocked(listenForRelayChanges).mockImplementation(async (handler) => { emit = handler; return () => {}; });
+    vi.mocked(listenForSessionIndexChanges).mockImplementation(async (handler) => { indexChange = handler; return () => {}; });
+    const first = deferred<void>();
+    vi.mocked(openSession).mockImplementation(async (request) => {
+      await first.promise;
+      return semanticSnapshot(request, toolEventPage());
+    });
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, "live");
+    await waitFor(() => expect(openSession).toHaveBeenCalledTimes(1));
+    act(() => {
+      emit?.({ session_key: "live", reset: false });
+      indexChange?.({ changed: true, catalog_refresh_required: false, attention_session_keys: [], updated_session_keys: ["live"] });
+    });
+    await act(async () => first.resolve());
+    await waitFor(() => expect(result.current.events).toEqual(toolEventPage().events));
+    expect(openSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("collects simultaneous work groups and waits for the previous open before adding more", async () => {
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
+    const base = toolEventPage();
+    const tools = ["first", "second", "third", "fourth"].map((event_key) => ({ ...base.events[0], event_key }));
+    const groups = tools.map((tool) => ({ ...tool, event_key: "activity:" + tool.event_key, type: "activity_group", child_keys: [tool.event_key] }));
+    const work = { ...tools[0], event_key: "work", type: "trajectory", child_keys: groups.map((group) => group.event_key) };
+    const pending = deferred<void>();
+    let revision = 0;
+    vi.mocked(openSession).mockImplementation(async (request) => {
+      const page = semanticSnapshot(request, { ...base, events: [work] });
+      const current = ++revision;
+      if (current === 2) await pending.promise;
+      const included = tools.filter((_, i) => request.scope?.group_keys.includes(groups[i].event_key));
+      return {
+        ...page, revision: String(current),
+        items: [...groups, ...included].map((summary) => ({ item_id: summary.event_key, kind: "tool_summary", level: "steps", summary })),
+        groups: [{ item_id: work.event_key, kind: "work_summary", level: "steps", summary: work }],
+        state: { ...page.state, scope: request.scope },
+      };
+    });
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, "live");
+    await waitFor(() => expect(result.current.events).toEqual([work]));
+    act(() => groups.slice(0, 2).forEach(({ event_key }) => result.current.loadActivityGroup(event_key)));
+    await waitFor(() => expect(openSession).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(openSession).mock.calls[1][0].scope?.group_keys).toEqual(groups.slice(0, 2).map((g) => g.event_key));
+    await act(async () => groups.slice(2).forEach(({ event_key }) => result.current.loadActivityGroup(event_key)));
+    expect(openSession).toHaveBeenCalledTimes(2);
+    await act(async () => pending.resolve());
+    await waitFor(() => groups.forEach((group, i) => {
+      expect(result.current.trajectoryPages.get("live")?.get(group.event_key)?.events).toEqual([tools[i]]);
+    }));
+    expect(openSession).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(openSession).mock.calls[2][0].resume?.revision).toBe("2");
+  });
+
   it.each(["final", "messages", "steps", "all"] as const)("requests and renders the chosen %s conversation projection", async (level) => {
     let emit!: (update: import("./types").SessionUpdate) => void;
     vi.mocked(listenForSessionUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });

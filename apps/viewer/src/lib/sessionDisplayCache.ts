@@ -1,6 +1,7 @@
 import { changedResources, projectSession, type SessionItems, type SessionProjection } from "./sessionReplica";
 import { SessionResources } from "./sessionResources";
 import { createUuid } from "./id";
+import { recentGroups } from "./workGroupReads";
 import type { EventPageResponse, EventSummary, TrajectoryEventPageResponse, SessionUpdate, OpenSessionRequest, SessionUpdateScope, ConversationUpdateLevel, ReleaseSessionRequest, SessionModelState } from "./types";
 
 interface Replica extends SessionProjection {
@@ -119,9 +120,9 @@ export class SessionDisplayCache {
     };
   }
 
-  includeGroup(session_key: string, group_key: string) {
+  includeGroups(session_key: string, keys: readonly string[] | ReadonlySet<string>) {
     const scope = this.scopes.get(session_key) ?? { history: "recent_turns" as const, group_keys: [] };
-    this.scopes.set(session_key, { ...scope, group_keys: [...new Set([...scope.group_keys, group_key])] });
+    this.scopes.set(session_key, { ...scope, group_keys: recentGroups(scope.group_keys, keys) });
   }
 
   includeHistory(session_key: string) {
@@ -374,6 +375,16 @@ export class SessionDisplayCache {
       ?? this.resources.detail(session_key, "tool", event_key);
   }
 
+  /** React can still be finishing the previous commit when a live update
+   * removes a work row. Only an active, current delivery can rule it out. */
+  supersededWork(session_key: string, level: ConversationUpdateLevel, trajectory_key: string): boolean {
+    if (level !== "steps" && level !== "all") return false;
+    const key = this.key(session_key, level);
+    const replica = this.replicas.get(key);
+    return !!replica && this.subscriptions.get(key) === replica.subscription_id
+      && this.hasLiveLease(replica) && !replica.items.has(trajectory_key);
+  }
+
   /** Complete semantic membership; activity disclosures decide which rows to mount. */
   trajectoryGroup(session_key: string, trajectory_key: string): TrajectoryEventPageResponse | null {
     const replicas = this.currentResourceReplicas(session_key, ["all", "steps"]);
@@ -546,7 +557,7 @@ export class SessionDisplayCache {
       this.scopes.set(update.session_key, { ...update.state.scope,
         history: pendingScope?.history === "retained" ? "retained" : update.state.scope.history,
         group_keys: update.snapshot && previous && previous.generation !== update.generation
-          ? update.state.scope.group_keys : [...new Set([...update.state.scope.group_keys, ...(pendingScope?.group_keys ?? [])])],
+          ? update.state.scope.group_keys : recentGroups(update.state.scope.group_keys, pendingScope?.group_keys ?? []),
       });
     }
     if (page.error || page.follow_error) {

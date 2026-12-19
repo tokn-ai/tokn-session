@@ -52,11 +52,12 @@ export function activitySummary(events: EventSummary[]): string {
   return summary.charAt(0).toUpperCase() + summary.slice(1);
 }
 
-export function ActivityGroup({ events, selected_event_key, reveal = false, inline = false, children }: {
+export function ActivityGroup({ events, selected_event_key, reveal = false, inline = false, parent_visible = true, children }: {
   events: EventSummary[];
   selected_event_key?: string | null;
   reveal?: boolean;
   inline?: boolean;
+  parent_visible?: boolean;
   children: ReactNode | (() => ReactNode);
 }) {
   const regionId = useId();
@@ -67,6 +68,7 @@ export function ActivityGroup({ events, selected_event_key, reveal = false, inli
   const [loaded, setLoaded] = useState(needsAttention || reveal);
   const hasSelection = events.some((event) => event.event_key === selected_event_key);
   useEffect(() => { if (hasSelection || needsAttention || reveal) { setExpanded(true); setLoaded(true); } }, [hasSelection, needsAttention, reveal, selected_event_key]);
+  if (!parent_visible) return null;
   if (inline || events[0]?.type === "message" || events[0]?.type === "model_changed") return typeof children === "function" ? children() : children;
   const summary = activitySummary(events);
   const failures = events.filter((event) => event.is_error || event.type === "error"

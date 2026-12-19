@@ -203,3 +203,11 @@ it("clears requests on machine disconnect and does not query drafts, subagents o
   view.rerender(<SessionInteractions session={null} />);
   expect(listSessionInteractions).not.toHaveBeenCalled();
 });
+
+it("takes one initial snapshot on a ready connection and refreshes it on demand", async () => {
+  const view = render(<SessionInteractions session={session} />);
+  await ready();
+  expect(listSessionInteractions).toHaveBeenCalledTimes(1);
+  view.rerender(<SessionInteractions session={session} refresh_key={1} />);
+  await waitFor(() => expect(listSessionInteractions).toHaveBeenCalledTimes(2));
+});

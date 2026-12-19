@@ -705,6 +705,8 @@ describe("EventCard whole-turn trajectories", () => {
     expect(screen.getByRole("button", {name: "Read: a.rs"})).toBeVisible();
     rerender(<EventCard {...props} is_expanded={false} trajectory_page={{ ...props.trajectory_page, has_loaded: false }} />);
     expect(screen.queryByRole("button", {name: "Read: a.rs"})).not.toBeInTheDocument();
+    expect(screen.queryByText("a.rs", { exact: true })).not.toBeInTheDocument();
+    expect(document.querySelector(".trajectory-section__item")).toBeNull();
     rerender(<EventCard {...props} is_expanded />);
     expect(screen.getByRole("button", {name: "Read: a.rs"})).toBeVisible();
   });

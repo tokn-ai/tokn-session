@@ -1,4 +1,4 @@
-import { useLayoutEffect, type ReactNode } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, type ComponentProps, type ReactNode } from "react";
 import { useSessionModel } from "../lib/useSessionModel";
 import { SessionControlContext, useSessionControl } from "../lib/useSessionControl";
 import { readingEventKey } from "../lib/readingPosition";
@@ -80,6 +80,25 @@ interface ConversationProps {
   on_retry_expanded_detail: () => void;
 }
 
+// Keep row DOM and expensive message/tool content stable while unrelated
+// controls, group pages or the selection change elsewhere in the timeline.
+const TimelineRow = memo(function TimelineRow({ event, ...props }: Omit<ComponentProps<typeof EventCard>, "button_id">) {
+  return (
+    <div
+      tabIndex={-1}
+      data-reading-slot={event.slot_key ?? event.event_key}
+      data-reading-type={event.type}
+      data-goal-kind={event.goal?.kind}
+      data-reading-timestamp={event.timestamp ?? ""}
+      data-reading-prompt={isVisiblePrompt(event) || undefined}
+      data-event-key={event.event_key}
+      data-scroll-key={readingEventKey(event)}
+    >
+      <EventCard {...props} button_id={eventButtonId(event.event_key)} event={event} />
+    </div>
+  );
+});
+
 export function Conversation({
   current_model,
   managed_controls,
@@ -137,7 +156,15 @@ export function Conversation({
     input_refresh_key, control.enabled ? control.revision : undefined);
   const { preferences, updatePreferences } = useViewerPreferences();
   const hideLifecycle = !preferences.show_lifecycle;
-  const visibleEvents = hideLifecycle ? events.filter((event) => !isBookkeepingEvent(event)) : events;
+  const visibleEvents = useMemo(
+    () => hideLifecycle ? events.filter((event) => !isBookkeepingEvent(event)) : events,
+    [events, hideLifecycle],
+  );
+  const openRelatedSession = useCallback(
+    (target: SessionSummary) => on_open_related_session(session.session_key, target),
+    [session.session_key, on_open_related_session],
+  );
+  const activityPages = trajectory_pages.get(session.session_key);
   const hiddenCount = events.length - visibleEvents.length;
   const scroll = useTimelineScroll({
     session_key: session.session_key,
@@ -316,19 +343,11 @@ export function Conversation({
               )}
 
               {visibleEvents.map((event) => (
-                <div tabIndex={-1} data-reading-slot={event.slot_key ?? event.event_key} data-reading-type={event.type}
-                  data-goal-kind={event.goal?.kind}
-                  data-reading-timestamp={event.timestamp ?? ""}
-                  data-reading-prompt={isVisiblePrompt(event) || undefined}
-                  data-event-key={event.event_key} data-scroll-key={readingEventKey(event)} key={`${session.session_key}:${event.event_key}`}>
-                <EventCard
+                <TimelineRow
                   question_is_pending={outstanding_questions.some((question) => question.event_key === event.event_key)}
                   on_question_accepted={on_input_accepted}
-                  expanded_activity_keys={expanded_activity_keys}
-                  expanded_activities={expanded_activities}
                   session_key={session.session_key}
                   hide_lifecycle={hideLifecycle}
-                  button_id={eventButtonId(event.event_key)}
                   event={event}
                   detail={event.event_key === expanded_event_key ? expanded_detail : null}
                   detail_error={event.event_key === expanded_event_key ? expanded_detail_error : null}
@@ -338,37 +357,29 @@ export function Conversation({
                   is_expanded={event.event_key === expanded_event_key}
                   is_selected={event.event_key === selected_event_key}
                   key={`${session.session_key}:${event.event_key}`}
-                  on_trajectory_retry={on_trajectory_retry}
-                  activity_pages={trajectory_pages.get(session.session_key)}
-                  on_activity_load={on_activity_load}
-                  on_activity_visibility={on_activity_visibility}
-                  on_trajectory_event_toggle={on_trajectory_event_toggle}
-                  on_trajectory_retry_expanded_detail={on_trajectory_retry_expanded_detail}
                   on_select={on_event_select}
                   on_toggle={on_event_toggle}
-                  on_open_related_session={(target) => on_open_related_session(session.session_key, target)}
+                  on_open_related_session={openRelatedSession}
                   on_retry_detail={on_retry_expanded_detail}
-                  selected_event_key={selected_event_key}
-                  trajectory_page={event.type === "trajectory"
-                    ? trajectory_pages.get(session.session_key)?.get(event.event_key) ?? null
-                    : null}
-                  trajectory_expanded_detail={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    ? trajectory_expanded_detail
-                    : null}
-                  trajectory_expanded_detail_error={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    ? trajectory_expanded_detail_error
-                    : null}
-                  trajectory_expanded_detail_loading={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    && trajectory_expanded_detail_loading}
-                  trajectory_expanded_event_key={event.type === "trajectory"
-                    && event.event_key === trajectory_expanded_key
-                    ? trajectory_expanded_event_key
-                    : null}
+                  trajectory_page={event.type === "trajectory" ? activityPages?.get(event.event_key) : undefined}
+                  {...(event.type === "trajectory" && event.event_key === expanded_event_key && {
+                    on_trajectory_retry,
+                    expanded_activity_keys,
+                    expanded_activities,
+                    activity_pages: activityPages,
+                    on_activity_load,
+                    on_activity_visibility,
+                    on_trajectory_event_toggle,
+                    on_trajectory_retry_expanded_detail,
+                    selected_event_key,
+                    ...(event.event_key === trajectory_expanded_key && {
+                      trajectory_expanded_detail,
+                      trajectory_expanded_detail_error,
+                      trajectory_expanded_detail_loading,
+                      trajectory_expanded_event_key,
+                    }),
+                  })}
                 />
-                </div>
               ))}
 
               {has_newer ? (

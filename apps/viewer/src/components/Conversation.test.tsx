@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Conversation } from "./Conversation";
+import * as eventCards from "./EventCard";
 import { event, props, SESSION } from "./conversationTestFixtures";
 
 vi.mock("./SessionComposer", () => ({ SessionComposer: () => null }));
@@ -13,6 +14,31 @@ function toggleFilter() {
   if (details.getAttribute("aria-expanded") !== "true") fireEvent.click(details);
   fireEvent.click(screen.getByRole("checkbox", { name: "Show technical events" }));
 }
+
+it("reuses unchanged cards when selecting a row or loading unrelated work", () => {
+  const cards = vi.spyOn(eventCards, "EventCard");
+  try {
+    const messages = ["one", "two", "three"].map((key) =>
+      event(key, { type: "message", role: "assistant", summary: key, is_bookkeeping: false }));
+    const work = event("work", { type: "trajectory", is_bookkeeping: false, trajectory: {
+      event_count: 10, tool_count: 3, reasoning_count: 0, agent_activity_count: 0,
+      error_count: 0, unknown_count: 0, started_at: null, ended_at: null, duration_ms: "1000",
+    } });
+    const view = props({ events: [...messages, work], selected_event_key: "one" });
+    const rendered = render(<Conversation {...view} />);
+    cards.mockClear();
+    rendered.rerender(<Conversation {...view} selected_event_key="two"
+      trajectory_pages={new Map([[SESSION.session_key, new Map()]])} />);
+    expect(cards.mock.calls.map(([props]) => props.event.event_key)).toEqual(["one", "two"]);
+    cards.mockClear();
+    const updated = [...messages.slice(0, 2), { ...messages[2], summary: "updated" }, work];
+    rendered.rerender(<Conversation {...view} selected_event_key="two" events={updated} />);
+    expect(cards.mock.calls.map(([props]) => props.event.event_key)).toEqual(["three"]);
+    expect(screen.getByText("updated")).toBeInTheDocument();
+  } finally {
+    cards.mockRestore();
+  }
+});
 
 it("jumps to a loaded prompt without opening its inspector or exposing hidden messages", () => {
   const view = props({ events: [

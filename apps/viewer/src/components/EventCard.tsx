@@ -670,7 +670,7 @@ function TrajectorySection({
                       }}
                     </DeferredActivityGroup>
                   ) : (
-                    <ActivityGroup key={group_key} events={group} selected_event_key={selected_event_key} inline={inline}
+                    <ActivityGroup key={group_key} events={group} selected_event_key={selected_event_key} inline={inline} parent_visible={is_expanded}
                       reveal={group.some((child) => expanded_activity_keys?.has(child.event_key)
                         ?? child.event_key === expanded_child_event_key)}>
                       {() => group.map(renderChild)}

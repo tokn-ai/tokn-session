@@ -9,6 +9,7 @@ const machine = vi.hoisted(() => ({
   scope: "machine-one",
   invoke: vi.fn(),
   closed: new Set<() => void>(),
+  runtime_ready: null as Promise<void> | null,
   output_ready: null as Promise<void> | null,
   output: new Set<(event: { payload: { session_key: string | null } }) => void>(),
   changes: new Set<() => void>(),
@@ -19,6 +20,7 @@ vi.mock("./transport", () => ({ viewerStorageScope: () => machine.scope,
       if (machine.output_ready) await machine.output_ready;
       machine.output.add(callback); return () => machine.output.delete(callback);
     }
+    if (machine.runtime_ready) await machine.runtime_ready;
     machine.changes.add(callback); return () => machine.changes.delete(callback);
   }, on_close: (callback: () => void) => {
     machine.closed.add(callback); return () => machine.closed.delete(callback);
@@ -45,6 +47,7 @@ function Controls({ selected = session }: { selected?: SessionSummary }) {
   return <SessionControlSelector control={control} running={selected.is_running} />;
 }
 beforeEach(() => {
+  machine.runtime_ready = null;
   machine.output_ready = null;
   vi.resetAllMocks(); machine.scope = "machine-one"; machine.closed.clear(); machine.changes.clear(); machine.output.clear();
   vi.mocked(getSessionControl).mockResolvedValue(status());
@@ -386,4 +389,27 @@ it("catches up on output arriving while the output listener connects", async () 
   expect(machine.output.size).toBe(1);
   expect(result.current.status?.is_running).toBe(true);
   expect(getSessionControl).toHaveBeenCalledTimes(1);
+});
+
+it("reads control once for a ready listener and refreshes on a new revision", async () => {
+  vi.mocked(getSessionControl).mockResolvedValue(status({ provider: "opencode", can_select: false }));
+  const { result, rerender } = renderHook(({ revision }) =>
+    useSessionControl({ ...session, provider: "opencode" }, revision), { initialProps: { revision: 0 } });
+  await waitFor(() => expect(result.current.checking).toBe(false));
+  expect(getSessionControl).toHaveBeenCalledTimes(1);
+  rerender({ revision: 1 });
+  await waitFor(() => expect(getSessionControl).toHaveBeenCalledTimes(2));
+});
+
+it("still reads while the listener is connecting and catches up when ready", async () => {
+  const ready = deferred<void>();
+  machine.runtime_ready = ready.promise;
+  vi.mocked(getSessionControl).mockResolvedValue(status({ provider: "dsh", is_running: false }));
+  const { result } = renderHook(() => useSessionControl({ ...session, provider: "dsh" }));
+  await waitFor(() => expect(result.current.status?.is_running).toBe(false));
+  expect(getSessionControl).toHaveBeenCalledTimes(1);
+  vi.mocked(getSessionControl).mockResolvedValue(status({ provider: "dsh", is_running: true }));
+  await act(async () => ready.resolve());
+  expect(result.current.status?.is_running).toBe(true);
+  expect(getSessionControl).toHaveBeenCalledTimes(2);
 });
