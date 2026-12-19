@@ -1,13 +1,14 @@
 // Profile the release host and production UI using an isolated copy. Only
 // report measurements. Provider errors and browser diagnostics can contain
 // transcript text, paths, or credentials and must never reach stdout/stderr.
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { firefox, type Browser, type Locator } from "@playwright/test";
 import { installProbe, type Action } from "./profile-session-page";
 import { profileOptions, withProfileSource, type ProfileSource, type Settings } from "./profile-session-source";
@@ -19,6 +20,20 @@ const usage = "profile:session [--source codex|pi|dsh|qoder|grok|workbuddy|openc
 
 let progress = "options";
 const shutdown = new AbortController();
+const runFile = promisify(execFile);
+
+// Sample after the timed action so the measurement itself stays out of the
+// critical path. A missing ps command or restricted process table is fine.
+async function hostResidentBytes(pid: number | undefined): Promise<number | null> {
+  if (!pid || (process.platform !== "darwin" && process.platform !== "linux")) return null;
+  try {
+    const { stdout } = await runFile("ps", ["-p", String(pid), "-o", "rss="], { timeout: 2_000 });
+    const bytes = Number(stdout.trim()) * 1024;
+    return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
 
 async function run(browser: Browser, settings: Settings, run: number, source: ProfileSource) {
   const { home, copy, source_bytes, tail } = source;
@@ -61,9 +76,14 @@ async function run(browser: Browser, settings: Settings, run: number, source: Pr
     const page = await context.newPage();
     let page_errors = 0;
     let api_errors = 0;
+    let image_errors = 0;
     page.on("pageerror", () => ++page_errors);
     page.on("response", (response) => {
-      if (response.status() >= 400 && new URL(response.url()).pathname.startsWith("/api/v1/")) ++api_errors;
+      if (response.status() < 400) return;
+      const path = new URL(response.url()).pathname;
+      if (!path.startsWith("/api/v1/")) return;
+      ++api_errors;
+      if (path === "/api/v1/load_session_image") ++image_errors;
     });
     await page.addInitScript(installProbe);
     progress = "inbox";
@@ -83,13 +103,22 @@ async function run(browser: Browser, settings: Settings, run: number, source: Pr
       // Include follow-up reads and scope changes in the request count.
       await wait(250);
       const data = await page.evaluate(() => window.sessionProbe.report());
+      const host_rss_bytes = await hostResidentBytes(host.pid);
       const errors = page_errors + api_errors;
       console.log(JSON.stringify({
         run, source: settings.source, source_bytes, ...data,
-        stages_ms: stages, page_errors, api_errors, errors,
+        stages_ms: stages, host_rss_bytes, page_errors, api_errors, image_errors, errors,
       }));
       for (const key of Object.keys(stages)) delete stages[key];
-      if (errors) throw new Error();
+      if (errors > image_errors) throw new Error();
+      // Thumbnails load independently of the session update. A missing
+      // local attachment still fails the run, but let the trace finish.
+      if (image_errors) {
+        if (!process.exitCode) console.error("A session image request failed. Continuing the trace.");
+        process.exitCode = 1;
+        api_errors = 0;
+        image_errors = 0;
+      }
     };
     await measure("inbox");
     await measure("open", page.locator(".inbox-row").nth(settings.row));

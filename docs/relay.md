@@ -61,7 +61,11 @@ whole batch at that key, rather than appending every event again.
 - Codex/Pi: one complete JSONL line, decoded once. Native data is the parsed
   original JSON value, including unknown fields (not original whitespace).
   `jsonl:<byte-offset>` identifies the line in the current file. Partial lines
-  remain buffered until newline; malformed lines produce warnings.
+  remain buffered until newline. Malformed lines produce warnings.
+  The Codex history reader used for snapshot/follow instead emits
+  `segment:<ordinal>:<byte-offset>` within the resolved session. The zero-based
+  ordinal includes skipped ancestors, so paging and compression preserve the
+  identity without repeating a file path in every ID.
 - OpenCode/ZCode: a consistent read-only SQLite session snapshot is normalized into
   a session record and one record per message, with ordered hydrated parts.
   IDs are `session:<id>` and `message:<id>`. Native data is the decoded row
@@ -158,6 +162,12 @@ A late tool/compaction dependency can widen the
 window with an atomic reset within the same source generation. An older
 server that does not support this action fails explicitly; it does not silently
 fall back to loading full history. See [session cache](viewer-session-cache.md).
+
+Only the embedded Viewer can receive a compact Codex page and a reference
+to its committed journal. Its native data is limited to records Inspector
+can address. The socket protocol and public snapshot readers always deliver
+complete normalized rows. For these readers, a full source record, including
+any requested native payload, must fit the journal record limit.
 
 Catalog discovery returns lightweight headers immediately. A shared background
 cache backfills Pi's latest `session_info` name and first user preview, plus

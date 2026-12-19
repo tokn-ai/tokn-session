@@ -23,7 +23,12 @@ The CLI and Viewer read the same messages, turns and assembled tools. Use
 a static conversation, and SDK `Session::follow` for local live history.
 Keep provider data separate from disposable views. For a release host and
 Firefox trace, start with [the session profiler](viewer-performance.md#profile-a-session-end-to-end).
-It uses an isolated copy and records timings without conversation contents.
+It uses an isolated copy and records timings and host memory samples without
+conversation contents. Embedded Codex windows retain presentation fields
+and a handle to the exact committed journal. Inspector and All read the
+original records there. Keep the journal, compact display and public
+snapshot paths distinct. See [window retention](viewer-session-cache.md)
+and the [large Codex measurements](viewer-performance.md#large-codex-windows).
 Full scans remain possible for SQLite change detection, inherited histories
 and changed cross-session dependencies.
 

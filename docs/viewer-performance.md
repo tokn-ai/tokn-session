@@ -37,24 +37,35 @@ provider's own test harness.
 Each run uses a new temporary home, local index, loopback release host,
 random token and clean Firefox context. Page requests to other origins are
 blocked. The copy is removed when the run finishes. Treat it as private
-session data while the profiler is running. Output contains counts and
-timings. The script suppresses host diagnostics and browser error text.
+session data while the profiler is running. Output contains counts, timings
+and host memory samples. The script suppresses host diagnostics and
+browser error text.
 
 The output is JSON Lines, one row per action. Inbox time starts at navigation.
 Other actions start at a click or immediately before the replay write.
-`first_open_ms` measures the first completed open response. `stream_ms`
+`open_start_ms` measures the delay until the browser starts the first
+open request. `first_open_ms` measures the first completed response. `stream_ms`
 measures receipt of a decoded session update. `commit_ms` measures the first
 matching DOM change. `frame_ms` uses two animation callbacks to estimate a
 frame opportunity after that change. It cannot measure when a pixel reached
 the screen. The request counts include a further 250 ms of follow-up work.
+On macOS and Linux, `host_rss_bytes` samples resident memory for the Viewer
+host after the follow-up interval. It is null when unavailable. The sample
+excludes Firefox and can miss brief peaks within the action. Use
+`--pages 100` to continue until the beginning or the profiler's page limit.
 Work and Inspector rows appear only when their controls are available.
-The profiler reports page exceptions and HTTP errors from Viewer API requests
-as counts and stops on a failed action.
+The profiler reports page exceptions and HTTP errors for each action.
+`image_errors` counts the subset of API errors from lazy image requests,
+which can finish after the originating action. The profiler still exits
+unsuccessfully for those errors, but finishes the trace so a missing
+attachment cannot hide later measurements. Other failures stop the run.
 
 `TOKN_VIEWER_PROFILE=1` enables host stage timings, which the profiler collects
 as `stages_ms`. A stage may appear several times within a sample. Spans overlap
 and include nested work. For example, `open_session` can wait for a reader
 while `engine_apply` consumes its records. Compare stages independently.
+For Codex, `journal_append` and `journal_prepend` sum the writes and index
+work for each staged range. `journal_details` sums reads for Inspector or All.
 
 ## Saved-session comparison
 
@@ -91,8 +102,9 @@ out. Timed-out actions have no latency value. These samples exclude managed
 relays, remote tunnels and provider inference.
 
 Seven additional pairs on the 144 MiB Codex session measured 60 ms versus
-66 ms to open and 311 ms versus 79 ms for updates. The first open remained
-slightly slower. WorkBuddy sorted the copied logs differently across trials,
+66 ms to open and 311 ms versus 79 ms for updates. The slower first open
+led to the [large-window follow-up](#large-codex-windows).
+WorkBuddy sorted the copied logs differently across trials,
 so its first-row result includes different conversations. Seven more pairs
 using one fixed WorkBuddy log measured 45 ms versus 41 ms. Both builds
 showed the same three rows in every trial.
@@ -101,11 +113,9 @@ The standalone profiler also exercised all eight providers in both modes.
 It recorded 53 actions with the default settings and 41 with `--native`,
 without API errors or page exceptions.
 
-In a separate check, paging through 28 Codex sessions (three plain and
-25 compressed) yielded the same ordered record IDs, normalized events and
-prompts as a full read. The comparison covered 402 page expansions, 364,293
-records, 213,743 events and 1,335 prompts. For 10 DSH sessions, the new
-reader matched the earlier one with native details both enabled and disabled.
+For 10 DSH sessions, the new reader matched the earlier one with native
+details both enabled and disabled. The [Codex comparison](#large-codex-windows)
+also checks paging against a full read.
 
 Both Pi and ZCode kept three prompts visible on open. Folding intermediate
 tool replies reduced the initial timeline from 130 to 7 rows and from 437 to
@@ -120,6 +130,106 @@ the plain 144 MiB session in 12 earlier pages and all 88 prompts in the
 respectively. Host resident memory sampled during those reads peaked at
 432 MiB and 144 MiB. The live payload budget excludes index structures,
 projections and temporary allocations.
+
+### Large Codex windows
+
+The 432 MiB figure was the highest host RSS sample while paging through
+the 144 MiB session. The first open read only the last three prompts
+(1,042 records, 789 events and 2.75 MiB of source data). Reaching the
+beginning brought the window to 48,714 records and 32,181 events.
+
+In that full window the previous build kept 35.6 MiB of encrypted
+reasoning and about 65.6 MiB of native JSON inside usage, metadata and
+activity events, even with native inspection disabled. Tool outputs took
+about 20.1 MiB in the source events and another 20.1 MiB in assembled
+tools. These estimates come from measuring individual fields in
+isolation. RSS also includes indexes, overlapping revisions, temporary
+work and pages held by the allocator.
+
+The embedded Viewer now retains display fields and reads details from
+the same revision of the temporary journal. A separate allocation trace
+measured live Rust allocations of 6.2 MiB before and 2.4 MiB after on
+first open, then 208.2 MiB and 57.0 MiB after loading all 37 prompts.
+Native inspection also settled at 57.0 MiB on the updated host.
+
+To isolate the host changes, seven pairs of Local release runs kept the
+same UI and alternated host order against `5b77bf6` on fresh copies of
+the complete files. Each run opened Steps, paged back to the beginning,
+expanded a work group and opened Inspector.
+Neither host had native inspection enabled. All 574 earlier pages across
+the two builds completed without a failed request or page exception.
+
+| Median per run | 144 MiB plain, before | After | 73 MiB compressed, before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Host RSS at first open | 34 MiB | 26 MiB | 35 MiB | 31 MiB |
+| Highest sampled host RSS | 413 MiB | 165 MiB | 186 MiB | 140 MiB |
+| Host time to open | 51.8 ms | 36.5 ms | 259 ms | 231 ms |
+| Click to first frame opportunity | 122 ms | 104 ms | 318 ms | 274 ms |
+| Slowest earlier page on the host | 761 ms | 432 ms | 148 ms | 110 ms |
+| Total waits for earlier pages | 4.21 s | 2.93 s | 3.19 s | 2.75 s |
+
+RSS samples here were taken after each action on the host process,
+excluding Firefox. Shorter peaks between samples are possible. Waits
+sum click-to-frame intervals for 12 and 29 pages respectively, excluding
+pauses between clicks. The plain session's busiest range used to count
+a question reply as a prompt and retry. The reader now decodes 45.8 MB
+there in one pass, down from 91.1 MB. The compressed session still
+needs sequential decoding on first open.
+
+The size of the last three prompts matters. In a copy ending at an
+earlier turn boundary, they covered 41 MiB. Over five paired opens,
+host RSS at the first frame fell from 131 to 57 MiB and median time to
+that frame fell from 783 to 642 ms.
+
+The UI now starts a cold read on selection while rendering the loading
+state. It still waits for the update listener and uses the same subscription
+for the first page and subsequent changes. With the host held fixed, nine
+paired trials on the plain session cut the median interval from click to
+request from 14 ms to 1 ms.
+
+Seven more pairs compared the complete builds, including the UI change.
+The macOS `time -l` counters cover the host's entire lifetime, including
+peaks between actions. All 574 earlier pages, 28 work disclosures and
+28 Inspector reads completed without API errors or browser exceptions.
+
+| Median per run | 144 MiB plain, before | After | 73 MiB compressed, before | After |
+| --- | ---: | ---: | ---: | ---: |
+| OS maximum resident set size | 398 MiB | 162 MiB | 166 MiB | 127 MiB |
+| OS peak memory footprint | 318 MiB | 97 MiB | 92 MiB | 59 MiB |
+| Total waits for earlier pages | 6.00 s | 4.58 s | 5.79 s | 5.46 s |
+
+First-frame timings varied with machine load. In the full paging runs,
+the plain file took 179 ms versus 184 ms and the archive took 425 ms
+versus 525 ms. Each run issued one initial `open_session` request.
+
+To check the initial delay separately, 15 rounds rotated the order of
+three builds. Each trial used the entire 144 MiB file and stopped after
+the first page. The updated Viewer reached a frame sooner in 11 of 15
+pairs against `5b77bf6`. Host instruction counts include startup, local
+indexing and shutdown.
+
+| Median at first open | `2af228f` | `5b77bf6` | `5b0362c` |
+| --- | ---: | ---: | ---: |
+| Click to request | 10 ms | 11 ms | 1 ms |
+| Click to response | 94 ms | 71 ms | 63 ms |
+| Click to first frame opportunity | 178 ms | 130 ms | 120 ms |
+| Host RSS at first open | 35 MiB | 34 MiB | 26 MiB |
+| Host instructions retired | 666 million | 543 million | 406 million |
+
+The same opening test on the compressed archive measured 267 ms versus
+264 ms in 15 pairs against `5b77bf6`. In nine pairs with the last three
+updates held back from the plain file, opening took 95 ms versus 51 ms.
+All 27 replay writes per build reached the timeline. Their median wait
+was 70 ms versus 71 ms.
+
+Paging through 28 saved Codex sessions (three plain and 25 compressed)
+matched a full read on ordered record IDs, normalized events and prompts.
+The check covered 407 page expansions, 364,293 records, 213,743 events
+and 1,335 prompts. Four sessions with native inspection enabled
+matched the previous release on items, groups and all three orders in
+Final, Messages, Steps and All after normalizing session and generation
+keys. All still returns the requested detail payloads. On the plain
+session that first response alone was 10.1 MiB.
 
 ### Rapid writes and folded work
 

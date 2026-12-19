@@ -22,6 +22,7 @@ declare global {
       report: () => Sample & {
         api_requests: number;
         open_requests: number;
+        open_start_ms?: number;
         first_open_ms?: number;
         response_bytes: number;
         nodes: number;
@@ -84,6 +85,7 @@ export function installProbe() {
         ...sample,
         api_requests: requests.length,
         open_requests: opens.length,
+        open_start_ms: opens.length ? Math.round(Math.min(...opens.map((entry) => entry.startTime)) - started) : undefined,
         first_open_ms: opens.length ? Math.round(Math.min(...opens.map((entry) => entry.responseEnd)) - started) : undefined,
         response_bytes: opens.reduce((sum, entry) => sum + entry.decodedBodySize, 0),
         nodes: document.getElementsByTagName("*").length,
