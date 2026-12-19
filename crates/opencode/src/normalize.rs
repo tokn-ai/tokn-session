@@ -621,6 +621,7 @@ impl OpenCodeNormalizer {
     }
     annotate_response_messages(
       &mut events,
+      message_native.get("finish").and_then(Value::as_str),
       recorded_response_model(self.provider, message_native, self.current_zcode_models),
     );
     events.extend(malformed_usage);
@@ -654,12 +655,17 @@ fn recorded_response_model(provider: Provider, native: &Value, current_zcode_mod
   )
 }
 
-fn annotate_response_messages(events: &mut [AgentEvent], metadata: Option<ResponseMetadata>) {
+fn annotate_response_messages(events: &mut [AgentEvent], finish: Option<&str>, metadata: Option<ResponseMetadata>) {
   for event in events {
     if let AgentEvent::Message(message) = event
       && message.role == Role::Assistant
       && message.provenance.as_ref().and_then(|provenance| provenance.display) != Some(false)
     {
+      // A tool handoff completes a model call within the same user turn.
+      // Keep text and images available in Work without announcing a final reply.
+      if finish == Some("tool-calls") {
+        message.delivery = MessageDelivery::Commentary;
+      }
       message.response_metadata.clone_from(&metadata);
     }
   }
@@ -1309,6 +1315,48 @@ mod tests {
       assert!(
         matches!(&events[..], [AgentEvent::Message(message)] if message.role == Role::Assistant && matches!(&message.images[0].source, tokn_session_core::RecordedImageSource::LocalFile { path } if path.to_str() == Some("relative.png")))
       );
+    }
+  }
+
+  #[test]
+  fn tool_handoff_text_is_commentary_and_a_stop_is_still_final() {
+    use tokn_session_core::Provider;
+    for (finish, delivery) in [
+      ("tool-calls", MessageDelivery::Commentary),
+      ("stop", MessageDelivery::Final),
+    ] {
+      for provider in [Provider::OpenCode, Provider::ZCode] {
+        let mut normalizer = OpenCodeNormalizer::with_provider("session".into(), provider);
+        let events = normalizer.normalize_message(message_row(
+          "reply",
+          json!({"role":"assistant","time":{"created":1,"completed":2},"finish":finish}),
+          vec![
+            part_row("text", json!({"type":"text","text":"checking"})),
+            part_row("image", json!({"type":"file","mime":"image/png","url":"relative.png"})),
+          ],
+        ));
+        let messages: Vec<_> = events
+          .iter()
+          .filter_map(|event| match event {
+            AgentEvent::Message(message) => Some(message),
+            _ => None,
+          })
+          .collect();
+        assert_eq!(messages.len(), 2);
+        assert!(
+          messages
+            .iter()
+            .all(|message| message.delivery == delivery && message.phase == Phase::Finished)
+        );
+      }
+      let mut normalizer = OpenCodeNormalizer::new("session".into());
+      let message = serde_json::from_value::<V2MessageData>(json!({
+        "type":"assistant","id":"reply","agent":"build","model":{"providerID":"provider","id":"model"},
+        "content":[{"type":"text","text":"checking"}],"time":{"created":1,"completed":2},"finish":finish
+      }))
+      .unwrap();
+      let events = normalizer.normalize_v2_message(&message);
+      assert_eq!(response_message(&events).delivery, delivery);
     }
   }
 

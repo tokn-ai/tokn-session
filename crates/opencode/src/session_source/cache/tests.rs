@@ -75,6 +75,70 @@ fn unchanged_snapshots_reuse_decoding_normalization_and_records() {
 }
 
 #[test]
+fn per_message_sort_matches_sql_order_and_preview_for_both_flavors() {
+  let fixture = Fixture::new();
+  let db = &fixture.database;
+  db.execute_batch(
+    r#"
+    alter table part add column sequence integer;
+    insert into part values
+      ('z', 'm1', 'one', 0, '{"type":"text","text":"later"}', 10),
+      ('x', 'm1', 'one', 1, '{"type":"text","text":"after"}', -2),
+      ('a', 'm1', 'one', 1, '{"type":"text","text":"first"}', -2),
+      ('none', 'm1', 'one', null, '{"type":"text","text":"no sequence"}', null),
+      ('skip', 'm1', 'one', null, '{"type":"text","text":"synthetic","synthetic":true}', -2),
+      ('earlier', 'm2', 'one', null, '{"type":"text","text":"second message"}', -4);
+  "#,
+  )
+  .unwrap();
+  let capabilities = OpenCodeCapabilities::detect(db).unwrap();
+  for flavor in [SessionDatabaseFlavor::OpenCode, SessionDatabaseFlavor::ZCode] {
+    let direct = load_messages(db, capabilities, "one", flavor).unwrap();
+    let mut budget = SourceBudget { bytes: 0, limit: None };
+    let cached = read_message_rows(db, capabilities, "one", flavor, &mut budget).unwrap();
+    assert_eq!(direct.len(), cached.len());
+    for (expected, actual) in direct.iter().zip(cached) {
+      assert_eq!(actual.source_id(), expected.id);
+      assert!(
+        actual
+          .parts
+          .iter()
+          .map(|p| &p.id)
+          .eq(expected.parts.iter().map(|p| &p.id))
+      );
+    }
+    let preview = first_user_preview(db, capabilities, "one", flavor).unwrap();
+    assert_eq!(preview, first_user_preview_from_messages(&direct, flavor.provider()));
+    assert_eq!(
+      preview.unwrap(),
+      match flavor {
+        SessionDatabaseFlavor::ZCode => "first",
+        SessionDatabaseFlavor::OpenCode => "no sequence",
+      }
+    );
+  }
+}
+
+#[test]
+fn v2_parts_use_numeric_ordinal_even_with_unsorted_inserts() {
+  let fixture = Fixture::new();
+  let db = &fixture.database;
+  db.execute_batch("
+    create table session_message (session_id text, id text, seq integer, type text, time_created integer, data text);
+    create table session_part (session_id text, message_id text, ordinal integer, type text, time_created integer, data text);
+    insert into session_message values ('one','a',1,'assistant',1,'{}');
+    insert into session_part values
+      ('one','a',10,'text',1,'{}'),
+      ('one','a',2,'text',2,'{}'),
+      ('one','a',0,'text',3,'{}');
+  ").unwrap();
+  let capabilities = OpenCodeCapabilities::detect(db).unwrap();
+  let mut budget = SourceBudget { bytes: 0, limit: None };
+  let rows = read_v2_message_rows(db, capabilities, "one", &mut budget).unwrap();
+  assert!(rows[0].parts.iter().map(|p| p.id.as_str()).eq(["0", "2", "10"]));
+}
+
+#[test]
 fn append_and_timestamp_free_edits_only_decode_changed_records() {
   let fixture = Fixture::new();
   let mut cache = OpenCodeSessionCache::default();

@@ -84,8 +84,12 @@ impl SessionDatabaseFlavor {
     }
   }
 
+  fn uses_part_sequence(self, capabilities: OpenCodeCapabilities) -> bool {
+    matches!(self, Self::ZCode) && capabilities.has_part_sequence
+  }
+
   fn part_order(self, capabilities: OpenCodeCapabilities) -> &'static str {
-    if matches!(self, Self::ZCode) && capabilities.has_part_sequence {
+    if self.uses_part_sequence(capabilities) {
       "part.sequence is null, part.sequence, part.time_created, part.id"
     } else {
       "part.time_created, part.id"
@@ -839,30 +843,29 @@ fn first_user_preview(
 ) -> Result<Option<String>, String> {
   let source_name = flavor.name();
   let branch = ActiveBranch::load(connection, capabilities, flavor, session_id)?;
+  // A preview needs only one visible prompt. Ordering a join here would
+  // sort every assistant tool result before we read the first user message.
   let mut statement = connection
     .prepare(&format!(
-      "select message.id, message.data, part.data
-       from message
-       join part on part.message_id = message.id and part.session_id = message.session_id
-       where message.session_id = ?1
-       order by {}, {}",
-      flavor.message_order(capabilities),
-      flavor.part_order(capabilities)
+      "select id, data from message where session_id = ?1 order by {}",
+      flavor.message_order(capabilities)
     ))
     .map_err(|err| format!("failed to prepare {source_name} preview query for `{session_id}`: {err}"))?;
+  let mut parts = connection
+    .prepare(&format!(
+      "select data from part where session_id = ?1 and message_id = ?2 order by {}",
+      flavor.part_order(capabilities)
+    ))
+    .map_err(|err| format!("failed to prepare {source_name} preview parts: {err}"))?;
   let rows = statement
     .query_map(params![session_id], |row| {
-      Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-      ))
+      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })
     .map_err(|err| format!("failed to query {source_name} preview for `{session_id}`: {err}"))?;
 
   let mut first: Option<(usize, String)> = None;
   for row in rows {
-    let (id, message, part) =
+    let (id, message) =
       row.map_err(|err| format!("failed to read {source_name} preview row for `{session_id}`: {err}"))?;
     let position = if let Some(branch) = &branch {
       let Some(position) = branch.position(&id) else { continue };
@@ -879,19 +882,21 @@ fn first_user_preview(
     if !visible_user_message(&message, flavor.provider()) {
       continue;
     }
-    let Ok(part) = serde_json::from_str::<PartData>(&part) else {
-      continue;
-    };
-    let preview = match part.item() {
-      PartItem::Text(part) if part.synthetic != Some(true) && part.ignored != Some(true) => Some(part.text.as_str()),
-      PartItem::Subtask(part) => part.prompt.as_deref(),
-      _ => None,
-    };
-    if let Some(preview) = preview.and_then(non_blank) {
-      if position == 0 {
-        return Ok(Some(preview.to_string()));
+    let values = parts
+      .query_map(params![session_id, id], |row| row.get::<_, String>(0))
+      .map_err(|err| format!("failed to query {source_name} preview parts: {err}"))?;
+    for value in values {
+      let value = value.map_err(|err| format!("failed to read {source_name} preview part: {err}"))?;
+      let Ok(part) = serde_json::from_str::<PartData>(&value) else {
+        continue;
+      };
+      if let Some(preview) = part_preview(&part) {
+        if position == 0 {
+          return Ok(Some(preview.to_string()));
+        }
+        first = Some((position, preview.to_string()));
+        break;
       }
-      first = Some((position, preview.to_string()));
     }
   }
 
@@ -914,19 +919,24 @@ fn visible_user_message(message: &MessageData, provider: Provider) -> bool {
           != Some("hidden")))
 }
 
+fn part_preview(part: &PartData) -> Option<&str> {
+  let text = match part.item() {
+    PartItem::Text(part) if part.synthetic != Some(true) && part.ignored != Some(true) => Some(part.text.as_str()),
+    PartItem::Subtask(part) => part.prompt.as_deref(),
+    _ => None,
+  };
+  text.and_then(non_blank)
+}
+
 fn first_user_preview_from_messages(messages: &[OpenCodeMessageRow], provider: Provider) -> Option<String> {
   messages.iter().find_map(|message| {
     if !visible_user_message(&message.data, provider) {
       return None;
     }
-    message.parts.iter().find_map(|part| {
-      let preview = match part.data.item() {
-        PartItem::Text(part) if part.synthetic != Some(true) && part.ignored != Some(true) => Some(part.text.as_str()),
-        PartItem::Subtask(part) => part.prompt.as_deref(),
-        _ => None,
-      };
-      preview.and_then(non_blank).map(str::to_string)
-    })
+    message
+      .parts
+      .iter()
+      .find_map(|part| part_preview(&part.data).map(str::to_owned))
   })
 }
 

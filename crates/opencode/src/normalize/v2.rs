@@ -290,6 +290,7 @@ impl OpenCodeNormalizer {
           .is_some_and(|id| !id.is_empty() && id.len() <= 512 && id.trim() == id && !id.chars().any(char::is_control));
       annotate_response_messages(
         &mut events,
+        message.finish.as_deref(),
         ResponseMetadata::new(
           ResponseMetadata::recorded_model(
             Some(&message.model.provider_id),

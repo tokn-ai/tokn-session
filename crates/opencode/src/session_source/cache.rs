@@ -199,6 +199,7 @@ pub(super) struct RawRecord {
 #[derive(PartialEq, Eq)]
 pub(super) struct RawPart {
   id: String,
+  sequence: Option<i64>,
   time: Option<i64>,
   pub(super) data: String,
   pub(super) kind: Option<String>,
@@ -268,13 +269,10 @@ impl DecodedRecord {
     if !visible_user_message(&message.data, provider) {
       return None;
     }
-    message.parts.iter().find_map(|part| match part.data.item() {
-      PartItem::Text(part) if part.synthetic != Some(true) && part.ignored != Some(true) => {
-        non_blank(&part.text).map(str::to_owned)
-      }
-      PartItem::Subtask(part) => part.prompt.as_deref().and_then(non_blank).map(str::to_owned),
-      _ => None,
-    })
+    message
+      .parts
+      .iter()
+      .find_map(|part| part_preview(&part.data).map(str::to_owned))
   }
 }
 
@@ -318,14 +316,19 @@ fn read_message_rows(
       kind: RawKind::Message,
     });
   }
+  // A global ORDER BY forces SQLite to spool every tool payload into a
+  // temporary B-tree on each edit. Only the order within a message matters.
+  let sequence = if flavor.uses_part_sequence(capabilities) {
+    "part.sequence"
+  } else {
+    "null"
+  };
   let mut statement = connection
     .prepare(&format!(
-      "select part.id, part.message_id, part.time_created, part.data
+      "select part.id, part.message_id, part.time_created, part.data, {sequence}
        from part join message
          on message.id = part.message_id and message.session_id = part.session_id
-       where part.session_id = ?1
-       order by {}",
-      flavor.part_order(capabilities)
+       where part.session_id = ?1"
     ))
     .map_err(|e| e.to_string())?;
   let rows = statement
@@ -335,11 +338,12 @@ fn read_message_rows(
         row.get::<_, String>(1)?,
         row.get::<_, Option<i64>>(2)?,
         row.get::<_, String>(3)?,
+        row.get::<_, Option<i64>>(4)?,
       ))
     })
     .map_err(|e| e.to_string())?;
   for row in rows {
-    let (id, message_id, time, data) = row.map_err(|e| e.to_string())?;
+    let (id, message_id, time, data, sequence) = row.map_err(|e| e.to_string())?;
     let index = indices.get(&message_id);
     if branch.is_none() || index.is_some() {
       budget.add(id.len().saturating_add(message_id.len()).saturating_add(data.len()))?;
@@ -347,11 +351,19 @@ fn read_message_rows(
     if let Some(&index) = index {
       messages[index].parts.push(RawPart {
         id,
+        sequence,
         time,
         data,
         kind: None,
       });
     }
+  }
+  for message in &mut messages {
+    // Match SessionDatabaseFlavor::part_order, including missing sequences
+    // last and missing timestamps first. Moving a String never copies its data.
+    message.parts.sort_unstable_by(|a, b| {
+      (a.sequence.is_none(), a.sequence, a.time, &a.id).cmp(&(b.sequence.is_none(), b.sequence, b.time, &b.id))
+    });
   }
   if let Some(branch) = branch {
     messages.sort_unstable_by_key(|message| branch.position(message.source_id()));
@@ -469,7 +481,13 @@ pub(super) fn read_v2_message_rows(
       .enumerate()
       .map(|(index, row)| (row.source_id().to_owned(), index))
       .collect();
-    let mut statement = connection.prepare("select p.message_id,p.ordinal,p.type,p.time_created,p.data from session_part p join session_message m on m.id=p.message_id and m.session_id=p.session_id where p.session_id=?1 and m.type='assistant' order by p.message_id,p.ordinal").map_err(|error| error.to_string())?;
+    let mut statement = connection
+      .prepare(
+        "select p.message_id,p.ordinal,p.type,p.time_created,p.data
+         from session_part p join session_message m on m.id=p.message_id and m.session_id=p.session_id
+         where p.session_id=?1 and m.type='assistant'",
+      )
+      .map_err(|error| error.to_string())?;
     let rows = statement
       .query_map([session_id], |row| {
         Ok((
@@ -490,11 +508,15 @@ pub(super) fn read_v2_message_rows(
       if let Some(&index) = indices.get(&message) {
         result[index].parts.push(RawPart {
           id: ordinal.to_string(),
+          sequence: Some(ordinal),
           time,
           data,
           kind: Some(kind),
         });
       }
+    }
+    for message in &mut result {
+      message.parts.sort_by_key(|part| part.sequence);
     }
   }
   Ok(result)

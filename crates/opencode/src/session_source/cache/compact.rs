@@ -104,16 +104,6 @@ impl OpenCodeCompactCache {
           normalized_count += 1;
         }
         let decoded = row.decode(&session)?;
-        let mut next = (*normalizer).clone();
-        let events = match &decoded {
-          DecodedRecord::Session(row) => next.normalize_session(row),
-          DecodedRecord::Message(row) => next.normalize_message(row.clone()),
-          DecodedRecord::Entry(row) => vec![next.normalize_session_entry(row.clone())],
-          DecodedRecord::V2Message(row) => next.normalize_v2_message(row),
-        };
-        if next != *normalizer {
-          normalizer = Arc::new(next);
-        }
         let native = native
           .then(|| match &decoded {
             DecodedRecord::Session(row) => serde_json::to_value(row),
@@ -124,6 +114,18 @@ impl OpenCodeCompactCache {
           .transpose()
           .map_err(|error| error.to_string())?;
         let row_preview = decoded.preview(source.flavor.provider()).map(bound_preview);
+        // This cache retains checkpoints only. Let normalization consume
+        // the decoded parts once the optional native copy and preview exist.
+        let mut next = (*normalizer).clone();
+        let events = match decoded {
+          DecodedRecord::Session(row) => next.normalize_session(&row),
+          DecodedRecord::Message(row) => next.normalize_message(row),
+          DecodedRecord::Entry(row) => vec![next.normalize_session_entry(row)],
+          DecodedRecord::V2Message(row) => next.normalize_v2_message(&row),
+        };
+        if next != *normalizer {
+          normalizer = Arc::new(next);
+        }
         let has_preview = row_preview.is_some();
         if preview.is_none() {
           preview = row_preview.map(|value| (row.id.clone(), value));

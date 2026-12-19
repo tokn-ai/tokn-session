@@ -399,6 +399,7 @@ fn normalize_assistant_message(
   message: crate::event::PiAssistantMessage,
   has_outcome: bool,
 ) -> Vec<AgentEvent> {
+  let tool_handoff = message.stop_reason.as_deref() == Some("toolUse");
   let response_metadata = (!has_outcome && message.stop_reason.as_deref() != Some("pending"))
     .then(|| {
       let model = ResponseMetadata::recorded_model(
@@ -526,6 +527,9 @@ fn normalize_assistant_message(
   let mut events = ensure_message_events(combine_message_blocks(events), session_id, timestamp);
   for event in &mut events {
     if let AgentEvent::Message(message) = event {
+      if tool_handoff {
+        message.delivery = MessageDelivery::Commentary;
+      }
       message.response_metadata = response_metadata.clone();
     }
   }
@@ -702,6 +706,30 @@ fn json_value(value: impl serde::Serialize) -> Value {
 mod tests {
   use super::*;
   use tokn_session_core::{ToolKind, ToolSummary};
+
+  #[test]
+  fn assistant_tool_handoffs_keep_their_text_inside_the_turn() {
+    let events = normalize_fixture(
+      r#"{"type":"session","id":"pi"}
+{"type":"message","id":"a","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"checking"},{"type":"toolCall","id":"call","name":"read","arguments":{}}]}}
+{"type":"message","id":"b","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}"#,
+    );
+    let messages: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        AgentEvent::Message(message) => Some((message.text.as_str(), message.delivery)),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      messages,
+      [
+        ("checking", MessageDelivery::Commentary),
+        ("done", MessageDelivery::Final)
+      ]
+    );
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolCall(_))));
+  }
 
   #[test]
   fn response_metadata_is_bound_to_each_message_without_changing_selected_model_facts() {
