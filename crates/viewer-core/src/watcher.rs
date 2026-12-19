@@ -41,11 +41,6 @@ const WATCH_MAX_BATCH_AGE: Duration = Duration::from_secs(1);
 /// buffering so a sustained filesystem storm cannot grow the viewer process;
 /// an overflow intentionally upgrades to one safe full catalog.
 const NATIVE_WATCH_CHANNEL_CAPACITY: usize = 1_024;
-/// Notify's FSEvents backend starts its run loop asynchronously. Its own
-/// native tests wait two seconds after registration before relying on the
-/// stream, so the scheduler gives the first catalog the same short guard.
-#[cfg(target_os = "macos")]
-const FSEVENT_STARTUP_GUARD: Duration = Duration::from_secs(2);
 
 /// Work requested by a filesystem notification.
 ///
@@ -274,25 +269,6 @@ impl SessionFileWatcher {
           .all(|root| self.watched_roots.contains(root))
       })
       .collect()
-  }
-
-  /// Gives macOS FSEvents time to start before the first catalog snapshot.
-  /// The viewer keeps a prior SQLite index responsive during this short
-  /// background-only guard; it prevents a write between watcher registration
-  /// and stream activation from escaping both the watcher and the first scan.
-  pub(crate) fn startup_guard(&self) -> Duration {
-    #[cfg(target_os = "macos")]
-    {
-      if self.watched_paths.is_empty() {
-        Duration::ZERO
-      } else {
-        FSEVENT_STARTUP_GUARD
-      }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-      Duration::ZERO
-    }
   }
 
   /// Waits for a meaningful, coalesced filesystem request.
@@ -1134,14 +1110,6 @@ mod tests {
     let path = root.join("active.jsonl");
     std::fs::write(&path, "{\"initial\":true}\n").unwrap();
     let mut watcher = SessionFileWatcher::new(vec![(ViewerProvider::Codex, root.clone())]).unwrap();
-
-    // Match the production scheduler's FSEvents startup guard before using a
-    // post-registration creation as a stream fence. Notify documents that its
-    // macOS run loop comes up asynchronously.
-    let startup_guard = watcher.startup_guard();
-    if !startup_guard.is_zero() {
-      tokio::time::sleep(startup_guard).await;
-    }
 
     // Use a post-registration file creation as an event-stream fence. FSEvents
     // may still deliver a record from the short interval while its run loop is

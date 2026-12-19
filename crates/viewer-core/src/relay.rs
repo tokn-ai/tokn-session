@@ -68,7 +68,15 @@ struct SnapshotIdentity {
   window: WindowInfo,
 }
 
+/// Earlier history is optional. A failed request belongs to the waiting
+/// page, while the live subscription continues serving the last good image.
+struct EarlierRead {
+  before: usize,
+  error: Option<String>,
+}
+
 struct CachedSession {
+  earlier: Option<EarlierRead>,
   loaded: Option<Arc<SessionState>>,
   displayed: Option<Arc<SessionState>>,
   error: Option<String>,
@@ -468,6 +476,17 @@ impl ViewerRelay {
       session.priority = priority;
       session.accessed = Instant::now();
     }
+    if let Some(before) = before_event
+      && let Some(session) = state.sessions.get(locator)
+      && !session.cancel.is_cancelled()
+      && let Some(earlier) = session.earlier.as_ref().filter(|read| read.error.is_none())
+    {
+      return if earlier.before == before {
+        Ok(())
+      } else {
+        Err("Another history page is loading".into())
+      };
+    }
     let should_start = state.connection.is_some()
       && (before_event.is_some() || state.sessions.get(locator).is_none_or(|s| s.cancel.is_cancelled()));
     if !should_start {
@@ -506,6 +525,7 @@ impl ViewerRelay {
       .and_then(|session| session.loaded.as_ref().map(|_| session.window.event_offset));
     let previous_cancel = old.as_ref().map(|s| s.cancel.clone());
     let mut session = old.unwrap_or_else(|| CachedSession {
+      earlier: None,
       loaded: None,
       displayed: None,
       error: None,
@@ -520,6 +540,7 @@ impl ViewerRelay {
       last_activity: Instant::now(),
     });
     session.cancel = cancel.clone();
+    session.earlier = before_event.map(|before| EarlierRead { before, error: None });
     session.error = None;
     if priority == SessionPriority::Explicit {
       session.priority = priority;
@@ -584,6 +605,15 @@ impl ViewerRelay {
       {
         return Ok(loaded.clone());
       }
+      if let Some(before) = before_event
+        && let Some(error) = session
+          .earlier
+          .as_ref()
+          .filter(|read| read.before == before)
+          .and_then(|read| read.error.as_ref())
+      {
+        return Err(error.clone());
+      }
       if let Some(error) = &session.error {
         return Err(error.clone());
       }
@@ -628,6 +658,25 @@ impl ViewerRelay {
     })
   }
 
+  /// A duplicate wake can arrive after open has already advanced the display.
+  /// Only the exact immutable image is reusable, and only while healthy.
+  pub(crate) fn is_current_display(&self, locator: &SessionLocator, image: &Weak<SessionState>) -> bool {
+    let Some(image) = image.upgrade() else { return false };
+    let Ok(state) = self.state.lock() else { return false };
+    state.sessions.get(locator).is_some_and(|session| {
+      !session.cancel.is_cancelled()
+        && session.error.is_none()
+        && session
+          .loaded
+          .as_ref()
+          .is_some_and(|current| Arc::ptr_eq(current, &image))
+        && session
+          .displayed
+          .as_ref()
+          .is_some_and(|current| Arc::ptr_eq(current, &image))
+    })
+  }
+
   /// The last successful snapshot remains readable while its follower retries.
   /// Expose the current failure with that page so reconnects cannot miss it.
   pub(crate) fn follow_error(&self, locator: &SessionLocator) -> Option<String> {
@@ -646,7 +695,9 @@ impl ViewerRelay {
     previous_cancel: Option<CancellationToken>,
   ) {
     let mut previous_cancel = PreviousSubscription(previous_cancel);
+    let mut earlier = before_event;
     loop {
+      let before_event = earlier.take();
       let result = tokio::select! {
         _ = cancel.cancelled() => return,
         result = self.consume_session(&connection, &key, &locator, epoch, &cancel, retain_from, before_event, &mut previous_cancel.0) => result,
@@ -654,6 +705,23 @@ impl ViewerRelay {
       if let Err(error) = result {
         let mut state = self.state.lock().unwrap();
         if state.epoch != epoch || cancel.is_cancelled() {
+          return;
+        }
+        // Once this follower has published, any pending page belongs to a
+        // newer request. A later transport failure must not clear that read.
+        let pending_page = before_event.filter(|_| previous_cancel.0.is_some());
+        if let Some(before) = pending_page
+          && let Some(previous) = previous_cancel.0.take().filter(|token| !token.is_cancelled())
+          && let Some(session) = state.sessions.get_mut(&locator)
+        {
+          // No replacement snapshot committed. Keep the original follower.
+          session.cancel = previous;
+          session.earlier = Some(EarlierRead {
+            before,
+            error: Some(error),
+          });
+          drop(state);
+          self.ready.notify_all();
           return;
         }
         if state
@@ -669,6 +737,9 @@ impl ViewerRelay {
           return;
         }
         let changed = if let Some(session) = state.sessions.get_mut(&locator) {
+          if pending_page.is_some() {
+            session.earlier = None;
+          }
           let changed = session.error.as_deref() != Some(error.as_str());
           session.error = Some(error);
           changed
@@ -696,15 +767,24 @@ impl ViewerRelay {
     before_event: Option<usize>,
     previous_cancel: &mut Option<CancellationToken>,
   ) -> Result<(), String> {
-    let retain_from = self
-      .state
-      .lock()
-      .unwrap()
-      .sessions
-      .get(locator)
-      .and_then(|s| s.loaded.as_ref().map(|_| s.window.event_offset))
-      .or(retain_from);
-    let mut subscription = RelaySubscription::connect_window_from(connection, key, retain_from, before_event).await?;
+    let (retain_from, retained) = {
+      let state = self.state.lock().unwrap();
+      let session = state.sessions.get(locator).filter(|s| s.loaded.is_some());
+      let retained = session.and_then(|s| {
+        if !matches!(connection, Connection::Embedded(_)) || before_event.is_none() {
+          return None;
+        }
+        Some(crate::service_client::RetainedWindow {
+          generation: s.generation.clone(),
+          revision: s.window.revision.parse().ok()?,
+          event_offset: s.window.event_offset,
+          events: s.loaded.as_ref()?.events.clone(),
+        })
+      });
+      (session.map(|s| s.window.event_offset).or(retain_from), retained)
+    };
+    let mut subscription = RelaySubscription::open_window(connection, key, retain_from, before_event, retained).await?;
+    let mut opening_earlier = before_event.is_some();
     loop {
       let snapshot = subscription.next_snapshot().await?;
       let reset = {
@@ -733,6 +813,10 @@ impl ViewerRelay {
         });
         session.loaded = Some(loaded);
         session.error = None;
+        if opening_earlier {
+          session.earlier = None;
+          opening_earlier = false;
+        }
         if let Some(previous) = previous_cancel.take() {
           previous.cancel();
         }
@@ -853,6 +937,94 @@ mod tests {
       .is_err()
     );
     assert_eq!(read_settings(&path).unwrap().mode, RelayMode::External);
+  }
+
+  #[tokio::test]
+  async fn invalid_earlier_history_leaves_the_live_follower_on_its_committed_window() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rollout-window.jsonl");
+    let mut body = format!("{}\n", json!({"type":"session_meta","payload":{"id":"window"}}));
+    let turn = |i: usize| {
+      format!(
+        "{}\n{}\n",
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":format!("turn-{i}")}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":format!("prompt-{i}")}})
+      )
+    };
+    for i in 0..7 {
+      body.push_str(&turn(i));
+      if i == 2 {
+        body.push_str("{broken\n");
+      }
+    }
+    std::fs::write(&path, body).unwrap();
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+      .await
+      .unwrap();
+    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    config.poll_interval = Duration::from_millis(20);
+    let server = tokio::spawn(serve_listener(listener, config));
+    let manager = ViewerRelay::new();
+    let mut changes = manager.changes.subscribe();
+    manager
+      .configure(RelaySettings {
+        endpoint,
+        mode: RelayMode::External,
+        ..Default::default()
+      })
+      .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+      while !manager.has_catalog() {
+        changes.recv().await.unwrap();
+      }
+    })
+    .await
+    .unwrap();
+    let locator = SessionLocator {
+      version: 1,
+      provider: ViewerProvider::Codex,
+      session_id: "window".into(),
+      source_path: path.clone(),
+    };
+    let load = manager.clone();
+    let key = locator.clone();
+    let (initial, info, follower) = tokio::task::spawn_blocking(move || {
+      let initial = load.load(&key).unwrap();
+      let info = load.window_info(&key, &initial).unwrap();
+      assert!(info.has_earlier);
+      let follower = load.state.lock().unwrap().sessions[&key].cancel.clone();
+      assert!(load.load_earlier(&key, info.event_offset).is_err());
+      (initial, info, follower)
+    })
+    .await
+    .unwrap();
+    assert!(manager.follow_error(&locator).is_none());
+    assert!(Arc::ptr_eq(&initial, &manager.advance(&locator).unwrap()));
+    OpenOptions::new()
+      .append(true)
+      .open(&path)
+      .unwrap()
+      .write_all(turn(7).as_bytes())
+      .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+      loop {
+        let latest = manager.advance(&locator).unwrap();
+        if latest.events.len() > initial.events.len() {
+          let new = manager.window_info(&locator, &latest).unwrap();
+          assert_eq!((new.generation, new.event_offset), (info.generation, info.event_offset));
+          break;
+        }
+        changes.recv().await.unwrap();
+      }
+    })
+    .await
+    .unwrap();
+    assert!(!follower.is_cancelled());
+    manager.shutdown().await;
+    assert!(follower.is_cancelled());
+    server.abort();
   }
 
   #[tokio::test]

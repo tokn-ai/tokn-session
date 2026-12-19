@@ -143,12 +143,13 @@ impl Events {
   }
 
   /// Return a safe point for rebuilding only the suffix of a conversation.
-  /// Inter-session links have a separate source of truth and require a fresh
-  /// projection when a related session can appear or disappear.
-  pub fn replay_start(&self, previous: &Revision) -> Option<usize> {
+  /// Inter-session links have a separate source of truth. The caller must
+  /// verify the old links before reusing rows with related sessions.
+  pub fn replay_start(&self, previous: &Revision, related_sessions_current: bool) -> Option<usize> {
     let changes = self.changes_from(previous)?;
     let turns = &self.projection.turns;
-    if turns.has_related_sessions || self.activity().questions().first_index().is_some() {
+    if (turns.has_related_sessions && !related_sessions_current) || self.activity().questions().first_index().is_some()
+    {
       return None;
     }
     let from = changes
@@ -160,7 +161,20 @@ impl Events {
     if self.independent_reply && !turns.has_goal_context && from + 1 == self.len() && self.anchor(from) == Some(from) {
       return Some(from);
     }
-    turns.boundaries.iter().rev().copied().find(|&start| start < from)
+    self.replay_before(from)
+  }
+
+  /// Earliest work in this turn may depend on the previous one. Only cut
+  /// at a closed boundary that no later operation has crossed.
+  pub fn replay_before(&self, position: usize) -> Option<usize> {
+    self
+      .projection
+      .turns
+      .boundaries
+      .iter()
+      .rev()
+      .copied()
+      .find(|&start| start < position)
   }
 
   pub fn items(&self) -> impl DoubleEndedIterator<Item = SessionItem<'_>> {
@@ -274,6 +288,17 @@ pub struct Transaction {
 }
 
 impl Transaction {
+  /// Complete a freshly opened history range with an already validated
+  /// immutable suffix. Rebuild logical items across the join on commit.
+  pub fn append_retained(mut self, suffix: &Events) -> Result<Self, String> {
+    if self.previous_len != 0 || self.next_patch != 0 {
+      return Err("Retained records require a fresh history range".into());
+    }
+    self.staged.source.append_source(&suffix.source)?;
+    self.appended = true;
+    Ok(self)
+  }
+
   pub fn retained_bytes(&self) -> usize {
     self.staged.source.bytes
   }

@@ -1037,14 +1037,74 @@ fn lazy_codex_prepend_preserves_positions_when_live_output_arrives_before_backfi
 #[test]
 fn lazy_codex_pages_count_user_prompts_instead_of_promptless_execution_starts() {
   let (_directory, _path, mut reader) = lazy_codex_turn_fixture(4);
+  let initial_revision = reader.snapshot.revision;
   reader.ensure_history(Some((None, None))).unwrap();
+  assert_eq!(reader.snapshot.revision, initial_revision + 1);
   let initial_start = reader.snapshot.records.window_start(None, None);
   assert_eq!(reader.snapshot.records.retained_turns(initial_start), 3);
   let before = reader.snapshot.event_base + initial_start;
   reader.ensure_history(Some((None, Some(before)))).unwrap();
+  assert_eq!(reader.snapshot.revision, initial_revision + 2);
   let start = reader
     .snapshot
     .records
     .window_start(None, Some(before - reader.snapshot.event_base));
   assert_eq!(reader.snapshot.records.retained_turns(start), 6);
+}
+
+#[test]
+fn lazy_codex_sparse_checkpoints_keep_positions_only_for_the_same_source() {
+  let directory = TempDir::new().unwrap();
+  let path = directory.path().join("sparse.jsonl");
+  let mut rows = vec![serde_json::json!({"type":"session_meta","payload":{"id":"sparse"}})];
+  for index in 0..8 {
+    rows.push(serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":format!("t{index}")}}));
+    rows.push(serde_json::json!({"type":"turn_context","payload":{"turn_id":format!("t{index}"),"model":"repeated"}}));
+    rows.push(
+      serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":format!("prompt-{index}")}}),
+    );
+    if index == 4 {
+      // Model deduplication changes once an earlier context beyond the
+      // bounded opening probe becomes visible.
+      rows.push(serde_json::json!({"type":"unknown","payload":{"data":"x".repeat(1100 * 1024)}}));
+    }
+  }
+  let contents = rows.iter().map(|row| format!("{row}\n")).collect::<String>();
+  for replace in [false, true] {
+    std::fs::write(&path, &contents).unwrap();
+    let mut reader = SessionReader::open(
+      CatalogEntry {
+        key: "sparse".into(),
+        provider: Provider::Codex,
+        header: serde_json::from_value(serde_json::json!({"id":"sparse","path":path})).unwrap(),
+      },
+      false,
+      directory.path().into(),
+      None,
+      true,
+      PresentationSource::Provider,
+    )
+    .unwrap();
+    let generation = reader.snapshot.generation.clone();
+    let before = lazy_codex_prompt_positions(&reader);
+    assert_eq!(before.len(), 3);
+    if replace {
+      let replacement = directory.path().join("replacement");
+      std::fs::write(&replacement, contents.replace("prompt-6", "edited-6")).unwrap();
+      std::fs::rename(replacement, &path).unwrap();
+    }
+    reader
+      .ensure_history(Some((None, Some(reader.snapshot.event_base))))
+      .unwrap();
+    let after = lazy_codex_prompt_positions(&reader);
+    if replace {
+      assert_ne!(reader.snapshot.generation, generation);
+      assert!(after.contains_key("edited-6"));
+    } else {
+      assert_eq!(reader.snapshot.generation, generation);
+      for (message, position) in before {
+        assert_eq!(after[&message], position);
+      }
+    }
+  }
 }

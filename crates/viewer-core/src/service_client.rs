@@ -56,7 +56,19 @@ pub enum Connection {
   Embedded(Arc<crate::service_server::Service>),
 }
 
-async fn connect(connection: &Connection, action: Action) -> Result<(Input, Vec<Provider>, bool), String> {
+/// Sent only to the in-process host that published this revision.
+pub(crate) struct RetainedWindow {
+  pub generation: String,
+  pub revision: u64,
+  pub event_offset: usize,
+  pub events: Events,
+}
+
+async fn connect(
+  connection: &Connection,
+  action: Action,
+  retained: Option<RetainedWindow>,
+) -> Result<(Input, Vec<Provider>, bool), String> {
   let mut stream = match connection {
     Connection::Tcp(endpoint) => {
       let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(local_endpoint(endpoint)?))
@@ -78,7 +90,7 @@ async fn connect(connection: &Connection, action: Action) -> Result<(Input, Vec<
       let service = service.clone();
       let handler = tokio::spawn(async move {
         let mut output = crate::service_server::Output::Local(sender.clone());
-        if let Err(message) = service.respond(action, &mut output).await {
+        if let Err(message) = service.respond(action, &mut output, retained).await {
           let _ = sender.send((Frame::Error { message }, 0)).await;
         }
       });
@@ -103,7 +115,7 @@ pub async fn load_catalog(endpoint: &str) -> Result<RelayCatalog, String> {
 }
 
 pub async fn load_catalog_from(connection: &Connection) -> Result<RelayCatalog, String> {
-  let (mut stream, providers, native) = connect(connection, Action::Catalog).await?;
+  let (mut stream, providers, native) = connect(connection, Action::Catalog, None).await?;
   let mut entries = Vec::new();
   let mut bytes = 0usize;
   loop {
@@ -159,6 +171,7 @@ impl RelaySubscription {
       Action::Follow {
         session_key: session_key.into(),
       },
+      None,
     )
     .await
   }
@@ -169,6 +182,16 @@ impl RelaySubscription {
     retain_from: Option<usize>,
     before_event: Option<usize>,
   ) -> Result<Self, String> {
+    Self::open_window(connection, session_key, retain_from, before_event, None).await
+  }
+
+  pub(crate) async fn open_window(
+    connection: &Connection,
+    session_key: &str,
+    retain_from: Option<usize>,
+    before_event: Option<usize>,
+    retained: Option<RetainedWindow>,
+  ) -> Result<Self, String> {
     Self::connect_action(
       connection,
       Action::FollowWindow {
@@ -176,13 +199,18 @@ impl RelaySubscription {
         retain_from,
         before_event,
       },
+      retained,
     )
     .await
   }
 
-  async fn connect_action(connection: &Connection, action: Action) -> Result<Self, String> {
+  async fn connect_action(
+    connection: &Connection,
+    action: Action,
+    retained: Option<RetainedWindow>,
+  ) -> Result<Self, String> {
     let windowed = matches!(action, Action::FollowWindow { .. });
-    let (stream, _, _) = connect(connection, action).await?;
+    let (stream, _, _) = connect(connection, action, retained).await?;
     Ok(Self {
       windowed,
       stream,
@@ -213,6 +241,7 @@ impl RelaySubscription {
         _ => return Err("Expected Relay snapshot boundary".into()),
       }
     };
+    let _stage = crate::timing::stage("engine_apply");
     // Window generations become part of every viewer event identity. Bound
     // this token separately from the frame limit to avoid per-event expansion.
     if generation.is_empty() || generation.len() > 128 {
@@ -231,6 +260,7 @@ impl RelaySubscription {
     let mut has_earlier = !reset && self.has_earlier;
     let mut saw_window = false;
     let mut saw_record = false;
+    let mut joined = false;
     loop {
       let (frame, charge) = self.stream.next().await?;
       match frame {
@@ -253,7 +283,14 @@ impl RelaySubscription {
           event_offset = offset;
           has_earlier = earlier;
         }
-        Frame::Record { edit, record } => {
+        Frame::Retained { events } if reset && saw_window && !joined => {
+          pending = pending.append_retained(&events)?;
+          if pending.retained_bytes() > max_retained_bytes {
+            return Err("Relay history window exceeds the retained payload budget".into());
+          }
+          joined = true;
+        }
+        Frame::Record { edit, record } if !joined => {
           if self.windowed && !saw_window {
             return Err("Missing Relay history window metadata".into());
           }
@@ -635,6 +672,7 @@ mod tests {
 
   #[tokio::test]
   async fn lazy_codex_expansion_keeps_live_subscribers_and_legacy_full_reads_consistent() {
+    use std::io::Write;
     use tokn_session_relay::{ProviderRoot, RelayConfig};
     let root = tempfile::TempDir::new().unwrap();
     let path = root.path().join("rollout-fixture.jsonl");
@@ -649,13 +687,11 @@ mod tests {
         json!({"type":"event_msg","payload":{"type":"user_message","message":format!("prompt-{index}")}})
       ));
     }
-    std::fs::write(path, body).unwrap();
-    let service = crate::service_server::Service::new(RelayConfig::new(vec![ProviderRoot::new(
-      Provider::Codex,
-      root.path().into(),
-    )]))
-    .unwrap();
-    let connection = Connection::Embedded(service);
+    std::fs::write(&path, body).unwrap();
+    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    config.include_native = true;
+    let service = crate::service_server::Service::new(config).unwrap();
+    let connection = Connection::Embedded(service.clone());
     let key = load_catalog_from(&connection).await.unwrap().entries.remove(0).key;
     let mut live = RelaySubscription::connect_window_from(&connection, &key, None, None)
       .await
@@ -663,18 +699,26 @@ mod tests {
     let initial = live.next_snapshot().await.unwrap();
     assert!(initial.has_earlier);
     assert!(initial.event_offset > 0);
-    let mut older = RelaySubscription::connect_window_from(&connection, &key, None, Some(initial.event_offset))
-      .await
-      .unwrap();
+    let mut older = RelaySubscription::open_window(
+      &connection,
+      &key,
+      None,
+      Some(initial.event_offset),
+      Some(RetainedWindow {
+        generation: initial.generation.clone(),
+        revision: initial.revision.parse().unwrap(),
+        event_offset: initial.event_offset,
+        events: initial.loaded.events.clone(),
+      }),
+    )
+    .await
+    .unwrap();
     let expanded = older.next_snapshot().await.unwrap();
     assert_eq!(expanded.generation, initial.generation);
     assert!(expanded.event_offset < initial.event_offset);
-    let refreshed = live.next_snapshot().await.unwrap();
-    assert_eq!(refreshed.event_offset, initial.event_offset);
-    assert_eq!(
-      serde_json::to_value(refreshed.loaded.events).unwrap(),
-      serde_json::to_value(initial.loaded.events).unwrap()
-    );
+    let prefix = expanded.loaded.events.len() - initial.loaded.events.len();
+    assert!(std::ptr::eq(&expanded.loaded.events[prefix], &initial.loaded.events[0]));
+    assert_eq!(expanded.event_offset + prefix, initial.event_offset);
     let mut full = RelaySubscription::connect_from(&connection, &key).await.unwrap();
     let complete = full.next_snapshot().await.unwrap();
     let messages = complete
@@ -695,6 +739,46 @@ mod tests {
     let complete_window = all.next_snapshot().await.unwrap();
     assert!(!complete_window.has_earlier);
     assert!(complete_window.event_offset > 0);
+    assert_eq!(complete_window.estimated_bytes, expanded.estimated_bytes);
+    let replayed = &complete_window.loaded.events;
+    let joined = &expanded.loaded.events;
+    assert!(replayed.iter().eq(joined.iter()));
+    assert_eq!(replayed.records().len(), joined.records().len());
+    assert!(joined.records().any(|record| record.native.is_some()));
+    for (left, right) in replayed.records().zip(joined.records()) {
+      assert_eq!(left.record_id, right.record_id);
+      assert_eq!(left.native, right.native);
+      assert_eq!(left.range, right.range);
+    }
+    // Loading an older page alone does not replay the current window.
+    // Both subscriptions see the next real append at its original position.
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(
+      file,
+      "{}",
+      json!({"type":"event_msg","payload":{"type":"user_message","message":"next"}})
+    )
+    .unwrap();
+    service.invalidate().await;
+    let (refreshed, updated) = tokio::try_join!(live.next_snapshot(), older.next_snapshot()).unwrap();
+    assert_eq!(refreshed.event_offset, initial.event_offset);
+    assert!(refreshed.loaded.events.len() > initial.loaded.events.len());
+    assert!(
+      refreshed
+        .loaded
+        .events
+        .iter()
+        .take(initial.loaded.events.len())
+        .eq(initial.loaded.events.iter())
+    );
+    assert!(
+      updated
+        .loaded
+        .events
+        .iter()
+        .skip(prefix)
+        .eq(refreshed.loaded.events.iter())
+    );
   }
 
   #[tokio::test]

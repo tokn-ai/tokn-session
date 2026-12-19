@@ -486,10 +486,6 @@ impl ViewerRuntime {
         eprintln!("viewer session watcher is partially unavailable: {error}");
       }
     }
-    let watcher_startup_guard = session_watcher
-      .as_ref()
-      .map(SessionFileWatcher::startup_guard)
-      .unwrap_or_default();
     let refresh_service = service.clone();
     let scheduler_events = events.clone();
     let mut progress_receiver = service.subscribe_session_index_progress();
@@ -512,12 +508,8 @@ impl ViewerRuntime {
     // sidebar remains responsive from its previous index, while a first run
     // exposes its compact catalog as soon as the catalog pass commits.
     tasks.push(tokio::spawn(async move {
-      // FSEvents starts its run loop asynchronously. The previous durable
-      // sidebar stays available during this tiny guard, then the first
-      // catalog snapshots after the stream can observe its own writes.
-      if !watcher_startup_guard.is_zero() {
-        tokio::time::sleep(watcher_startup_guard).await;
-      }
+      // Register before scanning so writes during discovery queue immediately.
+      // Notify 7 waits for FSEventStreamStart before watch() returns on macOS.
       if refresh_service.relay.status().settings.mode != crate::relay::RelayMode::External {
         seed_runtime_background(&refresh_service).await;
       }

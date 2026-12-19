@@ -96,6 +96,14 @@ pub(super) struct Charge {
 }
 
 impl Charge {
+  pub fn reserve(&self, usage: Usage) -> Result<Self, String> {
+    self.budget.reserve(usage)
+  }
+
+  pub fn duplicate(&self) -> Result<Self, String> {
+    self.reserve(self.usage)
+  }
+
   pub fn merge(&mut self, mut other: Self) {
     assert!(Arc::ptr_eq(&self.budget.0, &other.budget.0));
     self.usage.disk_bytes += other.usage.disk_bytes;

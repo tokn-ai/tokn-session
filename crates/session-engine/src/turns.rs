@@ -159,9 +159,11 @@ impl Turns {
         }
         self.finished = true;
       }
-      // Bookkeeping after the final answer stays with the closed turn. If
-      // more work appears before the prompt, keep the earlier dependency.
-      AgentEvent::Usage(_) | AgentEvent::Metadata(_) if self.prompts.marker.is_none() => {}
+      // Codex can record settings before the next turn start and context
+      // after it. Neither reopens work. A cut includes the start marker,
+      // and model state is indexed independently of the replay window.
+      AgentEvent::Metadata(_) | AgentEvent::SessionSettingsApplied(_) | AgentEvent::ProviderChanged(_) => {}
+      AgentEvent::Usage(_) if self.prompts.marker.is_none() => {}
       AgentEvent::Lifecycle(l)
         if l.scope == LifecycleScope::Turn && matches!(l.phase, Phase::Started | Phase::Finished) => {}
       _ => self.finished = false,

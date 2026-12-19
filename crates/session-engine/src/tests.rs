@@ -70,6 +70,43 @@ fn append(events: &Events, event: AgentEvent) -> Events {
 }
 
 #[test]
+fn retained_suffix_rebases_empty_records_native_owners_and_cross_page_tools() {
+  let suffix = Events::default()
+    .transaction()
+    .apply(
+      RecordEdit::Append,
+      NormalizedRecord {
+        record_id: "invisible".into(),
+        native: Some(json!("empty")),
+        events: vec![],
+      },
+      5,
+    )
+    .unwrap()
+    .apply(RecordEdit::Append, record(2, tool(ToolRecordKind::Result)), 10)
+    .unwrap()
+    .commit();
+  let joined = Events::default()
+    .transaction()
+    .apply(RecordEdit::Append, record(0, tool(ToolRecordKind::Invocation)), 7)
+    .unwrap()
+    .append_retained(&suffix)
+    .unwrap()
+    .commit();
+  assert_eq!(joined.retained_bytes(), 22);
+  assert_eq!(
+    joined.records().map(|r| r.range).collect::<Vec<_>>(),
+    vec![0..1, 1..1, 1..2]
+  );
+  assert_eq!(joined.records().nth(1).unwrap().native, Some(&json!("empty")));
+  assert_eq!(joined.native(1), Some(&json!({"id":2})));
+  assert_eq!(joined.tool_anchor(1), Some(0));
+  assert!(std::ptr::eq(&joined[1], &suffix[0]));
+  assert_eq!(suffix.len(), 1);
+  assert!(joined.transaction().append_retained(&suffix).is_err());
+}
+
+#[test]
 fn split_prompts_and_reused_ids_have_consistent_visible_turns() {
   let prompt = |id: Option<&str>, visible: bool| {
     serde_json::from_value(json!({

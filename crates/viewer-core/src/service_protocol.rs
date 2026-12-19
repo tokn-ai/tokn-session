@@ -78,6 +78,12 @@ pub enum Frame {
     edit: tokn_session_engine::RecordEdit,
     record: Box<RelayRecord>,
   },
+  /// Local readers can share immutable payloads across adjacent pages.
+  /// This variant can neither enter nor leave a socket.
+  #[serde(skip)]
+  Retained {
+    events: Box<tokn_session_engine::Events>,
+  },
   Commit {
     generation: String,
     revision: String,
@@ -86,6 +92,13 @@ pub enum Frame {
   Error {
     message: String,
   },
+}
+
+#[test]
+fn sharing_a_retained_window_never_adds_a_socket_frame() {
+  let frame = Frame::Retained { events: Box::default() };
+  assert!(serde_json::to_vec(&frame).is_err());
+  assert!(serde_json::from_str::<Frame>(r#"{"type":"retained","events":[]}"#).is_err());
 }
 
 /// An unauthenticated local service must never accidentally expose sessions

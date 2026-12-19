@@ -17,7 +17,9 @@ use std::{
 mod incremental_tests;
 mod order;
 use order::Order;
+use scope::Semantic;
 mod scope;
+use crate::service::DisplayImage;
 use tokn_session_engine::Revision;
 
 // Generated keys always end in the absolute hexadecimal source position,
@@ -29,6 +31,8 @@ fn position(id: &str) -> Option<usize> {
 pub(crate) struct ProjectionCursor {
   pub revision: Revision,
   pub pinned_after: Option<usize>,
+  pub image: Option<DisplayImage>,
+  pub group_change: Option<(String, usize)>,
 }
 pub use scope::{HistoryScope, UpdateScope};
 
@@ -194,6 +198,7 @@ struct Subscription {
   revision: u64,
   state_hash: String,
   source: Option<Revision>,
+  image: Option<DisplayImage>,
   items: imbl::OrdMap<String, Arc<Value>>,
   item_bytes: usize,
   order: Order,
@@ -407,6 +412,7 @@ impl Subscription {
       revision: 0,
       state_hash: String::new(),
       source: None,
+      image: None,
       item_bytes: 0,
       items: Default::default(),
       order: Default::default(),
@@ -499,6 +505,7 @@ impl Subscription {
     let snapshot = self.revision == 0;
     let base_state_hash = (!snapshot).then(|| self.state_hash.clone());
     self.revision += 1;
+    self.image = None;
     self.state["error"] = json!(error);
     let empty_edits = OrderEdits::default();
     let orders = if snapshot {
@@ -572,10 +579,47 @@ impl Subscription {
         }
       })
     };
-    Some(ProjectionCursor { revision, pinned_after })
+    Some(ProjectionCursor {
+      revision,
+      pinned_after,
+      group_change: None,
+      image: if self.session_scope.is_none() {
+        self.image.clone()
+      } else {
+        None
+      },
+    })
+  }
+
+  /// Acknowledged group changes can reuse earlier turns. Include removals
+  /// as well as additions so evicted interests actually drop their children.
+  fn group_cursor(&self, request: &OpenSessionRequest) -> Option<ProjectionCursor> {
+    if request.history_cursor.is_some() || request.level != UpdateLevel::Steps || !self.state["follow_error"].is_null()
+    {
+      return None;
+    }
+    let old = self.request.scope.as_ref()?;
+    let new = request.scope.as_ref()?;
+    if old.history != new.history || old.turn_key != new.turn_key {
+      return None;
+    }
+    let before: HashSet<_> = old.group_keys.iter().collect();
+    let after: HashSet<_> = new.group_keys.iter().collect();
+    let mut earliest = usize::MAX;
+    for id in before.symmetric_difference(&after) {
+      earliest = earliest.min(position(id.strip_prefix("activity:")?)?);
+    }
+    if earliest == usize::MAX {
+      return None;
+    }
+    let mut cursor = self.projection_cursor()?;
+    cursor.image.as_ref()?;
+    cursor.group_change = Some((self.state["source_revision"].as_str()?.to_owned(), earliest));
+    Some(cursor)
   }
 
   fn apply_projection(&mut self, mut projection: Projection, reset: bool, cursor: Option<&str>) -> SessionUpdate {
+    let _stage = crate::timing::stage("diff_update");
     let all = self.request.level == UpdateLevel::All;
     if !all {
       projection.events.clear();
@@ -586,6 +630,7 @@ impl Subscription {
     }
     let Projection {
       source,
+      image,
       suffix,
       invalidated_keys,
       page: mut state,
@@ -603,10 +648,18 @@ impl Subscription {
           invalidated_keys,
         });
     self.source = source;
+    // A suffix can inherit a verified target revision, but cannot establish
+    // a reusable image if the retained prefix was never checked.
+    self.image = if suffix.is_none() || self.image.is_some() {
+      image
+    } else {
+      None
+    };
     let mut items = BTreeMap::new();
     let mut order = Vec::new();
     let mut semantic_order = Vec::new();
     for summary in semantic {
+      let summary = summary.into_value();
       let (kind, level) = classify(&summary);
       if level > self.request.level {
         continue;
@@ -795,11 +848,12 @@ enum DisplayRow {
 #[derive(Clone)]
 struct Projection {
   source: Option<Revision>,
+  image: Option<DisplayImage>,
   suffix: Option<usize>,
   invalidated_keys: Option<Vec<String>>,
   page: Value,
   rows: Vec<DisplayRow>,
-  semantic: Vec<Value>,
+  semantic: Vec<Semantic>,
   details: Vec<(String, Value)>,
   events: Vec<Value>,
 }
@@ -810,6 +864,9 @@ impl ProjectionCursor {
     for sub in subscriptions {
       let other = sub.projection_cursor()?;
       if cursor.revision != other.revision {
+        return None;
+      }
+      if cursor.image.as_ref().map(|i| i.targets) != other.image.as_ref().map(|i| i.targets) {
         return None;
       }
       cursor.pinned_after = cursor.pinned_after.zip(other.pinned_after).map(|(a, b)| a.max(b));
@@ -825,6 +882,7 @@ impl Projection {
     }
     Self {
       source: self.source.clone(),
+      image: self.image.clone(),
       suffix: self.suffix,
       invalidated_keys: self.invalidated_keys.clone(),
       page: self.page.clone(),
@@ -854,6 +912,7 @@ impl ViewerService {
     history_cursor: Option<&str>,
     previous: Option<&ProjectionCursor>,
   ) -> Result<Projection, String> {
+    let _stage = crate::timing::stage("prepare_projection");
     let (page, semantic, payloads) = self.load_retained_pages(
       EventPageRequest {
         session_key: session_key.to_string(),
@@ -891,11 +950,12 @@ impl Projection {
       .collect();
     Self {
       source: None,
+      image: None,
       suffix: None,
       invalidated_keys: None,
       page,
       rows,
-      semantic,
+      semantic: semantic.into_iter().map(Semantic::Ready).collect(),
       details,
       events,
     }
@@ -916,7 +976,7 @@ impl Projection {
     let semantic = semantic
       .into_iter()
       .map(|entry| match entry {
-        SemanticRow::Folded(summary) => serde_json::to_value(summary).map_err(|e| e.to_string()),
+        SemanticRow::Folded(summary) => Ok(Semantic::Folded(Arc::from(summary))),
         SemanticRow::Visible(index) => {
           let row = &mut rows[index];
           let DisplayRow::Summary(summary) = row else {
@@ -925,7 +985,7 @@ impl Projection {
           let id = summary["event_key"].as_str().expect("summary key").to_owned();
           let value = summary.take();
           *row = DisplayRow::Semantic(id);
-          Ok(value)
+          Ok(Semantic::Ready(value))
         }
       })
       .collect::<Result<Vec<_>, _>>()?;
@@ -937,6 +997,7 @@ impl Projection {
     }
     Ok(Projection {
       source: payloads.revision,
+      image: payloads.image,
       suffix: payloads.suffix,
       invalidated_keys: payloads.invalidated_keys,
       page,
@@ -1016,6 +1077,7 @@ impl ViewerService {
   }
 
   pub fn open_session(&self, mut request: OpenSessionRequest) -> Result<SessionUpdate, String> {
+    let _stage = crate::timing::stage("open_session");
     let resume = request.resume.take();
     if !self.valid_subscription_id(&request.subscription_id)
       || request.scope.as_ref().is_some_and(|s| s.group_keys.len() > 128)
@@ -1050,17 +1112,18 @@ impl ViewerService {
     // acquires this source's gate before selecting a revision to diff against.
     let _guard = gate.lock().map_err(|_| "Session update lock poisoned")?;
     let result = prepared.and_then(|()| {
-      let projection = self.prepare_projection(
-        &request.session_key,
-        request.level == UpdateLevel::All,
-        request.history_cursor.as_deref(),
-        None,
-      )?;
       let (mut subscription, cursor) = {
         let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
         store.expire_leases(Instant::now());
         store.baseline(&request, &self.session_scope, resume.as_ref())
       };
+      let groups = cursor.as_ref().and_then(|_| subscription.group_cursor(&request));
+      let projection = self.prepare_projection(
+        &request.session_key,
+        request.level == UpdateLevel::All,
+        request.history_cursor.as_deref(),
+        groups.as_ref(),
+      )?;
       let generation = source_generation(&projection.page);
       let reset =
         subscription.revision == 0 || generation.is_none() || source_generation(&subscription.state) != generation;
@@ -1140,6 +1203,40 @@ impl ViewerService {
     result
   }
 
+  #[cfg(test)]
+  pub(crate) fn all_displays_current(&self, key: &str) -> bool {
+    let subscriptions = self
+      .updates
+      .lock()
+      .unwrap()
+      .subscriptions
+      .values()
+      .filter(|s| s.request.session_key == key)
+      .cloned()
+      .collect::<Vec<_>>();
+    self.already_published(key, &subscriptions)
+  }
+
+  /// The open and publication paths share a source gate. A queued wake often
+  /// names the exact snapshot just returned to every subscriber. Check the
+  /// immutable image and separate attention state before projecting it again.
+  fn already_published(&self, key: &str, subscriptions: &[Subscription]) -> bool {
+    let Some(first) = subscriptions.first() else {
+      return false;
+    };
+    let Some(image) = &first.image else { return false };
+    let attention = first.state["attention_revision"].as_str();
+    subscriptions.iter().all(|s| {
+      s.session_scope.is_none()
+        && s.state["follow_error"].is_null()
+        && s.state["attention_revision"].as_str() == attention
+        && s
+          .image
+          .as_ref()
+          .is_some_and(|other| image.targets == other.targets && Weak::ptr_eq(&image.source, &other.source))
+    }) && self.display_is_current(key, image, attention)
+  }
+
   fn publish_one_session(&self, key: &str, result: &mut Vec<SessionUpdate>) {
     let gate = {
       let Ok(mut store) = self.updates.lock() else { return };
@@ -1156,6 +1253,9 @@ impl ViewerService {
         .cloned()
         .collect()
     };
+    if subscriptions.is_empty() || self.already_published(key, &subscriptions) {
+      return;
+    }
     let include_all = subscriptions
       .iter()
       .any(|s| s.session_scope.is_none() && s.request.level == UpdateLevel::All);

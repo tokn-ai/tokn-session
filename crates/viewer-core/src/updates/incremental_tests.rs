@@ -98,6 +98,112 @@ fn verify(service: &ViewerService, sub: &mut Subscription, events: &Events) -> O
 }
 
 #[test]
+fn expanding_and_evicting_work_groups_revisits_only_the_affected_turns() {
+  let temp = tempfile::tempdir().unwrap();
+  let service = ViewerService::native(temp.path().join("test.sqlite")).unwrap();
+  let events: Events = (0..5)
+    .flat_map(|i| {
+      let mut event = tool("invocation");
+      let AgentEvent::ToolCall(call) = &mut event else {
+        unreachable!()
+      };
+      call.tool_call_id = Some(format!("step-{i}"));
+      [
+        message("user", &format!("start {i}"), "unspecified"),
+        event,
+        message("assistant", "done", "final"),
+      ]
+    })
+    .collect();
+  let mut sub = subscriber(UpdateLevel::Steps, HistoryScope::Retained);
+  verify(&service, &mut sub, &events);
+  let groups: Vec<_> = sub
+    .semantic_order
+    .snapshot()
+    .into_iter()
+    .filter(|id| id.starts_with("activity:"))
+    .collect();
+  assert_eq!(groups.len(), 5);
+  let render = |events: &Events, cursor: Option<&ProjectionCursor>| {
+    let (page, semantic, payloads) = service.project_test_window(events.clone(), 1, false, cursor).unwrap();
+    Projection::encode(page, semantic, payloads).unwrap()
+  };
+  for (keys, turn) in [(vec![groups[3].clone()], 3), (vec![groups[4].clone()], 3), (vec![], 4)] {
+    let mut request = sub.request.clone();
+    request.scope.as_mut().unwrap().group_keys = keys;
+    let cursor = sub.group_cursor(&request).unwrap();
+    let page = render(&events, Some(&cursor));
+    assert_eq!(page.suffix, Some(0x3000 + turn * 3));
+    let updated = append(&events, message("user", "arrived during open", "unspecified"));
+    assert_eq!(render(&updated, Some(&cursor)).suffix, None);
+    sub.request = request;
+    let mut reference = sub.clone();
+    let revision = sub.revision.to_string();
+    let delta = sub.apply_projection(page, false, Some(&revision));
+    let expected = reference.apply_projection(render(&events, None), false, Some(&revision));
+    assert_eq!(json!(delta), json!(expected));
+    assert_eq!(sub.items, reference.items);
+    assert_eq!(sub.semantic_order.snapshot(), reference.semantic_order.snapshot());
+    assert_eq!(sub.bytes, reference.bytes);
+  }
+}
+
+#[test]
+fn turn_settings_and_context_do_not_force_replay_of_closed_turns() {
+  let temp = tempfile::tempdir().unwrap();
+  let service = ViewerService::native(temp.path().join("test.sqlite")).unwrap();
+  let settings = serde_json::from_value(json!({
+    "type":"session_settings_applied","provider":"codex","model_id":"changed",
+  }))
+  .unwrap();
+  let start = serde_json::from_value(json!({
+    "type":"lifecycle","provider":"codex","scope":"turn","phase":"started","turn_id":"next","native":{}
+  }))
+  .unwrap();
+  let context = serde_json::from_value(json!({
+    "type":"metadata","provider":"codex","kind":"context","native_type":"turn_context","summary":"context","native":{}
+  }))
+  .unwrap();
+  let closed = append(&turns(1), settings);
+  let started = append(&closed, start);
+  let current = append(&append(&started, context), message("user", "next", "unspecified"));
+  for level in [UpdateLevel::Steps, UpdateLevel::All] {
+    let mut sub = subscriber(level, HistoryScope::Retained);
+    verify(&service, &mut sub, &current);
+    let working = append(&current, message("assistant", "working", "commentary"));
+    assert_eq!(verify(&service, &mut sub, &working), Some(0x3000 + closed.len()));
+    let done = append(&working, message("assistant", "done", "final"));
+    assert_eq!(verify(&service, &mut sub, &done), Some(0x3000 + closed.len()));
+  }
+}
+
+#[test]
+fn a_write_from_another_connection_rechecks_agent_links_before_incremental_replay() {
+  let temp = tempfile::tempdir().unwrap();
+  let path = temp.path().join("test.sqlite");
+  let service = ViewerService::native(&path).unwrap();
+  let writer = tokn_session_index::SessionIndex::open(&path).unwrap();
+  let mut sub = subscriber(UpdateLevel::Steps, HistoryScope::Retained);
+  let activity = serde_json::from_value(json!({
+    "type":"agent_activity", "provider":"codex", "session_id":"fixture",
+    "kind":"spawn", "target_session_id":"child"
+  }))
+  .unwrap();
+  let events = append(&turns(2), activity);
+  let events = append(&events, message("assistant", "done", "final"));
+  let events = append(&events, message("user", "next", "unspecified"));
+  assert_eq!(verify(&service, &mut sub, &events), None);
+  let targets = sub.image.as_ref().unwrap().targets.unwrap();
+  let events = append(&events, message("assistant", "working", "commentary"));
+  assert!(verify(&service, &mut sub, &events).is_some());
+  assert_eq!(sub.image.as_ref().unwrap().targets, Some(targets));
+  writer.project_order(&["other".into()], 1).unwrap();
+  let events = append(&events, message("assistant", "complete", "final"));
+  assert!(verify(&service, &mut sub, &events).is_some());
+  assert_ne!(sub.image.as_ref().unwrap().targets, Some(targets));
+}
+
+#[test]
 fn a_displayed_reply_uses_the_semantic_body_for_delivery_and_resume() {
   let temp = tempfile::tempdir().unwrap();
   let service = ViewerService::native(temp.path().join("test.sqlite")).unwrap();

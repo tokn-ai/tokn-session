@@ -57,6 +57,45 @@ fn journal_retains_offsets_instead_of_history_payloads_and_keeps_committed_prefi
 }
 
 #[test]
+fn batch_reads_honor_snapshot_bounds_large_records_and_replacement_sizes() {
+  let mut history = History::new().unwrap();
+  let mut rows: Vec<_> = (0..192).map(|id| record(id, json!([]))).collect();
+  rows[138].record.native = Some(json!("x".repeat(300 * 1024)));
+  let reply = |text: &str| {
+    let mut row = record(
+      192,
+      json!([{
+        "type":"message","provider":"opencode","message_id":"m","role":"assistant",
+        "delivery":"final","phase":"delta","text_update":"snapshot","text":text
+      }]),
+    );
+    row.session.provider = Provider::OpenCode;
+    row
+  };
+  rows.push(reply("working"));
+  history.append(&rows).unwrap();
+  let old = history.clone();
+  assert!(history.replace(192, &reply("a longer response"), 2).unwrap());
+  history.append(&[turn(193)]).unwrap();
+
+  for snapshot in [&old, &history] {
+    assert_eq!(snapshot.read_batch_until(138, snapshot.len()).unwrap().len(), 1);
+    let mut start = 0;
+    while start < snapshot.len() {
+      let batch = snapshot.read_batch_until(start, snapshot.len()).unwrap();
+      assert!(!batch.is_empty() && batch.len() <= 128);
+      for row in batch {
+        let single = snapshot.read_sized(start).unwrap();
+        assert_eq!(serde_json::to_vec(&row).unwrap(), serde_json::to_vec(&single).unwrap());
+        start += 1;
+      }
+    }
+    assert_eq!(start, snapshot.len());
+    assert!(snapshot.read_batch_until(start, snapshot.len()).is_err());
+  }
+}
+
+#[test]
 fn appended_prompt_cannot_change_an_older_snapshots_turn_boundaries() {
   let mut history = History::new().unwrap();
   history.append(&(0..4).map(turn).collect::<Vec<_>>()).unwrap();
@@ -257,7 +296,10 @@ fn journal_encoding_and_fingerprints_preserve_wire_bytes_and_ignore_context() {
       assert_eq!(encoded, serde_json::to_vec(&record).unwrap());
       assert_eq!(
         fingerprint.is_none(),
-        matches!(provider, Provider::Codex | Provider::Pi)
+        matches!(
+          provider,
+          Provider::Codex | Provider::Pi | Provider::OpenCode | Provider::ZCode
+        )
       );
       if let Some(fingerprint) = fingerprint {
         assert_eq!(fingerprint, History::fingerprint(&record.record).unwrap());
@@ -294,10 +336,7 @@ fn rejected_batch_preserves_committed_prefix_and_can_be_retried() {
     })
     .unwrap();
   assert!(history.append(&additions).is_err());
-  assert_eq!(
-    history.journal.lock().unwrap().file.metadata().unwrap().len(),
-    history.bytes as u64
-  );
+  assert_eq!(history.journal.lock().unwrap().disk_bytes(), history.bytes as u64);
   drop(occupied);
   assert_eq!(
     (history.len(), history.events, history.bytes),
@@ -352,6 +391,66 @@ fn test_budget(disk_bytes: usize) -> Budget {
 }
 
 #[test]
+fn prepends_reuse_physical_rows_and_preserve_old_view_offsets_across_appends() {
+  let pool = test_budget(1024 * 1024);
+  let mut first = History::with_budget(pool.clone()).unwrap();
+  first.append(&[turn(3), turn(4)]).unwrap();
+  let (second, _) = first.with_prefix(vec![turn(2)], None, None).unwrap();
+  let (mut latest, page) = second.with_prefix(vec![turn(0), turn(1)], None, None).unwrap();
+  assert_eq!(page.len(), 2);
+  for (index, (record, start, bytes)) in page.into_iter().enumerate() {
+    let (stored, expected_start, expected_bytes) = latest.read_sized(index).unwrap();
+    assert_eq!(json!(record), json!(stored));
+    assert_eq!((start, bytes), (expected_start, expected_bytes));
+  }
+  assert!(
+    first.append(&[turn(6)]).is_err(),
+    "a superseded cursor cannot overwrite a prefix"
+  );
+  latest.append(&[turn(5)]).unwrap();
+  assert_eq!(pool.usage().disk_bytes, latest.bytes);
+  assert_eq!(latest.journal.lock().unwrap().disk_bytes(), latest.bytes as u64);
+  for (view, first_id, end) in [(&first, 3, 5), (&second, 2, 5), (&latest, 0, 6)] {
+    let mut cursor = 0;
+    while cursor < view.len() {
+      let rows = view.read_batch_until(cursor, view.len()).unwrap();
+      for (row, start, _) in rows {
+        assert_eq!(row.record.record_id, format!("row:{}", cursor + first_id));
+        assert_eq!(start, cursor * 4);
+        cursor += 1;
+      }
+    }
+    assert_eq!(cursor, end - first_id);
+    assert_eq!(view.retained_turns(0), end - first_id);
+  }
+  drop(latest);
+  drop(second);
+  assert_eq!(pool.usage().records, 2);
+  assert!(pool.usage().disk_bytes > first.bytes);
+  drop(first);
+  assert_eq!(pool.usage().disk_bytes, 0);
+  assert_eq!(pool.usage().index_bytes, 0);
+}
+
+#[test]
+fn prefix_failure_releases_staged_indexes_and_keeps_the_live_writer_usable() {
+  let pool = test_budget(4096);
+  let mut history = History::with_budget(pool.clone()).unwrap();
+  history.append(&[record(2, json!([]))]).unwrap();
+  let before = pool.usage();
+  assert!(
+    history
+      .with_prefix(vec![record(0, json!([])), turn(1)], None, None)
+      .is_err()
+  );
+  assert_eq!(pool.usage().disk_bytes, before.disk_bytes);
+  assert_eq!(pool.usage().index_bytes, before.index_bytes);
+  assert_eq!(history.journal.lock().unwrap().disk_bytes(), before.disk_bytes as u64);
+  history.append(&[record(3, json!([]))]).unwrap();
+  assert_eq!(history.read(1).unwrap().0.record.record_id, "row:3");
+}
+
+#[test]
 fn journal_storage_is_independent_of_a_record_or_snapshot_buffer_budget() {
   let rows = (0..6).map(|id| record(id, json!([]))).collect::<Vec<_>>();
   let record_bytes = encode_record(&rows[0], budget::MAX_RECORD_BYTES).unwrap().0.len();
@@ -385,7 +484,7 @@ fn shared_journal_disk_budget_rolls_back_copies_and_follows_last_snapshot_owner(
   let copied = original.iter().collect::<Vec<_>>();
   assert!(replacement.append(&copied).unwrap_err().contains("scratch disk"));
   assert_eq!(replacement.len(), 0);
-  assert_eq!(replacement.journal.lock().unwrap().file.metadata().unwrap().len(), 0);
+  assert_eq!(replacement.journal.lock().unwrap().disk_bytes(), 0);
   assert_eq!(pool.usage().disk_bytes, before.disk_bytes);
   assert_eq!(pool.usage().index_bytes, before.index_bytes);
   assert_eq!(pool.usage().records, before.records);
@@ -434,7 +533,7 @@ fn index_limits_reject_admission_before_writing_or_reserving_payloads() {
         .contains("index")
     );
     assert_eq!(history.len(), 0);
-    assert_eq!(history.journal.lock().unwrap().file.metadata().unwrap().len(), 0);
+    assert_eq!(history.journal.lock().unwrap().disk_bytes(), 0);
     assert_eq!(pool.usage().disk_bytes, 0);
     assert_eq!(pool.usage().index_bytes, 0);
     assert_eq!(pool.usage().records, 0);
@@ -471,10 +570,7 @@ fn record_encoding_and_late_cancellation_leave_no_charged_suffix() {
   assert_eq!(history.len(), 1);
   assert_eq!(pool.usage().disk_bytes, before.disk_bytes);
   assert_eq!(pool.usage().index_bytes, before.index_bytes);
-  assert_eq!(
-    history.journal.lock().unwrap().file.metadata().unwrap().len(),
-    prior.bytes as u64
-  );
+  assert_eq!(history.journal.lock().unwrap().disk_bytes(), prior.bytes as u64);
 
   let mut large = record(3, json!([]));
   large.record.native = Some(json!({"text":"x".repeat(2000)}));
@@ -494,10 +590,7 @@ fn record_encoding_and_late_cancellation_leave_no_charged_suffix() {
       .is_err()
   );
   assert_eq!(pool.usage().disk_bytes, before.disk_bytes);
-  assert_eq!(
-    history.journal.lock().unwrap().file.metadata().unwrap().len(),
-    prior.bytes as u64
-  );
+  assert_eq!(history.journal.lock().unwrap().disk_bytes(), prior.bytes as u64);
   assert_eq!(prior.read(0).unwrap().0.record.record_id, "row:0");
   history.append(&rows).unwrap();
   assert_eq!(history.len(), 3);

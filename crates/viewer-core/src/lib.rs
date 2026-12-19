@@ -36,6 +36,7 @@ pub mod session_list;
 mod session_ownership;
 pub mod session_supervisor;
 pub mod settings;
+mod timing;
 pub mod updates;
 mod watcher;
 pub mod workspace;

@@ -29,15 +29,99 @@ fn key(value: &Value) -> &str {
   value["event_key"].as_str().unwrap_or("")
 }
 
-fn group_summary(members: &[&Value]) -> Value {
-  let mut summary = json!({"provider": members[0]["provider"], "timestamp": members[0]["timestamp"]});
+// A collapsed tool may carry a long command, diff or nested agent card.
+// Keep that data typed until a subscriber actually requests the member.
+#[derive(Clone)]
+pub(super) enum Semantic {
+  Ready(Value),
+  Folded(std::sync::Arc<crate::model::EventSummary>),
+}
+
+struct Member<'a> {
+  kind: &'a str,
+  tool: Option<&'a str>,
+  status: Option<&'a str>,
+  exit_code: Option<i64>,
+  routine: bool,
+  error: bool,
+  hidden: bool,
+}
+
+impl Semantic {
+  pub(super) fn into_value(self) -> Value {
+    match self {
+      Self::Ready(value) => value,
+      Self::Folded(card) => json!(card.as_ref()),
+    }
+  }
+
+  fn key(&self) -> &str {
+    match self {
+      Self::Ready(value) => key(value),
+      Self::Folded(card) => &card.event_key,
+    }
+  }
+
+  fn kind(&self) -> &str {
+    match self {
+      Self::Ready(value) => value["type"].as_str().unwrap_or("event"),
+      Self::Folded(card) => &card.event_type,
+    }
+  }
+
+  fn starts_prompt(&self) -> bool {
+    self.kind() == "message"
+      && match self {
+        Self::Ready(item) => item["role"] == "user" && item["is_hidden"] != true && item["prompt_continuation"] != true,
+        Self::Folded(card) => card.role.as_deref() == Some("user") && !card.is_hidden && !card.prompt_continuation,
+      }
+  }
+
+  fn member(&self) -> Member<'_> {
+    match self {
+      Self::Ready(value) => Member {
+        kind: self.kind(),
+        tool: value["tool"]["kind"].as_str(),
+        status: value["tool"]["status"].as_str(),
+        exit_code: value["tool"]["exit_code"].as_i64(),
+        routine: value["is_bookkeeping"] == true,
+        error: value["is_error"] == true,
+        hidden: value["is_hidden"] == true,
+      },
+      Self::Folded(card) => Member {
+        kind: &card.event_type,
+        tool: card.tool.as_ref().map(|tool| tool.kind.as_str()),
+        status: card.tool.as_ref().map(|tool| tool.status.as_str()),
+        exit_code: card.tool.as_ref().and_then(|tool| tool.exit_code),
+        routine: card.is_bookkeeping,
+        error: card.is_error == Some(true),
+        hidden: card.is_hidden,
+      },
+    }
+  }
+}
+
+fn group_summary(members: &[&Semantic]) -> Value {
+  let mut summary = match members[0] {
+    Semantic::Ready(value) => json!({"provider": value["provider"], "timestamp": value["timestamp"]}),
+    Semantic::Folded(card) => json!({"provider":card.provider,"timestamp":card.timestamp}),
+  };
+  let mut routine = true;
+  let mut substantive = 0;
+  let mut single_tool = None;
   let mut counts = BTreeMap::<&str, usize>::new();
   let mut running = false;
   let mut failed = false;
   for member in members {
-    let kind = member["tool"]["kind"]
-      .as_str()
-      .unwrap_or(member["type"].as_str().unwrap_or("event"));
+    let info = member.member();
+    let kind = info.tool.unwrap_or(info.kind);
+    routine &= info.routine;
+    if !info.routine || info.error {
+      substantive += 1;
+      if info.kind == "tool_call" && !info.hidden {
+        single_tool = Some(member.key());
+      }
+    }
     let category = match kind {
       "shell" => "command",
       "file_read" => "file read",
@@ -51,11 +135,11 @@ fn group_summary(members: &[&Value]) -> Value {
       _ => "event",
     };
     *counts.entry(category).or_default() += 1;
-    running |= matches!(member["tool"]["status"].as_str(), Some("pending" | "running"));
-    failed |= member["is_error"] == true
-      || member["type"] == "error"
-      || member["tool"]["status"] == "failed"
-      || member["tool"]["exit_code"].as_i64().is_some_and(|code| code != 0);
+    running |= matches!(info.status, Some("pending" | "running"));
+    failed |= info.error
+      || info.kind == "error"
+      || info.status == Some("failed")
+      || info.exit_code.is_some_and(|code| code != 0);
   }
   let text = counts
     .into_iter()
@@ -72,7 +156,7 @@ fn group_summary(members: &[&Value]) -> Value {
     })
     .collect::<Vec<_>>()
     .join(", ");
-  summary["event_key"] = json!(format!("activity:{}", key(members[0])));
+  summary["event_key"] = json!(format!("activity:{}", members[0].key()));
   summary["type"] = json!("activity_group");
   summary["title"] = json!("Activity");
   summary["summary"] = json!(text);
@@ -80,16 +164,17 @@ fn group_summary(members: &[&Value]) -> Value {
   summary["phase"] = json!(if running { "running" } else { "finished" });
   summary["is_error"] = json!(failed);
   summary["is_hidden"] = json!(false);
-  summary["is_bookkeeping"] = json!(members.iter().all(|item| item["is_bookkeeping"] == true));
-  summary["child_keys"] = json!(members.iter().copied().map(key).collect::<Vec<_>>());
-  let mut substantive = members
-    .iter()
-    .filter(|item| item["is_bookkeeping"] != true || item["is_error"] == true);
-  if let (Some(tool), None) = (substantive.next(), substantive.next())
-    && tool["type"] == "tool_call"
-    && tool["is_hidden"] != true
+  summary["is_bookkeeping"] = json!(routine);
+  summary["child_keys"] = Value::Array(
+    members
+      .iter()
+      .map(|item| Value::String(item.key().to_owned()))
+      .collect(),
+  );
+  if substantive == 1
+    && let Some(tool) = single_tool
   {
-    summary["single_tool_key"] = json!(key(tool));
+    summary["single_tool_key"] = json!(tool);
   }
   for field in [
     "tool",
@@ -116,17 +201,22 @@ fn project(
 ) -> (Value, Vec<Value>, Vec<Value>) {
   let mut projection = Projection::fixture(page, semantic, Vec::new(), events);
   project_from(&mut projection, scope, include_all);
+  let delivered = projection
+    .semantic
+    .into_iter()
+    .map(Semantic::into_value)
+    .collect::<Vec<_>>();
   projection.page["events"] = Value::Array(
     projection
       .rows
       .into_iter()
       .map(|row| match row {
         DisplayRow::Summary(value) => value,
-        DisplayRow::Semantic(id) => projection.semantic.iter().find(|item| key(item) == id).unwrap().clone(),
+        DisplayRow::Semantic(id) => delivered.iter().find(|item| key(item) == id).unwrap().clone(),
       })
       .collect(),
   );
-  (projection.page, projection.semantic, projection.events)
+  (projection.page, delivered, projection.events)
 }
 
 pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope, include_all: bool) {
@@ -137,18 +227,13 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
     scope
       .turn_key
       .as_ref()
-      .and_then(|anchor| semantic.iter().position(|item| key(item) == anchor))
+      .and_then(|anchor| semantic.iter().position(|item| item.key() == anchor))
       .or_else(|| {
         semantic
           .iter()
           .enumerate()
           .rev()
-          .filter(|(_, item)| {
-            item["type"] == "message"
-              && item["role"] == "user"
-              && item["is_hidden"] != true
-              && item["prompt_continuation"] != true
-          })
+          .filter(|(_, item)| item.starts_prompt())
           .nth(if scope.history == HistoryScope::RecentTurns {
             crate::service_history::INITIAL_HISTORY_TURNS - 1
           } else {
@@ -161,12 +246,11 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
     0
   };
   if suffix.is_none() && scope.history != HistoryScope::Retained {
-    scope.turn_key = semantic.get(start).map(|item| key(item).to_owned());
+    scope.turn_key = semantic.get(start).map(|item| item.key().to_owned());
   }
   let selected = &semantic[start..];
-  let allowed: HashSet<_> = selected.iter().map(key).collect();
-  let by_key: HashMap<_, _> = selected.iter().map(|item| (key(item), item)).collect();
-  let interests: HashSet<_> = scope.group_keys.iter().cloned().collect();
+  let by_key: HashMap<_, _> = selected.iter().map(|item| (item.key(), item)).collect();
+  let interests: HashSet<_> = scope.group_keys.iter().map(String::as_str).collect();
   // Resolve membership first and then walk the semantic order once. A
   // question, message or error inside an expanded group still has one ID.
   let mut folded = HashSet::new();
@@ -175,7 +259,7 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
   for row in std::mem::take(&mut projection.rows) {
     let mut root = match row {
       DisplayRow::Semantic(id) => {
-        if allowed.contains(id.as_str()) {
+        if by_key.contains_key(id.as_str()) {
           roots.push(DisplayRow::Semantic(id));
         }
         continue;
@@ -183,7 +267,7 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
       DisplayRow::Summary(value) => value,
     };
     if root["type"] != "trajectory" {
-      if allowed.contains(key(&root)) {
+      if by_key.contains_key(key(&root)) {
         roots.push(DisplayRow::Summary(root));
       }
       continue;
@@ -195,7 +279,7 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
       .filter_map(|id| by_key.get(id.as_str()?).copied());
     let mut outer_keys = Vec::new();
     let mut block = Vec::new();
-    let mut flush = |block: &mut Vec<&Value>, outer_keys: &mut Vec<String>| {
+    let mut flush = |block: &mut Vec<&Semantic>, outer_keys: &mut Vec<String>| {
       if block.is_empty() {
         return;
       }
@@ -206,22 +290,17 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
         folded.extend(
           block
             .iter()
-            .filter(|item| {
-              !matches!(
-                item["type"].as_str(),
-                Some("question_request" | "question_reply" | "error")
-              )
-            })
-            .map(|item| key(item).to_owned()),
+            .filter(|item| !matches!(item.kind(), "question_request" | "question_reply" | "error"))
+            .map(|item| item.key().to_owned()),
         );
       }
-      groups.insert(key(block[0]).to_owned(), group);
+      groups.insert(block[0].key().to_owned(), Semantic::Ready(group));
       block.clear();
     };
     for child in children {
-      if child["type"] == "message" {
+      if child.kind() == "message" {
         flush(&mut block, &mut outer_keys);
-        outer_keys.push(key(child).to_owned());
+        outer_keys.push(child.key().to_owned());
       } else {
         block.push(child);
       }
@@ -241,8 +320,8 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
     .filter_map(|question| question["event_key"].as_str())
     .collect();
   for item in &semantic[..start] {
-    if outstanding.contains(key(item)) {
-      roots.push(DisplayRow::Semantic(key(item).to_owned()));
+    if outstanding.contains(item.key()) {
+      roots.push(DisplayRow::Semantic(item.key().to_owned()));
       delivered.push(item.clone());
     }
   }
@@ -254,7 +333,7 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
         .rsplit_once("event.v1.")
         .and_then(|(_, index)| usize::from_str_radix(index, 16).ok())
     };
-    if let Some(before) = selected.first().and_then(|item| source_index(key(item))) {
+    if let Some(before) = selected.first().and_then(|item| source_index(item.key())) {
       projection
         .events
         .retain(|event| source_index(key(event)).is_some_and(|index| index >= before));
@@ -263,16 +342,16 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
   // Move each selected item once. Standalone and unfamiliar shapes stay
   // visible. An inner group occupies its first member's position.
   for item in semantic.into_iter().skip(start) {
-    let group = groups.remove(key(&item));
-    if !folded.contains(key(&item)) {
+    let group = groups.remove(item.key());
+    if !folded.contains(item.key()) {
       delivered.push(item);
     }
     delivered.extend(group);
   }
   let available: HashSet<_> = delivered
     .iter()
-    .filter(|item| item["type"] == "activity_group")
-    .map(key)
+    .filter(|item| item.kind() == "activity_group")
+    .map(Semantic::key)
     .collect();
   scope.group_keys.retain(|id| {
     available.contains(id.as_str()) || suffix.is_some_and(|start| super::position(id).is_some_and(|i| i < start))
@@ -378,10 +457,18 @@ mod tests {
       json!({"type":"reasoning"}),
       json!({"type":"lifecycle","is_bookkeeping":true,"is_error":true}),
     ] {
-      assert!(group_summary(&[&command, &sibling]).get("single_tool_key").is_none());
+      assert!(
+        group_summary(&[&Semantic::Ready(command.clone()), &Semantic::Ready(sibling)])
+          .get("single_tool_key")
+          .is_none()
+      );
     }
     command["is_hidden"] = json!(true);
-    assert!(group_summary(&[&command]).get("single_tool_key").is_none());
+    assert!(
+      group_summary(&[&Semantic::Ready(command)])
+        .get("single_tool_key")
+        .is_none()
+    );
   }
   #[test]
   fn recent_turns_include_three_prompts_and_pin_the_start_across_appends() {

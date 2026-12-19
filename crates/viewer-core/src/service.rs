@@ -84,7 +84,7 @@ mod timeline;
 use timeline::*;
 mod trajectory_state;
 mod windows;
-pub(crate) use windows::{SemanticRow, UpdatePayloads};
+pub(crate) use windows::{DisplayImage, SemanticRow, UpdatePayloads};
 mod zcode_mcp_apply;
 mod zcode_subagent_config;
 pub use zcode_mcp_apply::{

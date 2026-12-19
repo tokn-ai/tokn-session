@@ -7,12 +7,14 @@ use std::{
   time::SystemTime,
 };
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
-use tokn_session_core::{Provider, SessionHeader, SessionRef};
+use tokn_session_core::{NormalizedRecord, Provider, SessionHeader, SessionRef};
+use tokn_session_engine::{Events, PromptTracker};
 use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSessionSource};
 
 use crate::{
-  service_history::{History, check_cancelled},
+  service_history::{History, SizedRecord, check_cancelled},
   service_protocol::CatalogEntry,
 };
 use tokn_session_relay::{JsonlReader as FileState, RecordOperation, RelayRecord, SessionContext};
@@ -30,6 +32,45 @@ pub(crate) struct Snapshot {
   /// Opaque generation-scoped anchor, not a count of omitted events.
   pub event_base: usize,
   pub has_earlier: bool,
+}
+
+pub(crate) enum Expansion {
+  Unchanged,
+  Prepended(Vec<SizedRecord>),
+  Rebuilt,
+}
+
+fn prompt_count(records: &[NormalizedRecord], limit: usize) -> usize {
+  let mut prompts = PromptTracker::default();
+  records
+    .iter()
+    .flat_map(|record| &record.events)
+    .enumerate()
+    .filter_map(|(index, event)| prompts.observe(event, index))
+    .take(limit)
+    .count()
+}
+
+fn codex_records(reference: &SessionRef, records: Vec<NormalizedRecord>) -> Vec<RelayRecord> {
+  let context = SessionContext::from_session_ref(Provider::Codex, reference);
+  let topic = format!("codex.{}", context.session_id);
+  records
+    .into_iter()
+    .map(|record| RelayRecord {
+      path: reference.path.clone(),
+      topic: topic.clone(),
+      session: context.clone(),
+      operation: RecordOperation::Upsert,
+      record,
+    })
+    .collect()
+}
+
+fn shapes(records: &[NormalizedRecord]) -> Vec<([u8; 32], usize)> {
+  records
+    .iter()
+    .map(|record| (Sha256::digest(record.record_id.as_bytes()).into(), record.events.len()))
+    .collect()
 }
 
 fn generation() -> String {
@@ -63,8 +104,9 @@ pub(crate) struct SessionReader {
   version: Vec<Option<FileVersion>>,
   codex_history: Option<tokn_session_codex::CodexHistoryReader>,
   window_anchor: Option<(String, usize)>,
-  window_shapes: Vec<(String, usize)>,
-  preserve_window_anchor: bool,
+  // One full anchor per window. Compare the remaining identities without
+  // retaining the same source path thousands of times.
+  window_shapes: Vec<([u8; 32], usize)>,
   cancel: Option<CancellationToken>,
   pub snapshot: Snapshot,
 }
@@ -114,6 +156,7 @@ impl SessionReader {
             crate::service_protocol::MAX_MATERIALIZED_SOURCE_BYTES,
             crate::service_history::INITIAL_HISTORY_TURNS,
           )
+          .with_scratch_reuse()
         } else {
           tokn_session_codex::CodexHistoryReader::new(
             entry.header.path.clone(),
@@ -124,7 +167,6 @@ impl SessionReader {
       }),
       window_anchor: None,
       window_shapes: Vec::new(),
-      preserve_window_anchor: false,
       cancel,
       snapshot: Snapshot {
         generation: generation(),
@@ -136,6 +178,7 @@ impl SessionReader {
         has_earlier: false,
       },
     };
+    let _stage = crate::timing::stage("initial_read");
     reader.poll()?;
     Ok(reader)
   }
@@ -147,50 +190,137 @@ impl SessionReader {
     result
   }
 
-  pub fn ensure_history(&mut self, window: Option<(Option<usize>, Option<usize>)>) -> Result<bool, String> {
+  #[cfg(test)]
+  fn ensure_history(&mut self, window: Option<(Option<usize>, Option<usize>)>) -> Result<bool, String> {
+    self
+      .ensure_window(window, None)
+      .map(|expansion| !matches!(expansion, Expansion::Unchanged))
+  }
+
+  pub fn ensure_window(
+    &mut self,
+    window: Option<(Option<usize>, Option<usize>)>,
+    retained_events: Option<&Events>,
+  ) -> Result<Expansion, String> {
     if !self.snapshot.has_earlier {
-      return Ok(false);
+      return Ok(Expansion::Unchanged);
     }
-    let before = window.and_then(|(_, before)| before);
-    let generation = self.snapshot.generation.clone();
-    self.preserve_window_anchor = true;
-    let result = (|| {
-      let mut changed = false;
-      let mut batch = crate::service_history::HISTORY_TURNS;
-      while self.snapshot.has_earlier {
-        let turns = self.snapshot.records.retained_turns(0);
-        let needs_history = match window {
-          None => true,
-          Some(_) => match before {
-            Some(before) => {
-              let local = before.saturating_sub(self.snapshot.event_base);
-              turns - self.snapshot.records.retained_turns(local) < crate::service_history::HISTORY_TURNS
-            }
-            None => turns < crate::service_history::INITIAL_HISTORY_TURNS,
-          },
-        };
-        if !needs_history {
-          break;
-        }
-        // Native executions can continue without a user prompt. Expand until
-        // the same user-turn boundary used by delivery is actually available.
-        // Grow the batch to avoid repeatedly rebuilding long work-only runs.
-        self
-          .codex_history
-          .as_mut()
-          .ok_or("Missing lazy Codex reader")?
-          .expand(window.map(|_| batch));
-        let advanced = self.poll()?;
-        changed |= advanced;
-        if !advanced || (before.is_some() && self.snapshot.generation != generation) {
-          break;
-        }
-        batch = batch.saturating_mul(2);
+    let retained = self.snapshot.records.retained_turns(0);
+    let needed = match window {
+      Some((_, Some(before))) => {
+        let local = before.saturating_sub(self.snapshot.event_base);
+        let available = retained - self.snapshot.records.retained_turns(local);
+        crate::service_history::HISTORY_TURNS.saturating_sub(available)
       }
-      Ok(changed)
-    })();
-    self.preserve_window_anchor = false;
-    result
+      Some(_) => crate::service_history::INITIAL_HISTORY_TURNS.saturating_sub(retained),
+      None => usize::MAX,
+    };
+    if needed == 0 {
+      return Ok(Expansion::Unchanged);
+    }
+    let _stage = crate::timing::stage("expand_history");
+    if needed != usize::MAX
+      && let Some(prefix) = self.prepend_history(needed, retained_events)?
+    {
+      return Ok(Expansion::Prepended(prefix));
+    }
+    self.expand_history(needed)?;
+    Ok(Expansion::Rebuilt)
+  }
+
+  fn prepend_history(&mut self, needed: usize, retained: Option<&Events>) -> Result<Option<Vec<SizedRecord>>, String> {
+    check_cancelled(self.cancel.as_ref())?;
+    let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
+    let reader = self.codex_history.as_mut().ok_or("Missing lazy Codex reader")?;
+    let mut prompts = needed;
+    let mut turns = crate::service_history::HISTORY_TURNS;
+    loop {
+      check_cancelled(self.cancel.as_ref())?;
+      let mut missing = 0;
+      let mut fresh = None;
+      reader.try_prepend(&source, prompts, turns, |mut reference, records, start| {
+        if start > 0 {
+          missing = needed - prompt_count(&records, needed);
+          if missing > 0 {
+            return Ok(false);
+          }
+        }
+        let snapshot = &mut self.snapshot;
+        if reference.id != snapshot.entry.header.id {
+          return Err("Codex session identity changed while reading an earlier page".into());
+        }
+        reference.path = snapshot.entry.header.path.clone();
+        let mut prefix = shapes(&records);
+        let base = snapshot
+          .event_base
+          .checked_sub(prefix.iter().map(|(_, events)| events).sum::<usize>())
+          .ok_or("Codex history position overflow")?;
+        let anchor = records.first().map(|record| (record.record_id.clone(), base));
+        let records = codex_records(&reference, records);
+        let (history, page) = snapshot.records.with_prefix(records, retained, self.cancel.as_ref())?;
+        fresh = Some(page);
+        prefix.append(&mut self.window_shapes);
+        self.window_shapes = prefix;
+        self.window_anchor = anchor;
+        snapshot.records = history;
+        snapshot.event_base = base;
+        snapshot.has_earlier = start > 0;
+        snapshot.revision += 1;
+        snapshot.error = None;
+        Ok(true)
+      })?;
+      if missing == 0 {
+        return Ok(fresh);
+      }
+      // A canonical provider item can normalize to hidden context. Retry
+      // against the original anchor, still omitting the entire loaded suffix.
+      prompts = prompts.saturating_add(missing);
+      turns = turns.saturating_mul(2);
+    }
+  }
+
+  fn expand_history(&mut self, needed: usize) -> Result<(), String> {
+    let source = tokn_session_codex::CodexSessionSource::new(Some(self.root.clone()));
+    let mut reader = self
+      .codex_history
+      .as_mut()
+      .ok_or("Missing lazy Codex reader")?
+      .staged_window();
+    let mut batch = crate::service_history::HISTORY_TURNS;
+    let mut missing = needed;
+    let mut retains_source = true;
+    // Probe candidates against the last published anchor. Never replace the
+    // journal or rotate the generation for an intermediate work-only range.
+    let update = loop {
+      check_cancelled(self.cancel.as_ref())?;
+      if needed == usize::MAX {
+        reader.expand(None);
+      } else {
+        reader.expand_before_prompts(missing, batch);
+      }
+      let update = reader.poll(&source)?.ok_or("Missing expanded Codex window")?;
+      retains_source &= update.retains_source;
+      check_cancelled(self.cancel.as_ref())?;
+      if update.source_start.is_none_or(|start| start == 0) {
+        break update;
+      }
+      let Some((anchor, _)) = &self.window_anchor else {
+        break update;
+      };
+      let Some(prefix) = update.records.iter().position(|record| record.record_id == *anchor) else {
+        // A replaced source must publish its new generation.
+        break update;
+      };
+      let added = prompt_count(&update.records[..prefix], needed);
+      missing = needed - added;
+      if missing == 0 {
+        break update;
+      }
+      batch = batch.saturating_mul(2);
+    };
+    self.commit_codex_history(update, retains_source)?;
+    self.codex_history = Some(reader);
+    Ok(())
   }
 
   fn poll_source(&mut self) -> Result<bool, String> {
@@ -310,11 +440,13 @@ impl SessionReader {
     {
       self.database_reads += 1;
     }
+    let read = crate::timing::stage("database_read");
     let loaded = self.database.as_ref().unwrap().load_session_records_compact_exact(
       &self.snapshot.entry.header.id,
       self.native,
       &mut self.database_cache,
     )?;
+    drop(read);
     let result = self.reconcile(loaded.reference, loaded.header, loaded.records, version, false);
     if result.is_err() {
       self.database_cache.invalidate();
@@ -327,7 +459,7 @@ impl SessionReader {
     let Some(update) = self.codex_history.as_mut().unwrap().poll(&source)? else {
       return Ok(false);
     };
-    let result = self.commit_codex_history(update);
+    let result = self.commit_codex_history(update, false);
     if result.is_err() {
       // Publication limits/identity checks can fail after decoding. Rebuild on
       // retry rather than losing this batch behind an advanced source cursor.
@@ -336,19 +468,19 @@ impl SessionReader {
     result
   }
 
-  fn commit_codex_history(&mut self, mut update: tokn_session_codex::CodexHistoryUpdate) -> Result<bool, String> {
+  fn commit_codex_history(
+    &mut self,
+    mut update: tokn_session_codex::CodexHistoryUpdate,
+    retained: bool,
+  ) -> Result<bool, String> {
     if update.reference.id != self.snapshot.entry.header.id {
       return Err("Relay session identity changed; refresh the catalog".into());
     }
     // The provider may resolve a selected plain path to a compressed sibling.
     // Keep the selected source identity on the wire across that transition.
     update.reference.path = self.snapshot.entry.header.path.clone();
-    let shapes = if update.source_start.is_some() || self.window_anchor.is_some() {
-      update
-        .records
-        .iter()
-        .map(|record| (record.record_id.clone(), record.events.len()))
-        .collect::<Vec<_>>()
+    let mut shapes = if update.source_start.is_some() || self.window_anchor.is_some() {
+      shapes(&update.records)
     } else {
       Vec::new()
     };
@@ -356,11 +488,22 @@ impl SessionReader {
     let mut anchor = self.window_anchor.clone();
     let mut preserve = false;
     if update.reset {
-      if self.preserve_window_anchor
+      if retained
         && let Some((id, position)) = &anchor
-        && let Some(index) = shapes.iter().position(|(candidate, _)| candidate == id)
-        && shapes[index..].starts_with(&self.window_shapes)
+        && let Some(index) = update.records.iter().position(|record| record.record_id == *id)
+        && let Some(overlap) = shapes[index..].get_mut(..self.window_shapes.len())
+        && overlap.iter().zip(&self.window_shapes).all(|(new, old)| new.0 == old.0)
       {
+        // A bounded opening probe can miss the preceding model or usage.
+        // Keep the published event slots when wider context changes a row's
+        // deduplication. Both file guards and every overlapping ID must agree.
+        for (offset, (new, old)) in overlap.iter_mut().zip(&self.window_shapes).enumerate() {
+          if new.1 != old.1 {
+            let (original, _) = self.snapshot.records.read(offset)?;
+            update.records[index + offset].events = original.record.events;
+            new.1 = old.1;
+          }
+        }
         base = position
           .checked_sub(shapes[..index].iter().map(|(_, events)| events).sum::<usize>())
           .ok_or("Codex history position overflow")?;
@@ -368,20 +511,9 @@ impl SessionReader {
       } else {
         base = usize::try_from(update.source_start.unwrap_or(0)).map_err(|_| "Codex history position overflow")?;
       }
-      anchor = shapes.first().map(|(id, _)| (id.clone(), base));
+      anchor = update.records.first().map(|record| (record.record_id.clone(), base));
     }
-    let context = SessionContext::from_session_ref(Provider::Codex, &update.reference);
-    let mut records = Vec::with_capacity(update.records.len());
-    for record in update.records {
-      let record = RelayRecord {
-        path: update.reference.path.clone(),
-        topic: format!("codex.{}", context.session_id),
-        session: context.clone(),
-        operation: RecordOperation::Upsert,
-        record,
-      };
-      records.push(record);
-    }
+    let records = codex_records(&update.reference, update.records);
     let generation = self.snapshot.generation.clone();
     self.commit_records(&records, update.reset)?;
     if preserve {
@@ -453,6 +585,7 @@ impl SessionReader {
     version: Vec<Option<FileVersion>>,
     force_reset: bool,
   ) -> Result<bool, String> {
+    let _stage = crate::timing::stage("reconcile");
     let mut prefix = 0;
     for (position, record) in records.iter().enumerate().take(self.snapshot.records.len()) {
       let unchanged = match record {
@@ -514,11 +647,12 @@ impl SessionReader {
     if reset {
       staged = History::new()?;
     }
-    let mut additions = Vec::new();
-    for record in records.iter().skip(if reset { 0 } else { original_len }) {
+    let start = if reset { 0 } else { original_len };
+    let mut additions = Vec::with_capacity(records.len() - start);
+    for record in records.into_iter().skip(start) {
       let normalized = match record {
-        CompactRecord::Reused(previous) => self.snapshot.records.read(*previous)?.0.record,
-        CompactRecord::Changed(record) => record.as_ref().clone(),
+        CompactRecord::Reused(previous) => self.snapshot.records.read(previous)?.0.record,
+        CompactRecord::Changed(record) => Arc::unwrap_or_clone(record),
       };
       additions.push(envelope(normalized));
     }

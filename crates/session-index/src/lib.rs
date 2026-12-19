@@ -1059,6 +1059,15 @@ pub struct SessionIndex {
   connection: Mutex<Connection>,
 }
 
+/// A process-local comparison token for two reads on the same index.
+/// SQLite tracks writes through this connection and other connections
+/// separately. Neither counter is a persistent revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexRevision {
+  local: u64,
+  external: i64,
+}
+
 impl fmt::Debug for SessionIndex {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter.debug_struct("SessionIndex").finish_non_exhaustive()
@@ -1215,6 +1224,14 @@ impl SessionIndex {
     connection
       .pragma_query_value(None, "data_version", |row| row.get(0))
       .map_err(Into::into)
+  }
+
+  pub fn revision(&self) -> Result<IndexRevision> {
+    let connection = self.connection()?;
+    Ok(IndexRevision {
+      local: connection.total_changes(),
+      external: connection.pragma_query_value(None, "data_version", |row| row.get(0))?,
+    })
   }
 
   /// Lists every successfully indexed source for a provider.
@@ -3725,6 +3742,9 @@ mod tests {
     let observer = SessionIndex::open(&path).expect("observer index should open");
     let writer = SessionIndex::open(&path).expect("writer index should open");
     let before = observer.data_version().expect("data version should query");
+    let external = observer.revision().unwrap();
+    let local = writer.revision().unwrap();
+    assert_eq!(observer.revision().unwrap(), external);
 
     writer
       .replace_source(baseline_replacement("one", 10, vec![session("a", Some("message-a"))]))
@@ -3732,6 +3752,8 @@ mod tests {
 
     let after = observer.data_version().expect("data version should query");
     assert_ne!(after, before);
+    assert_ne!(observer.revision().unwrap(), external);
+    assert_ne!(writer.revision().unwrap(), local);
   }
 
   #[test]

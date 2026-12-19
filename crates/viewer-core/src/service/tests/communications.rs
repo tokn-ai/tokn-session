@@ -35,6 +35,29 @@ fn service(headers: Vec<SessionHeader>, owner: &str, event: AgentEvent) -> Viewe
 }
 
 #[test]
+fn cached_links_depend_on_sender_paths_and_other_sessions_but_not_the_parents_preview() {
+  let parent = decode_session_key(&key_for_header("parent")).unwrap();
+  let signature = |headers| {
+    service(headers, "parent", communication())
+      .delegation_targets_for_parent(&parent)
+      .signature()
+  };
+  let original = signature(headers());
+  let mut changed = headers();
+  changed[0].preview = Some("new work".into());
+  assert_eq!(signature(changed), original);
+  let mut changed = headers();
+  changed[0].agent_path = changed[1].agent_path.clone();
+  assert_ne!(signature(changed), original);
+  let mut changed = headers();
+  changed[1].preview = Some("child update".into());
+  assert_ne!(signature(changed), original);
+  let mut changed = headers();
+  changed[1].parent_session_id = None;
+  assert_ne!(signature(changed), original);
+}
+
+#[test]
 fn communication_detail_is_readable_without_native_and_summary_has_no_body() {
   let event = communication();
   let events = std::slice::from_ref(&event);

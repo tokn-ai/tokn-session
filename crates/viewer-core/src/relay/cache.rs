@@ -362,6 +362,7 @@ mod tests {
 
   fn cached(priority: SessionPriority, accessed: Instant, estimated_bytes: usize) -> CachedSession {
     CachedSession {
+      earlier: None,
       loaded: None,
       displayed: None,
       error: None,

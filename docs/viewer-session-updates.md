@@ -256,8 +256,22 @@ do not run them.
 
 A direct append folds the new observations and rebuilds the affected suffix
 after a verified turn boundary. A late result can move that boundary back.
-Open questions, related sessions, missed revisions, changed interests and
-history expansion can require a full projection of the retained window.
+Open questions, changed agent links, missed revisions and history expansion
+can require a full projection of the retained window. After a local or
+external index write the host checks whether the related sessions, paths or
+target summaries changed. Changes to the current session's own preview leave
+the links intact.
+
+Folded work entries stay typed until selected for delivery. Simultaneous
+requests for activity details share a Steps read with up to 128 group keys.
+For an acknowledged revision, changing those keys revisits the turns from
+the earliest added or removed group. A racing history change forces a fresh
+projection.
+
+A late request for a work row checks that the active delivery still contains
+it before contacting the host. Folding a turn keeps the group disclosure state
+and cached data. The Viewer mounts the child cards again on expansion.
+
 A single long turn can therefore still be expensive. SQLite readers still
 scan source rows for undetectable edits. Other providers and Codex fallback
 paths may normalize full histories. See [performance notes](viewer-performance.md).

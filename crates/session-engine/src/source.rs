@@ -130,6 +130,26 @@ impl Source {
     Ok(())
   }
 
+  // Keep the original record charges and shared bodies. Only positions in
+  // the new, wider window need rebasing. Empty records still own a position.
+  pub fn append_source(&mut self, suffix: &Self) -> Result<(), String> {
+    self.bytes = self
+      .bytes
+      .checked_add(suffix.bytes)
+      .ok_or("Retained session size overflow")?;
+    let base = self.events.len();
+    let first = self.records.len();
+    self.events.append(suffix.events.clone());
+    self.owners.extend(suffix.owners.iter().map(|&owner| first + owner));
+    self.records.extend(suffix.records.iter().map(|record| {
+      Arc::new(Record {
+        range: base + record.range.start..base + record.range.end,
+        ..(**record).clone()
+      })
+    }));
+    Ok(())
+  }
+
   pub fn replace(
     &mut self,
     position: usize,

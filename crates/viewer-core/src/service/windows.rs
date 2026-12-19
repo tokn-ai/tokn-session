@@ -2,6 +2,8 @@
 //! Source positions stay absolute when earlier turns are added to a window.
 use super::*;
 use crate::model::{HistoryWindowMode, SessionViewRequest, hex_decode, hex_encode};
+use std::cell::OnceCell;
+use tokn_session_index::IndexRevision;
 
 /// A visible summary already belongs to the page. Only entries folded into
 /// work groups require another summary in the semantic order.
@@ -10,8 +12,77 @@ pub(crate) enum SemanticRow {
   Folded(Box<EventSummary>),
 }
 
+#[derive(Clone)]
+pub(crate) struct DisplayImage {
+  pub source: std::sync::Weak<SessionState>,
+  pub targets: Option<LinkRevision>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LinkRevision {
+  index: IndexRevision,
+  signature: [u8; 32],
+}
+
+/// A write to the session itself often changes the index without changing
+/// any links. Resolve the tree at most once, only on an index change or
+/// when the new rows actually need targets.
+struct Links<'a> {
+  service: &'a ViewerService,
+  locator: &'a SessionLocator,
+  index: OnceCell<Option<IndexRevision>>,
+  resolved: OnceCell<(ActivityTargets, Option<LinkRevision>)>,
+}
+
+impl<'a> Links<'a> {
+  fn new(service: &'a ViewerService, locator: &'a SessionLocator) -> Self {
+    Self {
+      service,
+      locator,
+      index: OnceCell::new(),
+      resolved: OnceCell::new(),
+    }
+  }
+
+  fn index(&self) -> Option<IndexRevision> {
+    *self.index.get_or_init(|| {
+      if self.service.relay.external_catalog_covers(self.locator.provider) {
+        None
+      } else {
+        self.service.session_index.revision().ok()
+      }
+    })
+  }
+
+  fn resolve(&self) -> &(ActivityTargets, Option<LinkRevision>) {
+    self.resolved.get_or_init(|| {
+      // Sample before the lookup so a racing write forces revalidation.
+      let index = self.index();
+      let Ok(targets) = self.service.read_delegation_targets(self.locator) else {
+        return (ActivityTargets::default(), None);
+      };
+      let revision = index.map(|index| LinkRevision {
+        index,
+        signature: targets.signature(),
+      });
+      (targets, revision)
+    })
+  }
+
+  fn verify(&self, previous: LinkRevision) -> Option<LinkRevision> {
+    if self.index()? == previous.index {
+      return Some(previous);
+    }
+    self
+      .resolve()
+      .1
+      .filter(|current| current.signature == previous.signature)
+  }
+}
+
 #[derive(Default)]
 pub(crate) struct UpdatePayloads {
+  pub image: Option<DisplayImage>,
   pub revision: Option<tokn_session_engine::Revision>,
   pub suffix: Option<usize>,
   pub invalidated_keys: Option<Vec<String>>,
@@ -59,6 +130,17 @@ impl ViewerService {
     self
       .relay
       .update_view(&request.view_id, request.revision, selected, candidates)
+  }
+
+  pub(crate) fn display_is_current(&self, key: &str, image: &DisplayImage, attention: Option<&str>) -> bool {
+    let Ok(locator) = decode_session_key(key) else {
+      return false;
+    };
+    self.relay.is_current_display(&locator, &image.source)
+      && self.attention_revision_for_locator(&locator).as_deref() == attention
+      && image
+        .targets
+        .is_none_or(|revision| Links::new(self, &locator).verify(revision).is_some())
   }
 
   pub(super) fn window_identity(
@@ -209,6 +291,7 @@ impl ViewerService {
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
   ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
+    let _stage = crate::timing::stage("project_window");
     let RetainedWindow {
       locator,
       loaded,
@@ -220,8 +303,26 @@ impl ViewerService {
     } = window;
     let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
     let previous = previous.filter(|_| source_revision.is_some());
+    let previous_image = previous.and_then(|cursor| cursor.image.as_ref());
+    let previous_targets = previous_image.and_then(|image| image.targets);
+    let links = Links::new(self, &locator);
+    let verified = previous_targets.and_then(|revision| links.verify(revision));
+    let links_current = previous_image.is_some() && (previous_targets.is_none() || verified.is_some());
     let suffix = previous.and_then(|cursor| {
-      let start = loaded.events.replay_start(&cursor.revision)?;
+      let start = if let Some((revision, first)) = &cursor.group_change {
+        // An interest change is relative to a specific acknowledged image.
+        // Fall back to a full projection if an append or backfill raced it.
+        if !links_current || Some(revision) != source_revision.as_ref() || cursor.revision != loaded.events.revision() {
+          return None;
+        }
+        let position = first.checked_sub(identity.event_offset)?;
+        if position >= loaded.events.len() {
+          return None;
+        }
+        loaded.events.replay_before(position)?
+      } else {
+        loaded.events.replay_start(&cursor.revision, links_current)?
+      };
       let absolute = identity.event_offset.checked_add(start)?;
       (absolute > cursor.pinned_after?).then_some(start)
     });
@@ -230,13 +331,18 @@ impl ViewerService {
     let base = base_timeline_from(&loaded.events, projection_start);
     let timeline = fold_timeline(&loaded.events, &models, &goals, &base);
     let entries: Vec<_> = timeline.iter().filter(|entry| entry.anchor() >= start).collect();
-    let targets = entries
+    let has_targets = entries
       .iter()
-      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events))
-      .then(|| self.delegation_targets_for_parent(&locator))
-      .unwrap_or_default();
+      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events));
+    let empty = ActivityTargets::default();
+    let (targets, target_revision) = if has_targets {
+      let (targets, revision) = links.resolve();
+      (targets, *revision)
+    } else {
+      (&empty, verified.filter(|_| suffix.is_some()))
+    };
     let summarize = |entry: &TimelineEntry| {
-      let summary = timeline_entry_event_summary(entry, &loaded.events, &targets);
+      let summary = timeline_entry_event_summary(entry, &loaded.events, targets);
       identity.summary(models.summary(goals.summary(entry, summary)))
     };
     let events = entries.iter().map(|entry| summarize(entry)).collect::<Vec<_>>();
@@ -288,6 +394,14 @@ impl ViewerService {
         keys
       });
     let mut payloads = UpdatePayloads {
+      // External target inventories and full details have no comparable
+      // local revision. Keep their regular refresh path.
+      image: ((!has_targets || target_revision.is_some()) && !include_all && source_revision.is_some()).then(|| {
+        DisplayImage {
+          source: Arc::downgrade(&loaded),
+          targets: target_revision,
+        }
+      }),
       revision: Some(loaded.events.revision()),
       suffix: suffix.map(|start| identity.event_offset + start),
       invalidated_keys,
@@ -1128,6 +1242,10 @@ mod tests {
     let first = open(scoped_request.clone(), None).await;
     assert!(first.snapshot);
     assert_eq!(first.items.len(), 3, "opening projects three recent turns");
+    assert!(
+      service.all_displays_current(&key),
+      "a duplicate wake can reuse this display"
+    );
     let earlier_request = OpenSessionRequest {
       scope: Some(crate::updates::UpdateScope {
         history: crate::updates::HistoryScope::Retained,
@@ -1145,6 +1263,10 @@ mod tests {
     .await;
     assert!(!history.snapshot);
     assert_eq!(history.items.len(), 3, "only the three additional turns cross the wire");
+    assert!(
+      service.all_displays_current(&key),
+      "the expanded image is already published"
+    );
     let edit = history.order_edits.as_ref().unwrap().item_order.as_ref().unwrap();
     assert_eq!((edit.start, edit.delete_count, edit.insert.len()), (0, 0, 3));
     service
@@ -1286,6 +1408,10 @@ mod tests {
     })
     .await
     .unwrap();
+    assert!(
+      !service.all_displays_current(&key),
+      "a replacement must reach every subscriber"
+    );
     // A reader can change generation before the runtime observes an explicit
     // reset hint. Its ordinary follow update still requires a new baseline.
     let publisher = service.clone();
@@ -1298,6 +1424,7 @@ mod tests {
       .find(|update| update.subscription_id == full_after_append.subscription_id)
       .unwrap();
     assert!(refreshed.snapshot);
+    assert!(service.all_displays_current(&key));
     assert_ne!(refreshed.generation, full_after_append.generation);
     let replacement = open(resumed_request, proof(&changed)).await;
     assert!(replacement.snapshot);

@@ -44,22 +44,29 @@ changes since that revision or a fresh snapshot if the baseline is unavailable.
 Loaded normalized source records outside the delivered window live in an anonymous
 temporary disk journal, with compact offsets, fingerprints, turn boundaries and
 dependency positions in memory. Concurrent subscribers share the reader and
-journal. Appends write only new records; old snapshots see their committed
-prefix. The last subscriber releasing a generation closes its temporary file.
-This is a disposable cache, not another durable copy of the session database.
-Original provider files remain authoritative.
+journal. On unchanged single-file Codex history, paging writes only the
+newly loaded records to the end of the journal. A separate ordered index
+lets existing readers keep their previous positions and share the physical
+bytes. The last owner closes the temporary file.
 
 Initial loads reserve a slot per session, including while loading, and share
 one initializer among subscribers. Unrelated sessions do not wait on that
 initializer's I/O. Dropping an embedded subscription releases its handler;
 the last subscriber cancels the reader. Cancellation is cooperative around
-provider decoding and between journal records. Journal bytes also supply size
-accounting, and only mutable-source reconciliation computes eager fingerprints.
+provider decoding and between journal records. Reads combine up to 128 adjacent
+records or 256 KiB per batch. A single larger record travels alone. Journal
+bytes supply size accounting. SQLite readers compute a row digest only when
+their native checkpoint reports a possible change.
 
 Generation-scoped event keys use stable source positions. Lazy Codex ranges
 start at an opaque positive anchor, so prepending unchanged normalized history
-does not renumber existing cards, details or translations. If earlier context
-changes the suffix shape, a new generation clears affected caches. The explicit
+does not renumber existing cards, details or translations. The embedded host
+can share the Viewer's immutable suffix when the generation, revision and
+window positions agree. It hands the new rows directly to that reader with
+the same byte charges as a journal read. Other readers can read the committed
+page from disk. A changed file or inherited history takes the verified rebuild path.
+The follower stays live on the committed window if the earlier request fails.
+A replacement changes the generation and clears affected caches. The explicit
 `has_earlier` flag controls loading; positive positions do not imply missing history. A separate
 presentation slot can restore trajectory disclosure after a replacement; it
 must never identify cached content. Inspector/native requests remain tied to
@@ -73,6 +80,15 @@ native index watches; neither starts a redundant managed Relay child. External m
 `follow_window` snapshot request and requires an updated snapshot server.
 Legacy `follow` and row-based event-page requests still expose full history.
 
+Selected indexed sessions have a separate wakeup from sidebar discovery.
+JSONL readers watch the selected file. SQLite readers on macOS, Linux,
+Android and Windows watch the database directory and accept only the database
+and WAL names, so checkpointing and recreating the WAL keep working. On macOS,
+Kqueue also follows writes to an open WAL. Reader locks in SHM do not trigger
+reads. Other backends watch an existing WAL.
+Bursts wait for 16 ms of quiet, capped at 80 ms. The regular version check
+still covers missed notifications and unavailable watchers.
+
 The memory target estimates retained serialized payloads and their live copies;
 it excludes runtime overhead, normalizer state, compact indexes and temporary
 parsing allocations. Three turns can themselves be large. Materialized catalog
@@ -84,8 +100,11 @@ Codex source length is unrestricted by these payload budgets. Sequential
 activity projections stream plain/compressed records; lazy reads select recent
 turns and bound the materialized range or append batch. Individual Codex records
 are bounded at 128 MiB, with a 120-second operation deadline. Compressed backward
-reads borrow from a shared 512 MiB temporary-disk pool and release it after the
-read. Tool/question correlation caches have their own retained-byte budgets.
+reads borrow from a shared 512 MiB temporary-disk pool. For large archives the
+decoder and writer overlap using two recycled 512 KiB buffers. A live window
+can reuse an anonymous decoded file until its source changes or it reaches the start.
+The pool evicts idle files under pressure. Tool and question correlation caches
+have their own retained-byte budgets.
 
 Disk journals share a process-wide 2 GiB disk budget, 64 MiB conservative index
 estimate, and one million records. Records are independently bounded for the
@@ -109,10 +128,11 @@ sources before reconciling them. A hard process-memory cap would need further
 provider streaming and disk-backed retention of explicitly loaded pages.
 
 OpenCode/ZCode retain compact row fingerprints and shared normalization
-checkpoints instead of decoded message bodies. Unchanged rows reference the
-previous disk journal; new or changed rows are decoded, with dependent rows
-reprocessed only until normalization state converges. Unrelated WAL writes
-still scan/hash the session rows but do not decode the unchanged history.
+checkpoints. The reader groups parts by message and orders them in memory,
+keeping large tool payloads out of SQLite's temporary sort. Unchanged rows
+reference the previous disk journal. The reader decodes new or changed rows
+and reprocesses dependent rows until normalization state converges. Unrelated
+WAL writes still scan and hash the session rows.
 
 Views renew every 30 seconds and expire after 90 seconds without a heartbeat.
 Monotonic lease revisions prevent a delayed update from reversing a release.

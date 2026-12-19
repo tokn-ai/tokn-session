@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 imbl.workspace = true
+notify.workspace = true
 tokn-session-engine.workspace = true
 tokn-interaction-core.workspace = true
 tokn-grok-protocol.workspace = true
@@ -60,8 +61,6 @@ tokn-session-workbuddy.workspace = true
 notify_fsevent = { package = "notify", version = "7.0.0" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-notify.workspace = true
 
 [dev-dependencies]
 futures-util = "0.3"

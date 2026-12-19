@@ -15,10 +15,23 @@ use tokn_session_engine::RecordEdit;
 
 use crate::{
   RelayConfig,
+  service_client::RetainedWindow,
+  service_history::SizedRecord,
   service_metadata::PresentationCache,
   service_protocol::*,
-  service_source::{PresentationSource, SessionReader, Snapshot},
+  service_source::{Expansion, PresentationSource, SessionReader, Snapshot},
 };
+
+mod source_watch;
+use source_watch::SourceWatch;
+
+/// Single-use local handoff. A concurrent poll can supersede this revision
+/// before the subscription starts, in which case we read the current journal.
+struct WindowJoin {
+  revision: u64,
+  prefix: Vec<SizedRecord>,
+  suffix: RetainedWindow,
+}
 
 struct FollowedSession {
   current: OnceCell<watch::Sender<Arc<Snapshot>>>,
@@ -44,8 +57,8 @@ impl Drop for FollowedSession {
 
 // A burst gets one reader pass after a short quiet period, bounded so sustained
 // writes still reach the viewer. Changes arriving during a poll remain pending.
-const READER_QUIET_PERIOD: Duration = Duration::from_millis(50);
-const READER_MAX_BATCH_AGE: Duration = Duration::from_millis(200);
+const READER_QUIET_PERIOD: Duration = Duration::from_millis(16);
+const READER_MAX_BATCH_AGE: Duration = Duration::from_millis(80);
 
 async fn wait_for_reader_poll(wake: &mut watch::Receiver<()>, cancel: &CancellationToken, interval: Duration) -> bool {
   tokio::select! {
@@ -273,17 +286,18 @@ impl Service {
         let key = key.to_owned();
         let worker = Arc::downgrade(&session);
         let cancel = session.cancel.clone();
-        let wake = session.wake.subscribe();
+        let notify = session.wake.clone();
+        let wake = notify.subscribe();
         tokio::spawn(async move {
           let result = tokio::select! {
             _ = cancel.cancelled() => return,
-            result = service.initialize_reader(&key, &cancel, window) => result,
+            result = service.initialize_reader(&key, &cancel, window, notify) => result,
           };
           let Some(session) = worker.upgrade() else {
             return;
           };
           match result {
-            Ok(reader) => {
+            Ok((reader, watcher)) => {
               session
                 .current
                 .set(watch::channel(Arc::new(reader.snapshot.clone())).0)
@@ -293,7 +307,7 @@ impl Service {
                 .set(Arc::new(std::sync::Mutex::new(reader)))
                 .unwrap_or_else(|_| unreachable!("one initializer per reserved session"));
               session.initialized.send_replace(Some(Ok(())));
-              service.follow_reader(worker, cancel, wake);
+              service.follow_reader(worker, cancel, wake, watcher);
             }
             Err(error) => {
               session.initialized.send_replace(Some(Err(error)));
@@ -324,7 +338,8 @@ impl Service {
     key: &str,
     cancel: &CancellationToken,
     window: bool,
-  ) -> Result<SessionReader, String> {
+    notify: watch::Sender<()>,
+  ) -> Result<(SessionReader, Option<SourceWatch>), String> {
     #[cfg(test)]
     {
       let gate = self.load_gates.lock().unwrap().get(key).cloned();
@@ -364,16 +379,31 @@ impl Service {
     } else {
       PresentationSource::Provider
     };
-    tokio::task::spawn_blocking(move || SessionReader::open(entry, native, root, Some(cancel), window, presentation))
-      .await
-      .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+      // Arm before the first read so an append during loading stays pending.
+      let watcher = match presentation {
+        PresentationSource::Index => SourceWatch::start(&entry, notify),
+        PresentationSource::Provider => None,
+      };
+      let reader = SessionReader::open(entry, native, root, Some(cancel), window, presentation)?;
+      Ok((reader, watcher))
+    })
+    .await
+    .map_err(|e| e.to_string())?
   }
 
-  fn follow_reader(&self, worker: Weak<FollowedSession>, cancel: CancellationToken, mut wake: watch::Receiver<()>) {
+  fn follow_reader(
+    &self,
+    worker: Weak<FollowedSession>,
+    cancel: CancellationToken,
+    mut wake: watch::Receiver<()>,
+    watcher: Option<SourceWatch>,
+  ) {
     let interval = self.config.poll_interval;
     let metadata = self.metadata.clone();
     let index = self.index.clone();
     tokio::spawn(async move {
+      let _watcher = watcher;
       loop {
         if !wait_for_reader_poll(&mut wake, &cancel, interval).await {
           break;
@@ -435,10 +465,15 @@ impl Service {
     if request.version != PROTOCOL_VERSION {
       return Err("Unsupported Relay protocol version".into());
     }
-    self.respond(request.action, &mut Output::Socket(stream)).await
+    self.respond(request.action, &mut Output::Socket(stream), None).await
   }
 
-  pub(crate) async fn respond(self: &Arc<Self>, action: Action, stream: &mut Output<'_>) -> Result<(), String> {
+  pub(crate) async fn respond(
+    self: &Arc<Self>,
+    action: Action,
+    stream: &mut Output<'_>,
+    retained: Option<RetainedWindow>,
+  ) -> Result<(), String> {
     let mut providers = Vec::new();
     for root in &self.config.roots {
       if !providers.contains(&root.provider) {
@@ -474,17 +509,49 @@ impl Service {
         };
         let session = self.follow_mode(&session_key, window.is_some()).await?;
         let selected = session.clone();
-        tokio::task::spawn_blocking(move || {
+        let mut join = tokio::task::spawn_blocking(move || {
           let mut reader = selected
             .reader
             .get()
             .unwrap()
             .lock()
             .map_err(|_| "Session reader lock poisoned".to_string())?;
-          if reader.ensure_history(window)? {
-            selected.snapshots().send_replace(Arc::new(reader.snapshot.clone()));
-          }
-          Ok::<_, String>(())
+          // A live append, reset or another request may have won the race
+          // since the Viewer sent its image. Reuse only an exact suffix.
+          let retained = retained.filter(|previous| {
+            let current = &reader.snapshot;
+            previous.generation == current.generation
+              && previous.revision == current.revision
+              && previous
+                .event_offset
+                .checked_sub(current.event_base)
+                .is_some_and(|start| {
+                  start.checked_add(previous.events.len()) == Some(current.records.events)
+                    && current.records.record_at_event(start) + previous.events.records().len() == current.records.len()
+                })
+          });
+          let prefix = match reader.ensure_window(window, retained.as_ref().map(|previous| &previous.events))? {
+            Expansion::Unchanged => Vec::new(),
+            Expansion::Prepended(page) => {
+              // This moves only the left boundary. New subscribers see the
+              // expanded image. Existing readers need no duplicate reset.
+              selected.snapshots().send_if_modified(|current| {
+                let recover = current.error.is_some();
+                *current = Arc::new(reader.snapshot.clone());
+                recover
+              });
+              page
+            }
+            Expansion::Rebuilt => {
+              selected.snapshots().send_replace(Arc::new(reader.snapshot.clone()));
+              return Ok(None);
+            }
+          };
+          Ok::<_, String>(retained.map(|suffix| WindowJoin {
+            revision: reader.snapshot.revision,
+            prefix,
+            suffix,
+          }))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -576,20 +643,43 @@ impl Service {
             }
           }
           let mut position = if reset { first_record } else { previous_length };
-          while position < snapshot.records.len() {
+          let joined = join.take().filter(|page| {
+            reset
+              && page.revision == snapshot.revision
+              && page.suffix.generation == snapshot.generation
+              && event_offset <= page.suffix.event_offset
+              && page.suffix.events.records().len() <= snapshot.records.len() - position
+          });
+          let mut end = snapshot.records.len();
+          let mut suffix = None;
+          if let Some(page) = joined {
+            end -= page.suffix.events.records().len();
+            // Skip any extra context before the requested window. There can
+            // still be older journal rows between this page and the suffix.
+            for row in page.prefix.into_iter().take(end).skip(position) {
+              send_record(stream, row, local_offset, RecordEdit::Append).await?;
+              position += 1;
+            }
+            suffix = Some(page.suffix.events);
+          }
+          while position < end {
             let history = snapshot.records.clone();
-            let end = (position + 32).min(history.len());
-            let records = tokio::task::spawn_blocking(move || {
-              (position..end)
-                .map(|index| history.read_sized(index))
-                .collect::<Result<Vec<_>, String>>()
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+            let records = tokio::task::spawn_blocking(move || history.read_batch_until(position, end))
+              .await
+              .map_err(|e| e.to_string())??;
+            position += records.len();
             for row in records {
               send_record(stream, row, local_offset, RecordEdit::Append).await?;
             }
-            position = end;
+          }
+          if let Some(events) = suffix {
+            send(
+              stream,
+              Frame::Retained {
+                events: Box::new(events),
+              },
+            )
+            .await?;
           }
           previous_revision = snapshot.revision;
           send(
@@ -621,6 +711,7 @@ fn poll_reader(
   index: Option<&tokn_session_index::SessionIndex>,
   metadata: &PresentationCache,
 ) -> Result<bool, String> {
+  let _stage = crate::timing::stage("live_poll");
   let changed = reader.poll()?;
   let before = &reader.snapshot.entry.header;
   if let Some(index) = index {
@@ -656,7 +747,7 @@ fn poll_reader(
 
 async fn send_record(
   stream: &mut Output<'_>,
-  (mut record, start, bytes): (crate::RelayRecord, usize, usize),
+  (mut record, start, bytes): SizedRecord,
   offset: usize,
   edit: RecordEdit,
 ) -> Result<(), String> {
@@ -828,6 +919,24 @@ mod tests {
     assert_eq!(updated.revision, cold.revision + 1);
     assert_eq!(updated.entry.header.title.as_deref(), Some("Renamed"));
     assert_eq!(updated.entry.header.preview.as_deref(), Some("Updated preview"));
+
+    // No managed hint and the safety poll is a minute away.
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(
+      file,
+      "{}",
+      serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":"new answer"}})
+    )
+    .unwrap();
+    file.flush().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), changes.changed())
+      .await
+      .expect("native append should wake the active indexed reader")
+      .unwrap();
+    let appended = changes.borrow_and_update().clone();
+    assert_eq!(appended.generation, updated.generation);
+    assert_eq!(appended.records.len(), updated.records.len() + 1);
   }
 
   #[tokio::test]
