@@ -239,7 +239,12 @@ impl CodexNormalizer {
   }
 
   /// Seed a lazy reader without inventing a source event at the window edge.
-  pub(crate) fn seed_model(&mut self, baseline: Option<&tokn_session_core::ModelObservation>) {
+  pub(crate) fn seed_window(
+    &mut self,
+    baseline: Option<&tokn_session_core::ModelObservation>,
+    tokens: crate::records::TokenBaseline,
+  ) {
+    self.records.tokens = tokens;
     if let Some(baseline) = baseline {
       self.model = Some(baseline.model.clone());
       self.model_provider.clone_from(&baseline.model.model_provider);

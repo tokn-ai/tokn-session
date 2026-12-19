@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::{CodexScratchBudget, ReadWorkBudget};
+use crate::storage::{CodexScratchBudget, IdleScratch, ReadWorkBudget, ScratchFile};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 use tokn_session_core::{SessionHistoryStatus, SessionRef};
@@ -35,6 +35,8 @@ pub struct CodexHistoryReadStats {
   /// Decoded bytes read for normalization. Boundary probes are counted below;
   /// streaming lineage verification and temporary decompression are excluded.
   pub source_bytes_read: u64,
+  /// Compressed segments reused from an earlier window.
+  pub scratch_hits: u64,
   pub rows_parsed: u64,
   pub guard_bytes_read: u64,
   pub lineage_resolutions: u64,
@@ -50,6 +52,10 @@ pub struct CodexHistoryUpdate {
   pub records: Vec<NormalizedRecord>,
   pub history_status: SessionHistoryStatus,
   pub reset: bool,
+  /// Existing input bytes were retained under the same lineage, including
+  /// guarded append-only growth. A wider window can still deduplicate events
+  /// differently once it sees more context.
+  pub retains_source: bool,
   /// Logical source byte anchor of a lazy range; None for full history.
   pub source_start: Option<u64>,
 }
@@ -147,13 +153,63 @@ pub struct CodexHistoryReader {
   state: Option<ReaderState>,
   stats: CodexHistoryReadStats,
   window_turns: Option<usize>,
-  model_checkpoint: Option<ModelCheckpoint>,
+  expansion: Option<ExpansionGuard>,
+  prompt_target: Option<super::window::PromptTarget>,
+  window_checkpoint: Option<WindowCheckpoint>,
+  decoded: Option<Vec<CachedSegment>>,
 }
 
-struct ModelCheckpoint {
+struct CachedSegment {
+  path: PathBuf,
+  end: Option<u64>,
+  version: FileVersion,
+  file: IdleScratch,
+}
+
+/// Retain only file guards while rebuilding a wider range. The normalizer
+/// and any large pending row can be released before the next read.
+struct ExpansionGuard {
+  source_start: u64,
+  segments: Vec<CodexHistorySegment>,
+  versions: Vec<FileVersion>,
+  guards: Vec<PrefixGuard>,
+}
+
+impl ExpansionGuard {
+  fn from_state(state: &ReaderState) -> Self {
+    let mut guards = state.prefix_guards.clone();
+    guards.push(PrefixGuard {
+      header: state.header_guard.clone(),
+      tail: state.tail_guard.clone(),
+      cutoff: state.offset,
+    });
+    Self {
+      source_start: state.source_start,
+      segments: state.segments.clone(),
+      versions: state.versions.clone(),
+      guards,
+    }
+  }
+
+  fn matches(&self, state: &ReaderState, stats: &mut CodexHistoryReadStats) -> Result<bool, String> {
+    if state.segments != self.segments {
+      return Ok(false);
+    }
+    for (index, segment) in self.segments.iter().enumerate() {
+      let before = &self.versions[index];
+      let after = &state.versions[index];
+      if before != after && !guarded_prefix_growth(&segment.path, before, after, &self.guards[index], stats)? {
+        return Ok(false);
+      }
+    }
+    Ok(true)
+  }
+}
+
+struct WindowCheckpoint {
   source_start: u64,
   versions: Vec<FileVersion>,
-  baseline: Option<tokn_session_core::ModelObservation>,
+  baseline: super::window::WindowBaseline,
 }
 
 struct ReaderState {
@@ -169,14 +225,20 @@ struct ReaderState {
   tail_guard: Vec<u8>,
   prefix_guards: Vec<PrefixGuard>,
   source_start: u64,
+  first_ordinal: Option<u64>,
+  // A prepend can widen the journal without reseeding the live decoder.
+  // A future result that needs older context still requires a rebuild.
+  normalizer_start: u64,
   dependencies: super::window::Dependencies,
 }
 
+#[derive(Clone)]
 struct HeaderGuard {
   length: u64,
   digest: [u8; 32],
 }
 
+#[derive(Clone)]
 struct PrefixGuard {
   header: HeaderGuard,
   tail: Vec<u8>,
@@ -189,6 +251,8 @@ struct FileVersion {
   modified: SystemTime,
   #[cfg(unix)]
   identity: (u64, u64),
+  #[cfg(unix)]
+  changed: (i64, i64),
   #[cfg(not(unix))]
   identity: Option<SystemTime>,
 }
@@ -203,6 +267,8 @@ impl FileVersion {
       modified: metadata.modified().map_err(|err| err.to_string())?,
       #[cfg(unix)]
       identity: (metadata.dev(), metadata.ino()),
+      #[cfg(unix)]
+      changed: (metadata.ctime(), metadata.ctime_nsec()),
       #[cfg(not(unix))]
       identity: metadata.created().ok(),
     })
@@ -229,7 +295,10 @@ impl CodexHistoryReader {
       state: None,
       stats: CodexHistoryReadStats::default(),
       window_turns: None,
-      model_checkpoint: None,
+      expansion: None,
+      prompt_target: None,
+      window_checkpoint: None,
+      decoded: None,
     }
   }
 
@@ -257,15 +326,116 @@ impl CodexHistoryReader {
     reader
   }
 
+  /// Reuse decoded, seekable files between adjacent windows of a live view.
+  /// Idle files are anonymous, evictable under the shared quota, and released
+  /// when the reader is invalidated, dropped, or reaches the beginning.
+  pub fn with_scratch_reuse(mut self) -> Self {
+    self.decoded = Some(Vec::new());
+    self
+  }
+
+  /// Stage a wider read without moving the active cursor or its normalizer.
+  /// Install the candidate only after its journal commits. On failure the
+  /// original reader can continue following even when older rows are invalid.
+  pub fn staged_window(&mut self) -> Self {
+    let mut candidate = Self::with_limits(self.path.clone(), self.include_native, self.limits.clone());
+    candidate.window_turns = self.window_turns;
+    candidate.stats = self.stats;
+    candidate.expansion = self.state.as_ref().map(ExpansionGuard::from_state);
+    candidate.decoded = self.decoded.as_mut().map(std::mem::take);
+    candidate
+  }
+
+  /// Stage only the rows preceding an unchanged, single-segment window. The
+  /// callback publishes the page atomically and may decline a short page.
+  /// False asks the caller to use ordinary expansion (e.g. changed lineage).
+  /// An error or a declined page leaves the live decoder and cursor untouched.
+  pub fn try_prepend(
+    &mut self,
+    source: &CodexSessionSource,
+    prompts: usize,
+    turns: usize,
+    publish: impl FnOnce(SessionRef, Vec<NormalizedRecord>, u64) -> Result<bool, String>,
+  ) -> Result<bool, String> {
+    let Some(current) = self.state.as_ref() else {
+      return Ok(false);
+    };
+    if current.source_start == 0 || current.segments.len() != 1 || self.window_turns.is_none() {
+      return Ok(false);
+    }
+    let path = &current.segments[0].path;
+    if crate::storage::resolve_path(&self.path) != *path || FileVersion::read(path)? != current.versions[0] {
+      return Ok(false);
+    }
+    let end = current.source_start;
+    let mut page = self.staged_window();
+    page.window_turns = None;
+    page.expand_before_prompts(prompts, turns);
+    let work = ReadWorkBudget::new(self.limits.max_duration);
+    let update = page.rebuild_range(source, &mut None, &work, Some(end))?;
+    let earlier = page.state.unwrap();
+    let current = self.state.as_mut().unwrap();
+    self.stats = page.stats;
+    self.decoded = page.decoded;
+    if earlier.roots != current.roots || earlier.segments != current.segments || earlier.versions != current.versions {
+      return Ok(false);
+    }
+    if !earlier.pending.is_empty()
+      || earlier
+        .ordinals
+        .last
+        .zip(current.first_ordinal)
+        .is_some_and(|(a, b)| a > b)
+    {
+      return Err("Invalid Codex history boundary between pages".into());
+    }
+    if earlier.source_start >= end || !publish(update.reference, update.records, earlier.source_start)? {
+      return Ok(false);
+    }
+    current.first_ordinal = earlier.first_ordinal;
+    current.source_start = earlier.source_start;
+    current.reference.model_baseline = earlier.reference.model_baseline;
+    current.reference.message_count += earlier.reference.message_count;
+    self.window_turns = self
+      .window_turns
+      .zip(page.window_turns)
+      .map(|(a, b)| a.saturating_add(b));
+    Ok(true)
+  }
+
   /// Older ranges are explicit; ordinary polls never slide an open window.
   pub fn expand(&mut self, turns: Option<usize>) {
+    self.prompt_target = None;
     self.window_turns = turns.map(|turns| self.window_turns.unwrap_or(0).saturating_add(turns));
-    self.invalidate();
+    if let Some(state) = self.state.take() {
+      self.expansion = Some(ExpansionGuard::from_state(&state));
+    }
+  }
+
+  /// Widen past native continuations without repeatedly decoding the same
+  /// suffix. A paginated rollout has explicit completed user items. Other
+  /// formats use native turn starts and the caller checks normalized prompts.
+  pub fn expand_before_prompts(&mut self, prompts: usize, fallback_turns: usize) {
+    let before = self
+      .state
+      .as_ref()
+      .map(|state| state.source_start)
+      .or_else(|| self.expansion.as_ref().map(|guard| guard.source_start));
+    self.expand(Some(fallback_turns.max(1)));
+    self.prompt_target = before.map(|before| super::window::PromptTarget {
+      before,
+      remaining: prompts.max(1),
+    });
   }
 
   /// Forces the next successful read to replace the current snapshot.
   pub fn invalidate(&mut self) {
     self.state = None;
+    self.expansion = None;
+    self.prompt_target = None;
+    if let Some(cache) = &mut self.decoded {
+      cache.clear();
+    }
   }
 
   pub fn poll(&mut self, source: &CodexSessionSource) -> Result<Option<CodexHistoryUpdate>, String> {
@@ -278,7 +448,11 @@ impl CodexHistoryReader {
     projection: &mut ProjectionSink<'_>,
   ) -> Result<Option<CodexHistoryUpdate>, String> {
     let work = ReadWorkBudget::new(self.limits.max_duration);
-    self.poll_budgeted(source, projection, &work)
+    let result = self.poll_budgeted(source, projection, &work);
+    if result.is_err() {
+      self.invalidate();
+    }
+    result
   }
 
   fn poll_budgeted(
@@ -292,7 +466,11 @@ impl CodexHistoryReader {
     let previous = self.state.take();
     work.check()?;
     let Some(mut state) = previous else {
-      return self.rebuild(source, projection, work).map(Some);
+      let mut update = self.rebuild(source, projection, work)?;
+      if let (Some(previous), Some(current)) = (self.expansion.take(), &self.state) {
+        update.retains_source = previous.matches(current, &mut self.stats)?;
+      }
+      return Ok(Some(update));
     };
     if source.history_roots(&self.path)? != state.roots {
       return self.rebuild(source, projection, work).map(Some);
@@ -410,7 +588,7 @@ impl CodexHistoryReader {
       },
     )?;
     state.offset = head.length;
-    if state.source_start > 0 && (state.dependencies.missing || state.normalizer.missing_goal_origin()) {
+    if state.normalizer_start > 0 && (state.dependencies.missing || state.normalizer.missing_goal_origin()) {
       self.widen_dependencies();
       return self.rebuild(source, projection, work).map(Some);
     }
@@ -422,10 +600,36 @@ impl CodexHistoryReader {
       records,
       history_status: state.normalizer.history_status(),
       reset: false,
+      retains_source: true,
       source_start: self.window_turns.map(|_| state.source_start),
     });
     self.state = Some(state);
     Ok(update)
+  }
+
+  fn open_window_files(
+    &mut self,
+    segments: &[CodexHistorySegment],
+    versions: &[FileVersion],
+    work: &ReadWorkBudget,
+  ) -> Result<Vec<ScratchFile>, String> {
+    let mut cached = self.decoded.as_mut().map(std::mem::take).unwrap_or_default();
+    segments
+      .iter()
+      .zip(versions)
+      .map(|(segment, version)| {
+        work.check()?;
+        if let Some(index) = cached.iter().position(|entry| {
+          entry.path == segment.path && entry.end == segment.end_byte_offset && entry.version == *version
+        }) && let Some(mut file) = cached.swap_remove(index).file.claim()
+        {
+          file.rewind().map_err(|err| err.to_string())?;
+          self.stats.scratch_hits += 1;
+          return Ok(file);
+        }
+        crate::storage::seekable(&segment.path, segment.end_byte_offset, &self.limits.scratch, work)
+      })
+      .collect()
   }
 
   fn rebuild(
@@ -433,6 +637,16 @@ impl CodexHistoryReader {
     source: &CodexSessionSource,
     projection: &mut ProjectionSink<'_>,
     work: &ReadWorkBudget,
+  ) -> Result<CodexHistoryUpdate, String> {
+    self.rebuild_range(source, projection, work, None)
+  }
+
+  fn rebuild_range(
+    &mut self,
+    source: &CodexSessionSource,
+    projection: &mut ProjectionSink<'_>,
+    work: &ReadWorkBudget,
+    before: Option<u64>,
   ) -> Result<CodexHistoryUpdate, String> {
     self.stats.lineage_resolutions += 1;
     let roots = source.history_roots(&self.path)?;
@@ -448,6 +662,10 @@ impl CodexHistoryReader {
     {
       return Err("Codex history changed while resolving its prefix".into());
     }
+    let prompt_target = self
+      .prompt_target
+      .take()
+      .filter(|_| owner.native()["payload"]["history_mode"].as_str() == Some("paginated"));
     let thread_spawn =
       matches!(owner.item(), RolloutItem::SessionMeta(meta) if crate::normalize::requires_thread_spawn_boundary(meta));
     let mut reference = crate::session_source::inspect_session_header_with_budget(&self.path, work)?;
@@ -459,16 +677,11 @@ impl CodexHistoryReader {
     // Only backward discovery needs seekable decoded storage. Projections and
     // full snapshots stream each source directly, with no total-source budget.
     let mut files = if self.window_turns.is_some() && !thread_spawn {
-      Some(
-        segments
-          .iter()
-          .map(|segment| crate::storage::seekable(&segment.path, segment.end_byte_offset, &self.limits.scratch, work))
-          .collect::<Result<Vec<_>, _>>()?,
-      )
+      Some(self.open_window_files(&segments, &versions, work)?)
     } else {
       None
     };
-    let lengths = match &files {
+    let mut lengths = match &files {
       Some(files) => segments
         .iter()
         .zip(files)
@@ -486,29 +699,36 @@ impl CodexHistoryReader {
         .collect::<Result<Vec<_>, _>>()?,
       None => Vec::new(),
     };
+    if let Some(end) = before {
+      if lengths.len() != 1 || end > lengths[0] {
+        return Err("Codex history changed while reading an earlier page".into());
+      }
+      lengths[0] = end;
+    }
     // Thread-spawn filtering requires an earlier trigger. Its full range is
     // streamed until a provider checkpoint can safely seed that boundary.
-    let source_start = match (&mut files, self.window_turns) {
+    let source_start = match (&mut files, &mut self.window_turns) {
       (Some(files), Some(turns)) => super::window::start(
         files,
         &lengths,
         turns,
+        prompt_target,
         self.limits.max_record_bytes,
         work,
         &mut self.stats,
       )?,
       _ => 0,
     };
-    reference.model_baseline = if source_start == 0 {
-      None
+    let baseline = if source_start == 0 {
+      super::window::WindowBaseline::default()
     } else if let Some(checkpoint) = self
-      .model_checkpoint
+      .window_checkpoint
       .as_ref()
       .filter(|checkpoint| checkpoint.source_start == source_start && checkpoint.versions == versions)
     {
       checkpoint.baseline.clone()
     } else {
-      let baseline = super::window::model_baseline(
+      let baseline = super::window::baseline(
         files.as_mut().unwrap(),
         &lengths,
         source_start,
@@ -516,7 +736,7 @@ impl CodexHistoryReader {
         work,
         &mut self.stats,
       )?;
-      self.model_checkpoint = Some(ModelCheckpoint {
+      self.window_checkpoint = Some(WindowCheckpoint {
         source_start,
         versions: versions.clone(),
         baseline: baseline.clone(),
@@ -525,7 +745,8 @@ impl CodexHistoryReader {
     };
     let mut normalizer = CodexNormalizer::new_historical();
     let owner_events = normalizer.normalize(owner.clone());
-    normalizer.seed_model(reference.model_baseline.as_ref());
+    reference.model_baseline = baseline.model;
+    normalizer.seed_window(reference.model_baseline.as_ref(), baseline.tokens);
     let mut records = Vec::new();
     if source_start == 0 {
       emit_record(
@@ -543,6 +764,7 @@ impl CodexHistoryReader {
     let mut consumed = 0u64;
     let mut selected_bytes = 0u64;
     let mut head_state = None;
+    let mut first_ordinal = None;
     let mut prefix_guards = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
       work.check()?;
@@ -602,6 +824,9 @@ impl CodexHistoryReader {
         |row, row_offset, stats| {
           let line = parse_row(row, &segment.path, row_offset, stats)?;
           ordinals.accept(&line, &segment.path, row_offset)?;
+          if first_ordinal.is_none() {
+            first_ordinal = ordinals.last;
+          }
           if matches!(line.item(), RolloutItem::SessionMeta(_)) {
             return Ok(());
           }
@@ -656,9 +881,13 @@ impl CodexHistoryReader {
     // dependency is actually needed, before publishing a partial operation.
     if source_start > 0 && (dependencies.missing || normalizer.missing_goal_origin()) {
       self.widen_dependencies();
+      if before.is_some() && self.window_turns.is_none() {
+        // A prefix must remain seekable, even when every older turn is needed.
+        self.window_turns = Some(usize::MAX);
+      }
       // A retry must release its decoded files before reserving a wider range.
       drop(files);
-      return self.rebuild(source, projection, work);
+      return self.rebuild_range(source, projection, work, before);
     }
     validate_versions(&segments, &versions, &prefix_guards, &mut self.stats)?;
     work.check()?;
@@ -667,8 +896,26 @@ impl CodexHistoryReader {
       records,
       history_status: normalizer.history_status(),
       reset: true,
+      retains_source: false,
       source_start: self.window_turns.map(|_| source_start),
     };
+    if let Some(cache) = &mut self.decoded {
+      cache.clear();
+      if source_start > 0
+        && let Some(files) = files
+      {
+        for ((segment, version), file) in segments.iter().zip(&versions).zip(files) {
+          if let Some(file) = file.park() {
+            cache.push(CachedSegment {
+              path: segment.path.clone(),
+              end: segment.end_byte_offset,
+              version: version.clone(),
+              file,
+            });
+          }
+        }
+      }
+    }
     let (offset, pending, ordinals, header_guard, tail_guard) = head_state.unwrap();
     self.state = Some(ReaderState {
       roots,
@@ -683,6 +930,8 @@ impl CodexHistoryReader {
       tail_guard,
       prefix_guards,
       source_start,
+      first_ordinal,
+      normalizer_start: source_start,
       dependencies,
     });
     Ok(update)

@@ -30,6 +30,133 @@ fn fixture(body: &str) -> (TempDir, PathBuf, CodexSessionSource) {
 }
 
 #[test]
+fn earlier_paginated_window_skips_work_only_turns_and_injected_context_in_one_read() {
+  let directory = TempDir::new().unwrap();
+  let path = directory.path().join("rollout-prompts.jsonl");
+  let mut rows = row(json!({"type":"session_meta","payload":{"id":"thread","history_mode":"paginated"}}));
+  for i in 0..54 {
+    let id = format!("t-{i}");
+    rows += &row(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}));
+    rows += &row(json!({"type":"turn_context","payload":{"turn_id":id,"model":"one"}}));
+    rows += &row(json!({"type":"response_item","payload":{"type":"message","role":"user",
+      "content":[{"type":"input_text","text":"injected context"}]}}));
+    if !(6..51).contains(&i) {
+      rows += &row(
+        json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"thread","turn_id":id,
+        "item":{"type":"UserMessage","id":id,"content":[{"type":"text","text":format!("prompt {i}")}]}}}),
+      );
+    }
+  }
+  let indexed = rows
+    .lines()
+    .enumerate()
+    .map(|(ordinal, line)| {
+      let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+      value["ordinal"] = json!(ordinal);
+      row(value)
+    })
+    .collect::<String>();
+  std::fs::write(&path, indexed).unwrap();
+  let source = CodexSessionSource::new(Some(directory.path().into()));
+  let mut reader = CodexHistoryReader::new_window(path, false, 1024 * 1024, 3);
+  let previous = reader.poll(&source).unwrap().unwrap();
+  reader.expand_before_prompts(3, 3);
+  let wider = reader.poll(&source).unwrap().unwrap();
+  assert_eq!(reader.stats().lineage_resolutions, 2);
+  assert!(wider.source_start.unwrap() > 0);
+  let user_count = wider
+    .records
+    .iter()
+    .flat_map(|r| &r.events)
+    .filter(|event| matches!(event, AgentEvent::Message(m) if m.role == tokn_session_core::Role::User))
+    .count();
+  assert_eq!(user_count, 6);
+  let suffix = &wider.records[wider.records.len() - previous.records.len()..];
+  for (kept, old) in suffix.iter().zip(previous.records) {
+    assert_eq!(kept.record_id, old.record_id);
+    assert_eq!(kept.events, old.events);
+  }
+}
+
+#[test]
+fn prepending_pages_bounds_work_by_the_new_rows_and_preserves_the_append_cursor() {
+  let body = (0..12).map(turn).collect::<String>();
+  let (_directory, path, source) = fixture(&body);
+  let per_page = 3 * turn(11).len() + 160;
+  assert!(body.len() > per_page * 2);
+  let mut reader = CodexHistoryReader::new_window(path.clone(), true, per_page, 3);
+  let latest = reader.poll(&source).unwrap().unwrap();
+  let start = latest.source_start.unwrap();
+  assert_eq!(latest.records.len(), 9);
+  let mut records = latest.records;
+  let mut boundary = start;
+  for _ in 0..3 {
+    let before = reader.stats();
+    assert!(
+      reader
+        .try_prepend(&source, 3, 3, |_, mut earlier, offset| {
+          assert!(offset < boundary);
+          earlier.append(&mut records);
+          records = earlier;
+          boundary = offset;
+          Ok(true)
+        })
+        .unwrap()
+    );
+    let after = reader.stats();
+    assert!(after.rows_parsed - before.rows_parsed <= 10);
+    assert!(after.source_bytes_read - before.source_bytes_read <= per_page as u64);
+    assert!(reader.poll(&source).unwrap().is_none());
+  }
+  assert_eq!(boundary, 0);
+  assert_eq!(
+    start + (turn(9).len() + turn(10).len() + turn(11).len()) as u64,
+    reader.stats().source_bytes_read
+  );
+  let mut full = CodexHistoryReader::new(path.clone(), true, 1024 * 1024);
+  let expected = full.poll(&source).unwrap().unwrap();
+  assert_eq!(
+    serde_json::to_value(records).unwrap(),
+    serde_json::to_value(&expected.records).unwrap()
+  );
+  std::fs::OpenOptions::new()
+    .append(true)
+    .open(path)
+    .unwrap()
+    .write_all(turn(12).as_bytes())
+    .unwrap();
+  let appended = reader.poll(&source).unwrap().unwrap();
+  assert!(!appended.reset);
+  assert_eq!(appended.source_start, Some(0));
+  assert_eq!(appended.records.len(), 3);
+  let control = full.poll(&source).unwrap().unwrap();
+  assert_eq!(appended.reference.message_count, control.reference.message_count);
+  assert_eq!(
+    serde_json::to_value(appended.records).unwrap(),
+    serde_json::to_value(control.records).unwrap()
+  );
+}
+
+#[test]
+fn earlier_page_validates_the_ordinal_at_the_join_before_publication() {
+  let (_directory, path, source) = fixture("");
+  let mut body = row(json!({"ordinal":0,"type":"session_meta","payload":{"id":"lazy","history_mode":"paginated"}}));
+  for (index, ordinal) in [1, 4, 3].into_iter().enumerate() {
+    body += &row(
+      json!({"ordinal":ordinal,"type":"event_msg","payload":{"type":"task_started","turn_id":format!("t-{index}")}}),
+    );
+  }
+  std::fs::write(&path, body).unwrap();
+  let mut reader = CodexHistoryReader::new_window(path, false, 4096, 1);
+  reader.poll(&source).unwrap().unwrap();
+  let error = reader
+    .try_prepend(&source, 1, 1, |_, _, _| panic!("published an invalid page"))
+    .unwrap_err();
+  assert!(error.contains("boundary"));
+  assert!(reader.poll(&source).unwrap().is_none());
+}
+
+#[test]
 fn latest_turn_does_not_materialize_old_payloads_and_expands_explicitly() {
   let old = turn(0) + &row(json!({"type":"unknown","payload":{"data":"x".repeat(2 * 1024 * 1024)}}));
   let (_directory, path, source) = fixture(&(old + &turn(1) + &turn(2)));
@@ -229,6 +356,68 @@ fn lazy_model_checkpoint_is_separate_cached_and_preserves_source_identity() {
 }
 
 #[test]
+fn token_and_rate_snapshots_have_the_same_rows_before_and_after_prepend() {
+  let limits = |percent| json!({"primary":{"used_percent":percent,"window_minutes":300}});
+  let snapshot = |total, rate: serde_json::Value| {
+    let counters = json!({"input_tokens":10,"output_tokens":5,"cached_input_tokens":0,
+      "reasoning_output_tokens":2,"total_tokens":total});
+    row(json!({"type":"event_msg","payload":{"type":"token_count",
+      "info":{"total_token_usage":counters,"last_token_usage":counters},"rate_limits":rate}}))
+  };
+  let settings = row(json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+    "thread_settings":{"model_provider_id":"test","model":"model"}}}));
+  for (reset, total, rate, expected) in [
+    (String::new(), 15, limits(25), (false, false)),
+    (String::new(), 16, limits(25), (true, false)),
+    (String::new(), 15, limits(35), (false, true)),
+    (String::new(), 15, serde_json::Value::Null, (false, true)),
+    (
+      row(json!({"type":"event_msg","payload":{"type":"token_count","extra":"unknown"}})),
+      15,
+      limits(25),
+      (false, false),
+    ),
+    (
+      row(json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}})),
+      15,
+      limits(25),
+      (true, false),
+    ),
+    (
+      row(json!({"type":"event_msg","payload":{"type":"context_compacted"}})),
+      15,
+      limits(25),
+      (true, false),
+    ),
+  ] {
+    let body = turn(0) + &snapshot(15, limits(25)) + &reset + &settings + &turn(1) + &snapshot(total, rate);
+    let (_directory, path, source) = fixture(&body);
+    let mut reader = CodexHistoryReader::new_window(path, true, 64 * 1024, 1);
+    let initial = reader.poll(&source).unwrap().unwrap();
+    let record = initial.records.last().unwrap();
+    assert_eq!(
+      record.events.iter().any(|event| matches!(event, AgentEvent::Usage(_))),
+      expected.0
+    );
+    assert_eq!(
+      record
+        .events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Metadata(_))),
+      expected.1
+    );
+    reader.expand(Some(1));
+    let expanded = reader.poll(&source).unwrap().unwrap();
+    assert_eq!(expanded.source_start, Some(0));
+    for (before, after) in initial.records.iter().rev().zip(expanded.records.iter().rev()) {
+      assert_eq!(after.record_id, before.record_id);
+      assert_eq!(after.events, before.events);
+      assert_eq!(after.native, before.native);
+    }
+  }
+}
+
+#[test]
 fn latest_model_checkpoint_does_not_scan_older_payloads_to_guess_a_provider() {
   let large = row(json!({"type":"unknown","payload":{"data":"x".repeat(2 * 1024 * 1024)}}));
   let context = row(json!({"type":"turn_context","payload":{"turn_id":"old","model":"unqualified"}}));
@@ -240,6 +429,50 @@ fn latest_model_checkpoint_does_not_scan_older_payloads_to_guess_a_provider() {
   assert!(baseline.model.model_provider.is_none());
   assert_eq!(reader.stats().rows_parsed, 3);
   assert!(reader.stats().model_checkpoint_bytes_read < 128 * 1024);
+}
+
+#[test]
+fn checkpoint_crosses_many_small_rows_but_obeys_the_total_scan_limit() {
+  let context = row(json!({"type":"turn_context","payload":{"turn_id":"previous","model":"test"}}));
+  let padding = row(json!({"type":"unknown","payload":{"data":"x".repeat(24*1024)}}));
+  for (count, found) in [(64, true), (192, false)] {
+    let (_directory, path, source) = fixture(&(context.clone() + &padding.repeat(count) + &turn(1)));
+    let mut reader = CodexHistoryReader::new_window(path, false, 64 * 1024, 1);
+    let retained = reader.poll(&source).unwrap().unwrap();
+    assert_eq!(retained.reference.model_baseline.is_some(), found);
+    assert!(reader.stats().model_checkpoint_bytes_read <= 4 * 1024 * 1024);
+    assert_eq!(reader.stats().rows_parsed, 3);
+  }
+}
+
+#[test]
+fn checkpoint_does_not_skip_an_unread_segment_to_seed_from_a_parent() {
+  let directory = TempDir::new().unwrap();
+  let scratch = crate::storage::CodexScratchBudget::default();
+  let work = ReadWorkBudget::default();
+  let mut files = Vec::new();
+  let mut lengths = Vec::new();
+  for (name, body) in [
+    (
+      "parent.jsonl",
+      row(json!({"type":"turn_context","payload":{"model":"stale"}})),
+    ),
+    (
+      "child.jsonl",
+      row(json!({"type":"turn_context","payload":{"model":"new"}}))
+        + &row(json!({"type":"unknown","payload":{"data":"x".repeat(80*1024)}})),
+    ),
+  ] {
+    let path = directory.path().join(name);
+    std::fs::write(&path, &body).unwrap();
+    lengths.push(body.len() as u64);
+    files.push(crate::storage::seekable(&path, None, &scratch, &work).unwrap());
+  }
+  let mut stats = CodexHistoryReadStats::default();
+  let offset = lengths.iter().sum();
+  let baseline = window::baseline(&mut files, &lengths, offset, 64 * 1024, &work, &mut stats).unwrap();
+  assert!(baseline.model.is_none());
+  assert_eq!(stats.model_checkpoint_bytes_read, 64 * 1024);
 }
 
 #[test]

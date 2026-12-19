@@ -2,30 +2,45 @@
 //! Explicit turn starts are safe normalization boundaries. Older formats with
 //! no provable boundary retain the full-reader correctness fallback.
 use super::*;
+use crate::records::TokenBaseline;
 use crate::storage::{ReadWorkBudget, ScratchFile};
 use serde::Deserialize;
 use tokn_session_core::{ModelIdentity, ModelObservation, ModelOrigin};
 
-const MODEL_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+const CHECKPOINT_ROW_BYTES: u64 = 1024 * 1024;
+const CHECKPOINT_SCAN_BYTES: u64 = 4 * CHECKPOINT_ROW_BYTES;
 const HEADER_LOOKBEHIND_BYTES: u64 = 64 * 1024;
 
-/// Only fields that can establish main-thread model state. Ignored payloads
-/// are skipped by serde, without materializing transcript bodies or tool data.
+#[derive(Clone, Default)]
+pub(super) struct WindowBaseline {
+  pub model: Option<ModelObservation>,
+  pub tokens: TokenBaseline,
+}
+
+/// Only fields that can establish state at the window boundary. Ignored
+/// payloads are skipped without materializing transcript bodies or tool data.
 #[derive(Default, Deserialize)]
-struct ModelProbe {
+struct BaselineProbe {
   #[serde(default, rename = "type")]
   kind: String,
   #[serde(default)]
-  payload: ModelPayload,
+  payload: BaselinePayload,
 }
 
 #[derive(Default, Deserialize)]
-struct ModelPayload {
+struct BaselinePayload {
   #[serde(default, rename = "type")]
   kind: String,
   model: Option<String>,
   model_provider: Option<String>,
   thread_settings: Option<ModelSettings>,
+  item: Option<ItemKind>,
+}
+
+#[derive(Deserialize)]
+struct ItemKind {
+  #[serde(rename = "type")]
+  kind: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -36,17 +51,19 @@ struct ModelSettings {
 
 /// Find state immediately before the retained range. This is separate from
 /// event normalization and never manufactures source rows or changes offsets.
-pub(super) fn model_baseline(
+pub(super) fn baseline(
   files: &mut [ScratchFile],
   lengths: &[u64],
   source_start: u64,
   max_record_bytes: usize,
   work: &ReadWorkBudget,
   stats: &mut CodexHistoryReadStats,
-) -> Result<Option<ModelObservation>, String> {
+) -> Result<WindowBaseline, String> {
   let mut logical = lengths.iter().sum::<u64>();
   let mut model = None;
   let mut provider = None;
+  let mut tokens = None;
+  let mut reset_usage = false;
   let mut probes = CodexHistoryReadStats::default();
   for (file, length) in files.iter_mut().zip(lengths).rev() {
     logical -= length;
@@ -56,23 +73,55 @@ pub(super) fn model_baseline(
     }
     // The boundary is already known, so unavailable older model context must
     // never make opening a retained window read an unbounded tool/image row.
-    let remaining = MODEL_CHECKPOINT_BYTES.saturating_sub(probes.boundary_bytes_read);
+    let remaining = CHECKPOINT_SCAN_BYTES.saturating_sub(probes.boundary_bytes_read);
     if remaining == 0 {
       break;
     }
+    let per_row = CHECKPOINT_ROW_BYTES.min(max_record_bytes as u64);
+    let floor = end.saturating_sub(remaining);
     let mut lines = ReverseLines::within(
       file,
       end,
-      end.saturating_sub(remaining.min(max_record_bytes as u64)),
+      end.saturating_sub(per_row).max(floor),
       max_record_bytes,
       work,
     );
-    while let Some((_, row)) = lines.next(&mut probes)? {
+    while let Some((offset, row)) = lines.next(&mut probes)? {
+      // A long execution can have hundreds of small rows between model
+      // observations. Extend the search only after a complete row, never
+      // through an oversized attachment or beyond the overall I/O bound.
+      if model.is_none() {
+        lines.lower_bound = offset.saturating_sub(per_row).max(floor).min(lines.position);
+      }
       stats.model_checkpoint_rows_scanned += 1;
-      let Ok(probe) = serde_json::from_slice::<ModelProbe>(&row) else {
+      let Ok(probe) = serde_json::from_slice::<BaselineProbe>(&row) else {
         continue;
       };
-      let (model_id, model_provider, origin) = match (probe.kind.as_str(), probe.payload.kind.as_str()) {
+      let kind = (probe.kind.as_str(), probe.payload.kind.as_str());
+      if tokens.is_none() {
+        match kind {
+          ("event_msg", "token_count") => {
+            let record = serde_json::from_slice::<PayloadProbe<serde_json::Value>>(&row).ok();
+            tokens = record.and_then(|record| TokenBaseline::from_payload(&record.payload, reset_usage));
+          }
+          ("event_msg", "thread_rolled_back" | "context_compacted")
+          | ("compacted", _)
+          | ("response_item", "compaction" | "context_compaction") => reset_usage = true,
+          ("event_msg", "item_completed")
+            if probe.payload.item.as_ref().and_then(|i| i.kind.as_deref()) == Some("ContextCompaction") =>
+          {
+            reset_usage = true
+          }
+          _ => {}
+        }
+      }
+      if model.is_some() {
+        if tokens.is_some() {
+          break;
+        }
+        continue;
+      }
+      let (model_id, model_provider, origin) = match kind {
         ("turn_context", _) => (probe.payload.model, None, ModelOrigin::Request),
         ("event_msg", "thread_settings_applied") => {
           let settings = probe.payload.thread_settings.unwrap_or_default();
@@ -84,30 +133,38 @@ pub(super) fn model_baseline(
       if provider.is_none() {
         provider = model_provider.filter(|provider| !provider.trim().is_empty());
       }
-      if model.is_none() {
-        model = model_id
-          .filter(|model| !model.trim().is_empty())
-          .map(|model_id| (model_id, origin));
-      }
+      model = model_id
+        .filter(|model| !model.trim().is_empty())
+        .map(|model_id| (model_id, origin));
       // A per-turn observation need not repeat its provider. Do not scan the
       // entire older transcript merely to qualify it: an earlier selection
       // may belong to a different model, and an initial header can be stale.
       if model.is_some() {
-        break;
+        if tokens.is_some() {
+          break;
+        }
+        // Check the rest of this already-read block for a previous token
+        // count. A settings-only record may follow the last usage snapshot.
+        lines.lower_bound = lines.position;
       }
     }
-    if model.is_some() {
+    // Crossing to a parent is safe only after reaching this segment's
+    // beginning. A budget cut can hide a newer setting or a usage reset.
+    if model.is_some() || lines.lower_bound > 0 {
       break;
     }
   }
   stats.model_checkpoint_bytes_read += probes.boundary_bytes_read;
-  Ok(model.map(|(model_id, origin)| ModelObservation {
-    model: ModelIdentity {
-      model_provider: provider,
-      model_id,
-    },
-    origin,
-  }))
+  Ok(WindowBaseline {
+    model: model.map(|(model_id, origin)| ModelObservation {
+      model: ModelIdentity {
+        model_provider: provider,
+        model_id,
+      },
+      origin,
+    }),
+    tokens: tokens.unwrap_or_default(),
+  })
 }
 
 #[derive(Default, Deserialize)]
@@ -154,16 +211,27 @@ struct ContentKinds {
   content_item_kinds: [String; 1],
 }
 
+pub(super) struct PromptTarget {
+  pub before: u64,
+  pub remaining: usize,
+}
+
+#[derive(Deserialize)]
+struct CompletedItem {
+  item: ItemKind,
+}
+
 pub(super) fn start(
   files: &mut [ScratchFile],
   lengths: &[u64],
-  turns: usize,
+  turns: &mut usize,
+  mut target: Option<PromptTarget>,
   max_record_bytes: usize,
   work: &ReadWorkBudget,
   stats: &mut CodexHistoryReadStats,
 ) -> Result<u64, String> {
   let mut logical = lengths.iter().sum::<u64>();
-  let mut remaining = turns;
+  let mut seen_turns = 0;
   let mut boundary = None;
   let mut goal_prelude = false;
   let mut lookbehind = max_record_bytes as u64;
@@ -209,6 +277,18 @@ pub(super) fn start(
         return Ok(start);
       }
       let Ok(probe) = probe else { continue };
+      // Count only canonical user items before the retained window. Raw
+      // response messages include injected context on promptless executions.
+      // The engine still verifies the normalized user boundary before commit.
+      if let Some(target) = &mut target
+        && logical + offset < target.before
+        && probe.kind == "event_msg"
+        && probe.payload.kind == "item_completed"
+        && serde_json::from_slice::<PayloadProbe<CompletedItem>>(&row)
+          .is_ok_and(|item| item.payload.item.kind.as_deref() == Some("UserMessage"))
+      {
+        target.remaining = target.remaining.saturating_sub(1);
+      }
       if probe.kind == "event_msg"
         && matches!(probe.payload.kind.as_str(), "task_started" | "turn_started")
         && probe
@@ -217,8 +297,9 @@ pub(super) fn start(
           .or(probe.payload.legacy_turn_id)
           .is_some_and(|id| !id.trim().is_empty())
       {
-        remaining = remaining.saturating_sub(1);
-        if remaining == 0 {
+        seen_turns += 1;
+        if seen_turns >= *turns && target.as_ref().is_none_or(|target| target.remaining == 0) {
+          *turns = seen_turns;
           boundary = Some(logical + offset);
           goal_prelude = serde_json::from_slice::<PayloadProbe<GoalTurnProbe>>(&row)
             .is_ok_and(|probe| probe.payload.turn_attribution.turn_trigger == "goal");

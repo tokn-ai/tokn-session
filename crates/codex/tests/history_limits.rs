@@ -243,6 +243,60 @@ fn append_budget_limits_each_materialized_batch_instead_of_total_history() {
 }
 
 #[test]
+fn decoded_windows_reuse_only_unchanged_segments_and_yield_quota_to_active_reads() {
+  let root = TempDir::new().unwrap();
+  let source = CodexSessionSource::new(Some(root.path().into()));
+  let plain = root.path().join("head.jsonl");
+  let write_archive = |text: &str| {
+    let mut rows = vec![meta()];
+    for ordinal in (1..=15).step_by(2) {
+      rows.extend(turn(ordinal, text));
+    }
+    fs::write(&plain, rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+    encode(&plain)
+  };
+  let packed = write_archive("initial answer");
+  let bytes = fs::metadata(&plain).unwrap().len();
+  let scratch = CodexScratchBudget::new(bytes);
+  let limits = CodexHistoryLimits {
+    scratch: scratch.clone(),
+    ..Default::default()
+  };
+  let open = || CodexHistoryReader::new_window_with_limits(packed.clone(), false, limits.clone(), 1);
+  let mut window = open().with_scratch_reuse();
+  window.poll(&source).unwrap().unwrap();
+  assert_eq!(scratch.used_bytes(), bytes);
+  window.expand(Some(1));
+  window.poll(&source).unwrap().unwrap();
+  assert_eq!(window.stats().scratch_hits, 1);
+  assert_eq!(scratch.used_bytes(), bytes);
+
+  // A second reader with no spare quota reclaims idle files without closing
+  // the first window or changing its position.
+  open().poll(&source).unwrap().unwrap();
+  assert_eq!(scratch.used_bytes(), 0);
+  window.expand(Some(1));
+  window.poll(&source).unwrap().unwrap();
+  assert_eq!(window.stats().scratch_hits, 1);
+  assert_eq!(scratch.used_bytes(), bytes);
+
+  write_archive("replacement");
+  window.expand(Some(1));
+  let updated = window.poll(&source).unwrap().unwrap();
+  assert_eq!(window.stats().scratch_hits, 1);
+  let events: Vec<_> = updated.records.into_iter().flat_map(|row| row.events).collect();
+  let rendered = serde_json::to_string(&events).unwrap();
+  assert!(rendered.contains("replacement"));
+  assert!(!rendered.contains("initial answer"));
+  window.invalidate();
+  assert_eq!(scratch.used_bytes(), 0);
+  window.poll(&source).unwrap().unwrap();
+  assert!(scratch.used_bytes() > 0);
+  drop(window);
+  assert_eq!(scratch.used_bytes(), 0);
+}
+
+#[test]
 fn dependency_widening_releases_scratch_before_retrying() {
   let root = TempDir::new().unwrap();
   let source = CodexSessionSource::new(Some(root.path().into()));

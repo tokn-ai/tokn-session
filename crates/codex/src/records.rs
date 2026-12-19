@@ -7,8 +7,34 @@ use tokn_session_core::{AgentEvent, MetadataEvent, MetadataKind, Provider, Unkno
 #[derive(Default)]
 pub(crate) struct RecordsNormalizer {
   compactions: crate::compaction::Compactions,
+  pub(crate) tokens: TokenBaseline,
+}
+
+/// Only the two replaceable snapshots affect later token-count emission.
+/// Omitted history must not synthesize another limits change at the page edge.
+#[derive(Clone, Default)]
+pub(crate) struct TokenBaseline {
   last_info: Option<Value>,
   last_limits: Option<Value>,
+}
+
+impl TokenBaseline {
+  pub(crate) fn from_payload(payload: &Value, reset_usage: bool) -> Option<Self> {
+    if !has_token_snapshot(payload) {
+      return None;
+    }
+    let Ok(count) = TokenCount::deserialize(payload) else {
+      return Some(Self::default());
+    };
+    Some(Self {
+      last_info: (count.info.is_some() && !reset_usage).then(|| payload["info"].clone()),
+      last_limits: payload.get("rate_limits").cloned(),
+    })
+  }
+}
+
+fn has_token_snapshot(payload: &Value) -> bool {
+  payload.get("info").is_some() || payload.get("rate_limits").is_some()
 }
 
 impl RecordsNormalizer {
@@ -19,7 +45,7 @@ impl RecordsNormalizer {
     canonical_items: bool,
   ) -> Option<Vec<AgentEvent>> {
     if let Some(events) = self.compactions.normalize(line, session_id.clone(), canonical_items) {
-      self.last_info = None;
+      self.tokens.last_info = None;
       return Some(events);
     }
     let context = RecordContext {
@@ -64,19 +90,19 @@ impl RecordsNormalizer {
       // Valid compaction observations were handled above. Keep malformed
       // checkpoints visible as unknowns, never downgrade them to metadata.
       RolloutItem::Compacted(_) => {
-        self.last_info = None;
+        self.tokens.last_info = None;
         None
       }
       RolloutItem::EventMessage(item) => match item.event_type.as_deref() {
         Some("token_count") => return Some(self.token_count(&context, payload, line.ordinal())),
         Some("thread_rolled_back") => {
-          self.last_info = None;
+          self.tokens.last_info = None;
           payload["num_turns"]
             .as_u64()
             .map(|_| (MetadataKind::Context, "thread rolled back"))
         }
         Some("item_completed") if canonical_items && payload["item"]["type"] == "ContextCompaction" => {
-          self.last_info = None;
+          self.tokens.last_info = None;
           None
         }
         _ => return None,
@@ -90,19 +116,19 @@ impl RecordsNormalizer {
   }
 
   fn token_count(&mut self, context: &RecordContext<'_>, payload: &Value, ordinal: Option<u64>) -> Vec<AgentEvent> {
-    let Ok(record) = serde_json::from_value::<TokenCount>(payload.clone()) else {
-      self.last_info = None;
-      self.last_limits = None;
+    let Ok(record) = TokenCount::deserialize(payload) else {
+      self.tokens.last_info = None;
+      self.tokens.last_limits = None;
       self.compactions.clear();
       return vec![context.unknown()];
     };
-    if payload.get("info").is_none() && payload.get("rate_limits").is_none() {
+    if !has_token_snapshot(payload) {
       self.compactions.clear();
       return vec![context.unknown()];
     }
     let mut events = Vec::new();
     if let Some(info) = record.info {
-      if self.last_info.as_ref() != Some(&payload["info"]) {
+      if self.tokens.last_info.as_ref() != Some(&payload["info"]) {
         let total = info.total_token_usage;
         events.push(AgentEvent::Usage(UsageEvent {
           kind: UsageKind::SessionSnapshot,
@@ -124,20 +150,20 @@ impl RecordsNormalizer {
           native: payload["info"].clone(),
           timestamp: context.timestamp.clone(),
         }));
-        self.last_info = Some(payload["info"].clone());
+        self.tokens.last_info = Some(payload["info"].clone());
       }
     } else {
-      self.last_info = None;
+      self.tokens.last_info = None;
       events.push(context.metadata(MetadataKind::Diagnostic, "usage unavailable"));
     }
     let limits = payload.get("rate_limits");
-    if limits != self.last_limits.as_ref() {
+    if limits != self.tokens.last_limits.as_ref() {
       if limits.is_some_and(|limits| !limits.is_null())
-        || self.last_limits.as_ref().is_some_and(|limits| !limits.is_null())
+        || self.tokens.last_limits.as_ref().is_some_and(|limits| !limits.is_null())
       {
         events.push(context.metadata(MetadataKind::Diagnostic, "rate limits updated"));
       }
-      self.last_limits = limits.cloned();
+      self.tokens.last_limits = limits.cloned();
     }
     events
   }
