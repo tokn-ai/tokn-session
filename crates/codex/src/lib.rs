@@ -9,8 +9,8 @@ pub mod session_source;
 mod storage;
 
 pub use history::{
-  CodexHistoryLimits, CodexHistoryProjectionReader, CodexHistoryProjectionUpdate, CodexHistoryReadStats,
-  CodexHistoryReader, CodexHistorySegment, CodexHistoryUpdate, history_header,
+  CodexHistoryLimits, CodexHistoryPage, CodexHistoryProjectionReader, CodexHistoryProjectionUpdate,
+  CodexHistoryReadStats, CodexHistoryReader, CodexHistorySegment, CodexHistoryUpdate, history_header,
 };
 pub use session_source::CodexSessionSource;
 pub use storage::CodexScratchBudget;

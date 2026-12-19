@@ -40,6 +40,15 @@ fn earlier_paginated_window_skips_work_only_turns_and_injected_context_in_one_re
     rows += &row(json!({"type":"turn_context","payload":{"turn_id":id,"model":"one"}}));
     rows += &row(json!({"type":"response_item","payload":{"type":"message","role":"user",
       "content":[{"type":"input_text","text":"injected context"}]}}));
+    // A reply in the intervening work must not make the page one prompt short.
+    if i == 48 {
+      let reply = json!({"questionItemId":"one","question":"Proceed?","answer":"Yes"});
+      let text = format!("<send_user_message_question_reply>{reply}</send_user_message_question_reply>");
+      rows += &row(
+        json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"thread","turn_id":id,
+          "item":{"type":"UserMessage","id":id,"content":[{"type":"text","text":text}]}}}),
+      );
+    }
     if !(6..51).contains(&i) {
       rows += &row(
         json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"thread","turn_id":id,
@@ -71,6 +80,13 @@ fn earlier_paginated_window_skips_work_only_turns_and_injected_context_in_one_re
     .filter(|event| matches!(event, AgentEvent::Message(m) if m.role == tokn_session_core::Role::User))
     .count();
   assert_eq!(user_count, 6);
+  assert!(
+    wider
+      .records
+      .iter()
+      .flat_map(|r| &r.events)
+      .any(|event| matches!(event, AgentEvent::QuestionReply(_)))
+  );
   let suffix = &wider.records[wider.records.len() - previous.records.len()..];
   for (kept, old) in suffix.iter().zip(previous.records) {
     assert_eq!(kept.record_id, old.record_id);
@@ -221,11 +237,56 @@ fn tool_result_widens_the_window_to_its_invocation() {
   let result =
     row(json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call-old","output":"/tmp"}}));
   let (_directory, path, source) = fixture(&(turn(0) + &invocation + &turn(1) + &result));
-  let mut reader = CodexHistoryReader::new_window(path, false, 64 * 1024, 1);
+  let mut reader = CodexHistoryReader::new_window(path.clone(), false, 64 * 1024, 1);
   let loaded = reader.poll(&source).unwrap().unwrap();
   assert_eq!(loaded.source_start, Some(0));
   assert_eq!(loaded.records.len(), 9);
   assert!(loaded.records.iter().flat_map(|record| &record.events).any(|event| matches!(event, AgentEvent::ToolCall(tool) if tool.record_kind == tokn_session_core::ToolRecordKind::Invocation)));
+
+  let mut staged = CodexHistoryReader::new_window(path, false, 64 * 1024, 1);
+  let mut page = Vec::new();
+  let update = staged.open_window_into(&source, &mut page).unwrap();
+  assert_eq!(update.source_start, loaded.source_start);
+  assert!(update.records.is_empty());
+  // Dependency expansion must discard the partial first attempt.
+  assert_eq!(json!(page), json!(loaded.records));
+  assert!(staged.open_window_into(&source, &mut page).is_err());
+  assert!(staged.poll(&source).unwrap().is_none());
+}
+
+#[test]
+fn rejected_opening_batch_leaves_the_source_readable_from_the_beginning() {
+  #[derive(Default)]
+  struct Reject {
+    accepted_bytes: usize,
+  }
+  impl CodexHistoryPage for Reject {
+    fn begin(&mut self, _: &tokn_session_core::SessionRef) -> Result<(), String> {
+      self.accepted_bytes = 0;
+      Ok(())
+    }
+    fn push_record(&mut self, _: NormalizedRecord, source_bytes: usize) -> Result<(), String> {
+      if self.accepted_bytes != 0 {
+        return Err("staging failed".into());
+      }
+      self.accepted_bytes += source_bytes;
+      Ok(())
+    }
+  }
+
+  let (_directory, path, source) = fixture(&(turn(0) + &turn(1)));
+  let mut staged = CodexHistoryReader::new_window(path.clone(), true, 64 * 1024, 1);
+  let mut reject = Reject::default();
+  assert_eq!(
+    staged.open_window_into(&source, &mut reject).err().as_deref(),
+    Some("staging failed")
+  );
+  assert!(reject.accepted_bytes > 0);
+  let mut page = Vec::new();
+  staged.open_window_into(&source, &mut page).unwrap();
+  let mut control = CodexHistoryReader::new_window(path, true, 64 * 1024, 1);
+  assert_eq!(json!(page), json!(control.poll(&source).unwrap().unwrap().records));
+  assert!(staged.poll(&source).unwrap().is_none());
 }
 
 #[test]
@@ -255,11 +316,29 @@ fn latest_turn_skips_inherited_body_but_keeps_prefix_verification() {
     + &row(json!({"ordinal":5,"type":"event_msg","payload":{"type":"user_message","message":"latest"}}));
   std::fs::write(&head_path, head).unwrap();
   let source = CodexSessionSource::new(Some(directory.path().into()));
-  let mut reader = CodexHistoryReader::new_window(head_path, false, 64 * 1024, 1);
+  let mut reader = CodexHistoryReader::new_window(head_path.clone(), false, 64 * 1024, 1);
   let latest = reader.poll(&source).unwrap().unwrap();
   assert_eq!(latest.records.len(), 2);
   assert!(reader.stats().source_bytes_read < 1024);
   assert!(latest.source_start.unwrap() > base.len() as u64);
+  let mut file = std::fs::OpenOptions::new().append(true).open(&head_path).unwrap();
+  let next = row(json!({"ordinal":6,"type":"event_msg","payload":{"type":"user_message","message":"more"}}));
+  file.write_all(next.as_bytes()).unwrap();
+  let appended = reader.poll(&source).unwrap().unwrap();
+  assert!(!appended.reset);
+  let mut full = CodexHistoryReader::new(head_path, false, 2 * 1024 * 1024);
+  let all = full.poll(&source).unwrap().unwrap();
+  let ids: Vec<_> = all.records.iter().map(|row| &row.record_id).collect();
+  assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.len());
+  assert!(ids[1].starts_with("segment:0:"));
+  let tail: Vec<_> = latest
+    .records
+    .iter()
+    .chain(&appended.records)
+    .map(|row| &row.record_id)
+    .collect();
+  assert!(tail.iter().all(|id| id.starts_with("segment:1:") && id.len() < 32));
+  assert!(ids.ends_with(&tail));
   // A same-size rewrite of a skipped prefix must still invalidate its lineage.
   let changed = base.replace("older", "other");
   std::fs::write(base_path, changed).unwrap();

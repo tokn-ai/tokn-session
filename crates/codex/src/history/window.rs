@@ -86,7 +86,7 @@ pub(super) fn baseline(
       max_record_bytes,
       work,
     );
-    while let Some((offset, row)) = lines.next(&mut probes)? {
+    while let Some(offset) = lines.advance(&mut probes)? {
       // A long execution can have hundreds of small rows between model
       // observations. Extend the search only after a complete row, never
       // through an oversized attachment or beyond the overall I/O bound.
@@ -94,14 +94,15 @@ pub(super) fn baseline(
         lines.lower_bound = offset.saturating_sub(per_row).max(floor).min(lines.position);
       }
       stats.model_checkpoint_rows_scanned += 1;
-      let Ok(probe) = serde_json::from_slice::<BaselineProbe>(&row) else {
+      let row = lines.row();
+      let Ok(probe) = serde_json::from_slice::<BaselineProbe>(row) else {
         continue;
       };
       let kind = (probe.kind.as_str(), probe.payload.kind.as_str());
       if tokens.is_none() {
         match kind {
           ("event_msg", "token_count") => {
-            let record = serde_json::from_slice::<PayloadProbe<serde_json::Value>>(&row).ok();
+            let record = serde_json::from_slice::<PayloadProbe<serde_json::Value>>(row).ok();
             tokens = record.and_then(|record| TokenBaseline::from_payload(&record.payload, reset_usage));
           }
           ("event_msg", "thread_rolled_back" | "context_compacted")
@@ -211,6 +212,16 @@ struct ContentKinds {
   content_item_kinds: [String; 1],
 }
 
+fn is_goal_message(row: &[u8]) -> bool {
+  serde_json::from_slice::<PayloadProbe<GoalMessageProbe>>(row).is_ok_and(|probe| {
+    probe
+      .payload
+      .internal_chat_message_metadata_passthrough
+      .content_item_kinds[0]
+      == tokn_session_core::MessageEvent::CODEX_USER_GOAL
+  })
+}
+
 pub(super) struct PromptTarget {
   pub before: u64,
   pub remaining: usize,
@@ -243,9 +254,10 @@ pub(super) fn start(
       0
     };
     let mut lines = ReverseLines::within(file, *length, lower, max_record_bytes, work);
-    while let Some((offset, row)) = lines.next(stats)? {
+    while let Some(offset) = lines.advance(stats)? {
+      let row = lines.row();
       stats.boundary_rows_scanned += 1;
-      let probe = serde_json::from_slice::<Probe>(&row);
+      let probe = serde_json::from_slice::<Probe>(row);
       if let Some(start) = boundary {
         // Headers alone do not form an earlier turn. Keep a goal's authored
         // prelude attached to its execution, including across segments.
@@ -257,20 +269,12 @@ pub(super) fn start(
             lines.limit_lookbehind(offset, lookbehind);
             continue;
           }
-          ("response_item", "message") if goal_prelude => {
-            if serde_json::from_slice::<PayloadProbe<GoalMessageProbe>>(&row).is_ok_and(|probe| {
-              probe
-                .payload
-                .internal_chat_message_metadata_passthrough
-                .content_item_kinds[0]
-                == tokn_session_core::MessageEvent::CODEX_USER_GOAL
-            }) {
-              boundary = Some(logical + offset);
-              goal_prelude = false;
-              lookbehind = HEADER_LOOKBEHIND_BYTES.min(max_record_bytes as u64);
-              lines.limit_lookbehind(offset, lookbehind);
-              continue;
-            }
+          ("response_item", "message") if goal_prelude && is_goal_message(row) => {
+            boundary = Some(logical + offset);
+            goal_prelude = false;
+            lookbehind = HEADER_LOOKBEHIND_BYTES.min(max_record_bytes as u64);
+            lines.limit_lookbehind(offset, lookbehind);
+            continue;
           }
           _ => {}
         }
@@ -281,13 +285,16 @@ pub(super) fn start(
       // response messages include injected context on promptless executions.
       // The engine still verifies the normalized user boundary before commit.
       if let Some(target) = &mut target
+        && target.remaining > 0
         && logical + offset < target.before
         && probe.kind == "event_msg"
         && probe.payload.kind == "item_completed"
-        && serde_json::from_slice::<PayloadProbe<CompletedItem>>(&row)
+        && serde_json::from_slice::<PayloadProbe<CompletedItem>>(row)
           .is_ok_and(|item| item.payload.item.kind.as_deref() == Some("UserMessage"))
+        && serde_json::from_slice::<PayloadProbe<serde_json::Value>>(row)
+          .is_ok_and(|item| crate::normalize::is_canonical_prompt(&item.payload))
       {
-        target.remaining = target.remaining.saturating_sub(1);
+        target.remaining -= 1;
       }
       if probe.kind == "event_msg"
         && matches!(probe.payload.kind.as_str(), "task_started" | "turn_started")
@@ -301,7 +308,7 @@ pub(super) fn start(
         if seen_turns >= *turns && target.as_ref().is_none_or(|target| target.remaining == 0) {
           *turns = seen_turns;
           boundary = Some(logical + offset);
-          goal_prelude = serde_json::from_slice::<PayloadProbe<GoalTurnProbe>>(&row)
+          goal_prelude = serde_json::from_slice::<PayloadProbe<GoalTurnProbe>>(row)
             .is_ok_and(|probe| probe.payload.turn_attribution.turn_trigger == "goal");
           lookbehind = if goal_prelude {
             max_record_bytes as u64
@@ -337,6 +344,7 @@ struct ReverseLines<'a> {
   position: u64,
   lower_bound: u64,
   buffer: Vec<u8>,
+  row_start: usize,
   discard_partial: bool,
   first: bool,
   max_record_bytes: usize,
@@ -356,6 +364,7 @@ impl<'a> ReverseLines<'a> {
       position: length,
       lower_bound,
       buffer: Vec::new(),
+      row_start: 0,
       discard_partial: false,
       first: true,
       max_record_bytes,
@@ -369,25 +378,30 @@ impl<'a> ReverseLines<'a> {
     self.lower_bound = end.saturating_sub(bytes).min(self.position);
   }
 
-  fn next(&mut self, stats: &mut CodexHistoryReadStats) -> Result<Option<(u64, Vec<u8>)>, String> {
+  fn row(&self) -> &[u8] {
+    let bytes = &self.buffer[self.row_start..];
+    bytes.strip_suffix(b"\n").unwrap_or(bytes)
+  }
+
+  // Leave the current row in the read buffer until the next advance.
+  fn advance(&mut self, stats: &mut CodexHistoryReadStats) -> Result<Option<u64>, String> {
     loop {
       self.work.check()?;
+      self.buffer.truncate(self.row_start);
       let end = self
         .buffer
         .len()
         .saturating_sub(usize::from(self.buffer.last() == Some(&b'\n')));
-      if let Some(previous) = self.buffer[..end].iter().rposition(|byte| *byte == b'\n') {
+      if let Some(previous) = memchr::memrchr(b'\n', &self.buffer[..end]) {
         let start = previous + 1;
         if self.buffer.len() - start > self.max_record_bytes {
           return Err("Codex history record exceeds the record size limit".into());
         }
-        let row = self.buffer[start..end].to_vec();
-        let offset = self.position + start as u64;
-        self.buffer.truncate(start);
+        self.row_start = start;
         if std::mem::take(&mut self.discard_partial) {
           continue;
         }
-        return Ok(Some((offset, row)));
+        return Ok(Some(self.position + start as u64));
       }
       if self.position == self.lower_bound {
         // A budget boundary can bisect a row. That row is incomplete and
@@ -398,14 +412,11 @@ impl<'a> ReverseLines<'a> {
         if self.buffer.len() > self.max_record_bytes {
           return Err("Codex history record exceeds the record size limit".into());
         }
-        let mut row = std::mem::take(&mut self.buffer);
-        if row.last() == Some(&b'\n') {
-          row.pop();
-        }
+        self.row_start = 0;
         if std::mem::take(&mut self.discard_partial) {
           return Ok(None);
         }
-        return Ok(Some((0, row)));
+        return Ok(Some(0));
       }
       // Grow reads for long rows, avoiding quadratic prefix copying.
       if self.buffer.len() > self.max_record_bytes {
@@ -419,15 +430,19 @@ impl<'a> ReverseLines<'a> {
         .file
         .seek(SeekFrom::Start(self.position))
         .map_err(|e| e.to_string())?;
-      let mut bytes = vec![0; length as usize];
-      self.file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+      let partial = self.buffer.len();
+      self.buffer.resize(partial + length as usize, 0);
+      self.buffer.copy_within(..partial, length as usize);
+      self
+        .file
+        .read_exact(&mut self.buffer[..length as usize])
+        .map_err(|e| e.to_string())?;
       stats.boundary_bytes_read += length;
-      bytes.extend_from_slice(&self.buffer);
       if self.first {
-        self.discard_partial = bytes.last() != Some(&b'\n');
+        self.discard_partial = self.buffer.last() != Some(&b'\n');
         self.first = false;
       }
-      self.buffer = bytes;
+      self.row_start = self.buffer.len();
     }
   }
 }

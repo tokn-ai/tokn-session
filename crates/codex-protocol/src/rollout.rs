@@ -43,6 +43,12 @@ impl RolloutLine {
     self.item
   }
 
+  /// Move both views out when a normalizer consumes the typed fields but
+  /// its caller still needs the original record for inspection.
+  pub fn into_parts(self) -> (RolloutItem, Value) {
+    (self.item, self.native)
+  }
+
   /// Typed accounting for newer rollouts without extending the published
   /// exhaustive `RolloutItem` enum. The same record remains `Unknown` in
   /// `item()`; malformed accounting has no typed view and remains inspectable.

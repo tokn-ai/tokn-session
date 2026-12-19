@@ -110,13 +110,16 @@ impl CodexHistoryProjectionReader {
     source: &CodexSessionSource,
     mut consume: impl FnMut(bool, NormalizedRecord),
   ) -> Result<Option<CodexHistoryProjectionUpdate>, String> {
-    self.reader.poll_with(source, &mut Some(&mut consume)).map(|update| {
-      update.map(|update| CodexHistoryProjectionUpdate {
-        reference: update.reference,
-        history_status: update.history_status,
-        reset: update.reset,
+    self
+      .reader
+      .poll_with(source, &mut ProjectionSink::Stream(&mut consume))
+      .map(|update| {
+        update.map(|update| CodexHistoryProjectionUpdate {
+          reference: update.reference,
+          history_status: update.history_status,
+          reset: update.reset,
+        })
       })
-    })
   }
 
   pub fn invalidate(&mut self) {
@@ -124,19 +127,45 @@ impl CodexHistoryProjectionReader {
   }
 }
 
-type ProjectionSink<'a> = Option<&'a mut dyn FnMut(bool, NormalizedRecord)>;
+/// Private staging for one range of history. A dependency can make
+/// the reader restart with a wider range. Discard preceding rows on every
+/// begin, and do not expose any rows until the reader validates the range.
+pub trait CodexHistoryPage {
+  fn begin(&mut self, reference: &SessionRef) -> Result<(), String>;
+  /// Source length is a batching hint. The synthesized header has length zero.
+  fn push_record(&mut self, record: NormalizedRecord, source_bytes: usize) -> Result<(), String>;
+}
+
+impl CodexHistoryPage for Vec<NormalizedRecord> {
+  fn begin(&mut self, _: &SessionRef) -> Result<(), String> {
+    self.clear();
+    Ok(())
+  }
+  fn push_record(&mut self, record: NormalizedRecord, _: usize) -> Result<(), String> {
+    self.push(record);
+    Ok(())
+  }
+}
+
+enum ProjectionSink<'a> {
+  Snapshot,
+  Stream(&'a mut dyn FnMut(bool, NormalizedRecord)),
+  Page(&'a mut dyn CodexHistoryPage),
+}
 
 fn emit_record(
   projection: &mut ProjectionSink<'_>,
   records: &mut Vec<NormalizedRecord>,
   reset: bool,
+  source_bytes: usize,
   record: NormalizedRecord,
-) {
-  if let Some(consume) = projection {
-    consume(reset, record);
-  } else {
-    records.push(record);
+) -> Result<(), String> {
+  match projection {
+    ProjectionSink::Snapshot => records.push(record),
+    ProjectionSink::Stream(consume) => consume(reset, record),
+    ProjectionSink::Page(page) => page.push_record(record, source_bytes)?,
   }
+  Ok(())
 }
 
 /// A verified lineage plus a cursor into its growing active JSONL segment.
@@ -357,6 +386,20 @@ impl CodexHistoryReader {
     turns: usize,
     publish: impl FnOnce(SessionRef, Vec<NormalizedRecord>, u64) -> Result<bool, String>,
   ) -> Result<bool, String> {
+    self.try_prepend_into(source, prompts, turns, Vec::new(), publish)
+  }
+
+  /// Stage each normalized row immediately, limiting the lifetime of large
+  /// provider payloads. Validation, size limits and publication are identical
+  /// to try_prepend. Failed or rejected pages are dropped without advancing.
+  pub fn try_prepend_into<P: CodexHistoryPage>(
+    &mut self,
+    source: &CodexSessionSource,
+    prompts: usize,
+    turns: usize,
+    mut staging: P,
+    publish: impl FnOnce(SessionRef, P, u64) -> Result<bool, String>,
+  ) -> Result<bool, String> {
     let Some(current) = self.state.as_ref() else {
       return Ok(false);
     };
@@ -372,7 +415,7 @@ impl CodexHistoryReader {
     page.window_turns = None;
     page.expand_before_prompts(prompts, turns);
     let work = ReadWorkBudget::new(self.limits.max_duration);
-    let update = page.rebuild_range(source, &mut None, &work, Some(end))?;
+    let update = page.rebuild_range(source, &mut ProjectionSink::Page(&mut staging), &work, Some(end))?;
     let earlier = page.state.unwrap();
     let current = self.state.as_mut().unwrap();
     self.stats = page.stats;
@@ -389,7 +432,7 @@ impl CodexHistoryReader {
     {
       return Err("Invalid Codex history boundary between pages".into());
     }
-    if earlier.source_start >= end || !publish(update.reference, update.records, earlier.source_start)? {
+    if earlier.source_start >= end || !publish(update.reference, staging, earlier.source_start)? {
       return Ok(false);
     }
     current.first_ordinal = earlier.first_ordinal;
@@ -439,7 +482,23 @@ impl CodexHistoryReader {
   }
 
   pub fn poll(&mut self, source: &CodexSessionSource) -> Result<Option<CodexHistoryUpdate>, String> {
-    self.poll_with(source, &mut None)
+    self.poll_with(source, &mut ProjectionSink::Snapshot)
+  }
+
+  /// Open a new window directly into private staging. On success the update
+  /// describes the committed cursor and the page owns the records. On error
+  /// the caller must discard the page. Subsequent polls use the same cursor.
+  pub fn open_window_into(
+    &mut self,
+    source: &CodexSessionSource,
+    page: &mut impl CodexHistoryPage,
+  ) -> Result<CodexHistoryUpdate, String> {
+    if self.state.is_some() || self.window_turns.is_none() {
+      return Err("Expected a new Codex history window".into());
+    }
+    self
+      .poll_with(source, &mut ProjectionSink::Page(page))?
+      .ok_or_else(|| "Missing initial Codex history window".into())
   }
 
   fn poll_with(
@@ -531,7 +590,7 @@ impl CodexHistoryReader {
     if head.identity != previous.identity || head.length <= state.offset {
       return self.rebuild(source, projection, work).map(Some);
     }
-    if projection.is_none()
+    if !matches!(projection, ProjectionSink::Stream(_))
       && (state.pending.len() as u64).saturating_add(head.length - state.offset) > self.limits.max_snapshot_bytes as u64
     {
       return Err("Codex history exceeds the snapshot size limit".into());
@@ -548,6 +607,7 @@ impl CodexHistoryReader {
     }
     let mut records = Vec::new();
     let mut emitted = false;
+    let head_index = state.segments.len() - 1;
     read_rows(
       &mut file,
       state.offset,
@@ -573,16 +633,17 @@ impl CodexHistoryReader {
           projection,
           &mut records,
           false,
+          row.len(),
           normalize_record(
             line,
-            &self.path,
+            head_index,
             row_offset,
             self.include_native,
             false,
             &mut state.normalizer,
             &mut state.reference,
           ),
-        );
+        )?;
         emitted = true;
         Ok(())
       },
@@ -744,21 +805,25 @@ impl CodexHistoryReader {
       baseline
     };
     let mut normalizer = CodexNormalizer::new_historical();
-    let owner_events = normalizer.normalize(owner.clone());
+    let (owner_events, owner_native) = normalizer.normalize_with_native(owner);
     reference.model_baseline = baseline.model;
     normalizer.seed_window(reference.model_baseline.as_ref(), baseline.tokens);
     let mut records = Vec::new();
+    if let ProjectionSink::Page(page) = projection {
+      page.begin(&reference)?;
+    }
     if source_start == 0 {
       emit_record(
         projection,
         &mut records,
         true,
+        0,
         NormalizedRecord {
           record_id: format!("session:{}", reference.id),
-          native: self.include_native.then(|| owner.native().clone()),
+          native: self.include_native.then_some(owner_native),
           events: owner_events,
         },
-      );
+      )?;
     }
     let mut dependencies = super::window::Dependencies::default();
     let mut consumed = 0u64;
@@ -801,8 +866,7 @@ impl CodexHistoryReader {
           }
         }
       };
-      let snapshot_remaining = projection
-        .is_none()
+      let snapshot_remaining = (!matches!(projection, ProjectionSink::Stream(_)))
         .then(|| (self.limits.max_snapshot_bytes as u64).saturating_sub(selected_bytes));
       if known_length.is_some_and(|length| snapshot_remaining.is_some_and(|remaining| length - start > remaining)) {
         return Err("Codex history exceeds the snapshot size limit".into());
@@ -837,17 +901,17 @@ impl CodexHistoryReader {
             projection,
             &mut records,
             false,
+            row.len(),
             normalize_record(
               line,
-              &segment.path,
+              index,
               row_offset,
               self.include_native,
               inherited_parent,
               &mut normalizer,
               &mut reference,
             ),
-          );
-          Ok(())
+          )
         },
       )?;
       drop(input);
@@ -1117,26 +1181,28 @@ fn parse_row(row: &[u8], path: &Path, offset: u64, stats: &mut CodexHistoryReadS
 
 fn normalize_record(
   line: CodexLine,
-  path: &Path,
+  segment: usize,
   offset: u64,
   include_native: bool,
   inherited_parent: bool,
   normalizer: &mut CodexNormalizer,
   reference: &mut SessionRef,
 ) -> NormalizedRecord {
-  let native = include_native.then(|| line.native().clone());
-  let events = if inherited_parent {
-    Vec::new()
+  let (events, native) = if inherited_parent {
+    (Vec::new(), line.into_native())
   } else {
-    normalizer.normalize(line)
+    normalizer.normalize_with_native(line)
   };
   reference.message_count += events
     .iter()
     .filter(|event| matches!(event, AgentEvent::Message(_)))
     .count();
   NormalizedRecord {
-    record_id: format!("segment:{}:{offset}", crate::storage::logical_path(path).display()),
-    native,
+    // The resolved lineage is ordered and scoped to one session. Its index
+    // includes skipped ancestors and is unchanged by paging, appends, or
+    // compression. Avoid copying a source path into every observation.
+    record_id: format!("segment:{segment}:{offset}"),
+    native: include_native.then_some(native),
     events,
   }
 }
