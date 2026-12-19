@@ -290,10 +290,20 @@ impl ViewerService {
   }
 
   pub(super) fn resolve_input_target(&self, session_key: &str) -> Result<InputTarget, String> {
+    let locator = decode_session_key(session_key)?;
+    let header = self.indexed_input_header(&locator)?;
+    Ok(
+      self
+        .inspect_input_header(encode_session_key(&locator)?, locator, header)?
+        .require_control()?
+        .input,
+    )
+  }
+
+  pub(super) fn indexed_input_header(&self, locator: &SessionLocator) -> Result<SessionHeader, String> {
     if self.relay.status().settings.mode == crate::relay::RelayMode::External {
       return Err("Message input is unavailable through the external snapshot connection. Connect to that machine's viewer API instead.".into());
     }
-    let locator = decode_session_key(session_key)?;
     if !matches!(
       locator.provider,
       ViewerProvider::Codex
@@ -306,56 +316,32 @@ impl ViewerService {
     ) {
       return Err("This provider has no compatible live history binding yet.".into());
     }
-    // Never trust a client-supplied path, provider, working directory, or
-    // parent identity. Resolve the exact catalog key, then recheck its header.
-    let catalog = self
-      .indexed_session_inventory(locator.provider)?
-      .ok_or("Session catalog is not ready")?;
-    let catalog_header = catalog
-      .headers
-      .into_iter()
-      .find(|header| locator_for_header(locator.provider, header) == locator)
-      .ok_or("Session is not in this machine's catalog")?;
-    let session_file = catalog_header.path;
+
+    // The exact source and session must have been admitted by a completed
+    // provider scan. Recheck the native header on that indexed path.
+    self.check_session_scope(&encode_session_key(locator)?)?;
+    if self
+      .session_index
+      .source_state(&index_catalog_source_key(locator.provider))
+      .map_err(|error| error.to_string())?
+      .is_none()
+    {
+      return Err("Session index is not ready".into());
+    }
+    let session = self
+      .session_index
+      .session(&index_session_key(locator)?)
+      .map_err(|error| error.to_string())?
+      .filter(|row| row.present && Path::new(&row.source_path) == locator.source_path)
+      .ok_or("Session is missing from this machine's index")?;
+    let session_file = PathBuf::from(session.source_path);
     if !session_file.is_absolute() {
       return Err("The selected session does not have an absolute source path.".into());
     }
-    let header = self
+    self
       .repository
       .session_header_exact(locator.provider, &session_file, &locator.session_id)
-      .map_err(|_| "The selected session file is unavailable or has changed. Refresh the session list.")?;
-    if header.id != locator.session_id {
-      return Err("The selected session file has changed. Refresh the session list.".into());
-    }
-    if locator.provider == ViewerProvider::OpenCode {
-      self.verify_opencode_control(&locator)?;
-    }
-    if locator.provider == ViewerProvider::Dsh
-      && (header.parent_session_id.is_some() || header.agent_role.as_deref() == Some("subagent"))
-    {
-      return Err("Control DSH subagents through their parent session".into());
-    }
-    if locator.provider == ViewerProvider::Grok && !tokn_session_grok::is_root_session(&header) {
-      return Err("Grok Build only supports direct control of independent sessions".into());
-    }
-    if locator.provider == ViewerProvider::ZCode && !zcode_is_directly_controllable(&header)
-      || locator.provider == ViewerProvider::Qoder && header.parent_session_id.is_some()
-    {
-      return Err(format!(
-        "Control {:?} subagents through their parent session",
-        locator.provider
-      ));
-    }
-    if locator.provider == ViewerProvider::Codex && !codex_is_directly_controllable(&header) {
-      return Err(
-        "Codex subagents receive messages through their parent task. Select the parent task to send a message.".into(),
-      );
-    }
-    Ok(InputTarget {
-      provider: locator.provider,
-      session_id: header.id,
-      session_file,
-    })
+      .map_err(|_| "The selected session file is unavailable or has changed. Refresh the session list.".into())
   }
 }
 
@@ -422,7 +408,7 @@ mod tests {
   }
 
   #[test]
-  fn resolves_only_cataloged_sessions_and_rechecks_root_identity() {
+  fn requires_an_exact_visible_index_entry_and_rechecks_root_identity() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("session.jsonl");
     std::fs::write(&path, "fixture").unwrap();
@@ -436,6 +422,18 @@ mod tests {
     let target = service.resolve_input_target(&key).unwrap();
     assert_eq!(target.session_id, "session-one");
     assert_eq!(target.session_file, path);
+
+    // Even a repository willing to return the same header for any path
+    // cannot authorize a different source or a session outside this share.
+    let mut other = locator.clone();
+    other.source_path = root.path().join("other.jsonl");
+    let unrelated = encode_session_key(&other).unwrap();
+    assert!(service.resolve_input_target(&unrelated).is_err());
+    let scoped = service.scoped_to_sessions(&[unrelated]).unwrap();
+    assert!(scoped.resolve_input_target(&key).is_err());
+    other.source_path = path.clone();
+    other.session_id = "another".into();
+    assert!(service.indexed_input_header(&other).is_err());
 
     repository.0.lock().unwrap().parent_session_id = Some("parent".into());
     assert!(service.resolve_input_target(&key).unwrap_err().contains("parent task"));

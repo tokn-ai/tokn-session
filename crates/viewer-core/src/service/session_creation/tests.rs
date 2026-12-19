@@ -422,6 +422,29 @@ fn request(project: &crate::workspace::RegisteredProject) -> CreateProjectSessio
   }
 }
 
+#[cfg(unix)]
+#[test]
+fn created_histories_use_the_discovery_root_without_accepting_symlink_escapes() {
+  let directory = tempfile::tempdir().unwrap();
+  let actual = directory.path().join("source");
+  let root = directory.path().join("configured");
+  std::fs::create_dir(&actual).unwrap();
+  std::os::unix::fs::symlink(&actual, &root).unwrap();
+  let roots = [root.clone()];
+  let history = actual.join("history.jsonl");
+  assert_eq!(created_history_path(&root.join("history.jsonl"), &roots).unwrap(), None);
+  std::fs::write(&history, []).unwrap();
+  assert_eq!(
+    created_history_path(&history, &roots).unwrap(),
+    Some(root.join("history.jsonl"))
+  );
+  let outside = directory.path().join("outside.jsonl");
+  std::fs::write(&outside, []).unwrap();
+  let escape = root.join("escape.jsonl");
+  std::os::unix::fs::symlink(outside, &escape).unwrap();
+  assert!(created_history_path(&escape, &roots).is_err());
+}
+
 #[tokio::test]
 async fn codex_delayed_history_reaches_a_passive_viewer_subscription() {
   assert_delayed_codex_history_publication(false).await;
@@ -523,7 +546,7 @@ async fn assert_delayed_codex_history_publication(restart_before_publication: bo
   let locator = decode_session_key(key).unwrap();
   assert_eq!(locator.provider, ViewerProvider::Codex);
   assert_eq!(locator.session_id, "created-codex");
-  assert_eq!(locator.source_path, history.canonicalize().unwrap());
+  assert_eq!(locator.source_path, history);
   assert_eq!(peer.count("thread/start"), 1);
   assert_eq!(peer.count("turn/start"), 1);
   assert_eq!(peer.count("thread/resume"), 0);

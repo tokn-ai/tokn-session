@@ -1,3 +1,4 @@
+use super::rpc_runtimes::OPENCODE_READ_ONLY;
 use super::*;
 use crate::session_supervisor::{
   CancelSessionTurnRequest, SessionControlRequest, SessionControlStatus, SessionTransport, SetSessionControlRequest,
@@ -5,16 +6,31 @@ use crate::session_supervisor::{
 };
 use crate::{input::InputTarget, model::SubmitSessionInputResponse};
 
+pub(super) enum ControlInspection {
+  Ready(VerifiedSession),
+  ReadOnlyOpenCode { session_key: String },
+}
+
+impl ControlInspection {
+  pub(super) fn require_control(self) -> Result<VerifiedSession, String> {
+    match self {
+      Self::Ready(target) => Ok(target),
+      Self::ReadOnlyOpenCode { .. } => Err(OPENCODE_READ_ONLY.into()),
+    }
+  }
+}
+
 impl ViewerService {
-  /// Catalog/header verification is kept at the host boundary. No full history
-  /// parse, runtime startup, or native resume occurs during inspection.
   pub(super) fn verified_control_target(&self, key: &str) -> Result<VerifiedSession, String> {
+    self.inspect_control_target(key)?.require_control()
+  }
+
+  fn inspect_control_target(&self, key: &str) -> Result<ControlInspection, String> {
     self.check_managed_workspace()?;
     let locator = decode_session_key(key)?;
     let canonical = encode_session_key(&locator)?;
-    // A just-created Pi history is already verified by its durable owner, but
-    // may precede the provider-wide catalog sentinel's first commit.
-    let input = if (locator.provider == ViewerProvider::Pi && self.sessions.managed.input_status(&canonical).is_some())
+    // A newly created session may precede the first provider scan.
+    let header = if (locator.provider == ViewerProvider::Pi && self.sessions.managed.input_status(&canonical).is_some())
       || self
         .sessions
         .creations
@@ -29,37 +45,50 @@ impl ViewerService {
       if !locator.source_path.is_absolute() {
         return Err("Managed session history must have an absolute path".into());
       }
-      InputTarget {
-        provider: locator.provider,
-        session_id: locator.session_id,
-        session_file: locator.source_path,
-      }
+      self
+        .repository
+        .session_header_exact(locator.provider, &locator.source_path, &locator.session_id)
+        .map_err(|_| "Session history is unavailable")?
     } else {
-      self.resolve_input_target(key)?
+      self.indexed_input_header(&locator)?
     };
-    let header = self
-      .repository
-      .session_header_exact(input.provider, &input.session_file, &input.session_id)
-      .map_err(|_| "Session history is unavailable")?;
-    if header.id != input.session_id {
-      return Err("Session identity changed; refresh the conversation".into());
+    self.inspect_input_header(canonical, locator, header)
+  }
+
+  /// Inspect one verified header. Reads can describe a read-only history, but
+  /// every operation that can act on a session requires a VerifiedSession.
+  pub(super) fn inspect_input_header(
+    &self,
+    session_key: String,
+    locator: SessionLocator,
+    header: SessionHeader,
+  ) -> Result<ControlInspection, String> {
+    if header.id != locator.session_id {
+      return Err("The selected session file has changed. Refresh the session list.".into());
     }
-    if input.provider == ViewerProvider::OpenCode {
-      self.verify_opencode_control(&decode_session_key(&canonical)?)?;
+    if locator.provider == ViewerProvider::OpenCode && !self.opencode_control_supported(&locator)? {
+      return Ok(ControlInspection::ReadOnlyOpenCode { session_key });
     }
-    if input.provider == ViewerProvider::Dsh
+    if locator.provider == ViewerProvider::Dsh
       && (header.parent_session_id.is_some() || header.agent_role.as_deref() == Some("subagent"))
     {
       return Err("Control DSH subagents through their parent session".into());
     }
-    if input.provider == ViewerProvider::ZCode && !input::zcode_is_directly_controllable(&header) {
-      return Err("Control ZCode subagents through their parent session".into());
-    }
-    if input.provider == ViewerProvider::Grok && !tokn_session_grok::is_root_session(&header) {
+    if locator.provider == ViewerProvider::Grok && !tokn_session_grok::is_root_session(&header) {
       return Err("Grok Build only supports direct control of independent sessions".into());
     }
-    if input.provider == ViewerProvider::Codex && !input::codex_is_directly_controllable(&header) {
-      return Err("Control Codex subagents through their parent thread".into());
+    if locator.provider == ViewerProvider::ZCode && !input::zcode_is_directly_controllable(&header)
+      || locator.provider == ViewerProvider::Qoder && header.parent_session_id.is_some()
+    {
+      return Err(format!(
+        "Control {:?} subagents through their parent session",
+        locator.provider
+      ));
+    }
+    if locator.provider == ViewerProvider::Codex && !input::codex_is_directly_controllable(&header) {
+      return Err(
+        "Codex subagents receive messages through their parent task. Select the parent task to send a message.".into(),
+      );
     }
     let cwd = header
       .cwd
@@ -68,23 +97,45 @@ impl ViewerService {
       // Some older histories have no working directory. Existing Desktop/Pi
       // controls can still work; RPC activation requires its verified folder.
       .unwrap_or_default();
-    Ok(VerifiedSession {
-      session_key: canonical,
-      input,
+    Ok(ControlInspection::Ready(VerifiedSession {
+      session_key,
+      input: InputTarget {
+        provider: locator.provider,
+        session_id: locator.session_id,
+        session_file: locator.source_path,
+      },
       cwd,
-    })
+    }))
   }
 
-  pub(super) async fn control_target(&self, key: String) -> Result<VerifiedSession, String> {
+  pub(super) async fn inspect_control(&self, key: String) -> Result<ControlInspection, String> {
     let service = self.clone();
-    tokio::task::spawn_blocking(move || service.verified_control_target(&key))
+    tokio::task::spawn_blocking(move || service.inspect_control_target(&key))
       .await
       .map_err(|_| "Could not verify session control target".to_string())?
   }
 
+  pub(super) async fn control_target(&self, key: String) -> Result<VerifiedSession, String> {
+    self.inspect_control(key).await?.require_control()
+  }
+
   pub async fn get_session_control(&self, request: SessionControlRequest) -> Result<SessionControlStatus, String> {
-    let target = self.control_target(request.session_key).await?;
-    self.control_status(&target).await
+    match self.inspect_control(request.session_key).await? {
+      ControlInspection::Ready(target) => self.control_status(&target).await,
+      ControlInspection::ReadOnlyOpenCode { session_key } => Ok(SessionControlStatus {
+        session_key,
+        provider: ViewerProvider::OpenCode,
+        transport: SessionTransport::Rpc,
+        can_select: false,
+        can_cancel: false,
+        is_running: None,
+        live_output: None,
+        available: false,
+        message: OPENCODE_READ_ONLY.into(),
+        runtime_id: None,
+        instance_id: None,
+      }),
+    }
   }
 
   async fn control_status(&self, target: &VerifiedSession) -> Result<SessionControlStatus, String> {
