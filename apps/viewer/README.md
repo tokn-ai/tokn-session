@@ -94,6 +94,10 @@ the token from the address bar before rendering. Ctrl-C stops both processes.
 Set `TOKN_VIEWER_DEV_PORT` if port 1437 is occupied. The launcher uses a free
 loopback API port and requires no frontend build.
 
+Use [the Firefox session profiler](../../docs/viewer-performance.md#profile-a-session-end-to-end)
+to measure a release host and the production UI together. It can replay a
+saved JSONL tail on an isolated copy and time history, work and Inspector reads.
+
 To explore a mock Codex rollout, run `pnpm run demo:session` from `apps/viewer`
 and open the printed link. Select **Fix whitespace tokenization**. Its three
 turns reproduce a failing test, edit the lexer and verify the fix. The demo

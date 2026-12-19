@@ -1,0 +1,147 @@
+// Profile the release host and production UI using an isolated copy. Only
+// report measurements. Provider errors and browser diagnostics can contain
+// transcript text, paths, or credentials and must never reach stdout/stderr.
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { appendFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as wait } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { firefox, type Browser, type Locator } from "@playwright/test";
+import { installProbe, type Action } from "./profile-session-page";
+import { profileOptions, withProfileSource, type ProfileSource, type Settings } from "./profile-session-source";
+import { isolatedViewerEnvironment } from "./session-demo";
+
+const viewer = fileURLToPath(new URL("../", import.meta.url));
+const binary = resolve(viewer, "../../target/release", process.platform === "win32" ? "tokn-viewer-api.exe" : "tokn-viewer-api");
+const usage = "profile:session [--source codex|pi|dsh|qoder|grok|workbuddy|opencode|zcode --file PATH] [--row N] [--replay-lines N] [--pages N] [--runs N] [--native]";
+
+let progress = "options";
+const shutdown = new AbortController();
+
+async function run(browser: Browser, settings: Settings, run: number, source: ProfileSource) {
+  const { home, copy, source_bytes, tail } = source;
+  const signal = shutdown.signal;
+  signal.throwIfAborted();
+  let context: import("@playwright/test").BrowserContext | undefined;
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    const token = randomBytes(32).toString("hex");
+    progress = "start release host";
+    const host = spawn(binary, [
+      "--bind", "127.0.0.1:0", "--local", "--web-root", join(viewer, "dist"),
+      "--index-path", join(home, "index.sqlite"), ...(settings.native ? ["--native"] : []),
+    ], {
+      cwd: home, signal, stdio: ["ignore", "ignore", "pipe"],
+      env: { ...isolatedViewerEnvironment(home), TOKN_VIEWER_TOKEN: token, TOKN_VIEWER_PROFILE: "1" },
+    });
+    const closed = new Promise<void>((resolve) => host.once("close", () => resolve()));
+    stop = async () => {
+      host.kill();
+      const kill = setTimeout(() => host.kill("SIGKILL"), 3_000);
+      await closed;
+      clearTimeout(kill);
+    };
+    const stages: Record<string, number[]> = Object.create(null);
+    const endpoint = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error()), 20_000);
+      host.once("error", reject);
+      host.once("close", () => { clearTimeout(timer); reject(new Error()); });
+      createInterface({ input: host.stderr }).on("line", (line) => {
+        const url = /^Viewer listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);
+        if (url) { clearTimeout(timer); resolve(url[1]); }
+        const timing = /^viewer-stage ([a-z_]+) (\d+)$/.exec(line);
+        if (timing) (stages[timing[1]] ??= []).push(Number(timing[2]) / 1000);
+      });
+    });
+    context = await browser.newContext({ viewport: { width: 1366, height: 900 }, serviceWorkers: "block" });
+    await context.route("**/*", (route) =>
+      new URL(route.request().url()).origin === endpoint ? route.continue() : route.abort());
+    const page = await context.newPage();
+    let page_errors = 0;
+    let api_errors = 0;
+    page.on("pageerror", () => ++page_errors);
+    page.on("response", (response) => {
+      if (response.status() >= 400 && new URL(response.url()).pathname.startsWith("/api/v1/")) ++api_errors;
+    });
+    await page.addInitScript(installProbe);
+    progress = "inbox";
+    await page.goto(endpoint + "/#token=" + token, { waitUntil: "domcontentloaded" });
+    const measure = async (action: Action, button?: Locator) => {
+      progress = action;
+      if (button) {
+        await button.evaluate((element, key) => {
+          window.sessionProbe.begin(key, element);
+          (element as HTMLElement).click();
+        }, action);
+      } else if (action === "replay" && tail) {
+        await page.evaluate(() => window.sessionProbe.begin("replay"));
+        await appendFile(copy, tail);
+      }
+      await page.waitForFunction(() => window.sessionProbe.ready(), null, { timeout: 30_000 });
+      // Include follow-up reads and scope changes in the request count.
+      await wait(250);
+      const data = await page.evaluate(() => window.sessionProbe.report());
+      const errors = page_errors + api_errors;
+      console.log(JSON.stringify({
+        run, source: settings.source, source_bytes, ...data,
+        stages_ms: stages, page_errors, api_errors, errors,
+      }));
+      for (const key of Object.keys(stages)) delete stages[key];
+      if (errors) throw new Error();
+    };
+    await measure("inbox");
+    await measure("open", page.locator(".inbox-row").nth(settings.row));
+    if (tail) await measure("replay");
+    const earlier = page.getByRole("button", { name: "Load earlier turns", exact: true });
+    for (let i = 0; i < settings.pages && await earlier.isVisible(); ++i) await measure("earlier", earlier);
+    const work = page.locator(".timeline .trajectory-section__toggle[aria-expanded=false]").last();
+    if (await work.isVisible()) await measure("work", work);
+    const inspect = page.locator('.timeline .message-event__inspect[aria-label^="Inspect"]').last();
+    if (await inspect.isVisible()) await measure("inspect", inspect);
+  } finally {
+    await context?.close().catch(() => {});
+    await stop?.();
+  }
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === "--help") {
+    console.log(usage);
+    return;
+  }
+  const settings = await profileOptions(args);
+  progress = "launch Firefox";
+  // Let the source scope clean up even if the user interrupts a run.
+  let browser: Browser | undefined;
+  const interrupt = () => {
+    shutdown.abort();
+    process.exitCode = 130;
+    void browser?.close().catch(() => {});
+  };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const signal of signals) process.on(signal, interrupt);
+  try {
+    const instance = await firefox.launch({
+      headless: true, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+      firefoxUserPrefs: { "network.prefetch-next": false, "network.dns.disablePrefetch": true },
+    });
+    browser = instance;
+    for (let i = 1; i <= settings.runs; ++i) {
+      shutdown.signal.throwIfAborted();
+      progress = "copy";
+      await withProfileSource(settings, (source) => run(instance, settings, i, source));
+    }
+  } finally {
+    await browser?.close().catch(() => {});
+    for (const signal of signals) process.off(signal, interrupt);
+  }
+}
+
+main().catch(() => {
+  if (shutdown.signal.aborted) return;
+  console.error(progress === "options" ? usage : `Session profile failed during ${progress}. No session data was logged.`);
+  process.exitCode = 1;
+});

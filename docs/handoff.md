@@ -21,8 +21,11 @@ scoped to the provider instance and session.
 The CLI and Viewer read the same messages, turns and assembled tools. Use
 `AgentClient::read_history` for an export, `AgentClient::load_session` for
 a static conversation, and SDK `Session::follow` for local live history.
-Keep provider data separate from disposable views. Full scans remain possible
-for SQLite change detection, history expansion and cross-session dependencies.
+Keep provider data separate from disposable views. For a release host and
+Firefox trace, start with [the session profiler](viewer-performance.md#profile-a-session-end-to-end).
+It uses an isolated copy and records timings without conversation contents.
+Full scans remain possible for SQLite change detection, inherited histories
+and changed cross-session dependencies.
 
 ## Current Status
 
@@ -805,8 +808,10 @@ latest three user turns at Steps. Groups, tool display payloads and source
 inspection remain independently demand-loaded.
 Source I/O and projection run outside the subscription registry lock. Initial
 source windows now contain three user turns plus dependency/attention context.
-Codex window readers scan backward to explicit turn starts, normalize only the
-latest three turns, and prepend older turns on request. Split tool outputs widen
+Codex window readers scan backward to explicit turn starts and count normalized
+user prompts. An unchanged single-file history reads only the older range and
+retains its live decoder. A failed earlier page leaves the live follower on
+its last good window. Split tool outputs widen
 the range to their invocation; completed lifecycle snapshots do not. Inherited
 prefixes retain metadata/version/guard verification without normalizing their
 omitted bodies. Legacy formats without turn starts and thread-spawn filtering
@@ -1837,9 +1842,8 @@ on every error.
 The full all-provider header catalog now runs at startup, on an explicit retry,
 for those structural/recovery cases, and every five minutes as a safety sweep;
 it is no longer the normal steady-state update mechanism for active Codex/Pi
-rollouts. macOS waits two background-only seconds after FSEvents registration
-before the first catalog, so the first snapshot follows the watcher stream's
-asynchronous startup; an existing SQLite sidebar remains immediately usable.
+rollouts. Initial discovery starts as soon as native registration returns.
+The macOS watcher queues changes during the first scan.
 OpenCode, ZCode, WorkBuddy, and DSH retain a ten-second *provider-local*
 catalog cadence, and a Codex/Pi root with no working native registration joins
 that subset. This preserves their update latency without repeatedly discovering

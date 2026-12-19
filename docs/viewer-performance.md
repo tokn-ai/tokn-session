@@ -1,5 +1,158 @@
 # Viewer read performance
 
+## Profile a session end to end
+
+Run from the repository root. The default input is the small, synthetic
+Codex rollout used by the Viewer demo.
+
+```sh
+cargo build --release --locked -p tokn-viewer-api --bin tokn-viewer-api
+pnpm -C apps/viewer run build
+pnpm -C apps/viewer exec playwright install firefox
+pnpm -C apps/viewer --silent profile:session
+```
+
+To measure a saved session, set `SESSION_FILE` to an absolute path outside
+the checkout. Choose a settled source. The profiler checks for changes
+during the copy and stops if the source moved or changed.
+
+```sh
+pnpm -C apps/viewer --silent profile:session --source codex --file "$SESSION_FILE" --pages 4 --runs 3
+```
+
+| Source | Input |
+| --- | --- |
+| `codex`, `pi`, `dsh`, `qoder`, `workbuddy` | One standalone session log, including supported compressed logs |
+| `grok` | The native `updates.jsonl` with its adjacent `summary.json` and original parent directories |
+| `opencode`, `zcode` | The SQLite database with its adjacent WAL if present. Use `--row N` to select a zero-based visible inbox row |
+
+For plain JSONL, `--replay-lines N` holds back the last N complete lines
+and appends them to the private copy after opening. Choose a suffix with
+a visible change at the end of the conversation. A metadata-only suffix
+can time out waiting for a visible change. Keep the header in the initial
+file and the withheld tail within 16 MiB. Add `--native` to retain native
+inspection data. Linked rollouts that require additional files need the
+provider's own test harness.
+
+Each run uses a new temporary home, local index, loopback release host,
+random token and clean Firefox context. Page requests to other origins are
+blocked. The copy is removed when the run finishes. Treat it as private
+session data while the profiler is running. Output contains counts and
+timings. The script suppresses host diagnostics and browser error text.
+
+The output is JSON Lines, one row per action. Inbox time starts at navigation.
+Other actions start at a click or immediately before the replay write.
+`first_open_ms` measures the first completed open response. `stream_ms`
+measures receipt of a decoded session update. `commit_ms` measures the first
+matching DOM change. `frame_ms` uses two animation callbacks to estimate a
+frame opportunity after that change. It cannot measure when a pixel reached
+the screen. The request counts include a further 250 ms of follow-up work.
+Work and Inspector rows appear only when their controls are available.
+The profiler reports page exceptions and HTTP errors from Viewer API requests
+as counts and stops on a failed action.
+
+`TOKN_VIEWER_PROFILE=1` enables host stage timings, which the profiler collects
+as `stages_ms`. A stage may appear several times within a sample. Spans overlap
+and include nested work. For example, `open_session` can wait for a reader
+while `engine_apply` consumes its records. Compare stages independently.
+
+## Saved-session comparison
+
+These measurements used release hosts in Local mode and production web
+assets with headless Firefox on the same machine. The inputs were saved
+Codex, Pi, DSH, ZCode, OpenCode and WorkBuddy sessions. Separate smoke
+tests used Grok and Qoder fixtures. Each trial used an isolated source
+copy, a fresh index and a new browser context. Three paired runs alternated
+build order against `2af228f`. Inbox measures navigation to
+first row. Other times end at a frame opportunity after the DOM changed.
+Host launch, copying and browser launch are excluded.
+
+| Action | Earlier median | Updated median |
+| --- | ---: | ---: |
+| First inbox row, 682 source files | 2,401 ms | 423 ms |
+| Open 144 MiB plain Codex | 84 ms | 102 ms |
+| Replay a live update in that session | 290 ms | 71 ms |
+| Open 19 MiB plain Codex | 180 ms | 160 ms |
+| Open 73 MiB compressed Codex | 369 ms | 299 ms |
+| Open 2.9 MiB compressed DSH | 1,821 ms | 240 ms |
+| Open 35 MiB ZCode database | 525 ms | 225 ms |
+| Load its first earlier page | 281 ms | 83 ms |
+| Open 0.6 MiB Pi | 128 ms | 59 ms |
+| Replay a live update in that session | 253 ms | 55 ms |
+| Open OpenCode | 46 ms | 37 ms |
+| Open the first WorkBuddy row, varying sessions | 38 ms | 54 ms |
+
+Each replay median pools three original chunks per run, written only to
+the private copy. The updated build completed all 36 scenarios, including 45
+replay writes, 48 earlier pages, 33 work disclosures and 36 Inspector reads,
+with no failed API requests or page exceptions. The earlier build completed
+27 scenarios. In each round one live update and two paging scenarios timed
+out. Timed-out actions have no latency value. These samples exclude managed
+relays, remote tunnels and provider inference.
+
+Seven additional pairs on the 144 MiB Codex session measured 60 ms versus
+66 ms to open and 311 ms versus 79 ms for updates. The first open remained
+slightly slower. WorkBuddy sorted the copied logs differently across trials,
+so its first-row result includes different conversations. Seven more pairs
+using one fixed WorkBuddy log measured 45 ms versus 41 ms. Both builds
+showed the same three rows in every trial.
+
+The standalone profiler also exercised all eight providers in both modes.
+It recorded 53 actions with the default settings and 41 with `--native`,
+without API errors or page exceptions.
+
+In a separate check, paging through 28 Codex sessions (three plain and
+25 compressed) yielded the same ordered record IDs, normalized events and
+prompts as a full read. The comparison covered 402 page expansions, 364,293
+records, 213,743 events and 1,335 prompts. For 10 DSH sessions, the new
+reader matched the earlier one with native details both enabled and disabled.
+
+Both Pi and ZCode kept three prompts visible on open. Folding intermediate
+tool replies reduced the initial timeline from 130 to 7 rows and from 437 to
+67 rows respectively. On DSH, median host resident memory sampled at open
+fell from 280 to 97 MiB. A single compressed Codex frame still needs a
+sequential decode on cold open. The anonymous decoded file is reusable for
+subsequent pages while it remains within the shared storage budget.
+
+In a separate run without replay, the Viewer reached all 37 prompts in
+the plain 144 MiB session in 12 earlier pages and all 88 prompts in the
+73 MiB archive in 29 pages. The slowest pages took 724 ms and 199 ms
+respectively. Host resident memory sampled during those reads peaked at
+432 MiB and 144 MiB. The live payload budget excludes index structures,
+projections and temporary allocations.
+
+### Rapid writes and folded work
+
+A separate stress test replayed 100 writes to the 144 MiB Codex copy with
+a 19 ms pause between writes. A late UI effect requested a work row after
+the host had already removed it. This happened once in each of five runs.
+Checking the active delivery before the read eliminated those five failed
+requests on repeat. All five final replies matched a fresh read.
+
+With a 10 ms pause, releasing hidden cards after work folded reduced the
+final page from 6,393 to 693 DOM elements for the 19 MiB session and
+from 4,914 to 599 for the 144 MiB session. These two comparisons isolate
+the last UI changes on top of the updated host.
+
+### SQLite live edits
+
+A separate test restored the last assistant text in five chunks on private
+copies of two saved databases. Each edit changed the text in place without
+advancing the message timestamp. Each cell is the median of 15 edits over
+three paired runs from the start of the write to a frame opportunity.
+
+| Writer behavior | ZCode earlier | ZCode updated | OpenCode earlier | OpenCode updated |
+| --- | ---: | ---: | ---: | ---: |
+| Open before Viewer starts | 372 ms | 105 ms | 252 ms | 53 ms |
+| Reopened for each edit | 380 ms | 137 ms | 250 ms | 68 ms |
+| Opened after viewing began | 351 ms | 106 ms | 253 ms | 54 ms |
+
+All 90 updated edits rendered without HTTP or page errors. A full read,
+a cached read and the compact journal reader agreed on record IDs, events
+and native details for all 15 ZCode and eight OpenCode sessions. Each mode
+covered 2,053 records and 6,040 events. The command above takes read-only
+measurements on SQLite copies. In-place editing was a separate local test.
+
 ## Session engine
 
 These synthetic fixtures isolate parts of the host on one machine. They

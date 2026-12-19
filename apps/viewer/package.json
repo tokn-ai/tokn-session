@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "pnpm run build:hub-wasm && vite",
     "dev:web": "pnpm run build:hub-wasm && tsx scripts/dev.ts",
+    "profile:session": "node --import tsx scripts/profile-session.ts",
     "bench:session": "node --import tsx scripts/benchmark-session.ts",
     "demo:session": "pnpm run build:hub-wasm && tsx scripts/dev.ts --demo",
     "build": "pnpm run build:hub-wasm && tsc && vite build",
