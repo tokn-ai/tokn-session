@@ -9,7 +9,7 @@ use tokn_session_core::Provider;
 
 use super::CatalogEntry;
 
-// Kqueue directory watches can open a descriptor on each child. Closing a
+// notify's Kqueue directory watches can open a descriptor on each child. Closing a
 // second descriptor on a database can release the process's SQLite locks.
 // FSEvents, inotify and ReadDirectoryChangesW can watch names safely.
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
@@ -24,6 +24,8 @@ pub(super) enum SourceWatch {
   #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", windows))]
   Database {
     _watch: directory::RecommendedWatcher,
+    #[cfg(target_os = "macos")]
+    _wal: Option<tokio_util::task::AbortOnDropHandle<()>>,
   },
 }
 
@@ -61,22 +63,22 @@ impl SourceWatch {
     let wal = wal_path(&db);
     let parent = db.parent()?.to_owned();
     #[cfg(target_os = "macos")]
-    let mut writes = WalWrites::default();
-    #[cfg(target_os = "macos")]
-    writes.attach(&wal, &wake);
+    let writes = WalWrites::start(wal.clone(), wake.clone());
     let mut watcher = directory::recommended_watcher(move |result: directory::Result<directory::Event>| {
       if result.is_ok_and(|event| {
         !matches!(event.kind, directory::EventKind::Access(_))
           && event.paths.iter().any(|path| path == &db || path == &wal)
       }) {
-        #[cfg(target_os = "macos")]
-        writes.attach(&wal, &wake);
         wake.send_replace(());
       }
     })
     .ok()?;
     watcher.watch(&parent, directory::RecursiveMode::NonRecursive).ok()?;
-    Some(Self::Database { _watch: watcher })
+    Some(Self::Database {
+      _watch: watcher,
+      #[cfg(target_os = "macos")]
+      _wal: writes,
+    })
   }
 
   #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
@@ -85,9 +87,9 @@ impl SourceWatch {
   }
 }
 
-// FSEvents observes WAL creation and replacement but can coalesce successive
-// writes to an open log. Keep a Kqueue watch on that file alone. Never open
-// the main database or SHM through a second watcher.
+// FSEvents can miss a creation during startup or coalesce successive writes.
+// Arm a directory-only vnode watch before looking for the WAL. Unlike a
+// recursive watcher it never enumerates or opens the database or SHM.
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct WalWrites {
@@ -96,20 +98,48 @@ struct WalWrites {
 
 #[cfg(target_os = "macos")]
 impl WalWrites {
-  fn attach(&mut self, path: &Path, wake: &watch::Sender<()>) {
+  fn start(path: PathBuf, wake: watch::Sender<()>) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
+    use kqueue::{EventFilter, FilterFlag};
+    use tokio::io::{Interest, unix::AsyncFd};
+    let mut names = kqueue::Watcher::new().ok()?;
+    names
+      .add_filename(path.parent()?, EventFilter::EVFILT_VNODE, FilterFlag::NOTE_WRITE)
+      .ok()?;
+    names.watch().ok()?;
+    let names = AsyncFd::with_interest(names, Interest::READABLE).ok()?;
+    let mut writes = Self::default();
+    writes.attach(&path, &wake);
+    Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+      while let Ok(mut ready) = names.readable().await {
+        let Some(event) = names.get_ref().poll(None) else {
+          ready.clear_ready();
+          continue;
+        };
+        if event.is_err() {
+          break;
+        }
+        if writes.attach(&path, &wake) {
+          wake.send_replace(());
+        }
+      }
+    })))
+  }
+
+  fn attach(&mut self, path: &Path, wake: &watch::Sender<()>) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(file) = path
       .symlink_metadata()
       .ok()
       .filter(|file| file.is_file() && file.nlink() == 1)
     else {
-      self.current = None;
-      return;
+      return self.current.take().is_some();
     };
     let identity = (file.dev(), file.ino());
     if self.current.as_ref().is_none_or(|(current, _)| *current != identity) {
       self.current = SourceWatch::file(path, wake.clone()).map(|watch| (identity, watch));
+      return true;
     }
+    false
   }
 }
 

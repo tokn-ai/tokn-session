@@ -113,8 +113,10 @@ Selected indexed sessions have a separate wakeup from sidebar discovery.
 JSONL readers watch the selected file. SQLite readers on macOS, Linux,
 Android and Windows watch the database directory and accept only the database
 and WAL names, so checkpointing and recreating the WAL keep working. On macOS,
-Kqueue also follows writes to an open WAL. Reader locks in SHM do not trigger
-reads. Other backends watch an existing WAL.
+Kqueue watches the directory itself for name changes and attaches to each
+new WAL for subsequent writes. It never opens SQLite's main database or
+shared-memory file. Reader locks in SHM do not trigger reads. Other
+backends watch an existing WAL.
 Bursts wait for 16 ms of quiet, capped at 80 ms. The regular version check
 still covers missed notifications and unavailable watchers.
 
