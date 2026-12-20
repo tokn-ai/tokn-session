@@ -574,6 +574,28 @@ describe("retained session turns", () => {
     expect(result.current.olderCursor).toBeNull();
   });
 
+  it("coalesces a scroll during refresh and moves with the refreshed cursor", async () => {
+    let emit: ((change: RelayChange) => void) | undefined;
+    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
+    const initial = { ...toolEventPage(), previous_cursor: "stale" };
+    const refresh = deferred<EventPageResponse>();
+    const older = { ...initial, events: [{ ...initial.events[0], event_key: "older" }], previous_cursor: null };
+    vi.mocked(loadEventPage).mockResolvedValueOnce(initial).mockReturnValueOnce(refresh.promise).mockResolvedValueOnce(older);
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, "a");
+    await waitFor(() => expect(result.current.olderCursor).toBe("stale"));
+    act(() => emit?.({ session_key: "a", reset: false }));
+    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    act(() => { result.current.loadOlderEvents(); result.current.loadOlderEvents(); });
+    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    await act(async () => refresh.resolve({ ...initial, previous_cursor: "fresh" }));
+    await waitFor(() => expect(result.current.events).toEqual(older.events));
+    expect(loadEventPage).toHaveBeenCalledTimes(3);
+    expect(loadEventPage).toHaveBeenLastCalledWith(
+      { session_key: "a", cursor: "fresh", window_mode: "earlier", direction: "backward" }, expect.any(Function));
+  });
+
   it("waits for an earlier-window load before refreshing new live activity", async () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
@@ -2635,6 +2657,35 @@ describe("useViewerState agent communication detail", () => {
       .toEqual({ required_count: 0, available_count: 0 });
   });
 
+  it("returns from an older window to the selected outstanding question on the live edge", async () => {
+    const session_key = "codex:communication";
+    const question = { ...communicationPage().events[0], type: "question_request" as const, agent_activity: null, title: "Questions" };
+    const outstanding_questions = [{ event_key: question.event_key, requires_input: true, unanswered_count: 1 }];
+    const pin = { history: "retained" as const, window_cursor: "at.history.v1.61.10", group_keys: [] };
+    const earlier = toolEventPage().events[0];
+    let revision = 0;
+    vi.mocked(openSession).mockImplementation(async request => {
+      const base = { ...communicationPage(), outstanding_questions };
+      const page = request.history_cursor || request.scope?.window_cursor
+        ? { ...base, events: [earlier], scope: pin, next_cursor: "next.history.v1.61.20" }
+        : { ...base, events: [question], scope: request.scope, previous_cursor: "history.v1.61.20" };
+      return { ...semanticSnapshot(request, page), revision: String(++revision) };
+    });
+    vi.mocked(loadEventDetail).mockResolvedValue(communicationDetail());
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, session_key);
+    await waitFor(() => expect(result.current.events).toEqual([question]));
+    act(() => result.current.loadOlderEvents());
+    await waitFor(() => expect(result.current.events).toEqual([earlier]));
+    expect(result.current.outstandingQuestions).toEqual(outstanding_questions);
+    act(() => result.current.openQuestion(question.event_key));
+    await waitFor(() => expect(result.current.questionNavigation?.event_key).toBe(question.event_key));
+    expect(result.current.events).toEqual([question]);
+    expect(result.current.expandedEventKey).toBe(question.event_key);
+    expect(result.current.newerCursor).toBeNull();
+    expect(vi.mocked(openSession).mock.calls[2][0].scope?.window_cursor).toBeUndefined();
+  });
+
   it("opens an outstanding question from the sidebar without consuming it and clears navigation on session switches", async () => {
     const page = communicationPage();
     page.events = [{ ...page.events[0], type: "question_request", agent_activity: null, title: "Questions" }];
@@ -2936,6 +2987,40 @@ function semanticSnapshot(request: import("./types").OpenSessionRequest, page: E
 }
 
 describe("semantic session delivery", () => {
+  it("reopens a paged bookmark directly, moves forward by replacement and drops the pin on Jump to latest", async () => {
+    const session_key = "paged";
+    const window_cursor = "at.history.v1.61.10";
+    const pin = { history: "retained" as const, window_cursor, group_keys: [] };
+    const row = (key: string) => ({ ...toolEventPage().events[0], event_key: key, slot_key: key });
+    const old = row("old"), common = row("shared"), latest = row("latest");
+    saveReadingPosition(session_key, { anchors: [{ slot_key: "old", type: old.type, timestamp: old.timestamp, top: 12 }],
+      last_event: readingEventKey(common), at_end: false, window_cursor });
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session(session_key)], next_cursor: null, source_errors: [], pending_providers: [] });
+    let revision = 0;
+    vi.mocked(openSession).mockImplementation(async request => {
+      const base = { ...toolEventPage(), total_events: 2 };
+      const page = request.history_cursor ? { ...base, events: [common, latest], previous_cursor: "back",
+        scope: { ...pin, window_cursor: "at.history.v1.61.20" } }
+        : request.scope?.window_cursor ? { ...base, events: [old, common], next_cursor: "next.history.v1.61.20", scope: pin }
+        : { ...base, events: [latest], total_events: 1, scope: request.scope };
+      return { ...semanticSnapshot(request, page), revision: String(++revision) };
+    });
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, session_key);
+    await waitFor(() => expect(result.current.events).toEqual([old, common]));
+    expect(openSession).toHaveBeenCalledOnce();
+    expect(vi.mocked(openSession).mock.calls[0][0].scope).toEqual(pin);
+    act(() => result.current.loadNewerEvents());
+    await waitFor(() => expect(result.current.events).toEqual([common, latest]));
+    expect(vi.mocked(openSession).mock.calls[1][0].history_cursor).toBe("next.history.v1.61.20");
+    expect(result.current.olderCursor).toBe("back");
+    expect(result.current.newerCursor).toBeNull();
+    act(() => result.current.showLiveActivity());
+    await waitFor(() => expect(result.current.events).toEqual([latest]));
+    expect(vi.mocked(openSession).mock.calls[2][0].scope).toEqual({ history: "recent_turns", group_keys: [] });
+    expect(loadEventPage).not.toHaveBeenCalled();
+  });
+
   it("does not reload a timeline for its own initial reader notification", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     let emit: ((change: RelayChange) => void) | undefined;

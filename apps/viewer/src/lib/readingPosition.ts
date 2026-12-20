@@ -1,5 +1,6 @@
 import { viewerStorageScope } from "./transport";
-import type { EventPageResponse, EventSummary, LoadEventPageRequest } from "./types";
+import type { EventPageResponse, EventSummary } from "./types";
+import type { WindowRequest } from "./liveEvents";
 
 export interface ReadingAnchor {
   slot_key: string;
@@ -12,6 +13,7 @@ export interface ReadingPosition {
   anchors: ReadingAnchor[];
   last_event: string;
   at_end: boolean;
+  window_cursor?: string;
 }
 
 const STORAGE_KEY = "tokn.viewer.reading-positions.v1";
@@ -37,6 +39,8 @@ export function readReadingPosition(session_key: string): ReadingPosition | null
     const key = positionKey(session_key);
     const value = pendingPositions.get(key) ?? positions()[key];
     if (!value || typeof value.last_event !== "string" || typeof value.at_end !== "boolean"
+      || (value.window_cursor !== undefined && (typeof value.window_cursor !== "string"
+        || !/^at\.history\.v1\.(?:[0-9a-f]{2}){1,128}\.[0-9a-f]{1,16}$/.test(value.window_cursor)))
       || !Array.isArray(value.anchors) || !value.anchors.length
       || !value.anchors.every((anchor) => typeof anchor.slot_key === "string"
         && typeof anchor.type === "string" && (anchor.timestamp === null || typeof anchor.timestamp === "string")
@@ -84,11 +88,11 @@ export function matchesReadingAnchor(event: EventSummary, anchor: ReadingAnchor)
 export async function loadReadingWindow(
   session_key: string,
   position: Pick<ReadingPosition, "anchors"> | null,
-  load: (request: LoadEventPageRequest) => Promise<EventPageResponse>,
+  load: (request: WindowRequest) => Promise<EventPageResponse>,
   is_current: () => boolean,
   initial_page?: EventPageResponse,
 ): Promise<EventPageResponse> {
-  let page = initial_page ?? await load({ session_key, window_mode: "retained", direction: "backward" });
+  let page = initial_page ?? await load({ session_key });
   let fallback = page;
   const cursors = new Set<string>();
   while (position && is_current() && page.previous_cursor
@@ -96,7 +100,7 @@ export async function loadReadingWindow(
     const cursor = page.previous_cursor;
     if (cursors.has(cursor)) break;
     cursors.add(cursor);
-    page = await load({ session_key, window_mode: "earlier", direction: "backward", cursor });
+    page = await load({ session_key, history_cursor: cursor });
     if (position.anchors.some((anchor) => page.events.some((event) => matchesReadingAnchor(event, anchor)))) {
       fallback = page;
     }

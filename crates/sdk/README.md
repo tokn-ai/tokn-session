@@ -49,16 +49,20 @@ direct child sessions. History reads are available without starting an agent.
 
 ## Follow a conversation
 
-A local session can subscribe before reading history. `follow` opens the
-latest three turns. Keep calling `next` to receive complete revisions and
-renew the lease. `load_earlier` extends the same interest.
+A local session can subscribe before reading history. `follow` targets the
+latest three turns. A long execution can fill a page on its own. Keep
+calling `next` to receive complete revisions and
+renew the lease. `load_earlier` and `load_newer` slide the same subscription
+across overlapping pages. They return `false` at the corresponding edge.
+`jump_to_latest` resumes the rolling live view. Drop previous views as you
+go to release their payloads.
 
 ```rust,no_run
 use tokn_session_sdk::{Error, Session, viewer::UpdateLevel};
 
 async fn read(session: &Session) -> Result<(), Error> {
   let mut feed = session.follow(UpdateLevel::Steps).await?;
-  let first = feed.view().clone();
+  let first = feed.view();
   for row in first.timeline() {
     println!("{}", row.summary);
   }

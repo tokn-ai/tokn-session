@@ -17,6 +17,32 @@ function snapshot(cache: SessionDisplayCache, key: string, ids = ["a"]): Session
 }
 
 describe("session display replicas", () => {
+  it("evicts payloads on both moves, preserves the overlap and keeps an inbox preview from the live edge", () => {
+    const cache = new SessionDisplayCache();
+    const initial = snapshot(cache, "one", ["middle", "latest"]);
+    cache.commit("one", cache.apply(initial, true)!);
+    const detail = (event_key: string) => ({ event_key, event: { output: event_key }, native: null,
+      is_hidden: false, tool_output: null });
+    const shared = detail("middle");
+    cache.resources.set("one", "tool", "middle", { status: "complete" }, shared);
+    cache.resources.set("one", "inspect", "latest", { status: "complete" }, detail("latest"));
+    const earlier = snapshot(cache, "one", ["oldest", "middle"]);
+    const pinned = { history: "retained" as const, window_cursor: "at.history.v1.61.0", group_keys: [] };
+    const page = cache.apply({ ...earlier, revision: "2", state: { ...earlier.state,
+      scope: pinned, next_cursor: "next.history.v1.61.1" } }, true)!;
+    cache.commit("one", page);
+    expect(cache.resources.detail("one", "tool", "middle")).toBe(shared);
+    expect(cache.resources.detail("one", "inspect", "latest")).toBeNull();
+    expect(cache.request("one", "messages").scope).toEqual(pinned);
+    expect(cache.assistantPreview("one")).toBe("latest");
+    cache.resources.set("one", "inspect", "oldest", { status: "complete" }, detail("oldest"));
+    cache.followLatest("one");
+    expect(cache.request("one").scope?.window_cursor).toBeUndefined();
+    cache.commit("one", cache.apply({ ...initial, revision: "3" }, true)!);
+    expect(cache.resources.detail("one", "inspect", "oldest")).toBeNull();
+    expect(cache.resources.detail("one", "tool", "middle")).toBe(shared);
+  });
+
   it("applies order splices to the matching hashed revision and resumes with the result", () => {
     const cache = new SessionDisplayCache();
     const initial = snapshot(cache, "one", ["a", "b"]);
@@ -354,11 +380,12 @@ describe("session display replicas", () => {
     cache.resources.set("one", "tool", "a", { status: "complete" }, detail);
     cache.resources.set("one", "inspect", "a", { status: "complete" }, detail);
     cache.resources.set("one", "group", "activity:a", { status: "complete" });
+    const pinned = { history: "retained" as const, window_cursor: "at.history.v1.61.10", group_keys: [] };
+    cache.restoreScope("one", pinned);
     cache.includeGroups("one", ["activity:a"]);
-    cache.includeHistory("one");
     cache.release("one", "steps");
     const final = cache.request("one", "final");
-    expect(final.scope).toEqual({ history: "retained", turn_key: "turn", group_keys: ["activity:a"] });
+    expect(final.scope).toEqual({ ...pinned, group_keys: ["activity:a"] });
     expect([...cache.commit("one", cache.apply({ ...initial, ...final, items: [], item_order: [], semantic_order: [] })!)!]).toEqual([]);
     expect(cache.resources.detail("one", "tool", "a")).toBe(detail);
     expect(cache.resources.detail("one", "inspect", "a")).toBe(detail);
@@ -626,7 +653,7 @@ describe("session display replicas", () => {
     const cache = new SessionDisplayCache();
     const initial = snapshot(cache, "old");
     cache.apply(initial);
-    cache.includeHistory("old"); cache.includeGroups("old", ["group-old"]);
+    cache.restoreScope("old", { history: "retained", window_cursor: "at.history.v1.61.10", group_keys: ["group-old"] });
     const steps = cache.request("old", "steps"), final = cache.request("old", "final"), messages = cache.request("old", "messages");
     cache.apply({ ...initial, ...steps });
     cache.apply({ ...initial, ...final });
@@ -777,8 +804,8 @@ describe("session display replicas", () => {
     const appended = cache.trajectoryGroup("one", a.event_key)!;
     expect(appended.events.map((event) => event.event_key)).toEqual(["a", "b", "d"]);
     expect(appended.events[0]).toBe(complete.events[0]);
-    cache.includeHistory("one");
-    expect(cache.request("one", "steps").scope?.history).toBe("retained");
+    cache.followLatest("one");
+    expect(cache.request("one", "steps").scope).toEqual({ history: "recent_turns", group_keys: [a.event_key] });
   });
 
   it("invalidates resource payloads on source-only changes while retaining unchanged summary references", () => {

@@ -2,6 +2,7 @@
 //! Source positions stay absolute when earlier turns are added to a window.
 use super::*;
 use crate::model::{HistoryWindowMode, SessionViewRequest, hex_decode, hex_encode};
+use crate::service_source::viewport::{Seek, Viewport};
 use std::cell::OnceCell;
 use tokn_session_index::IndexRevision;
 
@@ -99,6 +100,7 @@ impl<'a> Links<'a> {
 
 #[derive(Default)]
 pub(crate) struct UpdatePayloads {
+  pub reading: Option<ReadingWindow>,
   pub image: Option<DisplayImage>,
   pub revision: Option<tokn_session_engine::Revision>,
   pub suffix: Option<usize>,
@@ -107,6 +109,20 @@ pub(crate) struct UpdatePayloads {
   pub is_running: bool,
   pub details: Vec<EventDetail>,
   pub events: Vec<EventDetail>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadingWindow {
+  pub view: Viewport,
+  pub cursor: String,
+}
+
+/// The committed tail supplies live status even while a reader is paging.
+struct LiveWindow<'a> {
+  locator: SessionLocator,
+  tail: Arc<DisplaySession>,
+  info: &'a crate::relay::WindowInfo,
+  attention_revision: Option<String>,
 }
 
 struct RetainedWindow {
@@ -204,7 +220,7 @@ impl ViewerService {
     let locator = decode_session_key(&request.session_key)?;
     let attention_revision = self.attention_revision_for_locator(&locator);
     let mut loaded = if self.relay.covers(locator.provider) {
-      if request.window_mode == Some(HistoryWindowMode::Earlier) {
+      if !include_semantic && request.window_mode == Some(HistoryWindowMode::Earlier) {
         self.relay.load(&locator)?
       } else {
         self.relay.advance(&locator)?
@@ -213,8 +229,39 @@ impl ViewerService {
       self.load_verified(&locator)?
     };
     let mut info = self.relay.window_info(&locator, &loaded);
-    if request.window_mode == Some(HistoryWindowMode::Earlier) {
-      let cursor = request.cursor.as_deref().ok_or("Earlier history requires a cursor")?;
+    // A saved position belongs to one provider generation. On a reset
+    // reopen the live edge, then let the client recover its reading anchor.
+    // Explicit moves are strict so a stale button can never change meaning.
+    let cursor = match (request.window_mode, request.cursor.as_deref()) {
+      (Some(HistoryWindowMode::Earlier), None) => return Err("Missing history cursor".into()),
+      (Some(HistoryWindowMode::Earlier), Some(cursor)) => {
+        if include_semantic && let Some(saved) = cursor.strip_prefix("at.") {
+          let (generation, _) = parse_history_cursor(saved)?;
+          info
+            .as_ref()
+            .filter(|current| current.generation.as_bytes() == generation)
+            .map(|_| cursor)
+        } else {
+          Some(cursor)
+        }
+      }
+      (_, Some(_)) => return Err("A retained history refresh does not accept a cursor".into()),
+      (_, None) => None,
+    };
+    if let Some(cursor) = cursor {
+      if include_semantic && let Some(info) = &info {
+        return self.read_viewport(
+          LiveWindow {
+            locator,
+            tail: loaded,
+            info,
+            attention_revision,
+          },
+          cursor,
+          include_all,
+          previous,
+        );
+      }
       let before = decode_history_cursor(cursor, info.as_ref().map(|info| info.generation.as_str()))?;
       if let Some(current) = &info {
         if before < current.event_offset {
@@ -228,8 +275,6 @@ impl ViewerService {
           decode_history_cursor(cursor, info.as_ref().map(|info| info.generation.as_str()))?;
         }
       }
-    } else if request.cursor.is_some() {
-      return Err("A retained history refresh does not accept a cursor".into());
     }
     // The fallback serves repository-only embeddings and tests. Native app
     // Automatic and Local modes both use the shared windowed reader above.
@@ -242,8 +287,8 @@ impl ViewerService {
         .map_err(|_| "Session cache lock poisoned")?;
       let cached = cache.as_mut().filter(|cache| Arc::ptr_eq(&cache.loaded, &loaded));
       let previous = cached.as_ref().and_then(|cache| cache.retained_start);
-      let start = if request.window_mode == Some(HistoryWindowMode::Earlier) {
-        let before = decode_history_cursor(request.cursor.as_deref().unwrap(), None)?;
+      let start = if let Some(cursor) = cursor {
+        let before = decode_history_cursor(cursor, None)?;
         previous.unwrap_or(before).min(turn_start(&loaded.events, before))
       } else {
         previous.unwrap_or_else(|| turn_start(&loaded.events, loaded.events.len()))
@@ -268,8 +313,88 @@ impl ViewerService {
       },
       include_semantic,
       include_all,
-      previous,
+      previous.filter(|cursor| cursor.reading.is_none()),
     )
+  }
+
+  fn read_viewport(
+    &self,
+    live: LiveWindow<'_>,
+    cursor: &str,
+    include_all: bool,
+    previous: Option<&crate::updates::ProjectionCursor>,
+  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
+    let LiveWindow {
+      locator,
+      tail,
+      info,
+      attention_revision,
+    } = live;
+    let seek = match cursor.strip_prefix("at.").or_else(|| cursor.strip_prefix("next.")) {
+      Some(cursor) => Seek::At(decode_history_cursor(cursor, Some(&info.generation))?),
+      None => Seek::Before(decode_history_cursor(cursor, Some(&info.generation))?),
+    };
+    // While reading an immutable page away from the tail, new live output
+    // changes only the session indicators. Preserve inspection ownership,
+    // and avoid replaying the page or requesting it again over Relay.
+    let pinned = previous.and_then(|p| p.reading.as_ref()).filter(|reading| {
+      matches!(locator.provider, ViewerProvider::Codex | ViewerProvider::Pi)
+        && reading.cursor == cursor
+        && reading.view.next.is_some()
+    });
+    let view = if let Some(reading) = pinned {
+      reading.view.clone()
+    } else {
+      let view = self.relay.viewport(&locator, &tail, info, seek)?;
+      self.relay.remember_window(
+        &locator,
+        &view.display,
+        crate::relay::WindowInfo {
+          event_offset: view.start,
+          has_earlier: view.has_earlier,
+          ..info.clone()
+        },
+      )?;
+      view
+    };
+    let identity = WindowIdentity::new(view.start, Some(&info.generation));
+    let active = WindowIdentity::new(info.event_offset, Some(&info.generation));
+    let (mut page, semantic, mut payloads) = self.project_window(
+      RetainedWindow {
+        locator,
+        loaded: view.display.clone(),
+        identity: identity.clone(),
+        source_revision: Some(format!("{}:{}", info.generation, info.revision)),
+        start: 0,
+        has_earlier: view.has_earlier,
+        attention_revision,
+      },
+      true,
+      include_all,
+      previous.filter(|_| pinned.is_some()),
+    )?;
+    // A previous turn may have had open questions, work or a different
+    // model. Session-wide indicators always follow the committed tail.
+    let anchor = view.anchor - view.start;
+    page.previous_cursor = view.has_earlier.then(|| identity.history_cursor(anchor));
+    page.next_cursor = view
+      .next
+      .map(|next| format!("next.{}", identity.history_cursor(next - view.start)));
+    page.outstanding_questions = outstanding_questions(&tail.events, &active);
+    page.current_model =
+      model_projection::ModelProjection::new(&tail.events, tail.reference.model_baseline.as_ref()).state;
+    payloads.is_running = tail.events.activity().running;
+    if let Some(image) = &mut payloads.image {
+      image.source = Arc::downgrade(&tail);
+    }
+    if pinned.is_some() {
+      payloads.invalidated_keys = Some(Vec::new());
+    }
+    payloads.reading = Some(ReadingWindow {
+      view,
+      cursor: identity.at_cursor(anchor),
+    });
+    Ok((page, semantic, payloads))
   }
 
   #[cfg(test)]
@@ -323,6 +448,9 @@ impl ViewerService {
     let verified = previous_targets.and_then(|revision| links.verify(revision));
     let links_current = previous_image.is_some() && (previous_targets.is_none() || verified.is_some());
     let suffix = previous.and_then(|cursor| {
+      if cursor.reading.is_some() && links_current && cursor.revision == loaded.events.revision() {
+        return Some(loaded.events.len());
+      }
       let start = if let Some((revision, first)) = &cursor.group_change {
         // An interest change is relative to a specific acknowledged image.
         // Fall back to a full projection if an append or backfill raced it.
@@ -357,7 +485,15 @@ impl ViewerService {
     };
     let summarize = |entry: &TimelineEntry| {
       let summary = timeline_entry_event_summary(entry, &loaded.events, targets);
-      identity.summary(models.summary(goals.summary(entry, summary)))
+      let mut summary = identity.summary(models.summary(goals.summary(entry, summary)));
+      // A fresh Codex host can start at a later byte after an append.
+      // A reading bookmark must survive that change of event coordinates.
+      if locator.provider == ViewerProvider::Codex
+        && let Some(slot) = codex_slot(&loaded.events, entry.anchor())
+      {
+        summary.slot_key = Some(slot);
+      }
+      summary
     };
     let events = entries.iter().map(|entry| summarize(entry)).collect::<Vec<_>>();
     // Intermediate assistant messages and individual tool operations remain
@@ -499,6 +635,15 @@ impl ViewerService {
   }
 }
 
+fn codex_slot(events: &Events, index: usize) -> Option<String> {
+  let record = events.record_for_event(index)?;
+  let (segment, offset) = record.record_id.strip_prefix("segment:")?.split_once(':')?;
+  let segment = segment.parse::<usize>().ok()?;
+  let offset = offset.parse::<u64>().ok()?;
+  let item = index.checked_sub(record.range.start)?;
+  Some(format!("codex.v1.{segment:x}.{offset:x}.{item:x}"))
+}
+
 fn turn_start(events: &Events, before: usize) -> usize {
   events
     .prompt_positions()
@@ -508,15 +653,25 @@ fn turn_start(events: &Events, before: usize) -> usize {
     .unwrap_or(0)
 }
 
-fn decode_history_cursor(cursor: &str, generation: Option<&str>) -> Result<usize, String> {
+pub(crate) fn history_cursor_at(position: usize, generation: Option<&str>) -> String {
+  WindowIdentity::new(position, generation).history_cursor(0)
+}
+
+fn parse_history_cursor(cursor: &str) -> Result<(Vec<u8>, usize), String> {
   let (encoded, start) = cursor
     .strip_prefix("history.v1.")
     .and_then(|value| value.split_once('.'))
     .ok_or("Invalid history cursor")?;
-  if hex_decode(encoded)? != generation.unwrap_or("").as_bytes() {
+  let position = usize::from_str_radix(start, 16).map_err(|_| "Invalid history position".to_owned())?;
+  Ok((hex_decode(encoded)?, position))
+}
+
+fn decode_history_cursor(cursor: &str, generation: Option<&str>) -> Result<usize, String> {
+  let (encoded, start) = parse_history_cursor(cursor)?;
+  if encoded != generation.unwrap_or("").as_bytes() {
     return Err("History changed; refresh before loading earlier turns".into());
   }
-  usize::from_str_radix(start, 16).map_err(|_| "Invalid history position".into())
+  Ok(start)
 }
 
 #[derive(Clone, Default)]
@@ -539,6 +694,10 @@ impl WindowIdentity {
       self.generation_hex.as_deref().unwrap_or(""),
       self.event_offset + start
     )
+  }
+
+  fn at_cursor(&self, start: usize) -> String {
+    format!("at.{}", self.history_cursor(start))
   }
 
   fn event_key(&self, index: usize) -> String {
@@ -1332,6 +1491,7 @@ mod tests {
       .unwrap();
     let resumed_request = OpenSessionRequest {
       subscription_id: "new-view".into(),
+      scope: Some(serde_json::from_value(history.state["scope"].clone()).unwrap()),
       ..earlier_request
     };
     let mut wrong_hash = proof(&history).unwrap();
@@ -1414,19 +1574,26 @@ mod tests {
     let changed = open(resumed_request.clone(), proof(&warm)).await;
     assert_eq!(changed.base_revision.as_deref(), Some(warm.revision.as_str()));
     assert!(!changed.snapshot);
-    assert_eq!(changed.items.len(), 1, "reopening sends only the appended prompt");
-    assert_eq!(changed.items[0]["summary"]["summary"], "prompt 8");
-    assert_eq!(changed.state["total_events"], 7);
+    assert!(changed.items.is_empty(), "the new prompt is beyond the pinned window");
+    assert_eq!(changed.state["total_events"], 6);
+    assert!(changed.state["next_cursor"].is_string());
     let full_after_append = open(full_request, None).await;
-    assert_eq!(full_after_append.items.len(), 7);
+    assert_eq!(full_after_append.items.len(), 6);
     assert!(wire_bytes(&changed) < wire_bytes(&full_after_append));
-    eprintln!(
-      "Pi fixture, uncompressed response bytes: unchanged {} vs snapshot {}, one append {} vs snapshot {}",
-      wire_bytes(&warm),
-      wire_bytes(&full),
-      wire_bytes(&changed),
-      wire_bytes(&full_after_append),
-    );
+    let newer = open(
+      OpenSessionRequest {
+        history_cursor: Some(changed.state["next_cursor"].as_str().unwrap().to_owned()),
+        ..resumed_request.clone()
+      },
+      proof(&changed),
+    )
+    .await;
+    assert!(!newer.snapshot);
+    assert_eq!(newer.items.len(), 1, "only the new prompt crosses the wire");
+    assert_eq!(newer.items[0]["summary"]["summary"], "prompt 8");
+    assert_eq!(newer.removed_items.len(), 3);
+    assert_eq!(newer.state["total_events"], 4);
+    assert!(newer.state["next_cursor"].is_null());
     service
       .release_session(SessionReleaseRequest {
         subscription_id: changed.subscription_id.clone(),

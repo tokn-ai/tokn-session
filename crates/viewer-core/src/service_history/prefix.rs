@@ -24,6 +24,7 @@ impl Prefix {
         journal: Arc::new(Mutex::new(journal)),
         length: 0,
         events: 0,
+        model_baseline: None,
         bytes: previous.bytes,
         patches: Default::default(),
         patch_bytes: 0,
@@ -31,6 +32,10 @@ impl Prefix {
       },
       published: false,
     })
+  }
+
+  pub fn seed_model(&mut self, baseline: &Option<ModelObservation>) {
+    self.draft.model_baseline.clone_from(baseline);
   }
 
   pub fn append(
@@ -92,6 +97,7 @@ impl Prefix {
     if source.index.len() != self.previous.length {
       return Err("History changed while reading an earlier page".into());
     }
+    target.work.join(added, &source.work);
     target.index.extend(source.index.iter().cloned().map(|mut record| {
       record.event_start += added;
       record

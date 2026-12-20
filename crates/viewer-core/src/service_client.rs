@@ -263,6 +263,16 @@ impl RelaySubscription {
     before_event: Option<usize>,
     local: LocalWindow,
   ) -> Result<Self, String> {
+    if local.display_only && before_event.is_none() && matches!(connection, Connection::Tcp(_)) {
+      return Self::connect_action(
+        connection,
+        Action::FollowLatest {
+          session_key: session_key.into(),
+        },
+        local,
+      )
+      .await;
+    }
     Self::connect_action(
       connection,
       Action::FollowWindow {
@@ -275,8 +285,39 @@ impl RelaySubscription {
     .await
   }
 
+  pub(crate) async fn read_window(
+    connection: &Connection,
+    session_key: String,
+    generation: String,
+    seek: WindowSeek,
+  ) -> Result<(SessionSnapshot, usize, Option<usize>), String> {
+    let mut subscription = Self::connect_action(
+      connection,
+      Action::ReadWindow {
+        session_key,
+        generation: generation.clone(),
+        seek,
+      },
+      LocalWindow::default(),
+    )
+    .await?;
+    let Frame::Page { anchor, next } = subscription.stream.next().await?.frame else {
+      return Err("Missing Relay page boundary".into());
+    };
+    let page = subscription.next_display().await?.0;
+    let start = page.event_offset;
+    if page.generation != generation
+      || anchor < start
+      || anchor - start >= page.loaded.events.len()
+      || next.is_some_and(|mid| mid <= anchor || mid - start >= page.loaded.events.len())
+    {
+      return Err("Invalid Relay page boundary".into());
+    }
+    Ok((page, anchor, next))
+  }
+
   async fn connect_action(connection: &Connection, action: Action, local: LocalWindow) -> Result<Self, String> {
-    let windowed = matches!(action, Action::FollowWindow { .. });
+    let windowed = !matches!(action, Action::Follow { .. });
     let (stream, _, _) = connect(connection, action, local).await?;
     Ok(Self {
       windowed,
@@ -339,6 +380,7 @@ impl RelaySubscription {
     };
     let mut event_offset = if reset { 0 } else { self.event_offset };
     let mut has_earlier = !reset && self.has_earlier;
+    let mut model_baseline = None;
     let mut saw_window = false;
     let mut source = None;
     let mut saw_record = false;
@@ -353,6 +395,7 @@ impl RelaySubscription {
         Frame::Window {
           event_offset: offset,
           has_earlier: earlier,
+          model_baseline: baseline,
         } => {
           if !self.windowed || saw_window || saw_record {
             return Err("Unexpected Relay history window metadata".into());
@@ -367,6 +410,7 @@ impl RelaySubscription {
           }
           saw_window = true;
           source = window;
+          model_baseline = baseline;
           event_offset = offset;
           has_earlier = earlier;
         }
@@ -391,7 +435,7 @@ impl RelaySubscription {
           if record.operation != tokn_session_relay::RecordOperation::Upsert || (reset && edit != RecordEdit::Append) {
             return Err("Unexpected record operation in a Relay transaction".into());
           }
-          let charge = match &source {
+          let charge = match source.as_ref().filter(|source| source.compact_codex) {
             Some(source) => source.compact(&mut record.record)?,
             None => charge,
           };
@@ -433,7 +477,7 @@ impl RelaySubscription {
         estimated_bytes: bytes,
         loaded: SessionState {
           reference: SessionRef {
-            model_baseline: None,
+            model_baseline,
             id: header.id,
             parent_session_id: header.parent_session_id,
             agent_path: header.agent_path,
@@ -558,6 +602,13 @@ mod tests {
 
   #[tokio::test]
   async fn fully_loaded_history_can_keep_a_positive_anchor() {
+    let baseline = tokn_session_core::ModelObservation {
+      model: tokn_session_core::ModelIdentity {
+        model_id: "model-before".into(),
+        model_provider: None,
+      },
+      origin: tokn_session_core::ModelOrigin::Request,
+    };
     let mut subscription = scripted_subscription(
       true,
       vec![
@@ -568,6 +619,7 @@ mod tests {
           header: fixture_header(),
         },
         Frame::Window {
+          model_baseline: Some(baseline.clone()),
           event_offset: 4,
           has_earlier: false,
         },
@@ -578,7 +630,8 @@ mod tests {
         },
       ],
     );
-    subscription.next_snapshot().await.unwrap();
+    let snapshot = subscription.next_snapshot().await.unwrap();
+    assert_eq!(snapshot.loaded.reference.model_baseline, Some(baseline));
     assert_eq!(subscription.event_offset, 4);
     assert!(!subscription.has_earlier);
   }
@@ -596,6 +649,7 @@ mod tests {
       revision: "2".into(),
     };
     let window = |event_offset, has_earlier| Frame::Window {
+      model_baseline: None,
       event_offset,
       has_earlier,
     };
@@ -707,6 +761,7 @@ mod tests {
           header: fixture_header(),
         },
         Frame::Window {
+          model_baseline: None,
           event_offset: 0,
           has_earlier: false,
         },
@@ -732,6 +787,7 @@ mod tests {
           header: fixture_header(),
         },
         Frame::Window {
+          model_baseline: None,
           event_offset: 0,
           has_earlier: false,
         },
@@ -759,6 +815,7 @@ mod tests {
           header: fixture_header(),
         },
         Frame::Window {
+          model_baseline: None,
           event_offset: usize::MAX - 1,
           has_earlier: true,
         },
@@ -774,6 +831,7 @@ mod tests {
           header: fixture_header(),
         },
         Frame::Window {
+          model_baseline: None,
           event_offset: usize::MAX - 1,
           has_earlier: true,
         },

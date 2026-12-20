@@ -517,9 +517,87 @@ impl Service {
         }
         send(stream, Frame::CatalogEnd { warnings }).await
       }
-      action @ (Action::Follow { .. } | Action::FollowWindow { .. }) => {
+      Action::ReadWindow {
+        session_key,
+        generation,
+        seek,
+      } => {
+        let session = self
+          .follow_mode(
+            &session_key,
+            true,
+            NativePayloads::for_reader(self.config.include_native, false),
+          )
+          .await?;
+        let reader = session.reader.get().unwrap().clone();
+        let (snapshot, selection) = tokio::task::spawn_blocking(move || {
+          let mut reader = reader.lock().map_err(|_| "Session reader lock poisoned")?;
+          let snapshot = reader.snapshot.clone();
+          if snapshot.generation != generation {
+            return Err("History changed while paging".to_owned());
+          }
+          let selection = reader.select_pages(&snapshot.records, None, seek)?;
+          Ok((snapshot, selection))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        send(
+          stream,
+          Frame::Page {
+            anchor: selection.anchor,
+            next: selection.next,
+          },
+        )
+        .await?;
+        send(
+          stream,
+          Frame::Begin {
+            generation: snapshot.generation.clone(),
+            revision: snapshot.revision.to_string(),
+            reset: true,
+            header: snapshot.entry.header,
+          },
+        )
+        .await?;
+        send(
+          stream,
+          Frame::Window {
+            event_offset: selection.start,
+            model_baseline: selection.pages[0].history.model_before(selection.pages[0].offset),
+            has_earlier: selection.has_earlier,
+          },
+        )
+        .await?;
+        // Journal handles stay private. A socket reader receives the exact
+        // observations in this range, including any enabled native records.
+        for page in selection.pages {
+          let mut position = page.history.record_at_event(page.offset);
+          let end = page.history.record_at_event(page.offset + page.records.event_count());
+          while position < end {
+            let history = page.history.clone();
+            let rows = tokio::task::spawn_blocking(move || history.read_batch_until(position, end))
+              .await
+              .map_err(|e| e.to_string())??;
+            position += rows.len();
+            for row in rows {
+              send_record(stream, row, page.offset, RecordEdit::Append).await?;
+            }
+          }
+        }
+        send(
+          stream,
+          Frame::Commit {
+            generation: snapshot.generation,
+            revision: snapshot.revision.to_string(),
+          },
+        )
+        .await
+      }
+      action @ (Action::Follow { .. } | Action::FollowWindow { .. } | Action::FollowLatest { .. }) => {
+        let roll_forward = matches!(action, Action::FollowLatest { .. }) || local.display_only;
         let (session_key, window) = match action {
           Action::Follow { session_key } => (session_key, None),
+          Action::FollowLatest { session_key } => (session_key, Some((None, None))),
           Action::FollowWindow {
             session_key,
             retain_from,
@@ -602,6 +680,12 @@ impl Service {
                 retain_from.map(|position| position.saturating_sub(snapshot.event_base)),
                 before_event.map(|position| position.saturating_sub(snapshot.event_base)),
               )
+            } else if roll_forward && before_event.is_none() {
+              if generation_changed {
+                snapshot.records.window_start(None, None)
+              } else {
+                snapshot.records.live_start(event_offset.saturating_sub(base))
+              }
             } else if generation_changed {
               if event_offset == 0 {
                 0
@@ -632,16 +716,19 @@ impl Service {
           if window.is_some() {
             let mut delivery = Delivery::new(
               Frame::Window {
+                model_baseline: snapshot.records.model_before(local_offset),
                 event_offset,
                 has_earlier: snapshot.has_earlier || local_offset > 0,
               },
               0,
             );
-            if display_only && snapshot.entry.provider == Provider::Codex {
+            if display_only {
               delivery.source = Some(Box::new(WindowSource {
                 history: snapshot.records.clone(),
                 offset: local_offset,
                 include_native: self.config.include_native,
+                reader: Arc::downgrade(session.reader.get().unwrap()),
+                compact_codex: snapshot.entry.provider == Provider::Codex,
               }));
             }
             send_delivery(stream, delivery).await?;

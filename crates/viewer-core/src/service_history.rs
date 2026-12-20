@@ -10,7 +10,10 @@ use std::{
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
-use tokn_session_core::{AgentEvent, NormalizedRecord, Phase, Provider, Role, ToolRecordKind};
+use tokn_session_core::{
+  AgentEvent, LifecycleScope, ModelIdentity, ModelObservation, ModelOrigin, NormalizedRecord, Phase, Provider, Role,
+  ToolRecordKind,
+};
 use tokn_session_engine::{PromptPosition, PromptTracker};
 use tokn_session_relay::{RecordOperation, SessionContext};
 
@@ -24,6 +27,13 @@ pub(crate) use prefix::Prefix;
 pub(crate) const HISTORY_TURNS: usize = 3;
 pub(crate) const INITIAL_HISTORY_TURNS: usize = 3;
 const FALLBACK_EVENTS: usize = 300;
+
+// A handful of prompts can span thousands of background executions. Page
+// those at complete Codex execution boundaries, even without a new prompt.
+pub(crate) const CODEX_PAGE: tokn_session_codex::CodexPageTarget = tokn_session_codex::CodexPageTarget {
+  decoded_bytes: 4 * 1024 * 1024,
+  records: 2048,
+};
 
 // Mutable rows share the base journal. Charge their encoded replacement
 // against the shared memory budget and rebuild on large structural edits.
@@ -43,6 +53,11 @@ struct RecordIndex {
   event_start: usize,
   events: usize,
   fingerprint: Option<[u8; 32]>,
+}
+
+#[derive(serde::Deserialize)]
+struct RecordIdentity {
+  record_id: String,
 }
 
 pub(crate) type SizedRecord<T = RelayRecord> = (T, usize, usize);
@@ -65,11 +80,71 @@ struct Storage {
   charge: Charge,
 }
 
+/// Sparse boundaries for long stretches of Codex work between user prompts.
+/// Count the bytes actually journaled, since live records can come from
+/// multiple files and omitted provider bodies cost no display memory.
+#[derive(Default)]
+struct WorkPages {
+  starts: Vec<usize>,
+  records: u64,
+  bytes: u64,
+  started: bool,
+}
+
+impl WorkPages {
+  fn append(&mut self, record: &RelayRecord, entry: &RecordIndex) {
+    if record.session.provider != Provider::Codex {
+      return;
+    }
+    if record.record.events.iter().any(|event| {
+      matches!(event, AgentEvent::Lifecycle(life)
+        if life.scope == LifecycleScope::Turn && life.phase == Phase::Started)
+    }) {
+      if self.started && (self.records >= CODEX_PAGE.records || self.bytes >= CODEX_PAGE.decoded_bytes) {
+        self.starts.push(entry.event_start);
+        self.records = 0;
+        self.bytes = 0;
+      }
+      self.started = true;
+    }
+    self.records += 1;
+    self.bytes += entry.length as u64;
+  }
+
+  fn join(&mut self, added: usize, suffix: &Self) {
+    if !suffix.started {
+      self.records += suffix.records;
+      self.bytes += suffix.bytes;
+      return;
+    }
+    // A verified prepend already ends at a provider boundary. Preserve all
+    // subsequent breaks even though the journal extents are out of order.
+    if self.started && added > 0 {
+      self.starts.push(added);
+    }
+    self.starts.extend(suffix.starts.iter().map(|start| added + start));
+    self.records = suffix.records;
+    self.bytes = suffix.bytes;
+    self.started = true;
+  }
+
+  fn before(&self, end: usize) -> &[usize] {
+    &self.starts[..self.starts.partition_point(|&start| start < end)]
+  }
+
+  fn live_start(&self, end: usize) -> usize {
+    // Hold the preceding page while the current execution is starting.
+    self.before(end).iter().rev().nth(1).copied().unwrap_or(0)
+  }
+}
+
 struct Journal {
   storage: Arc<Mutex<Storage>>,
   charge: Charge,
   index: Vec<RecordIndex>,
   turns: Vec<PromptPosition>,
+  work: WorkPages,
+  models: Vec<(usize, ModelObservation)>,
   prompts: PromptTracker,
   tools: HashMap<ToolKey, ToolAnchor>,
   compactions: HashMap<CompactionKey, usize>,
@@ -84,6 +159,7 @@ pub(crate) struct History {
   patch_bytes: usize,
   length: usize,
   pub events: usize,
+  pub model_baseline: Option<ModelObservation>,
   pub bytes: usize,
   questions: Arc<tokn_session_engine::Questions>,
 }
@@ -106,13 +182,71 @@ impl History {
       patch_bytes: 0,
       length: 0,
       events: 0,
+      model_baseline: None,
       bytes: 0,
       questions: Default::default(),
     })
   }
 
+  /// Codex omits duplicate requests. Carry the last configured model
+  /// into a slice so its first change has the same meaning after eviction.
+  pub fn model_before(&self, start: usize) -> Option<ModelObservation> {
+    let journal = self.journal.lock().unwrap_or_else(|error| error.into_inner());
+    let end = journal
+      .models
+      .partition_point(|(position, _)| *position < start.min(self.events));
+    journal.models[..end]
+      .last()
+      .map(|(_, model)| model)
+      .or(self.model_baseline.as_ref())
+      .cloned()
+  }
+
   pub fn len(&self) -> usize {
     self.length
+  }
+
+  pub fn first_record_id(&self) -> Result<Option<String>, String> {
+    if self.length == 0 {
+      return Ok(None);
+    }
+    Ok(Some(self.read_row::<RecordIdentity>(0)?.0.record_id))
+  }
+
+  /// A wider normalization pass can deduplicate a model or usage row
+  /// differently. Only a source-verified rebuild needs to reconcile this
+  /// overlap. Read the IDs in batches instead of keeping another live index.
+  pub fn restore_event_slots(
+    &self,
+    records: &mut [NormalizedRecord],
+    cancel: Option<&CancellationToken>,
+  ) -> Result<bool, String> {
+    if self.length == 0 || records.len() < self.length {
+      return Ok(false);
+    }
+    let mut position = 0;
+    let mut changed = Vec::new();
+    while position < self.length {
+      check_cancelled(cancel)?;
+      let ids = self.read_rows::<RecordIdentity>(position, self.length)?;
+      let journal = self.journal.lock().map_err(|e| e.to_string())?;
+      for (id, _, _) in ids {
+        let record = &records[position];
+        if record.record_id != id.record_id {
+          return Ok(false);
+        }
+        if record.events.len() != journal.index[position].events {
+          changed.push(position);
+        }
+        position += 1;
+      }
+    }
+    // Never mix generations if even the final ID disagrees.
+    for index in changed {
+      check_cancelled(cancel)?;
+      records[index].events = self.read_row::<NormalizedRecord>(index)?.0.events;
+    }
+    Ok(true)
   }
 
   #[cfg(test)]
@@ -269,7 +403,8 @@ impl History {
       encode,
     )?;
     let mut event_position = self.events;
-    for record in records {
+    for (record, entry) in records.iter().zip(&additions) {
+      journal.work.append(record, entry);
       for event in &record.record.events {
         journal.observe(Arc::make_mut(&mut self.questions), event, event_position);
         event_position += 1;
@@ -308,7 +443,9 @@ impl History {
           .map_or(0, |turn| turn.start)
       }
     } else {
-      self.start_for_span(&journal, INITIAL_HISTORY_TURNS, FALLBACK_EVENTS)
+      self
+        .start_for_span(&journal, INITIAL_HISTORY_TURNS, FALLBACK_EVENTS)
+        .max(journal.work.live_start(self.events))
     };
     self.complete_context(&journal, start)
   }
@@ -317,6 +454,71 @@ impl History {
     let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
     let turns = &journal.turns[..journal.turns.partition_point(|turn| turn.user_event < self.events)];
     turns.len() - turns.partition_point(|turn| turn.start < start)
+  }
+
+  /// Roll the live follower a page at a time. An open turn and its context
+  /// are never cut just to meet a count.
+  pub fn live_start(&self, previous: usize) -> usize {
+    let start = {
+      let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+      self.complete_context(&journal, previous.max(journal.work.live_start(self.events)))
+    };
+    let turns = self.retained_turns(start);
+    if turns > INITIAL_HISTORY_TURNS + HISTORY_TURNS
+      || (turns == 0 && self.events.saturating_sub(start) > 2 * FALLBACK_EVENTS)
+    {
+      self.window_start(None, None)
+    } else {
+      start
+    }
+  }
+
+  /// A detached window needs only the dependencies of the selected rows.
+  /// An open question at the live edge must not pull intervening turns in.
+  pub fn page_before(&self, before: usize) -> usize {
+    let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+    let turns = &journal.turns[..journal.turns.partition_point(|turn| turn.user_event < before)];
+    let start = if turns.is_empty() {
+      before.saturating_sub(FALLBACK_EVENTS)
+    } else if turns.len() <= HISTORY_TURNS {
+      0
+    } else {
+      turns[turns.len() - HISTORY_TURNS].start
+    };
+    let work = journal.work.before(before).last().copied().unwrap_or(0);
+    self.record_start(&journal, start.max(work))
+  }
+
+  /// Count forward from the reader's anchor. Appending a new turn must
+  /// never shorten an existing page or split a provider record.
+  pub fn page_end(&self, start: usize) -> usize {
+    let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+    let turns = &journal.turns[..journal.turns.partition_point(|turn| turn.user_event < self.events)];
+    let first = turns.partition_point(|turn| turn.user_event < start);
+    let pages = journal.work.before(self.events);
+    let limit = pages
+      .get(pages.partition_point(|&edge| edge <= start))
+      .copied()
+      .unwrap_or(self.events);
+    if turns.is_empty() {
+      let end = start.saturating_add(FALLBACK_EVENTS).min(limit);
+      let position = journal.index[..self.length].partition_point(|row| row.event_start + row.events < end);
+      return journal.index[..self.length]
+        .get(position)
+        .map_or(self.events, |row| row.event_start + row.events);
+    }
+    turns
+      .iter()
+      .skip(first + HISTORY_TURNS)
+      .map(|turn| self.record_start(&journal, turn.start))
+      .find(|&end| end > start)
+      .unwrap_or(self.events)
+      .min(limit)
+  }
+
+  pub fn page_context(&self, start: usize, end: usize) -> usize {
+    let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+    self.dependencies_start(&journal, start, end)
   }
 
   /// A replacement retains the number of loaded turns, rather than applying
@@ -349,18 +551,25 @@ impl History {
     if let Some(question) = self.questions.first_index() {
       start = start.min(question);
     }
+    self.dependencies_start(journal, start, self.events)
+  }
+
+  fn record_start(&self, journal: &Journal, start: usize) -> usize {
+    let rows = &journal.index[..self.length];
+    let position = rows.partition_point(|record| record.event_start + record.events <= start);
+    rows.get(position).map_or(start, |record| start.min(record.event_start))
+  }
+
+  fn dependencies_start(&self, journal: &Journal, mut start: usize, end: usize) -> usize {
+    let dependencies = &journal.dependencies[..journal
+      .dependencies
+      .partition_point(|&(observation, _)| observation < end)];
     loop {
       let before = start;
-      let position = journal.index[..self.length].partition_point(|record| record.event_start + record.events <= start);
-      if let Some(record) = journal.index[..self.length].get(position) {
-        start = start.min(record.event_start);
-      }
+      start = self.record_start(journal, start);
       // Edges are appended in source order. Scanning backwards also closes
       // transitive dependencies as the retained start moves backwards.
-      for &(observation, source) in journal.dependencies.iter().rev() {
-        if observation >= self.events {
-          continue;
-        }
+      for &(observation, source) in dependencies.iter().rev() {
         if observation < start {
           break;
         }
@@ -534,11 +743,8 @@ fn index_cost(records: &[RelayRecord]) -> Result<usize, String> {
     Ok(())
   };
   for (position, record) in records.iter().enumerate() {
-    // The Codex reader retains one full anchor and a digest/count per row.
-    // Charge vector growth and one anchor per batch, including appends.
-    if record.session.provider == Provider::Codex {
-      charge(2 * std::mem::size_of::<([u8; 32], usize)>())?;
-    }
+    // A Codex rebuild reads one anchor ID from the head of the committed
+    // range. Any batch may become that head when loading an earlier prefix.
     if record.session.provider != Provider::Codex || position == 0 {
       charge(
         record
@@ -559,7 +765,20 @@ fn index_cost(records: &[RelayRecord]) -> Result<usize, String> {
         )
       };
       match event {
-        AgentEvent::Lifecycle(event) => identity(Some(&event.turn_id))?,
+        AgentEvent::ProviderChanged(event) if event.provider == Provider::Codex => {
+          identity(event.model_provider.as_deref())?;
+          identity(event.model_id.as_deref())?;
+        }
+        AgentEvent::SessionSettingsApplied(event) if event.provider == Provider::Codex => {
+          identity(event.model_provider.as_deref())?;
+          identity(event.model_id.as_deref())?;
+        }
+        AgentEvent::Lifecycle(event) => {
+          identity(Some(&event.turn_id))?;
+          if event.provider == Provider::Codex && event.scope == LifecycleScope::Turn {
+            charge(2 * std::mem::size_of::<usize>())?;
+          }
+        }
         AgentEvent::Message(message) if message.role == Role::User => identity(message.message_id.as_deref())?,
         AgentEvent::ToolCall(tool) => {
           identity(tool.session_id.as_deref())?;
@@ -735,6 +954,36 @@ impl Storage {
   }
 }
 
+fn codex_model(event: &AgentEvent) -> Option<ModelObservation> {
+  let (provider, id, origin) = match event {
+    AgentEvent::ProviderChanged(row) if row.provider == Provider::Codex => (
+      &row.model_provider,
+      row.model_id.as_deref()?,
+      row.model_origin.unwrap_or(ModelOrigin::Selection),
+    ),
+    AgentEvent::SessionSettingsApplied(row) if row.provider == Provider::Codex => {
+      (&row.model_provider, row.model_id.as_deref()?, ModelOrigin::Selection)
+    }
+    _ => return None,
+  };
+  if !matches!(origin, ModelOrigin::Selection | ModelOrigin::Request)
+    || event.is_hidden()
+    || !crate::models::valid_identity(id)
+  {
+    return None;
+  }
+  Some(ModelObservation {
+    model: ModelIdentity {
+      model_provider: provider
+        .as_ref()
+        .filter(|value| crate::models::valid_identity(value))
+        .cloned(),
+      model_id: id.into(),
+    },
+    origin,
+  })
+}
+
 impl Journal {
   fn new(storage: Arc<Mutex<Storage>>, charge: Charge) -> Self {
     Self {
@@ -742,6 +991,8 @@ impl Journal {
       charge,
       index: Vec::new(),
       turns: Vec::new(),
+      work: WorkPages::default(),
+      models: Vec::new(),
       prompts: PromptTracker::default(),
       tools: HashMap::new(),
       compactions: HashMap::new(),
@@ -766,6 +1017,11 @@ impl Journal {
     questions.observe(event, position);
     if let Some(prompt) = self.prompts.observe(event, position) {
       self.turns.push(prompt);
+    }
+    if let Some(model) = codex_model(event)
+      && self.models.last().is_none_or(|(_, last)| *last != model)
+    {
+      self.models.push((position, model));
     }
     self.observe_dependency(event, position);
   }

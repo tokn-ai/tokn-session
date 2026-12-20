@@ -12,6 +12,9 @@ const TAIL_GUARD_BYTES: usize = 4096;
 pub struct CodexHistoryLimits {
   pub max_record_bytes: usize,
   pub max_snapshot_bytes: usize,
+  /// Total backward I/O for model and token context, independent of the
+  /// per-row limit and the amount of history retained in the page.
+  pub max_checkpoint_bytes: u64,
   pub scratch: CodexScratchBudget,
   pub max_duration: Duration,
 }
@@ -21,6 +24,7 @@ impl Default for CodexHistoryLimits {
     Self {
       max_record_bytes: DEFAULT_RECORD_BYTES,
       max_snapshot_bytes: 128 * 1024 * 1024,
+      max_checkpoint_bytes: 4 * 1024 * 1024,
       scratch: CodexScratchBudget::default(),
       max_duration: Duration::from_secs(120),
     }
@@ -38,6 +42,8 @@ pub struct CodexHistoryReadStats {
   /// Compressed segments reused from an earlier window.
   pub scratch_hits: u64,
   pub rows_parsed: u64,
+  /// Paginated raw results validated without owning their duplicate image URLs.
+  pub duplicate_image_rows: u64,
   pub guard_bytes_read: u64,
   pub lineage_resolutions: u64,
   pub boundary_bytes_read: u64,
@@ -131,6 +137,12 @@ impl CodexHistoryProjectionReader {
 /// the reader restart with a wider range. Discard preceding rows on every
 /// begin, and do not expose any rows until the reader validates the range.
 pub trait CodexHistoryPage {
+  /// Raw consumers can address records even if they produce no observations.
+  /// An inspector only needs native bytes for rows that yielded an event.
+  fn needs_empty_native(&self) -> bool {
+    true
+  }
+
   fn begin(&mut self, reference: &SessionRef) -> Result<(), String>;
   /// Source length is a batching hint. The synthesized header has length zero.
   fn push_record(&mut self, record: NormalizedRecord, source_bytes: usize) -> Result<(), String>;
@@ -153,17 +165,28 @@ enum ProjectionSink<'a> {
   Page(&'a mut dyn CodexHistoryPage),
 }
 
+impl ProjectionSink<'_> {
+  fn events_only(&self, include_native: bool) -> bool {
+    !include_native || matches!(self, Self::Page(page) if !page.needs_empty_native())
+  }
+}
+
 fn emit_record(
   projection: &mut ProjectionSink<'_>,
   records: &mut Vec<NormalizedRecord>,
   reset: bool,
   source_bytes: usize,
-  record: NormalizedRecord,
+  mut record: NormalizedRecord,
 ) -> Result<(), String> {
   match projection {
     ProjectionSink::Snapshot => records.push(record),
     ProjectionSink::Stream(consume) => consume(reset, record),
-    ProjectionSink::Page(page) => page.push_record(record, source_bytes)?,
+    ProjectionSink::Page(page) => {
+      if record.events.is_empty() && !page.needs_empty_native() {
+        record.native = None;
+      }
+      page.push_record(record, source_bytes)?;
+    }
   }
   Ok(())
 }
@@ -183,7 +206,8 @@ pub struct CodexHistoryReader {
   stats: CodexHistoryReadStats,
   window_turns: Option<usize>,
   expansion: Option<ExpansionGuard>,
-  prompt_target: Option<super::window::PromptTarget>,
+  prompt_target: Option<(u64, usize)>,
+  page_target: Option<CodexPageTarget>,
   window_checkpoint: Option<WindowCheckpoint>,
   decoded: Option<Vec<CachedSegment>>,
 }
@@ -213,7 +237,7 @@ impl ExpansionGuard {
       cutoff: state.offset,
     });
     Self {
-      source_start: state.source_start,
+      source_start: state.boundary.source_start,
       segments: state.segments.clone(),
       versions: state.versions.clone(),
       guards,
@@ -241,6 +265,26 @@ struct WindowCheckpoint {
   baseline: super::window::WindowBaseline,
 }
 
+/// Small, opaque seek position. Keep these instead of previously displayed
+/// records when paging back towards the live range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodexHistoryBoundary {
+  source_start: u64,
+  first_ordinal: Option<(usize, u64)>,
+  page_limited: bool,
+}
+
+impl CodexHistoryBoundary {
+  pub fn is_start(self) -> bool {
+    self.source_start == 0
+  }
+
+  /// Long runs of work can fill a page before the next visible prompt.
+  pub fn page_limited(self) -> bool {
+    self.page_limited
+  }
+}
+
 struct ReaderState {
   roots: Vec<PathBuf>,
   segments: Vec<CodexHistorySegment>,
@@ -253,8 +297,7 @@ struct ReaderState {
   header_guard: HeaderGuard,
   tail_guard: Vec<u8>,
   prefix_guards: Vec<PrefixGuard>,
-  source_start: u64,
-  first_ordinal: Option<u64>,
+  boundary: CodexHistoryBoundary,
   // A prepend can widen the journal without reseeding the live decoder.
   // A future result that needs older context still requires a rebuild.
   normalizer_start: u64,
@@ -326,6 +369,7 @@ impl CodexHistoryReader {
       window_turns: None,
       expansion: None,
       prompt_target: None,
+      page_target: None,
       window_checkpoint: None,
       decoded: None,
     }
@@ -363,12 +407,27 @@ impl CodexHistoryReader {
     self
   }
 
+  /// Viewer pages are measured in visible prompts. Earlier non-paginated
+  /// rollouts use user_message for this, independent of execution starts.
+  /// Raw callers may still want to move by executions alone.
+  pub fn with_prompt_boundaries(mut self, target: CodexPageTarget) -> Self {
+    self.page_target = Some(target);
+    if let Some(turns) = &mut self.window_turns {
+      self.prompt_target = Some((u64::MAX, *turns));
+      // Several prompts can land in one execution. After reaching the
+      // prompt target, stop at the first complete execution boundary.
+      *turns = 1;
+    }
+    self
+  }
+
   /// Stage a wider read without moving the active cursor or its normalizer.
   /// Install the candidate only after its journal commits. On failure the
   /// original reader can continue following even when older rows are invalid.
   pub fn staged_window(&mut self) -> Self {
     let mut candidate = Self::with_limits(self.path.clone(), self.include_native, self.limits.clone());
     candidate.window_turns = self.window_turns;
+    candidate.page_target = self.page_target;
     candidate.stats = self.stats;
     candidate.expansion = self.state.as_ref().map(ExpansionGuard::from_state);
     candidate.decoded = self.decoded.as_mut().map(std::mem::take);
@@ -403,47 +462,87 @@ impl CodexHistoryReader {
     let Some(current) = self.state.as_ref() else {
       return Ok(false);
     };
-    if current.source_start == 0 || current.segments.len() != 1 || self.window_turns.is_none() {
+    if current.boundary.source_start == 0 || current.segments.len() != 1 || self.window_turns.is_none() {
       return Ok(false);
     }
     let path = &current.segments[0].path;
     if crate::storage::resolve_path(&self.path) != *path || FileVersion::read(path)? != current.versions[0] {
       return Ok(false);
     }
-    let end = current.source_start;
-    let mut page = self.staged_window();
-    page.window_turns = None;
-    page.expand_before_prompts(prompts, turns);
-    let work = ReadWorkBudget::new(self.limits.max_duration);
-    let update = page.rebuild_range(source, &mut ProjectionSink::Page(&mut staging), &work, Some(end))?;
-    let earlier = page.state.unwrap();
+    let boundary = current.boundary;
+    let Some((reference, earlier, turns)) = self.read_before(source, boundary, prompts, turns, &mut staging)? else {
+      return Ok(false);
+    };
+    if !publish(reference.clone(), staging, earlier.source_start)? {
+      return Ok(false);
+    }
     let current = self.state.as_mut().unwrap();
+    current.boundary = earlier;
+    current.reference.model_baseline = reference.model_baseline;
+    current.reference.message_count += reference.message_count;
+    self.window_turns = self.window_turns.map(|a| a.saturating_add(turns));
+    if earlier.is_start()
+      && let Some(cache) = &mut self.decoded
+    {
+      cache.clear();
+    }
+    Ok(true)
+  }
+
+  /// Bookmark the first byte of the live range. Detached reads never move
+  /// this edge or reseed its normalizer, even at the beginning of the file.
+  pub fn window_boundary(&self) -> Option<CodexHistoryBoundary> {
+    self.window_turns?;
+    self.state.as_ref().map(|state| state.boundary)
+  }
+
+  /// Read just the provider page ending at a previously returned boundary.
+  /// The caller owns staging and must discard it on failure. A bookmark is
+  /// valid only under the same reader generation.
+  pub fn read_before_into(
+    &mut self,
+    source: &CodexSessionSource,
+    boundary: CodexHistoryBoundary,
+    prompts: usize,
+    turns: usize,
+    staging: &mut impl CodexHistoryPage,
+  ) -> Result<CodexHistoryBoundary, String> {
+    self
+      .read_before(source, boundary, prompts, turns, staging)?
+      .map(|(_, start, _)| start)
+      .ok_or_else(|| "Codex history changed while reading a page".to_owned())
+  }
+
+  fn read_before(
+    &mut self,
+    source: &CodexSessionSource,
+    boundary: CodexHistoryBoundary,
+    prompts: usize,
+    turns: usize,
+    staging: &mut impl CodexHistoryPage,
+  ) -> Result<Option<(SessionRef, CodexHistoryBoundary, usize)>, String> {
+    let Some(current) = self.window_boundary() else {
+      return Ok(None);
+    };
+    if boundary.is_start() || boundary.source_start > current.source_start {
+      return Ok(None);
+    }
+    let mut page = self.staged_window();
+    page.window_turns = Some(turns.max(1));
+    page.prompt_target = Some((boundary.source_start, prompts.max(1)));
+    let work = ReadWorkBudget::new(self.limits.max_duration);
+    let update = page.rebuild_range(source, &mut ProjectionSink::Page(staging), &work, Some(boundary))?;
+    let earlier = page.state.unwrap();
+    let current = self.state.as_ref().unwrap();
     self.stats = page.stats;
     self.decoded = page.decoded;
-    if earlier.roots != current.roots || earlier.segments != current.segments || earlier.versions != current.versions {
-      return Ok(false);
+    if earlier.roots != current.roots || !page.expansion.unwrap().matches(&earlier, &mut self.stats)? {
+      return Ok(None);
     }
-    if !earlier.pending.is_empty()
-      || earlier
-        .ordinals
-        .last
-        .zip(current.first_ordinal)
-        .is_some_and(|(a, b)| a > b)
-    {
+    if !earlier.pending.is_empty() || earlier.boundary.source_start >= boundary.source_start {
       return Err("Invalid Codex history boundary between pages".into());
     }
-    if earlier.source_start >= end || !publish(update.reference, staging, earlier.source_start)? {
-      return Ok(false);
-    }
-    current.first_ordinal = earlier.first_ordinal;
-    current.source_start = earlier.source_start;
-    current.reference.model_baseline = earlier.reference.model_baseline;
-    current.reference.message_count += earlier.reference.message_count;
-    self.window_turns = self
-      .window_turns
-      .zip(page.window_turns)
-      .map(|(a, b)| a.saturating_add(b));
-    Ok(true)
+    Ok(Some((update.reference, earlier.boundary, page.window_turns.unwrap())))
   }
 
   /// Older ranges are explicit; ordinary polls never slide an open window.
@@ -456,19 +555,16 @@ impl CodexHistoryReader {
   }
 
   /// Widen past native continuations without repeatedly decoding the same
-  /// suffix. A paginated rollout has explicit completed user items. Other
-  /// formats use native turn starts and the caller checks normalized prompts.
+  /// suffix. A paginated rollout has explicit completed user items. The
+  /// Viewer also recognizes older user_message records before normalizing.
   pub fn expand_before_prompts(&mut self, prompts: usize, fallback_turns: usize) {
     let before = self
       .state
       .as_ref()
-      .map(|state| state.source_start)
+      .map(|state| state.boundary.source_start)
       .or_else(|| self.expansion.as_ref().map(|guard| guard.source_start));
     self.expand(Some(fallback_turns.max(1)));
-    self.prompt_target = before.map(|before| super::window::PromptTarget {
-      before,
-      remaining: prompts.max(1),
-    });
+    self.prompt_target = before.map(|before| (before, prompts.max(1)));
   }
 
   /// Forces the next successful read to replace the current snapshot.
@@ -608,6 +704,7 @@ impl CodexHistoryReader {
     let mut records = Vec::new();
     let mut emitted = false;
     let head_index = state.segments.len() - 1;
+    let events_only = projection.events_only(self.include_native);
     read_rows(
       &mut file,
       state.offset,
@@ -618,7 +715,13 @@ impl CodexHistoryReader {
       &mut self.stats,
       Some(&mut state.tail_guard),
       |row, row_offset, stats| {
-        let line = parse_row(row, &self.path, row_offset, stats)?;
+        let line = parse_row(
+          row,
+          &self.path,
+          row_offset,
+          stats,
+          events_only.then_some(&state.normalizer),
+        )?;
         state.ordinals.accept(&line, &self.path, row_offset)?;
         if matches!(line.item(), RolloutItem::SessionMeta(_)) {
           return Ok(());
@@ -662,7 +765,7 @@ impl CodexHistoryReader {
       history_status: state.normalizer.history_status(),
       reset: false,
       retains_source: true,
-      source_start: self.window_turns.map(|_| state.source_start),
+      source_start: self.window_turns.map(|_| state.boundary.source_start),
     });
     self.state = Some(state);
     Ok(update)
@@ -707,11 +810,28 @@ impl CodexHistoryReader {
     source: &CodexSessionSource,
     projection: &mut ProjectionSink<'_>,
     work: &ReadWorkBudget,
-    before: Option<u64>,
+    before: Option<CodexHistoryBoundary>,
   ) -> Result<CodexHistoryUpdate, String> {
-    self.stats.lineage_resolutions += 1;
     let roots = source.history_roots(&self.path)?;
-    let segments = source.history_segments_with_budget(&self.path, self.limits.max_record_bytes, work)?;
+    let segments = if before.is_some()
+      && let Some(live) = &self.expansion
+    {
+      // A bookmark belongs to the live reader's exact lineage. Resolving
+      // from scratch would walk every rollout directory and decompress the
+      // inherited cutoffs again for each page. Validate versions, headers
+      // and append guards against the same files as an ordinary poll.
+      if live
+        .segments
+        .last()
+        .is_none_or(|head| crate::storage::resolve_path(&self.path) != head.path)
+      {
+        return Err("Codex history changed while reopening its prefix".into());
+      }
+      live.segments.clone()
+    } else {
+      self.stats.lineage_resolutions += 1;
+      source.history_segments_with_budget(&self.path, self.limits.max_record_bytes, work)?
+    };
     let versions = segments
       .iter()
       .map(|segment| FileVersion::read(&segment.path))
@@ -723,10 +843,18 @@ impl CodexHistoryReader {
     {
       return Err("Codex history changed while resolving its prefix".into());
     }
+    let paginated = owner.native()["payload"]["history_mode"].as_str() == Some("paginated");
     let prompt_target = self
       .prompt_target
       .take()
-      .filter(|_| owner.native()["payload"]["history_mode"].as_str() == Some("paginated"));
+      .filter(|_| paginated || self.page_target.is_some())
+      .map(|(edge, remaining)| super::window::PromptTarget {
+        before: edge,
+        // An explicit expansion of the live range has its own requested span.
+        page: self.page_target.filter(|_| before.is_some() || edge == u64::MAX),
+        remaining,
+        paginated,
+      });
     let thread_spawn =
       matches!(owner.item(), RolloutItem::SessionMeta(meta) if crate::normalize::requires_thread_spawn_boundary(meta));
     let mut reference = crate::session_source::inspect_session_header_with_budget(&self.path, work)?;
@@ -760,11 +888,16 @@ impl CodexHistoryReader {
         .collect::<Result<Vec<_>, _>>()?,
       None => Vec::new(),
     };
-    if let Some(end) = before {
-      if lengths.len() != 1 || end > lengths[0] {
+    if let Some(boundary) = before {
+      // Clip the concatenated lineage without changing segment identities.
+      let mut remaining = boundary.source_start;
+      for length in &mut lengths {
+        *length = (*length).min(remaining);
+        remaining -= *length;
+      }
+      if remaining > 0 {
         return Err("Codex history changed while reading an earlier page".into());
       }
-      lengths[0] = end;
     }
     // Thread-spawn filtering requires an earlier trigger. Its full range is
     // streamed until a provider checkpoint can safely seed that boundary.
@@ -793,7 +926,7 @@ impl CodexHistoryReader {
         files.as_mut().unwrap(),
         &lengths,
         source_start,
-        self.limits.max_record_bytes,
+        &self.limits,
         work,
         &mut self.stats,
       )?;
@@ -828,9 +961,11 @@ impl CodexHistoryReader {
     let mut dependencies = super::window::Dependencies::default();
     let mut consumed = 0u64;
     let mut selected_bytes = 0u64;
+    let rows_before = self.stats.rows_parsed;
     let mut head_state = None;
     let mut first_ordinal = None;
     let mut prefix_guards = Vec::new();
+    let events_only = projection.events_only(self.include_native);
     for (index, segment) in segments.iter().enumerate() {
       work.check()?;
       let known_length = files
@@ -886,10 +1021,16 @@ impl CodexHistoryReader {
         // bytes if this segment is outside the selected window.
         sequential.then_some(&mut tail_guard),
         |row, row_offset, stats| {
-          let line = parse_row(row, &segment.path, row_offset, stats)?;
+          let line = parse_row(
+            row,
+            &segment.path,
+            row_offset,
+            stats,
+            events_only.then_some(&normalizer),
+          )?;
           ordinals.accept(&line, &segment.path, row_offset)?;
           if first_ordinal.is_none() {
-            first_ordinal = ordinals.last;
+            first_ordinal = ordinals.last.map(|ordinal| (index, ordinal));
           }
           if matches!(line.item(), RolloutItem::SessionMeta(_)) {
             return Ok(());
@@ -920,6 +1061,12 @@ impl CodexHistoryReader {
         return Err("Codex history changed while reading its prefix".into());
       }
       selected_bytes += bytes;
+      if let Some((segment_index, ordinal)) = before.and_then(|edge| edge.first_ordinal)
+        && index == segment_index
+        && ordinals.last.is_some_and(|last| last > ordinal)
+      {
+        return Err("Invalid Codex history boundary between pages".into());
+      }
       if segment.end_byte_offset.is_some() && !pending.is_empty() {
         return Err("invalid Codex history lineage: cutoff is not a complete record".into());
       }
@@ -965,7 +1112,7 @@ impl CodexHistoryReader {
     };
     if let Some(cache) = &mut self.decoded {
       cache.clear();
-      if source_start > 0
+      if (source_start > 0 || before.is_some())
         && let Some(files) = files
       {
         for ((segment, version), file) in segments.iter().zip(&versions).zip(files) {
@@ -993,8 +1140,13 @@ impl CodexHistoryReader {
       header_guard,
       tail_guard,
       prefix_guards,
-      source_start,
-      first_ordinal,
+      boundary: CodexHistoryBoundary {
+        source_start,
+        first_ordinal,
+        page_limited: self
+          .page_target
+          .is_some_and(|target| target.reached(selected_bytes, self.stats.rows_parsed - rows_before)),
+      },
       normalizer_start: source_start,
       dependencies,
     });
@@ -1122,6 +1274,11 @@ fn read_stream_rows(
       }
       row_offset += pending.len() as u64;
       pending.clear();
+      // A single inline image can grow the line buffer to tens of MiB.
+      // Release it before scanning the rest of a long activity stream.
+      if pending.capacity() > 1024 * 1024 {
+        *pending = Vec::new();
+      }
     }
   }
   // Do not cache the allocation for a completed large record. Keep only the
@@ -1174,8 +1331,20 @@ fn update_tail(tail: &mut Vec<u8>, appended: &[u8]) {
   }
 }
 
-fn parse_row(row: &[u8], path: &Path, offset: u64, stats: &mut CodexHistoryReadStats) -> Result<CodexLine, String> {
+fn parse_row(
+  row: &[u8],
+  path: &Path,
+  offset: u64,
+  stats: &mut CodexHistoryReadStats,
+  events_only: Option<&CodexNormalizer>,
+) -> Result<CodexLine, String> {
   stats.rows_parsed += 1;
+  if row.len() >= 64 * 1024
+    && let Some(line) = events_only.and_then(|normalizer| normalizer.duplicate_image_output(row))
+  {
+    stats.duplicate_image_rows += 1;
+    return Ok(line);
+  }
   serde_json::from_slice(row).map_err(|err| format!("invalid Codex history at {} byte {offset}: {err}", path.display()))
 }
 

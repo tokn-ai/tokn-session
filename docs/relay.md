@@ -137,9 +137,9 @@ turn window. Replay-window CLI flags apply only to live feeds.
 It does not start a PUB socket: pets can continue using an independently
 configured `zeromq` process on port 5556, without changing their wire format.
 
-TCP uses snapshot protocol 2. A big-endian u32 byte length precedes each
+TCP uses snapshot protocol 3. A big-endian u32 byte length precedes each
 UTF-8 JSON frame. A typical request is
-`{"version":2,"action":"follow_window","session_key":"<session-key>"}`.
+`{"version":3,"action":"follow_latest","session_key":"<session-key>"}`.
 Embedded readers exchange the same typed frames through a bounded channel.
 Both readers validate the same transaction and charge retained payload bytes.
 The server answers `hello` with its version, providers and native capability.
@@ -147,11 +147,24 @@ Catalog responses contain `header` frames followed by `catalog_end`, including
 discovery warnings. Follow requests accept only keys from the discovered
 catalog, never arbitrary paths.
 
-The additive `follow_window` action takes the same `session_key`, optional
+The Viewer uses `follow_latest` for the shared tail. It targets three recent
+prompts. After six it resets to the most recent three, keeping any required
+context. Long Codex executions can change the prompt count per
+[page](viewer-session-cache.md#history-windows). A one-shot `read_window`
+takes the same `session_key`, a live `generation` and a `seek` of
+`{"before":position}` or `{"at":position}`.
+The response starts with `hello` and `page`, then sends one complete reset
+transaction. The page's `anchor` is the selected turn boundary. Its optional
+`next` points to the overlapping page toward the tail. The transaction can
+start earlier than the anchor to include tool dependencies. A read does
+not change the range of any other subscriber.
+
+The explicit `follow_window` action takes the same `session_key`, optional
 `retain_from` generation-scoped event position, and optional `before_event`
 for loading three earlier user turns. With both absent it starts at the latest
 three user turns. Each transaction includes one `window` frame after `begin`,
-containing `event_offset` and `has_earlier`, before any records. Clients retain
+containing `event_offset`, `has_earlier` and the preceding model observation
+when available, before any records. Clients using `follow_window` retain
 that start across appends. Lazy Codex ranges use a positive opaque anchor plus
 contiguous event offsets, rather than counting all omitted normalized events.
 A fully loaded range can therefore retain a positive `event_offset`:

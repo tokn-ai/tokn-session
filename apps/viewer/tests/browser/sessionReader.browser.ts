@@ -61,32 +61,152 @@ test("keeps the reading position when a new turn arrives", async ({ page, viewer
   await expect(incoming).toBeInViewport();
 });
 
-test("retains earlier turns across host recovery and new output", async ({ page, viewer }) => {
+test("automatically pages in both directions and keeps the reading line across recovery", async ({ page, viewer }) => {
   for (let i = 1; i <= 12; i++) await viewer.appendTurn(`Earlier-history prompt ${i}.`, `Earlier-history reply ${i}.`);
   await openSession(page, viewer.url);
   const timeline = page.getByRole("region", { name: "Conversation history" });
-  const load = page.getByRole("button", { name: "Load earlier turns", exact: true });
+  const prompts = timeline.locator("[data-reading-prompt]");
+  const prompt = (i: number) => timeline.getByText(`Earlier-history prompt ${i}.`, { exact: true });
+  await expect(prompts).toHaveCount(3);
   await timeline.hover();
   await page.mouse.wheel(0, -100_000);
-  await expect(load).toBeInViewport();
-
-  const count = await page.locator("[data-reading-prompt]").count();
-  await load.click();
-  await expect(page.locator("[data-reading-prompt]")).toHaveCount(count + 3);
-  const earlier = await page.locator("[data-reading-prompt]").evaluateAll(rows => rows.map(row => row.getAttribute("data-scroll-key")));
+  await expect(prompts).toHaveCount(6);
+  await expect(prompt(7)).toBeAttached();
+  await page.mouse.wheel(0, -100_000);
+  await expect(prompt(4)).toBeAttached();
+  await expect(prompts).toHaveCount(6);
+  await expect(prompt(12)).not.toBeAttached();
+  await expect(prompt(7)).toBeInViewport();
+  const top = await prompt(7).evaluate(el => el.getBoundingClientRect().top);
   const backfilled = page.waitForResponse(response => response.url().endsWith("/api/v1/open_session")
     && response.request().postDataJSON().request.history_cursor);
   await viewer.restart();
   await backfilled;
-  await expect(page.locator("[data-reading-prompt]")).toHaveCount(count + 3);
+  await expect(prompts).toHaveCount(6);
+  await expect.poll(async () => Math.abs(await prompt(7).evaluate(el => el.getBoundingClientRect().top) - top)).toBeLessThanOrEqual(2);
 
   await viewer.appendTurn("New output during history reading.", "Stay at the earlier reading position.");
-  await expect(timeline.getByText("Stay at the earlier reading position.", { exact: true })).toBeAttached({ timeout: 15_000 });
-  await expect(page.locator("[data-reading-prompt]")).toHaveCount(count + 4);
-  expect(await page.locator("[data-reading-prompt]").evaluateAll(rows => rows.slice(0, -1).map(row => row.getAttribute("data-scroll-key")))).toEqual(earlier);
+  const incoming = timeline.getByText("Stay at the earlier reading position.", { exact: true });
+  await expect(timeline.getByRole("button", { name: "Load newer events" })).toBeAttached({ timeout: 15_000 });
+  await expect(incoming).not.toBeAttached();
+  await expect(prompts).toHaveCount(6);
+  await timeline.hover();
+  await page.mouse.wheel(0, 100_000);
+  await expect(prompt(12)).toBeAttached();
+  await expect(prompt(4)).not.toBeAttached();
+  await page.getByRole("button", { name: /Jump to latest/ }).click();
+  await expect(incoming).toBeInViewport();
+  await expect(timeline.getByRole("button", { name: "Load newer events" })).not.toBeAttached();
 });
 
-test("loads earlier prompts across work-only executions without dropping recent history", async ({ page, viewer }) => {
+test("releases image bytes when a turn leaves the window and reloads it on return", async ({ page, viewer }) => {
+  const image = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 8;
+    canvas.getContext("2d")!.fillRect(0, 0, 8, 8);
+    return canvas.toDataURL();
+  });
+  await viewer.appendTurn("Check the attachment", "Attachment received", [image]);
+  for (let i = 1; i <= 9; i++) await viewer.appendTurn(`Follow-up ${i}`, `Answer ${i}`);
+  await openSession(page, viewer.url);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const earlier = history.getByRole("button", { name: "Load earlier turns", exact: true });
+  const newer = history.getByRole("button", { name: "Load newer events", exact: true });
+  for (let i = 0; i < 3; i++) await earlier.click();
+  const attachment = history.locator(".message-image");
+  await attachment.scrollIntoViewIfNeeded();
+  const thumbnail = attachment.getByRole("img");
+  await expect(thumbnail).toBeVisible();
+  const old = await thumbnail.evaluate((img: HTMLImageElement) => img.src);
+  expect(old).toMatch(/^blob:/);
+  const available = () => page.evaluate(async url => {
+    try { return (await fetch(url)).ok; } catch { return false; }
+  }, old);
+  expect(await available()).toBe(true);
+  await newer.click();
+  await expect(attachment).not.toBeAttached();
+  await expect.poll(available).toBe(false);
+  await earlier.click();
+  await attachment.scrollIntoViewIfNeeded();
+  await expect(thumbnail).toBeVisible();
+  expect(await thumbnail.evaluate((img: HTMLImageElement) => img.src)).not.toBe(old);
+  await thumbnail.click();
+  await expect(page.getByRole("dialog").getByRole("img")).toHaveJSProperty("naturalWidth", 8);
+  await page.getByRole("button", { name: "Close image preview" }).click();
+});
+
+test("rolls a live burst of work without losing the preceding prompt", async ({ page, viewer }) => {
+  test.slow();
+  await openSession(page, viewer.url);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const first = history.getByRole("button", { name: "Read full prompt" });
+  const earlier = history.getByRole("button", { name: "Load earlier turns", exact: true });
+  const newer = history.getByRole("button", { name: "Load newer events", exact: true });
+  await expect(first).toBeAttached();
+  await expect(earlier).not.toBeAttached();
+  for (let i = 1; i <= 3; i++) await viewer.appendWork(`Background execution ${i}`, 2048);
+  await expect(earlier).toBeEnabled({ timeout: 30_000 });
+  await expect(first).not.toBeAttached();
+  await earlier.click();
+  await expect(first).toBeAttached();
+  await expect(earlier).not.toBeAttached();
+  await newer.click();
+  await expect(first).not.toBeAttached();
+  await expect(newer).not.toBeAttached();
+  // Loading the next page preserves the reading line. Scroll to the
+  // physical end to resume live follow before the next execution starts.
+  await history.hover();
+  await page.mouse.wheel(0, 100_000);
+  await expect(page.getByRole("button", { name: /Jump to latest/ })).not.toBeAttached();
+  await viewer.appendTurn("Show the report", "The report is ready");
+  await expect(history.getByText("The report is ready", { exact: true })).toBeAttached({ timeout: 15_000 });
+});
+
+test("scrolls through complete work-only pages in either direction", async ({ page, viewer }) => {
+  test.slow();
+  for (let i = 1; i <= 3; i++) await viewer.appendWork(`Background execution ${i}`, 2048);
+  await viewer.appendTurn("Most recent prompt", "Most recent answer");
+  await openSession(page, viewer.url);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const timeline = history.locator(".timeline");
+  const recent = history.getByText("Most recent prompt", { exact: true });
+  const earlier = history.getByRole("button", { name: "Load earlier turns", exact: true });
+  const newer = history.getByRole("button", { name: "Load newer events", exact: true });
+  const slots = () => timeline.locator("[data-reading-slot]").evaluateAll(rows => rows.map(row => row.getAttribute("data-reading-slot")));
+  const pageBy = async (distance: number) => {
+    const cursor = await timeline.getAttribute("data-reading-window");
+    const before = await slots();
+    await history.hover();
+    await page.mouse.wheel(0, distance);
+    await expect.poll(() => timeline.getAttribute("data-reading-window"), { timeout: 15_000 }).not.toBe(cursor);
+    expect((await slots()).some(slot => before.includes(slot))).toBe(true);
+  };
+  await expect(recent).toBeAttached({ timeout: 15_000 });
+  await expect(earlier).toBeAttached();
+  // The newest window already contains two pages, one full execution
+  // of work followed by the short prompt. The first move evicts the prompt.
+  const latestSlots = await slots();
+  await pageBy(-100_000);
+  await expect(history.locator("[data-reading-prompt]")).toHaveCount(0);
+  const workSlots = await slots();
+  await pageBy(-100_000);
+  await expect(history.locator("[data-reading-prompt]")).toHaveCount(0);
+  await expect(earlier).toBeEnabled();
+  await expect(newer).toBeEnabled();
+  await pageBy(-100_000);
+  await expect(earlier).not.toBeAttached();
+  await expect(history.getByRole("button", { name: "Read full prompt" })).toBeAttached();
+  await pageBy(100_000);
+  await expect(history.locator("[data-reading-prompt]")).toHaveCount(0);
+  await pageBy(100_000);
+  expect(await slots()).toEqual(workSlots);
+  await pageBy(100_000);
+  expect(await slots()).toEqual(latestSlots);
+  await expect(recent).toBeAttached();
+  await expect(newer).not.toBeAttached();
+});
+
+test("pages across work-only executions and restores the same recent work when scrolling back", async ({ page, viewer }) => {
   for (let i = 1; i <= 8; i++) {
     await viewer.appendTurn(`History prompt ${i}.`, `History reply ${i}.`);
     for (let work = 0; work < 4; work++) await viewer.appendWork(`Continuing work ${i}.${work}.`);
@@ -112,11 +232,63 @@ test("loads earlier prompts across work-only executions without dropping recent 
   await expect(prompts).toHaveCount(6);
   expect(await prompts.evaluateAll(rows => rows.slice(-3).map(row => row.getAttribute("data-scroll-key")))).toEqual(recent);
   await load.click();
-  await expect(prompts).toHaveCount(9);
-  expect(await prompts.evaluateAll(rows => rows.slice(-3).map(row => row.getAttribute("data-scroll-key")))).toEqual(recent);
   await expect(load).toHaveCount(0);
+  await expect(prompts).toHaveCount(6);
+  await expect(page.getByRole("button", { name: "Read full prompt" })).toBeAttached();
+  await page.getByRole("button", { name: "Load newer events" }).click();
+  await expect(load).toBeAttached();
+  await expect(prompts).toHaveCount(6);
+  expect(await prompts.evaluateAll(rows => rows.slice(-3).map(row => row.getAttribute("data-scroll-key")))).toEqual(recent);
   for (const work of completedWork) {
     await expect(page.locator(`[data-scroll-key=${JSON.stringify(work.key)}]`)
       .getByRole("button", { name: work.label, exact: true })).toHaveCount(1);
   }
+});
+
+test("a tab can inspect evicted history while a second tab follows a rolling tail", async ({ page, context, viewer }) => {
+  test.slow();
+  const add = (i: number) => viewer.appendTurn(`Pinned prompt ${i}.`, `Pinned answer ${i}.`);
+  for (let i = 1; i <= 18; ++i) await add(i);
+  const live = await context.newPage();
+  await openSession(live, viewer.url);
+  const latest = live.getByRole("region", { name: "Conversation history" });
+  await expect(latest.getByText("Pinned answer 18.", { exact: true })).toBeAttached();
+  await openSession(page, viewer.url);
+  const timeline = page.getByRole("region", { name: "Conversation history" });
+  const prompts = timeline.locator("[data-reading-prompt]");
+  const earlier = timeline.getByRole("button", { name: "Load earlier turns" });
+  const newer = timeline.getByRole("button", { name: "Load newer events" });
+  const slots = () => prompts.evaluateAll(rows => rows.map(row => row.getAttribute("data-reading-slot")));
+  await expect(prompts).toHaveCount(3);
+  const seen = new Set(await slots());
+  for (let i = 0; i < 6; ++i) {
+    const first = (await slots())[0];
+    await earlier.click();
+    await expect.poll(async () => (await slots())[0]).not.toBe(first);
+    const current = await slots();
+    expect(current.length).toBeLessThanOrEqual(6);
+    expect(current).toContain(first);
+    for (const slot of current) seen.add(slot);
+  }
+  expect(seen.size).toBe(19);
+  await expect(earlier).not.toBeAttached();
+  const oldest = await slots();
+  for (let i = 19; i <= 24; ++i) await add(i);
+  await expect(latest.getByText("Pinned answer 24.", { exact: true })).toBeInViewport({ timeout: 15_000 });
+  await expect(latest.getByText("Pinned answer 18.", { exact: true })).not.toBeAttached();
+  expect(await latest.locator("[data-reading-prompt]").count()).toBeLessThanOrEqual(6);
+  expect(await slots()).toEqual(oldest);
+  const inspect = timeline.getByRole("button", { name: "Read full prompt" });
+  await inspect.click();
+  await expect(timeline.getByText(promptEnd, { exact: false })).toBeVisible();
+  await newer.click();
+  await expect(inspect).not.toBeAttached();
+  await earlier.click();
+  await expect(inspect).toBeAttached();
+  expect(await slots()).toEqual(oldest);
+  await inspect.click();
+  await expect(timeline.getByText(promptEnd, { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: /Jump to latest/ }).click();
+  await expect(timeline.getByText("Pinned answer 24.", { exact: true })).toBeInViewport();
+  await expect(newer).not.toBeAttached();
 });

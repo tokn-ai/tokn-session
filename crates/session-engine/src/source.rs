@@ -112,6 +112,10 @@ impl Source {
     self.records.get(*self.owners.get(index)?)?.native.as_deref()
   }
 
+  pub fn owner(&self, index: usize) -> Option<RecordRef<'_>> {
+    Some(self.record(*self.owners.get(index)?))
+  }
+
   pub fn append(&mut self, mut record: NormalizedRecord, bytes: usize) -> Result<(), String> {
     self.bytes = self.bytes.checked_add(bytes).ok_or("Retained session size overflow")?;
     record.redact_native();

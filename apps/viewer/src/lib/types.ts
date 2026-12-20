@@ -972,7 +972,7 @@ export type LoadEventPageRequest = {
   offset?: number;
   direction?: EventPageDirection;
 } | {
-  /** Retain complete user turns until this session is evicted. */
+  /** Refresh the current window of complete user turns. */
   window_mode: "retained";
   direction: "backward";
   cursor?: never;
@@ -1002,6 +1002,7 @@ export interface AcknowledgeSessionAttentionResponse {
 }
 
 export interface EventPageResponse {
+  scope?: SessionUpdateScope;
   current_model?: SessionModelState;
   is_running?: boolean;
   source_revision?: string;
@@ -1113,6 +1114,7 @@ export interface SessionOrderEdit {
 export interface SessionUpdateScope {
   history: "latest_turn" | "recent_turns" | "retained";
   turn_key?: string | null;
+  window_cursor?: string;
   group_keys: string[];
 }
 export interface OpenSessionRequest {

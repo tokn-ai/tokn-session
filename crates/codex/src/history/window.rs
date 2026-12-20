@@ -8,7 +8,6 @@ use serde::Deserialize;
 use tokn_session_core::{ModelIdentity, ModelObservation, ModelOrigin};
 
 const CHECKPOINT_ROW_BYTES: u64 = 1024 * 1024;
-const CHECKPOINT_SCAN_BYTES: u64 = 4 * CHECKPOINT_ROW_BYTES;
 const HEADER_LOOKBEHIND_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Default)]
@@ -55,7 +54,7 @@ pub(super) fn baseline(
   files: &mut [ScratchFile],
   lengths: &[u64],
   source_start: u64,
-  max_record_bytes: usize,
+  limits: &CodexHistoryLimits,
   work: &ReadWorkBudget,
   stats: &mut CodexHistoryReadStats,
 ) -> Result<WindowBaseline, String> {
@@ -73,26 +72,29 @@ pub(super) fn baseline(
     }
     // The boundary is already known, so unavailable older model context must
     // never make opening a retained window read an unbounded tool/image row.
-    let remaining = CHECKPOINT_SCAN_BYTES.saturating_sub(probes.boundary_bytes_read);
+    let remaining = limits.max_checkpoint_bytes.saturating_sub(probes.boundary_bytes_read);
     if remaining == 0 {
       break;
     }
-    let per_row = CHECKPOINT_ROW_BYTES.min(max_record_bytes as u64);
+    let per_row = CHECKPOINT_ROW_BYTES.min(limits.max_record_bytes as u64);
     let floor = end.saturating_sub(remaining);
     let mut lines = ReverseLines::within(
       file,
       end,
       end.saturating_sub(per_row).max(floor),
-      max_record_bytes,
+      limits.max_record_bytes,
       work,
     );
     while let Some(offset) = lines.advance(&mut probes)? {
-      // A long execution can have hundreds of small rows between model
-      // observations. Extend the search only after a complete row, never
-      // through an oversized attachment or beyond the overall I/O bound.
-      if model.is_none() {
-        lines.lower_bound = offset.saturating_sub(per_row).max(floor).min(lines.position);
-      }
+      // Only complete rows extend the probe. A settings change can follow
+      // the latest usage snapshot, so keep looking for both independently.
+      // After finding the model, skip older large bodies entirely.
+      let lookbehind = if model.is_none() {
+        per_row
+      } else {
+        per_row.min(HEADER_LOOKBEHIND_BYTES)
+      };
+      lines.lower_bound = offset.saturating_sub(lookbehind).max(floor).min(lines.position);
       stats.model_checkpoint_rows_scanned += 1;
       let row = lines.row();
       let Ok(probe) = serde_json::from_slice::<BaselineProbe>(row) else {
@@ -144,14 +146,15 @@ pub(super) fn baseline(
         if tokens.is_some() {
           break;
         }
-        // Check the rest of this already-read block for a previous token
-        // count. A settings-only record may follow the last usage snapshot.
-        lines.lower_bound = lines.position;
+        lines.lower_bound = offset
+          .saturating_sub(per_row.min(HEADER_LOOKBEHIND_BYTES))
+          .max(floor)
+          .min(lines.position);
       }
     }
     // Crossing to a parent is safe only after reaching this segment's
     // beginning. A budget cut can hide a newer setting or a usage reset.
-    if model.is_some() || lines.lower_bound > 0 {
+    if (model.is_some() && tokens.is_some()) || lines.lower_bound > 0 {
       break;
     }
   }
@@ -222,9 +225,40 @@ fn is_goal_message(row: &[u8]) -> bool {
   })
 }
 
+/// Soft targets for a prompt-based page. Always finish the execution and
+/// include its dependencies, even when it exceeds either target.
+#[derive(Clone, Copy, Debug)]
+pub struct CodexPageTarget {
+  pub decoded_bytes: u64,
+  pub records: u64,
+}
+
+impl CodexPageTarget {
+  pub(super) fn reached(self, decoded_bytes: u64, records: u64) -> bool {
+    decoded_bytes >= self.decoded_bytes || records >= self.records
+  }
+}
+
 pub(super) struct PromptTarget {
   pub before: u64,
   pub remaining: usize,
+  pub paginated: bool,
+  pub page: Option<CodexPageTarget>,
+}
+
+impl PromptTarget {
+  fn matches(&self, kind: &str, row: &[u8]) -> bool {
+    if !self.paginated {
+      return kind == "user_message"
+        && serde_json::from_slice::<PayloadProbe<serde_json::Value>>(row)
+          .is_ok_and(|item| crate::normalize::is_legacy_prompt(&item.payload));
+    }
+    kind == "item_completed"
+      && serde_json::from_slice::<PayloadProbe<CompletedItem>>(row)
+        .is_ok_and(|item| item.payload.item.kind.as_deref() == Some("UserMessage"))
+      && serde_json::from_slice::<PayloadProbe<serde_json::Value>>(row)
+        .is_ok_and(|item| crate::normalize::is_canonical_prompt(&item.payload))
+  }
 }
 
 #[derive(Deserialize)]
@@ -241,7 +275,9 @@ pub(super) fn start(
   work: &ReadWorkBudget,
   stats: &mut CodexHistoryReadStats,
 ) -> Result<u64, String> {
-  let mut logical = lengths.iter().sum::<u64>();
+  let end = lengths.iter().sum::<u64>();
+  let mut logical = end;
+  let mut scanned = 0;
   let mut seen_turns = 0;
   let mut boundary = None;
   let mut goal_prelude = false;
@@ -257,6 +293,7 @@ pub(super) fn start(
     while let Some(offset) = lines.advance(stats)? {
       let row = lines.row();
       stats.boundary_rows_scanned += 1;
+      scanned += 1;
       let probe = serde_json::from_slice::<Probe>(row);
       if let Some(start) = boundary {
         // Headers alone do not form an earlier turn. Keep a goal's authored
@@ -281,18 +318,14 @@ pub(super) fn start(
         return Ok(start);
       }
       let Ok(probe) = probe else { continue };
-      // Count only canonical user items before the retained window. Raw
+      // Count only displayed user items before the retained window. Raw
       // response messages include injected context on promptless executions.
       // The engine still verifies the normalized user boundary before commit.
       if let Some(target) = &mut target
         && target.remaining > 0
         && logical + offset < target.before
         && probe.kind == "event_msg"
-        && probe.payload.kind == "item_completed"
-        && serde_json::from_slice::<PayloadProbe<CompletedItem>>(row)
-          .is_ok_and(|item| item.payload.item.kind.as_deref() == Some("UserMessage"))
-        && serde_json::from_slice::<PayloadProbe<serde_json::Value>>(row)
-          .is_ok_and(|item| crate::normalize::is_canonical_prompt(&item.payload))
+        && target.matches(&probe.payload.kind, row)
       {
         target.remaining -= 1;
       }
@@ -305,7 +338,14 @@ pub(super) fn start(
           .is_some_and(|id| !id.trim().is_empty())
       {
         seen_turns += 1;
-        if seen_turns >= *turns && target.as_ref().is_none_or(|target| target.remaining == 0) {
+        if seen_turns >= *turns
+          && target.as_ref().is_none_or(|target| {
+            target.remaining == 0
+              || target
+                .page
+                .is_some_and(|page| page.reached(end - (logical + offset), scanned))
+          })
+        {
           *turns = seen_turns;
           boundary = Some(logical + offset);
           goal_prelude = serde_json::from_slice::<PayloadProbe<GoalTurnProbe>>(row)

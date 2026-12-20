@@ -16,9 +16,10 @@ use crate::storage::ReadWorkBudget;
 mod reader;
 mod window;
 pub use reader::{
-  CodexHistoryLimits, CodexHistoryPage, CodexHistoryProjectionReader, CodexHistoryProjectionUpdate,
-  CodexHistoryReadStats, CodexHistoryReader, CodexHistoryUpdate,
+  CodexHistoryBoundary, CodexHistoryLimits, CodexHistoryPage, CodexHistoryProjectionReader,
+  CodexHistoryProjectionUpdate, CodexHistoryReadStats, CodexHistoryReader, CodexHistoryUpdate,
 };
+pub use window::CodexPageTarget;
 
 const MAX_SEGMENTS: usize = 64;
 const MAX_HEADER_BYTES: u64 = 8 * 1024 * 1024;

@@ -16,9 +16,10 @@ packaging, host prerequisites and verification.
 ## Reading a session
 
 The [Rust engine](../../crates/session-engine/README.md) assembles messages,
-tools, turns and activity on the host. The Viewer opens three turns and adds
-earlier turns or expanded work to the same subscription. Use a matching
-Viewer protocol 5 host.
+tools, turns and activity on the host. The Viewer opens recent turns
+and pages automatically in either direction. Adjacent pages overlap to
+keep the current row in place while each tab follows live status. Use a
+matching Viewer protocol 6 host.
 
 [sessionReplica.ts](src/lib/sessionReplica.ts) applies a complete update to
 persistent item and order maps. It verifies the generation, predecessor,

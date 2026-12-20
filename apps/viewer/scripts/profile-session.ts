@@ -15,7 +15,8 @@ import { profileOptions, withProfileSource, type ProfileSource, type Settings } 
 import { isolatedViewerEnvironment } from "./session-demo";
 
 const viewer = fileURLToPath(new URL("../", import.meta.url));
-const binary = resolve(viewer, "../../target/release", process.platform === "win32" ? "tokn-viewer-api.exe" : "tokn-viewer-api");
+const binary = resolve(viewer, "../..", process.env.CARGO_TARGET_DIR || "target", "release",
+  process.platform === "win32" ? "tokn-viewer-api.exe" : "tokn-viewer-api");
 const usage = "profile:session [--source codex|pi|dsh|qoder|grok|workbuddy|opencode|zcode --file PATH] [--row N] [--replay-lines N] [--pages N] [--runs N] [--native]";
 
 let progress = "options";
@@ -128,7 +129,12 @@ async function run(browser: Browser, settings: Settings, run: number, source: Pr
     const work = page.locator(".timeline .trajectory-section__toggle[aria-expanded=false]").last();
     if (await work.isVisible()) await measure("work", work);
     const inspect = page.locator('.timeline .message-event__inspect[aria-label^="Inspect"]').last();
-    if (await inspect.isVisible()) await measure("inspect", inspect);
+    if (await inspect.isVisible()) {
+      await measure("inspect", inspect);
+      await page.keyboard.press("Escape");
+    }
+    const newer = page.getByRole("button", { name: "Load newer events", exact: true });
+    for (let i = 0; i < settings.pages && await newer.isVisible(); ++i) await measure("newer", newer);
   } finally {
     await context?.close().catch(() => {});
     await stop?.();

@@ -403,10 +403,10 @@ impl SessionFeed {
     &self.view
   }
 
-  async fn open(&mut self, earlier: bool) -> Result<(), Error> {
+  async fn open(&mut self, cursor: Option<String>) -> Result<(), Error> {
     let mut request = self.request.clone();
-    if earlier {
-      request.history_cursor = self.view.state.previous_cursor.clone();
+    if cursor.is_some() {
+      request.history_cursor = cursor;
       request.scope = Some(UpdateScope {
         history: HistoryScope::Retained,
         ..Default::default()
@@ -423,11 +423,33 @@ impl SessionFeed {
   }
 
   pub async fn load_earlier(&mut self) -> Result<bool, Error> {
-    if self.view.state.previous_cursor.is_none() {
+    let Some(cursor) = self.view.state.previous_cursor.clone() else {
       return Ok(false);
-    }
-    self.open(true).await?;
+    };
+    self.open(Some(cursor)).await?;
     Ok(true)
+  }
+
+  /// Move one overlapping page toward the live edge.
+  pub async fn load_newer(&mut self) -> Result<bool, Error> {
+    let Some(cursor) = self.view.state.next_cursor.clone() else {
+      return Ok(false);
+    };
+    self.open(Some(cursor)).await?;
+    Ok(true)
+  }
+
+  /// Leave a pinned historical range and resume following recent turns.
+  pub async fn jump_to_latest(&mut self) -> Result<(), Error> {
+    let previous = self.request.scope.replace(UpdateScope {
+      history: HistoryScope::RecentTurns,
+      ..Default::default()
+    });
+    if let Err(error) = self.open(None).await {
+      self.request.scope = previous;
+      return Err(error);
+    }
+    Ok(())
   }
 
   /// Return the next committed revision. On transport EOF, reconnect the
@@ -441,7 +463,7 @@ impl SessionFeed {
           let renewal = self.client.viewer().renew_session_subscriptions(std::slice::from_ref(id)).await?;
           self.renew_at = Instant::now() + RENEW_AFTER;
           if renewal.renewed_ids.contains(id) { continue; }
-          self.open(false).await?;
+          self.open(None).await?;
           return Ok(Some(&self.view));
         }
         event=self.stream.next() => event?,
@@ -460,15 +482,16 @@ impl SessionFeed {
           if !delta.snapshot
             && let Ok(view) = SessionView::project(Some(&self.view), *delta)
           {
+            self.request.scope = view.state.scope.clone();
             self.view = view;
           } else {
-            self.open(false).await?;
+            self.open(None).await?;
           }
         }
         Some(Event::HistoryReset { session_key })
           if session_key.as_ref().is_none_or(|k| k == &self.request.session_key) =>
         {
-          self.open(false).await?;
+          self.open(None).await?;
         }
         _ => continue,
       }

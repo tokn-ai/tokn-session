@@ -22,12 +22,21 @@ not user settings or a strict process-RSS limit.
 
 ## History windows
 
-An initial window starts at the third most recent visible user prompt and runs
-through the latest record, including the current unfinished turn and usage.
+The opening window targets the last three visible prompts through the latest
+record, including the current unfinished turn and usage.
 The reader includes adjacent turn-start records and widens the boundary when
 tool/compaction dependencies require older context. Hidden provider messages do
 not count as user prompts. Histories with no user prompts use a 300-event tail,
 aligned to complete source records and their required context.
+
+Codex stops at a complete execution once it has three prompts, 4 MiB of
+decoded source or 2,048 records. Several prompts can share an execution.
+Long stretches of work can produce pages without prompts. These targets
+allow a single large execution or an earlier dependency to stay intact.
+A separate backward probe checks up to 32 MiB of preceding rows for the
+last model and usage snapshots. It skips normalization of those rows and
+stops at oversized records. Without an execution boundary or when a
+subagent needs its parent trigger, the reader can still need the full file.
 
 On a cache miss, selecting a session starts the read before React renders
 the loading state. The request waits for the update listener. Only the
@@ -35,11 +44,23 @@ committed selection can publish its page. Concurrent updates wait for the
 baseline, and a gap during publication schedules one follow-up read.
 Changing sessions or levels retires the old subscription.
 
-Load earlier extends the window backward by three user turns. The retained
-start survives live appends and switching away/back while the session remains
-resident. New turns accumulate; this is not a sliding three-turn limit. A
-source replacement creates new identities and preserves the loaded turn span
-where possible. An evicted session reopens with the initial window.
+The live display returns to the newest three prompts when a seventh
+arrives. The promptless equivalent is 300 events after 600. Long stretches
+of Codex work between prompts also roll at execution boundaries. The
+journal marks a new page after 4 MiB of encoded records or 2,048 records
+and retains the current and previous pages for display. A tool dependency
+or an outstanding question can keep additional context in the live display.
+The subscription for each tab can also hold a reading window of two adjacent
+pages. A scroll toward either edge moves one page. The page in common keeps
+the visible row at its previous offset. The old page on the far side can be
+released, including expanded work, details and inspection resources. Buttons
+remain available for either direction and Jump to latest restores live follow.
+If a scroll reaches the edge during a refresh, the Viewer remembers the
+direction and uses the new cursor after the update. A layout change alone
+does not page. Scrolling down at the live edge resumes following even
+when the content is too short to move.
+The host continues to deliver live status and question updates to a tab
+reading older history.
 
 Switching away releases the live timeline subscription. The viewer retains
 its display and revision. The host keeps up to eight released display projections
@@ -47,13 +68,17 @@ within the timeline cache's 64 MiB budget, separate from the source reader cache
 Reopening paints the saved display immediately. One request then returns the
 changes since that revision or a fresh snapshot if the baseline is unavailable.
 
-Loaded normalized source records live in an anonymous temporary disk
-journal, with compact offsets, fingerprints, turn boundaries and
-dependency positions in memory. Concurrent subscribers with the same native
-data needs share the reader and journal. On unchanged single-file Codex
-history, paging writes only the newly loaded records to the end of the
-journal. A separate ordered index lets existing readers keep their previous
-positions and share the physical bytes. The last owner closes the temporary file.
+The live reader writes normalized records to an anonymous temporary journal
+with offsets, fingerprints, turn boundaries and dependency positions in
+memory. Subscribers with the same native data needs share this reader.
+Paging in the Viewer never prepends to it. A Codex page before the live
+journal has its own temporary journal. Overlapping views share immutable
+records, and the last owner releases that page and its file. Going back to an
+evicted page reads only the missing range from the provider. A temporary
+SQLite index with a 64 KiB page-cache target keeps numeric source boundaries
+and absolute event positions for visited pages. It has no transcript text.
+The live journal and its indexes still account for records appended since
+opening the reader. Other providers can journal the entire source at open.
 
 Each reader reserves a slot during initialization. Subscribers to that
 reader share one initializer. Unrelated sessions do not wait on that
@@ -75,8 +100,13 @@ With native inspection enabled, the embedded Codex journal keeps a
 record's original envelope only if it produced events and every sibling
 permits inspection. A duplicate with no events still occupies a record
 position. Its unused native body can exceed the entire record limit, so
-the Viewer drops that body before journal encoding. Public subscriptions
-and socket clients use a separate reader for complete native records.
+the Viewer drops that body before journal encoding. For large paginated
+tool results duplicated by canonical items, the decoder borrows inline
+image URLs while validating the row. This also applies to event-only live
+appends and the activity index. The reader releases line buffers larger
+than 1 MiB as soon as the row is complete. Legacy records, malformed outputs
+and calls associated with questions or goals still take the full path.
+Raw subscriptions can request complete native records, including duplicates.
 
 The display keeps fields needed by the timeline and grouping, including
 shell exit status, cancellation and the presence of encrypted reasoning.
@@ -89,12 +119,15 @@ use one read batch at a time. Neither path retains a decoded detail cache
 after the request.
 
 Generation-scoped event keys use stable source positions. Lazy Codex ranges
-start at an opaque positive anchor, so prepending unchanged normalized history
-does not renumber existing cards, details or translations. The embedded host
-can share the Viewer's immutable suffix when the generation, revision and
-window positions agree. A changed file or inherited history takes the verified
-rebuild path.
+start at an opaque positive anchor. Moving the window preserves the keys
+of overlapping cards, details and translations. Codex reading slots use
+segment, byte position and observation index so the reading line can survive
+a host restart. The reader verifies source and lineage guards before it
+publishes a page.
 The follower stays live on the committed window if the earlier request fails.
+If a raw reader needs a wider rebuild, it checks the overlapping IDs in
+journal batches and restores changed event counts only after every ID
+matches. The live reader keeps no second list of per-record digests.
 A replacement changes the generation and clears affected caches. The explicit
 `has_earlier` flag controls loading; positive positions do not imply missing history. A separate
 presentation slot can restore trajectory disclosure after a replacement; it
@@ -105,9 +138,10 @@ the last committed window.
 ## Modes and limits
 
 Automatic and indexed Local mode share the same embedded window reader and
-native index watches; neither starts a redundant managed Relay child. External mode uses the additive
-`follow_window` snapshot request and requires an updated snapshot server.
-Legacy `follow` and row-based event-page requests still expose full history.
+native index watches. External mode uses snapshot protocol 3 with
+`follow_latest` and `read_window`. The public `follow_window` request still
+supports explicit expansion. Full history remains available through
+`follow` and row-based event-page requests.
 
 Selected indexed sessions have a separate wakeup from sidebar discovery.
 JSONL readers watch the selected file. SQLite readers on macOS, Linux,

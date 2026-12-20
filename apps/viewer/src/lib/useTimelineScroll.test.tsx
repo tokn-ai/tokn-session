@@ -107,6 +107,9 @@ interface HarnessOptions {
   session_key: string | null;
   initial_page_loaded: boolean;
   last_event?: string;
+  has_newer?: boolean;
+  on_older?: () => void;
+  on_newer?: () => void;
 }
 
 function TimelineHarness({
@@ -139,7 +142,9 @@ function TimelineHarness({
           if (element) layout.attachViewport(element);
         }}
         onScroll={scroll.onScroll}
-        onWheel={(event) => scroll.noteUserScroll(event.deltaY < 0)}
+        onWheel={scroll.wheel}
+        onTouchStart={scroll.touch}
+        onTouchMove={scroll.touch}
       >
         <div data-testid="content" ref={scroll.contentRef}>{layout.rows.map(renderRow)}</div>
       </div>
@@ -195,6 +200,96 @@ afterEach(() => {
 });
 
 describe("useTimelineScroll", () => {
+  it("pages only toward the approached edge, preserving an overlapping row in both directions", () => {
+    const on_older = vi.fn(), on_newer = vi.fn();
+    const timeline = mountTimeline(undefined, { on_older, on_newer });
+    timeline.readAt(350);
+    expect(on_older).not.toHaveBeenCalled();
+    timeline.readAt(30);
+    expect(on_older).toHaveBeenCalledOnce();
+    const original = timeline.layout.rows;
+    timeline.layout.rows = [
+      { key: "older-a", top: 0, height: 200 }, { key: "older-b", top: 200, height: 200 },
+      ...original.slice(0, 3).map((row) => ({ ...row, top: row.top + 400 })),
+    ];
+    timeline.commit({ has_newer: true });
+    fireEvent.scroll(timeline.viewport);
+    timeline.resize();
+    advanceAnimationFrame();
+    expect(timeline.viewport.scrollTop).toBe(430);
+    expect(on_newer).not.toHaveBeenCalled();
+    timeline.readAt(800);
+    expect(on_newer).toHaveBeenCalledOnce();
+    expect(timeline.on_follow_change).not.toHaveBeenCalledWith(true);
+    timeline.layout.rows = original;
+    timeline.commit({ has_newer: false });
+    expect(timeline.viewport.scrollTop).toBe(400);
+    timeline.readAt(800);
+    expect(timeline.on_follow_change).toHaveBeenLastCalledWith(true);
+    expect(on_older).toHaveBeenCalledOnce();
+  });
+
+  it("loads from a wheel gesture on an unscrollable page without a resize loop", () => {
+    const on_older = vi.fn(), on_newer = vi.fn();
+    const layout = new TimelineLayout();
+    layout.viewport_height = layout.height;
+    const timeline = mountTimeline(layout, { has_newer: true, on_older, on_newer });
+    timeline.resize();
+    fireEvent.wheel(timeline.viewport, { deltaX: 80, deltaY: -1 });
+    advanceAnimationFrame();
+    fireEvent.wheel(timeline.viewport, { ctrlKey: true, deltaY: 100 });
+    advanceAnimationFrame();
+    fireEvent.wheel(timeline.viewport, { shiftKey: true, deltaY: -100 });
+    advanceAnimationFrame();
+    expect(on_older).not.toHaveBeenCalled();
+    expect(on_newer).not.toHaveBeenCalled();
+    fireEvent.wheel(timeline.viewport, { deltaY: -100 });
+    advanceAnimationFrame();
+    timeline.commit();
+    timeline.resize();
+    expect(on_older).toHaveBeenCalledOnce();
+    expect(on_newer).not.toHaveBeenCalled();
+    fireEvent.wheel(timeline.viewport, { deltaY: 100 });
+    advanceAnimationFrame();
+    expect(on_newer).toHaveBeenCalledOnce();
+    expect(timeline.on_follow_change).not.toHaveBeenCalledWith(true);
+  });
+
+  it.each([true, false])("pages once when a commit processes the wheel before its frame (short page %s)", (short) => {
+    const layout = new TimelineLayout();
+    if (short) layout.viewport_height = layout.height;
+    const on_newer = vi.fn();
+    const timeline = mountTimeline(layout, { has_newer: true, on_newer });
+    fireEvent.wheel(timeline.viewport, { deltaY: 1000 });
+    timeline.viewport.scrollTop = layout.height;
+    timeline.commit();
+    fireEvent.scroll(timeline.viewport);
+    advanceAnimationFrame();
+    expect(on_newer).toHaveBeenCalledOnce();
+  });
+
+  it("recognizes a vertical swipe on a short page without treating pinch or pan as navigation", () => {
+    const on_older = vi.fn(), on_newer = vi.fn();
+    const layout = new TimelineLayout();
+    layout.viewport_height = layout.height + 100;
+    const { viewport } = mountTimeline(layout, { has_newer: true, on_older, on_newer });
+    const a = { clientX: 80, clientY: 80 }, b = { clientX: 80, clientY: 150 };
+    fireEvent.touchStart(viewport, { touches: [a] });
+    fireEvent.touchMove(viewport, { touches: [{ clientX: 150, clientY: 85 }] });
+    fireEvent.touchMove(viewport, { touches: [a, b] });
+    advanceAnimationFrame();
+    expect(on_older).not.toHaveBeenCalled();
+    expect(on_newer).not.toHaveBeenCalled();
+    fireEvent.touchStart(viewport, { touches: [a] });
+    fireEvent.touchMove(viewport, { touches: [b] });
+    advanceAnimationFrame();
+    expect(on_older).toHaveBeenCalledOnce();
+    fireEvent.touchStart(viewport, { touches: [b] });
+    fireEvent.touchMove(viewport, { touches: [a] });
+    advanceAnimationFrame();
+    expect(on_newer).toHaveBeenCalledOnce();
+  });
+
   it("bounds row measurements and coalesces bookmark writes while scrolling a long history", () => {
     const layout = new TimelineLayout();
     layout.rows = Array.from({ length: 1200 }, (_, i) => ({ key: `row-${i}`, top: i * 80, height: 80 }));

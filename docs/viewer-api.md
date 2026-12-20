@@ -147,9 +147,9 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-Hosted `GET /api/v1/health` reports Viewer protocol `5`. Clients check it
+Hosted `GET /api/v1/health` reports Viewer protocol `6`. Clients check it
 before starting an event stream. `POST /api/v1/sdk_info` reports SDK protocol
-`37` on both listeners. Deploy matching builds of the host and clients.
+`38` on both listeners. Deploy matching builds of the host and clients.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
 `{}`. Responses use the shared viewer-core models. Supported commands:
@@ -247,8 +247,8 @@ resources when the source changes without a matching base. A content-only
 revision can change an inspector even when the timeline text is identical.
 
 For a one-shot read, use `load_event_page` with `window_mode: "retained"` and
-`direction: "backward"` to receive the full retained window, initially the
-latest three turns. `window_mode: "earlier"` with the previous cursor extends
+`direction: "backward"` to receive the full retained window, initially
+targeting the latest three turns. `window_mode: "earlier"` with the previous cursor extends
 that window by three turns and returns the expanded window.
 Both window modes require explicit `direction: "backward"` and omit `offset`;
 omitting direction selects the legacy default `forward` and is rejected.

@@ -55,6 +55,7 @@ interface ConversationProps {
   follow_error?: string | null;
   has_older: boolean;
   has_newer: boolean;
+  window_cursor?: string;
   total_events: number | null;
   history_status: SessionHistoryStatus | null;
   inspector_open: boolean;
@@ -127,6 +128,7 @@ export function Conversation({
   follow_error = null,
   has_older,
   has_newer,
+  window_cursor,
   total_events,
   history_status,
   inspector_open,
@@ -166,11 +168,16 @@ export function Conversation({
   );
   const activityPages = trajectory_pages.get(session.session_key);
   const hiddenCount = events.length - visibleEvents.length;
+  const paging = is_loading_older || is_loading_newer;
   const scroll = useTimelineScroll({
     session_key: session.session_key,
     initial_page_loaded,
     last_event: events.length ? readingEventKey(events[events.length - 1]) : undefined,
     on_follow_change,
+    has_newer,
+    window_cursor,
+    on_older: !paging && has_older ? on_load_older : undefined,
+    on_newer: !paging && has_newer ? on_load_newer : undefined,
   });
 
   useLayoutEffect(() => {
@@ -191,6 +198,8 @@ export function Conversation({
   // A live response belongs at the latest end, never after a partial older page.
   const liveOutput = has_newer ? undefined : control.status?.live_output;
   const hasLiveOutput = Boolean(liveOutput?.parts.length);
+  // Messages and Final can both have empty pages during a long run of work.
+  const hasTimeline = events.length > 0 || hasLiveOutput || has_older || has_newer;
   const activity = sessionActivity(session);
 
   function jumpToLatest() {
@@ -264,16 +273,21 @@ export function Conversation({
             }
           }}
           onScroll={scroll.onScroll}
-          onWheel={(event) => {
-            if (event.deltaY !== 0) scroll.noteUserScroll(event.deltaY < 0);
-          }}
-          onTouchMove={() => scroll.noteUserScroll()}
+          onWheel={scroll.wheel}
+          onTouchStart={scroll.touch}
+          onTouchMove={scroll.touch}
           onPointerDown={(event) => {
             if (event.target === event.currentTarget) scroll.noteUserScroll();
           }}
           onKeyDown={(event) => {
-            if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+            if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+              || !event.currentTarget.contains(event.target as Node)
               || (event.target as Element).closest("input, textarea, select, [contenteditable], [role=slider]")) return;
+            if (event.key === " " && event.target === event.currentTarget) {
+              scroll.noteUserScroll(event.shiftKey);
+              return;
+            }
+            if (event.shiftKey) return;
             if (event.key === "End" && showLatest && !(event.target as Element).closest("button, a")) {
               event.preventDefault();
               jumpToLatest();
@@ -287,13 +301,13 @@ export function Conversation({
               Showing last loaded history while live updates retry: {follow_error}
             </div>
           ) : null}
-          {is_loading && !hasLiveOutput && events.length === 0 ? (
+          {is_loading && !hasTimeline ? (
             <div className="timeline-loading">
               <LoadingRows count={5} />
             </div>
           ) : null}
 
-          {!is_loading && error && !hasLiveOutput && events.length === 0 ? (
+          {!is_loading && error && !hasTimeline ? (
             <StateView
               action_label="Try again"
               message={error}
@@ -303,15 +317,15 @@ export function Conversation({
             />
           ) : null}
 
-          {!is_loading && !error && !hasLiveOutput && events.length === 0 ? (
+          {!is_loading && !error && !hasTimeline ? (
             <StateView
               message="The provider returned a valid session with no normalized events."
               title="No events in this session"
             />
           ) : null}
 
-          {events.length > 0 || hasLiveOutput ? (
-            <div className="timeline" aria-label="Session event timeline" ref={scroll.contentRef}>
+          {hasTimeline ? (
+            <div className="timeline" aria-label="Session event timeline" ref={scroll.contentRef} data-reading-window={window_cursor}>
               {history_status && history_status !== "complete" ? (
                 <div className="history-notice" role="status">
                   This provider exposes only part of the subagent history.
@@ -328,7 +342,7 @@ export function Conversation({
               {has_older ? (
                 <button
                   className="page-button"
-                  disabled={is_loading_older}
+                  disabled={paging}
                   onClick={loadOlder}
                   type="button"
                 >
@@ -336,9 +350,10 @@ export function Conversation({
                 </button>
               ) : null}
 
-              {hiddenLabel && !visibleEvents.length && !hasLiveOutput && (
+              {!visibleEvents.length && !hasLiveOutput && (
                 <p className="event-filter-notice" role="status">
-                  No events match this filter in the loaded range. {hiddenLabel}
+                  {hiddenLabel ? `No events match this filter in the loaded range. ${hiddenLabel}`
+                    : "No messages in this part of the conversation. Scroll to continue reading."}
                 </p>
               )}
 
@@ -385,8 +400,8 @@ export function Conversation({
               {has_newer ? (
                 <button
                   className="page-button"
-                  disabled={is_loading_newer}
-                  onClick={on_load_newer}
+                  disabled={paging}
+                  onClick={() => { scroll.pause(); on_load_newer(); }}
                   type="button"
                 >
                   {is_loading_newer ? "Loading newer events…" : "Load newer events"}

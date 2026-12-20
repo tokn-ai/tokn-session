@@ -52,8 +52,11 @@ the screen. The request counts include a further 250 ms of follow-up work.
 On macOS and Linux, `host_rss_bytes` samples resident memory for the Viewer
 host after the follow-up interval. It is null when unavailable. The sample
 excludes Firefox and can miss brief peaks within the action. Use
-`--pages 100` to continue until the beginning or the profiler's page limit.
-Work and Inspector rows appear only when their controls are available.
+`--pages 1000` to continue until the beginning or the profiler's page limit.
+After opening work and Inspector where available, the profiler follows
+the newer cursor back toward the tail with the same page limit. Each
+`earlier` or `newer` row reports the number of prompts and rows in the
+current window. These counts can decrease as pages leave memory.
 The profiler reports page exceptions and HTTP errors for each action.
 `image_errors` counts the subset of API errors from lazy image requests,
 which can finish after the originating action. The profiler still exits
@@ -132,6 +135,9 @@ respectively. Host resident memory sampled during those reads peaked at
 projections and temporary allocations.
 
 ### Large Codex windows
+
+These measurements cover the earlier, growing history window. For the
+current paging model see [sliding Codex windows](#sliding-codex-windows).
 
 The 432 MiB figure was the highest host RSS sample while paging through
 the 144 MiB session. The first open read only the last three prompts
@@ -230,6 +236,99 @@ matched the previous release on items, groups and all three orders in
 Final, Messages, Steps and All after normalizing session and generation
 keys. All still returns the requested detail payloads. On the plain
 session that first response alone was 10.1 MiB.
+
+### Sliding Codex windows
+
+The 162 MiB measurement above was a lifetime high-water mark for the
+release host. Reaching the first prompt used to keep all intervening
+events, their indexes and their display items reachable. During an update
+the old and new revisions could overlap. The 57 MiB of live Rust
+allocations at rest excluded that transient work and unused allocator
+pages. Neither figure describes the cost of simply opening the file.
+
+Each [reading window](viewer-session-cache.md#history-windows) now holds
+up to two adjacent pages. The shared live reader follows the tail
+independently. Scrolling reuses the overlap and drops the far page when
+its last reader leaves. Small numeric bookmarks on disk let the reader
+reopen that range in either direction. The browser releases unused image
+URLs, expanded details and timeline rows as they leave the window.
+
+The reader targets three prompts, 4 MiB of decoded input or 2,048 records
+per page, whichever comes first at a safe execution boundary. In the
+144 MiB session, counting only prompts let one page span 10,334 events.
+The largest source page now holds 1,372 events. A long execution, an
+unresolved dependency or a source without checkpoints can still require
+more memory. The live journal indexes records appended since opening.
+
+Five pairs of release runs per file alternated order against `cfe650b`
+with build and test jobs idle. Each run used a fresh local host, index
+and Firefox context, opened the latest page, paged to the beginning,
+expanded work and opened Inspector. The first two rows use macOS
+`time -l` for the host process. The next two are samples after the
+250 ms follow-up interval. All exclude Firefox. The older 162 MiB result
+and this baseline came from different runs.
+
+| Median per run | 144 MiB plain, before | After | 73 MiB compressed, before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Peak host RSS | 150.6 MiB | 39.9 MiB | 115.2 MiB | 78.7 MiB |
+| Peak host memory footprint | 104.0 MiB | 25.5 MiB | 63.4 MiB | 41.8 MiB |
+| Host RSS at open | 24.3 MiB | 25.9 MiB | 29.5 MiB | 27.9 MiB |
+| Host RSS at oldest page | 147.9 MiB | 36.1 MiB | 95.4 MiB | 43.7 MiB |
+| Most mounted timeline rows while paging | 429 | 33 | 300 | 24 |
+| Earlier page requests | 12 | 35 | 29 | 34 |
+| Median click to frame per earlier page | 251 ms | 94 ms | 106 ms | 72 ms |
+| Sum of earlier page waits | 3.73 s | 4.17 s | 3.54 s | 3.00 s |
+| Host instructions over the run | 20.1 billion | 15.9 billion | 15.3 billion | 11.7 billion |
+
+The plain file's peak RSS ranged from 130.9 to 158.8 MiB before and
+38.4 to 42.3 MiB after. Smaller pages reduced the typical wait per move
+in every pair. The extra requests raised the median time to traverse the
+entire plain file by 0.44 s. The totals exclude the follow-up interval.
+
+Another five pairs per file ran alongside verification jobs. The plain
+file's median peak RSS fell from 142.0 to 39.2 MiB and total page waits
+fell from 13.02 to 9.75 s. For the archive, peak RSS fell from 95.9 to
+73.1 MiB while sampled opening RSS rose from 30.6 to 38.6 MiB. The
+compressed input needs a sequential decode and the activity reader can
+be indexing concurrently. Opening samples varied substantially with load.
+
+Nine additional alternating pairs on the 144 MiB file stopped after the
+first page, with the build and test jobs idle. Both builds made one open
+request, mounted 15 rows and used about 25 MiB RSS. Median click to frame
+was 128 ms before and 114 ms after. The new build was faster in five pairs
+and ranged from 89 to 297 ms. Time to first response was nearly identical
+at 59 and 60 ms. These runs show a similar opening cost for both builds.
+
+A separate counting allocator trace on the plain session covered two
+round trips. Live Rust allocations were 3.5 MiB at open, at most 6.5 MiB
+between pages, then 3.1 and 3.0 MiB at the two returns to recent work.
+Including temporary work, the peak was 9.9 MiB. On the compressed session the
+largest settled reading was 3.7 MiB, with a 19.5 MiB transient peak.
+Stack traces showed large row buffers and duplicate image results in the
+background activity reader. Borrowing their URLs and releasing oversized
+buffers after each row removed the extra owned copies. The raw line still
+needs space while the decoder validates it.
+
+The isolated host could not open four local image references per plain
+backward traversal. The profiler reports these as image errors and exits
+unsuccessfully after finishing the trace. All 37 plain and 88 compressed
+prompts were reached in every pair, with no other request or page errors.
+With native inspection enabled, an additional run replayed the final six
+plain records, visited all 37 prompts in both directions and peaked at
+41.3 MiB host RSS.
+
+A separate comparison against both a full native read and the streaming
+activity reader covered six plain and 50 compressed Codex sessions,
+including 13 with parent history. The activity reader validated 5,225
+duplicate image records without copying their image URLs.
+All 1,253 pages matched on ordered record IDs, event contents and prompt
+counts across 1,141,192 records, 711,339 events and 2,789 prompts. Reading
+each page again in the opposite direction produced the same result.
+In Firefox, the largest session (473 MiB) returned all 201 prompts in
+both directions and mounted at most 34 timeline rows. The instrumented
+host peaked at 55.6 MiB RSS. Live allocations settled at 4.0 MiB on open,
+4.4 MiB at the beginning and 3.7 MiB on return, with at most 9.8 MiB
+between moves. Its 12 image failures were unavailable local files.
 
 ### Rapid writes and folded work
 
@@ -590,10 +689,10 @@ and the source workload could have affected the result.
 
 ## Remaining work
 
-- Session residency and turn windows bound [retained histories](viewer-session-cache.md). Payloads outside the retained window
-  live in temporary disk journals. Initial/replacement parsing can still have
-  full-source transient allocations, and the selected-session memory target is
-  soft so explicitly loaded history does not disappear.
+- The [reading window](viewer-session-cache.md) bounds paged display history.
+  The live journal still indexes new appends and other providers can journal
+  entire histories. A large execution, an unresolved dependency or a source
+  without checkpoints can still raise memory during opening or replacement.
 - Embedded snapshot readers use bounded typed frames. The disk journal and
   external TCP frames still encode records, and materializing an explicitly
   requested large window still costs memory.

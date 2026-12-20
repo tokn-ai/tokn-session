@@ -22,6 +22,9 @@ pub struct UpdateScope {
   /// Pin the initial turn so live appends extend, rather than slide, the view.
   #[serde(default)]
   pub turn_key: Option<String>,
+  /// Reopen this same reading window across level changes and reconnects.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub window_cursor: Option<String>,
   #[serde(default)]
   pub group_keys: Vec<String>,
 }
@@ -229,6 +232,13 @@ pub(super) fn project_from(projection: &mut Projection, scope: &mut UpdateScope,
   };
   if suffix.is_none() && scope.history != HistoryScope::Retained {
     scope.turn_key = semantic.get(start).map(|item| item.key().to_owned());
+    // Another tab may already be following a wider live window. Page from
+    // this tab's first prompt, including when the shared journal starts at 0.
+    if semantic[..start].iter().any(Semantic::starts_prompt)
+      && let Some(first) = scope.turn_key.as_deref().and_then(super::position)
+    {
+      page["previous_cursor"] = json!(crate::service::history_cursor_at(first, super::source_generation(page)));
+    }
   }
   let selected = &semantic[start..];
   let by_key: HashMap<_, _> = selected.iter().enumerate().map(|(i, item)| (item.key(), i)).collect();

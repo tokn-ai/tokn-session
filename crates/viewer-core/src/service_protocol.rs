@@ -8,7 +8,7 @@ use tokn_session_core::{Provider, SessionHeader};
 
 use crate::RelayRecord;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_SERVICE_ENDPOINT: &str = "tcp://127.0.0.1:5557";
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Bound record encoding before assembling a separately bounded wire frame.
@@ -47,6 +47,23 @@ pub enum Action {
     retain_from: Option<usize>,
     before_event: Option<usize>,
   },
+  /// Viewer-only follower that rolls forward as new turns arrive.
+  FollowLatest {
+    session_key: String,
+  },
+  /// A one-shot read under the active follower's generation.
+  ReadWindow {
+    session_key: String,
+    generation: String,
+    seek: WindowSeek,
+  },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSeek {
+  Before(usize),
+  At(usize),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -63,6 +80,10 @@ pub enum Frame {
   CatalogEnd {
     warnings: Vec<String>,
   },
+  Page {
+    anchor: usize,
+    next: Option<usize>,
+  },
   Begin {
     generation: String,
     revision: String,
@@ -73,6 +94,7 @@ pub enum Frame {
     /// Generation-scoped anchor; positive values need not imply older history.
     event_offset: usize,
     has_earlier: bool,
+    model_baseline: Option<tokn_session_core::ModelObservation>,
   },
   Record {
     edit: tokn_session_engine::RecordEdit,

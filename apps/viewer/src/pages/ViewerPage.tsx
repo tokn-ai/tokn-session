@@ -249,6 +249,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           expanded_activity_keys={viewer.expandedActivityKeys}
           expanded_activities={viewer.expandedActivities}
           has_newer={viewer.newerCursor !== null}
+          window_cursor={viewer.windowCursor}
           has_older={viewer.olderCursor !== null}
           history_status={viewer.historyStatus}
           initial_page_loaded={viewer.initialPageLoaded}

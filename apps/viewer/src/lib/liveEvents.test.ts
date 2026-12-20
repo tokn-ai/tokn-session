@@ -13,7 +13,7 @@ describe("complete work loading", () => {
     const response: EventPageResponse = { ...page(["a"]), history_status: "complete" };
     const load = vi.fn().mockResolvedValue(response);
     expect(await refreshEventWindow("session", load)).toBe(response);
-    expect(load).toHaveBeenCalledExactlyOnceWith({ session_key: "session", window_mode: "retained", direction: "backward" });
+    expect(load).toHaveBeenCalledExactlyOnceWith({ session_key: "session" });
   });
 
   it("assembles every transport page before resolving, including both sides", async () => {

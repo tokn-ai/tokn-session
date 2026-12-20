@@ -22,8 +22,10 @@ it("requires an explicit file and source together and bounds work before launch"
     ["--source", "pi"], ["--file", "a"], ["--source", "constructor", "--file", "a"],
     ["--source", "dsh", "--file", "a.zst", "--replay-lines", "1"],
     ["--source", "zcode", "--file", "a.jsonl", "--replay-lines", "1"],
-    ["--runs", "0"], ["--pages", "-1"], ["--row", "1.5"], ["--pages", "101"],
+    ["--runs", "0"], ["--pages", "-1"], ["--row", "1.5"], ["--pages", "1001"],
   ]) await expect(profileOptions(args)).rejects.toThrow();
+  const settings = await profileOptions(["--source", "codex", "--file", "rollout.jsonl", "--pages", "1000"]);
+  expect(settings.pages).toBe(1_000);
 });
 
 it("replays only the private copy and removes the directory after the run", async () => {

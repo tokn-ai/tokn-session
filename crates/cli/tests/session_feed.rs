@@ -101,6 +101,15 @@ async fn local_daemon_delivers_a_typed_feed_with_backfill_follow_and_release() {
       .count(),
     6
   );
+  assert!(!feed.load_earlier().await.unwrap());
+  assert!(!feed.load_newer().await.unwrap());
+  let oldest = feed
+    .view()
+    .timeline()
+    .find(|row| row.summary == "prompt 0")
+    .unwrap()
+    .event_key
+    .clone();
   let id = feed.view().cursor().subscription_id.clone();
   prompt(&mut file, 6);
   tokio::time::timeout(Duration::from_secs(12), async {
@@ -110,22 +119,44 @@ async fn local_daemon_delivers_a_typed_feed_with_backfill_follow_and_release() {
         .await
         .unwrap()
         .expect("daemon closed before delivering the append");
-      let Some(last) = view.timeline().next_back() else {
-        continue;
-      };
-      if last.summary == "prompt 6" {
-        assert_eq!(view.observations().next_back().unwrap().event["text"], "prompt 6");
-        assert_eq!(view.detail(&last.event_key).unwrap().event["text"], "prompt 6");
-        assert_eq!(
-          view.semantic().filter(|i| i.summary.is_some()).count(),
-          view.timeline().count()
-        );
+      if view.state().next_cursor.is_some() {
+        assert_eq!(view.timeline().next_back().unwrap().summary, "prompt 5");
+        assert!(view.detail(&oldest).is_some());
         break;
       }
     }
   })
   .await
   .expect("no session update for appended record");
+  assert!(feed.load_newer().await.unwrap());
+  let view = feed.view();
+  assert_eq!(view.cursor().subscription_id, id);
+  assert!(view.detail(&oldest).is_none());
+  let last = view.timeline().next_back().unwrap();
+  assert_eq!(last.summary, "prompt 6");
+  assert_eq!(view.observations().next_back().unwrap().event["text"], "prompt 6");
+  assert_eq!(view.detail(&last.event_key).unwrap().event["text"], "prompt 6");
+  assert_eq!(
+    view.semantic().filter(|i| i.summary.is_some()).count(),
+    view.timeline().count()
+  );
+  assert!(feed.load_earlier().await.unwrap());
+  assert!(feed.view().detail(&oldest).is_some());
+  feed.jump_to_latest().await.unwrap();
+  assert!(feed.view().state().next_cursor.is_none());
+  assert!(feed.view().detail(&oldest).is_none());
+  assert_eq!(feed.view().timeline().next_back().unwrap().summary, "prompt 6");
+  prompt(&mut file, 7);
+  tokio::time::timeout(Duration::from_secs(12), async {
+    while let Some(view) = feed.next().await.unwrap() {
+      if view.timeline().next_back().is_some_and(|row| row.summary == "prompt 7") {
+        return;
+      }
+    }
+    panic!("feed closed before the live prompt");
+  })
+  .await
+  .expect("Jump to latest did not resume follow");
   assert_eq!(first.timeline().next_back().unwrap().summary, "prompt 5");
   feed.close().await.unwrap();
   assert_eq!(

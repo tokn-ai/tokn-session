@@ -80,7 +80,30 @@ pub struct Events {
 
 const CHECKPOINT_INTERVAL: usize = 128;
 
+/// A page of immutable source records without a second set of logical items.
+/// Adjacent windows can reuse the overlap and assemble across its boundaries.
+#[derive(Clone, Default)]
+pub struct RecordBatch(Source);
+
+impl RecordBatch {
+  pub fn push(&mut self, record: NormalizedRecord, bytes: usize) -> Result<(), String> {
+    self.0.append(record, bytes)
+  }
+
+  pub fn event_count(&self) -> usize {
+    self.0.events.len()
+  }
+
+  pub fn retained_bytes(&self) -> usize {
+    self.0.bytes
+  }
+}
+
 impl Events {
+  pub fn record_batch(&self) -> RecordBatch {
+    RecordBatch(self.source.clone())
+  }
+
   pub fn len(&self) -> usize {
     self.source.events.len()
   }
@@ -103,6 +126,11 @@ impl Events {
 
   pub fn records(&self) -> impl ExactSizeIterator<Item = RecordRef<'_>> {
     (0..self.source.records.len()).map(|i| self.source.record(i))
+  }
+
+  /// The record owning an observation, independent of the current page.
+  pub fn record_for_event(&self, index: usize) -> Option<RecordRef<'_>> {
+    self.source.owner(index)
   }
 
   pub fn native(&self, index: usize) -> Option<&Value> {
@@ -296,12 +324,26 @@ impl Transaction {
   /// Complete a freshly opened history range with an already validated
   /// immutable suffix. Rebuild logical items across the join on commit.
   pub fn append_retained(mut self, suffix: &Events) -> Result<Self, String> {
+    self.append_source(&suffix.source)?;
+    Ok(self)
+  }
+
+  pub fn append_batch(mut self, page: &RecordBatch) -> Result<Self, String> {
+    self.append_source(&page.0)?;
+    Ok(self)
+  }
+
+  fn append_source(&mut self, source: &Source) -> Result<(), String> {
     if self.previous_len != 0 || self.next_patch != 0 {
       return Err("Retained records require a fresh history range".into());
     }
-    self.staged.source.append_source(&suffix.source)?;
+    if self.staged.source.records.is_empty() {
+      self.staged.source = source.clone();
+    } else {
+      self.staged.source.append_source(source)?;
+    }
     self.appended = true;
-    Ok(self)
+    Ok(())
   }
 
   pub fn retained_bytes(&self) -> usize {

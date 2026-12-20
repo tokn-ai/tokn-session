@@ -42,12 +42,16 @@ function ImageResource({ session_key, event_key, revision, image, full = false, 
       .catch((failure) => { if (!cancelled) setResult({ observation, url: null, error: errorMessage(failure) }); });
     return () => { cancelled = true; resource.release(); };
   }, [current.cache, image.availability, revision, source, visible, retry, observation]);
+  const retryImage = () => {
+    current.cache.retry(source, revision);
+    setRetry((value) => value + 1);
+  };
   const label = image.name || "Recorded image";
   return <span ref={container} className={full ? "image-preview__body" : "message-image"}>
     {image.availability !== "available" ? <span className="message-image__status">{label}<br />Image unavailable</span>
       : visible_result?.url ? full ? <img src={visible_result.url} alt={label} />
         : <button aria-label={`Preview ${label}`} onClick={on_open} type="button"><img src={visible_result.url} alt={label} /></button>
-        : <span className="message-image__status" role="status">{visible_result?.error ? <>{label}<br />{visible_result.error}<br /><button type="button" className="text-button" onClick={() => setRetry((value) => value + 1)}>Retry image</button></> : visible ? "Loading image…" : "Image"}</span>}
+        : <span className="message-image__status" role="status">{visible_result?.error ? <>{label}<br />{visible_result.error}<br /><button type="button" className="text-button" onClick={retryImage}>Retry image</button></> : visible ? "Loading image…" : "Image"}</span>}
   </span>;
 }
 

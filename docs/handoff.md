@@ -6,9 +6,10 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 Begin with the [engine](../crates/session-engine/README.md), [source transactions](relay.md#local-snapshotfollow-service),
 [client delivery](viewer-session-updates.md) and [measurements](viewer-performance.md).
-Build the host, Viewer and SDK together. Snapshot protocol 2 carries ordered
-record edits, Viewer protocol 5 carries keyed resource and live-output updates,
-and SDK protocol 37 includes typed feeds. Normalized text declares `text_update`.
+Build the host, Viewer and SDK together. Snapshot protocol 3 carries ordered
+record edits and independent history reads. Viewer protocol 6 and SDK
+protocol 38 carry the reading window and live status in one subscription.
+Normalized text declares `text_update`.
 
 `SessionState` owns the observations and logical items for a committed session.
 Embedded readers pass typed frames through a bounded channel. Compatible SQLite
@@ -28,7 +29,7 @@ conversation contents. Embedded Codex windows retain presentation fields
 and a handle to the exact committed journal. Inspector and All read the
 original records there. Keep the journal, compact display and public
 snapshot paths distinct. See [window retention](viewer-session-cache.md)
-and the [large Codex measurements](viewer-performance.md#large-codex-windows).
+and the [large Codex measurements](viewer-performance.md#sliding-codex-windows).
 Full scans remain possible for SQLite change detection, inherited histories
 and changed cross-session dependencies.
 
@@ -47,11 +48,11 @@ matching subagents directly. The sidebar shares the active queue, search,
 providers and ordering. **Workspace** returns to the inbox. Cmd/Ctrl+K focuses
 session search on desktop and opens the drawer on phones. The conversation
 header can search loaded prompts. Readers can return to their previous position
-after a jump, including across live updates. Loaded earlier turns survive live
-refreshes and host recovery: smaller replacements backfill to the oldest loaded
-prompt before reaching the timeline. History pages count user prompts across
-promptless Codex executions; output arriving during backfill preserves existing
-event positions, and header-only prefixes do not create an extra page.
+after a jump, including across live updates. Scrolling toward either edge
+loads an adjacent page and drops the page on the far side.
+The overlapping page anchors the reading line. Each tab can read a different
+range while a shared follower tracks new output. History pages count visible
+prompts across promptless Codex executions. Header-only prefixes add no page.
 Empty Codex/Pi rollouts keep their indexed headers without background body reads;
 their first nonempty revision schedules normal indexing.
 User prompts, work disclosures,
@@ -468,7 +469,7 @@ first parent prompt through Queue admission. The daemon verifies support on
 the selected runtime before creating the native session. Prepared recovery
 matches the same set of names after restart. Saved permissions, ordinary
 child tools, and later prompts keep their existing native settings.
-SDK protocol 37 shares Send and exact input receipt preparation and
+SDK protocol 37 introduced shared Send and exact input receipt preparation and
 lookup across local and authorized hosted connections. The SDK can bind to
 an authenticated remote command sender. The desktop Viewer uses the SDK for
 local history, subscriptions, live interactions, session drafts, and runtime
@@ -809,13 +810,12 @@ catalog title and preview in their first snapshot so an unchanged first poll
 preserves the cached revision. Direct web, Hub web, Apell
 and remote desktop each use one scoped SSE stream per machine connection.
 Desktop Local uses the same commands through Tauri. Opening defaults to the
-latest three user turns at Steps. Groups, tool display payloads and source
+latest work at Steps. Groups, tool display payloads and source
 inspection remain independently demand-loaded.
-Source I/O and projection run outside the subscription registry lock. Initial
-source windows now contain three user turns plus dependency/attention context.
-Codex window readers scan backward to explicit turn starts and count normalized
-user prompts. An unchanged single-file history reads only the older range and
-retains its live decoder. A failed earlier page leaves the live follower on
+Source I/O and projection run outside the subscription registry lock. Pages target
+three prompts plus dependency and attention context. Codex also stops at
+a complete execution after 4 MiB of decoded input or 2,048 records. An
+earlier page reads only the missing range and retains the live decoder. A failed earlier page leaves the live follower on
 its last good window. Split tool outputs widen
 the range to their invocation; completed lifecycle snapshots do not. Inherited
 prefixes retain metadata/version/guard verification without normalizing their
@@ -1154,20 +1154,16 @@ pages expose `follow_error` while retaining last-good cards during follower retr
 
 ## Session snapshots
 
-The viewer now retains a three-user-turn initial history window in an
-eight-session LRU, with two lower-priority activity preloads scoped by each
-view's project/filter candidates. Explicit earlier loads and appended turns
-remain until session eviction. View leases protect selected sessions; a 64 MiB
-estimated byte target evicts unselected sessions. Older normalized records
-live in temporary disk journals with compact in-memory indexes, rather than
-full retained snapshots. Automatic and indexed Local share the window reader;
-Local starts no Relay child. External uses additive `follow_window` requests.
-Generation-scoped absolute keys keep prepends stable; legacy row APIs still
-load full history. See [session cache](viewer-session-cache.md) for policy,
-protocol details, and remaining transient-memory limits.
-Initial loads, live refreshes, and earlier-history requests explicitly send
-`direction: "backward"`; the TypeScript request union requires it for window
-modes. The Rust default remains `forward` for legacy row-pagination callers.
+The Viewer targets the latest three prompts and rolls the live display forward
+after six, subject to dependency and pending-question context. Each active
+history subscription owns up to two overlapping pages. Codex rereads evicted
+ranges from verified source boundaries kept in a temporary SQLite index.
+Only active page owners pin their journals. Releasing a subscription drops
+its reading window while preserving a bounded resume projection.
+The eight-session LRU protects selected sessions and supports two lower-priority
+activity preloads. Automatic and indexed Local share the window reader.
+External uses `follow_latest` and `read_window`. Raw history exports and the
+explicit `follow_window` API remain separate. See [session cache](viewer-session-cache.md).
 
 Activity preloads keep their slots while loading or actively changing; only
 settled preloads idle for 30 seconds can be replaced by another background
@@ -1272,9 +1268,9 @@ mode/endpoint/native changes clear it. External services are never terminated.
 Live updates refresh loaded timeline/trajectory items even when scrolled up,
 retaining the reading position; New activity jumps to latest. Reading positions
 persist locally for up to 200 machine/session pairs, using source-slot, type,
-timestamp, and viewport offset without transcript text. Reopening loads earlier
-retained turns as needed and restores the last reading line; newly appended
-replies do not move it to the end. Unchanged sessions last viewed at the end
+timestamp, viewport offset and an optional history cursor without transcript text.
+Reopening a paged view tries its saved cursor, then searches adjacent windows
+if the host lost the old generation. Unchanged sessions last viewed at the end
 resume following. Missing/replaced anchors keep the recent window and fall back to recent context
 with following paused; exhausted bookmark searches never publish the oldest
 backfilled page as the opening position. Jump to latest remains available while paused and acknowledges

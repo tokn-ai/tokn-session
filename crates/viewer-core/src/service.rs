@@ -86,7 +86,9 @@ mod timeline;
 use timeline::*;
 mod trajectory_state;
 mod windows;
-pub(crate) use windows::{DisplayImage, FoldedWork, SemanticRow, UpdatePayloads, WorkMember};
+pub(crate) use windows::{
+  DisplayImage, FoldedWork, ReadingWindow, SemanticRow, UpdatePayloads, WorkMember, history_cursor_at,
+};
 mod zcode_mcp_apply;
 mod zcode_subagent_config;
 pub use zcode_mcp_apply::{
@@ -3125,7 +3127,7 @@ impl ViewerService {
   ) -> Result<TrajectoryEventPage, String> {
     let limit = bounded_limit(request.limit)?;
     let locator = decode_session_key(&request.session_key)?;
-    let loaded = self.load_verified(&locator)?;
+    let loaded = self.load_for_item(&locator, &request.trajectory_key)?;
     let identity = self.window_identity(&locator, &loaded, request.trajectory_key.starts_with("window.v1."))?;
     let local_key = identity.local_key(&request.trajectory_key)?;
     let start_source_event_index = decode_trajectory_key(&local_key)?;
@@ -3167,7 +3169,7 @@ impl ViewerService {
 
   pub fn load_event_detail(&self, request: LoadEventDetailRequest) -> Result<EventDetail, String> {
     let locator = decode_session_key(&request.session_key)?;
-    let loaded = self.load_verified(&locator)?;
+    let loaded = self.load_for_item(&locator, &request.event_key)?;
     let identity = self.window_identity(&locator, &loaded, request.event_key.starts_with("window.v1."))?;
     let local_key = identity.local_key(&request.event_key)?;
     let (detail, native_envelope) = self.load_event_detail_local(&locator, &mut loaded.inspect(), local_key)?;
@@ -3299,6 +3301,20 @@ impl ViewerService {
       "relay_native_records",
     )
     .map(Some)
+  }
+
+  fn load_for_item(&self, locator: &SessionLocator, key: &str) -> Result<Arc<DisplaySession>, String> {
+    let latest = self.load_verified(locator)?;
+    if key.starts_with("window.v1.")
+      && let Some((_, position)) = key.rsplit_once('.')
+      && let Ok(index) = usize::from_str_radix(position, 16)
+      && let Some(reading) = self.relay.reading_at(locator, index)
+    {
+      // As for the tail, the caller validates the full generation and item
+      // type before using this absolute position.
+      return Ok(reading);
+    }
+    Ok(latest)
   }
 
   fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<DisplaySession>, String> {

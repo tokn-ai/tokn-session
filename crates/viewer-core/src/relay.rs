@@ -18,6 +18,7 @@ use std::{
 };
 
 use crate::display_session::DisplaySession;
+use crate::service_source::viewport::{Seek, Viewport};
 use crate::{
   service_client::{Connection, RelaySubscription, load_catalog_from},
   service_protocol::CatalogEntry,
@@ -66,6 +67,7 @@ impl Drop for PreviousSubscription {
 struct SnapshotIdentity {
   loaded: Weak<DisplaySession>,
   window: WindowInfo,
+  reading: bool,
 }
 
 /// Earlier history is optional. A failed request belongs to the waiting
@@ -658,6 +660,105 @@ impl ViewerRelay {
     })
   }
 
+  pub(crate) fn viewport(
+    &self,
+    locator: &SessionLocator,
+    tail: &DisplaySession,
+    info: &WindowInfo,
+    seek: Seek,
+  ) -> Result<Viewport, String> {
+    if let Some(source) = &tail.source {
+      let reader = source
+        .reader
+        .upgrade()
+        .ok_or("Session reader unavailable; refresh before paging")?;
+      return reader.lock().map_err(|_| "Session reader lock poisoned")?.viewport(
+        tail,
+        &info.generation,
+        info.event_offset,
+        seek,
+      );
+    }
+    let (connection, key) = {
+      let state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
+      let connection = state.connection.clone().ok_or("Session reader unavailable")?;
+      let entry = state
+        .entries
+        .as_ref()
+        .and_then(|entries| entries.iter().find(|row| matches_locator(row, locator)))
+        .ok_or("Session is no longer in the index")?;
+      (connection, entry.key.clone())
+    };
+    let generation = info.generation.clone();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let read = tokio::spawn(async move {
+      let page = RelaySubscription::read_window(&connection, key, generation, seek).await;
+      let _ = sender.send(page);
+    });
+    let (snapshot, anchor, next) = receiver.recv_timeout(Duration::from_secs(12)).map_err(|_| {
+      read.abort();
+      "Timed out waiting for a Relay page"
+    })??;
+    if snapshot.loaded.reference.id != locator.session_id || snapshot.loaded.reference.path != locator.source_path {
+      return Err("Relay page does not belong to this session".into());
+    }
+    Ok(Viewport {
+      display: Arc::new(DisplaySession::new(snapshot.loaded, None)),
+      start: snapshot.event_offset,
+      anchor,
+      has_earlier: snapshot.has_earlier,
+      next,
+    })
+  }
+
+  /// Subscriptions own their reading windows. The relay keeps weak lookup
+  /// entries only, so scrolling never moves another client's live follower.
+  pub(crate) fn remember_window(
+    &self,
+    locator: &SessionLocator,
+    loaded: &Arc<DisplaySession>,
+    window: WindowInfo,
+  ) -> Result<(), String> {
+    let mut state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
+    let session = state
+      .sessions
+      .get_mut(locator)
+      .filter(|session| session.window.generation == window.generation)
+      .ok_or("History changed while paging")?;
+    session.identities.retain(|identity| identity.loaded.strong_count() > 0);
+    session.identities.push(SnapshotIdentity {
+      loaded: Arc::downgrade(loaded),
+      window,
+      reading: true,
+    });
+    Ok(())
+  }
+
+  pub(crate) fn reading_at(&self, locator: &SessionLocator, position: usize) -> Option<Arc<DisplaySession>> {
+    let state = self.state.lock().ok()?;
+    let session = state.sessions.get(locator)?;
+    // The same slot may also occur on a paused tab's last page. The
+    // displayed live revision owns any later changes to overlapping tools.
+    if let Some(latest) = &session.displayed
+      && session.identities.iter().any(|id| {
+        !id.reading
+          && std::ptr::eq(id.loaded.as_ptr(), latest.as_ref())
+          && position
+            .checked_sub(id.window.event_offset)
+            .is_some_and(|i| i < latest.events.len())
+      })
+    {
+      return None;
+    }
+    session.identities.iter().rev().find_map(|id| {
+      if !id.reading || id.window.generation != session.window.generation {
+        return None;
+      }
+      let local = position.checked_sub(id.window.event_offset)?;
+      id.loaded.upgrade().filter(|display| local < display.events.len())
+    })
+  }
+
   /// A duplicate wake can arrive after open has already advanced the display.
   /// Only the exact immutable image is reusable, and only while healthy.
   pub(crate) fn is_current_display(&self, locator: &SessionLocator, image: &Weak<DisplaySession>) -> bool {
@@ -814,6 +915,7 @@ impl ViewerRelay {
         session.identities.push(SnapshotIdentity {
           loaded: Arc::downgrade(&loaded),
           window: session.window.clone(),
+          reading: false,
         });
         session.loaded = Some(loaded);
         session.error = None;
@@ -839,12 +941,17 @@ impl ViewerRelay {
     inspection: &mut crate::display_session::Inspection<'_>,
   ) -> Result<Option<serde_json::Value>, String> {
     let state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
-    if !state
-      .sessions
-      .get(locator)
-      .and_then(|session| session.displayed.as_ref())
-      .is_some_and(|current| std::ptr::eq(current.as_ref(), inspection.display))
-    {
+    if !state.sessions.get(locator).is_some_and(|session| {
+      session
+        .displayed
+        .as_deref()
+        .is_some_and(|current| std::ptr::eq(current, inspection.display))
+        || session.identities.iter().any(|id| {
+          id.reading
+            && id.window.generation == session.window.generation
+            && std::ptr::eq(id.loaded.as_ptr(), inspection.display)
+        })
+    }) {
       return Ok(None);
     }
     drop(state);

@@ -1,6 +1,6 @@
 // Runs only in the profiler's isolated browser. Never return response bodies,
 // selectors containing event keys, or any text from the conversation.
-export type Action = "inbox" | "open" | "replay" | "earlier" | "work" | "inspect";
+export type Action = "inbox" | "open" | "replay" | "earlier" | "newer" | "work" | "inspect";
 
 interface Sample {
   action: Action;
@@ -41,6 +41,7 @@ export function installProbe() {
   let work_id = "";
   let count = 0;
   let prompts = 0;
+  let previous_window: string | null | undefined;
 
   // The browser transport decodes SSE messages with JSON.parse. Observe a
   // session update before React processes it, without retaining the payload.
@@ -65,6 +66,7 @@ export function installProbe() {
       previous_text = action === "replay" ? last?.textContent ?? null : null;
       count = rows.length;
       prompts = document.querySelectorAll("[data-reading-prompt]").length;
+      previous_window = document.querySelector(".timeline")?.getAttribute("data-reading-window");
       started = performance.now();
       previous_frame = started;
       sample = { action, max_frame_gap_ms: 0 };
@@ -98,19 +100,24 @@ export function installProbe() {
     if (sample.commit_ms !== undefined) return;
     const rows = document.querySelectorAll(".timeline > [data-reading-slot]");
     const prompt_count = document.querySelectorAll("[data-reading-prompt]").length;
+    const cursor = document.querySelector(".timeline")?.getAttribute("data-reading-window");
+    const moved = cursor && cursor !== previous_window;
     switch (sample.action) {
       case "inbox":
         if (!document.querySelector(".inbox-row")) return;
         break;
       case "open":
-        if (!rows.length) return;
+        if (!rows.length && !document.querySelector(".timeline .event-filter-notice")) return;
         break;
       case "replay":
         if (sample.stream_ms === undefined || (rows.length === count && rows[rows.length - 1] === last &&
             previous_text === last?.textContent)) return;
         break;
       case "earlier":
-        if (!rows.length || (prompt_count <= prompts && rows[0] === first)) return;
+        if (!moved && (!rows.length || (prompt_count <= prompts && rows[0] === first))) return;
+        break;
+      case "newer":
+        if (!moved && (!rows.length || rows[rows.length - 1] === last)) return;
         break;
       case "work":
         if (!document.getElementById(work_id)?.matches(":not([hidden])")) return;
@@ -121,6 +128,7 @@ export function installProbe() {
         break;
     }
     previous_text = null;
+    first = last = null;
     sample.commit_ms = Math.round(performance.now() - started);
     sample.rows = rows.length;
     sample.prompts = prompt_count;
@@ -129,5 +137,6 @@ export function installProbe() {
     requestAnimationFrame(() => requestAnimationFrame(() => {
       if (current === sample) sample.frame_ms = Math.round(performance.now() - started);
     }));
-  }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["hidden"] });
+  }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true,
+    attributeFilter: ["hidden", "data-reading-window"] });
 }

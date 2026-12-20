@@ -1,29 +1,60 @@
 //! The embedded Viewer keeps presentation data in memory. An inspector reads
 //! the exact committed record from the same immutable journal as the display,
 //! even if the provider file has since been replaced or the window widened.
-use std::borrow::Cow;
+use std::{
+  borrow::Cow,
+  sync::{Arc, Mutex, Weak},
+};
 
 use serde_json::Value;
 use tokn_session_core::{
   AgentEvent, NormalizedRecord, SessionHistoryStatus, SessionRef, ToolOperation, tool_output_exit_code,
 };
-use tokn_session_engine::{Events, SessionState};
+use tokn_session_engine::{Events, RecordBatch, SessionState};
 
 use crate::service_history::{History, SizedRecord};
+use crate::service_source::SessionReader;
 
 pub(crate) struct DisplaySession {
   pub reference: SessionRef,
   pub history_status: SessionHistoryStatus,
   pub events: Events,
-  source: Option<Box<WindowSource>>,
+  pub source: Option<Box<DisplayJournals>>,
 }
 
-/// Offset into this journal, independent of the absolute event keys used by
-/// clients. A cloned History pins committed extents, never the live file.
+/// Only the live follower can seek. A displayed page pins the exact journal
+/// it came from, without keeping the follower or the provider file alive.
 pub(crate) struct WindowSource {
   pub history: History,
   pub offset: usize,
   pub include_native: bool,
+  pub reader: Weak<Mutex<SessionReader>>,
+  pub compact_codex: bool,
+}
+
+pub(crate) struct DisplayJournals {
+  pub pages: Vec<Arc<DisplayPage>>,
+  pub include_native: bool,
+  pub reader: Weak<Mutex<SessionReader>>,
+  pub compact_codex: bool,
+}
+
+pub(crate) struct DisplayPage {
+  pub history: History,
+  pub offset: usize,
+  pub records: RecordBatch,
+}
+
+impl DisplayJournals {
+  fn locate(&self, mut index: usize) -> Result<(usize, &History, usize), String> {
+    for (number, page) in self.pages.iter().enumerate() {
+      if index < page.records.event_count() {
+        return Ok((number, &page.history, page.offset + index));
+      }
+      index -= page.records.event_count();
+    }
+    Err("Observation outside the displayed history".into())
+  }
 }
 
 impl WindowSource {
@@ -88,6 +119,18 @@ impl std::io::Write for PayloadSize {
 
 impl DisplaySession {
   pub fn new(state: SessionState, source: Option<Box<WindowSource>>) -> Self {
+    let source = source.map(|source| {
+      Box::new(DisplayJournals {
+        reader: source.reader,
+        include_native: source.include_native,
+        compact_codex: source.compact_codex,
+        pages: vec![Arc::new(DisplayPage {
+          history: source.history,
+          offset: source.offset,
+          records: state.events.record_batch(),
+        })],
+      })
+    });
     Self {
       reference: state.reference,
       history_status: state.history_status,
@@ -100,6 +143,7 @@ impl DisplaySession {
     Inspection {
       display: self,
       sequential: false,
+      page: 0,
       rows: Vec::new(),
       timing: crate::timing::Total::new("journal_details"),
     }
@@ -119,6 +163,7 @@ impl DisplaySession {
 pub(crate) struct Inspection<'a> {
   pub display: &'a DisplaySession,
   sequential: bool,
+  page: usize,
   rows: Vec<SizedRecord<NormalizedRecord>>,
   timing: crate::timing::Total,
 }
@@ -126,18 +171,18 @@ pub(crate) struct Inspection<'a> {
 impl Inspection<'_> {
   fn read(&mut self, index: usize) -> Result<(&NormalizedRecord, usize), String> {
     let source = self.display.source.as_ref().ok_or("Missing observation journal")?;
-    let position = source
-      .offset
-      .checked_add(index)
-      .filter(|&p| p < source.history.events)
-      .ok_or("Observation outside the displayed history")?;
+    let (page, journal, position) = source.locate(index)?;
+    if self.page != page {
+      self.page = page;
+      self.rows.clear();
+    }
     let mut row = self
       .rows
       .partition_point(|(record, start, _)| *start + record.events.len() <= position);
     if self.rows.get(row).is_none_or(|(_, start, _)| *start > position) {
       self.rows = self
         .timing
-        .measure(|| source.history.observations(position, self.sequential))?;
+        .measure(|| journal.observations(position, self.sequential))?;
       for (record, _, _) in &mut self.rows {
         // Test all siblings, including any before the first visible event.
         record.redact_native();
@@ -171,7 +216,7 @@ impl Inspection<'_> {
       AgentEvent::ToolCall(tool) => tool.output.is_some(),
       _ => false,
     };
-    if self.display.source.is_none() || !needs_body {
+    if !needs_body || !self.display.source.as_ref().is_some_and(|source| source.compact_codex) {
       return Ok(event);
     }
     let (record, slot) = self.read(index)?;
@@ -183,7 +228,7 @@ impl Inspection<'_> {
   }
 
   pub fn detail_tool<'a>(&mut self, operation: &'a ToolOperation) -> Result<Cow<'a, ToolOperation>, String> {
-    if self.display.source.is_none() || operation.output.is_none() {
+    if operation.output.is_none() || !self.display.source.as_ref().is_some_and(|source| source.compact_codex) {
       return Ok(Cow::Borrowed(operation));
     }
     // The assembler replaces the output on the last observation that

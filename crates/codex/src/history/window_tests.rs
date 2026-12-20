@@ -30,6 +30,100 @@ fn fixture(body: &str) -> (TempDir, PathBuf, CodexSessionSource) {
 }
 
 #[test]
+fn only_event_readers_skip_redundant_paginated_images() {
+  #[derive(Default)]
+  struct Inspector(Vec<NormalizedRecord>);
+  impl CodexHistoryPage for Inspector {
+    fn needs_empty_native(&self) -> bool {
+      false
+    }
+
+    fn begin(&mut self, _: &tokn_session_core::SessionRef) -> Result<(), String> {
+      self.0.clear();
+      Ok(())
+    }
+
+    fn push_record(&mut self, record: NormalizedRecord, _: usize) -> Result<(), String> {
+      self.0.push(record);
+      Ok(())
+    }
+  }
+
+  let (_directory, path, source) = fixture("");
+  let image = json!({"type":"input_image","image_url":format!("data:image/png;base64,{}", "A".repeat(128 * 1024))});
+  let duplicate = json!({"ordinal":2,"type":"response_item","payload":{
+    "type":"custom_tool_call_output","call_id":"picture","output":[{"type":"input_text","text":"done"},image]
+  }});
+  let mut invalid = duplicate.clone();
+  invalid["ordinal"] = json!(3);
+  invalid["payload"]["name"] = json!(false);
+  let input = [
+    json!({"ordinal":0,"type":"session_meta","payload":{"id":"lazy","history_mode":"paginated"}}),
+    json!({"ordinal":1,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"picture","name":"exec"}}),
+    duplicate.clone(),
+    invalid.clone(),
+    json!({"ordinal":4,"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}),
+  ];
+  std::fs::write(&path, input.into_iter().map(row).collect::<String>()).unwrap();
+  let reader = || CodexHistoryReader::new_window(path.clone(), true, 1024 * 1024, 1);
+  let mut raw = reader();
+  let records = raw.poll(&source).unwrap().unwrap().records;
+  assert_eq!(raw.stats().duplicate_image_rows, 0);
+  assert_eq!(records[2].native.as_ref(), Some(&duplicate));
+
+  let mut projected = reader();
+  let mut page = Inspector::default();
+  projected.open_window_into(&source, &mut page).unwrap();
+  assert_eq!(projected.stats().duplicate_image_rows, 1);
+  assert_eq!(records.len(), page.0.len());
+  assert_eq!(page.0[3].native.as_ref(), Some(&invalid));
+  for (original, displayed) in records.iter().zip(&page.0) {
+    assert_eq!(original.record_id, displayed.record_id);
+    assert_eq!(
+      serde_json::to_value(&original.events).unwrap(),
+      serde_json::to_value(&displayed.events).unwrap()
+    );
+    if displayed.events.is_empty() {
+      assert!(displayed.native.is_none());
+    } else {
+      assert_eq!(original.native, displayed.native);
+    }
+  }
+
+  // The background activity reader and the live tail see the same events
+  // as the raw reader, including malformed rows and newly appended results.
+  let mut activity = CodexHistoryProjectionReader::new(path.clone(), 1024 * 1024);
+  let mut live = CodexHistoryReader::new_window(path.clone(), false, 1024 * 1024, 1);
+  let mut compare = |expected: &[NormalizedRecord], skipped| {
+    let mut streamed = Vec::new();
+    activity.poll(&source, |_, record| streamed.push(record)).unwrap();
+    let tail = live.poll(&source).unwrap().unwrap();
+    assert_eq!(activity.stats().duplicate_image_rows, skipped);
+    assert_eq!(live.stats().duplicate_image_rows, skipped);
+    for rows in [streamed, tail.records] {
+      assert_eq!(rows.len(), expected.len());
+      for (actual, raw) in rows.iter().zip(expected) {
+        assert_eq!(actual.record_id, raw.record_id);
+        assert!(actual.native.is_none());
+        assert_eq!(
+          serde_json::to_value(&actual.events).unwrap(),
+          serde_json::to_value(&raw.events).unwrap()
+        );
+      }
+    }
+  };
+  compare(&records, 1);
+  let mut appended = duplicate;
+  appended["ordinal"] = json!(5);
+  let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+  writeln!(file, "{appended}").unwrap();
+  let delta = raw.poll(&source).unwrap().unwrap();
+  assert!(!delta.reset);
+  assert_eq!(delta.records[0].native.as_ref(), Some(&appended));
+  compare(&delta.records, 2);
+}
+
+#[test]
 fn earlier_paginated_window_skips_work_only_turns_and_injected_context_in_one_read() {
   let directory = TempDir::new().unwrap();
   let path = directory.path().join("rollout-prompts.jsonl");
@@ -151,6 +245,174 @@ fn prepending_pages_bounds_work_by_the_new_rows_and_preserves_the_append_cursor(
     serde_json::to_value(appended.records).unwrap(),
     serde_json::to_value(control.records).unwrap()
   );
+}
+
+#[test]
+fn detached_windows_cross_inherited_segments_and_reuse_decoded_storage_in_both_directions() {
+  let directory = TempDir::new().unwrap();
+  let parent = directory.path().join("rollout-parent-thread.jsonl");
+  let head = directory.path().join("rollout-active-thread.jsonl.zst");
+  let prompt = |i: usize, ordinal: usize| {
+    let id = format!("turn-{i}");
+    row(json!({"ordinal":ordinal,"type":"event_msg","payload":{"type":"task_started","turn_id":id}}))
+      + &row(json!({"ordinal":ordinal+1,"type":"event_msg","payload":{
+        "type":"item_completed","turn_id":id,"thread_id":"thread",
+        "item":{"type":"UserMessage","id":id,"content":[{"type":"text","text":format!("prompt {i}")}]}
+      }}))
+  };
+  let mut base = row(json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread","history_mode":"paginated"}}));
+  for i in 0..8 {
+    base += &prompt(i, i * 2 + 1);
+  }
+  std::fs::write(&parent, &base).unwrap();
+  let mut active = row(json!({"ordinal":17,"type":"session_meta","payload":{
+    "id":"thread","history_mode":"paginated",
+    "history_base":{"thread_id":"thread","end_ordinal_exclusive":17,"end_byte_offset":base.len()}
+  }}));
+  for i in 8..12 {
+    active += &prompt(i, i * 2 + 2);
+  }
+  std::fs::write(&head, zstd::stream::encode_all(active.as_bytes(), 0).unwrap()).unwrap();
+  let source = CodexSessionSource::new(Some(directory.path().into()));
+  let mut reader = CodexHistoryReader::new_window(head.clone(), true, 64 * 1024, 3)
+    .with_prompt_boundaries(CodexPageTarget {
+      decoded_bytes: 1024 * 1024,
+      records: 1024,
+    })
+    .with_scratch_reuse();
+  let mut records = reader.poll(&source).unwrap().unwrap().records;
+  let live = reader.window_boundary().unwrap();
+  let mut end = live;
+  let mut edges = Vec::new();
+  while !end.is_start() {
+    let mut earlier = Vec::new();
+    let start = reader.read_before_into(&source, end, 3, 3, &mut earlier).unwrap();
+    edges.push((end, start));
+    earlier.append(&mut records);
+    records = earlier;
+    end = start;
+  }
+  assert_eq!(edges.len(), 3);
+  let mut full = CodexHistoryReader::new(head, true, 64 * 1024);
+  assert_eq!(json!(records), json!(full.poll(&source).unwrap().unwrap().records));
+  for (end, start) in edges.into_iter().rev() {
+    assert_eq!(
+      reader.read_before_into(&source, end, 3, 3, &mut Vec::new()).unwrap(),
+      start
+    );
+  }
+  assert_eq!(reader.window_boundary(), Some(live));
+  assert_eq!(reader.stats().scratch_hits, 6);
+  assert_eq!(reader.stats().lineage_resolutions, 1);
+  std::fs::write(&parent, base.replace("prompt 2", "edited 2")).unwrap();
+  assert!(reader.read_before_into(&source, live, 3, 3, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn long_promptless_ranges_stop_at_the_next_whole_execution_and_replay_exactly() {
+  let body = (0..12).map(turn).collect::<String>();
+  let (_directory, path, source) = fixture(&body);
+  let full = CodexHistoryReader::new(path.clone(), true, 1024 * 1024)
+    .poll(&source)
+    .unwrap()
+    .unwrap()
+    .records;
+  for target in [
+    CodexPageTarget {
+      decoded_bytes: u64::MAX,
+      records: 4,
+    },
+    CodexPageTarget {
+      decoded_bytes: (turn(11).len() + 1) as u64,
+      records: u64::MAX,
+    },
+  ] {
+    let mut reader = CodexHistoryReader::new_window(path.clone(), true, 1024 * 1024, 3).with_prompt_boundaries(target);
+    let mut records = reader.poll(&source).unwrap().unwrap().records;
+    assert_eq!(records.len(), 6, "each execution contains three rows");
+    let mut end = reader.window_boundary().unwrap();
+    let mut pages = 1;
+    while !end.is_start() {
+      assert!(end.page_limited());
+      let mut page = Vec::new();
+      end = reader.read_before_into(&source, end, 3, 1, &mut page).unwrap();
+      assert_eq!(page.len(), 6 + usize::from(end.is_start()));
+      page.append(&mut records);
+      records = page;
+      pages += 1;
+    }
+    assert_eq!(pages, 6);
+    assert_eq!(json!(records), json!(full));
+  }
+}
+
+#[test]
+fn viewer_counts_multiple_prompts_in_one_execution_without_absorbing_an_extra_turn() {
+  let mut body = String::new();
+  for i in 0..5 {
+    body += &row(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":format!("task-{i}")}}));
+    for p in 0..=i % 2 {
+      body += &row(json!({"type":"event_msg","payload":{"type":"user_message","message":format!("prompt-{i}-{p}")}}));
+    }
+  }
+  let (_directory, path, source) = fixture(&body);
+  let mut reader =
+    CodexHistoryReader::new_window(path, false, 1024 * 1024, 3).with_prompt_boundaries(CodexPageTarget {
+      decoded_bytes: 1024 * 1024,
+      records: 1024,
+    });
+  let latest = reader.poll(&source).unwrap().unwrap();
+  assert_eq!(latest.records.len(), 5);
+  let end = reader.window_boundary().unwrap();
+  let mut earlier = Vec::new();
+  let before = reader.read_before_into(&source, end, 3, 1, &mut earlier).unwrap();
+  assert!(!before.is_start());
+  assert_eq!(earlier.len(), 5);
+  assert_eq!(reader.window_boundary(), Some(end));
+}
+
+#[test]
+fn detached_pages_can_be_reopened_out_of_order_without_moving_live_history() {
+  let body = (0..12).map(turn).collect::<String>();
+  let (_directory, path, source) = fixture(&body);
+  let budget = 3 * turn(11).len() + 160;
+  let mut reader = CodexHistoryReader::new_window(path.clone(), true, budget, 3);
+  let latest = reader.poll(&source).unwrap().unwrap();
+  let edge = reader.window_boundary().unwrap();
+  let mut before = edge;
+  let mut pages = Vec::new();
+  while !before.is_start() {
+    let mut page = Vec::new();
+    let start = reader.read_before_into(&source, before, 3, 3, &mut page).unwrap();
+    pages.push((before, start, page));
+    before = start;
+    assert_eq!(reader.window_boundary(), Some(edge));
+  }
+  assert_eq!(pages.len(), 3);
+  std::fs::OpenOptions::new()
+    .append(true)
+    .open(&path)
+    .unwrap()
+    .write_all(turn(12).as_bytes())
+    .unwrap();
+  for (end, start, expected) in pages.into_iter().rev() {
+    let stats = reader.stats();
+    let mut page = Vec::new();
+    assert_eq!(reader.read_before_into(&source, end, 3, 3, &mut page).unwrap(), start);
+    assert_eq!(
+      serde_json::to_value(page).unwrap(),
+      serde_json::to_value(expected).unwrap()
+    );
+    assert!(reader.stats().source_bytes_read - stats.source_bytes_read <= budget as u64);
+  }
+  let appended = reader.poll(&source).unwrap().unwrap();
+  assert!(!appended.reset);
+  assert_eq!(appended.reference.message_count, latest.reference.message_count + 1);
+  assert_eq!(appended.source_start, latest.source_start);
+  assert_eq!(appended.records.len(), 3);
+  std::fs::write(path, turn(0)).unwrap();
+  assert!(reader.read_before_into(&source, edge, 3, 3, &mut Vec::new()).is_err());
+  assert_eq!(reader.window_boundary(), Some(edge));
 }
 
 #[test]
@@ -446,6 +708,14 @@ fn token_and_rate_snapshots_have_the_same_rows_before_and_after_prepend() {
   let settings = row(json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
     "thread_settings":{"model_provider_id":"test","model":"model"}}}));
   for (reset, total, rate, expected) in [
+    // The model is in the first probe block but the previous token snapshot
+    // is in an earlier one. Both must survive a page boundary.
+    (
+      row(json!({"type":"unknown","payload":{"data":"x".repeat(24 * 1024)}})).repeat(4),
+      15,
+      limits(25),
+      (false, false),
+    ),
     (String::new(), 15, limits(25), (false, false)),
     (String::new(), 16, limits(25), (true, false)),
     (String::new(), 15, limits(35), (false, true)),
@@ -471,7 +741,7 @@ fn token_and_rate_snapshots_have_the_same_rows_before_and_after_prepend() {
   ] {
     let body = turn(0) + &snapshot(15, limits(25)) + &reset + &settings + &turn(1) + &snapshot(total, rate);
     let (_directory, path, source) = fixture(&body);
-    let mut reader = CodexHistoryReader::new_window(path, true, 64 * 1024, 1);
+    let mut reader = CodexHistoryReader::new_window(path, true, 256 * 1024, 1);
     let initial = reader.poll(&source).unwrap().unwrap();
     let record = initial.records.last().unwrap();
     assert_eq!(
@@ -525,6 +795,30 @@ fn checkpoint_crosses_many_small_rows_but_obeys_the_total_scan_limit() {
 }
 
 #[test]
+fn a_long_execution_does_not_repeat_the_same_model_when_paging() {
+  let start = |i: usize| row(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":format!("t{i}")}}));
+  let model = |i: usize| row(json!({"type":"turn_context","payload":{"turn_id":format!("t{i}"),"model":"same"}}));
+  let work = row(json!({"type":"unknown","payload":{"data":"x".repeat(24*1024)}})).repeat(192);
+  let (_directory, path, source) = fixture(&(start(1) + &model(1) + &work + &start(2) + &model(2)));
+  let limits = CodexHistoryLimits {
+    max_snapshot_bytes: 64 * 1024,
+    max_checkpoint_bytes: 8 * 1024 * 1024,
+    ..Default::default()
+  };
+  let mut reader = CodexHistoryReader::new_window_with_limits(path, false, limits, 1);
+  let page = reader.poll(&source).unwrap().unwrap();
+  assert_eq!(page.reference.model_baseline.unwrap().model.model_id, "same");
+  assert_eq!(reader.stats().rows_parsed, 2);
+  assert_eq!(page.records.len(), 2);
+  assert!(
+    page.records[1]
+      .events
+      .iter()
+      .all(|event| !matches!(event, AgentEvent::ProviderChanged(_)))
+  );
+}
+
+#[test]
 fn checkpoint_does_not_skip_an_unread_segment_to_seed_from_a_parent() {
   let directory = TempDir::new().unwrap();
   let scratch = crate::storage::CodexScratchBudget::default();
@@ -549,7 +843,11 @@ fn checkpoint_does_not_skip_an_unread_segment_to_seed_from_a_parent() {
   }
   let mut stats = CodexHistoryReadStats::default();
   let offset = lengths.iter().sum();
-  let baseline = window::baseline(&mut files, &lengths, offset, 64 * 1024, &work, &mut stats).unwrap();
+  let limits = CodexHistoryLimits {
+    max_record_bytes: 64 * 1024,
+    ..Default::default()
+  };
+  let baseline = window::baseline(&mut files, &lengths, offset, &limits, &work, &mut stats).unwrap();
   assert!(baseline.model.is_none());
   assert_eq!(stats.model_checkpoint_bytes_read, 64 * 1024);
 }

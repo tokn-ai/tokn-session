@@ -341,6 +341,17 @@ describe("Conversation quick filter", () => {
     expect(view.on_follow_change).not.toHaveBeenCalled();
   });
 
+  it("allows travel across pages without messages at this level", () => {
+    const view = props({ events: [], has_older: true, has_newer: true });
+    render(<Conversation {...view} />);
+    expect(screen.getByText(/No messages in this part/)).toBeInTheDocument();
+    expect(screen.queryByText("No events in this session")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier turns" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load newer events" }));
+    expect(view.on_load_older).toHaveBeenCalledOnce();
+    expect(view.on_load_newer).toHaveBeenCalledOnce();
+  });
+
   it("keeps paging and Inspector controls when every loaded event is filtered", () => {
     const view = props({ events: [event("Turn started"), event("Turn finished")],
       total_events: 250, has_older: true, has_newer: true, selected_event_key: "Turn started",

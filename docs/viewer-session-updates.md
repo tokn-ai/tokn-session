@@ -32,14 +32,17 @@ the lease while reading and reopens on a revision gap. See the
 [SDK example](../crates/sdk/README.md#follow-a-conversation).
 
 `open_session` registers live interest and returns a coherent timeline in
-one command. A cold open defaults to Steps and the latest three turns with
+one command. A cold open defaults to Steps and targets the latest three turns with
 collapsed groups. Opening a cached session paints its existing cards immediately
 and sends the previous subscription ID, generation, revision and SHA-256 state
 hash in `resume`.
 When the host can identify that exact projection, it sends changed items,
 removals, compact edits to each affected order and current state. An unchanged reopen sends zero
 timeline items. A missing or invalid baseline produces a snapshot in the same
-response. A separate `history_cursor` extends the retained history window.
+response. Send a returned `previous_cursor` or `next_cursor` as the one-shot
+`history_cursor` to move one page. Carry the returned `scope.window_cursor`
+on later reads of that range. To resume following, request `recent_turns`
+without a window cursor.
 Opening a group changes the requested group membership through the same command.
 
 Each session has its own publication lock. The registry tracks leases, open
@@ -70,10 +73,12 @@ that submit agent input are independent of reconnect and recovery.
 `release_session` retires a selected interest when the viewer switches away.
 The host keeps up to eight released projections within its existing memory
 budget. Changes to an inactive session do not produce timeline pushes for it.
-A host restart or eviction discards the corresponding resume baseline. Readers
-can explicitly request older history. The first open never searches older
-pages for a saved scroll anchor. New turns extend the retained window, and
-older outstanding questions retain their attention context.
+A host restart or eviction discards the corresponding resume baseline.
+A saved paged view tries its cursor first. If the generation changed,
+the Viewer walks overlapping windows until it finds the saved reading line
+or runs out of history. Ordinary first opens read the latest turns.
+While a tab reads an earlier page, new live output updates the session
+indicators and outstanding questions without moving the reading line.
 
 ## Session list
 
@@ -192,7 +197,7 @@ in addition to the existing bounded display replicas.
 
 ## Adapters and limits
 
-Viewer protocol revision 5 uses the same open, release, resource and renewal
+Viewer protocol revision 6 uses the same open, release, resource and renewal
 commands on Tauri and HTTP. The Hub transports HTTP-shaped commands and SSE
 through the encrypted connection. Shared grants restrict access to their
 explicit session keys and namespace subscription IDs per recipient and grant.
@@ -224,9 +229,11 @@ folded display objects. Native inspection is independently opt-in.
 Cold source loading happens before taking the shared subscription lock; snapshot
 capture and publication still share that lock. One slow cold session therefore
 does not hold up unrelated live subscriptions while its source reader starts.
-Codex window readers resolve lineage, scan backward to the latest explicit turn
-start, seed the normalizer from session metadata, and decode only that suffix.
-Earlier requests prepend three turns; ordinary polls retain the loaded range.
+Codex window readers resolve lineage and scan backward to an execution
+boundary. They seed the normalizer with preceding model and usage context
+and decode the selected range. Each history subscription holds at most
+two adjacent [pages](viewer-session-cache.md#history-windows). The shared
+live follower advances independently.
 Split tool results widen the source range to their invocation before publication,
 including late live outputs. Completed lifecycle items already contain their
 own display context. Dependency widening is bounded, with a full-reader fallback

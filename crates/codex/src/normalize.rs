@@ -2,6 +2,7 @@ mod async_replies;
 mod code_mode;
 mod communication;
 mod diagnostics;
+mod duplicate_outputs;
 mod goals;
 #[cfg(test)]
 mod image_tests;
@@ -38,6 +39,12 @@ pub(crate) fn is_canonical_prompt(payload: &Value) -> bool {
     && normalize_item_lifecycle(None, payload, Phase::Finished, None)
       .iter()
       .any(|event| matches!(event, AgentEvent::Message(m) if m.role == Role::User) && !event.is_hidden())
+}
+
+pub(crate) fn is_legacy_prompt(payload: &Value) -> bool {
+  async_replies::parse_payload(payload).is_none()
+    && (payload["message"].as_str().is_some_and(|text| !text.is_empty())
+      || !images::legacy_user_images(payload).is_empty())
 }
 
 const MAX_PENDING_CODE_MODE_CALLS: usize = 256;

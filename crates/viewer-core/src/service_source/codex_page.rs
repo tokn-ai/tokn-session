@@ -45,7 +45,34 @@ impl CodexEnvelope {
   }
 }
 
-pub(super) struct WindowPage<'a> {
+/// A live follower needs row positions for Relay delivery and reconciliation.
+/// A detached page can move trimmed rows directly into its immutable batch.
+pub(super) trait PageOutput {
+  fn reset(&mut self);
+  fn append(&mut self, rows: Vec<SizedRecord>) -> Result<(), String>;
+}
+
+impl PageOutput for WindowRows {
+  fn reset(&mut self) {
+    match self {
+      WindowRows::Full(rows) => rows.clear(),
+      WindowRows::Display(rows) => rows.clear(),
+    }
+  }
+
+  fn append(&mut self, mut rows: Vec<SizedRecord>) -> Result<(), String> {
+    match self {
+      WindowRows::Full(full) => full.append(&mut rows),
+      WindowRows::Display(display) => display.extend(rows.into_iter().map(|(mut row, start, _)| {
+        WindowSource::trim_record(&mut row.record);
+        (row.record, start)
+      })),
+    }
+    Ok(())
+  }
+}
+
+pub(super) struct WindowPage<'a, T = WindowRows> {
   previous: History,
   native: NativePayloads,
   session_id: String,
@@ -56,8 +83,7 @@ pub(super) struct WindowPage<'a> {
   batch: Vec<RelayRecord>,
   batch_bytes: usize,
   timing: crate::timing::Total,
-  rows: WindowRows,
-  shapes: Vec<RecordShape>,
+  output: T,
 }
 
 impl<'a> WindowPage<'a> {
@@ -67,8 +93,29 @@ impl<'a> WindowPage<'a> {
     cancel: Option<&'a CancellationToken>,
     display_only: bool,
   ) -> Self {
+    let output = if display_only {
+      WindowRows::Display(Vec::new())
+    } else {
+      WindowRows::default()
+    };
+    Self::stage(snapshot, snapshot.records.clone(), retained, cancel, output)
+  }
+}
+
+impl<'a, T: PageOutput> WindowPage<'a, T> {
+  pub fn detached(snapshot: &Snapshot, cancel: Option<&'a CancellationToken>, output: T) -> Result<Self, String> {
+    Ok(Self::stage(snapshot, History::new()?, None, cancel, output))
+  }
+
+  fn stage(
+    snapshot: &Snapshot,
+    previous: History,
+    retained: Option<&'a RetainedWindow>,
+    cancel: Option<&'a CancellationToken>,
+    output: T,
+  ) -> Self {
     Self {
-      previous: snapshot.records.clone(),
+      previous,
       native: snapshot.native,
       session_id: snapshot.entry.header.id.clone(),
       path: snapshot.entry.header.path.clone(),
@@ -82,12 +129,7 @@ impl<'a> WindowPage<'a> {
       } else {
         "journal_prepend"
       }),
-      rows: if display_only {
-        WindowRows::Display(Vec::new())
-      } else {
-        WindowRows::default()
-      },
-      shapes: Vec::new(),
+      output,
     }
   }
 
@@ -96,18 +138,11 @@ impl<'a> WindowPage<'a> {
       return Ok(());
     }
     let (draft, _) = self.draft.as_mut().expect("begin precedes the first batch");
-    let mut rows = self
+    let rows = self
       .timing
       .measure(|| draft.append(std::mem::take(&mut self.batch), self.cancel))?;
     self.batch_bytes = 0;
-    match &mut self.rows {
-      WindowRows::Full(full) => full.append(&mut rows),
-      WindowRows::Display(display) => display.extend(rows.into_iter().map(|(mut row, start, _)| {
-        WindowSource::trim_record(&mut row.record);
-        (row.record, start)
-      })),
-    }
-    Ok(())
+    self.output.append(rows)
   }
 
   pub fn staged_prefix(&mut self) -> Result<&Prefix, String> {
@@ -119,17 +154,21 @@ impl<'a> WindowPage<'a> {
       .ok_or_else(|| "Missing staged Codex page".to_owned())
   }
 
-  pub fn commit(mut self) -> Result<(History, WindowRows, Vec<RecordShape>), String> {
+  pub fn commit(mut self) -> Result<(History, T), String> {
     self.flush()?;
     let (prefix, _) = self.draft.ok_or("Missing staged Codex page")?;
     let history = self
       .timing
       .measure(|| prefix.commit(self.retained.map(|view| &view.events), self.cancel))?;
-    Ok((history, self.rows, self.shapes))
+    Ok((history, self.output))
   }
 }
 
-impl CodexHistoryPage for WindowPage<'_> {
+impl<T: PageOutput> CodexHistoryPage for WindowPage<'_, T> {
+  fn needs_empty_native(&self) -> bool {
+    self.native == NativePayloads::Records
+  }
+
   fn begin(&mut self, reference: &SessionRef) -> Result<(), String> {
     if reference.id != self.session_id {
       return Err("Codex session identity changed while reading a history page".into());
@@ -137,23 +176,20 @@ impl CodexHistoryPage for WindowPage<'_> {
     // A missing tool or goal dependency can restart the range before
     // publication. Discard both the tentative extents and their positions.
     self.draft = None;
-    match &mut self.rows {
-      WindowRows::Full(rows) => rows.clear(),
-      WindowRows::Display(rows) => rows.clear(),
-    }
+    self.output.reset();
     self.batch.clear();
     self.batch_bytes = 0;
-    self.shapes.clear();
     check_cancelled(self.cancel)?;
     let mut envelope = CodexEnvelope::new(reference, self.native);
     envelope.path.clone_from(&self.path);
-    self.draft = Some((Prefix::new(&self.previous)?, envelope));
+    let mut prefix = Prefix::new(&self.previous)?;
+    prefix.seed_model(&reference.model_baseline);
+    self.draft = Some((prefix, envelope));
     Ok(())
   }
 
   fn push_record(&mut self, record: NormalizedRecord, source_bytes: usize) -> Result<(), String> {
     let (_, envelope) = self.draft.as_ref().expect("begin precedes each row");
-    self.shapes.push(shape(&record));
     self.batch.push(envelope.wrap(record));
     self.batch_bytes = self.batch_bytes.saturating_add(source_bytes);
     if self.batch.len() == BATCH_ROWS || self.batch_bytes >= BATCH_BYTES {

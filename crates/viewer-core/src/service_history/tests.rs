@@ -23,6 +23,53 @@ fn turn(id: usize) -> RelayRecord {
 }
 
 #[test]
+fn a_rebuild_restores_changed_slots_only_after_the_whole_overlap_matches() {
+  let mut history = History::new().unwrap();
+  let input = (0..140).map(turn).collect::<Vec<_>>();
+  history.append(&input).unwrap();
+  assert_eq!(history.first_record_id().unwrap().as_deref(), Some("row:0"));
+  let mut wider = input.iter().map(|row| row.record.clone()).collect::<Vec<_>>();
+  wider[1].events.clear();
+  wider[139].record_id = "other".into();
+  assert!(!history.restore_event_slots(&mut wider, None).unwrap());
+  assert!(wider[1].events.is_empty());
+  wider[139].record_id = input[139].record.record_id.clone();
+  wider.push(turn(140).record);
+  assert!(history.restore_event_slots(&mut wider, None).unwrap());
+  assert_eq!(wider[1].events.len(), input[1].record.events.len());
+  assert_eq!(wider[140].record_id, "row:140");
+}
+
+#[test]
+fn model_context_precedes_the_slice_and_is_stable_across_appends() {
+  let model = |id: &str, origin: &str| json!({"type":"provider_changed", "provider":"codex", "model_id":id, "model_origin":origin});
+  let mut history = History::new().unwrap();
+  history.model_baseline = Some(ModelObservation {
+    model: ModelIdentity {
+      model_id: "first".into(),
+      model_provider: None,
+    },
+    origin: ModelOrigin::Request,
+  });
+  history
+    .append(&[record(
+      1,
+      json!([model("second", "request"), model("alias", "response")]),
+    )])
+    .unwrap();
+  let previous = history.clone();
+  history
+    .append(&[record(2, json!([model("third", "selection")]))])
+    .unwrap();
+  let id = |history: &History, offset| history.model_before(offset).unwrap().model.model_id;
+  assert_eq!(id(&history, 0), "first");
+  assert_eq!(id(&history, 1), "second");
+  assert_eq!(id(&history, 2), "second");
+  assert_eq!(id(&history, 3), "third");
+  assert_eq!(id(&previous, 3), "second");
+}
+
+#[test]
 fn journal_retains_offsets_instead_of_history_payloads_and_keeps_committed_prefixes() {
   let mut history = History::new().unwrap();
   history.append(&(0..10).map(turn).collect::<Vec<_>>()).unwrap();
@@ -122,6 +169,78 @@ fn batch_reads_honor_snapshot_bounds_large_records_and_replacement_sizes() {
     assert_eq!(start, snapshot.len());
     assert!(snapshot.read_batch_until(start, snapshot.len()).is_err());
   }
+}
+
+#[test]
+fn rolling_tail_and_bidirectional_reads_keep_complete_prompt_records() {
+  let mut history = History::new().unwrap();
+  history.append(&(0..6).map(turn).collect::<Vec<_>>()).unwrap();
+  let previous = history.clone();
+  assert_eq!(history.live_start(0), 0);
+  history.append(&[turn(6)]).unwrap();
+  let live = history.live_start(0);
+  assert_eq!(live, 4 * 4);
+  assert_eq!(previous.live_start(0), 0);
+  let before = history.page_before(live);
+  assert_eq!(before, 4);
+  assert_eq!(history.page_before(before), 0);
+  assert_eq!(history.page_end(before), live);
+  assert_eq!(history.page_end(live), history.events);
+  assert_eq!(previous.page_end(live), previous.events);
+  assert_eq!(history.page_context(before + 2, live), before);
+  // A scoped prompt cursor points at the user event inside the record.
+  assert_eq!(history.page_before(live + 1), before);
+}
+
+#[test]
+fn one_prompt_with_many_executions_rolls_and_pages_at_the_same_boundaries() {
+  let mut history = History::new().unwrap();
+  let limit = CODEX_PAGE.records as usize;
+  let work = |id| {
+    record(
+      id,
+      json!([{"type":"lifecycle","provider":"codex","turn_id":format!("work-{id}"),
+      "scope":"turn","phase":"started","native":{}}]),
+    )
+  };
+  history.append(&[turn(0)]).unwrap();
+  history.append(&(1..2 * limit).map(work).collect::<Vec<_>>()).unwrap();
+  let earlier = history.clone();
+  assert_eq!(history.live_start(0), 0);
+  history.append(&[work(2 * limit)]).unwrap();
+  let live = history.live_start(0);
+  assert_eq!(live, limit + 3);
+  assert_eq!(history.window_start(None, None), live);
+  assert_eq!(history.page_before(live), 0);
+  assert_eq!(history.page_end(0), live);
+  let next = history.page_end(live);
+  assert_eq!(next, live + limit);
+  assert_eq!(history.page_before(next), live);
+  assert_eq!(history.page_end(next), history.events);
+  assert_eq!(earlier.live_start(0), 0);
+  assert_eq!(earlier.page_end(live), earlier.events);
+}
+
+#[test]
+fn work_byte_limit_waits_for_an_execution_start_and_keeps_whole_records() {
+  let mut pages = WorkPages::default();
+  let mut entry = RecordIndex {
+    offset: 0,
+    length: CODEX_PAGE.decoded_bytes as usize,
+    event_start: 0,
+    events: 4,
+    fingerprint: None,
+  };
+  pages.append(&turn(0), &entry);
+  entry.event_start = 4;
+  pages.append(&record(1, json!([])), &entry);
+  assert!(pages.starts.is_empty());
+  pages.append(&turn(2), &entry);
+  assert_eq!(pages.starts, [4]);
+  assert_eq!(pages.live_start(8), 0);
+  entry.event_start = 8;
+  pages.append(&turn(3), &entry);
+  assert_eq!(pages.live_start(9), 4);
 }
 
 #[test]
@@ -230,6 +349,8 @@ fn tool_results_and_compaction_updates_retain_their_earlier_context() {
   assert!(initial_start > 4);
   let before_result = history.clone();
   history.append(&[record(8, json!([tool("result")]))]).unwrap();
+  assert_eq!(history.page_context(initial_start, before_result.events), initial_start);
+  assert_eq!(history.page_context(initial_start, history.events), 4);
   assert_eq!(
     history.context_start(initial_start),
     4,

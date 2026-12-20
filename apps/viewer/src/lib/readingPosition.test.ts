@@ -70,7 +70,7 @@ describe("reading positions", () => {
     const response = await loadReadingWindow("one", position, load, () => true);
     expect(response.events[0].slot_key).toBe("event.v1.1");
     expect(load).toHaveBeenCalledTimes(2);
-    expect(load).toHaveBeenLastCalledWith({ session_key: "one", window_mode: "earlier", direction: "backward", cursor: "older" });
+    expect(load).toHaveBeenLastCalledWith({ session_key: "one", history_cursor: "older" });
   });
 
   it("returns the recent window when a removed bookmark exhausts older history", async () => {

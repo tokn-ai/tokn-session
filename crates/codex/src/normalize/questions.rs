@@ -34,6 +34,10 @@ impl Default for RepliesNormalizer {
 }
 
 impl RepliesNormalizer {
+  pub(super) fn needs_output(&self, id: &str) -> bool {
+    self.requests.contains_key(id)
+  }
+
   pub(super) fn observe(&mut self, events: &[AgentEvent]) {
     for event in events {
       let AgentEvent::QuestionRequest(request) = event else {

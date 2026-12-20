@@ -42,6 +42,7 @@ function previewLine(event: EventSummary) {
 interface PageChanges {
   items: SessionItems;
   base?: SessionItems;
+  moved: boolean;
   changed: ReadonlySet<string>;
   resource_delta?: SessionUpdate["resource_delta"];
   level: ConversationUpdateLevel;
@@ -125,9 +126,14 @@ export class SessionDisplayCache {
     this.scopes.set(session_key, { ...scope, group_keys: recentGroups(scope.group_keys, keys) });
   }
 
-  includeHistory(session_key: string) {
-    const scope = this.scopes.get(session_key) ?? { history: "recent_turns" as const, group_keys: [] };
-    this.scopes.set(session_key, { ...scope, history: "retained" });
+  followLatest(session_key: string) {
+    const group_keys = this.scopes.get(session_key)?.group_keys ?? [];
+    this.scopes.set(session_key, { history: "recent_turns", group_keys });
+  }
+
+  restoreScope(session_key: string, scope?: SessionUpdateScope) {
+    if (scope) this.scopes.set(session_key, scope);
+    else this.followLatest(session_key);
   }
 
   select(session_key: string | null) {
@@ -175,7 +181,7 @@ export class SessionDisplayCache {
     const subscribed = (["messages", "steps", "all", "final"] as const).some((level) => {
       const key = this.key(session_key, level);
       const replica = this.replicas.get(key);
-      return replica && this.subscriptions.get(key) === replica.subscription_id && this.hasLiveLease(replica);
+      return replica && !replica.page.next_cursor && this.subscriptions.get(key) === replica.subscription_id && this.hasLiveLease(replica);
     });
     return subscribed ? this.running.get(session_key) : undefined;
   }
@@ -305,6 +311,7 @@ export class SessionDisplayCache {
     const eligible = (["messages", "steps", "all", "final"] as const)
       .map((level) => ({ level, replica: this.replicas.get(this.key(session_key, level)) }))
       .filter((entry): entry is { level: "messages" | "steps" | "all" | "final"; replica: Replica } => !!entry.replica
+        && !entry.replica.page.next_cursor
         && (currentGeneration === undefined || sourceGenerationFrom(entry.replica.page.source_revision) === currentGeneration));
     const complete = eligible.filter(({ level }) => level !== "final")
       .sort((left, right) => revision(left.replica) < revision(right.replica) ? 1 : revision(left.replica) > revision(right.replica) ? -1 : 0)[0];
@@ -322,7 +329,7 @@ export class SessionDisplayCache {
         if (!event || event.type !== "message" || event.role !== "assistant" || event.is_hidden) continue;
         const line = previewLine(event);
         if (!line) continue;
-        const slot = (event.slot_key ?? event.event_key).match(/(?:^|\.)event\.v1\.([0-9a-f]+)$/);
+        const slot = event.event_key.match(/(?:^|\.)event\.v1\.([0-9a-f]+)$/);
         const sourcePosition = slot ? Number.parseInt(slot[1], 16) : i;
         if (sourcePosition >= position) { position = sourcePosition; preview = line; }
         break;
@@ -335,7 +342,7 @@ export class SessionDisplayCache {
    * replicas. Retain only the bounded preview, never another history copy. */
   rememberLoadedPage(session_key: string, page: EventPageResponse) {
     this.rememberCurrentModel(session_key, page);
-    if (this.pageItems.has(page)) return;
+    if (page.next_cursor || this.pageItems.has(page)) return;
     let preview: string | null = null;
     for (let i = page.events.length - 1; i >= 0 && !preview; --i) {
       const event = page.events[i];
@@ -444,8 +451,23 @@ export class SessionDisplayCache {
     const { items, base, resource_delta, level } = applied;
     const acceptedKey = this.key(session_key, level);
     const previous = this.acceptedItems.get(acceptedKey);
+    if (applied.moved || (previous && previous.size > items.size)) {
+      this.resources.retain(session_key, (id) => items.has(id));
+      // A released level can no longer serve details from the previous
+      // window. Keep its proof only while the two levels cover the same rows.
+      for (const [key, other] of this.replicas) {
+        if (key === acceptedKey || other.session_key !== session_key
+          || other.page.scope?.window_cursor === page.scope?.window_cursor || this.subscriptions.has(key)) continue;
+        this.replicas.delete(key);
+        this.acceptedItems.delete(key);
+      }
+    }
     const changed = !previous || previous === items ? new Set<string>()
       : previous === base ? new Set(applied.changed) : changedResources(previous, items);
+    // Only the transition to this page needs its predecessor. In All that
+    // predecessor can contain the complete payloads of evicted turns.
+    applied.base = undefined;
+    applied.moved = false;
     const previousSource = this.acceptedSources.get(session_key);
     if (page.source_revision) {
       if (previousSource && previousSource !== page.source_revision) {
@@ -552,10 +574,12 @@ export class SessionDisplayCache {
     const { events, changed, projection } = next;
     const page: Replica["page"] = { ...update.state, events,
       ...(update.level === "messages" || update.level === "final" ? { total_events: events.length } : {}) };
+    if (page.next_cursor && previous && !previous.page.next_cursor) {
+      this.loadedPreviews.set(update.session_key, this.assistantPreview(update.session_key));
+    }
     if (update.state.scope) {
       const pendingScope = this.scopes.get(update.session_key);
       this.scopes.set(update.session_key, { ...update.state.scope,
-        history: pendingScope?.history === "retained" ? "retained" : update.state.scope.history,
         group_keys: update.snapshot && previous && previous.generation !== update.generation
           ? update.state.scope.group_keys : recentGroups(update.state.scope.group_keys, pendingScope?.group_keys ?? []),
       });
@@ -576,6 +600,8 @@ export class SessionDisplayCache {
     this.previewRevision += 1;
     if (!page.error && !page.follow_error) this.rememberCurrentModel(update.session_key, page);
     this.pageItems.set(page, { items: projection.items, base: previous?.items,
+      moved: previous?.page.scope?.window_cursor !== page.scope?.window_cursor
+        || !!previous && previous.page.scope?.turn_key !== page.scope?.turn_key,
       level: update.level, changed, resource_delta: update.snapshot ? undefined : update.resource_delta });
     this.replicas.delete(key);
     this.replicas.set(key, { session_key: update.session_key, subscription_id: update.subscription_id, generation: update.generation, revision: update.revision, state_hash: update.state_hash, ...projection, page });

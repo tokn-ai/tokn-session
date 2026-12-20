@@ -47,7 +47,7 @@ export async function profileOptions(args: string[]) {
   return {
     source, file, database, replay,
     row: integer(values.row ?? "0", 0, 1_000),
-    pages: integer(values.pages ?? "2", 0, 100),
+    pages: integer(values.pages ?? "2", 0, 1_000),
     runs: integer(values.runs ?? "1", 1, 100),
     native: values.native ?? false,
   };

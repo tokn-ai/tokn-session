@@ -7,7 +7,6 @@ use std::{
   time::SystemTime,
 };
 
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use tokn_session_core::{NormalizedRecord, Provider, SessionHeader, SessionRef};
 use tokn_session_engine::PromptTracker;
@@ -15,13 +14,14 @@ use tokn_session_opencode::{CompactRecord, OpenCodeCompactCache, OpenCodeSession
 
 use crate::{
   service_client::RetainedWindow,
-  service_history::{History, SizedRecord, check_cancelled},
+  service_history::{CODEX_PAGE, History, SizedRecord, check_cancelled},
   service_protocol::CatalogEntry,
 };
 use tokn_session_relay::{JsonlReader as FileState, RecordOperation, RelayRecord, SessionContext};
 
 mod codex_page;
 use codex_page::{CodexEnvelope, WindowPage};
+pub(crate) mod viewport;
 
 #[cfg(test)]
 mod tests;
@@ -54,14 +54,6 @@ impl Default for WindowRows {
 }
 
 impl WindowRows {
-  fn anchor(&self, base: usize) -> Option<(String, usize)> {
-    let id = match self {
-      Self::Full(rows) => &rows.first()?.0.record.record_id,
-      Self::Display(rows) => &rows.first()?.0.record_id,
-    };
-    Some((id.clone(), base))
-  }
-
   pub fn is_empty(&self) -> bool {
     match self {
       Self::Full(rows) => rows.is_empty(),
@@ -85,16 +77,6 @@ fn prompt_count(records: &[NormalizedRecord], limit: usize) -> usize {
     .filter_map(|(index, event)| prompts.observe(event, index))
     .take(limit)
     .count()
-}
-
-type RecordShape = ([u8; 32], usize);
-
-fn shape(record: &NormalizedRecord) -> RecordShape {
-  (Sha256::digest(record.record_id.as_bytes()).into(), record.events.len())
-}
-
-fn shapes(records: &[NormalizedRecord]) -> Vec<RecordShape> {
-  records.iter().map(shape).collect()
 }
 
 fn generation() -> String {
@@ -146,13 +128,10 @@ pub(crate) struct SessionReader {
   root: PathBuf,
   version: Vec<Option<FileVersion>>,
   codex_history: Option<tokn_session_codex::CodexHistoryReader>,
+  paging: viewport::Bookmarks,
   // Single-use transfer, never part of a snapshot. A subsequent publish
   // invalidates the page before any subscriber can take stale rows.
   opening_rows: WindowRows,
-  window_anchor: Option<(String, usize)>,
-  // One full anchor per window. Compare the remaining identities without
-  // retaining the same source path thousands of times.
-  window_shapes: Vec<RecordShape>,
   cancel: Option<CancellationToken>,
   pub snapshot: Snapshot,
 }
@@ -204,12 +183,19 @@ impl SessionReader {
       version: Vec::new(),
       codex_history: (entry.provider == Provider::Codex).then(|| {
         if window {
-          tokn_session_codex::CodexHistoryReader::new_window(
+          tokn_session_codex::CodexHistoryReader::new_window_with_limits(
             entry.header.path.clone(),
             native,
-            crate::service_protocol::MAX_MATERIALIZED_SOURCE_BYTES,
+            tokn_session_codex::CodexHistoryLimits {
+              max_snapshot_bytes: crate::service_protocol::MAX_MATERIALIZED_SOURCE_BYTES,
+              // The previous model can be a long execution away. Look back
+              // through small rows without retaining their payloads.
+              max_checkpoint_bytes: 32 * 1024 * 1024,
+              ..Default::default()
+            },
             crate::service_history::INITIAL_HISTORY_TURNS,
           )
+          .with_prompt_boundaries(CODEX_PAGE)
           .with_scratch_reuse()
         } else {
           tokn_session_codex::CodexHistoryReader::new(
@@ -219,9 +205,8 @@ impl SessionReader {
           )
         }
       }),
+      paging: Default::default(),
       opening_rows: WindowRows::default(),
-      window_anchor: None,
-      window_shapes: Vec::new(),
       cancel,
       snapshot: Snapshot {
         native: payloads,
@@ -279,6 +264,16 @@ impl SessionReader {
         let available = retained - self.snapshot.records.retained_turns(local);
         crate::service_history::HISTORY_TURNS.saturating_sub(available)
       }
+      Some(_)
+        if self.snapshot.records.events > 0
+          && self
+            .codex_history
+            .as_ref()
+            .and_then(|reader| reader.window_boundary())
+            .is_some_and(|edge| edge.page_limited()) =>
+      {
+        0
+      }
       Some(_) => crate::service_history::INITIAL_HISTORY_TURNS.saturating_sub(retained),
       None => usize::MAX,
     };
@@ -325,11 +320,8 @@ impl SessionReader {
           .event_base
           .checked_sub(staged.events())
           .ok_or("Codex history position overflow")?;
-        let (history, rows, mut prefix) = page.commit()?;
-        self.window_anchor = rows.anchor(base);
+        let (history, rows) = page.commit()?;
         fresh = Some(rows);
-        prefix.append(&mut self.window_shapes);
-        self.window_shapes = prefix;
         snapshot.records = history;
         snapshot.event_base = base;
         snapshot.has_earlier = start > 0;
@@ -357,6 +349,7 @@ impl SessionReader {
     let mut batch = crate::service_history::HISTORY_TURNS;
     let mut missing = needed;
     let mut retains_source = true;
+    let anchor = self.snapshot.records.first_record_id()?;
     // Probe candidates against the last published anchor. Never replace the
     // journal or rotate the generation for an intermediate work-only range.
     let update = loop {
@@ -372,7 +365,7 @@ impl SessionReader {
       if update.source_start.is_none_or(|start| start == 0) {
         break update;
       }
-      let Some((anchor, _)) = &self.window_anchor else {
+      let Some(anchor) = &anchor else {
         break update;
       };
       let Some(prefix) = update.records.iter().position(|record| record.record_id == *anchor) else {
@@ -386,7 +379,10 @@ impl SessionReader {
       }
       batch = batch.saturating_mul(2);
     };
-    self.commit_codex_history(update, retains_source)?;
+    let overlap = anchor
+      .filter(|_| retains_source)
+      .and_then(|id| update.records.iter().position(|record| record.record_id == id));
+    self.commit_codex_history(update, overlap)?;
     self.codex_history = Some(reader);
     Ok(())
   }
@@ -530,12 +526,10 @@ impl SessionReader {
     let reader = self.codex_history.as_mut().ok_or("Missing lazy Codex reader")?;
     let update = reader.open_window_into(&source, &mut page)?;
     let base = usize::try_from(update.source_start.unwrap_or(0)).map_err(|_| "Codex history position overflow")?;
-    let (history, rows, shapes) = page.commit()?;
+    let (history, rows) = page.commit()?;
     self.snapshot.records = history;
     self.snapshot.event_base = base;
     self.snapshot.has_earlier = base > 0;
-    self.window_anchor = rows.anchor(base);
-    self.window_shapes = shapes;
     self.opening_rows = rows;
     self.publish_codex(update.reference);
     Ok(())
@@ -546,7 +540,7 @@ impl SessionReader {
     let Some(update) = self.codex_history.as_mut().unwrap().poll(&source)? else {
       return Ok(false);
     };
-    let result = self.commit_codex_history(update, false);
+    let result = self.commit_codex_history(update, None);
     if result.is_err() {
       // Publication limits/identity checks can fail after decoding. Rebuild on
       // retry rather than losing this batch behind an advanced source cursor.
@@ -558,7 +552,7 @@ impl SessionReader {
   fn commit_codex_history(
     &mut self,
     mut update: tokn_session_codex::CodexHistoryUpdate,
-    retained: bool,
+    overlap_start: Option<usize>,
   ) -> Result<bool, String> {
     if update.reference.id != self.snapshot.entry.header.id {
       return Err("Relay session identity changed; refresh the catalog".into());
@@ -566,39 +560,24 @@ impl SessionReader {
     // The provider may resolve a selected plain path to a compressed sibling.
     // Keep the selected source identity on the wire across that transition.
     update.reference.path = self.snapshot.entry.header.path.clone();
-    let mut shapes = if update.source_start.is_some() || self.window_anchor.is_some() {
-      shapes(&update.records)
-    } else {
-      Vec::new()
-    };
     let mut base = self.snapshot.event_base;
-    let mut anchor = self.window_anchor.clone();
     let mut preserve = false;
     if update.reset {
-      if retained
-        && let Some((id, position)) = &anchor
-        && let Some(index) = update.records.iter().position(|record| record.record_id == *id)
-        && let Some(overlap) = shapes[index..].get_mut(..self.window_shapes.len())
-        && overlap.iter().zip(&self.window_shapes).all(|(new, old)| new.0 == old.0)
+      if let Some(index) = overlap_start
+        && self
+          .snapshot
+          .records
+          .restore_event_slots(&mut update.records[index..], self.cancel.as_ref())?
       {
-        // A bounded opening probe can miss the preceding model or usage.
-        // Keep the published event slots when wider context changes a row's
-        // deduplication. Both file guards and every overlapping ID must agree.
-        for (offset, (new, old)) in overlap.iter_mut().zip(&self.window_shapes).enumerate() {
-          if new.1 != old.1 {
-            let (original, _) = self.snapshot.records.read(offset)?;
-            update.records[index + offset].events = original.record.events;
-            new.1 = old.1;
-          }
-        }
-        base = position
-          .checked_sub(shapes[..index].iter().map(|(_, events)| events).sum::<usize>())
-          .ok_or("Codex history position overflow")?;
+        let added = update.records[..index]
+          .iter()
+          .map(|record| record.events.len())
+          .sum::<usize>();
+        base = base.checked_sub(added).ok_or("Codex history position overflow")?;
         preserve = true;
       } else {
         base = usize::try_from(update.source_start.unwrap_or(0)).map_err(|_| "Codex history position overflow")?;
       }
-      anchor = update.records.first().map(|record| (record.record_id.clone(), base));
     }
     let envelope = CodexEnvelope::new(&update.reference, self.snapshot.native);
     let records = update
@@ -614,11 +593,12 @@ impl SessionReader {
     self.opening_rows = WindowRows::default();
     self.snapshot.event_base = base;
     self.snapshot.has_earlier = update.source_start.is_some_and(|start| start > 0);
-    self.window_anchor = anchor;
     if update.reset {
-      self.window_shapes = shapes;
-    } else {
-      self.window_shapes.extend(shapes);
+      self
+        .snapshot
+        .records
+        .model_baseline
+        .clone_from(&update.reference.model_baseline);
     }
     self.publish_codex(update.reference);
     Ok(true)

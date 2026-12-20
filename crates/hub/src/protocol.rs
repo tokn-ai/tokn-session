@@ -5,6 +5,10 @@ use bytes::Bytes;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+// The portable client cannot import native storage. Check the handshake
+// version where the host has access to both sides of the protocol.
+const _: () = assert!(VIEWER_API_VERSION == tokn_session_storage::viewer_host::VIEWER_PROTOCOL_VERSION as u64);
+
 /// Queue slots cover all logical streams. A shared byte budget bounds the
 /// actual heap usage across slow recipients, independently of record counts.
 pub(crate) const RESPONSE_RECORD_SLOTS: usize = (RESPONSE_WINDOW + 2) * crate::secure::MAX_STREAMS + 2;

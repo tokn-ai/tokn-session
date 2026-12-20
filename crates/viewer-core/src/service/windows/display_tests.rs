@@ -140,6 +140,8 @@ fn compact_window_preserves_steps_outputs_and_all_observations() {
     history,
     offset: 0,
     include_native: false,
+    reader: Default::default(),
+    compact_codex: true,
   };
   let mut complete = Events::default().transaction();
   let mut compact = Events::default().transaction();
@@ -155,8 +157,9 @@ fn compact_window_preserves_steps_outputs_and_all_observations() {
   let service = service_with_session(loaded_session(vec![]));
   let mut full = DisplaySession::new(loaded_session(vec![]).into(), None);
   full.events = complete.commit();
-  let mut display = DisplaySession::new(loaded_session(vec![]).into(), Some(Box::new(source)));
-  display.events = compact.commit();
+  let mut state = tokn_session_engine::SessionState::from(loaded_session(vec![]));
+  state.events = compact.commit();
+  let display = DisplaySession::new(state, Some(Box::new(source)));
   assert!(display.inspect().native(1).unwrap().is_none());
   assert!(display.events.iter().any(AgentEvent::is_response_cancelled));
   let expected = project(&service, full);
@@ -180,6 +183,8 @@ fn explicit_null_output_clears_previous_progress_on_inspection() {
     history,
     offset: 0,
     include_native: false,
+    reader: Default::default(),
+    compact_codex: true,
   };
   source.compact(&mut row.record).unwrap();
   let display = DisplaySession::new(loaded_session(row.record.events).into(), Some(Box::new(source)));
@@ -208,6 +213,8 @@ fn detail_keeps_the_original_page_and_redacts_siblings_before_clipping() {
     history: history.clone(),
     offset: 1,
     include_native: true,
+    reader: Default::default(),
+    compact_codex: true,
   };
   let display = DisplaySession::new(
     loaded_session(vec![visible.clone(), visible.clone()]).into(),

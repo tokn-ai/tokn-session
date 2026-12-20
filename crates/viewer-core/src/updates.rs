@@ -20,7 +20,7 @@ mod order;
 use order::Order;
 use scope::Semantic;
 mod scope;
-use crate::service::DisplayImage;
+use crate::service::{DisplayImage, ReadingWindow};
 use tokn_session_engine::Revision;
 
 // Generated keys always end in the absolute hexadecimal source position,
@@ -31,6 +31,7 @@ fn position(id: &str) -> Option<usize> {
 
 pub(crate) struct ProjectionCursor {
   pub revision: Revision,
+  pub reading: Option<ReadingWindow>,
   pub pinned_after: Option<usize>,
   pub image: Option<DisplayImage>,
   pub group_change: Option<(String, usize)>,
@@ -58,7 +59,7 @@ pub struct OpenSessionRequest {
   pub session_key: String,
   #[serde(default)]
   pub level: UpdateLevel,
-  /// One-shot retained-history expansion, separate from the revision cursor.
+  /// One-shot move to an adjacent window, separate from the revision cursor.
   #[serde(default)]
   pub history_cursor: Option<String>,
   #[serde(default)]
@@ -200,6 +201,7 @@ struct Subscription {
   state_hash: String,
   source: Option<Revision>,
   image: Option<DisplayImage>,
+  reading: Option<ReadingWindow>,
   items: imbl::OrdMap<String, Arc<Value>>,
   item_bytes: usize,
   order: Order,
@@ -370,6 +372,10 @@ impl UpdateStore {
       && subscription.revision != 0
     {
       subscription.accessed = Instant::now();
+      // A resume proof needs the projected items, never the reader's pages.
+      if subscription.reading.take().is_some() {
+        subscription.measure_bytes();
+      }
       self.dormant.insert(id.to_owned(), subscription);
       if self.dormant.len() > MAX_DORMANT {
         Self::evict_oldest(&mut self.dormant);
@@ -427,6 +433,7 @@ impl Subscription {
       state_hash: String::new(),
       source: None,
       image: None,
+      reading: None,
       item_bytes: 0,
       items: Default::default(),
       order: Default::default(),
@@ -495,6 +502,10 @@ impl Subscription {
         .map(String::len)
         .sum::<usize>()
       + weight(&self.state)
+      + self
+        .reading
+        .as_ref()
+        .map_or(0, |reading| reading.view.display.events.retained_bytes())
       + self.item_bytes
       + self.order.bytes
       + self.semantic_order.bytes
@@ -601,6 +612,7 @@ impl Subscription {
     };
     Some(ProjectionCursor {
       revision,
+      reading: self.reading.clone(),
       pinned_after,
       group_change: None,
       image: if self.session_scope.is_none() {
@@ -614,13 +626,16 @@ impl Subscription {
   /// Acknowledged group changes can reuse earlier turns. Include removals
   /// as well as additions so evicted interests actually drop their children.
   fn group_cursor(&self, request: &OpenSessionRequest) -> Option<ProjectionCursor> {
-    if request.history_cursor.is_some() || request.level != UpdateLevel::Steps || !self.state["follow_error"].is_null()
+    if self.reading.is_some()
+      || request.history_cursor.is_some()
+      || request.level != UpdateLevel::Steps
+      || !self.state["follow_error"].is_null()
     {
       return None;
     }
     let old = self.request.scope.as_ref()?;
     let new = request.scope.as_ref()?;
-    if old.history != new.history || old.turn_key != new.turn_key {
+    if old.history != new.history || old.turn_key != new.turn_key || old.window_cursor != new.window_cursor {
       return None;
     }
     let before: HashSet<_> = old.group_keys.iter().collect();
@@ -646,11 +661,20 @@ impl Subscription {
       projection.details.clear();
     }
     if let Some(scope) = &mut self.request.scope {
+      if projection.suffix.is_some() && scope.history != HistoryScope::Retained {
+        projection.page["previous_cursor"] = self.state["previous_cursor"].clone();
+      }
+      scope.window_cursor = projection.reading.as_ref().map(|view| view.cursor.clone());
+      if scope.window_cursor.is_some() {
+        scope.history = HistoryScope::Retained;
+        scope.turn_key = None;
+      }
       scope::project_from(&mut projection, scope, all);
     }
     let Projection {
       source,
       image,
+      reading,
       suffix,
       invalidated_keys,
       page: mut state,
@@ -668,6 +692,8 @@ impl Subscription {
           invalidated_keys,
         });
     self.source = source;
+    self.reading = reading;
+    self.request.history_cursor = None;
     // A suffix can inherit a verified target revision, but cannot establish
     // a reusable image if the retained prefix was never checked.
     self.image = if suffix.is_none() || self.image.is_some() {
@@ -869,6 +895,7 @@ enum DisplayRow {
 struct Projection {
   source: Option<Revision>,
   image: Option<DisplayImage>,
+  reading: Option<ReadingWindow>,
   suffix: Option<usize>,
   invalidated_keys: Option<Vec<String>>,
   page: Value,
@@ -903,6 +930,7 @@ impl Projection {
     Self {
       source: self.source.clone(),
       image: self.image.clone(),
+      reading: self.reading.clone(),
       suffix: self.suffix,
       invalidated_keys: self.invalidated_keys.clone(),
       page: self.page.clone(),
@@ -971,6 +999,7 @@ impl Projection {
     Self {
       source: None,
       image: None,
+      reading: None,
       suffix: None,
       invalidated_keys: None,
       page,
@@ -1021,6 +1050,7 @@ impl Projection {
     Ok(Projection {
       source: payloads.revision,
       image: payloads.image,
+      reading: payloads.reading,
       suffix: payloads.suffix,
       invalidated_keys: payloads.invalidated_keys,
       page,
@@ -1100,6 +1130,12 @@ impl ViewerService {
     let _stage = crate::timing::stage("open_session");
     let resume = request.resume.take();
     if !self.valid_subscription_id(&request.subscription_id)
+      || request.history_cursor.as_ref().is_some_and(|s| s.len() > 320)
+      || request
+        .scope
+        .as_ref()
+        .and_then(|scope| scope.window_cursor.as_ref())
+        .is_some_and(|s| s.len() > 320 || !s.starts_with("at.history.v1."))
       || request.scope.as_ref().is_some_and(|s| s.group_keys.len() > 128)
       || resume.as_ref().is_some_and(|r| {
         !self.valid_subscription_id(&r.subscription_id) || r.generation.len() > 128 || r.revision.len() > 20
@@ -1138,10 +1174,17 @@ impl ViewerService {
         store.baseline(&request, &self.session_scope, resume.as_ref())
       };
       let groups = cursor.as_ref().and_then(|_| subscription.group_cursor(&request));
+      let history = request.history_cursor.as_deref().or_else(|| {
+        let scope = request.scope.as_ref().filter(|s| s.history == HistoryScope::Retained)?;
+        scope.window_cursor.as_deref().or_else(|| {
+          cursor.as_ref()?;
+          subscription.request.scope.as_ref()?.window_cursor.as_deref()
+        })
+      });
       let projection = self.prepare_projection(
         &request.session_key,
         request.level == UpdateLevel::All,
-        request.history_cursor.as_deref(),
+        history,
         groups.as_ref(),
       )?;
       let generation = source_generation(&projection.page);
@@ -1276,23 +1319,25 @@ impl ViewerService {
     if subscriptions.is_empty() || self.already_published(key, &subscriptions) {
       return;
     }
+    let shared = |s: &&Subscription| s.session_scope.is_none() && s.reading.is_none();
     let include_all = subscriptions
       .iter()
-      .any(|s| s.session_scope.is_none() && s.request.level == UpdateLevel::All);
-    let cursor = ProjectionCursor::shared(subscriptions.iter().filter(|sub| sub.session_scope.is_none()));
+      .filter(shared)
+      .any(|s| s.request.level == UpdateLevel::All);
+    let cursor = ProjectionCursor::shared(subscriptions.iter().filter(shared));
     let mut unrestricted = None;
-    let mut remaining = subscriptions.iter().filter(|s| s.session_scope.is_none()).count();
+    let mut remaining = subscriptions.iter().filter(shared).count();
     let mut prepared = Vec::new();
     for mut subscription in subscriptions {
       // Permission-scoped reads must use the original visibility rules. Only
-      // unrestricted readers share the same prepared page.
-      let projection = if subscription.session_scope.is_some() {
+      // unrestricted readers at the live edge share the same prepared page.
+      let projection = if subscription.session_scope.is_some() || subscription.reading.is_some() {
         let mut service = self.clone();
         service.session_scope = subscription.session_scope.clone();
         service.prepare_projection(
           key,
           subscription.request.level == UpdateLevel::All,
-          None,
+          subscription.reading.as_ref().map(|view| view.cursor.as_str()),
           subscription.projection_cursor().as_ref(),
         )
       } else {

@@ -948,10 +948,14 @@ fn lazy_codex_prepend_preserves_existing_event_positions_across_pages() {
 }
 
 fn lazy_codex_turn_fixture(continuations: usize) -> (TempDir, PathBuf, SessionReader) {
+  lazy_codex_turns(8, continuations)
+}
+
+fn lazy_codex_turns(turns: usize, continuations: usize) -> (TempDir, PathBuf, SessionReader) {
   let directory = TempDir::new().unwrap();
   let path = directory.path().join("rollout-lazy-turns.jsonl");
   let mut rows = vec![serde_json::json!({"type":"session_meta","payload":{"id":"lazy","cwd":"/tmp"}})];
-  for index in 0..8 {
+  for index in 0..turns {
     rows.push(
       serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":format!("turn-{index}")}}),
     );
@@ -982,6 +986,129 @@ fn lazy_codex_turn_fixture(continuations: usize) -> (TempDir, PathBuf, SessionRe
   )
   .unwrap();
   (directory, path, reader)
+}
+
+#[test]
+fn long_codex_continuations_stay_paged_on_open_and_in_both_directions() {
+  use viewport::Seek;
+  let (_directory, _path, mut reader) = lazy_codex_turns(3, 1100);
+  let revision = reader.snapshot.revision;
+  assert_eq!(reader.snapshot.records.len(), CODEX_PAGE.records as usize);
+  assert_eq!(reader.snapshot.records.retained_turns(0), 0);
+  assert!(!reader.ensure_history(Some((None, None))).unwrap());
+  assert_eq!(reader.snapshot.revision, revision);
+  let history = reader.snapshot.records.clone();
+  let base = reader.snapshot.event_base;
+  let mut seek = Seek::Before(base);
+  let mut seen = Vec::new();
+  loop {
+    let page = reader.select_pages(&history, None, seek).unwrap();
+    assert!(page.start < base);
+    assert!(page.pages[0].history.len() <= CODEX_PAGE.records as usize + 1);
+    seen.push(page.anchor);
+    if !page.has_earlier {
+      break;
+    }
+    seek = Seek::Before(page.anchor);
+  }
+  assert_eq!(seen.len(), 3);
+  let mut position = seen.pop().unwrap();
+  loop {
+    let page = reader.select_pages(&history, None, Seek::At(position)).unwrap();
+    if let Some(expected) = seen.pop() {
+      assert_eq!(page.next, Some(expected));
+      position = expected;
+    } else {
+      assert_eq!(page.next, Some(base));
+      break;
+    }
+  }
+  assert_eq!(reader.snapshot.event_base, base);
+}
+
+#[test]
+fn detached_codex_windows_drop_evicted_records_and_reread_only_the_missing_page() {
+  use crate::display_session::{DisplaySession, WindowSource};
+  use tokn_session_engine::{Events, RecordEdit, SessionState};
+  use viewport::Seek;
+  let (_directory, _path, mut reader) = lazy_codex_turns(37, 0);
+  let snapshot = reader.snapshot.clone();
+  let mut pending = Events::default().transaction();
+  for row in snapshot.records.iter() {
+    pending = pending.apply(RecordEdit::Append, row.record, 1).unwrap();
+  }
+  let reference = tokn_session_codex::CodexSessionSource::new(Some(reader.root.clone()))
+    .session_relation_at_path(&snapshot.entry.header.path)
+    .unwrap();
+  let tail = DisplaySession::new(
+    SessionState {
+      reference,
+      history_status: tokn_session_core::SessionHistoryStatus::Complete,
+      events: pending.commit(),
+    },
+    Some(Box::new(WindowSource {
+      history: snapshot.records.clone(),
+      offset: 0,
+      include_native: false,
+      reader: Default::default(),
+      compact_codex: true,
+    })),
+  );
+  let prompts = |display: &DisplaySession, start: usize| {
+    display
+      .events
+      .prompt_positions()
+      .map(|index| (start + index, display.events[index].clone()))
+      .collect::<Vec<_>>()
+  };
+  let load = |reader: &mut SessionReader, seek| {
+    reader
+      .viewport(&tail, &snapshot.generation, snapshot.event_base, seek)
+      .unwrap()
+  };
+  let mut view = load(&mut reader, Seek::Before(snapshot.event_base));
+  let mut windows = Vec::new();
+  let mut pages = Vec::new();
+  loop {
+    let prompt_rows = prompts(&view.display, view.start);
+    assert!(prompt_rows.len() <= 6);
+    windows.push(prompt_rows);
+    let journals = view.display.source.as_ref().unwrap();
+    assert_eq!(journals.pages.len(), 2);
+    pages.push(Arc::downgrade(&journals.pages[0]));
+    assert!(pages.iter().rev().skip(2).all(|page| page.upgrade().is_none()));
+    if !view.has_earlier {
+      break;
+    }
+    let next = load(&mut reader, Seek::Before(view.start));
+    assert!(next.start < view.start);
+    assert!(Arc::ptr_eq(
+      &journals.pages[0],
+      &next.display.source.as_ref().unwrap().pages[1]
+    ));
+    view = next;
+  }
+  assert_eq!(windows.len(), 12);
+  assert_eq!(windows.iter().map(|rows| rows.len() - 3).sum::<usize>() + 3, 37);
+  let stats = |r: &SessionReader| r.codex_history.as_ref().unwrap().stats().rows_parsed;
+  assert_eq!(stats(&reader), 1 + 2 * 37);
+  let mut remaining = windows.into_iter().rev();
+  while let Some(expected) = remaining.next() {
+    assert_eq!(prompts(&view.display, view.start), expected);
+    if remaining.len() == 0 {
+      break;
+    }
+    let next = view.next.expect("forward traversal reaches every page");
+    let before = stats(&reader);
+    view = load(&mut reader, Seek::At(next));
+    assert!(stats(&reader) - before <= 6);
+  }
+  assert!(view.next.is_none());
+  assert_eq!(reader.snapshot.event_base, snapshot.event_base);
+  assert_eq!(reader.snapshot.revision, snapshot.revision);
+  assert!(reader.snapshot.records.same_journal(&snapshot.records));
+  drop(view);
+  assert!(pages.iter().all(|page| page.upgrade().is_none()));
 }
 
 #[test]
@@ -1115,12 +1242,15 @@ fn lazy_codex_pages_count_user_prompts_instead_of_promptless_execution_starts() 
   let (_directory, _path, mut reader) = lazy_codex_turn_fixture(4);
   let initial_revision = reader.snapshot.revision;
   reader.ensure_history(Some((None, None))).unwrap();
-  assert_eq!(reader.snapshot.revision, initial_revision + 1);
+  assert_eq!(
+    reader.snapshot.revision, initial_revision,
+    "the first read already includes three prompts"
+  );
   let initial_start = reader.snapshot.records.window_start(None, None);
   assert_eq!(reader.snapshot.records.retained_turns(initial_start), 3);
   let before = reader.snapshot.event_base + initial_start;
   reader.ensure_history(Some((None, Some(before)))).unwrap();
-  assert_eq!(reader.snapshot.revision, initial_revision + 2);
+  assert_eq!(reader.snapshot.revision, initial_revision + 1);
   let start = reader
     .snapshot
     .records

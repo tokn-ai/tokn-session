@@ -6,7 +6,7 @@ export type CommandInvoker = <T>(command: string, payload?: Record<string, unkno
 export type EventSubscriber = <T>(event: string, handler: (event: { payload: T }) => void) => Promise<UnlistenFn>;
 type Handler = (event: { payload: unknown }) => void;
 export type ConnectionState = "connecting" | "connected" | "reconnecting";
-export const VIEWER_API_VERSION = 5;
+export const VIEWER_API_VERSION = 6;
 const MAX_EVENT_FRAME_LENGTH = 2 * 1024 * 1024;
 // Timelines and lists can deliver several changed items in the same frame.
 const MAX_SESSION_UPDATE_FRAME_LENGTH = 64 * 1024 * 1024;

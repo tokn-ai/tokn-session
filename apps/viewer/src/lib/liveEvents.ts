@@ -1,13 +1,14 @@
-import type { EventSummary, EventPageResponse, LoadEventPageRequest, LoadTrajectoryEventPageRequest, TrajectoryEventPageResponse } from "./types";
+import type { EventSummary, EventPageResponse, OpenSessionRequest, LoadTrajectoryEventPageRequest, TrajectoryEventPageResponse } from "./types";
 
-/** The backend owns the retained turn window, including earlier loaded turns.
- * A refresh returns that whole window from one snapshot in a single request.
- */
+/** An opaque history cursor selects a neighboring page in either direction. */
+export type WindowRequest = Pick<OpenSessionRequest, "session_key" | "history_cursor">;
+
+/** A refresh reuses the reader's current scope, without moving the window. */
 export function refreshEventWindow(
   session_key: string,
-  load: (request: LoadEventPageRequest) => Promise<EventPageResponse>,
+  load: (request: WindowRequest) => Promise<EventPageResponse>,
 ): Promise<EventPageResponse> {
-  return load({ session_key, window_mode: "retained", direction: "backward" });
+  return load({ session_key });
 }
 
 /** Legacy transport pages are assembled atomically. A page boundary is never a
