@@ -162,6 +162,54 @@ export class SessionDisplayCache {
     return replica.page;
   }
 
+  /** A neighbouring window has its own host interest. Its pushes can never
+   * change the reading line until we explicitly adopt the whole replica. */
+  createWindow() { return new SessionDisplayCache(this.prefix); }
+
+  canKeepWindow(session_key: string, level: ConversationUpdateLevel, limit: number) {
+    const key = this.key(session_key, level);
+    const replica = this.replicas.get(key);
+    return !!replica && this.subscriptions.get(key) === replica.subscription_id
+      && this.hasLiveLease(replica) && replica.bytes <= limit;
+  }
+
+  exchangeWindow(other: SessionDisplayCache, session_key: string, level: ConversationUpdateLevel) {
+    const key = this.key(session_key, level);
+    const current = this.replicas.get(key);
+    const next = other.replicas.get(key);
+    if (!current || !next || this.subscriptions.get(key) !== current.subscription_id
+      || other.subscriptions.get(key) !== next.subscription_id
+      || !this.hasLiveLease(current) || !other.hasLiveLease(next)
+      || this.sourceGeneration(session_key) !== other.sourceGeneration(session_key)
+      || this.isOlderRevision(session_key, next.page.source_revision)) return null;
+
+    const outgoing = this.createWindow();
+    outgoing.installWindow(key, level, current, this.liveLeases.get(current.subscription_id)!);
+    this.liveLeases.delete(current.subscription_id);
+    if (next.page.next_cursor && !current.page.next_cursor) {
+      this.loadedPreviews.set(session_key, this.assistantPreview(session_key));
+    }
+    this.installWindow(key, level, next, other.liveLeases.get(next.subscription_id)!);
+    this.previewRevision += 1;
+    this.runningRevision += 1;
+    return { page: next.page, outgoing };
+  }
+
+  private installWindow(key: string, level: ConversationUpdateLevel, replica: Replica, lease: LiveLease) {
+    const { session_key, subscription_id, page } = replica;
+    this.pending.delete(key);
+    this.replicas.set(key, replica);
+    this.subscriptions.set(key, subscription_id);
+    this.liveLeases.set(subscription_id, lease);
+    this.restoreScope(session_key, page.scope);
+    this.observeSource(session_key, page, subscription_id);
+    this.observeRunning(session_key, page);
+    this.rememberCurrentModel(session_key, page);
+    // Compare resources against the last visible items, never the detached
+    // subscription's predecessor, which the reader may never have seen.
+    this.pageItems.set(page, { items: replica.items, level, moved: true, changed: new Set() });
+  }
+
   /** Compare a push with the last accepted final messages before applying it. */
   newFinalCount(update: SessionUpdate): number {
     if (update.snapshot || update.level !== "final" || !Array.isArray(update.items)) return 0;
@@ -267,7 +315,11 @@ export class SessionDisplayCache {
   }
 
   private isOlderSource(update: SessionUpdate): boolean {
-    const before = this.sourceRevisions.get(update.session_key), after = update.state.source_revision;
+    return this.isOlderRevision(update.session_key, update.state.source_revision);
+  }
+
+  private isOlderRevision(session_key: string, after?: string): boolean {
+    const before = this.sourceRevisions.get(session_key);
     if (!before || !after || sourceGenerationFrom(before) !== sourceGenerationFrom(after)) return false;
     const before_revision = before.slice(before.lastIndexOf(":") + 1), after_revision = after.slice(after.lastIndexOf(":") + 1);
     return /^\d+$/.test(before_revision) && /^\d+$/.test(after_revision) && BigInt(after_revision) < BigInt(before_revision);

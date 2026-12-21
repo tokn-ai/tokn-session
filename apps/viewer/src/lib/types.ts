@@ -250,6 +250,7 @@ export type SessionHistoryStatus =
   | "subagent_body_unavailable";
 
 export interface SessionSummary {
+  discovery_pending?: boolean;
   session_key: string;
   session_id: string;
   parent_session_id: string | null;
@@ -763,6 +764,11 @@ export interface SessionIndexCatalogProgress {
    */
   scope?: SessionIndexCatalogScope;
   active_provider: ViewerProvider | null;
+  discovery?: {
+    total_files: number | null;
+    checked_files: number;
+    available_sessions: number;
+  };
   processed_providers: number;
   total_providers: number;
   pending_providers: ViewerProvider[];

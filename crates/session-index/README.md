@@ -25,7 +25,15 @@ separate database generation, even when the provider cursor stays unchanged.
 
 `session_progress` reads counts maintained transactionally for each provider.
 Membership changes, baseline completion and tombstones update the same counts.
-The pending work query visits a partial index of unbaselined present sessions.
+
+The `sessions_for_ids` query returns selected identities in one snapshot.
+The Viewer uses it when finishing details cannot affect an ancestor's
+running indicator. Active sessions still use `related_sessions`.
+
+The `pending_session_batch` query reads a bounded page of unbaselined present
+sessions and their source checkpoints together. Migration 15 orders the
+partial index by descending update time with stable session and source ties.
+The worker can take recent work without sorting the remaining queue.
 The progress table contains no session content.
 
 ## Launch folders

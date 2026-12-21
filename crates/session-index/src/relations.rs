@@ -52,6 +52,31 @@ fn baseline_query() -> String {
 }
 
 impl SessionIndex {
+  /// Read the named identities in a single snapshot, without expanding a
+  /// child into all of its siblings. Include duplicate and retired sources
+  /// so the caller can match the exact provider, path and identity.
+  pub fn sessions_for_ids(&self, provider: &str, ids: &[&str]) -> Result<Vec<IndexedSession>> {
+    if ids.is_empty() {
+      return Ok(Vec::new());
+    }
+    if ids.len() > MAX_SEEDS {
+      let selected = ids.iter().copied().collect::<HashSet<_>>();
+      let mut rows = self.list_all_sessions_for_provider(provider)?;
+      rows.retain(|row| selected.contains(row.key.session_id.as_str()));
+      return Ok(rows);
+    }
+    let params = std::iter::repeat_n("?", ids.len()).collect::<Vec<_>>().join(",");
+    let connection = self.connection()?;
+    let mut statement = connection.prepare_cached(&format!(
+      "SELECT {SESSION_COLUMNS} FROM sessions AS session INDEXED BY sessions_by_identity
+       CROSS JOIN sources AS source ON source.id = session.source_id
+       WHERE session.session_id IN ({params}) AND source.provider = ?
+       {SESSION_ORDER}"
+    ))?;
+    let parameters = params_from_iter(ids.iter().copied().chain([provider]));
+    collect_rows(statement.query_map(parameters, indexed_session_from_row)?)
+  }
+
   /// The current row plus possible former locations of the same session.
   /// A source that still owns any live sessions cannot be a retired file.
   /// Return every candidate so callers can reject ambiguous moves.
@@ -150,6 +175,18 @@ mod tests {
     assert_eq!(selected.len(), 6);
     assert!(selected.iter().any(|s| s.key.session_id == "removed" && !s.present));
     assert!(index.related_sessions("pi", &["unknown"]).unwrap().is_empty());
+    let direct = index
+      .sessions_for_ids("pi", &["child", "child", "missing", "removed"])
+      .unwrap();
+    assert_eq!(direct.len(), 3);
+    assert_eq!(
+      direct,
+      selected
+        .into_iter()
+        .filter(|s| matches!(s.key.session_id.as_str(), "child" | "removed"))
+        .collect::<Vec<_>>()
+    );
+    assert!(index.sessions_for_ids("pi", &[]).unwrap().is_empty());
   }
 
   #[test]
@@ -182,6 +219,7 @@ mod tests {
     for (query, params, index_name) in [
       (baseline_query(), vec!["same", "pi", "here"], "sessions_by_identity"),
       (pending_sessions_query(), vec![], "sessions_pending_body"),
+      (pending_batch_query(), vec!["8", "0"], "sessions_pending_body"),
     ] {
       let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap();
       let plan: Vec<String> = statement
@@ -190,6 +228,9 @@ mod tests {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
       assert!(plan.iter().any(|step| step.contains(index_name)), "{plan:?}");
+      if query == pending_batch_query() {
+        assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
+      }
       assert!(
         !plan
           .iter()

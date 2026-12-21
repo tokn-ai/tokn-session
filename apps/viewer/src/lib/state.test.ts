@@ -78,6 +78,14 @@ describe("session identity", () => {
       .toBe("Untitled session");
   });
 
+  it("distinguishes early sessions with the same time prefix until a title arrives", () => {
+    const early = session({ title: null, preview: null, discovery_pending: true, session_id: "abcdef0123456789" });
+    expect(sessionDisplayTitle(early)).toBe("Session abcde…3456789");
+    expect(sessionDisplayTitle({ ...early, session_id: "abcdef0123456780" })).toBe("Session abcde…3456780");
+    expect(sessionDisplayTitle({ ...early, title: "Review" })).toBe("Review");
+    expect(sessionDisplayTitle({ ...early, discovery_pending: false })).toBe("Untitled session");
+  });
+
   it("uses an agent label for an otherwise untitled child", () => {
     expect(sessionDisplayTitle(session({
       parent_session_id: "parent",

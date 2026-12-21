@@ -1,8 +1,9 @@
 import { useEffect, useRef } from "react";
+import { detailBacklog, discoveryProgress } from "../lib/discoveryProgress";
 import { useSessionRowText } from "../lib/markdownPreview";
 import { SESSION_ACTIVITY_LABELS, sessionActivity } from "../lib/sessionActivity";
 import { formatRelativeTime, providerLabel } from "../lib/state";
-import { PROVIDERS, type SessionActivityFilter, type SessionSummary } from "../lib/types";
+import { PROVIDERS, type SessionActivityFilter, type SessionIndexProgress, type SessionSummary } from "../lib/types";
 import { BranchIcon, PanelIcon, SearchIcon, ServerIcon } from "./Icons";
 import { LoadingRows } from "./StateView";
 import "./SessionInbox.css";
@@ -14,6 +15,7 @@ interface SessionInboxProps {
   search: string;
   provider_count: number;
   pending: boolean;
+  progress: SessionIndexProgress | null;
   loading: boolean;
   loading_more: boolean;
   has_more: boolean;
@@ -58,12 +60,14 @@ function InboxRow({ session, filter, on_open }: Pick<SessionInboxProps, "on_open
   </li>;
 }
 
-export function SessionInbox({ machine_label, sessions, activity, search, provider_count, pending, loading,
+export function SessionInbox({ machine_label, sessions, activity, search, provider_count, pending, progress, loading,
   loading_more, has_more, error, source_warning, on_filter, on_open, on_find, on_create, on_load_more, on_retry }: SessionInboxProps) {
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => { if (list.current) list.current.scrollTop = 0; }, [activity, search, provider_count]);
   const filtered = !!search.trim() || provider_count < PROVIDERS.length;
-  const waiting = loading || pending;
+  const scan = discoveryProgress(progress);
+  const waiting = loading || pending || !!scan;
+  const details = scan ? null : detailBacklog(progress);
   return <main className="conversation session-inbox" aria-label="Session workspace">
     <header className="inbox-bar" data-tauri-drag-region>
       <button type="button" aria-label="Open sessions" className="mobile-sidebar-button icon-button" onClick={on_find}><PanelIcon /></button>
@@ -86,6 +90,15 @@ export function SessionInbox({ machine_label, sessions, activity, search, provid
         </button>}
         {error && <p className="inbox-alert" role="alert">{error} <button type="button" className="text-button" onClick={on_retry}>Retry sessions</button></p>}
         {source_warning && <p className="inbox-alert" role="status">{source_warning}</p>}
+        {scan && <div className="inbox-discovery">
+          <span>{scan.label}</span><span>{scan.detail}</span>
+          {scan.total_files !== null && scan.checked_files < scan.total_files &&
+            <progress aria-label="Session files checked" value={scan.checked_files} max={scan.total_files} />}
+        </div>}
+        {details && <div className="inbox-discovery">
+          <span>Updating activity and previews</span><span>{details.detail}</span>
+          <progress aria-label="Session details checked" value={details.completed} max={details.total} />
+        </div>}
         {sessions.length > 0 ? <ul className="inbox-list" aria-label={SESSION_ACTIVITY_LABELS[activity]} aria-busy={loading}>
           {sessions.map((session) => <InboxRow key={session.session_key} session={session} filter={activity} on_open={on_open} />)}
         </ul> : waiting && provider_count > 0 ? <LoadingRows count={4} /> : !error && <div className="inbox-empty">

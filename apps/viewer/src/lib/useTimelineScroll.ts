@@ -24,6 +24,7 @@ interface TimelineScrollOptions {
   window_cursor?: string;
   on_older?: () => void;
   on_newer?: () => void;
+  on_prefetch?: (earlier: boolean) => void;
 }
 
 const BOTTOM_THRESHOLD = 48;
@@ -42,7 +43,7 @@ function restorePosition(timeline: HTMLElement, position: ScrollPosition, rows?:
 
 /** One owner for both React updates and asynchronous changes to layout. */
 export function useTimelineScroll({
-  session_key, initial_page_loaded, last_event, on_follow_change, has_newer = false, window_cursor, on_older, on_newer,
+  session_key, initial_page_loaded, last_event, on_follow_change, has_newer = false, window_cursor, on_older, on_newer, on_prefetch,
 }: TimelineScrollOptions) {
   const [isFollowing, setIsFollowing] = useState(!has_newer);
   const [returnPosition, setReturnPosition] = useState<ScrollPosition | null>(null);
@@ -279,7 +280,12 @@ export function useTimelineScroll({
     const bottom = Math.max(0, timeline.scrollHeight - timeline.clientHeight);
     const distance = upward ? timeline.scrollTop : bottom - timeline.scrollTop;
     const threshold = Math.min(320, timeline.clientHeight * 0.4, bottom * 0.25);
-    if (distance > threshold + 1) return;
+    if (distance > threshold + 1) {
+      // Read one adjacent page on directional intent. Only the narrower
+      // commit threshold may move the anchor or change the visible rows.
+      if (distance <= Math.min(timeline.clientHeight * 1.5, bottom * 0.55)) on_prefetch?.(upward);
+      return;
+    }
     gesture.current.requested = true;
     setFollowing(false);
     capture();

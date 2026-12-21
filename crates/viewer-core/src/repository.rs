@@ -40,6 +40,16 @@ fn jsonl_body_indexing(len: u64, age: std::time::Duration) -> SessionBodyIndexin
 pub(crate) trait ViewerRepository: Send + Sync {
   fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String>;
 
+  /// Opt in only for sources with independent, one-session-per-file headers.
+  /// The hints are optional, including on sources without a native database.
+  fn discovery_hints(&self, _provider: ViewerProvider) -> Option<Vec<(String, PathBuf)>> {
+    None
+  }
+
+  fn retain_current_headers(&self, _provider: ViewerProvider, _headers: &mut Vec<SessionHeader>) {}
+
+  fn apply_discovery_metadata(&self, _provider: ViewerProvider, _headers: &mut [SessionHeader]) {}
+
   fn list_session_header_catalog(&self, provider: ViewerProvider) -> Result<SessionHeaderCatalog, String> {
     self.list_session_headers(provider).map(|headers| SessionHeaderCatalog {
       headers,
@@ -125,6 +135,26 @@ pub(crate) struct NativeRepository {
 }
 
 impl ViewerRepository for NativeRepository {
+  fn apply_discovery_metadata(&self, provider: ViewerProvider, headers: &mut [SessionHeader]) {
+    if provider == ViewerProvider::Codex {
+      tokn_session_codex::CodexSessionSource::new(None).apply_discovery_metadata(headers);
+    }
+  }
+
+  fn retain_current_headers(&self, provider: ViewerProvider, headers: &mut Vec<SessionHeader>) {
+    if provider == ViewerProvider::Codex {
+      tokn_session_codex::CodexSessionSource::new(None).retain_current_headers(headers);
+    }
+  }
+
+  fn discovery_hints(&self, provider: ViewerProvider) -> Option<Vec<(String, PathBuf)>> {
+    match provider {
+      ViewerProvider::Codex => Some(tokn_session_codex::CodexSessionSource::new(None).recent_rollout_paths()),
+      ViewerProvider::Pi => Some(Vec::new()),
+      _ => None,
+    }
+  }
+
   fn session_catalog_roots(&self, provider: ViewerProvider) -> Result<Option<Vec<PathBuf>>, String> {
     AgentClient::session_catalog_roots(provider.source(), None).map(Some)
   }

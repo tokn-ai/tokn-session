@@ -1,5 +1,6 @@
 import { useMemo, type RefObject } from "react";
 import { PROVIDERS } from "../lib/types";
+import { detailBacklog, discoveryProgress } from "../lib/discoveryProgress";
 import type {
   SessionIndexBodyProviderProgress,
   SessionIndexProgress,
@@ -55,6 +56,8 @@ function catalogDetail(
   remaining = false,
 ): string {
   const providerName = providerLabel(provider);
+  const scan = discoveryProgress(progress);
+  if (scan && provider === progress?.catalog.active_provider) return scan.detail;
   if (isTargetedCatalog(progress)) {
     if (providerName) {
       return `${remaining ? "Checking remaining saved" : "Checking saved"} ${providerName} sessions for changes.`;
@@ -68,6 +71,8 @@ function catalogDetail(
 }
 
 function catalogSummaryLabel(progress: SessionIndexProgress): string {
+  const scan = discoveryProgress(progress);
+  if (scan) return scan.label;
   return `${catalogStatusLabel(progress)} · ${progress.catalog.processed_providers} / ${progress.catalog.total_providers} providers`;
 }
 
@@ -118,6 +123,10 @@ function providerStatuses(
       ?? "A previous indexing attempt needs attention; retry indexing to try it again.";
     const isActiveCatalogProvider = progress?.catalog.active_provider === provider;
     if (isActiveCatalogProvider) {
+      const scan = discoveryProgress(progress);
+      if (scan && !hasFailure) {
+        return { provider, label: "Finding sessions", display_label: scan.label, detail: scan.detail, tone: "active" };
+      }
       const label = catalogStatusLabel(progress);
       return {
         provider,
@@ -242,6 +251,14 @@ export function describeSessionIndexProgress(
         ? catalogDetail(progress, progress.catalog.active_provider)
         : `${progress.catalog.pending_providers.length} provider${progress.catalog.pending_providers.length === 1 ? " is" : "s are"} queued.`,
       tone: failures ? "warning" : "active",
+    };
+  }
+  const backlog = detailBacklog(progress);
+  if (backlog && progress.activity !== "catalog") {
+    return {
+      label: `Session details · ${backlog.completed.toLocaleString()} / ${backlog.total.toLocaleString()}`,
+      detail: activeBodyProvider ? `Updating ${activeBodyProvider} activity and previews.` : backlog.detail,
+      tone,
     };
   }
   if (progress.body.pending_jobs > 0 && progress.activity === "idle") {

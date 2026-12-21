@@ -42,14 +42,20 @@ executable overrides, managed copies, bundled tools and external copies in that
 order. Only the current Tokn installation receipt permits an update or removal.
 See [Host tools](../crates/tools/README.md).
 
-The shared viewer opens to a session inbox. Its **Needs input**, **Running**
-and **Unread** queues filter indexed activity before pagination and include
-matching subagents directly. The sidebar shares the active queue, search,
-providers and ordering. **Workspace** returns to the inbox. Cmd/Ctrl+K focuses
+The shared viewer opens to a session inbox. On first launch Codex and Pi
+publish verified headers in batches. Codex can use recent Desktop paths
+before directory enumeration. File progress, usable rows and pending activity
+counts advance independently. A provisional row opens for reading and gains
+controls after reconciliation. Only a complete pass can remove missing files.
+On macOS a bounded kqueue also watches recent JSONL writes if FSEvents is quiet.
+The **Needs input**, **Running** and **Unread** queues filter indexed activity
+before pagination and include matching subagents directly. The sidebar shares
+the active queue, search, providers and ordering. **Workspace** returns to the inbox. Cmd/Ctrl+K focuses
 session search on desktop and opens the drawer on phones. The conversation
 header can search loaded prompts. Readers can return to their previous position
 after a jump, including across live updates. Scrolling toward either edge
-loads an adjacent page and drops the page on the far side.
+loads the adjacent page. For Codex and Pi the selected reader can keep
+the live end, one return window and one directional prefetch.
 The overlapping page anchors the reading line. Each tab can read a different
 range while a shared follower tracks new output. History pages count visible
 prompts across promptless Codex executions. Header-only prefixes add no page.
@@ -1237,9 +1243,8 @@ Cold backfill still scales its quiet-file delay with size, up to five minutes;
 cold JSONL bodies above 8 MiB stay catalog-only and preserve prior activity.
 Pi and grouped readers that still buffer a full source retain their 128 MiB
 materialization budget. Pi metadata scans instead use bounded batches at any
-source size. Pending-body polling
-runs every five seconds and queries only unbaselined sessions and their source
-rows, so deferred work does not repeatedly decode the complete session index.
+source size. The pending queue reads 16 sessions and their source revisions
+at a time. It looks farther when a source is unavailable, deferred or failed.
 Automatic snapshots no longer run a separate discovery or metadata-backfill
 cache. Conversation/native payloads still come from on-demand snapshot readers,
 which remain usable while the advisory Relay child starts or fails. Automatic
@@ -1752,11 +1757,13 @@ metadata (title, preview, cwd, timestamps, parent, and agent labels); and
 opaque attention markers/revisions. It never stores normalized event records,
 provider-native payloads, reasoning, tool input/output, or full message bodies.
 Title and preview are retained presentation text, and a preview can derive from
-a user prompt, so index-only does not mean zero textual metadata. A successful
-stable header pass commits a provider catalog sentinel immediately, so sidebar,
-search, and tree IPC read only durable index rows without waiting for every
-session body. A provider without that sentinel is reported as indexing; the UI
-never falls back to native headers or synchronously hydrates missing metadata.
+a user prompt. Sidebar, search and tree queries read only committed rows.
+Codex and Pi publish the first verified file batch with a
+`headers.discovering.v3` marker. The next launch resumes any interrupted
+scan. Rows under this marker are readable, but cannot prove absence or
+authorize a new input request. Reconciliation replaces the marker and
+updates the open session in place. The UI never reads native files to fill
+missing metadata.
 The background body pass backfills its bounded title/preview metadata together
 with attention, while later blank lightweight headers preserve that backfill
 until a successful body refresh replaces it. The initial viewer leaves its main
@@ -1843,13 +1850,18 @@ on every error.
 The full all-provider header catalog now runs at startup, on an explicit retry,
 for those structural/recovery cases, and every five minutes as a safety sweep;
 it is no longer the normal steady-state update mechanism for active Codex/Pi
-rollouts. Initial discovery starts as soon as native registration returns.
-The macOS watcher queues changes during the first scan.
+rollouts. Recent Codex headers can appear while watches register. The directory
+walk starts after registration and queues concurrent writes. On macOS the
+recursive FSEvents watch is supplemented by a kqueue for at most 32 recent
+JSONL files and six directories.
 OpenCode, ZCode, WorkBuddy, and DSH retain a ten-second *provider-local*
 catalog cadence, and a Codex/Pi root with no working native registration joins
 that subset. This preserves their update latency without repeatedly discovering
-large watched rollout trees. While eligible rows remain unbaselined, a five-second
-body-only cadence advances the next batch without rediscovering the whole provider.
+large watched rollout trees. A successful detail batch yields for 150 ms.
+When work stalls, the scheduler waits five seconds before checking again.
+For a batch of idle sessions, the host reads only the affected IDs. Changes
+to details outside an unfiltered page skip the list query unless they
+affect a visible ancestor or the page may have changed membership.
 Active Codex/Pi JSONL uses retained incremental readers; cold backfill keeps its
 quiet-period and size limits. A body failure remains visible but is not retried each batch;
 a source-generation change or explicit retry makes it eligible again. When no

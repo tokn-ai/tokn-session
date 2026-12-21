@@ -62,6 +62,21 @@ when the content is too short to move.
 The host continues to deliver live status and question updates to a tab
 reading older history.
 
+For Codex and Pi the selected reader can keep the live end subscribed while
+reading history. A separate subscription holds the previous window for an
+immediate reversal. An intentional scroll near an edge may start one more
+read in that direction. Crossing the edge adopts the prepared window and
+its subscription. Incoming replies update the inbox without moving the
+reading line. If several new turns move the live end, normal downward
+paging still visits the intervening turns. Jump to latest can go straight
+to the live subscription.
+
+Each of these three optional windows has a 4 MiB estimated payload limit.
+All mode, larger payloads, expired subscriptions and changed source
+generations use the normal page request. Switching sessions or levels
+releases the extra subscriptions. This limit covers retained display
+data and excludes DOM nodes, the host reader and in-flight transfers.
+
 Switching away releases the live timeline subscription. The viewer retains
 its display and revision. The host keeps up to eight released display projections
 within the timeline cache's 64 MiB budget, separate from the source reader cache.

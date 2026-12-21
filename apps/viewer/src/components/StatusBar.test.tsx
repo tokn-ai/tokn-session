@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionIndexProgress, SourceError } from "../lib/types";
 import { PROVIDERS } from "../lib/types";
+import { detailBacklog, discoveryProgress } from "../lib/discoveryProgress";
 import { StatusBar } from "./StatusBar";
 
 afterEach(cleanup);
@@ -33,6 +34,34 @@ function progress(overrides: Partial<SessionIndexProgress> = {}): SessionIndexPr
     ...overrides,
   };
 }
+
+describe("discovery progress", () => {
+  it("keeps cumulative counts visible between batches and hides the bar for ordinary writes", () => {
+    const p = progress({ activity: "waiting_to_retry" });
+    p.body.pending_jobs = 11;
+    p.body.providers = [
+      { provider: "codex", completed_jobs: 5, total_jobs: 16, pending_jobs: 11, failed_jobs: 0 },
+      { provider: "pi", completed_jobs: 3, total_jobs: 3, pending_jobs: 0, failed_jobs: 0 },
+    ];
+    expect(detailBacklog(p)?.detail).toBe("8 of 19 sessions checked");
+    p.body.pending_jobs = p.body.batch_size;
+    expect(detailBacklog(p)).toBeNull();
+  });
+
+  it("keeps the verified count separate from the directory walk and metadata pass", () => {
+    const p = progress({ activity: "catalog", is_refreshing: true });
+    p.catalog.active_provider = "codex";
+    p.catalog.discovery = { total_files: null, checked_files: 0, available_sessions: 12 };
+    expect(discoveryProgress(p)).toMatchObject({ label: "12 Codex sessions available", detail: "Finding files" });
+    p.catalog.discovery.total_files = 96;
+    p.catalog.discovery.checked_files = 19;
+    expect(discoveryProgress(p)?.detail).toBe("19 of 96 files checked");
+    p.catalog.discovery.checked_files = 96;
+    expect(discoveryProgress(p)?.detail).toBe("Verifying sessions and projects");
+    p.catalog.active_provider = null;
+    expect(discoveryProgress(p)).toBeNull();
+  });
+});
 
 function renderStatusBar(
   progressValue: SessionIndexProgress | null = progress(),

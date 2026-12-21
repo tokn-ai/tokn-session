@@ -216,18 +216,35 @@ pub(crate) async fn publish_index_refresh(
   keys.extend(refresh.attention_session_keys.iter().cloned());
   keys.sort();
   keys.dedup();
-  let exact_rows = !refresh.catalog_refresh_required && !refresh.background_reconciliation_required && !keys.is_empty();
-  service.session_lists.invalidate(exact_rows.then_some(&keys));
+  let exact_rows = (!refresh.catalog_refresh_required || refresh.detail_scope.is_some())
+    && !refresh.background_reconciliation_required
+    && !keys.is_empty();
+  if !exact_rows {
+    service.session_lists.invalidate(None);
+  }
   if !keys.is_empty() {
     let reader = service.clone();
     let expected_notifications = keys.clone();
-    match tokio::task::spawn_blocking(move || reader.session_notifications(&keys)).await {
+    let scope = refresh.detail_scope;
+    match tokio::task::spawn_blocking(move || reader.index_notifications(&keys, scope)).await {
       Ok(notifications) => {
-        refresh.catalog_refresh_required |= expected_notifications.iter().any(|key| {
+        let incomplete = expected_notifications.iter().any(|key| {
           !notifications
             .iter()
             .any(|notification| notification["session_key"].as_str() == Some(key))
         });
+        refresh.catalog_refresh_required |= incomplete;
+        if exact_rows {
+          if incomplete || notifications.iter().any(|row| row["removed"] == true) {
+            service.session_lists.invalidate(None);
+          } else {
+            let affected = notifications
+              .iter()
+              .filter_map(|row| row["session_key"].as_str().map(str::to_owned))
+              .collect::<Vec<_>>();
+            service.session_lists.invalidate_details(&affected);
+          }
+        }
         let mut published = 0usize;
         for notification in notifications {
           for update in service.publish_background_notification(&notification) {
@@ -242,7 +259,12 @@ pub(crate) async fn publish_index_refresh(
           }
         }
       }
-      Err(_) => refresh.catalog_refresh_required = true,
+      Err(_) => {
+        refresh.catalog_refresh_required = true;
+        if exact_rows {
+          service.session_lists.invalidate(None);
+        }
+      }
     }
   }
   let _ = emit(events, "session-index-changed", refresh);
@@ -470,23 +492,32 @@ impl ViewerRuntime {
     let (retry_sender, mut retry_receiver) = tokio::sync::mpsc::unbounded_channel();
     service.set_session_index_retry_sender(retry_sender);
     let mut index_wakes = service.relay.index_wakes.subscribe();
-    // Register before the first catalog so a rollout append during initial
-    // discovery is retained by the watcher rather than waiting for the
-    // recovery scan. Watcher setup is advisory: a platform or permission
-    // failure leaves the durable full-catalog path intact.
-    let mut session_watcher = match SessionFileWatcher::new(service.watched_file_catalog_roots()) {
-      Ok(watcher) => Some(watcher),
-      Err(error) => {
-        eprintln!("viewer session watcher is unavailable: {error}");
-        None
-      }
-    };
-    if let Some(watcher) = session_watcher.as_mut() {
+    // Filesystem registration can block (FSEventStreamStart on macOS).
+    // Serve cached pages and the UI immediately, while still establishing
+    // watches before the scan which consumes the initial directory snapshot.
+    let watcher_service = service.clone();
+    let watcher_start = tokio::task::spawn_blocking(move || {
+      let _stage = crate::timing::stage("register_watches");
+      let mut watcher = SessionFileWatcher::new(
+        watcher_service.watched_file_catalog_roots(),
+        #[cfg(target_os = "macos")]
+        &watcher_service.recent_watch_paths(),
+      )?;
       for error in watcher.take_initial_watch_errors() {
         eprintln!("viewer session watcher is partially unavailable: {error}");
       }
-    }
-    let refresh_service = service.clone();
+      Ok::<_, String>(watcher)
+    });
+    let mut refresh_service = service.clone();
+    let (batch_sender, mut batch_receiver) = tokio::sync::mpsc::channel(4);
+    refresh_service.discovery_updates = Some(batch_sender);
+    let preview_service = service.clone();
+    let preview_events = events.clone();
+    tasks.push(tokio::spawn(async move {
+      while let Some(batch) = batch_receiver.recv().await {
+        publish_index_refresh(&preview_service, &preview_events, batch).await;
+      }
+    }));
     let scheduler_events = events.clone();
     let mut progress_receiver = service.subscribe_session_index_progress();
     let progress_events = events.clone();
@@ -500,19 +531,23 @@ impl ViewerRuntime {
       let _ = emit(&progress_events, "session-index-progress", initial_progress);
       while progress_receiver.changed().await.is_ok() {
         let progress = progress_receiver.borrow_and_update().clone();
+        let busy = progress.catalog.discovery.is_some() || progress.body.pending_jobs > progress.body.batch_size;
         let _ = emit(&progress_events, "session-index-progress", progress);
+        // One count-only update per file batch or completed detail would
+        // otherwise rerender every connected timeline dozens of times a second.
+        // The watch channel retains the newest value, including completion.
+        if busy {
+          tokio::time::sleep(Duration::from_millis(150)).await;
+        }
       }
     }));
 
-    // Initial discovery is deliberately background-only: an established
-    // sidebar remains responsive from its previous index, while a first run
-    // exposes its compact catalog as soon as the catalog pass commits.
     tasks.push(tokio::spawn(async move {
-      // Register before scanning so writes during discovery queue immediately.
-      // Notify 7 waits for FSEventStreamStart before watch() returns on macOS.
       if refresh_service.relay.status().settings.mode != crate::relay::RelayMode::External {
         seed_runtime_background(&refresh_service).await;
       }
+      let mut watcher_start = Some(watcher_start);
+      let mut session_watcher = None;
       let mut next_full_catalog_refresh = Instant::now();
       let mut next_unwatched_provider_catalog_refresh = Instant::now();
       let mut consecutive_catalog_retries = 0_u8;
@@ -592,6 +627,33 @@ impl ViewerRuntime {
               continue;
             }
           }
+        }
+        if let Some(start) = watcher_start.take() {
+          // Publish the first verified rows while the native watcher starts.
+          // The ordinary scan still waits for registration so that no writes
+          // between the directory walk and watch setup can be missed.
+          if refresh_service
+            .session_index_progress()
+            .catalog
+            .pending_providers
+            .contains(&ViewerProvider::Codex)
+          {
+            let preview = refresh_service.clone();
+            let owner = lease.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+              let _owner = owner;
+              // Optional hints are retried by ordinary discovery on failure.
+              preview.publish_startup_sessions()
+            })
+            .await;
+          }
+          session_watcher = match start.await.unwrap_or_else(|error| Err(error.to_string())) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+              eprintln!("viewer session watcher is unavailable: {error}");
+              None
+            }
+          };
         }
         if let Some(lock) = &refresh_service.indexer_lock {
           match lock.retry_generation() {
@@ -693,7 +755,8 @@ impl ViewerRuntime {
         if body_refresh {
           // Failures also receive a cooldown, without changing the catalog
           // retry deadlines established by their own passes.
-          pending_bodies.finish_body_refresh(Instant::now());
+          let advanced = matches!(&result, Ok(Ok(refresh)) if !refresh.updated_session_keys.is_empty());
+          pending_bodies.finish_body_refresh(Instant::now(), advanced);
         }
         match result {
           Ok(Ok(refresh)) => {
@@ -703,7 +766,17 @@ impl ViewerRuntime {
             // `ChangedFiles` above instead of resetting this timer.
             if full_catalog {
               if let Some(watcher) = session_watcher.as_mut() {
-                for error in watcher.refresh_watches() {
+                #[cfg(target_os = "macos")]
+                let recent = {
+                  let service = refresh_service.clone();
+                  tokio::task::spawn_blocking(move || service.recent_watch_paths())
+                    .await
+                    .unwrap_or_default()
+                };
+                for error in watcher.refresh_watches(
+                  #[cfg(target_os = "macos")]
+                  &recent,
+                ) {
                   eprintln!("viewer session watcher is partially unavailable: {error}");
                 }
               }
@@ -919,6 +992,9 @@ const INDEX_FULL_CATALOG_RECOVERY_INTERVAL: Duration = Duration::from_secs(5 * 6
 /// compressed-log-backed provider update.
 const INDEX_UNWATCHED_PROVIDER_CATALOG_INTERVAL: Duration = Duration::from_secs(10);
 const INDEX_PENDING_BODY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+// Yield to file changes and interactive work between successful batches.
+// Quieting files and failed passes keep the longer retry delay.
+const BODY_BATCH_YIELD: Duration = Duration::from_millis(150);
 const INDEX_CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONSECUTIVE_CATALOG_RETRIES: u8 = 2;
 const MAX_CONSECUTIVE_CHANGED_FILE_RETRIES: u8 = 3;
@@ -964,14 +1040,19 @@ impl PendingBodySchedule {
     true
   }
 
-  fn finish_body_refresh(&mut self, now: Instant) {
-    self.next_refresh = now + INDEX_PENDING_BODY_REFRESH_INTERVAL;
+  fn finish_body_refresh(&mut self, now: Instant, advanced: bool) {
+    self.next_refresh = now
+      + if advanced {
+        BODY_BATCH_YIELD
+      } else {
+        INDEX_PENDING_BODY_REFRESH_INTERVAL
+      };
     self.yielded_to_catalog = false;
   }
 
   fn update_pending(&mut self, pending: bool, now: Instant) {
     if pending && !self.pending {
-      self.next_refresh = now + INDEX_PENDING_BODY_REFRESH_INTERVAL;
+      self.next_refresh = now + BODY_BATCH_YIELD;
     }
     if !pending {
       self.yielded_to_catalog = false;
@@ -1417,15 +1498,20 @@ mod tests {
     let started = Instant::now();
     let mut schedule = PendingBodySchedule::new(false, started);
     schedule.update_pending(true, started);
-    for seconds in 1..5 {
-      let now = started + Duration::from_secs(seconds);
+    for ms in [20, 50, 100] {
+      let now = started + Duration::from_millis(ms);
       schedule.update_pending(true, now);
       assert!(!schedule.should_run_before_catalog(now, false));
-      assert_eq!(schedule.delay(now), Some(Duration::from_secs(5 - seconds)));
+      assert_eq!(
+        schedule.delay(now),
+        Some(super::BODY_BATCH_YIELD - Duration::from_millis(ms))
+      );
     }
-    let due = started + INDEX_PENDING_BODY_REFRESH_INTERVAL;
+    let due = started + super::BODY_BATCH_YIELD;
     schedule.update_pending(true, due);
     assert!(schedule.should_run_before_catalog(due, false));
+    schedule.finish_body_refresh(due, true);
+    assert_eq!(schedule.delay(due), Some(super::BODY_BATCH_YIELD));
   }
 
   #[test]
@@ -1439,9 +1525,9 @@ mod tests {
     schedule.update_pending(true, catalog_finished);
     assert!(schedule.should_run_before_catalog(catalog_finished, true));
 
-    schedule.finish_body_refresh(catalog_finished);
+    schedule.finish_body_refresh(catalog_finished, true);
     assert!(!schedule.should_run_before_catalog(catalog_finished, true));
-    let due = catalog_finished + INDEX_PENDING_BODY_REFRESH_INTERVAL;
+    let due = catalog_finished + super::BODY_BATCH_YIELD;
     assert!(!schedule.should_run_before_catalog(due, true));
     assert!(schedule.should_run_before_catalog(due, true));
 
@@ -1456,7 +1542,7 @@ mod tests {
     let started = Instant::now();
     let mut schedule = PendingBodySchedule::new(true, started);
     assert!(schedule.should_run_before_catalog(started, false));
-    schedule.finish_body_refresh(started);
+    schedule.finish_body_refresh(started, false);
 
     for seconds in 1..5 {
       let now = started + Duration::from_secs(seconds);
@@ -1478,8 +1564,8 @@ mod tests {
 
     let discovered = started + Duration::from_secs(30);
     schedule.update_pending(true, discovered);
-    assert_eq!(schedule.delay(discovered), Some(INDEX_PENDING_BODY_REFRESH_INTERVAL));
-    let due = discovered + INDEX_PENDING_BODY_REFRESH_INTERVAL;
+    assert_eq!(schedule.delay(discovered), Some(super::BODY_BATCH_YIELD));
+    let due = discovered + super::BODY_BATCH_YIELD;
     assert!(!schedule.should_run_before_catalog(due, true));
     assert!(schedule.should_run_before_catalog(due, true));
   }

@@ -95,9 +95,15 @@ export function eventButtonId(eventKey: string): string {
 }
 
 export function sessionDisplayTitle(session: SessionSummary): string {
-  return session.title?.trim()
-    || session.preview?.trim()
-    || (session.is_subagent ? subagentLabel(session) : UNTITLED_SESSION);
+  const title = session.title?.trim() || session.preview?.trim();
+  if (title) return title;
+  if (session.is_subagent) return subagentLabel(session);
+  if (!session.discovery_pending) return UNTITLED_SESSION;
+  const id = session.session_id.trim();
+  if (!id) return UNTITLED_SESSION;
+  // Time-ordered thread IDs often share a prefix in a single batch.
+  const label = id.length > 14 ? `${id.slice(0, 5)}…${id.slice(-7)}` : id;
+  return `Session ${label}`;
 }
 
 /** A stable fallback label for a child whose provider did not persist a title. */

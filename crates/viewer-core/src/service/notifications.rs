@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-  SessionAttention, SessionHeaderInventory, ViewerService, index_catalog_source_key, index_session_key,
+  DetailScope, SessionAttention, SessionHeaderInventory, ViewerService, index_catalog_source_key, index_session_key,
   indexed_session_header, locator_for_header, session_relation_attention, session_relation_index,
 };
 use crate::model::{SessionLocator, ViewerProvider, decode_session_key, encode_session_key};
@@ -26,6 +26,10 @@ impl ViewerService {
   /// snapshot per provider. Descendant activity must clear on a collapsed row
   /// without waiting for another full sidebar catalog read.
   pub(crate) fn session_notifications(&self, keys: &[String]) -> Vec<Value> {
+    self.index_notifications(keys, None)
+  }
+
+  pub(crate) fn index_notifications(&self, keys: &[String], scope: Option<DetailScope>) -> Vec<Value> {
     let mut requested = HashMap::<ViewerProvider, HashSet<SessionLocator>>::new();
     for key in keys {
       if self.check_session_scope(key).is_ok()
@@ -37,19 +41,38 @@ impl ViewerService {
     let mut notifications = BTreeMap::new();
     for (provider, locators) in requested {
       let external_catalog = self.relay.external_catalog_covers(provider);
-      let (inventory, indexed) = if external_catalog {
+      let mut direct = scope == Some(DetailScope::Direct) && !external_catalog;
+      let (inventory, indexed, can_report_absence) = if external_catalog {
         let Ok(Some(inventory)) = self.indexed_session_inventory(provider) else {
           continue;
         };
-        (inventory, HashMap::new())
+        (inventory, HashMap::new(), false)
       } else {
-        // A committed catalog proves membership and deletion. A cold provider
-        // must not emit tombstones or synchronously fall back to its storage.
-        let Ok(Some(_)) = self.session_index.source_state(&index_catalog_source_key(provider)) else {
+        // During first discovery a committed row proves presence. Missing
+        // rows may still be waiting for their first header batch.
+        let Ok(Some(marker)) = self.session_index.source_state(&index_catalog_source_key(provider)) else {
           continue;
         };
         let ids: Vec<_> = locators.iter().map(|locator| locator.session_id.as_str()).collect();
-        let Ok(rows) = self.session_index.related_sessions(provider.as_str(), &ids) else {
+        let rows = if direct {
+          let Ok(rows) = self.session_index.sessions_for_ids(provider.as_str(), &ids) else {
+            continue;
+          };
+          // A newer write can win between commit and delivery. Recompute
+          // the whole relationship if the current state is no longer idle.
+          if rows
+            .iter()
+            .any(|row| row.present && SessionAttention::from_index(row).is_running)
+          {
+            direct = false;
+            self.session_index.related_sessions(provider.as_str(), &ids)
+          } else {
+            Ok(rows)
+          }
+        } else {
+          self.session_index.related_sessions(provider.as_str(), &ids)
+        };
+        let Ok(rows) = rows else {
           continue;
         };
         #[cfg(test)]
@@ -72,7 +95,11 @@ impl ViewerService {
           inventory.headers.push(header);
         }
         let indexed = rows.into_iter().map(|row| (row.key.clone(), row)).collect();
-        (self.scope_inventory(provider, inventory), indexed)
+        (
+          self.scope_inventory(provider, inventory),
+          indexed,
+          super::discovery::reconciled(&marker),
+        )
       };
       let notification = |key: String, attention: SessionAttention| {
         // Each row carries its own compact body projection and source checkpoint.
@@ -113,6 +140,13 @@ impl ViewerService {
           notifications.insert(key.clone(), notification(key, attention));
         }
       }
+      if direct
+        && locators
+          .iter()
+          .all(|locator| inventory.direct_attention.contains_key(locator))
+      {
+        continue;
+      }
       let relations = session_relation_index(provider, inventory.headers, &mut Vec::new());
       let attention = session_relation_attention(provider, &relations, &inventory.direct_attention);
       let mut affected = BTreeSet::new();
@@ -133,7 +167,7 @@ impl ViewerService {
           notifications.insert(key.clone(), notification(key, attention[index]));
         }
       }
-      if !external_catalog {
+      if can_report_absence {
         for locator in &locators {
           let Ok(key) = encode_session_key(locator) else {
             continue;

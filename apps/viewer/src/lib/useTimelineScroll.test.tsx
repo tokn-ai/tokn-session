@@ -110,6 +110,7 @@ interface HarnessOptions {
   has_newer?: boolean;
   on_older?: () => void;
   on_newer?: () => void;
+  on_prefetch?: (earlier: boolean) => void;
 }
 
 function TimelineHarness({
@@ -201,9 +202,13 @@ afterEach(() => {
 
 describe("useTimelineScroll", () => {
   it("pages only toward the approached edge, preserving an overlapping row in both directions", () => {
-    const on_older = vi.fn(), on_newer = vi.fn();
-    const timeline = mountTimeline(undefined, { on_older, on_newer });
+    const on_older = vi.fn(), on_newer = vi.fn(), on_prefetch = vi.fn();
+    const timeline = mountTimeline(undefined, { on_older, on_newer, on_prefetch });
     timeline.readAt(350);
+    expect(on_prefetch).not.toHaveBeenCalled();
+    timeline.readAt(200);
+    expect(on_prefetch).toHaveBeenCalledWith(true);
+    expect(timeline.layout.top).toBe(200);
     expect(on_older).not.toHaveBeenCalled();
     timeline.readAt(30);
     expect(on_older).toHaveBeenCalledOnce();

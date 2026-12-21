@@ -88,6 +88,8 @@ pub(super) struct Projection {
   pub identity: uuid::Uuid,
   pub spec: PageSpec,
   target_epoch: AtomicU64,
+  membership_epoch: AtomicU64,
+  read_gate: Mutex<()>,
   page: Mutex<Page>,
 }
 
@@ -98,6 +100,8 @@ impl Projection {
       identity,
       spec,
       target_epoch: AtomicU64::new(epoch),
+      membership_epoch: AtomicU64::new(epoch),
+      read_gate: Mutex::new(()),
       page: Mutex::new(Page {
         identity: identity.to_string(),
         ..Page::default()
@@ -105,8 +109,24 @@ impl Projection {
     }
   }
 
-  pub fn invalidate(&self, epoch: u64) {
+  pub fn invalidate(&self, epoch: u64, details_only: bool) {
+    if !details_only {
+      self.membership_epoch.store(epoch, Ordering::Release);
+    }
     self.target_epoch.store(epoch, Ordering::Release);
+  }
+
+  pub fn may_show_details(&self, keys: &[String]) -> bool {
+    // Search and activity filters can admit a formerly absent session.
+    if self.spec.query.search.is_some() || self.spec.query.activity != crate::model::SessionActivityFilter::All {
+      return true;
+    }
+    // A detail refresh of a visible row leaves membership intact. Check
+    // the last page even during that read so unrelated batches cannot
+    // indefinitely queue another full read. Ranking changes stay conservative.
+    let Ok(page) = self.page.try_lock() else { return true };
+    page.checked_epoch < self.membership_epoch.load(Ordering::Acquire)
+      || keys.iter().any(|key| page.sessions.contains_key(key))
   }
 
   pub fn saved_digests(&self, cursor: Option<&str>) -> Option<(String, BTreeMap<String, String>)> {
@@ -126,14 +146,18 @@ impl Projection {
   }
 
   pub fn capture<T>(&self, service: &ViewerService, reply: impl FnOnce(&Page) -> T) -> Result<T, String> {
-    // Invalidations never need this lock. If another index commit races the
-    // read, its newer target remains pending for the next capture.
+    // Only one caller computes the projection. Leave the last committed
+    // page available to publishers while SQLite is reading the next one.
+    let _reader = self.read_gate.lock().map_err(|_| "Session list reader unavailable")?;
     let mut page = self.page.lock().map_err(|_| "Session list projection unavailable")?;
     let epoch = self.target_epoch.load(Ordering::Acquire);
     if page.checked_epoch != epoch {
+      let _stage = crate::timing::stage("read_session_list");
       #[cfg(test)]
       service.session_lists.reads.fetch_add(1, Ordering::Relaxed);
+      drop(page);
       let current = self.spec.read(service)?;
+      page = self.page.lock().map_err(|_| "Session list projection unavailable")?;
       // Do not expose the owner's clock gaps (including hidden sessions'
       // changes) to a guest. Advance only for visible changes to its page.
       let stamp = if self.spec.scope.is_some() {

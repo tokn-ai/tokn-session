@@ -15,6 +15,7 @@ use tokn_session_core::{
 };
 
 mod catalog;
+mod recent;
 
 const STATE_DB_FILENAME: &str = "state_5.sqlite";
 const SESSION_INDEX_FILENAME: &str = "session_index.jsonl";
@@ -73,6 +74,24 @@ impl CodexSessionSource {
     self.roots()
   }
 
+  /// Bounded startup hints only. Callers must confirm the owning header before
+  /// publishing a session. A missing or incompatible Desktop DB is ordinary.
+  pub fn recent_rollout_paths(&self) -> Vec<(String, PathBuf)> {
+    if self.session_dir.is_some() {
+      return Vec::new();
+    }
+    default_codex_home()
+      .ok()
+      .and_then(|home| recent::paths(&home).ok())
+      .unwrap_or_default()
+  }
+
+  /// Apply the same ownership rule to file headers read in small batches as
+  /// to a complete provider scan, including exports without a Desktop DB.
+  pub fn retain_current_headers(&self, headers: &mut Vec<SessionHeader>) {
+    catalog::retain_heads(self, headers, |header| (&header.id, &header.path));
+  }
+
   /// Enumerates current rollout paths without scanning their bodies.
   ///
   /// Durable indexes use this to reconcile filesystem membership cheaply and
@@ -114,6 +133,16 @@ impl CodexSessionSource {
   /// Applies Codex Desktop's optional title and preview metadata to an
   /// already-discovered header inventory without reopening rollout files.
   pub fn apply_catalog_metadata(&self, headers: &mut [SessionHeader]) {
+    self.apply_header_metadata(headers, indexed_metadata);
+  }
+
+  /// Look up a page without walking the legacy name log on every batch.
+  /// The full pass merges that log once, including explicit renames.
+  pub fn apply_discovery_metadata(&self, headers: &mut [SessionHeader]) {
+    self.apply_header_metadata(headers, state_metadata);
+  }
+
+  fn apply_header_metadata(&self, headers: &mut [SessionHeader], lookup: MetadataLookup) {
     let mut references = headers
       .iter()
       .map(|header| SessionRef {
@@ -131,7 +160,7 @@ impl CodexSessionSource {
         message_count: 0,
       })
       .collect::<Vec<_>>();
-    self.apply_indexed_metadata(&mut references);
+    self.apply_metadata(&mut references, lookup);
     for (header, reference) in headers.iter_mut().zip(references) {
       header.title = reference.title;
       header.preview = reference.preview;
@@ -264,6 +293,10 @@ impl CodexSessionSource {
   }
 
   pub(crate) fn apply_indexed_metadata(&self, references: &mut [SessionRef]) {
+    self.apply_metadata(references, indexed_metadata);
+  }
+
+  fn apply_metadata(&self, references: &mut [SessionRef], lookup: MetadataLookup) {
     if references.is_empty() {
       return;
     }
@@ -276,7 +309,7 @@ impl CodexSessionSource {
     if !owns_metadata_root(self.session_dir.as_deref(), &codex_home) {
       return;
     }
-    let metadata = indexed_metadata(&codex_home, references);
+    let metadata = lookup(&codex_home, references);
     for reference in references {
       let Some(native) = metadata.get(&reference.id) else {
         continue;
@@ -385,8 +418,9 @@ struct SessionIndexEntry {
   thread_name: String,
 }
 
-fn indexed_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<String, IndexedSessionMetadata> {
-  let ids: HashSet<_> = references.iter().map(|reference| reference.id.as_str()).collect();
+type MetadataLookup = fn(&Path, &[SessionRef]) -> HashMap<String, IndexedSessionMetadata>;
+
+fn state_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<String, IndexedSessionMetadata> {
   let paths_by_id: HashMap<_, Vec<_>> = references.iter().fold(HashMap::new(), |mut paths, reference| {
     paths
       .entry(reference.id.as_str())
@@ -394,7 +428,12 @@ fn indexed_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<Str
       .push(reference.path.as_path());
     paths
   });
-  let mut metadata = read_state_metadata(codex_home, &paths_by_id).unwrap_or_default();
+  read_state_metadata(codex_home, &paths_by_id).unwrap_or_default()
+}
+
+fn indexed_metadata(codex_home: &Path, references: &[SessionRef]) -> HashMap<String, IndexedSessionMetadata> {
+  let ids: HashSet<_> = references.iter().map(|reference| reference.id.as_str()).collect();
+  let mut metadata = state_metadata(codex_home, references);
 
   // `session_index.jsonl` predates the state database. It remains a useful
   // fallback for explicit names that have not been migrated into `threads`.
@@ -436,6 +475,8 @@ fn read_state_metadata(
   // schema capability checks ensure the viewer never creates or migrates a
   // Codex database and simply falls back when the private schema changes.
   let connection = Connection::open_with_flags(&database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+  // Optional titles must never hold up a batch behind a Desktop write.
+  connection.busy_timeout(std::time::Duration::ZERO)?;
   let columns = sqlite_columns(&connection, "threads")?;
   if !columns.contains("id")
     || !columns.contains("rollout_path")

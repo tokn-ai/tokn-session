@@ -1,5 +1,6 @@
 import { captureTransport, type CommandInvoker, type EventSubscriber } from "./transport";
 import { SessionDisplayCache } from "./sessionDisplayCache";
+import { ReadingWindows } from "./readingWindows";
 import { WorkGroupReads } from "./workGroupReads";
 import { useBackgroundUpdates } from "./useBackgroundUpdates";
 import type { ExpandedActivityState } from "./types";
@@ -337,6 +338,7 @@ export function useViewerState(visible = true) {
   const detailRequest = useRef(0);
   const detailCache = useRef(new Map<string, EventDetail>());
   const displayCache = useRef(new SessionDisplayCache(transport.subscription_prefix));
+  const windows = useMemo(() => new ReadingWindows(displayCache.current, openSession, releaseSession), [openSession, releaseSession]);
   const pushedPage = useRef<import("./types").EventPageResponse | null>(null);
   const semanticLive = useRef(new Set<string>());
   const finishEventRead = useCallback((sessionKey: string) => {
@@ -360,12 +362,13 @@ export function useViewerState(visible = true) {
   const subscriptionRenewal = useRef(false);
   const suspendSubscriptions = useCallback((ids?: readonly string[]) => {
     if (!mounted.current) return;
+    const lostTail = windows.clear(ids);
     const requests = displayCache.current.requests(ids);
-    if (!requests.length) return;
+    if (!requests.length && !lostTail) return;
     displayCache.current.suspendLive(ids);
     for (const request of requests) semanticLive.current.delete(request.session_key);
     setSubscriptionRevision((revision) => revision + 1);
-  }, []);
+  }, [windows]);
   const loadAcknowledgedUpdate = useCallback(async (request: import("./types").OpenSessionRequest) => {
     const epoch = readerLifetime.current;
     const opening = Symbol();
@@ -573,6 +576,7 @@ export function useViewerState(visible = true) {
   useEffect(() => {
     mounted.current = true;
     const releaseInterests = () => {
+      windows.clear();
       lists.clear();
       previousListRows.current.clear();
       for (const { session_key, subscription_id, level } of displayCache.current.requests()) {
@@ -668,7 +672,8 @@ export function useViewerState(visible = true) {
     const reconnectSubscription = listenForTransportReconnect((scope) => {
       if (disposed) return;
       if (scope?.subscription_ids) {
-        const ids = scope.subscription_ids.filter((id) => displayCache.current.needsBaseline([id]));
+        const parked = windows.ids();
+        const ids = scope.subscription_ids.filter((id) => parked.includes(id) || displayCache.current.needsBaseline([id]));
         if (ids.length) {
           suspendSubscriptions(ids);
           void recoverSubscriptions(ids);
@@ -972,8 +977,12 @@ export function useViewerState(visible = true) {
   const showLiveActivity = useCallback(() => {
     setPendingMove(null);
     const sessionKey = selectedSessionKeyRef.current;
+    const level = conversationUpdateLevelRef.current;
+    const pending = pushedPage.current;
+    if (sessionKey && followingLive.current && pending && !pending.next_cursor && !pending.scope?.window_cursor
+      && pending === displayCache.current.get(sessionKey, level)) return;
     if (sessionKey) displayCache.current.followLatest(sessionKey);
-    pushedPage.current = null;
+    pushedPage.current = sessionKey ? windows.latest(sessionKey, level) : null;
     followingLive.current = true;
     setIsFollowingLive(true);
     manualExpansion.current = false;
@@ -982,7 +991,7 @@ export function useViewerState(visible = true) {
     liveRefresh.current = true;
     setPendingLiveActivity(false);
     setEventsAttempt((attempt) => attempt + 1);
-  }, [applyExpandedEventKey]);
+  }, [applyExpandedEventKey, windows]);
 
   const setFollowingLive = useCallback((following: boolean) => {
     const key = selectedSessionKeyRef.current;
@@ -1043,7 +1052,13 @@ export function useViewerState(visible = true) {
     let disposed = false;
     let stop: (() => void) | undefined;
     const handle = (update: import("./types").SessionUpdate, lease_acknowledged = false) => {
-      if (disposed || !displayCache.current.accepts(update)) return;
+      if (disposed) return;
+      const detached = windows.push(update);
+      if (detached === "live") {
+        setSubscriptionRevision((revision) => revision + 1);
+        if (!followingLive.current) setPendingLiveActivity(true);
+      }
+      if (detached || !displayCache.current.accepts(update)) return;
       if (!lease_acknowledged && openingSubscriptions.current.has(update.subscription_id)) {
         displayCache.current.queuePush(update);
         return;
@@ -1138,7 +1153,7 @@ export function useViewerState(visible = true) {
     let disposed = false;
     const renew = async () => {
       if (subscriptionRenewal.current) return;
-      const ids = displayCache.current.subscriptionIds();
+      const ids = [...displayCache.current.subscriptionIds(), ...windows.ids()];
       if (!ids.length) return;
       subscriptionRenewal.current = true;
       const stale = displayCache.current.liveRecoveryRequests().map((request) => request.subscription_id);
@@ -1147,6 +1162,7 @@ export function useViewerState(visible = true) {
         const result = await renewSessionSubscriptions(ids);
         if (disposed) return;
         displayCache.current.acknowledgeRenewal(result?.renewed_ids ?? ids);
+        windows.renew(result?.renewed_ids ?? ids);
         if (result?.missing_ids.length) {
           suspendSubscriptions(result.missing_ids);
           await recoverSubscriptions(result.missing_ids);
@@ -1188,6 +1204,7 @@ export function useViewerState(visible = true) {
     void listenForRelayChanges((change) => {
       if (disposed) return;
       if (change.reset) {
+        if (!change.session_key || change.session_key === selectedSessionKeyRef.current) windows.clear();
         const affected = displayCache.current.requests().filter((request) => !change.session_key || request.session_key === change.session_key);
         suspendSubscriptions(affected.map((request) => request.subscription_id));
         displayCache.current.invalidate(change.session_key ?? undefined);
@@ -1392,6 +1409,7 @@ export function useViewerState(visible = true) {
       return;
     }
     const previousKey = selectedSessionKeyRef.current;
+    windows.clear();
     if (previousKey) {
       sessionDisclosures.current.delete(previousKey);
       sessionDisclosures.current.set(previousKey, { expanded_event_key: expandedEventKeyRef.current, selected_event_key: selectedEventKeyRef.current, inspector_open: inspectorOpenRef.current, manual_expansion: manualExpansion.current });
@@ -1472,6 +1490,7 @@ export function useViewerState(visible = true) {
   const applyConversationUpdateLevel = useCallback((level: ConversationUpdateLevel) => {
     if (level === conversationUpdateLevelRef.current) return;
     conversationUpdateLevelRef.current = level;
+    windows.clear();
     projectionEpoch.current += 1;
     initialRead.current = null;
     eventsRequest.current += 1;
@@ -1729,10 +1748,11 @@ export function useViewerState(visible = true) {
   const runningRevision = displayCache.current.runningRevision;
   const previewRevision = displayCache.current.previewRevision;
   const projectSession = useCallback((session: SessionSummary): SessionSummary => {
-    const liveRunning = displayCache.current.liveRunning(session.session_key);
+    const live = windows.liveCache(session.session_key);
+    const liveRunning = live.liveRunning(session.session_key);
     const activity = backgroundUpdates.cache.activity(session.session_key);
     const compactPreview = backgroundUpdates.cache.preview(session.session_key);
-    const activePreview = displayCache.current.liveAssistantPreview(session.session_key);
+    const activePreview = live.liveAssistantPreview(session.session_key);
     const latest_assistant_preview = backgroundUpdates.cache.isRemoved(session.session_key) ? null
       : activePreview !== undefined ? activePreview : (compactPreview !== undefined ? compactPreview
         : displayCache.current.assistantPreview(session.session_key) ?? session.latest_assistant_preview);
@@ -1743,7 +1763,7 @@ export function useViewerState(visible = true) {
     return is_running === session.is_running && has_running_descendant === session.has_running_descendant
       && latest_assistant_preview === session.latest_assistant_preview && question_attention === session.question_attention
       ? session : { ...session, is_running, has_running_descendant, question_attention, latest_assistant_preview };
-  }, [pageQuestionAttention, selectedSessionKey, runningRevision, previewRevision, subscriptionRevision, backgroundUpdates.cache, backgroundUpdates.revision]);
+  }, [pageQuestionAttention, selectedSessionKey, runningRevision, previewRevision, subscriptionRevision, backgroundUpdates.cache, backgroundUpdates.revision, windows]);
   const displayedSessions = useMemo(() => {
     const projectRows = (rows: SessionSummary[]) => {
       const next = rows.map(projectSession);
@@ -1955,7 +1975,11 @@ export function useViewerState(visible = true) {
             anchors: [{ slot_key: retainedStart.slot_key ?? retainedStart.event_key,
               type: retainedStart.type, timestamp: retainedStart.timestamp, top: 0 }],
           } : null;
-        if (bookmark && !response.scope?.window_cursor && pendingQuestion.current?.session_key !== selectedSessionKey) {
+        // Live edits can fold or remove the row at the reading line. When
+        // the start cursor hasn't moved, the missing row cannot have scrolled
+        // into an older page. Keep the surviving on-screen anchors instead.
+        const sameRange = isLiveRefresh && !windowCursor && olderCursor === response.previous_cursor;
+        if (bookmark && !sameRange && !response.scope?.window_cursor && pendingQuestion.current?.session_key !== selectedSessionKey) {
           response = await loadReadingWindow(selectedSessionKey, bookmark, loadDisplayPage,
             () => eventsRequest.current === requestId, response);
           if (eventsRequest.current !== requestId) return;
@@ -2545,6 +2569,17 @@ export function useViewerState(visible = true) {
       });
   }, [finishSessionListRequest, lists, showRootPage, sessionQuery, sessionsCursor, sessionsLoading, sessionsLoadingMore]);
 
+  const canReadAhead = useCallback(() => {
+    if (!selectedSessionKey || selectedSessionKeyRef.current !== selectedSessionKey
+      || (selectedSession?.provider !== "codex" && selectedSession?.provider !== "pi")) return false;
+    return semanticLive.current.has(selectedSessionKey)
+      && windows.canPrepare(selectedSessionKey, conversationUpdateLevelRef.current);
+  }, [selectedSessionKey, selectedSession?.provider, windows]);
+  const prefetchWindow = useCallback((earlier: boolean) => {
+    const cursor = earlier ? olderCursor : newerCursor;
+    if (!cursor || !selectedSessionKey || eventRead.current || !canReadAhead()) return;
+    windows.prefetch(selectedSessionKey, conversationUpdateLevelRef.current, cursor);
+  }, [canReadAhead, windows, selectedSessionKey, olderCursor, newerCursor]);
   const moveWindow = useCallback((earlier: boolean) => {
     const cursor = earlier ? olderCursor : newerCursor;
     if (!selectedSessionKey || selectedSessionKeyRef.current !== selectedSessionKey || !cursor) return;
@@ -2562,7 +2597,24 @@ export function useViewerState(visible = true) {
     setLoading(true);
     setEventsError(null);
     setAcceptedInitialEventPage(null);
-    void loadDisplayPage({ session_key: selectedSessionKey, history_cursor: cursor })
+    const read = async () => {
+      if (canReadAhead()) {
+        const current = () => eventsRequest.current === requestGeneration && !followingLive.current;
+        const page = await windows.move(selectedSessionKey, conversationUpdateLevelRef.current, cursor, earlier, current);
+        if (!current()) throw new SupersededSessionOpen("Window move was superseded");
+        if (page) {
+          // Any queued push for the displaced interest belongs to its parked
+          // replica. A later push for the incoming ID can still replace this page.
+          if (pushedPage.current !== displayCache.current.get(selectedSessionKey, conversationUpdateLevelRef.current)) {
+            pushedPage.current = null;
+            if (queuedRefresh.current === "refresh" && !pendingLiveReset.current) queuedRefresh.current = null;
+          }
+          return page;
+        }
+      }
+      return loadDisplayPage({ session_key: selectedSessionKey, history_cursor: cursor });
+    };
+    void read()
       .then((response) => {
         if (eventsRequest.current !== requestGeneration) return;
         const changed = displayCache.current.commit(selectedSessionKey, response);
@@ -2590,7 +2642,7 @@ export function useViewerState(visible = true) {
           finishEventRead(selectedSessionKey);
         }
       });
-  }, [applyQuestionPage, finishEventRead, loadDisplayPage, newerCursor, olderCursor, refreshChangedDetails, retainWindow, selectedSessionKey]);
+  }, [applyQuestionPage, canReadAhead, finishEventRead, loadDisplayPage, newerCursor, olderCursor, refreshChangedDetails, retainWindow, selectedSessionKey, windows]);
   useEffect(() => {
     if (!pendingMove || eventsLoading || eventRead.current) return;
     setPendingMove(null);
@@ -2695,6 +2747,7 @@ export function useViewerState(visible = true) {
     setFollowingLive,
     loadOlderEvents,
     loadNewerEvents,
+    prefetchWindow,
     inspectorOpen,
     closeInspector,
     toggleInspector,

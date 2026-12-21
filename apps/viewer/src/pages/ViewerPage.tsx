@@ -216,6 +216,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           managed_controls={<ManagedSessionControls snapshot={selected_draft.snapshot} busy={workspace.controlling}
             error={workspace.controlErrorFor(selected_draft.snapshot?.request_id)} on_control={(kind, snapshot) => { void workspace.control(kind, snapshot); }} />}
         /> : !viewer.selectedSession ? <SessionInbox machine_label={machine_label}
+          progress={viewer.sessionIndexProgress}
           sessions={viewer.sessions} activity={viewer.activityFilter} search={viewer.search}
           provider_count={viewer.enabledProviders.size} pending={viewer.pendingProviders.length > 0}
           loading={viewer.sessionsLoading} loading_more={viewer.sessionsLoadingMore} has_more={viewer.sessionsCursor !== null}
@@ -262,6 +263,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           on_open_related_session={viewer.openRelatedSession}
           on_inspector_toggle={viewer.toggleInspector}
           on_load_newer={viewer.loadNewerEvents}
+          on_prefetch={viewer.prefetchWindow}
           on_load_older={viewer.loadOlderEvents}
           on_retry={viewer.retryEvents}
           on_retry_expanded_detail={viewer.retryExpandedDetail}

@@ -5,9 +5,18 @@ use crate::rollout_path::rollout_thread_id;
 /// only when one verified lineage contains every other file for the same ID.
 /// Independent copies stay ambiguous instead of choosing a branch by date.
 pub(super) fn retain_lineage_heads(source: &CodexSessionSource, references: &mut Vec<SessionRef>) {
+  retain_heads(source, references, |reference| (&reference.id, &reference.path));
+}
+
+pub(super) fn retain_heads<T>(
+  source: &CodexSessionSource,
+  references: &mut Vec<T>,
+  identity: impl Fn(&T) -> (&str, &Path),
+) {
   let mut groups = HashMap::<&str, Vec<&Path>>::new();
   for reference in references.iter() {
-    groups.entry(&reference.id).or_default().push(&reference.path);
+    let (id, path) = identity(reference);
+    groups.entry(id).or_default().push(path);
   }
   let mut heads = HashMap::new();
   for (id, paths) in groups.into_iter().filter(|(_, paths)| paths.len() > 1) {
@@ -29,9 +38,8 @@ pub(super) fn retain_lineage_heads(source: &CodexSessionSource, references: &mut
     }
   }
   references.retain(|reference| {
-    heads
-      .get(&reference.id)
-      .is_none_or(|head| paths_refer_to_same_file(head, &reference.path))
+    let (id, path) = identity(reference);
+    heads.get(id).is_none_or(|head| paths_refer_to_same_file(head, path))
   });
 }
 

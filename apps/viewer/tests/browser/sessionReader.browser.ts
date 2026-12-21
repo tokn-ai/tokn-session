@@ -99,6 +99,37 @@ test("automatically pages in both directions and keeps the reading line across r
   await expect(timeline.getByRole("button", { name: "Load newer events" })).not.toBeAttached();
 });
 
+test("reverses scrolling and jumps to a live reply without reopening the session", async ({ page, viewer }) => {
+  for (let i = 1; i <= 12; i++) await viewer.appendTurn(`Window prompt ${i}.`, `Window reply ${i}.`);
+  await openSession(page, viewer.url);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const prompt = (i: number) => history.getByText(`Window prompt ${i}.`, { exact: true });
+  await expect(prompt(12)).toBeAttached();
+  await history.hover();
+  await page.mouse.wheel(0, -100_000);
+  await expect(prompt(7)).toBeAttached();
+  await page.mouse.wheel(0, -100_000);
+  await expect(prompt(4)).toBeAttached();
+  await expect(prompt(12)).not.toBeAttached();
+  let opens = 0;
+  page.on("request", request => {
+    if (request.url().endsWith("/api/v1/open_session")) opens++;
+  });
+  await page.mouse.wheel(0, 100_000);
+  await expect(prompt(12)).toBeAttached();
+  await page.mouse.wheel(0, -100_000);
+  await expect(prompt(4)).toBeAttached();
+  const reply = "Live reply while reading history.";
+  await viewer.appendTurn("Continue.", reply);
+  const jump = page.locator(".conversation__jump");
+  await expect(jump).toHaveText(/New activity/, { timeout: 15_000 });
+  await expect(history.getByText(reply, { exact: true })).not.toBeAttached();
+  await expect(prompt(4)).toBeAttached();
+  await jump.click();
+  await expect(history.getByText(reply, { exact: true })).toBeInViewport();
+  expect(opens).toBe(0);
+});
+
 test("releases image bytes when a turn leaves the window and reloads it on return", async ({ page, viewer }) => {
   const image = await page.evaluate(() => {
     const canvas = document.createElement("canvas");

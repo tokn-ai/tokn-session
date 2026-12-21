@@ -474,6 +474,14 @@ BEGIN
 END;
 "#;
 
+const MIGRATION_015: &str = r#"
+-- Read only the newest work, with a deterministic order even on ties.
+DROP INDEX sessions_pending_body;
+CREATE INDEX sessions_pending_body
+  ON sessions(updated_at_ms DESC, session_id, source_id)
+  WHERE present = 1 AND attention_baselined = 0;
+"#;
+
 const MIGRATIONS: &[Migration] = &[
   Migration {
     version: 1,
@@ -530,6 +538,10 @@ const MIGRATIONS: &[Migration] = &[
   Migration {
     version: 14,
     sql: MIGRATION_014,
+  },
+  Migration {
+    version: 15,
+    sql: MIGRATION_015,
   },
 ];
 
@@ -1472,6 +1484,25 @@ impl SessionIndex {
     collect_rows(statement.query_map([], indexed_session_from_row)?)
   }
 
+  /// Work and its exact source revision come from a single SQLite snapshot.
+  /// The partial index supplies order before LIMIT, even on a cold database.
+  pub fn pending_session_batch(&self, limit: usize, offset: usize) -> Result<Vec<(IndexedSession, SourceState)>> {
+    let connection = self.connection()?;
+    let mut statement = connection.prepare_cached(&pending_batch_query())?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    collect_rows(statement.query_map(params![limit, offset], |row| {
+      let session = indexed_session_from_row(row)?;
+      let source = SourceState {
+        key: session.key.source_key(),
+        cursor: session.source_cursor.clone(),
+        generation: session.source_generation,
+        scanned_at_ms: row.get("scanned_at_ms")?,
+      };
+      Ok((session, source))
+    })?)
+  }
+
   /// Lists every indexed session, including tombstoned rows.
   pub fn list_all_sessions(&self) -> Result<Vec<IndexedSession>> {
     let connection = self.connection()?;
@@ -1759,10 +1790,14 @@ fn validate_source_cursor_preconditions(
   transaction: &Transaction<'_>,
   replacements: &[SourceReplacement],
 ) -> Result<()> {
+  let mut statement =
+    transaction.prepare_cached("SELECT cursor, generation FROM sources WHERE provider = ?1 AND source_key = ?2")?;
   for replacement in replacements {
-    let actual = transaction
+    if matches!(replacement.source_cursor_precondition, SourceCursorPrecondition::Any) {
+      continue;
+    }
+    let actual = statement
       .query_row(
-        "SELECT cursor, generation FROM sources WHERE provider = ?1 AND source_key = ?2",
         params![replacement.source.key.provider, replacement.source.key.source_key],
         |row| {
           Ok(SourceCheckpoint {
@@ -1788,8 +1823,8 @@ fn replace_source_in_transaction(
   replacement: &SourceReplacement,
 ) -> Result<ReplaceSummary> {
   let existing_source = transaction
+    .prepare_cached("SELECT id, generation FROM sources WHERE provider = ?1 AND source_key = ?2")?
     .query_row(
-      "SELECT id, generation FROM sources WHERE provider = ?1 AND source_key = ?2",
       params![replacement.source.key.provider, replacement.source.key.source_key],
       |row| {
         Ok(ExistingSource {
@@ -1801,6 +1836,7 @@ fn replace_source_in_transaction(
     .optional()?;
 
   let baseline_established = replacement.attention_mode == AttentionMode::Baseline;
+  let new_source = existing_source.is_none();
   let source_id = match existing_source {
     Some(source) => {
       transaction.execute(
@@ -1821,23 +1857,27 @@ fn replace_source_in_transaction(
       source.id
     }
     None => {
-      transaction.execute(
-        "INSERT INTO sources(
+      transaction
+        .prepare_cached(
+          "INSERT INTO sources(
            provider, source_key, cursor, scanned_at_ms, created_at_ms, updated_at_ms, generation
          ) VALUES(?1, ?2, ?3, ?4, ?4, ?4, 1)",
-        params![
+        )?
+        .execute(params![
           replacement.source.key.provider,
           replacement.source.key.source_key,
           replacement.source.cursor,
           replacement.source.scanned_at_ms,
-        ],
-      )?;
+        ])?;
       transaction.last_insert_rowid()
     }
   };
 
-  let previously_present = {
-    let mut statement = transaction.prepare("SELECT session_id FROM sessions WHERE source_id = ?1 AND present = 1")?;
+  let previously_present = if new_source {
+    HashSet::new()
+  } else {
+    let mut statement =
+      transaction.prepare_cached("SELECT session_id FROM sessions WHERE source_id = ?1 AND present = 1")?;
     let rows = statement.query_map(params![source_id], |row| row.get::<_, String>(0))?;
     collect_rows(rows)?.into_iter().collect::<HashSet<_>>()
   };
@@ -1854,10 +1894,11 @@ fn replace_source_in_transaction(
   // Marking before upsert keeps the tombstone statement simple. The surrounding
   // transaction means readers observe either the old complete inventory or the
   // new complete inventory, never this temporary state.
-  transaction.execute(
-    "UPDATE sessions SET present = 0, indexed_at_ms = ?2 WHERE source_id = ?1 AND present = 1",
-    params![source_id, replacement.source.scanned_at_ms],
-  )?;
+  if tombstoned != 0 {
+    transaction
+      .prepare_cached("UPDATE sessions SET present = 0, indexed_at_ms = ?2 WHERE source_id = ?1 AND present = 1")?
+      .execute(params![source_id, replacement.source.scanned_at_ms])?;
+  }
 
   let mut summary = ReplaceSummary {
     tombstoned,
@@ -1865,7 +1906,11 @@ fn replace_source_in_transaction(
     ..ReplaceSummary::default()
   };
   for session in &replacement.sessions {
-    let existing = existing_session_attention(transaction, source_id, &session.key.session_id)?;
+    let existing = if new_source {
+      None
+    } else {
+      existing_session_attention(transaction, source_id, &session.key.session_id)?
+    };
     match existing {
       Some(existing) => {
         summary.updated += 1;
@@ -1913,6 +1958,9 @@ fn replace_source_in_transaction(
     }
   }
 
+  if new_source {
+    return Ok(summary);
+  }
   // Replacements temporarily mark every source row absent before upserting
   // retained identities. Revoke admissions only after final membership is
   // known, so an ordinary append preserves the same session's admission.
@@ -2092,8 +2140,9 @@ fn insert_session(
   seen_attention_revision: i64,
   indexed_at_ms: i64,
 ) -> Result<()> {
-  transaction.execute(
-    "INSERT INTO sessions(
+  transaction
+    .prepare_cached(
+      "INSERT INTO sessions(
        source_id, session_id, source_path, title, preview, body_title, body_preview, cwd, timestamp,
        updated_at, updated_at_ms, parent_session_id, agent_path, agent_nickname,
        agent_role, attention_marker, attention_baselined, notify_on_baseline,
@@ -2103,7 +2152,8 @@ fn insert_session(
        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
        ?17, ?18, ?19, ?20, NULL, 1, ?21, ?21, ?22
      )",
-    params![
+    )?
+    .execute(params![
       source_id,
       session.key.session_id,
       session.source_path,
@@ -2126,8 +2176,7 @@ fn insert_session(
       seen_attention_revision,
       indexed_at_ms,
       session.latest_message,
-    ],
-  )?;
+    ])?;
   Ok(())
 }
 
@@ -2252,6 +2301,17 @@ fn pending_sessions_query() -> String {
      CROSS JOIN sources AS source ON source.id = session.source_id
      WHERE session.present = 1 AND session.attention_baselined = 0
      {SESSION_ORDER}"
+  )
+}
+
+fn pending_batch_query() -> String {
+  format!(
+    "SELECT {SESSION_COLUMNS}, source.scanned_at_ms
+     FROM sessions AS session INDEXED BY sessions_pending_body
+     CROSS JOIN sources AS source ON source.id = session.source_id
+     WHERE session.present = 1 AND session.attention_baselined = 0
+     ORDER BY session.updated_at_ms DESC, session.session_id, session.source_id
+     LIMIT ?1 OFFSET ?2"
   )
 }
 
@@ -2555,6 +2615,7 @@ mod tests {
         (12, migration_checksum(MIGRATION_012)),
         (13, migration_checksum(MIGRATION_013)),
         (14, migration_checksum(MIGRATION_014)),
+        (15, migration_checksum(MIGRATION_015)),
       ]
     );
   }
@@ -2836,7 +2897,10 @@ mod tests {
       .expect("migration query should run")
       .collect::<rusqlite::Result<Vec<_>>>()
       .expect("migration versions should decode");
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    assert_eq!(
+      versions,
+      MIGRATIONS.iter().map(|migration| migration.version).collect::<Vec<_>>()
+    );
   }
 
   #[test]
@@ -2996,6 +3060,29 @@ mod tests {
       ))
       .unwrap();
     assert!(!index.has_other_present_session_source(&key).unwrap());
+  }
+
+  #[test]
+  fn pending_batch_is_bounded_newest_first_and_includes_matching_checkpoints() {
+    let index = SessionIndex::open_in_memory().unwrap();
+    let rows = (0..40)
+      .map(|i| {
+        let mut session = pending_session(&format!("s-{i}"), false);
+        session.updated_at_ms = Some(i);
+        session
+      })
+      .collect();
+    index.replace_source(replacement("pending", 100, rows)).unwrap();
+    let head = index.pending_session_batch(8, 0).unwrap();
+    assert_eq!(head.len(), 8);
+    assert_eq!(head[0].0.updated_at_ms, Some(39));
+    assert_eq!(head[7].0.updated_at_ms, Some(32));
+    assert_eq!(
+      head[0].1,
+      index.source_state(&head[0].0.key.source_key()).unwrap().unwrap()
+    );
+    assert_eq!(index.pending_session_batch(8, 8).unwrap()[0].0.updated_at_ms, Some(31));
+    assert!(index.pending_session_batch(8, 40).unwrap().is_empty());
   }
 
   #[test]

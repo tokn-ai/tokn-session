@@ -36,6 +36,11 @@ fn stopping_a_child_refreshes_collapsed_ancestors_and_preserves_running_siblings
     let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
     service.refresh_session_index().unwrap();
     let before = service.session_notifications(&[child_key.clone()]);
+    assert_eq!(
+      service.index_notifications(std::slice::from_ref(&child_key), Some(DetailScope::Direct)),
+      before,
+      "an already-running row overrides a stale idle hint"
+    );
     assert!(
       before
         .iter()
@@ -56,7 +61,8 @@ fn stopping_a_child_refreshes_collapsed_ancestors_and_preserves_running_siblings
       !refresh.catalog_refresh_required,
       "body notifications should avoid a full catalog read"
     );
-    let notifications = service.session_notifications(&[child_key.clone()]);
+    assert_eq!(refresh.detail_scope, Some(DetailScope::Related));
+    let notifications = service.index_notifications(std::slice::from_ref(&child_key), refresh.detail_scope);
     assert_eq!(notifications.len(), 3, "only the child and its ancestor chain change");
     for key in [&parent_key, &grandparent_key] {
       let row = notifications.iter().find(|row| row["session_key"] == *key).unwrap();
@@ -84,6 +90,19 @@ fn stopping_a_child_refreshes_collapsed_ancestors_and_preserves_running_siblings
     );
     assert_eq!(shared_notifications[0]["session_key"], child_key);
     assert_eq!(shared_notifications[0]["has_unread"], false);
+
+    // A later revision of this idle child cannot change either ancestor.
+    std::fs::write(
+      decode_session_key(&child_key).unwrap().source_path,
+      "updated idle child without a transition",
+    )
+    .unwrap();
+    service.refresh_session_catalog().unwrap();
+    let idle = service.refresh_pending_session_index().unwrap();
+    assert_eq!(idle.detail_scope, Some(DetailScope::Direct));
+    let direct = service.index_notifications(&idle.updated_session_keys, idle.detail_scope);
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0]["session_key"], child_key);
   }
 }
 
@@ -133,6 +152,11 @@ fn stopping_parent_clears_descendant_running_without_child_completion_records() 
   let parent_notification = notifications.iter().find(|row| row["session_key"] == key).unwrap();
   assert_eq!(parent_notification["is_running"], false);
   assert_eq!(parent_notification["has_running_descendant"], false);
+  assert_eq!(
+    service.index_notifications(std::slice::from_ref(&key), Some(DetailScope::Direct)),
+    notifications,
+    "an idle parent hides running descendants even on a direct refresh"
+  );
   // Even later activity notifications from an unfinished child cannot revive
   // the parent. Resuming the parent is what makes delegated work active again.
   let child = service

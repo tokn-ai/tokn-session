@@ -77,6 +77,7 @@ interface ConversationProps {
   on_open_related_session: (source_session_key: string, target: SessionSummary) => void;
   on_load_older: () => void;
   on_load_newer: () => void;
+  on_prefetch?: (earlier: boolean) => void;
   on_retry: () => void;
   on_retry_expanded_detail: () => void;
 }
@@ -150,11 +151,14 @@ export function Conversation({
   on_open_related_session,
   on_load_older,
   on_load_newer,
+  on_prefetch,
   on_retry,
   on_retry_expanded_detail,
 }: ConversationProps) {
-  const control = useSessionControl(session, input_refresh_key, on_input_accepted);
-  const model = useSessionModel(control.blocked ? null : session.session_key, current_model, session.is_running,
+  const pending = session.discovery_pending === true;
+  const control = useSessionControl(pending ? null : session, input_refresh_key, on_input_accepted);
+  const blocked = pending || control.blocked;
+  const model = useSessionModel(blocked ? null : session.session_key, current_model, session.is_running,
     input_refresh_key, control.enabled ? control.revision : undefined);
   const { preferences, updatePreferences } = useViewerPreferences();
   const hideLifecycle = !preferences.show_lifecycle;
@@ -178,6 +182,7 @@ export function Conversation({
     window_cursor,
     on_older: !paging && has_older ? on_load_older : undefined,
     on_newer: !paging && has_newer ? on_load_newer : undefined,
+    on_prefetch,
   });
 
   useLayoutEffect(() => {
@@ -211,7 +216,7 @@ export function Conversation({
   const showLatest = pending_live_activity || !scroll.isFollowing || has_newer;
 
   return (
-    <SessionControlContext.Provider value={{ session_key: session.session_key, revision: control.revision, blocked: control.blocked }}>
+    <SessionControlContext.Provider value={{ session_key: session.session_key, revision: control.revision, blocked }}>
     <main className="conversation">
       <header className="conversation__header session-header" data-tauri-drag-region>
         <button
@@ -428,10 +433,14 @@ export function Conversation({
           </button>
         </div>}
       </div>
-      <SessionInteractions session={session} refresh_key={input_refresh_key} on_accepted={on_input_accepted} />
-      <SessionComposer session={session} on_accepted={on_input_accepted} model={model}
-        control={control.enabled ? control : undefined}
-        input_refresh_key={(input_refresh_key ?? 0) + model.input_revision} />
+      {pending ? <div className="session-composer session-composer__status" role="status">
+        Read-only while the Viewer verifies this session.
+      </div> : <>
+        <SessionInteractions session={session} refresh_key={input_refresh_key} on_accepted={on_input_accepted} />
+        <SessionComposer session={session} on_accepted={on_input_accepted} model={model}
+          control={control.enabled ? control : undefined}
+          input_refresh_key={(input_refresh_key ?? 0) + model.input_revision} />
+      </>}
     </main>
     </SessionControlContext.Provider>
   );

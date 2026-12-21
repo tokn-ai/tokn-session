@@ -174,6 +174,16 @@ impl SessionLists {
   }
 
   pub(crate) fn invalidate(&self, keys: Option<&[String]>) {
+    self.invalidate_views(keys, false);
+  }
+
+  /// A detail update cannot reorder an unfiltered page. Callers include
+  /// canonical ancestors so a visible parent still receives child activity.
+  pub(crate) fn invalidate_details(&self, keys: &[String]) {
+    self.invalidate_views(Some(keys), true);
+  }
+
+  fn invalidate_views(&self, keys: Option<&[String]>, details_only: bool) {
     let Ok(mut registry) = self.registry.lock() else { return };
     registry.epoch = registry.epoch.checked_add(1).expect("session list clock overflow");
     if registry.views.is_empty() {
@@ -192,8 +202,9 @@ impl SessionLists {
     // for them until someone opens the view again.
     let mut affected = false;
     for view in &registry.views {
-      if view.spec.affected(keys, &providers) {
-        view.invalidate(registry.epoch);
+      if view.spec.affected(keys, &providers) && (!details_only || keys.is_none_or(|keys| view.may_show_details(keys)))
+      {
+        view.invalidate(registry.epoch, details_only);
         affected = true;
       }
     }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionDisplayCache } from "./sessionDisplayCache";
-import type { EventSummary, SessionUpdate } from "./types";
+import { ReadingWindows } from "./readingWindows";
+import type { EventSummary, OpenSessionRequest, SessionUpdate } from "./types";
 
 function summary(id: string, text = id): EventSummary {
   return { event_key: id, type: "message", provider: "codex", timestamp: null, phase: "finished", role: "assistant", title: "Assistant", summary: text, summary_truncated: false, is_hidden: false, is_bookkeeping: false, is_error: null, tool: null, usage: null, reasoning: null, trajectory: null, agent_activity: null, compaction: null };
@@ -15,6 +16,107 @@ function snapshot(cache: SessionDisplayCache, key: string, ids = ["a"]): Session
     items: ids.map((id) => ({ item_id: id, kind: "assistant_message", level: "final", summary: summary(id) })), groups: [], item_order: ids, semantic_order: ids, event_order: [],
     removed_items: [], state: { total_events: ids.length, history_status: "complete", previous_cursor: null, next_cursor: null, outstanding_questions: [] } };
 }
+
+describe("reading windows", () => {
+  function fixture() {
+    const active = new SessionDisplayCache();
+    const update = (request: OpenSessionRequest, position: number, source_revision = "rollout:1") => {
+      const base = snapshot(new SessionDisplayCache(), "one", [`turn-${position}`]);
+      return { ...base, ...request, state: { ...base.state, source_revision,
+        previous_cursor: `p${position}`, next_cursor: position === 4 ? null : `next.p${position + 1}`,
+        scope: { ...request.scope!, ...(position === 4 ? {} : { window_cursor: `at.p${position}` }) },
+      } };
+    };
+    const tail = active.request("one", "messages");
+    const initial = active.apply(update(tail, 4), true)!;
+    active.commit("one", initial);
+    const open = vi.fn(async (request: OpenSessionRequest): Promise<SessionUpdate> =>
+      update(request, Number(request.history_cursor!.slice(-1)) - (request.history_cursor!.startsWith("next.") ? 0 : 1)));
+    const release = vi.fn(async () => {});
+    const windows = new ReadingWindows(active, open, release);
+    const move = async (cursor: string) => {
+      const page = await windows.move("one", "messages", cursor, !cursor.startsWith("next."), () => true);
+      if (page) active.commit("one", page);
+      return page;
+    };
+    return { active, windows, initial, open, release, tail, move, update };
+  }
+
+  it("shares prefetch with a move and reverses to the live subscription without another open", async () => {
+    const { active, windows, initial, open, tail, move, update } = fixture();
+    windows.prefetch("one", "messages", "p4");
+    windows.prefetch("one", "messages", "next.p3");
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(active.get("one", "messages")).toBe(initial);
+    const pinned = await move("p4");
+    expect(pinned?.previous_cursor).toBe("p3");
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(windows.ids()).toEqual([tail.subscription_id]);
+    const next = update(tail, 4, "rollout:2");
+    next.items[0].summary = summary("turn-4", "New reply");
+    const push = { ...next, revision: "2", state_hash: "2".padStart(64, "0") };
+    expect(windows.push(push)).toBe("live");
+    expect(windows.push(push)).toBe("handled");
+    expect(windows.liveCache("one").liveAssistantPreview("one")).toBe("New reply");
+    expect(active.get("one", "messages")).toBe(pinned);
+    expect((await move("next.p4"))?.source_revision).toBe("rollout:2");
+    expect(active.request("one", "messages").subscription_id).toBe(tail.subscription_id);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not skip intervening turns when the live window has advanced", async () => {
+    const { windows, open, tail, move, update } = fixture();
+    await move("p4");
+    const next = update(tail, 4, "rollout:2");
+    next.state.previous_cursor = "p7";
+    expect(windows.push({ ...next, revision: "2", state_hash: "2".padStart(64, "0") })).toBe("live");
+    expect((await move("next.p4"))?.previous_cursor).toBe("p4");
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(windows.latest("one", "messages")?.previous_cursor).toBe("p7");
+  });
+
+  it("only parks acknowledged, bounded windows from the selected level", () => {
+    const { windows, active, tail } = fixture();
+    expect(windows.canPrepare("one", "messages")).toBe(true);
+    expect(windows.canPrepare("one", "steps")).toBe(false);
+    expect(windows.canPrepare("one", "all")).toBe(false);
+    expect(active.canKeepWindow("one", "messages", 0)).toBe(false);
+    active.suspendLive([tail.subscription_id]);
+    expect(windows.canPrepare("one", "messages")).toBe(false);
+  });
+
+  it("bounds history and keeps Jump to latest available after deeper paging", async () => {
+    const { windows, open, release, move, initial } = fixture();
+    await move("p4");
+    await move("p3");
+    await move("p2");
+    expect(windows.ids()).toHaveLength(2);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect((await move("next.p2"))?.previous_cursor).toBe("p2");
+    expect(windows.latest("one", "messages")).toBe(initial);
+    expect(open).toHaveBeenCalledTimes(3);
+    windows.clear();
+    expect(windows.ids()).toEqual([]);
+    expect(release).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops stale or suspended previews and releases an open completed after navigation", async () => {
+    const { windows, active, initial, open, release, update, move } = fixture();
+    open.mockImplementationOnce(async (request) => update(request, 3, "replacement:1"));
+    expect(await move("p4")).toBeNull();
+    expect(active.get("one", "messages")).toBe(initial);
+    expect(release).toHaveBeenCalledTimes(1);
+    const pending = move("p4");
+    windows.clear();
+    expect(await pending).toBeNull();
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(active.get("one", "messages")).toBe(initial);
+    await move("p4");
+    windows.clear(windows.ids());
+    expect(windows.latest("one", "messages")).toBeNull();
+    expect(release).toHaveBeenCalledTimes(3);
+  });
+});
 
 describe("session display replicas", () => {
   it("evicts payloads on both moves, preserves the overlap and keeps an inbox preview from the live edge", () => {

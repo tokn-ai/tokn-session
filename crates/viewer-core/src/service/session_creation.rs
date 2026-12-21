@@ -915,7 +915,8 @@ impl HistoryPublisher {
       .index
       .source_state(&index_catalog_source_key(provider))
       .map_err(|error| error.to_string())?
-      .is_some();
+      .as_ref()
+      .is_some_and(super::discovery::reconciled);
     let changed = previous.as_ref().map(|state| state.cursor.as_str()) != Some(before.as_str());
     let mut metadata = Vec::with_capacity(headers.len());
     for header in headers {

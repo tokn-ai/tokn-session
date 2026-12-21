@@ -324,6 +324,7 @@ impl ViewerService {
       .session_index
       .source_state(&index_catalog_source_key(locator.provider))
       .map_err(|error| error.to_string())?
+      .filter(super::discovery::reconciled)
       .is_none()
     {
       return Err("Session index is not ready".into());

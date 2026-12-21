@@ -108,9 +108,8 @@ pub struct ListSessionsRequest {
 pub struct ListSessionsResponse {
   pub sessions: Vec<SessionSummary>,
   pub next_cursor: Option<String>,
-  /// Providers whose durable header catalog has not yet committed. Their
-  /// rows are deliberately absent from this response rather than triggering
-  /// a synchronous provider scan on the UI request path.
+  /// Providers without a published page yet. File sources become readable
+  /// after their first verified batch, while discovery continues.
   pub pending_providers: Vec<ViewerProvider>,
   pub source_errors: Vec<SourceError>,
 }
@@ -172,10 +171,9 @@ impl SessionIndexProgress {
       is_refreshing: false,
       activity: IndexActivity::Idle,
       catalog: CatalogIndexProgress {
-        // Startup always establishes a complete durable catalog before the
-        // scheduler can use targeted change checks.
         scope: CatalogRefreshScope::Full,
         active_provider: None,
+        discovery: None,
         processed_providers: 0,
         total_providers: ViewerProvider::ALL.len(),
         // Before the first durable catalog pass, every provider is pending.
@@ -234,6 +232,8 @@ pub struct CatalogIndexProgress {
   /// a normal lightweight refresh without implying a full rescan.
   pub scope: CatalogRefreshScope,
   pub active_provider: Option<ViewerProvider>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub discovery: Option<FileDiscoveryProgress>,
   pub processed_providers: usize,
   pub total_providers: usize,
   /// Providers without a committed durable catalog sentinel.
@@ -241,6 +241,15 @@ pub struct CatalogIndexProgress {
   /// Providers whose most recent catalog attempt failed. Detail text stays in
   /// `ListSessionsResponse.source_errors`.
   pub error_providers: Vec<ViewerProvider>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FileDiscoveryProgress {
+  /// Only known once directory enumeration has completed. Files and sessions
+  /// need not be one-to-one (reverts, incomplete writes, unreadable files).
+  pub total_files: Option<usize>,
+  pub checked_files: usize,
+  pub available_sessions: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -294,6 +303,9 @@ pub struct SessionSummary {
   pub session_key: String,
   pub session_id: String,
   pub provider: ViewerProvider,
+  /// Reading is safe. Wait for provider reconciliation before requesting input.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub discovery_pending: bool,
   pub title: Option<String>,
   pub preview: Option<String>,
   pub project: Option<String>,

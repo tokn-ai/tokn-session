@@ -6,6 +6,7 @@ import { readingEventKey, saveReadingPosition } from "./readingPosition";
 import { eventButtonId } from "./state";
 import {
   acknowledgeSessionAttention,
+  getSessionControl,
   getSessionIndexProgress,
   getSessionInputStatus,
   listSessionChildren,
@@ -144,6 +145,7 @@ beforeEach(() => {
   vi.mocked(updateSessionView).mockReset().mockResolvedValue(undefined);
   vi.mocked(listenForRelayChanges).mockReset().mockResolvedValue(vi.fn());
   vi.mocked(acknowledgeSessionAttention).mockReset().mockResolvedValue({ changed: false });
+  vi.mocked(getSessionControl).mockClear();
   vi.mocked(getSessionIndexProgress).mockReset().mockImplementation(() => new Promise(() => undefined));
   vi.mocked(getSessionInputStatus).mockReset().mockResolvedValue({ available: true, message: "", max_length: 16_384 });
   vi.mocked(submitSessionInput).mockReset().mockImplementation(async (request) => ({
@@ -520,6 +522,23 @@ describe("sidebar view preference", () => {
 });
 
 describe("retained session turns", () => {
+  it("does not search history for a removed live row when the window start is unchanged", async () => {
+    let emit: ((change: RelayChange) => void) | undefined;
+    vi.mocked(listenForRelayChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
+    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
+    const recent = { ...toolEventPage(), previous_cursor: "same-start" };
+    const updated = { ...recent, events: [{ ...recent.events[0], event_key: "replacement" }] };
+    vi.mocked(loadEventPage).mockResolvedValueOnce(recent).mockResolvedValue(updated);
+    const { result } = renderHook(() => useViewerState());
+    await selectListedSession(result, "a");
+    await waitFor(() => expect(result.current.events).toEqual(recent.events));
+    act(() => result.current.setFollowingLive(false));
+    act(() => emit?.({ session_key: "a", reset: false }));
+    await waitFor(() => expect(result.current.events).toEqual(updated.events));
+    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(result.current.olderCursor).toBe("same-start");
+  });
+
   it.each([false, true])("backfills a smaller live replacement before publishing it over loaded earlier turns (reset: %s)", async reset => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
@@ -3346,6 +3365,25 @@ describe("semantic session delivery", () => {
     await act(async () => opening.resolve({ ...base, events: [{ ...base.events[0], type: "message", role: "assistant", tool: null, summary: "Older initial message." }] }));
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
     expect(result.current.sessions[0].latest_assistant_preview).toBe("Newer live message.");
+  });
+
+  it("reads a newly discovered session and enables controls after verification without reopening", async () => {
+    const verified = session("early");
+    vi.mocked(listSessions).mockResolvedValue({
+      sessions: [{ ...verified, discovery_pending: true }], next_cursor: null, source_errors: [], pending_providers: [],
+    });
+    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, toolEventPage()));
+    const view = render(<ViewerPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /early, Codex session early/ }));
+    await screen.findByText(/Read-only while the Viewer verifies/);
+    await waitFor(() => expect(view.container.querySelector(".timeline")).toBeInTheDocument());
+    expect(getSessionControl).not.toHaveBeenCalled();
+    expect(getSessionInputStatus).not.toHaveBeenCalled();
+    act(() => pushListSessions([verified]));
+    await waitFor(() => expect(getSessionInputStatus).toHaveBeenCalled());
+    expect(getSessionControl).toHaveBeenCalled();
+    expect(screen.queryByText(/Read-only while the Viewer verifies/)).toBeNull();
+    expect(openSession).toHaveBeenCalledOnce();
   });
 
   it("renders a separate preview including this session folded intermediate message", async () => {

@@ -22,6 +22,8 @@ use std::{
 // per rollout file. Other platforms retain the workspace's Notify dependency.
 #[cfg(target_os = "macos")]
 use notify_fsevent as notify;
+#[cfg(target_os = "macos")]
+mod recent_writes;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use tokio::{
@@ -102,6 +104,8 @@ impl WatchRoot {
 /// configuration without introducing a second shared root model.
 pub(crate) struct SessionFileWatcher {
   watcher: RecommendedWatcher,
+  #[cfg(target_os = "macos")]
+  recent: Option<recent_writes::RecentWrites>,
   roots: Vec<WatchRoot>,
   /// The strongest mode registered for each native path. Each session root
   /// also has a non-recursive parent registration, so this records both the
@@ -126,7 +130,10 @@ impl SessionFileWatcher {
   /// that root can still request a safe catalog refresh. Deeper absent paths
   /// are left to the periodic recovery catalog rather than recursively
   /// watching an unexpectedly broad ancestor.
-  pub(crate) fn new(roots: Vec<(ViewerProvider, PathBuf)>) -> Result<Self, String> {
+  pub(crate) fn new(
+    roots: Vec<(ViewerProvider, PathBuf)>,
+    #[cfg(target_os = "macos")] recent: &[PathBuf],
+  ) -> Result<Self, String> {
     let mut unique_roots = Vec::with_capacity(roots.len());
     let mut seen_roots = HashSet::with_capacity(roots.len());
     for (provider, root) in roots {
@@ -141,6 +148,8 @@ impl SessionFileWatcher {
     let callback_overflowed = Arc::clone(&wake_overflowed);
     let backend_failed = Arc::new(AtomicBool::new(false));
     let callback_backend_failed = Arc::clone(&backend_failed);
+    #[cfg(target_os = "macos")]
+    let writes = recent_writes::RecentWrites::new(wake_tx.clone(), wake_overflowed.clone());
     let watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
       let wake = result.map_err(|error| error.to_string());
       if wake.is_err() {
@@ -160,6 +169,8 @@ impl SessionFileWatcher {
 
     let mut session_watcher = Self {
       watcher,
+      #[cfg(target_os = "macos")]
+      recent: Some(writes),
       roots: unique_roots,
       watched_paths: HashMap::new(),
       watched_roots: HashSet::new(),
@@ -169,7 +180,10 @@ impl SessionFileWatcher {
       pending: None,
       initial_watch_errors: Vec::new(),
     };
-    session_watcher.initial_watch_errors = session_watcher.refresh_watches();
+    session_watcher.initial_watch_errors = session_watcher.refresh_watches(
+      #[cfg(target_os = "macos")]
+      recent,
+    );
     Ok(session_watcher)
   }
 
@@ -179,7 +193,7 @@ impl SessionFileWatcher {
   /// watches in place, which makes it safe to invoke after every recovery
   /// scan. Existing roots retain a non-recursive parent watch alongside their
   /// recursive tree watch so a later root rename/removal is observable.
-  pub(crate) fn refresh_watches(&mut self) -> Vec<String> {
+  pub(crate) fn refresh_watches(&mut self, #[cfg(target_os = "macos")] recent: &[PathBuf]) -> Vec<String> {
     let mut errors = Vec::new();
     for root in self.roots.clone() {
       let targets = watch_targets(&root.watched_root);
@@ -202,6 +216,10 @@ impl SessionFileWatcher {
         // to skip the short provider-local recovery cadence.
         self.watched_roots.remove(&root);
       }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(writes) = self.recent.as_mut() {
+      writes.refresh(&self.roots, recent);
     }
     errors
   }
@@ -452,6 +470,8 @@ impl SessionFileWatcher {
     (
       Self {
         watcher,
+        #[cfg(target_os = "macos")]
+        recent: None,
         roots: roots
           .into_iter()
           .map(|(provider, root)| WatchRoot::new(provider, root))
@@ -1109,7 +1129,12 @@ mod tests {
     std::fs::create_dir(&root).unwrap();
     let path = root.join("active.jsonl");
     std::fs::write(&path, "{\"initial\":true}\n").unwrap();
-    let mut watcher = SessionFileWatcher::new(vec![(ViewerProvider::Codex, root.clone())]).unwrap();
+    let mut watcher = SessionFileWatcher::new(
+      vec![(ViewerProvider::Codex, root.clone())],
+      #[cfg(target_os = "macos")]
+      &[],
+    )
+    .unwrap();
 
     // Use a post-registration file creation as an event-stream fence. FSEvents
     // may still deliver a record from the short interval while its run loop is

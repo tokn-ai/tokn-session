@@ -35,8 +35,8 @@ pub(crate) fn snapshot_entries(index: &SessionIndex) -> Result<Vec<CatalogEntry>
 pub(crate) fn snapshot_entry(index: &SessionIndex, locator: &SessionLocator) -> Result<Option<CatalogEntry>, String> {
   let source = index_source_key_for_path(locator.provider, &locator.source_path)?;
   let key = SessionKey::new(source.provider, source.source_key, &locator.session_id);
-  // A partial first catalog stays closed except for an exact viewer-created
-  // session whose native identity and registered project were verified.
+  // A verified batch may be opened while discovery continues. Before the
+  // first batch only explicitly admitted managed sessions are readable.
   if index
     .source_state(&index_catalog_source_key(locator.provider))
     .map_err(|e| e.to_string())?

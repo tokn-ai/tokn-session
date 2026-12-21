@@ -1,5 +1,58 @@
 # Viewer read performance
 
+## First launch with a large library
+
+Measure time to the first usable row separately from the time to finish all
+previews. With a new private index, the host checks up to 32 recent Codex
+paths against their headers while native watches start. A missing Desktop
+database falls back to the filesystem. The directory walk supplies a file
+count. Verified sessions appear in batches, and the inbox reports how many
+files it has checked. A file can be a duplicate or unreadable, so the two
+counts can differ. Opening a row starts its own reader. Session control waits
+for reconciliation.
+
+After the first publication, the file counters update independently of the
+list. During a large scan the host refreshes the list as the collection
+doubles, with a minimum interval of 750 ms and a maximum of four seconds
+between qualifying batches. Finishing an offscreen preview does not change
+the rank of a row. A batch that only touches idle sessions reads those IDs
+directly. If a session was running or is now running, the same update checks
+related sessions to preserve the parent's activity indicator. Search and
+activity filters still check for newly matching rows.
+
+With `TOKN_VIEWER_PROFILE=1`, compare `publish_recent`, `register_watches`,
+`discover_files`, `preview_recent_activity` and `read_session_list` to the
+first rendered row. Some spans overlap. Time navigation and the first open
+separately in Firefox. For a running session, page back twice, reverse the
+scroll direction, then jump to the latest reply. Count requests carrying a
+history cursor separately from live subscription renewals and scope changes.
+
+Two Local release runs used fresh private indexes over the same live library
+of about 15,400 Codex sessions. Firefox was already running when the host
+started. Timings include connecting to the new host and loading the UI.
+
+| Milestone | First run | Second run |
+| --- | ---: | ---: |
+| First committed headers | 32 at 103 ms | 31 at 130 ms |
+| First visible inbox rows | 791 ms | 667 ms |
+| Click on an active 107 MiB session to visible timeline | 379 ms | 341 ms |
+| Jump from older history to live end | 158 ms | 205 ms |
+
+The first run finished checking membership at 13.5 s and enabled controls
+at 14.2 s. The host read the list 47 times through the first 814 completed
+activity checks. Scrolling back two pages, then down and up across the same
+boundary required two history requests in total. In the second run the
+active session appeared after the first batch. A live append while reading
+two pages back left the scroll offset unchanged and showed New activity.
+Both jumps reused the live subscription. Neither run reported a browser
+exception or failed API request. Source activity and machine load vary.
+
+The macOS recursive watcher can start without delivering callbacks. A second
+kqueue watches up to 32 recent JSONL files and six directories. It samples
+at most 256 names per directory to distinguish additions from replacements.
+Both sources use the same bounded event queue. Periodic reconciliation
+covers changes outside that set if native events go missing.
+
 ## Profile a session end to end
 
 Run from the repository root. The default input is the small, synthetic
@@ -316,6 +369,17 @@ prompts were reached in every pair, with no other request or page errors.
 With native inspection enabled, an additional run replayed the final six
 plain records, visited all 37 prompts in both directions and peaked at
 41.3 MiB host RSS.
+
+With the extra live and return windows enabled, a later run replayed 18
+records on a private copy of the 144 MiB session. It took 128 ms to open,
+86 ms to show the append, 35 steps to reach the beginning and 34 to return.
+The timeline mounted at most 33 rows. Sampled host RSS was 29.3 MiB at
+open, 41.4 MiB at the beginning and 43.0 MiB on return. The largest sample
+was 50.7 MiB. A separate run of the same round trip measured 50.9 MiB
+lifetime peak host RSS using macOS `wait4`. These are individual runs,
+and the earlier one-way measurements used a different workload.
+The profiler reported eight failed thumbnail requests and no other errors.
+All eight local Markdown image paths were missing on disk.
 
 A separate comparison against both a full native read and the streaming
 activity reader covered six plain and 50 compressed Codex sessions,
