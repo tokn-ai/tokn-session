@@ -1,15 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushReadingPositions, loadReadingWindow, readReadingPosition, saveReadingPosition, type ReadingPosition } from "./readingPosition";
 import { RemoteClient, selectMachine } from "./transport";
-import type { EventPageResponse, EventSummary } from "./types";
+import type { SessionView, TimelineItem } from "./types";
 
 const position: ReadingPosition = {
   anchors: [{ slot_key: "event.v1.1", type: "message", timestamp: null, top: -50 }],
   last_event: "last", at_end: false,
 };
-const event = (slot_key: string) => ({ event_key: `window.new.${slot_key}`, slot_key, type: "message", timestamp: null } as EventSummary);
-const page = (events: EventSummary[], previous_cursor: string | null = null): EventPageResponse => ({
-  events, previous_cursor, next_cursor: null, total_events: events.length, history_status: "complete", attention_revision: "4",
+const event = (slot_key: string) => ({ event_key: `window.new.${slot_key}`, slot_key, type: "message", timestamp: null } as TimelineItem);
+const page = (events: TimelineItem[], previous_cursor: string | null = null): SessionView => ({
+  timeline: events, previous_cursor, next_cursor: null, total_events: events.length, history_status: "complete", attention_revision: "4",
 });
 
 beforeEach(() => { localStorage.clear(); selectMachine(); });
@@ -68,7 +68,7 @@ describe("reading positions", () => {
     const load = vi.fn().mockResolvedValueOnce(page([event("event.v1.8")], "older"))
       .mockResolvedValueOnce(page([event("event.v1.1"), event("event.v1.8")], "oldest"));
     const response = await loadReadingWindow("one", position, load, () => true);
-    expect(response.events[0].slot_key).toBe("event.v1.1");
+    expect(response.timeline[0].slot_key).toBe("event.v1.1");
     expect(load).toHaveBeenCalledTimes(2);
     expect(load).toHaveBeenLastCalledWith({ session_key: "one", history_cursor: "older" });
   });

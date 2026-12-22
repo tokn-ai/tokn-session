@@ -1,10 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { browserTranslationEngine } from "../lib/browserTranslation";
-import { cancelTranslation, getTranslationStatus, loadEventDetail, openTranslationSettings, translateText } from "../lib/tauri";
+import { cancelTranslation, getTranslationStatus, loadSessionDetails, openTranslationSettings, translateText } from "../lib/tauri";
 import type { TranslationJob, TranslationProgress } from "../lib/translationEngine";
 import { viewerCapabilities } from "../lib/platform";
-import type { EventDetail, EventSummary, TranslateTextResponse, TrajectoryEventPageState } from "../lib/types";
+import type { EventDetail, TimelineItem, TranslateTextResponse, WorkGroup } from "../lib/types";
 import { EventCard } from "./EventCard";
 import { MessageCard } from "./MessageCard";
 import { TranslationProvider } from "./TranslationProvider";
@@ -12,7 +12,7 @@ import { TranslationProvider } from "./TranslationProvider";
 vi.mock("../lib/tauri", () => ({
   cancelTranslation: vi.fn(),
   getTranslationStatus: vi.fn(),
-  loadEventDetail: vi.fn(),
+  loadSessionDetails: vi.fn(),
   openTranslationSettings: vi.fn(),
   translateText: vi.fn(),
 }));
@@ -37,7 +37,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function message(overrides: Partial<EventSummary> = {}): EventSummary {
+function message(overrides: Partial<TimelineItem> = {}): TimelineItem {
   return {
     event_key: "event.v1.1",
     type: "message",
@@ -68,7 +68,7 @@ function detail(text = "Original response.", overrides: Partial<EventDetail> = {
   };
 }
 
-function card(event: EventSummary, session_key: string | undefined = "session.v1.first") {
+function card(event: TimelineItem, session_key: string | undefined = "session.v1.first") {
   return (
     <TranslationProvider>
       <MessageCard
@@ -90,7 +90,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(viewerCapabilities).mockReturnValue({ native_translation: true } as ReturnType<typeof viewerCapabilities>);
   vi.mocked(getTranslationStatus).mockResolvedValue({ available: true, reason: null });
-  vi.mocked(loadEventDetail).mockResolvedValue(detail());
+  vi.mocked(loadSessionDetails).mockResolvedValue(detail());
   vi.mocked(translateText).mockResolvedValue({ texts: ["中文译文。"] });
   vi.mocked(cancelTranslation).mockResolvedValue();
   vi.mocked(openTranslationSettings).mockResolvedValue();
@@ -160,16 +160,16 @@ describe("reading long messages", () => {
     expect(screen.getByText(/Instruction 12/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Show less", expanded: true }));
     expect(screen.queryByText(/Instruction 12/)).not.toBeInTheDocument();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(loadSessionDetails).not.toHaveBeenCalled();
   });
 
   it("reads a full reply inline and reuses the verified body for expansion and translation", async () => {
     const reply = message({ summary: "Result…", summary_truncated: true, content_revision: "revision" });
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Result with **details**.", { content_revision: "revision" }));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Result with **details**.", { content_revision: "revision" }));
     vi.mocked(translateText).mockImplementation(async ({ texts }) => ({ texts: texts.map(text => `译${text}`) }));
     render(card(reply));
     const open = () => fireEvent.click(screen.getByRole("button", { name: "Read full reply" }));
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(loadSessionDetails).not.toHaveBeenCalled();
     open();
     expect((await screen.findByText("details")).tagName).toBe("STRONG");
     fireEvent.click(screen.getByRole("button", { name: "Show less" }));
@@ -181,13 +181,13 @@ describe("reading long messages", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show less" }));
     expect(screen.getByText("Result…")).toBeVisible();
     expect(screen.queryByText("details")).not.toBeInTheDocument();
-    expect(loadEventDetail).toHaveBeenCalledTimes(1);
+    expect(loadSessionDetails).toHaveBeenCalledTimes(1);
   });
 
   it("retries failed reads and discards late bodies after switching sessions", async () => {
     const reply = message({ summary: "Prefix…", summary_truncated: true, content_revision: "current" });
     const pending = deferred<EventDetail>();
-    vi.mocked(loadEventDetail)
+    vi.mocked(loadSessionDetails)
       .mockResolvedValueOnce(detail("Prefix stale text", { content_revision: "stale" }))
       .mockReturnValueOnce(pending.promise);
     const view = render(card(reply));
@@ -203,7 +203,7 @@ describe("reading long messages", () => {
   it.each(["assistant", "user"] as const)("preserves focus and folds the available %s preview after a size limit", async (role) => {
     const summary = "Paragraph ".repeat(200) + "Last available paragraph…";
     const read = deferred<EventDetail>();
-    vi.mocked(loadEventDetail).mockReturnValue(read.promise);
+    vi.mocked(loadSessionDetails).mockReturnValue(read.promise);
     render(card(message({ role, summary, summary_truncated: true })));
     expect(screen.queryByText(/Last available paragraph/)).not.toBeInTheDocument();
     const toggle = screen.getByRole("button", { name: role === "user" ? "Read full prompt" : "Read full reply" });
@@ -225,11 +225,11 @@ describe("reading long messages", () => {
     expect(screen.queryByText(/Last available paragraph/)).not.toBeInTheDocument();
     fireEvent.click(toggle);
     expect(screen.getByText(/Last available paragraph/)).toBeVisible();
-    expect(loadEventDetail).toHaveBeenCalledTimes(1);
+    expect(loadSessionDetails).toHaveBeenCalledTimes(1);
   });
 
   it("keeps an oversized detail for a different revision retryable", async () => {
-    vi.mocked(loadEventDetail)
+    vi.mocked(loadSessionDetails)
       .mockResolvedValueOnce(detail("", { content_revision: "other", event: { truncated: true } }))
       .mockResolvedValueOnce(detail("Prefix and current ending.", { content_revision: "current" }));
     render(card(message({ summary: "Prefix…", summary_truncated: true, content_revision: "current" })));
@@ -271,7 +271,7 @@ describe("final response details", () => {
 
   it.each([
     { delivery: "commentary" }, { phase: "delta" }, { is_hidden: true }, { response_metadata: undefined },
-  ] satisfies Partial<EventSummary>[])("omits response details for %j", (overrides) => {
+  ] satisfies Partial<TimelineItem>[])("omits response details for %j", (overrides) => {
     render(card({ ...final_reply, ...overrides }));
     expect(screen.queryByRole("group", { name: "Response details" })).not.toBeInTheDocument();
   });
@@ -289,7 +289,7 @@ describe("message translation availability", () => {
     render(card(message(overrides)));
     await act(async () => {});
     expect(screen.queryByRole("button", { name: /Translate/ })).not.toBeInTheDocument();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(loadSessionDetails).not.toHaveBeenCalled();
     expect(translateText).not.toHaveBeenCalled();
   });
 
@@ -308,7 +308,7 @@ describe("message translation availability", () => {
     render(card(message()));
     await act(async () => {});
     expect(screen.queryByRole("button", { name: /Translate/ })).toBeNull();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(loadSessionDetails).not.toHaveBeenCalled();
     expect(translateText).not.toHaveBeenCalled();
   });
 
@@ -320,7 +320,7 @@ describe("message translation availability", () => {
     expect(screen.queryByRole("button", { name: /Translate/ })).toBeNull();
     expect(browserTranslationEngine.start).not.toHaveBeenCalled();
     expect(getTranslationStatus).not.toHaveBeenCalled();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(loadSessionDetails).not.toHaveBeenCalled();
     expect(translateText).not.toHaveBeenCalled();
   });
 });
@@ -331,7 +331,7 @@ describe("browser message translation", () => {
   it("prepares models in the click before full detail loads, with download progress and a continuation action", async () => {
     const pending_detail = deferred<EventDetail>();
     const pending_translation = deferred<string[]>();
-    vi.mocked(loadEventDetail).mockReturnValue(pending_detail.promise);
+    vi.mocked(loadSessionDetails).mockReturnValue(pending_detail.promise);
     browser_translate.mockReturnValue(pending_translation.promise);
     vi.mocked(browserTranslationEngine.start).mockImplementation((on_progress) => {
       browser_progress = on_progress;
@@ -342,7 +342,7 @@ describe("browser message translation", () => {
     expect(await screen.findByRole("button", { name: "Translate → 简体中文" })).toHaveAttribute("title", browserTranslationEngine.description);
     await startTranslation();
     expect(browserTranslationEngine.start).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(browserTranslationEngine.start).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(loadEventDetail).mock.invocationCallOrder[0]);
+    expect(vi.mocked(browserTranslationEngine.start).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(loadSessionDetails).mock.invocationCallOrder[0]);
     expect(screen.getByRole("status")).toHaveTextContent("Downloading language detector…");
     expect(screen.getByText("Original response.")).toBeInTheDocument();
     expect(browser_translate).not.toHaveBeenCalled();
@@ -374,7 +374,7 @@ describe("browser message translation", () => {
 
   it("preserves Markdown formatting while excluding code and URLs from browser translation", async () => {
     const original = "# Full answer\n\nA **complete** response with [documentation](https://example.com/docs).\n\n```ts\nconst untouched = true;\n```";
-    vi.mocked(loadEventDetail).mockResolvedValue(detail(original));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail(original));
     browser_translate.mockImplementation(async (texts) => texts.map((text) => text
       .replace("Full answer", "完整回答")
       .replace("complete", "完整")
@@ -394,7 +394,7 @@ describe("browser message translation", () => {
   });
 
   it("disposes model preparation after full-detail failure and permits a fresh retry", async () => {
-    vi.mocked(loadEventDetail).mockRejectedValueOnce(new Error("Session is unavailable."));
+    vi.mocked(loadSessionDetails).mockRejectedValueOnce(new Error("Session is unavailable."));
     render(card(message()));
     await startTranslation();
     expect(await screen.findByRole("alert")).toHaveTextContent("Session is unavailable.");
@@ -418,7 +418,7 @@ describe("browser message translation", () => {
 
   it("disposes model preparation when cancelled before full detail loads and ignores later progress", async () => {
     const pending_detail = deferred<EventDetail>();
-    vi.mocked(loadEventDetail).mockReturnValue(pending_detail.promise);
+    vi.mocked(loadSessionDetails).mockReturnValue(pending_detail.promise);
     render(card(message()));
     await startTranslation();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -476,7 +476,7 @@ describe("message translation flow", () => {
     const original = "# Full answer\n\nA **complete** response beyond the preview.\n\n```ts\nconst untouched = true;\n```";
     const pending_detail = deferred<EventDetail>();
     const pending_translation = deferred<TranslateTextResponse>();
-    vi.mocked(loadEventDetail).mockReturnValue(pending_detail.promise);
+    vi.mocked(loadSessionDetails).mockReturnValue(pending_detail.promise);
     vi.mocked(translateText).mockReturnValue(pending_translation.promise);
     render(card(message({
       summary: "# Full answer…",
@@ -500,7 +500,7 @@ describe("message translation flow", () => {
     expect(screen.getByRole("heading", { name: "Full answer…" })).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Translating");
     expect(translateText).not.toHaveBeenCalled();
-    expect(loadEventDetail).toHaveBeenCalledWith({ session_key: "session.v1.first", event_key: "event.v1.1" });
+    expect(loadSessionDetails).toHaveBeenCalledWith({ session_key: "session.v1.first", event_key: "event.v1.1" });
 
     await act(async () => pending_detail.resolve(detail(original)));
     await waitFor(() => expect(translateText).toHaveBeenCalledTimes(1));
@@ -535,7 +535,7 @@ describe("message translation flow", () => {
     expect(screen.queryByText("中文译文。")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show translation" }));
     expect(screen.getByText("中文译文。")).toBeInTheDocument();
-    expect(loadEventDetail).toHaveBeenCalledTimes(1);
+    expect(loadSessionDetails).toHaveBeenCalledTimes(1);
     expect(translateText).toHaveBeenCalledTimes(1);
   });
 
@@ -560,7 +560,7 @@ describe("message translation flow", () => {
     detail("Original response.", { event: { type: "message", role: "assistant", text: { truncated: true } } }),
     detail(" "),
   ])("rejects unavailable or mismatched full detail %#", async (invalid_detail) => {
-    vi.mocked(loadEventDetail).mockResolvedValue(invalid_detail);
+    vi.mocked(loadSessionDetails).mockResolvedValue(invalid_detail);
     render(card(message()));
     await startTranslation();
     expect(await screen.findByRole("alert")).toHaveTextContent("The full message is unavailable or exceeds the viewer’s size limit.");
@@ -568,7 +568,7 @@ describe("message translation flow", () => {
   });
 
   it("rejects a changed response instead of translating another snapshot", async () => {
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("New response."));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("New response."));
     render(card(message()));
     await startTranslation();
     expect(await screen.findByRole("alert")).toHaveTextContent("This message has changed.");
@@ -627,7 +627,7 @@ describe("native translation recovery", () => {
     view.unmount();
 
     vi.mocked(viewerCapabilities).mockReturnValue({ native_translation: true } as ReturnType<typeof viewerCapabilities>);
-    vi.mocked(loadEventDetail).mockRejectedValueOnce(model_failure);
+    vi.mocked(loadSessionDetails).mockRejectedValueOnce(model_failure);
     render(card(message()));
     await startTranslation();
     await screen.findByRole("alert");
@@ -677,7 +677,7 @@ describe("native translation recovery", () => {
 describe("translation request lifetime", () => {
   it("cancels during full-detail loading without starting native translation later", async () => {
     const pending = deferred<EventDetail>();
-    vi.mocked(loadEventDetail).mockReturnValue(pending.promise);
+    vi.mocked(loadSessionDetails).mockReturnValue(pending.promise);
     render(card(message()));
     await startTranslation();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -727,7 +727,7 @@ describe("translation request lifetime", () => {
     expect(screen.queryByText("中文译文。")).not.toBeInTheDocument();
     await startTranslation();
     await screen.findByText("中文译文。");
-    expect(loadEventDetail).toHaveBeenLastCalledWith({ session_key: "session.v1.second", event_key: event.event_key });
+    expect(loadSessionDetails).toHaveBeenLastCalledWith({ session_key: "session.v1.second", event_key: event.event_key });
     expect(translateText).toHaveBeenCalledTimes(2);
   });
 
@@ -735,7 +735,7 @@ describe("translation request lifetime", () => {
     const view = render(card(message()));
     await startTranslation();
     await screen.findByText("中文译文。");
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Updated response."));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Updated response."));
     view.rerender(card(message({ summary: "Updated response." })));
     expect(screen.getByText("Updated response.")).toBeInTheDocument();
     expect(screen.queryByText("中文译文。")).not.toBeInTheDocument();
@@ -747,13 +747,13 @@ describe("translation request lifetime", () => {
 
   it("keeps a cached truncated translation across an unchanged page refresh", async () => {
     const event = message({ summary: "Original…", summary_truncated: true, content_revision: "same-content" });
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Original response.", { content_revision: "same-content" }));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Original response.", { content_revision: "same-content" }));
     const view = render(card(event));
     await startTranslation();
     await screen.findByText("中文译文。");
     view.rerender(card({ ...event }));
     expect(screen.getByText("中文译文。")).toBeInTheDocument();
-    expect(loadEventDetail).toHaveBeenCalledTimes(1);
+    expect(loadSessionDetails).toHaveBeenCalledTimes(1);
     expect(translateText).toHaveBeenCalledTimes(1);
   });
 
@@ -761,7 +761,7 @@ describe("translation request lifetime", () => {
     const pending = deferred<TranslateTextResponse>();
     vi.mocked(translateText).mockReturnValue(pending.promise);
     const event = message({ summary: "Original…", summary_truncated: true, content_revision: "same-content", phase: "started" });
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Original response.", { content_revision: "same-content" }));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Original response.", { content_revision: "same-content" }));
     const view = render(card(event));
     await startTranslation();
     await waitFor(() => expect(translateText).toHaveBeenCalledTimes(1));
@@ -770,27 +770,27 @@ describe("translation request lifetime", () => {
     expect(cancelTranslation).not.toHaveBeenCalled();
     await act(async () => pending.resolve({ texts: ["中文译文。"] }));
     expect(screen.getByText("中文译文。")).toBeInTheDocument();
-    expect(loadEventDetail).toHaveBeenCalledTimes(1);
+    expect(loadSessionDetails).toHaveBeenCalledTimes(1);
   });
 
   it("reloads a truncated response when its full-text revision changes but its visible prefix does not", async () => {
     const event = message({ summary: "Original…", summary_truncated: true, content_revision: "first-content" });
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Original response.", { content_revision: "first-content" }));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Original response.", { content_revision: "first-content" }));
     const view = render(card(event));
     await startTranslation();
     await screen.findByText("中文译文。");
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Original response with a new ending.", { content_revision: "changed-content" }));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Original response with a new ending.", { content_revision: "changed-content" }));
     view.rerender(card({ ...event, content_revision: "changed-content" }));
     expect(screen.getByText("Original…")).toBeInTheDocument();
     expect(screen.queryByText("中文译文。")).not.toBeInTheDocument();
     await startTranslation();
     await screen.findByText("中文译文。");
-    expect(loadEventDetail).toHaveBeenCalledTimes(2);
+    expect(loadSessionDetails).toHaveBeenCalledTimes(2);
     expect(vi.mocked(translateText).mock.calls[1][0].texts).toEqual(["Original response with a new ending."]);
   });
 
   it("rejects detail from a newer full-text revision before the page refreshes", async () => {
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Original response with a new ending.", {
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Original response with a new ending.", {
       content_revision: "changed-content",
     }));
     render(card(message({ summary: "Original…", summary_truncated: true, content_revision: "first-content" })));
@@ -805,7 +805,7 @@ describe("translation request lifetime", () => {
     const view = render(card(event));
     await startTranslation();
     await screen.findByText("中文译文。");
-    vi.mocked(loadEventDetail).mockResolvedValue(detail("Original response with a new ending."));
+    vi.mocked(loadSessionDetails).mockResolvedValue(detail("Original response with a new ending."));
     view.rerender(card({ ...event }));
     expect(screen.getByText("Original…")).toBeInTheDocument();
     expect(screen.queryByText("中文译文。")).not.toBeInTheDocument();
@@ -833,9 +833,8 @@ describe("translation request lifetime", () => {
 
 it("passes the parent session identity into assistant messages inside a trajectory", async () => {
   const child = message();
-  const page: TrajectoryEventPageState = {
-    events: [child],
-    total_events: 1,
+  const page: WorkGroup = {
+    members: [child],
     has_loaded: true,
     is_loading: false,
     error: null,
@@ -854,11 +853,11 @@ it("passes the parent session identity into assistant messages inside a trajecto
         on_select={vi.fn()}
         on_toggle={vi.fn()}
         session_key="session.v1.nested"
-        trajectory_page={page}
+        work_group={page}
       />
     </TranslationProvider>,
   );
   await startTranslation();
   await screen.findByText("中文译文。");
-  expect(loadEventDetail).toHaveBeenCalledWith({ session_key: "session.v1.nested", event_key: child.event_key });
+  expect(loadSessionDetails).toHaveBeenCalledWith({ session_key: "session.v1.nested", event_key: child.event_key });
 });

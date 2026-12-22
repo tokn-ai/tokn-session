@@ -35,7 +35,7 @@ mod tests {
   use crate::relay::{RelayMode, RelaySettings};
   use std::{io::Write, time::Duration};
   use tokn_session_core::{CompactionEvent, CompactionState, CompactionTokenScope, LifecycleEvent, LifecycleScope};
-  use tokn_session_relay::{ProviderRoot, RelayConfig};
+  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   #[test]
   fn one_stable_card_aggregates_details_without_finishing_the_active_turn() {
@@ -57,14 +57,7 @@ mod tests {
     ];
     let page = |events: Vec<AgentEvent>| {
       service_with_session(loaded_session(events))
-        .load_event_page(EventPageRequest {
-          window_mode: None,
-          session_key: key_for("fixture"),
-          cursor: None,
-          offset: None,
-          direction: PageDirection::Forward,
-          limit: None,
-        })
+        .test_timeline(key_for("fixture"))
         .unwrap()
     };
     let initial = page(events.clone());
@@ -86,7 +79,7 @@ mod tests {
     );
     let service = service_with_session(loaded_session(events));
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: key,
       })
@@ -96,7 +89,7 @@ mod tests {
     assert!(detail.native.is_none());
     assert!(
       service
-        .load_event_detail(LoadEventDetailRequest {
+        .inspect_session_event(SessionItemRequest {
           session_key: key_for("fixture"),
           event_key: encode_event_key(2)
         })
@@ -108,28 +101,16 @@ mod tests {
     service: &ViewerService,
     session_key: &str,
   ) -> (
-    EventPage,
+    TimelineWindow,
     Vec<crate::service::SemanticRow>,
     super::super::windows::UpdatePayloads,
   ) {
     let service = service.clone();
     let session_key = session_key.to_owned();
-    tokio::task::spawn_blocking(move || {
-      service.load_update_pages(
-        EventPageRequest {
-          window_mode: Some(crate::model::HistoryWindowMode::Retained),
-          session_key,
-          cursor: None,
-          offset: None,
-          direction: PageDirection::Backward,
-          limit: None,
-        },
-        true,
-      )
-    })
-    .await
-    .unwrap()
-    .unwrap()
+    tokio::task::spawn_blocking(move || service.project_timeline(&session_key, None, true, None))
+      .await
+      .unwrap()
+      .unwrap()
   }
 
   #[tokio::test]
@@ -143,10 +124,10 @@ mod tests {
       std::fs::write(&source_path, checkpoint.join("\n") + "\n").unwrap();
       let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
       let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-      let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+      let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
       config.include_native = include_native;
       config.poll_interval = Duration::from_millis(20);
-      let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+      let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
       let service = ViewerService::new(Arc::new(NativeRepository::default()));
       let mut changes = service.relay.changes.subscribe();
       service
@@ -269,28 +250,6 @@ mod tests {
       {
         assert_eq!(event.native.is_some(), include_native);
       }
-      let legacy_service = service.clone();
-      let legacy = tokio::task::spawn_blocking(move || {
-        legacy_service.load_event_page(EventPageRequest {
-          window_mode: None,
-          session_key,
-          cursor: None,
-          offset: None,
-          direction: PageDirection::Forward,
-          limit: None,
-        })
-      })
-      .await
-      .unwrap()
-      .unwrap();
-      assert_eq!(
-        legacy
-          .events
-          .iter()
-          .filter(|event| event.event_type == "compaction")
-          .count(),
-        1
-      );
       service.relay.shutdown().await;
       server.abort();
     }

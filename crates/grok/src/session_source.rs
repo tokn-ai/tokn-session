@@ -77,56 +77,28 @@ impl GrokSessionSource {
     self
       .list_session_relations()?
       .into_iter()
-      .map(|reference| self.load_session_path(&reference.path).map(|loaded| loaded.reference))
+      .map(|reference| {
+        self
+          .load_session_records_path(&reference.path, false, storage::MAX_SOURCE_BYTES)
+          .map(|loaded| loaded.reference)
+      })
       .collect()
   }
   pub fn hydrate_session_header(&self, header: SessionHeader) -> Result<SessionHeader, String> {
     let mut fresh = read_session_header_exact(&header.path, &header.id)?;
-    fresh.preview = self.load_session_path(&header.path)?.reference.preview;
+    fresh.preview = self
+      .load_session_records_path(&header.path, false, storage::MAX_SOURCE_BYTES)?
+      .reference
+      .preview;
     Ok(fresh)
-  }
-  pub fn load_session(&self, id_or_path: &str) -> Result<LoadedSession, String> {
-    if Path::new(id_or_path).exists() {
-      return self.load_session_path(Path::new(id_or_path));
-    }
-    self.find_session(id_or_path, true)
-  }
-  pub fn load_session_exact(&self, id: &str) -> Result<LoadedSession, String> {
-    self.find_session(id, false)
-  }
-  fn find_session(&self, id: &str, prefix: bool) -> Result<LoadedSession, String> {
-    let references = self.list_session_relations()?;
-    let exact: Vec<_> = references.iter().filter(|reference| reference.id == id).collect();
-    let matches = if exact.is_empty() && prefix {
-      references
-        .iter()
-        .filter(|reference| reference.id.starts_with(id))
-        .collect()
-    } else {
-      exact
-    };
-    match matches.as_slice() {
-      [reference] => self.load_session_path(&reference.path),
-      [] => Err(format!("no Grok session found for `{id}`")),
-      _ => Err(format!("multiple Grok sessions match `{id}`; use an exact path")),
-    }
-  }
-  pub fn load_session_path(&self, path: &Path) -> Result<LoadedSession, String> {
-    Ok(
-      self
-        .load_session_records_path(path, false, storage::MAX_SOURCE_BYTES)?
-        .into(),
-    )
   }
   pub fn load_session_records_path(
     &self,
     path: &Path,
     include_native: bool,
     max_bytes: usize,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     let path = storage::primary_path(path)?;
-    let summary = read_summary(&path)?;
-    let mut reference = reference(&path, &summary);
     let bytes = match storage::read_bounded(&path, max_bytes.min(storage::MAX_SOURCE_BYTES)) {
       Ok(bytes) => bytes,
       Err(_)
@@ -142,17 +114,80 @@ impl GrokSessionSource {
       .iter()
       .rposition(|byte| *byte == b'\n')
       .map_or(0, |index| index + 1);
+    GrokDecoder::new(&path, include_native)
+      .decode(&bytes[..end])?
+      .ok_or_else(|| "could not start Grok reader".into())
+  }
+}
+
+pub struct GrokDecoder {
+  path: PathBuf,
+  include_native: bool,
+  checkpoint: TranscriptCheckpoint,
+  line: usize,
+  prefix: Option<SessionRef>,
+  sealed_tools: std::collections::HashSet<u64>,
+}
+
+impl GrokDecoder {
+  pub fn new(path: &Path, include_native: bool) -> Self {
+    Self {
+      path: path.to_owned(),
+      include_native,
+      checkpoint: TranscriptCheckpoint::default(),
+      line: 0,
+      prefix: None,
+      sealed_tools: Default::default(),
+    }
+  }
+}
+
+impl TranscriptDecoder for GrokDecoder {
+  fn checkpoint(&self) -> TranscriptCheckpoint {
+    self.checkpoint
+  }
+
+  fn decode(&mut self, bytes: &[u8]) -> Result<Option<SessionRecords>, String> {
+    use std::hash::BuildHasher;
+    let mut reference = reference(&self.path, &read_summary(&self.path)?);
+    let mut records = Vec::new();
+    if let Some(original) = &self.prefix {
+      if original.id != reference.id || original.cwd != reference.cwd || original.timestamp != reference.timestamp {
+        return Ok(None);
+      }
+      reference.message_count = original.message_count;
+      reference.preview.clone_from(&original.preview);
+    } else {
+      records.push(NormalizedRecord {
+        record_id: "session".into(),
+        native: None,
+        events: vec![AgentEvent::SessionStarted(SessionStarted {
+          provider: Provider::Grok,
+          session_id: reference.id.clone(),
+          cwd: reference.cwd.clone(),
+          timestamp: reference.timestamp.clone(),
+        })],
+      });
+
+      self.prefix = Some(reference.clone());
+      self.checkpoint.records = 1;
+    }
     let mut rows = Vec::new();
+    let mut ends = Vec::new();
     let mut positions = Vec::new();
-    for (position, bytes) in bytes[..end].split(|byte| *byte == b'\n').enumerate() {
+    let mut offset = 0;
+    let mut last_rewind = 0;
+    for (index, bytes) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+      offset += bytes.len();
+      let position = self.line + index + 1;
       if bytes.iter().all(u8::is_ascii_whitespace) {
         continue;
       }
-      if rows.len() >= 1_000_000 {
+      if self.checkpoint.records.saturating_sub(1) + rows.len() >= 1_000_000 {
         return Err("Grok transcript exceeds the record limit".into());
       }
       let row: Value =
-        serde_json::from_slice(bytes).map_err(|error| format!("invalid Grok row {}: {error}", position + 1))?;
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid Grok row {}: {error}", position))?;
       let params = rollout::params(&row);
       if params
         .get("sessionId")
@@ -160,22 +195,28 @@ impl GrokSessionSource {
       {
         return Err("Grok transcript contains a conflicting session identity".into());
       }
+
+      if rollout::is_provider_update(&row) && rollout::tag(&row) == Some("rewind_marker") {
+        if self.checkpoint.records > 1 {
+          return Ok(None);
+        }
+        last_rewind = rows.len() + 1;
+      }
+      // A late update can still refer to an invocation in a sealed turn.
+      if let Some(id) = rollout::update(&row)["toolCallId"].as_str()
+        && self.sealed_tools.contains(&self.sealed_tools.hasher().hash_one(id))
+      {
+        return Ok(None);
+      }
       rows.push(row);
-      positions.push(position + 1);
+      positions.push(position);
+      ends.push(offset);
     }
-    let batches = normalize::normalize(&reference, &rows, &positions);
-    let mut records = vec![NormalizedRecord {
-      record_id: "session".into(),
-      native: None,
-      events: vec![AgentEvent::SessionStarted(SessionStarted {
-        provider: Provider::Grok,
-        session_id: reference.id.clone(),
-        cwd: reference.cwd.clone(),
-        timestamp: reference.timestamp.clone(),
-      })],
-    }];
-    reference.message_count = 0;
-    for ((row, position), events) in rows.into_iter().zip(positions).zip(batches) {
+    let (batches, mut sealed) = normalize::normalize(&reference, &rows, &positions);
+    if sealed < last_rewind {
+      sealed = 0
+    }
+    for (index, ((row, position), events)) in rows.into_iter().zip(positions).zip(batches).enumerate() {
       for event in &events {
         if let AgentEvent::Message(message) = event {
           reference.message_count += 1;
@@ -188,17 +229,29 @@ impl GrokSessionSource {
           }
         }
       }
+
+      if index < sealed
+        && let Some(id) = rollout::update(&row)["toolCallId"].as_str()
+      {
+        self.sealed_tools.insert(self.sealed_tools.hasher().hash_one(id));
+      }
+      if index + 1 == sealed {
+        self.checkpoint.offset += ends[index];
+        self.checkpoint.records += sealed;
+        self.line = position;
+        self.prefix = Some(reference.clone());
+      }
       records.push(NormalizedRecord {
         record_id: format!("row:{position}"),
-        native: include_native.then_some(row),
+        native: self.include_native.then_some(row),
         events,
       });
     }
-    Ok(LoadedSessionRecords {
+    Ok(Some(SessionRecords {
       reference,
       records,
       history_status: SessionHistoryStatus::Complete,
-    })
+    }))
   }
 }
 

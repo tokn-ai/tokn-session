@@ -4,8 +4,8 @@ use tokn_dsh_protocol::rollout::{
   ContentBlock, DshSessionItem, DshSessionLine, SessionEvent, SessionHeader as DshSessionHeader,
 };
 use tokn_session_core::{
-  FileSessionCatalog, LoadedSession, LoadedSessionRecords, NormalizedRecord, SessionHeader, SessionHistoryStatus,
-  SessionRef, SessionRelationCatalog,
+  FileSessionCatalog, NormalizedRecord, SessionHeader, SessionHistoryStatus, SessionRecords, SessionRef,
+  SessionRelationCatalog, TranscriptCheckpoint, TranscriptDecoder,
 };
 
 use crate::{normalize, storage};
@@ -22,6 +22,10 @@ impl DshSessionSource {
   /// Verify one exact native file without discovery or conversation-body reads.
   pub fn session_header_exact(&self, path: &Path, session_id: &str) -> Result<SessionHeader, String> {
     crate::read_session_header_exact(path, session_id)
+  }
+
+  pub fn session_relation_at_path(&self, path: &Path) -> Result<SessionRef, String> {
+    read_relation(path)
   }
 
   pub fn list_sessions(&self) -> Result<Vec<SessionRef>, String> {
@@ -98,52 +102,6 @@ impl DshSessionSource {
     Ok(header)
   }
 
-  pub fn load_session(&self, id_or_path: &str) -> Result<LoadedSession, String> {
-    let candidate = Path::new(id_or_path);
-    if candidate.is_file() {
-      return self.load_session_path(candidate);
-    }
-    let references = self.list_session_relations()?;
-    let exact: Vec<_> = references
-      .iter()
-      .filter(|reference| reference.id == id_or_path)
-      .collect();
-    let matches = if exact.is_empty() {
-      references
-        .iter()
-        .filter(|reference| reference.id.starts_with(id_or_path))
-        .collect()
-    } else {
-      exact
-    };
-    match matches.as_slice() {
-      [reference] => self.load_session_path_with_id(&reference.path, &reference.id),
-      [] => Err(format!("no dsh session found for `{id_or_path}`")),
-      _ => Err(format!(
-        "multiple dsh sessions match `{id_or_path}`; use an exact id or path"
-      )),
-    }
-  }
-
-  pub fn load_session_path(&self, path: &Path) -> Result<LoadedSession, String> {
-    let loaded = self.records(path, None, false, 128 * 1024 * 1024)?;
-    Ok(LoadedSession {
-      reference: loaded.reference,
-      events: loaded.records.into_iter().flat_map(|record| record.events).collect(),
-      history_status: loaded.history_status,
-    })
-  }
-
-  /// Exact identity is required when several native sessions share a database.
-  pub fn load_session_path_with_id(&self, path: &Path, session_id: &str) -> Result<LoadedSession, String> {
-    let loaded = self.records(path, Some(session_id), false, 128 * 1024 * 1024)?;
-    Ok(LoadedSession {
-      reference: loaded.reference,
-      events: loaded.records.into_iter().flat_map(|record| record.events).collect(),
-      history_status: loaded.history_status,
-    })
-  }
-
   /// Bounded complete-line snapshot, including concatenated Zstandard frames.
   /// Native batches retain physical packed rows, while normalization operates
   /// on their logical members and can revise earlier unfinished stream output.
@@ -152,7 +110,7 @@ impl DshSessionSource {
     path: &Path,
     include_native: bool,
     max_bytes: usize,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     self.records(path, None, include_native, max_bytes)
   }
 
@@ -162,7 +120,7 @@ impl DshSessionSource {
     session_id: &str,
     include_native: bool,
     max_bytes: usize,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     self.records(path, Some(session_id), include_native, max_bytes)
   }
 
@@ -172,66 +130,9 @@ impl DshSessionSource {
     session_id: Option<&str>,
     include_native: bool,
     max_bytes: usize,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     let snapshot = storage::snapshot(path, session_id, max_bytes)?;
-    let header = snapshot.header;
-    let native_header = include_native.then_some(snapshot.native_header);
-    let seed_length = if header.origin.as_deref() == Some("subagent") {
-      header.seed_length.unwrap_or(0)
-    } else {
-      0
-    };
-    let assembled = normalize::assembled_steps(&snapshot.rows, seed_length);
-    let mut lines = Vec::new();
-    let mut physical = Vec::new();
-    let mut summary = DshSessionSummary::default();
-    for (index, line) in snapshot.rows.into_iter().enumerate() {
-      let native = include_native.then(|| line.native().clone());
-      if normalize::packed_step(&line).is_some_and(|step| assembled.contains(&step)) {
-        // Keep the original record coordinate and optional native payload.
-        physical.push((index, native, 0));
-        continue;
-      }
-      let start = lines.len();
-      for line in storage::expand(line)? {
-        let direct = !line
-          .native()
-          .get("seq")
-          .and_then(serde_json::Value::as_u64)
-          .is_some_and(|seq| seq < seed_length);
-        summary.observe(&line, direct);
-        if direct {
-          lines.push(line);
-        }
-      }
-      physical.push((index, native, lines.len() - start));
-    }
-    let mut reference = reference(path, &header);
-    reference.message_count = message_count(&lines);
-    reference.title = summary.title;
-    reference.preview = summary.preview;
-    let mut batches = normalize::normalize_batches(&header, lines, assembled).into_iter();
-    let mut records = vec![NormalizedRecord {
-      record_id: format!("session:{}", header.id),
-      native: native_header,
-      events: batches.next().unwrap_or_default(),
-    }];
-    for (index, native, count) in physical {
-      records.push(NormalizedRecord {
-        record_id: format!("row:{index}"),
-        native,
-        events: batches.by_ref().take(count).flatten().collect(),
-      });
-    }
-    Ok(LoadedSessionRecords {
-      reference,
-      records,
-      history_status: if seed_length > 0 {
-        SessionHistoryStatus::FilteredSubagent
-      } else {
-        SessionHistoryStatus::Complete
-      },
-    })
+    DshDecoder::new(path, include_native).normalize(snapshot, 0, 0)
   }
 
   pub fn session_root(&self) -> Result<PathBuf, String> {
@@ -485,8 +386,184 @@ pub(crate) fn reference(path: &Path, header: &DshSessionHeader) -> SessionRef {
   }
 }
 
-#[derive(Default)]
+pub struct DshDecoder {
+  path: PathBuf,
+  include_native: bool,
+  checkpoint: TranscriptCheckpoint,
+  sequence: storage::Sequence,
+  header: Option<DshSessionHeader>,
+  turn: Option<u64>,
+  prefix: DshSessionSummary,
+}
+
+impl DshDecoder {
+  pub fn new(path: &Path, include_native: bool) -> Self {
+    Self {
+      path: path.to_owned(),
+      include_native,
+      checkpoint: TranscriptCheckpoint::default(),
+      sequence: storage::Sequence::default(),
+      header: None,
+      turn: None,
+      prefix: DshSessionSummary::default(),
+    }
+  }
+
+  /// Packed streams and assembled messages are correlated by (turn, step).
+  /// Keep the entire unfinished turn eligible for replacement.
+  fn normalize(&mut self, snapshot: storage::Snapshot, first: usize, seal: usize) -> Result<SessionRecords, String> {
+    let header = snapshot.header;
+    let native_header = self.include_native.then_some(snapshot.native_header);
+    let seed_length = if header.origin.as_deref() == Some("subagent") {
+      header.seed_length.unwrap_or(0)
+    } else {
+      0
+    };
+    let assembled = normalize::assembled_steps(&snapshot.rows, seed_length);
+    let mut lines = Vec::new();
+    let mut physical = Vec::new();
+    let mut summary = self.prefix.clone();
+    for (index, line) in snapshot.rows.into_iter().enumerate() {
+      if index == seal {
+        self.prefix = summary.clone();
+      }
+      let index = index + first.saturating_sub(1);
+      let native = self.include_native.then(|| line.native().clone());
+      if normalize::packed_step(&line).is_some_and(|step| assembled.contains(&step)) {
+        // Keep the original record coordinate and optional native payload.
+        physical.push((index, native, 0));
+        continue;
+      }
+      let start = lines.len();
+      for line in storage::expand(line)? {
+        let direct = !line
+          .native()
+          .get("seq")
+          .and_then(serde_json::Value::as_u64)
+          .is_some_and(|seq| seq < seed_length);
+        summary.observe(&line, direct);
+        if direct {
+          lines.push(line);
+        }
+      }
+      physical.push((index, native, lines.len() - start));
+    }
+    let mut reference = reference(&self.path, &header);
+    reference.message_count = summary.message_count;
+    reference.title = summary.title;
+    reference.preview = summary.preview;
+    let mut batches = normalize::normalize_batches(&header, lines, assembled).into_iter();
+    let started = batches.next().unwrap_or_default();
+    let mut records = Vec::new();
+    if first == 0 {
+      records.push(NormalizedRecord {
+        record_id: format!("session:{}", header.id),
+        native: native_header,
+        events: started,
+      });
+    }
+    for (index, native, count) in physical {
+      records.push(NormalizedRecord {
+        record_id: format!("row:{index}"),
+        native,
+        events: batches.by_ref().take(count).flatten().collect(),
+      });
+    }
+    Ok(SessionRecords {
+      reference,
+      records,
+      history_status: if seed_length > 0 {
+        SessionHistoryStatus::FilteredSubagent
+      } else {
+        SessionHistoryStatus::Complete
+      },
+    })
+  }
+}
+
+impl TranscriptDecoder for DshDecoder {
+  fn checkpoint(&self) -> TranscriptCheckpoint {
+    self.checkpoint
+  }
+
+  fn decode(&mut self, bytes: &[u8]) -> Result<Option<SessionRecords>, String> {
+    let first = self.checkpoint.records;
+    let mut input = bytes.split_inclusive(|b| *b == b'\n');
+    let mut offset = self.checkpoint.offset;
+    let (mut header, native_header) = if let Some(header) = &self.header {
+      (header.clone(), serde_json::Value::Null)
+    } else {
+      let bytes = input.next().unwrap_or_default();
+      let native: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("invalid dsh JSON header: {error}"))?;
+      let header = header(
+        serde_json::from_value(native.clone()).map_err(|error| error.to_string())?,
+        &self.path,
+      )?;
+      offset += bytes.len();
+      self.checkpoint = TranscriptCheckpoint { offset, records: 1 };
+      (header, native)
+    };
+    let mut rows = Vec::new();
+    let mut sequence = self.sequence;
+    let mut boundary = None;
+    let mut highest = self.turn;
+    for bytes in input {
+      let start = offset;
+      offset += bytes.len();
+      if bytes.iter().all(u8::is_ascii_whitespace) {
+        continue;
+      }
+      let line: DshSessionLine = serde_json::from_slice(bytes).map_err(|e| format!("invalid dsh JSON: {e}"))?;
+      if let Some(turn) = line.native()["data"]["turn"].as_u64() {
+        if self.turn.is_some_and(|previous| turn < previous) {
+          return Ok(None);
+        }
+        if highest.is_none_or(|prior| turn > prior) {
+          highest = Some(turn);
+          boundary = Some((start, rows.len(), sequence, turn));
+        } else if highest != Some(turn) {
+          // Out-of-order turns in this batch have to remain together.
+          boundary = None;
+        }
+      }
+      sequence.push(header.version, &line)?;
+      rows.push(line);
+    }
+    sequence.validate(&mut header, None)?;
+    if self
+      .header
+      .as_ref()
+      .is_some_and(|old| old.seed_length != header.seed_length)
+    {
+      return Ok(None);
+    }
+    self.header = Some(header.clone());
+    let mut seal = 0;
+    if let Some((offset, count, sequence, turn)) = boundary {
+      seal = count;
+      self.checkpoint.offset = offset;
+      self.checkpoint.records += count;
+      self.sequence = sequence;
+      self.turn = Some(turn);
+    }
+    self
+      .normalize(
+        storage::Snapshot {
+          header,
+          native_header,
+          rows,
+        },
+        first,
+        seal,
+      )
+      .map(Some)
+  }
+}
+
+#[derive(Default, Clone)]
 struct DshSessionSummary {
+  message_count: usize,
   title: Option<String>,
   preview: Option<String>,
 }
@@ -498,6 +575,9 @@ impl DshSessionSummary {
     // fallback preview intentionally starts with the subagent's direct input.
     if let Some(title) = crate::metadata::session_title(line.native()).and_then(non_blank) {
       self.title = Some(title);
+    }
+    if is_direct && is_message(line) {
+      self.message_count += 1;
     }
     if is_direct && self.preview.is_none() {
       self.preview = dsh_user_preview(line);
@@ -529,10 +609,6 @@ fn dsh_user_preview(line: &DshSessionLine) -> Option<String> {
 fn non_blank(value: String) -> Option<String> {
   let value = value.trim();
   (!value.is_empty()).then(|| value.to_string())
-}
-
-fn message_count(lines: &[DshSessionLine]) -> usize {
-  lines.iter().filter(|line| is_message(line)).count()
 }
 
 fn is_message(line: &DshSessionLine) -> bool {

@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { selectMachine } from "./transport";
-import type { BackgroundSessionUpdate, BackgroundUpdatesRequest, EventSummary, OpenSessionListRequest, SessionSummary, SessionUpdate, OpenSessionRequest } from "./types";
+import type { BackgroundSessionUpdate, BackgroundUpdatesRequest, TimelineItem, OpenSessionListRequest, SessionSummary, SessionUpdate, OpenSessionRequest } from "./types";
 import { useViewerState } from "./useViewerState";
 import { revisionedSession } from "../../tests/sessionListFixtures";
 
@@ -40,11 +40,11 @@ function row(session_key: string): SessionSummary {
   return { session_key, session_id: session_key, parent_session_id: null, is_subagent: false,
     provider: session_key === "live" ? "codex" : "pi", title: session_key, preview: null, project: "repo", cwd: "/repo",
     updated_at_ms: 1, timestamp: null, agent_path: null, agent_nickname: null, agent_role: null,
-    child_count: 0, message_count: null, event_count: 1, history_status: "complete", has_unread: false };
+    child_count: 0, has_unread: false };
 }
 
 function baseline(request: OpenSessionRequest, running: boolean, revision: number): SessionUpdate {
-  const summary: EventSummary = { event_key: "reply", type: "message", provider: "codex", timestamp: null,
+  const summary: TimelineItem = { event_key: "reply", type: "message", provider: "codex", timestamp: null,
     phase: "finished", role: "assistant", delivery: "final", title: "Assistant", summary: "Cached reply",
     summary_truncated: false, is_hidden: false, is_error: false, tool: null, usage: null, reasoning: null };
   return { ...request, generation: "delivery", revision: String(revision), base_revision: null, base_state_hash: null, state_hash: String(revision).padStart(64, "0"), snapshot: true,

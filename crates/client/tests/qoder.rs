@@ -23,14 +23,13 @@ fn qoder_file_catalog_exact_path_and_subagent_tree_share_one_source() {
   let header =
     AgentClient::session_header_at_path(Source::Qoder, Some(root.clone()), &root.join("main.jsonl")).unwrap();
   assert_eq!(header.id, "main");
-  let tree = AgentClient::load_session_tree(Source::Qoder, Some(root.clone()), "main").unwrap();
+  let tree = AgentClient::resolve_tree(Source::Qoder, Some(root.clone()), "main").unwrap();
   assert_eq!(tree.children.len(), 1);
-  assert_eq!(tree.children[0].session.reference.id, "main/agent/worker");
+  assert_eq!(tree.children[0].header.id, "main/agent/worker");
   let path = root.join("main.jsonl");
   assert_eq!(
-    AgentClient::load_session(Source::Qoder, None, path.to_str().unwrap())
+    AgentClient::resolve_session(Source::Qoder, None, path.to_str().unwrap())
       .unwrap()
-      .reference
       .id,
     "main"
   );

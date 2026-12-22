@@ -1,45 +1,37 @@
 //! Retained history windows and their stable, generation-scoped identities.
 //! Source positions stay absolute when earlier turns are added to a window.
 use super::*;
-use crate::model::{HistoryWindowMode, SessionViewRequest, hex_decode, hex_encode};
-use crate::service_source::viewport::{Seek, Viewport};
+use crate::model::SessionViewRequest;
 use std::cell::OnceCell;
 use tokn_session_index::IndexRevision;
+pub(super) use tokn_session_service::cursor::WindowIdentity;
+#[cfg(test)]
+use tokn_session_service::cursor::decode_history_cursor;
+use tokn_session_service::reading::WindowInfo;
 
 #[cfg(test)]
 mod display_tests;
 mod folded;
-pub(crate) use folded::{FoldedWork, WorkMember};
+use folded::FoldedWork;
+use tokn_session_service::delivery::{DisplayImage, LinkRevision, ReadingWindow, WorkMember};
 
 /// A visible summary already belongs to the page. Only entries folded into
 /// work groups require another summary in the semantic order.
 pub(crate) enum SemanticRow {
   Visible(usize),
-  Inline(Box<EventSummary>),
+  Inline(Box<TimelineItem>),
   Folded(FoldedWork),
 }
 
 #[cfg(test)]
 impl SemanticRow {
-  pub fn value(&self, page: &EventPage) -> Value {
+  pub fn value(&self, page: &TimelineWindow) -> Value {
     match self {
       Self::Visible(i) => json!(page.events[*i]),
       Self::Inline(card) => json!(card),
       Self::Folded(step) => json!(step.summary()),
     }
   }
-}
-
-#[derive(Clone)]
-pub(crate) struct DisplayImage {
-  pub source: std::sync::Weak<DisplaySession>,
-  pub targets: Option<LinkRevision>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LinkRevision {
-  index: IndexRevision,
-  signature: [u8; 32],
 }
 
 /// A write to the session itself often changes the index without changing
@@ -111,23 +103,17 @@ pub(crate) struct UpdatePayloads {
   pub events: Vec<EventDetail>,
 }
 
-#[derive(Clone)]
-pub(crate) struct ReadingWindow {
-  pub view: Viewport,
-  pub cursor: String,
-}
-
 /// The committed tail supplies live status even while a reader is paging.
 struct LiveWindow<'a> {
   locator: SessionLocator,
-  tail: Arc<DisplaySession>,
+  tail: Arc<SessionWindow>,
   info: &'a crate::relay::WindowInfo,
   attention_revision: Option<String>,
 }
 
 struct RetainedWindow {
   locator: SessionLocator,
-  loaded: Arc<DisplaySession>,
+  loaded: Arc<SessionWindow>,
   identity: WindowIdentity,
   source_revision: Option<String>,
   start: usize,
@@ -179,128 +165,66 @@ impl ViewerService {
   pub(super) fn window_identity(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<DisplaySession>,
-    scoped: bool,
+    loaded: &Arc<SessionWindow>,
   ) -> Result<WindowIdentity, String> {
     match self.relay.window_info(locator, loaded) {
-      Some(info) => Ok(WindowIdentity::new(
-        info.event_offset,
-        scoped.then_some(&info.generation),
-      )),
+      Some(info) => Ok(WindowIdentity::new(info.event_offset, Some(&info.generation))),
       None if self.relay.covers(locator.provider) => Err("Session unloaded; reload its history".into()),
       None => Ok(WindowIdentity::default()),
     }
   }
 
-  pub(super) fn load_retained_event_page(&self, request: EventPageRequest) -> Result<EventPage, String> {
-    self
-      .load_retained_pages(request, false, false, None)
-      .map(|(page, _, _)| page)
-  }
-
-  #[cfg(test)]
-  pub(crate) fn load_update_pages(
+  /// Read an immutable window for a baseline or a change to an existing subscription.
+  pub(crate) fn project_timeline(
     &self,
-    request: EventPageRequest,
-    include_all: bool,
-  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
-    self.load_retained_pages(request, true, include_all, None)
-  }
-
-  pub(crate) fn load_retained_pages(
-    &self,
-    request: EventPageRequest,
-    include_semantic: bool,
+    session_key: &str,
+    cursor: Option<&str>,
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
-  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
-    if request.offset.is_some() || !matches!(request.direction, PageDirection::Backward) {
-      return Err("History windows require backward pagination without an offset".into());
-    }
-    let locator = decode_session_key(&request.session_key)?;
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
+    let locator = decode_session_key(session_key)?;
+    // Pin attention before reading. A concurrent refresh remains unread.
     let attention_revision = self.attention_revision_for_locator(&locator);
-    let mut loaded = if self.relay.covers(locator.provider) {
-      if !include_semantic && request.window_mode == Some(HistoryWindowMode::Earlier) {
-        self.relay.load(&locator)?
-      } else {
-        self.relay.advance(&locator)?
-      }
+    let loaded = if self.relay.covers(locator.provider) {
+      self.relay.advance(&locator)?
     } else {
       self.load_verified(&locator)?
     };
-    let mut info = self.relay.window_info(&locator, &loaded);
-    // A saved position belongs to one provider generation. On a reset
-    // reopen the live edge, then let the client recover its reading anchor.
-    // Explicit moves are strict so a stale button can never change meaning.
-    let cursor = match (request.window_mode, request.cursor.as_deref()) {
-      (Some(HistoryWindowMode::Earlier), None) => return Err("Missing history cursor".into()),
-      (Some(HistoryWindowMode::Earlier), Some(cursor)) => {
-        if include_semantic && let Some(saved) = cursor.strip_prefix("at.") {
-          let (generation, _) = parse_history_cursor(saved)?;
-          info
-            .as_ref()
-            .filter(|current| current.generation.as_bytes() == generation)
-            .map(|_| cursor)
-        } else {
-          Some(cursor)
-        }
-      }
-      (_, Some(_)) => return Err("A retained history refresh does not accept a cursor".into()),
-      (_, None) => None,
-    };
-    if let Some(cursor) = cursor {
-      if include_semantic && let Some(info) = &info {
-        return self.read_viewport(
-          LiveWindow {
-            locator,
-            tail: loaded,
-            info,
-            attention_revision,
-          },
-          cursor,
-          include_all,
-          previous,
-        );
-      }
-      let before = decode_history_cursor(cursor, info.as_ref().map(|info| info.generation.as_str()))?;
-      if let Some(current) = &info {
-        if before < current.event_offset {
-          return Err("History window changed; refresh before loading earlier turns".into());
-        }
-        if before == current.event_offset && current.has_earlier {
-          loaded = self.relay.load_earlier(&locator, before)?;
-          info = self.relay.window_info(&locator, &loaded);
-          // A source replacement during backfill invalidates the old absolute
-          // cursor. Never reinterpret it as a recent-only history window.
-          decode_history_cursor(cursor, info.as_ref().map(|info| info.generation.as_str()))?;
-        }
-      }
+    let info = self.relay.window_info(&locator, &loaded);
+    let cursor = WindowInfo::resume(info.as_ref(), cursor)?;
+    if let (Some(cursor), Some(info)) = (cursor, &info) {
+      return self.read_viewport(
+        LiveWindow {
+          locator,
+          tail: loaded,
+          info,
+          attention_revision,
+        },
+        cursor,
+        include_all,
+        previous,
+      );
     }
-    // The fallback serves repository-only embeddings and tests. Native app
-    // Automatic and Local modes both use the shared windowed reader above.
-    let (start, has_earlier) = if let Some(info) = &info {
-      (0, info.has_earlier)
-    } else {
-      let mut cache = self
-        .loaded_session_cache
-        .lock()
-        .map_err(|_| "Session cache lock poisoned")?;
-      let cached = cache.as_mut().filter(|cache| Arc::ptr_eq(&cache.loaded, &loaded));
-      let previous = cached.as_ref().and_then(|cache| cache.retained_start);
-      let start = if let Some(cursor) = cursor {
-        let before = decode_history_cursor(cursor, None)?;
-        previous.unwrap_or(before).min(turn_start(&loaded.events, before))
-      } else {
-        previous.unwrap_or_else(|| turn_start(&loaded.events, loaded.events.len()))
-      };
-      let questions = loaded.events.activity().questions();
-      let start = questions.first_index().map_or(start, |question| start.min(question));
-      if let Some(cache) = cached {
-        cache.retained_start = Some(start);
+    let (start, has_earlier) = match info.as_ref() {
+      Some(info) => (0, info.has_earlier),
+      #[cfg(test)]
+      None => {
+        let start = match cursor {
+          Some(cursor) => turn_start(&loaded.events, decode_history_cursor(cursor, None)?),
+          None => turn_start(&loaded.events, loaded.events.len()),
+        };
+        let start = loaded
+          .events
+          .activity()
+          .questions()
+          .first_index()
+          .map_or(start, |q| q.min(start));
+        (start, start > 0)
       }
-      (start, start > 0)
+      #[cfg(not(test))]
+      None => return Err("Session unloaded. Reopen its history".into()),
     };
-    let identity = self.window_identity(&locator, &loaded, true)?;
+    let identity = self.window_identity(&locator, &loaded)?;
     self.project_window(
       RetainedWindow {
         locator,
@@ -311,7 +235,6 @@ impl ViewerService {
         has_earlier,
         attention_revision,
       },
-      include_semantic,
       include_all,
       previous.filter(|cursor| cursor.reading.is_none()),
     )
@@ -323,40 +246,32 @@ impl ViewerService {
     cursor: &str,
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
-  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
     let LiveWindow {
       locator,
       tail,
       info,
       attention_revision,
     } = live;
-    let seek = match cursor.strip_prefix("at.").or_else(|| cursor.strip_prefix("next.")) {
-      Some(cursor) => Seek::At(decode_history_cursor(cursor, Some(&info.generation))?),
-      None => Seek::Before(decode_history_cursor(cursor, Some(&info.generation))?),
-    };
-    // While reading an immutable page away from the tail, new live output
-    // changes only the session indicators. Preserve inspection ownership,
-    // and avoid replaying the page or requesting it again over Relay.
-    let pinned = previous.and_then(|p| p.reading.as_ref()).filter(|reading| {
-      matches!(locator.provider, ViewerProvider::Codex | ViewerProvider::Pi)
-        && reading.cursor == cursor
-        && reading.view.next.is_some()
-    });
-    let view = if let Some(reading) = pinned {
-      reading.view.clone()
-    } else {
-      let view = self.relay.viewport(&locator, &tail, info, seek)?;
-      self.relay.remember_window(
-        &locator,
-        &view.display,
-        crate::relay::WindowInfo {
-          event_offset: view.start,
-          has_earlier: view.has_earlier,
-          ..info.clone()
-        },
-      )?;
-      view
-    };
+    let (reading, pinned) = info.read(
+      locator.provider,
+      cursor,
+      previous.and_then(|p| p.reading.as_ref()),
+      |seek| {
+        let view = self.relay.viewport(&locator, &tail, info, seek)?;
+        self.relay.remember_window(
+          &locator,
+          &view.display,
+          crate::relay::WindowInfo {
+            event_offset: view.start,
+            has_earlier: view.has_earlier,
+            ..info.clone()
+          },
+        )?;
+        Ok(view)
+      },
+    )?;
+    let view = &reading.view;
     let identity = WindowIdentity::new(view.start, Some(&info.generation));
     let active = WindowIdentity::new(info.event_offset, Some(&info.generation));
     let (mut page, semantic, mut payloads) = self.project_window(
@@ -369,17 +284,13 @@ impl ViewerService {
         has_earlier: view.has_earlier,
         attention_revision,
       },
-      true,
       include_all,
-      previous.filter(|_| pinned.is_some()),
+      previous.filter(|_| pinned),
     )?;
     // A previous turn may have had open questions, work or a different
     // model. Session-wide indicators always follow the committed tail.
-    let anchor = view.anchor - view.start;
-    page.previous_cursor = view.has_earlier.then(|| identity.history_cursor(anchor));
-    page.next_cursor = view
-      .next
-      .map(|next| format!("next.{}", identity.history_cursor(next - view.start)));
+    page.previous_cursor = reading.previous_cursor();
+    page.next_cursor = reading.next_cursor(&info.generation);
     page.outstanding_questions = outstanding_questions(&tail.events, &active);
     page.current_model =
       model_projection::ModelProjection::new(&tail.events, tail.reference.model_baseline.as_ref()).state;
@@ -387,13 +298,10 @@ impl ViewerService {
     if let Some(image) = &mut payloads.image {
       image.source = Arc::downgrade(&tail);
     }
-    if pinned.is_some() {
+    if pinned {
       payloads.invalidated_keys = Some(Vec::new());
     }
-    payloads.reading = Some(ReadingWindow {
-      view,
-      cursor: identity.at_cursor(anchor),
-    });
+    payloads.reading = Some(reading);
     Ok((page, semantic, payloads))
   }
 
@@ -404,9 +312,9 @@ impl ViewerService {
     revision: usize,
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
-  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
-    let mut loaded = DisplaySession::new(super::tests::loaded_session(vec![]).into(), None);
-    loaded.events = events;
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
+    let mut loaded = SessionWindow::new(super::tests::loaded_session(vec![]).into(), None);
+    loaded.state.events = events;
     self.project_window(
       RetainedWindow {
         locator: decode_session_key(&super::tests::key_for("fixture"))?,
@@ -417,7 +325,6 @@ impl ViewerService {
         has_earlier: true,
         attention_revision: None,
       },
-      true,
       include_all,
       previous,
     )
@@ -426,11 +333,10 @@ impl ViewerService {
   fn project_window(
     &self,
     window: RetainedWindow,
-    include_semantic: bool,
     include_all: bool,
     previous: Option<&crate::updates::ProjectionCursor>,
-  ) -> Result<(EventPage, Vec<SemanticRow>, UpdatePayloads), String> {
-    let _stage = crate::timing::stage("project_window");
+  ) -> Result<(TimelineWindow, Vec<SemanticRow>, UpdatePayloads), String> {
+    let _stage = tokn_session_source::timing::stage("project_window");
     let RetainedWindow {
       locator,
       loaded,
@@ -498,7 +404,7 @@ impl ViewerService {
     let events = entries.iter().map(|entry| summarize(entry)).collect::<Vec<_>>();
     // Intermediate assistant messages and individual tool operations remain
     // semantic objects even when the current UI folds them into a trajectory.
-    let semantic = if include_semantic {
+    let semantic = {
       let work = Arc::new(folded::WorkWindow {
         loaded: loaded.clone(),
         targets: targets.clone(),
@@ -527,8 +433,6 @@ impl ViewerService {
           }
         })
         .collect()
-    } else {
-      Vec::new()
     };
     // Session state follows normalized source chronology, independently of
     // retained history, visible work groups, and subscription detail levels.
@@ -577,7 +481,7 @@ impl ViewerService {
       for index in first..loaded.events.len() {
         let event = &loaded.events[index];
         let event = inspection.detail_event(index, event)?;
-        let mut detail = source_event_detail(encode_event_key(index), event)?;
+        let mut detail = source_event_detail(encode_event_key(index), event, DetailMode::Inspect)?;
         if event.allows_native_detail()
           && let Some(native) = self.relay.native(&locator, index, &mut inspection)?
         {
@@ -604,27 +508,33 @@ impl ViewerService {
         let (detail, envelope) = if let TimelineEntry::Event { source_event_index } = &entry
           && matches!(loaded.events[*source_event_index], AgentEvent::Compaction(_))
         {
-          self.load_event_detail_local(&locator, &mut inspection, encode_event_key(*source_event_index))?
+          self.load_event_detail_local(
+            &locator,
+            &mut inspection,
+            encode_event_key(*source_event_index),
+            DetailMode::Inspect,
+          )?
         } else {
-          self.timeline_entry_detail(&locator, &mut inspection, entry)?
+          self.timeline_entry_detail(&locator, &mut inspection, entry, DetailMode::Inspect)?
         };
         payloads.details.push(identity.detail(detail, envelope));
       }
       for entry in entries {
         if let TimelineEntry::Trajectory { .. } = entry {
-          let (detail, envelope) = self.timeline_entry_detail(&locator, &mut inspection, entry.clone())?;
+          let (detail, envelope) =
+            self.timeline_entry_detail(&locator, &mut inspection, entry.clone(), DetailMode::Inspect)?;
           payloads.details.push(identity.detail(detail, envelope));
         }
       }
     }
     Ok((
-      EventPage {
+      TimelineWindow {
         current_model: models.state,
         total_events: events.len(),
         events,
         next_cursor: None,
         previous_cursor: has_earlier.then(|| identity.history_cursor(start)),
-        history_status: loaded.history_status.into(),
+        history_status: loaded.history_status,
         follow_error: self.page_follow_error(&locator),
         attention_revision,
         outstanding_questions: outstanding_questions(&loaded.events, &identity),
@@ -632,6 +542,40 @@ impl ViewerService {
       semantic,
       payloads,
     ))
+  }
+}
+
+#[cfg(test)]
+impl ViewerService {
+  pub(super) fn test_timeline(&self, session_key: String) -> Result<TimelineWindow, String> {
+    self
+      .project_timeline(&session_key, None, false, None)
+      .map(|(timeline, _, _)| timeline)
+  }
+
+  pub(super) fn test_work_members(&self, session_key: String, group: String) -> Result<Vec<TimelineItem>, String> {
+    let (timeline, semantic, _) = self.project_timeline(&session_key, None, false, None)?;
+    let keys = timeline
+      .events
+      .iter()
+      .find(|row| row.event_key == group)
+      .and_then(|row| row.child_keys.as_deref())
+      .ok_or("Unknown work group")?;
+    let mut members: HashMap<_, _> = semantic
+      .into_iter()
+      .filter_map(|row| {
+        let summary = match row {
+          SemanticRow::Visible(_) => return None,
+          SemanticRow::Inline(summary) => *summary,
+          SemanticRow::Folded(step) => step.summary(),
+        };
+        Some((summary.event_key.clone(), summary))
+      })
+      .collect();
+    keys
+      .iter()
+      .map(|key| members.remove(key).ok_or_else(|| "Missing group member".into()))
+      .collect()
   }
 }
 
@@ -644,6 +588,7 @@ fn codex_slot(events: &Events, index: usize) -> Option<String> {
   Some(format!("codex.v1.{segment:x}.{offset:x}.{item:x}"))
 }
 
+#[cfg(test)]
 fn turn_start(events: &Events, before: usize) -> usize {
   events
     .prompt_positions()
@@ -653,101 +598,16 @@ fn turn_start(events: &Events, before: usize) -> usize {
     .unwrap_or(0)
 }
 
-pub(crate) fn history_cursor_at(position: usize, generation: Option<&str>) -> String {
-  WindowIdentity::new(position, generation).history_cursor(0)
+pub(super) trait ProjectItem {
+  fn summary(&self, summary: TimelineItem) -> TimelineItem;
+  fn detail(&self, detail: EventDetail, native_envelope: bool) -> EventDetail;
+  fn source_position(&self, value: &mut Value);
+  fn envelope_keys(&self, value: &mut Value);
 }
 
-fn parse_history_cursor(cursor: &str) -> Result<(Vec<u8>, usize), String> {
-  let (encoded, start) = cursor
-    .strip_prefix("history.v1.")
-    .and_then(|value| value.split_once('.'))
-    .ok_or("Invalid history cursor")?;
-  let position = usize::from_str_radix(start, 16).map_err(|_| "Invalid history position".to_owned())?;
-  Ok((hex_decode(encoded)?, position))
-}
-
-fn decode_history_cursor(cursor: &str, generation: Option<&str>) -> Result<usize, String> {
-  let (encoded, start) = parse_history_cursor(cursor)?;
-  if encoded != generation.unwrap_or("").as_bytes() {
-    return Err("History changed; refresh before loading earlier turns".into());
-  }
-  Ok(start)
-}
-
-#[derive(Clone, Default)]
-pub(super) struct WindowIdentity {
-  event_offset: usize,
-  generation_hex: Option<String>,
-}
-
-impl WindowIdentity {
-  fn new(event_offset: usize, generation: Option<&str>) -> Self {
-    Self {
-      event_offset,
-      generation_hex: generation.map(|id| hex_encode(id.as_bytes())),
-    }
-  }
-
-  fn history_cursor(&self, start: usize) -> String {
-    format!(
-      "history.v1.{}.{:x}",
-      self.generation_hex.as_deref().unwrap_or(""),
-      self.event_offset + start
-    )
-  }
-
-  fn at_cursor(&self, start: usize) -> String {
-    format!("at.{}", self.history_cursor(start))
-  }
-
-  fn event_key(&self, index: usize) -> String {
-    let position = self.event_offset.checked_add(index).expect("valid source position");
-    match &self.generation_hex {
-      Some(generation) => format!("window.v1.{generation}.event.v1.{position:x}"),
-      None => encode_event_key(position),
-    }
-  }
-
-  fn unscoped<'a>(&self, key: &'a str) -> Result<&'a str, String> {
-    if let Some(rest) = key.strip_prefix("window.v1.") {
-      let (generation, key) = rest.split_once('.').ok_or("Invalid window identity")?;
-      if !self
-        .generation_hex
-        .as_ref()
-        .is_some_and(|expected| expected.eq_ignore_ascii_case(generation))
-      {
-        return Err("History changed; reload the session before opening this item".into());
-      }
-      Ok(key)
-    } else if self.generation_hex.is_some() {
-      Err("Missing history generation".into())
-    } else {
-      Ok(key)
-    }
-  }
-
-  /// Only locally generated identities enter this function.
-  pub(super) fn key(&self, key: &str) -> String {
-    if key.starts_with("event.v1.") {
-      return self.event_key(decode_event_key(key).expect("valid source position"));
-    }
-    let key = translate_key(key, |index| index.checked_add(self.event_offset)).expect("valid source position");
-    match &self.generation_hex {
-      Some(generation) => format!("window.v1.{generation}.{key}"),
-      None => key,
-    }
-  }
-
-  pub(super) fn local_key(&self, key: &str) -> Result<String, String> {
-    translate_key(self.unscoped(key)?, |index| index.checked_sub(self.event_offset))
-  }
-
-  pub(super) fn summary(&self, mut summary: EventSummary) -> EventSummary {
-    if self.generation_hex.is_some() {
-      summary.slot_key = Some(
-        translate_key(&summary.event_key, |index| index.checked_add(self.event_offset)).expect("valid source position"),
-      );
-    }
+impl ProjectItem for WindowIdentity {
+  fn summary(&self, mut summary: TimelineItem) -> TimelineItem {
+    summary.slot_key = self.slot_key(&summary.event_key);
     if let Some(keys) = &mut summary.child_keys {
       for key in keys {
         *key = self.key(key);
@@ -764,7 +624,7 @@ impl WindowIdentity {
     summary
   }
 
-  pub(super) fn detail(&self, mut detail: EventDetail, native_envelope: bool) -> EventDetail {
+  fn detail(&self, mut detail: EventDetail, native_envelope: bool) -> EventDetail {
     detail.event_key = self.key(&detail.event_key);
     if let Some(output) = &mut detail.tool_output {
       output.source_event_key = self.key(&output.source_event_key);
@@ -836,26 +696,12 @@ impl WindowIdentity {
   }
 }
 
-fn translate_key(key: &str, position: impl Fn(usize) -> Option<usize>) -> Result<String, String> {
-  let translate = |value| position(value).ok_or_else(|| "Item is outside the retained history".to_string());
-  if key.starts_with("event.v1.") {
-    Ok(encode_event_key(translate(decode_event_key(key)?)?))
-  } else if key.starts_with("trajectory.v1.") {
-    Ok(encode_trajectory_key(translate(decode_trajectory_key(key)?)?))
-  } else if key.starts_with("trajectory-events.v1.") {
-    let (anchor, offset) = decode_trajectory_event_cursor(key)?;
-    Ok(encode_trajectory_event_cursor(translate(anchor)?, offset))
-  } else {
-    Err("Invalid history item identity".into())
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::relay::{RelayMode, RelaySettings};
   use std::{io::Write, time::Duration};
-  use tokn_session_relay::{ProviderRoot, RelayConfig};
+  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   #[test]
   fn image_resource_source_keys_keep_generation_and_absolute_offsets() {
@@ -872,7 +718,13 @@ mod tests {
     assert_eq!(source_key, identity.key(&encode_event_key(0)));
     assert_eq!(identity.local_key(&source_key).unwrap(), encode_event_key(0));
     let detail = identity.detail(
-      tool_operation_detail(encode_event_key(0), &operations[0], &project(&events)).unwrap(),
+      tool_operation_detail(
+        encode_event_key(0),
+        &operations[0],
+        &project(&events),
+        DetailMode::Inspect,
+      )
+      .unwrap(),
       true,
     );
     assert_eq!(detail.event["images"][0]["source_event_key"], source_key);
@@ -900,17 +752,7 @@ mod tests {
       }
       let service = service_with_session(loaded_session(events));
       let (page, _, payloads) = service
-        .load_update_pages(
-          EventPageRequest {
-            session_key: key_for("fixture"),
-            window_mode: Some(HistoryWindowMode::Retained),
-            cursor: None,
-            offset: None,
-            direction: PageDirection::Backward,
-            limit: None,
-          },
-          false,
-        )
+        .project_timeline(&key_for("fixture"), None, false, None)
         .unwrap();
       assert_eq!(payloads.is_running, !completed);
       assert!(
@@ -922,8 +764,10 @@ mod tests {
     }
   }
 
-  fn proof(update: &crate::updates::SessionUpdate) -> Option<crate::updates::SessionResume> {
-    Some(crate::updates::SessionResume {
+  fn proof(
+    update: &tokn_session_service::delivery::SessionUpdate,
+  ) -> Option<tokn_session_service::delivery::SessionResume> {
+    Some(tokn_session_service::delivery::SessionResume {
       subscription_id: update.subscription_id.clone(),
       generation: update.generation.clone(),
       revision: update.revision.clone(),
@@ -931,24 +775,13 @@ mod tests {
     })
   }
 
-  async fn window(service: &ViewerService, key: &str, cursor: Option<String>) -> EventPage {
+  async fn window(service: &ViewerService, key: &str, cursor: Option<String>) -> TimelineWindow {
     let service = service.clone();
     let session_key = key.to_owned();
     tokio::task::spawn_blocking(move || {
-      // Exercise the JSON boundary used by desktop and HTTP clients, including
-      // direction: omitting it defaults to the legacy forward row API.
-      let request = serde_json::from_value(json!({
-        "session_key": session_key,
-        "window_mode": if cursor.is_some() {
-          "earlier"
-        } else {
-          "retained"
-        },
-        "cursor": cursor,
-        "direction": "backward",
-      }))
-      .unwrap();
-      service.load_event_page(request)
+      service
+        .project_timeline(&session_key, cursor.as_deref(), false, None)
+        .map(|(timeline, _, _)| timeline)
     })
     .await
     .unwrap()
@@ -957,16 +790,16 @@ mod tests {
 
   #[tokio::test]
   async fn all_delivery_keeps_source_fragments_and_eager_details_without_resending_unchanged_records() {
-    use crate::updates::{OpenSessionRequest, UpdateLevel};
+    use tokn_session_service::delivery::{OpenSessionRequest, UpdateLevel};
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("all.jsonl");
     std::fs::write(&path, include_str!("../../tests/fixtures/pi/basic_session.jsonl")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.include_native = true;
     config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let mut changes = service.relay.changes.subscribe();
     service
@@ -1034,7 +867,8 @@ mod tests {
       .find(|item| item["summary"]["type"] == "activity_group")
       .unwrap();
     let group_key = descriptor["item_id"].as_str().unwrap().to_owned();
-    let mut scope: crate::updates::UpdateScope = serde_json::from_value(backward.state["scope"].clone()).unwrap();
+    let mut scope: tokn_session_service::delivery::UpdateScope =
+      serde_json::from_value(backward.state["scope"].clone()).unwrap();
     scope.group_keys.push(group_key);
     let details_request = OpenSessionRequest {
       subscription_id: "live-only-test".into(),
@@ -1059,8 +893,8 @@ mod tests {
         .all(|key| membership.contains(key.as_str().unwrap()))
     );
     let mut request = request;
-    request.scope = Some(crate::updates::UpdateScope {
-      history: crate::updates::HistoryScope::Retained,
+    request.scope = Some(tokn_session_service::delivery::UpdateScope {
+      history: tokn_session_service::delivery::HistoryScope::Retained,
       ..Default::default()
     });
     let first = load(request.clone()).await;
@@ -1104,17 +938,15 @@ mod tests {
       .unwrap()
       .to_owned();
     let tool_service = service.clone();
-    let tool_request = LoadEventDetailRequest {
+    let tool_request = SessionItemRequest {
       session_key: request.session_key.clone(),
       event_key: tool_key,
     };
     let inspect_request = tool_request.clone();
-    let tool = tokio::task::spawn_blocking(move || {
-      tool_service.load_session_details(crate::delivery::SessionDetailsRequest::Tool { request: tool_request })
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let tool = tokio::task::spawn_blocking(move || tool_service.load_session_details(tool_request))
+      .await
+      .unwrap()
+      .unwrap();
     assert!(tool.native.is_none());
     let inspect_service = service.clone();
     let inspect = tokio::task::spawn_blocking(move || inspect_service.inspect_session_event(inspect_request))
@@ -1201,7 +1033,7 @@ mod tests {
     service
       .relay
       .configure(RelaySettings {
-        mode: RelayMode::Local,
+        mode: RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
@@ -1209,7 +1041,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn shared_pages_redact_follow_diagnostics_in_retained_and_legacy_modes() {
+  async fn shared_windows_redact_follow_diagnostics() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("shared-session.jsonl");
     let header = json!({"type":"session", "id":"shared", "timestamp":"2026-01-01", "cwd":"/tmp"});
@@ -1217,9 +1049,9 @@ mod tests {
     std::fs::write(&path, format!("{header}\n{message}\n")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.poll_interval = Duration::from_millis(20);
-    let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let mut changes = service.relay.changes.subscribe();
     service
@@ -1247,8 +1079,8 @@ mod tests {
     let shared = service.scoped_to_sessions(&[key.clone()]).unwrap();
     let initial = window(&shared, &key, None).await;
     assert!(initial.follow_error.is_none());
-    let open = |service: ViewerService, id: &str, resume: Option<crate::updates::SessionResume>| {
-      let request = crate::updates::OpenSessionRequest {
+    let open = |service: ViewerService, id: &str, resume: Option<tokn_session_service::delivery::SessionResume>| {
+      let request = tokn_session_service::delivery::OpenSessionRequest {
         subscription_id: id.into(),
         session_key: key.clone(),
         level: Default::default(),
@@ -1266,7 +1098,7 @@ mod tests {
         .is_err()
     );
     service
-      .release_session(crate::updates::SessionReleaseRequest {
+      .release_session(tokn_session_service::delivery::SessionReleaseRequest {
         subscription_id: "guest-view".into(),
         session_key: key.clone(),
       })
@@ -1287,7 +1119,7 @@ mod tests {
     );
     let owner = open(service.clone(), "owner-view", None).await.unwrap().unwrap();
     service
-      .release_session(crate::updates::SessionReleaseRequest {
+      .release_session(tokn_session_service::delivery::SessionReleaseRequest {
         subscription_id: "owner-view".into(),
         session_key: key.clone(),
       })
@@ -1353,28 +1185,13 @@ mod tests {
       );
       assert!(!serde_json::to_string(guest).unwrap().contains(path.to_str().unwrap()));
     }
-    let shared_legacy = shared.clone();
-    let legacy = tokio::task::spawn_blocking(move || {
-      shared_legacy.load_event_page(EventPageRequest {
-        session_key: key,
-        window_mode: None,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: None,
-      })
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(legacy.follow_error, retained.follow_error);
-    assert_eq!(legacy.events.len(), initial.events.len());
+    assert_eq!(retained.events.len(), initial.events.len());
     server.abort();
   }
 
   #[tokio::test]
   async fn retained_history_survives_prepend_append_and_reopen_with_correct_details() {
-    use crate::updates::{OpenSessionRequest, SessionReleaseRequest, SessionResume, SessionUpdate};
+    use tokn_session_service::delivery::{OpenSessionRequest, SessionReleaseRequest, SessionResume, SessionUpdate};
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("window.jsonl");
     let header = json!({"type":"session", "id":"window", "timestamp":"2026-01-01", "cwd":"/tmp"}).to_string() + "\n";
@@ -1387,10 +1204,10 @@ mod tests {
     std::fs::write(&path, format!("{header}{}", (0..8).map(message).collect::<String>())).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.include_native = true;
     config.poll_interval = Duration::from_millis(10);
-    let server = tokio::spawn(crate::service_server::serve_listener(listener, config));
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
     let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let mut changes = service.relay.changes.subscribe();
     service
@@ -1433,13 +1250,13 @@ mod tests {
       ["prompt 5", "prompt 6", "prompt 7"]
     );
     let stable = initial.events.last().unwrap().event_key.clone();
-    let scoped_request = crate::updates::OpenSessionRequest {
+    let scoped_request = tokn_session_service::delivery::OpenSessionRequest {
       subscription_id: "scoped-history-test".into(),
       session_key: key.clone(),
-      level: crate::updates::UpdateLevel::Steps,
+      level: tokn_session_service::delivery::UpdateLevel::Steps,
       resume: None,
-      scope: Some(crate::updates::UpdateScope {
-        history: crate::updates::HistoryScope::RecentTurns,
+      scope: Some(tokn_session_service::delivery::UpdateScope {
+        history: tokn_session_service::delivery::HistoryScope::RecentTurns,
         ..Default::default()
       }),
       history_cursor: None,
@@ -1461,8 +1278,8 @@ mod tests {
       "a duplicate wake can reuse this display"
     );
     let earlier_request = OpenSessionRequest {
-      scope: Some(crate::updates::UpdateScope {
-        history: crate::updates::HistoryScope::Retained,
+      scope: Some(tokn_session_service::delivery::UpdateScope {
+        history: tokn_session_service::delivery::HistoryScope::Retained,
         ..Default::default()
       }),
       ..scoped_request
@@ -1530,7 +1347,7 @@ mod tests {
     assert_eq!(earlier.events.len(), 6);
     assert_eq!(earlier.events.last().unwrap().event_key, stable);
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key.clone(),
         event_key: stable.clone(),
       })
@@ -1549,8 +1366,8 @@ mod tests {
     let reopened = window(&service, &key, None).await;
     assert_eq!(
       reopened.events.len(),
-      6,
-      "switching away does not evict retained history"
+      3,
+      "a fresh subscription follows the latest window"
     );
     std::fs::OpenOptions::new()
       .append(true)
@@ -1561,9 +1378,8 @@ mod tests {
     tokio::time::timeout(Duration::from_secs(4), async {
       loop {
         let page = window(&service, &key, None).await;
-        if page.events.len() == 7 {
-          assert_eq!(page.events[0].summary, "prompt 2");
-          assert_eq!(page.events[5].event_key, stable);
+        if page.events.last().is_some_and(|item| item.summary == "prompt 8") {
+          assert_eq!(page.events[page.events.len() - 2].event_key, stable);
           break;
         }
         changes.recv().await.unwrap();
@@ -1600,24 +1416,6 @@ mod tests {
         session_key: key.clone(),
       })
       .unwrap();
-    let legacy_service = service.clone();
-    let legacy_key = key.clone();
-    let legacy = tokio::task::spawn_blocking(move || {
-      legacy_service.load_event_page(EventPageRequest {
-        session_key: legacy_key,
-        window_mode: None,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: Some(2),
-      })
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(legacy.total_events, 10, "legacy row paging still sees the full history");
-    assert_eq!(legacy.events.len(), 2);
-    assert!(legacy.previous_cursor.is_some());
     std::fs::write(&path, format!("{header}{}", message(99))).unwrap();
     tokio::time::timeout(Duration::from_secs(4), async {
       loop {
@@ -1660,7 +1458,7 @@ mod tests {
     assert_eq!(prompts, ["prompt 99"]);
     assert!(
       service
-        .load_event_detail(LoadEventDetailRequest {
+        .inspect_session_event(SessionItemRequest {
           session_key: key,
           event_key: stable
         })
@@ -1670,7 +1468,7 @@ mod tests {
     service
       .relay
       .configure(RelaySettings {
-        mode: RelayMode::Local,
+        mode: RelayMode::Automatic,
         ..RelaySettings::default()
       })
       .unwrap();
@@ -1681,11 +1479,7 @@ mod tests {
   fn prepending_history_preserves_event_and_trajectory_identity() {
     let first = WindowIdentity::new(100, Some("same"));
     let earlier = WindowIdentity::new(40, Some("same"));
-    for (one, two) in [
-      ("event.v1.5", "event.v1.41"),
-      ("trajectory.v1.5", "trajectory.v1.41"),
-      ("trajectory-events.v1.5.a", "trajectory-events.v1.41.a"),
-    ] {
+    for (one, two) in [("event.v1.5", "event.v1.41"), ("trajectory.v1.5", "trajectory.v1.41")] {
       let key = first.key(one);
       assert_eq!(key, earlier.key(two));
       assert_eq!(earlier.local_key(&key).unwrap(), two);

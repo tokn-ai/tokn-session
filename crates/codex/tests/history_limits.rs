@@ -266,8 +266,8 @@ fn decoded_windows_reuse_only_unchanged_segments_and_yield_quota_to_active_reads
   let mut window = open().with_scratch_reuse();
   window.poll(&source).unwrap().unwrap();
   assert_eq!(scratch.used_bytes(), bytes);
-  window.expand(Some(1));
-  window.poll(&source).unwrap().unwrap();
+  let edge = window.window_boundary().unwrap();
+  window.read_before_into(&source, edge, 1, 1, &mut Vec::new()).unwrap();
   assert_eq!(window.stats().scratch_hits, 1);
   assert_eq!(scratch.used_bytes(), bytes);
 
@@ -275,13 +275,12 @@ fn decoded_windows_reuse_only_unchanged_segments_and_yield_quota_to_active_reads
   // the first window or changing its position.
   open().poll(&source).unwrap().unwrap();
   assert_eq!(scratch.used_bytes(), 0);
-  window.expand(Some(1));
-  window.poll(&source).unwrap().unwrap();
+  let edge = window.window_boundary().unwrap();
+  window.read_before_into(&source, edge, 1, 1, &mut Vec::new()).unwrap();
   assert_eq!(window.stats().scratch_hits, 1);
   assert_eq!(scratch.used_bytes(), bytes);
 
   write_archive("replacement");
-  window.expand(Some(1));
   let updated = window.poll(&source).unwrap().unwrap();
   assert_eq!(window.stats().scratch_hits, 1);
   let events: Vec<_> = updated.records.into_iter().flat_map(|row| row.events).collect();

@@ -67,7 +67,7 @@ impl ViewerRepository for Repository {
     if provider != self.provider {
       return Ok(Vec::new());
     }
-    tokn_session_client::AgentClient::list_session_headers(provider.source(), Some(self.location.clone()))
+    tokn_session_client::AgentClient::list_session_headers(provider, Some(self.location.clone()))
   }
 
   fn file_session_roots(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
@@ -78,7 +78,7 @@ impl ViewerRepository for Repository {
   }
 
   fn session_header_at_path(&self, provider: ViewerProvider, path: &Path) -> Result<SessionHeader, String> {
-    tokn_session_client::AgentClient::session_header_at_path(provider.source(), Some(self.location.clone()), path)
+    tokn_session_client::AgentClient::session_header_at_path(provider, Some(self.location.clone()), path)
   }
 
   fn session_header_exact(
@@ -105,12 +105,8 @@ impl ViewerRepository for Repository {
       .ok_or_else(|| "Exact native header is unavailable".to_owned())
   }
 
-  fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
-    tokn_session_client::AgentClient::read_history(
-      locator.provider.source(),
-      Some(self.location.clone()),
-      &locator.session_id,
-    )
+  fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
+    Fixture::read(locator.provider, Some(self.location.clone()), &locator.session_id)
   }
 }
 
@@ -2368,7 +2364,7 @@ fn competing_index_commit_during_creation_header_read_keeps_its_checkpoint() {
         .map_err(|error| error.to_string())?;
       Ok(self.header.clone())
     }
-    fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
       panic!("creation indexing must not read conversation bodies")
     }
   }

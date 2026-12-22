@@ -213,13 +213,8 @@ mod tests {
         "agent_nickname": null,
         "agent_role": null,
         "child_count": 1,
-        "message_count": 2,
-        "event_count": 3,
-        "history_status": "complete",
         "has_unread": true,
-        "has_unread_descendant": false,
         "unread_final_count": 1,
-        "unread_descendant_count": 0,
         "is_running": true,
         "has_running_descendant": true,
         "question_attention": {"required_count": 1, "available_count": 1}

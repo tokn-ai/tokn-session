@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 use tokn_session_core::{AgentEvent, MetadataKind, Provider, Role};
 use tokn_session_pi::{
-  PiSessionSource,
   event::{PiMessage, PiSessionItem, PiSessionLine},
   normalize::PiNormalizer,
 };
@@ -35,8 +34,6 @@ fn assert_model_request(event: &AgentEvent, native: &Value) {
 #[test]
 fn connection_errors_remain_visible_in_history_and_incremental_normalization() {
   let fixture = include_str!("fixtures/assistant_errors.jsonl");
-  let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/assistant_errors.jsonl");
-  let loaded = PiSessionSource::new(None).load_session_path(&path).unwrap();
   let mut incremental = PiNormalizer::new();
   let mut live_events = Vec::new();
   for (index, line) in fixture.lines().enumerate() {
@@ -88,25 +85,11 @@ fn connection_errors_remain_visible_in_history_and_incremental_normalization() {
     }
     live_events.extend(events);
   }
-  assert_eq!(loaded.reference.id, "pi-errors");
   assert_eq!(
-    loaded
-      .events
-      .iter()
-      .filter(|event| matches!(event, AgentEvent::Error(_)))
-      .count(),
+    live_events.iter().filter(|e| matches!(e, AgentEvent::Error(_))).count(),
     4
   );
-  assert!(
-    !loaded
-      .events
-      .iter()
-      .any(|event| matches!(event, AgentEvent::Unknown(_)))
-  );
-  assert_eq!(
-    serde_json::to_value(loaded.events).unwrap(),
-    serde_json::to_value(live_events).unwrap()
-  );
+  assert!(!live_events.iter().any(|e| matches!(e, AgentEvent::Unknown(_))));
 }
 
 #[test]

@@ -11,7 +11,7 @@ impl ViewerService {
     self.validate_session_key(&request.session_key)?;
     let locator = decode_session_key(&request.session_key)?;
     let loaded = self.load_for_item(&locator, &request.event_key)?;
-    let identity = self.window_identity(&locator, &loaded, request.event_key.starts_with("window.v1."))?;
+    let identity = self.window_identity(&locator, &loaded)?;
     let local = identity.local_key(&request.event_key)?;
     let index = decode_event_key(&local)?;
     let event = loaded

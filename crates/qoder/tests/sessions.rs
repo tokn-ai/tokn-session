@@ -17,10 +17,9 @@ fn message(id: &str, parent: Option<&str>, text: &str) -> Value {
 }
 fn texts(source: &QoderSessionSource, path: &Path) -> Vec<String> {
   source
-    .load_session_path(path)
+    .load_session_records_path(path, false, 128 * 1024 * 1024)
     .unwrap()
-    .events
-    .into_iter()
+    .into_observations()
     .filter_map(|event| {
       if let AgentEvent::Message(message) = event {
         Some(message.text)
@@ -74,7 +73,11 @@ fn response_models_and_explicit_terminal_delivery_are_local_to_each_visible_assi
     parent = id;
   }
   write_rows(&path, &rows);
-  let events = QoderSessionSource::new(None).load_session_path(&path).unwrap().events;
+  let events = QoderSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap()
+    .into_observations()
+    .collect::<Vec<_>>();
   let messages: Vec<_> = events
     .iter()
     .filter_map(|event| match event {
@@ -124,16 +127,17 @@ fn discovers_and_normalizes_official_transcript_shapes_without_losing_unknown_re
   assert_eq!(header.id, "session-main");
   assert_eq!(header.cwd.as_deref(), Some("/workspace/demo"));
   assert_eq!(header.message_count, 0);
-  let loaded = source.load_session_exact("session-main").unwrap();
+  let loaded = source
+    .load_session_records_path(&header.path, false, 128 * 1024 * 1024)
+    .unwrap();
   assert_eq!(loaded.reference.title.as_deref(), Some("Fixture conversation"));
   assert_eq!(loaded.reference.message_count, 4);
   assert_eq!(loaded.reference.preview.as_deref(), Some("Read the fixture file."));
-  assert!(loaded.events.iter().any(
+  assert!(loaded.observations().any(
     |event| matches!(event,AgentEvent::Reasoning(reasoning) if reasoning.text.as_deref()==Some("I will read the file."))
   ));
   let tools: Vec<_> = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| {
       if let AgentEvent::ToolCall(tool) = event {
         Some(tool)
@@ -148,10 +152,10 @@ fn discovers_and_normalizes_official_transcript_shapes_without_losing_unknown_re
   assert!(matches!(tools[1].phase, Phase::Finished));
   assert_eq!(tools[1].tool_name.as_deref(), Some("Read"));
   assert_eq!(tools[1].output, Some(json!("Fixture contents")));
-  assert!(loaded.events.iter().any(
+  assert!(loaded.observations().any(
     |event| matches!(event,AgentEvent::Usage(usage) if usage.input_tokens==7 && usage.cache_read_tokens==Some(3))
   ));
-  assert!(loaded.events.iter().any(
+  assert!(loaded.observations().any(
     |event| matches!(event,AgentEvent::Unknown(unknown) if unknown.native.as_ref().unwrap()["detail"]["kept"]==true)
   ));
   let records = source.load_session_records_path(&fixture(), true, 1024 * 1024).unwrap();
@@ -202,7 +206,11 @@ fn keeps_latest_message_revision_and_ignores_only_incomplete_final_lines() {
   file.write_all(b"{\"type\":\"user\"").unwrap();
   assert_eq!(texts(&source, &path), vec!["Final message"]);
   file.write_all(b"\n").unwrap();
-  assert!(source.load_session_path(&path).is_err());
+  assert!(
+    source
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
+      .is_err()
+  );
 }
 
 #[test]
@@ -216,7 +224,9 @@ fn separates_subagent_identity_from_native_root_and_filters_main_sidechains() {
   row["agentId"] = json!("worker");
   write_rows(&path, &[row.clone()]);
   let source = QoderSessionSource::new(Some(dir.path().to_path_buf()));
-  let loaded = source.load_session_path(&path).unwrap();
+  let loaded = source
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   assert_eq!(loaded.reference.id, "session-main/agent/worker");
   assert_eq!(loaded.reference.parent_session_id.as_deref(), Some("session-main"));
   assert!(matches!(loaded.history_status, SessionHistoryStatus::FilteredSubagent));
@@ -249,12 +259,13 @@ fn preserves_embedded_images_and_unknown_content_blocks() {
   let mut row = message("one", None, "");
   row["message"]["content"] = json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"fixture-image"}},{"type":"future-content","answer":42}]);
   write_rows(&path, &[row]);
-  let loaded = QoderSessionSource::new(None).load_session_path(&path).unwrap();
-  assert!(loaded.events.iter().any(|event|matches!(event,AgentEvent::Message(message) if matches!(&message.images[0].source,RecordedImageSource::Base64{data} if data=="fixture-image"))));
+  let loaded = QoderSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
+  assert!(loaded.observations().any(|event|matches!(event,AgentEvent::Message(message) if matches!(&message.images[0].source,RecordedImageSource::Base64{data} if data=="fixture-image"))));
   assert!(
     loaded
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event,AgentEvent::Unknown(unknown) if unknown.native.as_ref().unwrap()["answer"]==42))
   );
 }
@@ -302,11 +313,12 @@ fn large_first_message_identity_and_unknown_rows_remain_readable() {
     read_session_header_exact(&path, "session-main").unwrap().id,
     "session-main"
   );
-  let loaded = QoderSessionSource::new(None).load_session_path(&path).unwrap();
+  let loaded = QoderSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   assert_eq!(
     loaded
-      .events
-      .iter()
+      .observations()
       .filter(|event| matches!(event, AgentEvent::Unknown(_)))
       .count(),
     2
@@ -367,7 +379,7 @@ fn historical_native_working_directories_are_not_limited_to_the_host_os() {
     );
     assert_eq!(
       QoderSessionSource::new(None)
-        .load_session_path(&path)
+        .load_session_records_path(&path, false, 128 * 1024 * 1024)
         .unwrap()
         .reference
         .cwd

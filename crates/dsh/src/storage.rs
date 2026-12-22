@@ -58,9 +58,25 @@ pub(crate) fn snapshot(path: &Path, expected_id: Option<&str>, max_bytes: usize)
     .map(serde_json::from_value)
     .collect::<Result<Vec<DshSessionLine>, _>>()
     .map_err(|error| error.to_string())?;
-  let mut event_count = 0u64;
-  let mut inherited_cut = None;
+  let mut sequence = Sequence::default();
   for row in &rows {
+    sequence.push(header.version, row)?;
+  }
+  sequence.validate(&mut header, stored_cut)?;
+  Ok(Snapshot {
+    header,
+    native_header,
+    rows,
+  })
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Sequence {
+  count: u64,
+  inherited_cut: Option<u64>,
+}
+impl Sequence {
+  pub fn push(&mut self, version: u64, row: &DshSessionLine) -> Result<(), String> {
     // Packed deltas have consecutive sequences and no seed markers. Validate
     // the whole run here without allocating a JSON envelope per token.
     let packed = packed_run(row)?;
@@ -68,11 +84,11 @@ pub(crate) fn snapshot(path: &Path, expected_id: Option<&str>, max_bytes: usize)
     if has_source_ranges(native) {
       visit_source_ranges(native, |_| {})?;
     }
-    if header.version >= 2 {
+    if version >= 2 {
       let valid = if let Some(run) = &packed {
-        run.seq == event_count
+        run.seq == self.count
       } else {
-        native["seq"].as_u64() == Some(event_count)
+        native["seq"].as_u64() == Some(self.count)
           && native["time"]
             .as_i64()
             .is_some_and(|time| (-MAX_SAFE..=MAX_SAFE).contains(&time))
@@ -81,31 +97,31 @@ pub(crate) fn snapshot(path: &Path, expected_id: Option<&str>, max_bytes: usize)
         return Err("Invalid DSH event envelope or sequence gap".into());
       }
       if native["type"] == "session/end-seed" && native["data"]["inherited"] == true {
-        inherited_cut = Some(event_count);
+        self.inherited_cut = Some(self.count);
       }
     }
-    event_count += packed.map_or(1, |run| run.members.len() as u64);
-    if event_count > 1_000_000 {
+    self.count += packed.map_or(1, |run| run.members.len() as u64);
+    if self.count > 1_000_000 {
       return Err("DSH snapshot exceeds its event count limit".into());
     }
+    Ok(())
   }
-  if header.version >= 2 {
-    header.seed_length = match (header.is_seeded, inherited_cut) {
-      (Some(true), Some(cut)) => Some(cut),
-      (Some(false), None) => None,
-      _ => return Err("DSH seeded header and inherited end-seed marker disagree".into()),
-    };
+  pub fn validate(&self, header: &mut SessionHeader, stored_cut: Option<u64>) -> Result<(), String> {
+    if header.version >= 2 {
+      header.seed_length = match (header.is_seeded, self.inherited_cut) {
+        (Some(true), Some(cut)) => Some(cut),
+        (Some(false), None) => None,
+        _ => return Err("DSH seeded header and inherited end-seed marker disagree".into()),
+      };
+    }
+    if header.seed_length.is_some_and(|cut| cut > self.count)
+      || stored_cut.is_some_and(|cut| cut != header.seed_length.unwrap_or(0))
+    {
+      return Err("DSH inherited event count does not match its history".into());
+    }
+
+    Ok(())
   }
-  if header.seed_length.is_some_and(|cut| cut > event_count)
-    || stored_cut.is_some_and(|cut| cut != header.seed_length.unwrap_or(0))
-  {
-    return Err("DSH inherited event count does not match its history".into());
-  }
-  Ok(Snapshot {
-    header,
-    native_header,
-    rows,
-  })
 }
 
 /// Snapshot the byte length, so a concurrently appended session cannot make a

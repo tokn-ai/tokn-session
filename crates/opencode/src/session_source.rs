@@ -7,9 +7,7 @@ pub use blob::{OpenCodeBlob, media_reference_hash};
 mod cache;
 mod zcode_branch;
 mod zcode_path;
-pub use cache::{
-  CachedSessionRecords, CompactRecord, CompactSessionRecords, OpenCodeCompactCache, OpenCodeSessionCache,
-};
+pub use cache::{CompactRecord, CompactSessionRecords, OpenCodeCompactCache};
 
 use crate::normalize::OpenCodeNormalizer;
 use crate::row::{OpenCodeMessageRow, OpenCodePartRow, OpenCodeSessionEntryRow, OpenCodeSessionRow};
@@ -21,8 +19,7 @@ use tokn_opencode_protocol::rollout::{
   v2,
 };
 use tokn_session_core::{
-  LoadedSession, LoadedSessionRecords, NormalizedRecord, Provider, SessionHeader, SessionHeaderCatalog,
-  SessionHistoryStatus, SessionRef,
+  NormalizedRecord, Provider, SessionHeader, SessionHeaderCatalog, SessionHistoryStatus, SessionRecords, SessionRef,
 };
 use zcode_branch::ActiveBranch;
 
@@ -140,6 +137,15 @@ pub struct OpenCodeScanReader<'a> {
 }
 
 impl OpenCodeScanReader<'_> {
+  pub fn read(
+    &mut self,
+    session_id: &str,
+    native: bool,
+    cache: &mut OpenCodeCompactCache,
+  ) -> Result<CompactSessionRecords, String> {
+    cache.scan(self, session_id, native)
+  }
+
   pub fn list_sessions(&self) -> Result<Vec<SessionRef>, String> {
     self
       .source
@@ -150,7 +156,7 @@ impl OpenCodeScanReader<'_> {
     &mut self,
     session_id: &str,
     include_native: bool,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     let transaction = self
       .connection
       .transaction()
@@ -346,41 +352,11 @@ impl OpenCodeSessionSource {
     Ok(sessions)
   }
 
-  pub fn load_session(&self, id_or_path: &str) -> Result<LoadedSession, String> {
-    let (database_path, session_id) = self.resolve_session(id_or_path)?;
-    self.load_session_from_database(database_path, &session_id)
-  }
-
-  pub fn load_session_exact(&self, session_id: &str) -> Result<LoadedSession, String> {
-    self.load_session_from_database(self.database_path()?, session_id)
-  }
-
-  fn load_session_from_database(&self, database_path: PathBuf, session_id: &str) -> Result<LoadedSession, String> {
-    self
-      .load_records_from_database(database_path, session_id, false)
-      .map(Into::into)
-  }
-
   /// Read one consistent session snapshot grouped by session/message/entry ID.
   /// Native messages contain the decoded row plus all of its ordered parts,
   /// not an individual SQLite change or a lossless dump of every SQL column.
-  pub fn load_session_records_exact(
-    &self,
-    session_id: &str,
-    include_native: bool,
-  ) -> Result<LoadedSessionRecords, String> {
+  pub fn load_session_records_exact(&self, session_id: &str, include_native: bool) -> Result<SessionRecords, String> {
     self.load_records_from_database(self.database_path()?, session_id, include_native)
-  }
-
-  /// Reconcile source rows in one read transaction, reusing decoded records
-  /// and normalization checkpoints when their inputs have not changed.
-  pub fn load_session_records_cached_exact(
-    &self,
-    session_id: &str,
-    include_native: bool,
-    cache: &mut OpenCodeSessionCache,
-  ) -> Result<CachedSessionRecords, String> {
-    cache.load(self, self.database_path()?, session_id, include_native)
   }
 
   /// Compare raw row fingerprints and normalization checkpoints, returning
@@ -399,7 +375,7 @@ impl OpenCodeSessionSource {
     database_path: PathBuf,
     session_id: &str,
     include_native: bool,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     let mut database = connect_database(&database_path)?;
     let connection = database
       .transaction()
@@ -415,7 +391,7 @@ impl OpenCodeSessionSource {
     database_path: PathBuf,
     session_id: &str,
     include_native: bool,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     let session = load_session_row(&connection, capabilities, session_id, self.flavor)?
       .ok_or_else(|| format!("no {} session found for `{session_id}`", self.flavor.name()))?;
     if self.v2_history(connection, capabilities, session_id)? {
@@ -493,38 +469,11 @@ impl OpenCodeSessionSource {
       }
     }
 
-    Ok(LoadedSessionRecords {
+    Ok(SessionRecords {
       reference,
       records,
       history_status: SessionHistoryStatus::Complete,
     })
-  }
-
-  fn resolve_session(&self, id_or_path: &str) -> Result<(PathBuf, String), String> {
-    let candidate = PathBuf::from(id_or_path);
-    if candidate.exists() {
-      return Err(format!(
-        "{} sessions are stored in sqlite; pass a session id and use --session-dir for the database",
-        self.flavor.name()
-      ));
-    }
-
-    let sessions = self.list_session_relations()?;
-    let exact: Vec<_> = sessions.iter().filter(|session| session.id == id_or_path).collect();
-    let matches: Vec<_> = if exact.is_empty() {
-      sessions
-        .iter()
-        .filter(|session| session.id.starts_with(id_or_path))
-        .collect()
-    } else {
-      exact
-    };
-
-    match matches.as_slice() {
-      [session] => Ok((session.path.clone(), session.id.clone())),
-      [] => Err(format!("no {} session found for `{id_or_path}`", self.flavor.name())),
-      _ => Err(format!("multiple {} sessions match `{id_or_path}`", self.flavor.name())),
-    }
   }
 
   fn connect(&self) -> Result<(Connection, OpenCodeCapabilities), String> {
@@ -1193,7 +1142,7 @@ fn load_v2_records(
   session: OpenCodeSessionRow,
   database_path: PathBuf,
   native: bool,
-) -> Result<LoadedSessionRecords, String> {
+) -> Result<SessionRecords, String> {
   let mut normalizer = OpenCodeNormalizer::new(session.id.clone());
   let mut records = vec![NormalizedRecord {
     record_id: format!("session:{}", session.id),
@@ -1221,7 +1170,7 @@ fn load_v2_records(
   } else {
     None
   };
-  Ok(LoadedSessionRecords {
+  Ok(SessionRecords {
     reference: SessionRef {
       model_baseline: None,
       id: session.id,
@@ -1516,7 +1465,7 @@ mod tests {
       .list_session_headers()
       .expect("catalog headers should keep creation and update time separate");
     let session = source
-      .load_session_exact("ses_without_model")
+      .load_session_records_exact("ses_without_model", false)
       .expect("schema without model should remain loadable");
 
     assert_eq!(sessions.len(), 1);
@@ -1540,7 +1489,7 @@ mod tests {
     assert_eq!(session.reference.cwd.as_deref(), Some("/tmp/without-model"));
     assert_eq!(session.reference.title, None);
     assert_eq!(session.reference.preview.as_deref(), Some("hello"));
-    assert!(session.events.iter().any(|event| matches!(
+    assert!(session.observations().any(|event| matches!(
       event,
       AgentEvent::ProviderChanged(event)
         if event.model_provider.as_deref() == Some("openai")

@@ -102,7 +102,7 @@ impl ModelProjection {
     self.changes.contains_key(&index)
   }
 
-  pub fn summary(&self, mut summary: EventSummary) -> EventSummary {
+  pub fn summary(&self, mut summary: TimelineItem) -> TimelineItem {
     if let Ok(index) = decode_event_key(&summary.event_key)
       && let Some(change) = self.changes.get(&index)
     {

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { readingEventKey } from "../lib/readingPosition";
 import { formatTimestamp, isVisiblePrompt } from "../lib/state";
-import type { EventSummary } from "../lib/types";
+import type { TimelineItem } from "../lib/types";
 import { useFloatingPanel } from "../lib/useFloatingPanel";
 import { ChevronIcon, PromptListIcon, SearchIcon } from "./Icons";
 
 interface PromptNavigatorProps {
-  events: EventSummary[];
+  events: TimelineItem[];
   has_older: boolean;
   loading_older: boolean;
   following: boolean;

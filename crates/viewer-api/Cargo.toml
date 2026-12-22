@@ -9,6 +9,7 @@ readme = "README.md"
 license.workspace = true
 
 [dependencies]
+tokn-session-service.workspace = true
 axum = "0.8"
 async-stream = "0.3"
 base64 = "0.22"
@@ -20,7 +21,7 @@ sha2 = "0.10"
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 tokn-viewer-core.workspace = true
-tokn-session-relay.workspace = true
+tokn-session-source.workspace = true
 tokn-session-storage.workspace = true
 tokn-session-tools.workspace = true
 tower-http = { version = "0.6", features = ["cors", "fs"] }

@@ -1,4 +1,4 @@
-import type { EventDetail, EventSummary, JsonValue } from "../lib/types";
+import type { EventDetail, TimelineItem, JsonValue } from "../lib/types";
 import { parseQuestionDisplay } from "../lib/questionDisplay";
 import { DetailRefreshError } from "./DetailRefreshError";
 import { QuestionDisplaySection } from "./QuestionDisplaySection";
@@ -12,7 +12,7 @@ export function QuestionCard({ event, detail, error, is_loading, on_retry, sessi
   session_key?: string;
   is_pending?: boolean;
   on_accepted?: (session_key: string) => void;
-  event: EventSummary;
+  event: TimelineItem;
   detail: EventDetail | null;
   error: string | null;
   is_loading: boolean;

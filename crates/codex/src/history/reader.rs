@@ -58,10 +58,6 @@ pub struct CodexHistoryUpdate {
   pub records: Vec<NormalizedRecord>,
   pub history_status: SessionHistoryStatus,
   pub reset: bool,
-  /// Existing input bytes were retained under the same lineage, including
-  /// guarded append-only growth. A wider window can still deduplicate events
-  /// differently once it sees more context.
-  pub retains_source: bool,
   /// Logical source byte anchor of a lazy range; None for full history.
   pub source_start: Option<u64>,
 }
@@ -205,7 +201,7 @@ pub struct CodexHistoryReader {
   state: Option<ReaderState>,
   stats: CodexHistoryReadStats,
   window_turns: Option<usize>,
-  expansion: Option<ExpansionGuard>,
+  lineage: Option<LineageGuard>,
   prompt_target: Option<(u64, usize)>,
   page_target: Option<CodexPageTarget>,
   window_checkpoint: Option<WindowCheckpoint>,
@@ -219,16 +215,14 @@ struct CachedSegment {
   file: IdleScratch,
 }
 
-/// Retain only file guards while rebuilding a wider range. The normalizer
-/// and any large pending row can be released before the next read.
-struct ExpansionGuard {
-  source_start: u64,
+/// Validate a detached page against the reader that issued its bookmark.
+struct LineageGuard {
   segments: Vec<CodexHistorySegment>,
   versions: Vec<FileVersion>,
   guards: Vec<PrefixGuard>,
 }
 
-impl ExpansionGuard {
+impl LineageGuard {
   fn from_state(state: &ReaderState) -> Self {
     let mut guards = state.prefix_guards.clone();
     guards.push(PrefixGuard {
@@ -237,7 +231,6 @@ impl ExpansionGuard {
       cutoff: state.offset,
     });
     Self {
-      source_start: state.boundary.source_start,
       segments: state.segments.clone(),
       versions: state.versions.clone(),
       guards,
@@ -298,9 +291,6 @@ struct ReaderState {
   tail_guard: Vec<u8>,
   prefix_guards: Vec<PrefixGuard>,
   boundary: CodexHistoryBoundary,
-  // A prepend can widen the journal without reseeding the live decoder.
-  // A future result that needs older context still requires a rebuild.
-  normalizer_start: u64,
   dependencies: super::window::Dependencies,
 }
 
@@ -367,7 +357,7 @@ impl CodexHistoryReader {
       state: None,
       stats: CodexHistoryReadStats::default(),
       window_turns: None,
-      expansion: None,
+      lineage: None,
       prompt_target: None,
       page_target: None,
       window_checkpoint: None,
@@ -421,72 +411,15 @@ impl CodexHistoryReader {
     self
   }
 
-  /// Stage a wider read without moving the active cursor or its normalizer.
-  /// Install the candidate only after its journal commits. On failure the
-  /// original reader can continue following even when older rows are invalid.
-  pub fn staged_window(&mut self) -> Self {
+  /// A detached reader cannot change the live edge or its normalizer.
+  fn detached_reader(&mut self) -> Self {
     let mut candidate = Self::with_limits(self.path.clone(), self.include_native, self.limits.clone());
     candidate.window_turns = self.window_turns;
     candidate.page_target = self.page_target;
     candidate.stats = self.stats;
-    candidate.expansion = self.state.as_ref().map(ExpansionGuard::from_state);
+    candidate.lineage = self.state.as_ref().map(LineageGuard::from_state);
     candidate.decoded = self.decoded.as_mut().map(std::mem::take);
     candidate
-  }
-
-  /// Stage only the rows preceding an unchanged, single-segment window. The
-  /// callback publishes the page atomically and may decline a short page.
-  /// False asks the caller to use ordinary expansion (e.g. changed lineage).
-  /// An error or a declined page leaves the live decoder and cursor untouched.
-  pub fn try_prepend(
-    &mut self,
-    source: &CodexSessionSource,
-    prompts: usize,
-    turns: usize,
-    publish: impl FnOnce(SessionRef, Vec<NormalizedRecord>, u64) -> Result<bool, String>,
-  ) -> Result<bool, String> {
-    self.try_prepend_into(source, prompts, turns, Vec::new(), publish)
-  }
-
-  /// Stage each normalized row immediately, limiting the lifetime of large
-  /// provider payloads. Validation, size limits and publication are identical
-  /// to try_prepend. Failed or rejected pages are dropped without advancing.
-  pub fn try_prepend_into<P: CodexHistoryPage>(
-    &mut self,
-    source: &CodexSessionSource,
-    prompts: usize,
-    turns: usize,
-    mut staging: P,
-    publish: impl FnOnce(SessionRef, P, u64) -> Result<bool, String>,
-  ) -> Result<bool, String> {
-    let Some(current) = self.state.as_ref() else {
-      return Ok(false);
-    };
-    if current.boundary.source_start == 0 || current.segments.len() != 1 || self.window_turns.is_none() {
-      return Ok(false);
-    }
-    let path = &current.segments[0].path;
-    if crate::storage::resolve_path(&self.path) != *path || FileVersion::read(path)? != current.versions[0] {
-      return Ok(false);
-    }
-    let boundary = current.boundary;
-    let Some((reference, earlier, turns)) = self.read_before(source, boundary, prompts, turns, &mut staging)? else {
-      return Ok(false);
-    };
-    if !publish(reference.clone(), staging, earlier.source_start)? {
-      return Ok(false);
-    }
-    let current = self.state.as_mut().unwrap();
-    current.boundary = earlier;
-    current.reference.model_baseline = reference.model_baseline;
-    current.reference.message_count += reference.message_count;
-    self.window_turns = self.window_turns.map(|a| a.saturating_add(turns));
-    if earlier.is_start()
-      && let Some(cache) = &mut self.decoded
-    {
-      cache.clear();
-    }
-    Ok(true)
   }
 
   /// Bookmark the first byte of the live range. Detached reads never move
@@ -507,70 +440,32 @@ impl CodexHistoryReader {
     turns: usize,
     staging: &mut impl CodexHistoryPage,
   ) -> Result<CodexHistoryBoundary, String> {
-    self
-      .read_before(source, boundary, prompts, turns, staging)?
-      .map(|(_, start, _)| start)
-      .ok_or_else(|| "Codex history changed while reading a page".to_owned())
-  }
-
-  fn read_before(
-    &mut self,
-    source: &CodexSessionSource,
-    boundary: CodexHistoryBoundary,
-    prompts: usize,
-    turns: usize,
-    staging: &mut impl CodexHistoryPage,
-  ) -> Result<Option<(SessionRef, CodexHistoryBoundary, usize)>, String> {
-    let Some(current) = self.window_boundary() else {
-      return Ok(None);
-    };
+    let current = self.window_boundary().ok_or("Missing Codex history boundary")?;
     if boundary.is_start() || boundary.source_start > current.source_start {
-      return Ok(None);
+      return Err("Invalid Codex history boundary".into());
     }
-    let mut page = self.staged_window();
+    let mut page = self.detached_reader();
     page.window_turns = Some(turns.max(1));
     page.prompt_target = Some((boundary.source_start, prompts.max(1)));
     let work = ReadWorkBudget::new(self.limits.max_duration);
-    let update = page.rebuild_range(source, &mut ProjectionSink::Page(staging), &work, Some(boundary))?;
+    page.rebuild_range(source, &mut ProjectionSink::Page(staging), &work, Some(boundary))?;
     let earlier = page.state.unwrap();
     let current = self.state.as_ref().unwrap();
     self.stats = page.stats;
     self.decoded = page.decoded;
-    if earlier.roots != current.roots || !page.expansion.unwrap().matches(&earlier, &mut self.stats)? {
-      return Ok(None);
+    if earlier.roots != current.roots || !page.lineage.unwrap().matches(&earlier, &mut self.stats)? {
+      return Err("Codex history changed while reading a page".into());
     }
     if !earlier.pending.is_empty() || earlier.boundary.source_start >= boundary.source_start {
       return Err("Invalid Codex history boundary between pages".into());
     }
-    Ok(Some((update.reference, earlier.boundary, page.window_turns.unwrap())))
-  }
-
-  /// Older ranges are explicit; ordinary polls never slide an open window.
-  pub fn expand(&mut self, turns: Option<usize>) {
-    self.prompt_target = None;
-    self.window_turns = turns.map(|turns| self.window_turns.unwrap_or(0).saturating_add(turns));
-    if let Some(state) = self.state.take() {
-      self.expansion = Some(ExpansionGuard::from_state(&state));
-    }
-  }
-
-  /// Widen past native continuations without repeatedly decoding the same
-  /// suffix. A paginated rollout has explicit completed user items. The
-  /// Viewer also recognizes older user_message records before normalizing.
-  pub fn expand_before_prompts(&mut self, prompts: usize, fallback_turns: usize) {
-    let before = self
-      .state
-      .as_ref()
-      .map(|state| state.boundary.source_start)
-      .or_else(|| self.expansion.as_ref().map(|guard| guard.source_start));
-    self.expand(Some(fallback_turns.max(1)));
-    self.prompt_target = before.map(|before| (before, prompts.max(1)));
+    Ok(earlier.boundary)
   }
 
   /// Forces the next successful read to replace the current snapshot.
   pub fn invalidate(&mut self) {
     self.state = None;
-    self.expansion = None;
+    self.lineage = None;
     self.prompt_target = None;
     if let Some(cache) = &mut self.decoded {
       cache.clear();
@@ -581,20 +476,20 @@ impl CodexHistoryReader {
     self.poll_with(source, &mut ProjectionSink::Snapshot)
   }
 
-  /// Open a new window directly into private staging. On success the update
+  /// Open a new window or forward scan directly into private staging. On success the update
   /// describes the committed cursor and the page owns the records. On error
   /// the caller must discard the page. Subsequent polls use the same cursor.
-  pub fn open_window_into(
+  pub fn open_into(
     &mut self,
     source: &CodexSessionSource,
     page: &mut impl CodexHistoryPage,
   ) -> Result<CodexHistoryUpdate, String> {
-    if self.state.is_some() || self.window_turns.is_none() {
-      return Err("Expected a new Codex history window".into());
+    if self.state.is_some() {
+      return Err("Expected a new Codex history reader".into());
     }
     self
       .poll_with(source, &mut ProjectionSink::Page(page))?
-      .ok_or_else(|| "Missing initial Codex history window".into())
+      .ok_or_else(|| "Missing initial Codex history".into())
   }
 
   fn poll_with(
@@ -621,11 +516,7 @@ impl CodexHistoryReader {
     let previous = self.state.take();
     work.check()?;
     let Some(mut state) = previous else {
-      let mut update = self.rebuild(source, projection, work)?;
-      if let (Some(previous), Some(current)) = (self.expansion.take(), &self.state) {
-        update.retains_source = previous.matches(current, &mut self.stats)?;
-      }
-      return Ok(Some(update));
+      return self.rebuild(source, projection, work).map(Some);
     };
     if source.history_roots(&self.path)? != state.roots {
       return self.rebuild(source, projection, work).map(Some);
@@ -752,7 +643,7 @@ impl CodexHistoryReader {
       },
     )?;
     state.offset = head.length;
-    if state.normalizer_start > 0 && (state.dependencies.missing || state.normalizer.missing_goal_origin()) {
+    if state.boundary.source_start > 0 && (state.dependencies.missing || state.normalizer.missing_goal_origin()) {
       self.widen_dependencies();
       return self.rebuild(source, projection, work).map(Some);
     }
@@ -764,7 +655,6 @@ impl CodexHistoryReader {
       records,
       history_status: state.normalizer.history_status(),
       reset: false,
-      retains_source: true,
       source_start: self.window_turns.map(|_| state.boundary.source_start),
     });
     self.state = Some(state);
@@ -814,7 +704,7 @@ impl CodexHistoryReader {
   ) -> Result<CodexHistoryUpdate, String> {
     let roots = source.history_roots(&self.path)?;
     let segments = if before.is_some()
-      && let Some(live) = &self.expansion
+      && let Some(live) = &self.lineage
     {
       // A bookmark belongs to the live reader's exact lineage. Resolving
       // from scratch would walk every rollout directory and decompress the
@@ -850,8 +740,7 @@ impl CodexHistoryReader {
       .filter(|_| paginated || self.page_target.is_some())
       .map(|(edge, remaining)| super::window::PromptTarget {
         before: edge,
-        // An explicit expansion of the live range has its own requested span.
-        page: self.page_target.filter(|_| before.is_some() || edge == u64::MAX),
+        page: self.page_target,
         remaining,
         paginated,
       });
@@ -1107,7 +996,6 @@ impl CodexHistoryReader {
       records,
       history_status: normalizer.history_status(),
       reset: true,
-      retains_source: false,
       source_start: self.window_turns.map(|_| source_start),
     };
     if let Some(cache) = &mut self.decoded {
@@ -1147,7 +1035,6 @@ impl CodexHistoryReader {
           .page_target
           .is_some_and(|target| target.reached(selected_bytes, self.stats.rows_parsed - rows_before)),
       },
-      normalizer_start: source_start,
       dependencies,
     });
     Ok(update)

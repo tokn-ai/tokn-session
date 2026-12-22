@@ -73,7 +73,7 @@ fn only_event_readers_skip_redundant_paginated_images() {
 
   let mut projected = reader();
   let mut page = Inspector::default();
-  projected.open_window_into(&source, &mut page).unwrap();
+  projected.open_into(&source, &mut page).unwrap();
   assert_eq!(projected.stats().duplicate_image_rows, 1);
   assert_eq!(records.len(), page.0.len());
   assert_eq!(page.0[3].native.as_ref(), Some(&invalid));
@@ -163,33 +163,32 @@ fn earlier_paginated_window_skips_work_only_turns_and_injected_context_in_one_re
   let source = CodexSessionSource::new(Some(directory.path().into()));
   let mut reader = CodexHistoryReader::new_window(path, false, 1024 * 1024, 3);
   let previous = reader.poll(&source).unwrap().unwrap();
-  reader.expand_before_prompts(3, 3);
-  let wider = reader.poll(&source).unwrap().unwrap();
-  assert_eq!(reader.stats().lineage_resolutions, 2);
-  assert!(wider.source_start.unwrap() > 0);
-  let user_count = wider
-    .records
+  let edge = reader.window_boundary().unwrap();
+  let mut earlier = Vec::new();
+  let start = reader.read_before_into(&source, edge, 3, 3, &mut earlier).unwrap();
+  assert_eq!(reader.stats().lineage_resolutions, 1);
+  assert!(!start.is_start());
+  let observations = earlier
     .iter()
-    .flat_map(|r| &r.events)
-    .filter(|event| matches!(event, AgentEvent::Message(m) if m.role == tokn_session_core::Role::User))
-    .count();
-  assert_eq!(user_count, 6);
+    .chain(previous.records.iter())
+    .flat_map(|record| &record.events);
+  assert_eq!(
+    observations
+      .clone()
+      .filter(|event| matches!(event,AgentEvent::Message(m) if m.role==tokn_session_core::Role::User))
+      .count(),
+    6
+  );
   assert!(
-    wider
-      .records
-      .iter()
-      .flat_map(|r| &r.events)
+    observations
+      .into_iter()
       .any(|event| matches!(event, AgentEvent::QuestionReply(_)))
   );
-  let suffix = &wider.records[wider.records.len() - previous.records.len()..];
-  for (kept, old) in suffix.iter().zip(previous.records) {
-    assert_eq!(kept.record_id, old.record_id);
-    assert_eq!(kept.events, old.events);
-  }
+  assert_eq!(reader.window_boundary(), Some(edge));
 }
 
 #[test]
-fn prepending_pages_bounds_work_by_the_new_rows_and_preserves_the_append_cursor() {
+fn reading_pages_bounds_work_by_the_new_rows_and_preserves_the_append_cursor() {
   let body = (0..12).map(turn).collect::<String>();
   let (_directory, path, source) = fixture(&body);
   let per_page = 3 * turn(11).len() + 160;
@@ -199,26 +198,21 @@ fn prepending_pages_bounds_work_by_the_new_rows_and_preserves_the_append_cursor(
   let start = latest.source_start.unwrap();
   assert_eq!(latest.records.len(), 9);
   let mut records = latest.records;
-  let mut boundary = start;
+  let mut boundary = reader.window_boundary().unwrap();
   for _ in 0..3 {
     let before = reader.stats();
-    assert!(
-      reader
-        .try_prepend(&source, 3, 3, |_, mut earlier, offset| {
-          assert!(offset < boundary);
-          earlier.append(&mut records);
-          records = earlier;
-          boundary = offset;
-          Ok(true)
-        })
-        .unwrap()
-    );
+    let mut earlier = Vec::new();
+    let prior = reader.read_before_into(&source, boundary, 3, 3, &mut earlier).unwrap();
+    assert_ne!(prior, boundary);
+    earlier.append(&mut records);
+    records = earlier;
+    boundary = prior;
     let after = reader.stats();
     assert!(after.rows_parsed - before.rows_parsed <= 10);
     assert!(after.source_bytes_read - before.source_bytes_read <= per_page as u64);
     assert!(reader.poll(&source).unwrap().is_none());
   }
-  assert_eq!(boundary, 0);
+  assert!(boundary.is_start());
   assert_eq!(
     start + (turn(9).len() + turn(10).len() + turn(11).len()) as u64,
     reader.stats().source_bytes_read
@@ -237,10 +231,10 @@ fn prepending_pages_bounds_work_by_the_new_rows_and_preserves_the_append_cursor(
     .unwrap();
   let appended = reader.poll(&source).unwrap().unwrap();
   assert!(!appended.reset);
-  assert_eq!(appended.source_start, Some(0));
+  assert_eq!(appended.source_start, Some(start));
   assert_eq!(appended.records.len(), 3);
   let control = full.poll(&source).unwrap().unwrap();
-  assert_eq!(appended.reference.message_count, control.reference.message_count);
+  assert_eq!(appended.reference.message_count, latest.reference.message_count + 1);
   assert_eq!(
     serde_json::to_value(appended.records).unwrap(),
     serde_json::to_value(control.records).unwrap()
@@ -428,14 +422,14 @@ fn earlier_page_validates_the_ordinal_at_the_join_before_publication() {
   let mut reader = CodexHistoryReader::new_window(path, false, 4096, 1);
   reader.poll(&source).unwrap().unwrap();
   let error = reader
-    .try_prepend(&source, 1, 1, |_, _, _| panic!("published an invalid page"))
+    .read_before_into(&source, reader.window_boundary().unwrap(), 1, 1, &mut Vec::new())
     .unwrap_err();
   assert!(error.contains("boundary"));
   assert!(reader.poll(&source).unwrap().is_none());
 }
 
 #[test]
-fn latest_turn_does_not_materialize_old_payloads_and_expands_explicitly() {
+fn latest_turn_and_detached_read_skip_old_payloads() {
   let old = turn(0) + &row(json!({"type":"unknown","payload":{"data":"x".repeat(2 * 1024 * 1024)}}));
   let (_directory, path, source) = fixture(&(old + &turn(1) + &turn(2)));
   // The limit applies to loaded content, not the size of omitted history.
@@ -446,10 +440,12 @@ fn latest_turn_does_not_materialize_old_payloads_and_expands_explicitly() {
   assert!(reader.stats().rows_parsed < 10);
   assert!(reader.stats().boundary_bytes_read < 128 * 1024);
   assert!(reader.poll(&source).unwrap().is_none());
-  reader.expand(Some(1));
-  let earlier = reader.poll(&source).unwrap().unwrap();
-  assert_eq!(earlier.records.len(), 6);
-  assert_eq!(earlier.records[3].record_id, latest.records[0].record_id);
+  let mut earlier = Vec::new();
+  let edge = reader.window_boundary().unwrap();
+  reader.read_before_into(&source, edge, 1, 1, &mut earlier).unwrap();
+  assert_eq!(earlier.len(), 3);
+  assert_ne!(earlier[0].record_id, latest.records[0].record_id);
+  assert_eq!(reader.window_boundary(), Some(edge));
 }
 
 #[test]
@@ -465,8 +461,14 @@ fn malformed_omitted_history_is_reported_when_loaded() {
   let (_directory, path, source) = fixture(&("invalid json\n".to_string() + &turn(1)));
   let mut reader = CodexHistoryReader::new_window(path, false, 64 * 1024, 1);
   assert!(reader.poll(&source).unwrap().unwrap().source_start.unwrap() > 0);
-  reader.expand(None);
-  assert!(reader.poll(&source).err().unwrap().contains("invalid Codex history"));
+  let edge = reader.window_boundary().unwrap();
+  assert!(
+    reader
+      .read_before_into(&source, edge, 1, 1, &mut Vec::new())
+      .unwrap_err()
+      .contains("invalid Codex history")
+  );
+  assert!(reader.poll(&source).unwrap().is_none());
 }
 
 #[test]
@@ -507,12 +509,12 @@ fn tool_result_widens_the_window_to_its_invocation() {
 
   let mut staged = CodexHistoryReader::new_window(path, false, 64 * 1024, 1);
   let mut page = Vec::new();
-  let update = staged.open_window_into(&source, &mut page).unwrap();
+  let update = staged.open_into(&source, &mut page).unwrap();
   assert_eq!(update.source_start, loaded.source_start);
   assert!(update.records.is_empty());
   // Dependency expansion must discard the partial first attempt.
   assert_eq!(json!(page), json!(loaded.records));
-  assert!(staged.open_window_into(&source, &mut page).is_err());
+  assert!(staged.open_into(&source, &mut page).is_err());
   assert!(staged.poll(&source).unwrap().is_none());
 }
 
@@ -540,12 +542,12 @@ fn rejected_opening_batch_leaves_the_source_readable_from_the_beginning() {
   let mut staged = CodexHistoryReader::new_window(path.clone(), true, 64 * 1024, 1);
   let mut reject = Reject::default();
   assert_eq!(
-    staged.open_window_into(&source, &mut reject).err().as_deref(),
+    staged.open_into(&source, &mut reject).err().as_deref(),
     Some("staging failed")
   );
   assert!(reject.accepted_bytes > 0);
   let mut page = Vec::new();
-  staged.open_window_into(&source, &mut page).unwrap();
+  staged.open_into(&source, &mut page).unwrap();
   let mut control = CodexHistoryReader::new_window(path, true, 64 * 1024, 1);
   assert_eq!(json!(page), json!(control.poll(&source).unwrap().unwrap().records));
   assert!(staged.poll(&source).unwrap().is_none());
@@ -668,7 +670,7 @@ fn lazy_model_checkpoint_is_separate_cached_and_preserves_source_identity() {
   let context = row(json!({"type":"turn_context","payload":{"turn_id":"turn-4","model":"after"}}));
   let body = settings + &turn(0) + &turn(1) + &turn(2) + &turn(3) + &turn(4) + &context;
   let (_directory, path, source) = fixture(&body);
-  let mut reader = CodexHistoryReader::new_window(path, false, 64 * 1024, 3);
+  let mut reader = CodexHistoryReader::new_window(path.clone(), false, 64 * 1024, 3);
   let retained = reader.poll(&source).unwrap().unwrap();
   let baseline = retained.reference.model_baseline.as_ref().unwrap();
   assert_eq!(baseline.model.model_provider.as_deref(), Some("custom"));
@@ -690,14 +692,16 @@ fn lazy_model_checkpoint_is_separate_cached_and_preserves_source_identity() {
   let same = reader.poll(&source).unwrap().unwrap();
   assert_eq!(reader.stats().model_checkpoint_bytes_read, checkpoint_reads);
   assert_eq!(same.records[0].record_id, retained.records[0].record_id);
-  reader.expand(None);
-  let full = reader.poll(&source).unwrap().unwrap();
+  let full = CodexHistoryReader::new(path, false, 64 * 1024)
+    .poll(&source)
+    .unwrap()
+    .unwrap();
   assert!(full.reference.model_baseline.is_none());
   assert_eq!(full.records[8].record_id, retained.records[0].record_id);
 }
 
 #[test]
-fn token_and_rate_snapshots_have_the_same_rows_before_and_after_prepend() {
+fn token_and_rate_snapshots_have_the_same_rows_in_window_and_full_scan() {
   let limits = |percent| json!({"primary":{"used_percent":percent,"window_minutes":300}});
   let snapshot = |total, rate: serde_json::Value| {
     let counters = json!({"input_tokens":10,"output_tokens":5,"cached_input_tokens":0,
@@ -741,7 +745,7 @@ fn token_and_rate_snapshots_have_the_same_rows_before_and_after_prepend() {
   ] {
     let body = turn(0) + &snapshot(15, limits(25)) + &reset + &settings + &turn(1) + &snapshot(total, rate);
     let (_directory, path, source) = fixture(&body);
-    let mut reader = CodexHistoryReader::new_window(path, true, 256 * 1024, 1);
+    let mut reader = CodexHistoryReader::new_window(path.clone(), true, 256 * 1024, 1);
     let initial = reader.poll(&source).unwrap().unwrap();
     let record = initial.records.last().unwrap();
     assert_eq!(
@@ -755,9 +759,10 @@ fn token_and_rate_snapshots_have_the_same_rows_before_and_after_prepend() {
         .any(|event| matches!(event, AgentEvent::Metadata(_))),
       expected.1
     );
-    reader.expand(Some(1));
-    let expanded = reader.poll(&source).unwrap().unwrap();
-    assert_eq!(expanded.source_start, Some(0));
+    let expanded = CodexHistoryReader::new(path, true, 256 * 1024)
+      .poll(&source)
+      .unwrap()
+      .unwrap();
     for (before, after) in initial.records.iter().rev().zip(expanded.records.iter().rev()) {
       assert_eq!(after.record_id, before.record_id);
       assert_eq!(after.events, before.events);

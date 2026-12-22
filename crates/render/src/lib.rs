@@ -2,12 +2,12 @@ use std::path::Path;
 
 use serde_json::Value;
 use tokn_session_core::{
-  AgentActivity, AgentEvent, LifecycleEvent, LifecycleOutcome, LifecycleScope, LiveSessionEvent, LoadedSession,
-  LoadedSessionTree, Phase, RecordedImage, RecordedImageSource, Role, SessionHistoryStatus, SessionRef,
-  SessionSettingsApplied, TerminalAction, ToolCallEvent, ToolKind, ToolOperation, ToolOperationStatus, ToolSummary,
-  UsageEvent, UsageKind, omit_image_resources,
+  AgentActivity, AgentEvent, LifecycleEvent, LifecycleOutcome, LifecycleScope, LiveSessionEvent, Phase, RecordedImage,
+  RecordedImageSource, Role, SessionHeader, SessionHistoryStatus, SessionSettingsApplied, SessionTree, TerminalAction,
+  ToolCallEvent, ToolKind, ToolOperation, ToolOperationStatus, ToolSummary, UsageEvent, UsageKind,
+  omit_image_resources,
 };
-use tokn_session_engine::SessionState;
+use tokn_session_engine::{Events, SessionItem};
 
 pub struct EventDisplay {
   pub kind: &'static str,
@@ -52,40 +52,39 @@ pub fn display_event(event: &AgentEvent) -> EventDisplay {
   }
 }
 
-pub fn render_session_list(sessions: &[SessionRef]) -> String {
+pub fn render_session_list(sessions: &[SessionHeader]) -> String {
   let mut output = String::new();
-  output.push_str("id                                    updated_at                 messages  cwd\n");
+  output.push_str("id                                    updated_at                 cwd\n");
   for session in sessions {
     output.push_str(&format!(
-      "{:<36}  {:<25} {:>8}  {}\n",
+      "{:<36}  {:<25}  {}\n",
       session.id,
-      session.timestamp.as_deref().unwrap_or("-"),
-      session.message_count,
+      session
+        .updated_at
+        .as_deref()
+        .or(session.timestamp.as_deref())
+        .unwrap_or("-"),
       session.cwd.as_deref().unwrap_or("-"),
     ));
   }
   output
 }
 
-pub fn render_agent_jsonl(events: &[AgentEvent]) -> Result<String, String> {
-  let mut output = String::new();
-  for event in events {
-    let line = serde_json::to_string(event).map_err(|err| format!("failed to serialize event: {err}"))?;
-    output.push_str(&line);
-    output.push('\n');
-  }
-  Ok(output)
+pub fn write_observation(mut output: impl std::io::Write, event: &AgentEvent) -> Result<(), String> {
+  serde_json::to_writer(&mut output, event).map_err(|err| format!("failed to serialize event: {err}"))?;
+  output.write_all(b"\n").map_err(|e| e.to_string())
 }
 
-pub fn render_session_jsonl(session: &LoadedSession) -> Result<String, String> {
-  if session.history_status == SessionHistoryStatus::SubagentBodyUnavailable {
-    return Err(format!(
-      "subagent session `{}` body is unavailable because no trigger-turn boundary was recorded",
-      session.reference.id
-    ));
+/// Build only the text needed for a collapsed row. Inspection is deferred
+/// until the user opens that row.
+pub fn item_summary(item: &SessionItem<'_>) -> String {
+  if let Some(operation) = item.tool {
+    return render_tool_operation_summary(operation).unwrap_or_else(|| render_event_summary(item.event()));
   }
-
-  render_agent_jsonl(&session.events)
+  if let Some(compaction) = item.compaction {
+    return render_event_summary(&AgentEvent::Compaction(compaction.event.clone()));
+  }
+  render_event_summary(item.event())
 }
 
 pub fn render_live_event_pretty(event: &LiveSessionEvent) -> String {
@@ -120,54 +119,34 @@ pub fn render_live_event_pretty(event: &LiveSessionEvent) -> String {
   output
 }
 
-/// The interactive reader and the linear report share the engine's order.
-/// Expanding a tool still shows each of its original input and result records.
-pub fn display_rows(session: &SessionState) -> impl DoubleEndedIterator<Item = EventDisplay> + '_ {
-  session.events.items().map(|item| {
-    if let Some(operation) = item.tool {
-      let mut detail = String::new();
-      for &index in &operation.source_event_indices {
-        detail.push_str(&render_event_pretty(&session.events[index]));
-      }
-      return EventDisplay {
-        kind: event_type(item.event()),
-        summary: render_tool_operation_summary(operation).unwrap_or_else(|| render_event_summary(item.event())),
-        detail,
-      };
-    }
-    if let Some(compaction) = item.compaction {
-      return display_event(&AgentEvent::Compaction(compaction.event.clone()));
-    }
-    display_event(item.event())
-  })
-}
-
-pub fn render_pretty(session: &SessionState) -> String {
+pub fn render_session_header(header: &SessionHeader, history_status: SessionHistoryStatus) -> String {
   let mut output = String::new();
-  output.push_str(&format!("Session {}\n", session.reference.id));
-  if let Some(parent_session_id) = &session.reference.parent_session_id {
+  output.push_str(&format!("Session {}\n", header.id));
+  if let Some(parent_session_id) = &header.parent_session_id {
     output.push_str(&format!("parent: {parent_session_id}\n"));
   }
-  if let Some(agent_path) = &session.reference.agent_path {
+  if let Some(agent_path) = &header.agent_path {
     output.push_str(&format!("agent: {agent_path}\n"));
   }
-  if let Some(agent_nickname) = &session.reference.agent_nickname {
+  if let Some(agent_nickname) = &header.agent_nickname {
     output.push_str(&format!("nickname: {agent_nickname}\n"));
   }
-  if let Some(agent_role) = &session.reference.agent_role {
+  if let Some(agent_role) = &header.agent_role {
     output.push_str(&format!("role: {agent_role}\n"));
   }
-  output.push_str(&format!("cwd: {}\n", session.reference.cwd.as_deref().unwrap_or("-")));
-  output.push_str(&format!(
-    "updated_at: {}\n",
-    session.reference.timestamp.as_deref().unwrap_or("-")
-  ));
-  if session.history_status == SessionHistoryStatus::SubagentBodyUnavailable {
+  output.push_str(&format!("cwd: {}\n", header.cwd.as_deref().unwrap_or("-")));
+  output.push_str(&format!("updated_at: {}\n", header.timestamp.as_deref().unwrap_or("-")));
+  if history_status == SessionHistoryStatus::SubagentBodyUnavailable {
     output.push_str("warning: subagent body unavailable; no trigger-turn boundary was recorded\n");
   }
   output.push('\n');
 
-  for item in session.events.items() {
+  output
+}
+
+pub fn render_items(events: &Events) -> String {
+  let mut output = String::new();
+  for item in events.items() {
     if let Some(operation) = item.tool {
       render_tool_operation(&mut output, operation);
     } else if let Some(compaction) = item.compaction {
@@ -179,24 +158,23 @@ pub fn render_pretty(session: &SessionState) -> String {
   output
 }
 
-pub fn render_session_tree(tree: LoadedSessionTree) -> String {
+pub fn render_tree_outline(tree: &SessionTree) -> String {
   let mut output = String::new();
   output.push_str("Session tree\n");
   output.push_str("selected ");
-  output.push_str(&session_tree_identity(&tree.session.reference));
+  output.push_str(&session_tree_identity(&tree.header));
   output.push('\n');
   for (index, child) in tree.children.iter().enumerate() {
     render_session_tree_outline(&mut output, child, "", index + 1 == tree.children.len());
   }
   output.push('\n');
-  render_session_tree_node(&mut output, tree, 0);
   output
 }
 
-fn render_session_tree_outline(output: &mut String, tree: &LoadedSessionTree, prefix: &str, is_last: bool) {
+fn render_session_tree_outline(output: &mut String, tree: &SessionTree, prefix: &str, is_last: bool) {
   output.push_str(prefix);
   output.push_str(if is_last { "└─ " } else { "├─ " });
-  output.push_str(&session_tree_identity(&tree.session.reference));
+  output.push_str(&session_tree_identity(&tree.header));
   output.push('\n');
 
   let child_prefix = format!("{prefix}{}", if is_last { "   " } else { "│  " });
@@ -205,7 +183,7 @@ fn render_session_tree_outline(output: &mut String, tree: &LoadedSessionTree, pr
   }
 }
 
-fn session_tree_identity(reference: &SessionRef) -> String {
+fn session_tree_identity(reference: &SessionHeader) -> String {
   match (&reference.agent_nickname, &reference.agent_path) {
     (Some(nickname), Some(path)) => format!("{nickname} ({path}) [{}]", reference.id),
     (Some(nickname), None) => format!("{nickname} [{}]", reference.id),
@@ -214,36 +192,24 @@ fn session_tree_identity(reference: &SessionRef) -> String {
   }
 }
 
-fn render_session_tree_node(output: &mut String, tree: LoadedSessionTree, depth: usize) {
-  if !output.is_empty() && !output.ends_with("\n\n") {
-    output.push('\n');
-  }
-
+pub fn render_section(header: &SessionHeader, history_status: SessionHistoryStatus, depth: usize) -> String {
+  let mut output = String::new();
   if depth == 0 {
     output.push_str("=== Selected session ===\n\n");
-  } else if let Some(identity) = tree
-    .session
-    .reference
-    .agent_nickname
-    .as_deref()
-    .or(tree.session.reference.agent_path.as_deref())
-  {
+  } else if let Some(identity) = header.agent_nickname.as_deref().or(header.agent_path.as_deref()) {
     output.push_str(&format!("=== Subagent {identity} ===\n\n"));
   } else if matches!(
-    tree.session.history_status,
+    history_status,
     SessionHistoryStatus::FilteredSubagent | SessionHistoryStatus::SubagentBodyUnavailable
   ) {
-    output.push_str(&format!("=== Subagent {} ===\n\n", tree.session.reference.id));
+    output.push_str(&format!("=== Subagent {} ===\n\n", header.id));
   } else if depth == 1 {
-    output.push_str(&format!("=== Child session {} ===\n\n", tree.session.reference.id));
+    output.push_str(&format!("=== Child session {} ===\n\n", header.id));
   } else {
-    output.push_str(&format!("=== Descendant {} ===\n\n", tree.session.reference.id));
+    output.push_str(&format!("=== Descendant {} ===\n\n", header.id));
   }
-  output.push_str(&render_pretty(&tree.session.into()));
 
-  for child in tree.children {
-    render_session_tree_node(output, child, depth + 1);
-  }
+  output
 }
 
 pub fn render_event_pretty(event: &AgentEvent) -> String {
@@ -1033,11 +999,24 @@ mod tests {
 
   use serde_json::json;
   use tokn_session_core::{
-    AgentActivity, AgentCommunication, AgentEvent, GoalUpdated, LoadedSession, MessageDelivery, MessageEvent, Provider,
+    AgentActivity, AgentCommunication, AgentEvent, GoalUpdated, MessageDelivery, MessageEvent, Provider,
     ProviderChanged, ReasoningEvent, SessionRef, SessionSettingsApplied, ToolRecordKind, ToolTransport, UnknownEvent,
   };
 
   use super::*;
+  use tokn_session_engine::SessionState;
+
+  fn render_agent_jsonl(events: &[AgentEvent]) -> Result<String, String> {
+    let mut output = Vec::new();
+    for event in events {
+      write_observation(&mut output, event)?;
+    }
+    String::from_utf8(output).map_err(|e| e.to_string())
+  }
+
+  fn render_pretty(state: &SessionState) -> String {
+    render_session_header(&state.reference.clone().into(), state.history_status) + &render_items(&state.events)
+  }
 
   #[test]
   fn image_only_tool_outputs_have_compact_labels_in_live_and_assembled_views() {
@@ -1083,7 +1062,7 @@ mod tests {
       assert!(render_event_summary(&event).ends_with("#call [2 images]"));
       for pretty in [
         render_event_pretty(&event),
-        render_pretty(&loaded_session(vec![event.clone()]).into()),
+        render_pretty(&session_state(vec![event.clone()])),
       ] {
         assert!(pretty.contains("#call [2 images]\n"));
         assert!(pretty.contains("  [diagram.png]\n  [chart unavailable]\n"));
@@ -1139,7 +1118,7 @@ mod tests {
       let before = serde_json::to_value(&event).unwrap();
       for pretty in [
         render_event_pretty(&event),
-        render_pretty(&loaded_session(vec![event.clone()]).into()),
+        render_pretty(&session_state(vec![event.clone()])),
       ] {
         assert!(!pretty.contains("private-binary"));
         assert!(pretty.contains("[Image resource omitted]"));
@@ -1163,7 +1142,7 @@ mod tests {
       let event = image_output_event("image_generation", output.clone(), image.clone(), false);
       for pretty in [
         render_event_pretty(&event),
-        render_pretty(&loaded_session(vec![event.clone()]).into()),
+        render_pretty(&session_state(vec![event.clone()])),
       ] {
         assert!(!pretty.contains("generated-binary"));
         assert!(!pretty.contains("/private/output.png"));
@@ -1187,7 +1166,7 @@ mod tests {
     ] {
       let event = image_output_event(name, json!(output), source, true);
       assert!(render_event_pretty(&event).contains(output));
-      assert!(render_pretty(&loaded_session(vec![event]).into()).contains(output));
+      assert!(render_pretty(&session_state(vec![event])).contains(output));
     }
   }
 
@@ -1228,7 +1207,7 @@ mod tests {
 
   #[test]
   fn render_pretty_summarizes_shell_tools() {
-    let session = loaded_session(vec![AgentEvent::ToolCall(ToolCallEvent {
+    let session = session_state(vec![AgentEvent::ToolCall(ToolCallEvent {
       images: Vec::new(),
       provider: Provider::Codex,
       session_id: Some("session".to_string()),
@@ -1254,7 +1233,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session.into());
+    let output = render_pretty(&session);
 
     assert!(output.contains("shell pending cargo test #call\n"));
     assert!(!output.contains("input:"));
@@ -1262,7 +1241,7 @@ mod tests {
 
   #[test]
   fn render_pretty_assembles_tool_invocation_and_result_once() {
-    let session = loaded_session(vec![
+    let session = session_state(vec![
       AgentEvent::ToolCall(ToolCallEvent {
         images: Vec::new(),
         provider: Provider::Codex,
@@ -1332,11 +1311,11 @@ mod tests {
       }),
     ]);
 
-    let state: SessionState = session.into();
-    let rows = display_rows(&state).collect::<Vec<_>>();
+    let state = session;
+    let rows = state.events.items().map(|item| item_summary(&item)).collect::<Vec<_>>();
     assert_eq!(rows.len(), 2);
-    assert!(rows[0].summary.contains("intervening commentary"));
-    assert!(rows[1].summary.contains("terminal wait session=90855"));
+    assert!(rows[0].contains("intervening commentary"));
+    assert!(rows[1].contains("terminal wait session=90855"));
     let output = render_pretty(&state);
 
     assert_eq!(output.matches("terminal wait").count(), 1);
@@ -1347,7 +1326,7 @@ mod tests {
 
   #[test]
   fn browser_and_report_fold_append_fragments_while_export_preserves_observations() {
-    let events = ["hello ", "world"]
+    let events: Vec<AgentEvent> = ["hello ", "world"]
       .into_iter()
       .map(|fragment| {
         serde_json::from_value(json!({
@@ -1357,12 +1336,11 @@ mod tests {
         .unwrap()
       })
       .collect();
-    let history = loaded_session(events);
-    assert_eq!(render_session_jsonl(&history).unwrap().lines().count(), 2);
-    let state = history.into();
-    let rows = display_rows(&state).collect::<Vec<_>>();
+    assert_eq!(render_agent_jsonl(&events).unwrap().lines().count(), 2);
+    let state = session_state(events);
+    let rows = state.events.items().collect::<Vec<_>>();
     assert_eq!(rows.len(), 1);
-    assert!(rows[0].detail.contains("hello world"));
+    assert!(display_event(rows[0].event()).detail.contains("hello world"));
     assert!(render_pretty(&state).contains("hello world"));
   }
 
@@ -1467,14 +1445,14 @@ mod tests {
     let row = display_event(&event);
     assert_eq!(row.summary, "Reasoning redacted by provider");
     assert_eq!(row.detail, "Reasoning redacted by provider\n\n");
-    let report = render_pretty(&loaded_session(vec![event]).into());
+    let report = render_pretty(&session_state(vec![event]));
     assert!(report.contains("Reasoning redacted by provider"));
     assert!(!report.contains("private"));
   }
 
   #[test]
   fn render_pretty_handles_reasoning_and_goal_updates() {
-    let session = loaded_session(vec![
+    let session = session_state(vec![
       AgentEvent::Reasoning(ReasoningEvent {
         text_update: tokn_session_core::TextUpdate::Snapshot,
         provenance: None,
@@ -1504,7 +1482,7 @@ mod tests {
       }),
     ]);
 
-    let output = render_pretty(&session.into());
+    let output = render_pretty(&session);
 
     assert!(output.contains("reasoning summary\n  summary\n"));
     assert!(output.contains("reasoning\n  thinking\n"));
@@ -1514,7 +1492,7 @@ mod tests {
 
   #[test]
   fn render_pretty_handles_provider_changes() {
-    let session = loaded_session(vec![AgentEvent::ProviderChanged(ProviderChanged {
+    let session = session_state(vec![AgentEvent::ProviderChanged(ProviderChanged {
       model_origin: None,
       provider: Provider::Codex,
       session_id: Some("session".to_string()),
@@ -1526,7 +1504,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session.into());
+    let output = render_pretty(&session);
 
     assert!(output.contains("[model] openai/gpt-5\n\n"));
     assert!(output.contains("[thinking] high\n\n"));
@@ -1604,7 +1582,7 @@ mod tests {
 
   #[test]
   fn render_pretty_summarizes_file_tools() {
-    let session = loaded_session(vec![AgentEvent::ToolCall(ToolCallEvent {
+    let session = session_state(vec![AgentEvent::ToolCall(ToolCallEvent {
       images: Vec::new(),
       provider: Provider::Codex,
       session_id: Some("session".to_string()),
@@ -1630,14 +1608,14 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session.into());
+    let output = render_pretty(&session);
 
     assert!(output.contains("edit crates/core/src/agent_event.rs +4 -1 #call\n"));
   }
 
   #[test]
   fn render_pretty_keeps_unknown_tool_payloads_visible() {
-    let session = loaded_session(vec![AgentEvent::ToolCall(ToolCallEvent {
+    let session = session_state(vec![AgentEvent::ToolCall(ToolCallEvent {
       images: Vec::new(),
       provider: Provider::Pi,
       session_id: Some("session".to_string()),
@@ -1659,7 +1637,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session.into());
+    let output = render_pretty(&session);
 
     assert!(output.contains("tool mystery #call\n"));
     assert!(output.contains("input: {\"value\":1}\n"));
@@ -1668,7 +1646,7 @@ mod tests {
 
   #[test]
   fn render_pretty_keeps_unknown_event_payloads_visible() {
-    let session = loaded_session(vec![AgentEvent::Unknown(UnknownEvent {
+    let session = session_state(vec![AgentEvent::Unknown(UnknownEvent {
       provider: Provider::Codex,
       session_id: Some("session".to_string()),
       native_type: Some("event_msg.new_native_event".to_string()),
@@ -1676,7 +1654,7 @@ mod tests {
       timestamp: None,
     })]);
 
-    let output = render_pretty(&session.into());
+    let output = render_pretty(&session);
 
     assert!(output.contains("unknown event_msg.new_native_event\n"));
     assert!(output.contains("native: {\"type\":\"new_native_event\",\"value\":123}\n"));
@@ -1808,13 +1786,13 @@ mod tests {
 
   #[test]
   fn render_pretty_shows_subagent_identity() {
-    let mut session = loaded_session(Vec::new());
+    let mut session = session_state(Vec::new());
     session.reference.parent_session_id = Some("parent".to_string());
     session.reference.agent_path = Some("/root/researcher".to_string());
     session.reference.agent_nickname = Some("Hubble".to_string());
     session.reference.agent_role = Some("explorer".to_string());
 
-    let output = render_pretty(&session.into());
+    let output = render_pretty(&session);
 
     assert!(output.contains("parent: parent\n"));
     assert!(output.contains("agent: /root/researcher\n"));
@@ -1824,103 +1802,56 @@ mod tests {
 
   #[test]
   fn renders_session_tree_as_separate_sections() {
-    let root = loaded_session(Vec::new());
-    let mut child = loaded_session(Vec::new());
+    let root = session_state(Vec::new());
+    let mut child = session_state(Vec::new());
     child.reference.id = "child".to_string();
     child.reference.parent_session_id = Some("session".to_string());
     child.reference.agent_path = Some("/root/researcher".to_string());
     child.reference.agent_nickname = Some("Hubble".to_string());
-    let tree = LoadedSessionTree {
-      session: root,
-      children: vec![LoadedSessionTree {
-        session: child,
+    let tree = SessionTree {
+      header: root.reference.into(),
+      children: vec![SessionTree {
+        header: child.reference.into(),
         children: Vec::new(),
       }],
     };
-
-    let output = render_session_tree(tree);
-
+    let output = render_tree_outline(&tree);
     assert!(output.contains("Session tree\nselected session\n"));
     assert!(output.contains("└─ Hubble (/root/researcher) [child]\n"));
-    assert!(output.contains("=== Selected session ===\n\nSession session\n"));
-    assert!(output.contains("=== Subagent Hubble ===\n\nSession child\n"));
-    assert!(output.contains("parent: session\n"));
+    let complete = SessionHistoryStatus::Complete;
+    assert_eq!(
+      render_section(&tree.header, complete, 0),
+      "=== Selected session ===\n\n"
+    );
+    assert_eq!(
+      render_section(&tree.children[0].header, complete, 1),
+      "=== Subagent Hubble ===\n\n"
+    );
+    assert!(render_session_header(&tree.children[0].header, complete).contains("parent: session\n"));
   }
 
   #[test]
-  fn uses_provider_neutral_headings_without_agent_identity() {
-    let root = loaded_session(Vec::new());
-    let mut child = loaded_session(Vec::new());
-    child.reference.id = "child".to_string();
-    child.reference.parent_session_id = Some("session".to_string());
-    let mut descendant = loaded_session(Vec::new());
-    descendant.reference.id = "descendant".to_string();
-    descendant.reference.parent_session_id = Some("child".to_string());
-    let tree = LoadedSessionTree {
-      session: root,
-      children: vec![LoadedSessionTree {
-        session: child,
-        children: vec![LoadedSessionTree {
-          session: descendant,
-          children: Vec::new(),
-        }],
-      }],
-    };
-
-    let output = render_session_tree(tree);
-
-    assert!(output.contains("=== Child session child ===\n\nSession child\n"));
-    assert!(output.contains("=== Descendant descendant ===\n\nSession descendant\n"));
-    assert!(!output.contains("=== Subagent child ==="));
+  fn tree_sections_use_verified_subagent_identity() {
+    let mut header = SessionHeader::from(session_state(Vec::new()).reference);
+    header.id = "child".into();
+    let complete = SessionHistoryStatus::Complete;
+    assert_eq!(render_section(&header, complete, 1), "=== Child session child ===\n\n");
+    assert_eq!(render_section(&header, complete, 2), "=== Descendant child ===\n\n");
+    assert_eq!(
+      render_section(&header, SessionHistoryStatus::FilteredSubagent, 1),
+      "=== Subagent child ===\n\n"
+    );
   }
 
   #[test]
-  fn uses_subagent_heading_when_filtered_history_proves_the_identity() {
-    let root = loaded_session(Vec::new());
-    let mut child = loaded_session(Vec::new());
-    child.reference.id = "child".to_string();
-    child.reference.parent_session_id = Some("session".to_string());
-    child.history_status = SessionHistoryStatus::FilteredSubagent;
-    let tree = LoadedSessionTree {
-      session: root,
-      children: vec![LoadedSessionTree {
-        session: child,
-        children: Vec::new(),
-      }],
-    };
-
-    let output = render_session_tree(tree);
-
-    assert!(output.contains("=== Subagent child ===\n\nSession child\n"));
-  }
-
-  #[test]
-  fn warns_and_rejects_jsonl_when_subagent_body_is_unavailable() {
-    let mut session = loaded_session(Vec::new());
+  fn warns_when_subagent_body_is_unavailable() {
+    let mut session = session_state(Vec::new());
     session.history_status = SessionHistoryStatus::SubagentBodyUnavailable;
-
-    let output = render_pretty(&session.clone().into());
-    let error = render_session_jsonl(&session).expect_err("unavailable history must not produce misleading jsonl");
-
-    assert!(output.contains("warning: subagent body unavailable; no trigger-turn boundary was recorded\n"));
-    assert_eq!(
-      error,
-      "subagent session `session` body is unavailable because no trigger-turn boundary was recorded"
-    );
+    assert!(render_pretty(&session).contains("warning: subagent body unavailable"));
   }
 
-  #[test]
-  fn complete_session_jsonl_keeps_the_agent_event_shape() {
-    let session = loaded_session(vec![agent_activity(Some("/root"))]);
-
-    assert_eq!(
-      render_session_jsonl(&session).expect("complete session should render"),
-      render_agent_jsonl(&session.events).expect("events should render")
-    );
-  }
-
-  fn loaded_session(events: Vec<AgentEvent>) -> LoadedSession {
-    LoadedSession {
+  fn session_state(events: Vec<AgentEvent>) -> SessionState {
+    SessionState {
       reference: SessionRef {
         model_baseline: None,
         id: "session".to_string(),
@@ -1935,7 +1866,7 @@ mod tests {
         timestamp: None,
         message_count: 0,
       },
-      events,
+      events: events.into(),
       history_status: SessionHistoryStatus::Complete,
     }
   }

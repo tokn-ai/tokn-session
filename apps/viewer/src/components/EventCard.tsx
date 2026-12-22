@@ -3,11 +3,11 @@ import type {
   AgentActivityCardSummary,
   EventDetail,
   ExpandedActivityState,
-  EventSummary,
+  TimelineItem,
   SessionSummary,
   ToolCardSummary,
   TrajectoryCardSummary,
-  TrajectoryEventPageState,
+  WorkGroup,
 } from "../lib/types";
 import {
   eventButtonId,
@@ -56,7 +56,7 @@ interface EventCardProps {
   on_question_accepted?: (session_key: string) => void;
   session_key?: string;
   hide_lifecycle?: boolean;
-  event: EventSummary;
+  event: TimelineItem;
   button_id: string;
   is_selected: boolean;
   selected_event_key?: string | null;
@@ -68,8 +68,8 @@ interface EventCardProps {
   on_toggle: (event_key: string) => void;
   on_open_related_session?: (target: SessionSummary) => void;
   on_retry_detail: () => void;
-  trajectory_page?: TrajectoryEventPageState | null;
-  activity_pages?: ReadonlyMap<string, TrajectoryEventPageState>;
+  work_group?: WorkGroup | null;
+  activity_groups?: ReadonlyMap<string, WorkGroup>;
   on_activity_load?: (group_key: string) => void;
   on_activity_visibility?: (group_key: string, visible: boolean) => void;
   on_trajectory_retry?: (trajectory_key: string) => void;
@@ -83,7 +83,7 @@ interface EventCardProps {
   on_trajectory_retry_expanded_detail?: (trajectory_key: string, event_key: string) => void;
 }
 
-function isMessage(event: EventSummary): boolean {
+function isMessage(event: TimelineItem): boolean {
   return event.type === "message";
 }
 
@@ -93,7 +93,7 @@ function humanize(value: string): string {
     .replace(/\b\w/g, (character) => character.toUpperCase());
 }
 
-function toolFallbackName(event: EventSummary, tool: ToolCardSummary): string {
+function toolFallbackName(event: TimelineItem, tool: ToolCardSummary): string {
   return humanize(tool.tool_name?.trim() || event.title || "Tool call");
 }
 
@@ -102,7 +102,7 @@ const toolActions = new Map(Object.entries({
   file_edit: "Edit", search: "Search", web: "Web", task: "Task",
 }));
 
-function toolHeading(event: EventSummary): TechnicalCardHeading {
+function toolHeading(event: TimelineItem): TechnicalCardHeading {
   const tool = event.tool;
   if (!tool) {
     return {
@@ -201,7 +201,7 @@ function toolHeading(event: EventSummary): TechnicalCardHeading {
   }
 }
 
-function agentActivityHeading(event: EventSummary): TechnicalCardHeading {
+function agentActivityHeading(event: TimelineItem): TechnicalCardHeading {
   const activity = event.agent_activity;
   const target = activity?.target ?? null;
   if (target) {
@@ -275,7 +275,7 @@ function WorkPreview({ trajectory, id }: { trajectory: TrajectoryCardSummary; id
   </span>;
 }
 
-function useTrajectoryHeading(event: EventSummary): TechnicalCardHeading {
+function useTrajectoryHeading(event: TimelineItem): TechnicalCardHeading {
   const trajectory = event.trajectory;
   const working = trajectory?.status === "working";
   const [now, setNow] = useState(Date.now);
@@ -301,7 +301,7 @@ function useTrajectoryHeading(event: EventSummary): TechnicalCardHeading {
 
 /** Keep the ticking clock local so that open tool rows and logs do not rerender each second. */
 function WorkHeader({ event, button_id, expanded, on_select, on_toggle }: {
-  event: EventSummary; button_id: string; expanded: boolean;
+  event: TimelineItem; button_id: string; expanded: boolean;
   on_select: (key: string) => void; on_toggle: (key: string) => void;
 }) {
   const heading = useTrajectoryHeading(event);
@@ -354,7 +354,7 @@ function formatDuration(milliseconds: number): string {
   return `${(milliseconds / 1_000).toFixed(1)} s`;
 }
 
-function eventIcon(event: EventSummary) {
+function eventIcon(event: TimelineItem) {
   if (event.type === "error" || event.type === "unknown" || event.is_error
     || event.tool?.status === "failed" || (event.tool?.exit_code ?? 0) !== 0) {
     return <WarningIcon />;
@@ -380,7 +380,7 @@ function eventIcon(event: EventSummary) {
   return <TechnicalIcon />;
 }
 
-function eventTone(event: EventSummary): string {
+function eventTone(event: TimelineItem): string {
   if (event.type === "unknown") {
     return "unknown";
   }
@@ -399,7 +399,7 @@ function eventTone(event: EventSummary): string {
   return "technical";
 }
 
-function cardHeading(event: EventSummary): TechnicalCardHeading | null {
+function cardHeading(event: TimelineItem): TechnicalCardHeading | null {
   if (event.type === "question_request") {
     return { action: "Questions", primary: event.summary || event.title, secondary: "Recorded question request", monospace: false };
   }
@@ -418,12 +418,12 @@ function cardHeading(event: EventSummary): TechnicalCardHeading | null {
   return null;
 }
 
-function usesControlledExpansion(event: EventSummary): boolean {
+function usesControlledExpansion(event: TimelineItem): boolean {
   return event.type === "tool_call" || event.type === "reasoning" || event.type === "compaction"
     || event.type === "question_request" || isAgentCommunication(event);
 }
 
-function eventStatus(event: EventSummary): { label: string; tone: string } | null {
+function eventStatus(event: TimelineItem): { label: string; tone: string } | null {
   if (event.type === "question_request" || event.type === "question_reply") return null;
   if (event.type === "compaction") {
     const state = event.compaction?.state;
@@ -478,7 +478,7 @@ function AgentActivityBody({
   event,
 }: {
   activity: AgentActivityCardSummary | null | undefined;
-  event: EventSummary;
+  event: TimelineItem;
 }) {
   const target = activity?.target ?? null;
   if (!activity) {
@@ -521,7 +521,7 @@ function TrajectorySection({
   on_toggle,
   on_toggle_child,
   page,
-  activity_pages,
+  activity_groups,
   on_activity_load,
   on_activity_visibility,
   selected_event_key,
@@ -535,7 +535,7 @@ function TrajectorySection({
   session_key?: string;
   hide_lifecycle: boolean;
   button_id: string;
-  event: EventSummary;
+  event: TimelineItem;
   is_expanded: boolean;
   is_selected: boolean;
   on_open_related_session?: (target: SessionSummary) => void;
@@ -544,8 +544,8 @@ function TrajectorySection({
   on_select: (event_key: string) => void;
   on_toggle: (event_key: string) => void;
   on_toggle_child?: (trajectory_key: string, event_key: string) => void;
-  page: TrajectoryEventPageState | null | undefined;
-  activity_pages?: ReadonlyMap<string, TrajectoryEventPageState>;
+  page: WorkGroup | null | undefined;
+  activity_groups?: ReadonlyMap<string, WorkGroup>;
   on_activity_load?: (group_key: string) => void;
   on_activity_visibility?: (group_key: string, visible: boolean) => void;
   selected_event_key: string | null | undefined;
@@ -561,7 +561,7 @@ function TrajectorySection({
   // Determine identity and boundaries before filtering. Revealing routine rows
   // must not unload a group's tool output or disturb its original chronology.
   const activityGroups = useMemo(() => {
-    const groups = groupActivity(page?.events ?? []);
+    const groups = groupActivity(page?.members ?? []);
     return groups.map(group => {
       const substantive = group.filter(child => !isBookkeepingEvent(child));
       const deferred = group[0].type === "activity_group";
@@ -578,10 +578,10 @@ function TrajectorySection({
         inline: shortSequence || (event.trajectory?.tool_count === 1 && singleTool),
       };
     });
-  }, [page?.events, hide_lifecycle, event.trajectory?.tool_count]);
+  }, [page?.members, hide_lifecycle, event.trajectory?.tool_count]);
   const hiddenCount = activityGroups.reduce((count, group) => count + group.hidden_count, 0);
-  const visibleCount = (page?.events.length ?? 0) - hiddenCount;
-  const renderChild = (childEvent: EventSummary) => (
+  const visibleCount = (page?.members.length ?? 0) - hiddenCount;
+  const renderChild = (childEvent: TimelineItem) => (
     <div
       className="trajectory-section__item"
       data-scroll-key={JSON.stringify([readingEventKey(event), readingEventKey(childEvent)])}
@@ -617,7 +617,7 @@ function TrajectorySection({
     <section className="trajectory-section transcript-work" data-status={event.trajectory?.status} data-selected={is_selected}>
       <WorkHeader event={event} button_id={button_id} expanded={is_expanded} on_toggle={on_toggle} on_select={on_select} />
 
-      {is_expanded || page?.has_loaded || (page?.events.length ?? 0) > 0 ? (
+      {is_expanded || page?.has_loaded || (page?.members.length ?? 0) > 0 ? (
         <div
           hidden={!is_expanded}
           aria-labelledby={labelId}
@@ -625,7 +625,7 @@ function TrajectorySection({
           id={regionId}
           role="region"
         >
-          {!page || (page.events.length === 0 && (page.is_loading || (!page.has_loaded && !page.error))) ? (
+          {!page || (page.members.length === 0 && (page.is_loading || (!page.has_loaded && !page.error))) ? (
             <div className="trajectory-section__state" role="status">
               <span className="inline-spinner" aria-hidden="true" />
               Loading work groups…
@@ -659,7 +659,7 @@ function TrajectorySection({
               {visibleCount > 0 ? (
                 <div aria-label="Events in this turn" className="trajectory-section__events" role="list">
                   {activityGroups.filter(group => group.events.length > 0).map(({ group_key, events: group, inline }) => group[0].type === "activity_group" ? (
-                    <DeferredActivityGroup key={group_key} event={group[0]} page={activity_pages?.get(group_key)}
+                    <DeferredActivityGroup key={group_key} event={group[0]} page={activity_groups?.get(group_key)}
                       selected_event_key={selected_event_key} on_load={on_activity_load} on_retry={on_retry} parent_visible={is_expanded}
                       inline={inline} reveal={group[0].child_keys?.some((key) => expanded_activity_keys?.has(key) ?? key === expanded_child_event_key)}
                       on_visibility={on_activity_visibility}>
@@ -677,7 +677,7 @@ function TrajectorySection({
                     </ActivityGroup>
                   ))}
                 </div>
-              ) : page.events.length === 0 && !page.error ? (
+              ) : page.members.length === 0 && !page.error ? (
                 <p className="trajectory-section__empty" role="status">No events in this turn.</p>
               ) : null}
 
@@ -701,7 +701,7 @@ function ToolOutput({
   session_key?: string;
   detail: EventDetail | null;
   error: string | null;
-  event: EventSummary;
+  event: TimelineItem;
   is_loading: boolean;
   on_retry: () => void;
 }) {
@@ -788,8 +788,8 @@ export function EventCard({
   on_toggle,
   on_open_related_session,
   on_retry_detail,
-  trajectory_page,
-  activity_pages,
+  work_group,
+  activity_groups,
   on_activity_load,
   on_activity_visibility,
   on_trajectory_retry,
@@ -828,8 +828,8 @@ export function EventCard({
         on_select={on_select}
         on_toggle={on_toggle}
         on_toggle_child={on_trajectory_event_toggle}
-        page={trajectory_page}
-        activity_pages={activity_pages}
+        page={work_group}
+        activity_groups={activity_groups}
         on_activity_load={on_activity_load}
         on_activity_visibility={on_activity_visibility}
         selected_event_key={selected_event_key}

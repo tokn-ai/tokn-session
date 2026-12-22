@@ -180,15 +180,15 @@ it("offers native opt-in without exposing managed connection internals", async (
   await waitFor(() => expect(configureRelay).toHaveBeenCalledWith({ ...automatic.settings, include_native: true }));
 });
 
-it("switches explicitly to local without a confusing disconnected label", async () => {
-  vi.mocked(configureRelay).mockResolvedValue({ ...disconnected, settings: { ...disconnected.settings, mode: "local" }, phase: "local" });
+it("switches from an external connection to the embedded reader", async () => {
+  vi.mocked(configureRelay).mockResolvedValue({ ...disconnected, settings: { ...disconnected.settings, mode: "automatic" }, phase: "live", error: null });
   render(<RelayConnection />);
   await openConnection();
   await screen.findByLabelText("Relay endpoint");
-  fireEvent.change(screen.getByLabelText("Data source"), { target: { value: "local" } });
+  fireEvent.change(screen.getByLabelText("Data source"), { target: { value: "automatic" } });
   fireEvent.click(screen.getByText("Apply"));
-  await screen.findByText("Local history");
-  expect(configureRelay).toHaveBeenCalledWith({ ...disconnected.settings, mode: "local" });
+  await screen.findByRole("button", { name: "Live updates. Connection settings" });
+  expect(configureRelay).toHaveBeenCalledWith({ ...disconnected.settings, mode: "automatic" });
 });
 
 it("offers a retry after bounded startup failures without dropping the saved endpoint", async () => {

@@ -43,7 +43,7 @@ describe("project workspace dialogs", () => {
     const opened = { ...pending, revision: 2, session_id: "planned-id", session_key: "codex:planned-id", session: {
       session_key: "codex:planned-id", session_id: "planned-id", parent_session_id: null, is_subagent: false, provider: "codex" as const,
       title: "Saved native session", preview: null, project: "Repo", cwd: "/repo", updated_at_ms: 1, timestamp: null,
-      agent_path: null, agent_nickname: null, agent_role: null, child_count: 0, message_count: null, event_count: null, history_status: null, has_unread: false,
+      agent_path: null, agent_nickname: null, agent_role: null, child_count: 0, has_unread: false,
     } };
     rerender(<ManagedSessionControls snapshot={opened} busy={false} error={null} on_control={control} />);
     expect(screen.getByRole("alert")).toHaveTextContent("The first message was not sent");

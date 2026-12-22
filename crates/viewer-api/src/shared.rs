@@ -99,8 +99,8 @@ pub(super) async fn command(State(state): State<ApiState>, Json(mut share): Json
       // Operational state is host-wide and must not disclose other sessions,
       // provider roots, errors, counters, or the owner's read markers.
       "get_relay_status" => Ok(json!({
-        "settings": { "mode": "local", "endpoint": "", "include_native": false },
-        "active_endpoint": null, "phase": "local", "native": false, "error": null
+        "settings": { "mode": "automatic", "endpoint": "", "include_native": false },
+        "active_endpoint": null, "phase": "live", "native": false, "error": null
       })),
       "get_session_index_progress" => Ok(json!({
         "revision": "0", "is_refreshing": false, "activity": "idle",
@@ -170,10 +170,8 @@ fn prepare(share: &mut SharedRequest) -> Result<(), &'static str> {
       Ok(())
     }
     "list_session_children"
-    | "load_event_page"
+    | "load_session_details"
     | "inspect_session_event"
-    | "load_event_detail"
-    | "load_trajectory_event_page"
     | "acknowledge_session_attention"
     | "get_session_input_status"
     | "get_session_question_status"
@@ -192,17 +190,6 @@ fn prepare(share: &mut SharedRequest) -> Result<(), &'static str> {
         .and_then(Value::as_str)
         .ok_or("Missing session key")?;
       check(key)
-    }
-    "load_session_details" => {
-      let request = request.ok_or("Missing tool detail request")?;
-      if request["kind"] != "tool" {
-        return Err("Invalid tool detail request");
-      }
-      check(
-        request["request"]["session_key"]
-          .as_str()
-          .ok_or("Missing session key")?,
-      )
     }
     "open_session" | "release_session" => {
       let request = request.ok_or("Missing subscription request")?;
@@ -579,10 +566,8 @@ mod tests {
   #[test]
   fn scope_covers_every_key_bearing_command_and_disallows_control() {
     for command in [
-      "load_event_page",
+      "load_session_details",
       "inspect_session_event",
-      "load_event_detail",
-      "load_trajectory_event_page",
       "acknowledge_session_attention",
       "get_session_input_status",
       "get_session_question_status",
@@ -707,9 +692,9 @@ mod tests {
     let denied = app
       .clone()
       .oneshot(request(
-        "load_event_page",
+        "open_session",
         true,
-        json!({"request":{"session_key":"hidden"}}),
+        json!({"request":{"session_key":"hidden","subscription_id":"hidden-read"}}),
       ))
       .await
       .unwrap();

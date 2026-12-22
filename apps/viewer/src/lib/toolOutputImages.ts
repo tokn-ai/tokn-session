@@ -1,4 +1,4 @@
-import type { EventDetail, EventSummary, JsonValue, MessageImageSummary } from "./types";
+import type { EventDetail, TimelineItem, JsonValue, MessageImageSummary } from "./types";
 
 function imageSummary(value: JsonValue): MessageImageSummary | null {
   if (!value || typeof value !== "object" || Array.isArray(value)
@@ -17,7 +17,7 @@ function imageSummary(value: JsonValue): MessageImageSummary | null {
 }
 
 /** Compact live metadata owns replacements; older detail cannot revive removed images. */
-export function toolOutputImages(event: EventSummary, detail: EventDetail | null): { images: MessageImageSummary[]; revision: string | null } {
+export function toolOutputImages(event: TimelineItem, detail: EventDetail | null): { images: MessageImageSummary[]; revision: string | null } {
   if (event.is_hidden || detail?.is_hidden) return { images: [], revision: null };
   if (event.images !== undefined) return { images: event.images, revision: event.content_revision ?? null };
   const revision = event.content_revision ?? null;

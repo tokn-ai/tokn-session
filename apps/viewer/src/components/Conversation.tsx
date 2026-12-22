@@ -8,12 +8,12 @@ import { isBookkeepingEvent } from "../lib/eventFilter";
 import type {
   EventDetail,
   ExpandedActivityState,
-  EventSummary,
+  TimelineItem,
   OutstandingQuestion,
   SessionHistoryStatus,
   SessionSummary,
   SessionModelState,
-  TrajectoryEventPageState,
+  WorkGroup,
 } from "../lib/types";
 import { eventButtonId, isVisiblePrompt } from "../lib/state";
 import { InspectorIcon, PanelIcon, SendIcon } from "./Icons";
@@ -39,7 +39,7 @@ interface ConversationProps {
   on_follow_change?: (following: boolean) => void;
   on_input_accepted?: (session_key: string) => void;
   session: SessionSummary;
-  events: EventSummary[];
+  events: TimelineItem[];
   selected_event_key: string | null;
   expanded_event_key: string | null;
   expanded_activity_keys?: Set<string>;
@@ -65,7 +65,7 @@ interface ConversationProps {
   on_event_toggle: (event_key: string) => void;
   on_activity_load?: (group_key: string) => void;
   on_activity_visibility?: (group_key: string, visible: boolean) => void;
-  trajectory_pages: ReadonlyMap<string, ReadonlyMap<string, TrajectoryEventPageState>>;
+  work_groups: ReadonlyMap<string, WorkGroup>;
   trajectory_expanded_key: string | null;
   trajectory_expanded_event_key: string | null;
   trajectory_expanded_detail: EventDetail | null;
@@ -137,7 +137,7 @@ export function Conversation({
   on_inspector_toggle,
   on_event_select,
   on_event_toggle,
-  trajectory_pages,
+  work_groups,
   on_activity_load,
   on_activity_visibility,
   trajectory_expanded_key,
@@ -170,7 +170,7 @@ export function Conversation({
     (target: SessionSummary) => on_open_related_session(session.session_key, target),
     [session.session_key, on_open_related_session],
   );
-  const activityPages = trajectory_pages.get(session.session_key);
+  const activityPages = work_groups;
   const hiddenCount = events.length - visibleEvents.length;
   const paging = is_loading_older || is_loading_newer;
   const scroll = useTimelineScroll({
@@ -196,9 +196,7 @@ export function Conversation({
     on_load_older();
   }
 
-  const eventCount = total_events ?? session.event_count;
-  const countLabel = eventCount !== null ? `${eventCount} events`
-    : session.message_count !== null ? `${session.message_count} messages` : "Event count unavailable";
+  const countLabel = total_events !== null ? `${total_events} events` : "Event count unavailable";
   const hiddenLabel = hiddenCount ? `${hiddenCount} ${hiddenCount === 1 ? "event hidden" : "events hidden"} in this loaded range.` : null;
   // A live response belongs at the latest end, never after a partial older page.
   const liveOutput = has_newer ? undefined : control.status?.live_output;
@@ -381,12 +379,12 @@ export function Conversation({
                   on_toggle={on_event_toggle}
                   on_open_related_session={openRelatedSession}
                   on_retry_detail={on_retry_expanded_detail}
-                  trajectory_page={event.type === "trajectory" ? activityPages?.get(event.event_key) : undefined}
+                  work_group={event.type === "trajectory" ? activityPages?.get(event.event_key) : undefined}
                   {...(event.type === "trajectory" && event.event_key === expanded_event_key && {
                     on_trajectory_retry,
                     expanded_activity_keys,
                     expanded_activities,
-                    activity_pages: activityPages,
+                    activity_groups: activityPages,
                     on_activity_load,
                     on_activity_visibility,
                     on_trajectory_event_toggle,

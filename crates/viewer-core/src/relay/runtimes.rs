@@ -5,13 +5,10 @@ impl ViewerRelay {
   pub fn runtime_info(&self) -> RuntimeInfo {
     let state = self.state.lock().unwrap();
     let external = state.settings.mode == RelayMode::External;
-    let embedded = self.index.is_some() || state.settings.mode == RelayMode::Local;
     let reason = if self.closed.load(Ordering::Acquire) {
       Some("The session reader is shutting down".into())
     } else if external {
       Some("This Relay is externally managed. Reconnect through the reader settings.".into())
-    } else if self.index.is_none() && state.settings.mode == RelayMode::Local {
-      Some("Local history mode has no live reader worker to restart".into())
     } else {
       None
     };
@@ -22,10 +19,8 @@ impl ViewerRelay {
       kind: RuntimeKind::Reader,
       execution_kind: if external {
         RuntimeExecutionKind::External
-      } else if embedded {
-        RuntimeExecutionKind::Embedded
       } else {
-        RuntimeExecutionKind::Subprocess
+        RuntimeExecutionKind::Embedded
       },
       ownership: if external {
         RuntimeOwnership::External
@@ -39,7 +34,7 @@ impl ViewerRelay {
       } else {
         state.phase.clone()
       },
-      pid: if external { None } else { state.managed_pid },
+      pid: None,
       started_at_ms: if external { None } else { state.started_at_ms },
       session_key: None,
       session_id: None,
@@ -53,10 +48,8 @@ impl ViewerRelay {
       detail: Some(
         if external {
           "Configured external session source"
-        } else if embedded {
-          "Provider adapters share an in-process session reader"
         } else {
-          "Bundled Relay subprocess"
+          "Provider adapters share an in-process session reader"
         }
         .into(),
       ),
@@ -81,8 +74,6 @@ impl ViewerRelay {
     }
     let settings = self.status().settings;
     self.configure_inner(settings, true, Some(expected_instance_id))?;
-    // The supervisor's ownership lock prevents overlapping old and new children.
-    // Do not take it here: the replacement holds it throughout its lifetime.
     Ok(())
   }
 }

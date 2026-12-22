@@ -1,15 +1,16 @@
 mod args;
 mod browser;
+mod reading;
 mod runtime;
 mod session_control;
 mod tools;
 
-use args::{AppendTarget, Command, Format, ShowScope};
+use args::{AppendTarget, Command};
 use tokn_session_client::{AgentClient, AppendAction, AppendSessionRequest, CreateSessionRequest};
-use tokn_session_render::{render_pretty, render_session_jsonl, render_session_list, render_session_tree};
+use tokn_session_render::render_session_list;
+use tokn_session_service::local::LocalSession;
 
 fn main() {
-  tokn_session_daemon::run_relay_child_if_requested();
   if let Err(err) = run() {
     eprintln!("error: {err}");
     std::process::exit(1);
@@ -39,10 +40,7 @@ fn run() -> Result<(), String> {
       session_dir,
       limit,
     } => {
-      let mut sessions = AgentClient::list_sessions(source, session_dir)?;
-      if limit > 0 {
-        sessions.truncate(limit);
-      }
+      let sessions = AgentClient::recent_session_headers(source, session_dir, limit)?;
       print!("{}", render_session_list(&sessions));
       Ok(())
     }
@@ -52,25 +50,7 @@ fn run() -> Result<(), String> {
       format,
       scope,
       session_dir,
-    } => {
-      match scope {
-        ShowScope::SelfOnly => match format {
-          Format::Pretty => {
-            let state = AgentClient::load_session(source, session_dir, &session)?;
-            print!("{}", render_pretty(&state));
-          }
-          Format::Jsonl => {
-            let history = AgentClient::read_history(source, session_dir, &session)?;
-            print!("{}", render_session_jsonl(&history)?);
-          }
-        },
-        ShowScope::Tree => {
-          let loaded = AgentClient::load_session_tree(source, session_dir, &session)?;
-          print!("{}", render_session_tree(loaded));
-        }
-      }
-      Ok(())
-    }
+    } => reading::show(source, session_dir, &session, scope, format),
     Command::Resume {
       source,
       session,
@@ -86,7 +66,8 @@ fn run() -> Result<(), String> {
       control,
     } => {
       kind.ensure_supported(source)?;
-      let loaded = AgentClient::load_session(source, session_dir, &session)?;
+      let selected = LocalSession::resolve(source, session_dir, &session)?;
+      let loaded = reading::runtime()?.block_on(selected.follow())?.latest()?.display;
       let (target, _) = kind.prepare(&loaded)?;
       println!(
         "{}",

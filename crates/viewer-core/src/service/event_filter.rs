@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 use tokn_session_core::{AgentEvent, LifecycleOutcome, MetadataEvent, MetadataKind, Phase, Provider};
+use tokn_session_source::window::metadata_needs_body;
 
 pub(super) fn is_bookkeeping(event: &AgentEvent) -> bool {
   match event {
@@ -48,19 +49,6 @@ fn routine_metadata(event: &MetadataEvent) -> bool {
     _ if metadata_needs_body(event) => !native_has_content(&event.native, false),
     _ => false,
   }
-}
-
-pub(crate) fn metadata_needs_body(event: &MetadataEvent) -> bool {
-  matches!(
-    (event.provider, event.kind, event.native_type.as_str()),
-    (
-      Provider::Codex,
-      MetadataKind::Context,
-      "event_msg.item_started.AgentMessage"
-        | "event_msg.item_completed.AgentMessage"
-        | "event_msg.item_started.SubAgentActivity"
-    )
-  )
 }
 
 fn native_has_content(value: &Value, has_completion_echo: bool) -> bool {

@@ -3,38 +3,42 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) use tokn_session_service::index::{
+  INDEX_CATALOG_SOURCE_KEY, index_catalog_source_key, index_path_string, index_session_key, index_source_key_for_path,
+  indexed_session_header,
+};
 
-use crate::display_session::{DisplaySession, Inspection, encoded_size};
+#[cfg(test)]
+use crate::repository::Fixture;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokn_session_client::SessionHeader;
+#[cfg(test)]
+use tokn_session_core::assemble_tool_operations;
 use tokn_session_core::{
   AgentActivity, AgentEvent, LifecycleOutcome, MessageDelivery, Phase, Provider, ResponseMetadata, Role,
   SessionHeaderCatalog, TerminalAction, ToolCallEvent, ToolKind, ToolOperation, ToolOperationStatus, ToolSummary,
   UsageKind,
 };
-#[cfg(test)]
-use tokn_session_core::{LoadedSession, assemble_tool_operations};
 use tokn_session_engine::{ActivitySummary, Events};
 use tokn_session_index::{
   IndexedSession, SessionBaselineCompletionRequest, SessionIndex, SessionIndexError, SessionKey as IndexedSessionKey,
   SessionMetadata, SessionProgress, SourceCursorPrecondition, SourceKey, SourceReplacement, SourceState,
 };
 use tokn_session_render::render_event_summary;
+use tokn_session_source::window::{Inspection, SessionWindow, encoded_size};
 
 use crate::model::{
   AcknowledgeSessionAttentionRequest, AcknowledgeSessionAttentionResponse, AgentActivityCardSummary,
-  CatalogRefreshScope, EventDetail, EventPage, EventPageRequest, EventSummary, IndexActivity, IndexWorkerError,
-  ListSessionChildrenRequest, ListSessionChildrenResponse, ListSessionsRequest, ListSessionsResponse,
-  LoadEventDetailRequest, LoadTrajectoryEventPageRequest, PageDirection, ProviderBody, ReasoningCardSummary,
-  SessionActivityFilter, SessionIndexProgress, SessionLocator, SessionOrder, SessionSummary, SourceError,
-  ToolCardSummary, ToolOutputPreview, ToolOutputSection, TrajectoryCardSummary, TrajectoryEventPage,
-  TrajectoryToolPreview, UsageCardSummary, ViewerProvider, bounded_limit, decode_event_cursor, decode_event_key,
-  decode_list_cursor, decode_session_key, decode_trajectory_event_cursor, decode_trajectory_key, encode_event_cursor,
-  encode_event_key, encode_list_cursor, encode_session_key, encode_trajectory_event_cursor, encode_trajectory_key,
-  parse_updated_at_ms, requested_offset,
+  CatalogRefreshScope, EventDetail, IndexActivity, IndexWorkerError, ListSessionChildrenRequest,
+  ListSessionChildrenResponse, ListSessionsRequest, ListSessionsResponse, ProviderBody, ReasoningCardSummary,
+  SessionActivityFilter, SessionIndexProgress, SessionItemRequest, SessionLocator, SessionOrder, SessionSummary,
+  SourceError, TimelineItem, TimelineWindow, ToolCardSummary, ToolOutputPreview, ToolOutputSection,
+  TrajectoryCardSummary, TrajectoryToolPreview, UsageCardSummary, ViewerProvider, bounded_limit, decode_event_key,
+  decode_list_cursor, decode_session_key, decode_trajectory_key, encode_event_key, encode_list_cursor,
+  encode_session_key, encode_trajectory_key, parse_updated_at_ms, requested_offset,
 };
 use crate::repository::{NativeRepository, SessionBodyIndexing, ViewerRepository};
 #[cfg(test)]
@@ -44,7 +48,6 @@ mod agent_activity;
 mod compaction;
 mod discovery;
 mod event_filter;
-pub(crate) use event_filter::metadata_needs_body;
 mod goal_projection;
 mod grok_project_override;
 mod image_resources;
@@ -86,11 +89,14 @@ mod subagent_capabilities;
 pub use subagent_capabilities::SessionSubagentCapabilities;
 mod timeline;
 use timeline::*;
+mod details;
 mod trajectory_state;
+#[cfg(test)]
+use details::tool_operation_detail;
+use details::{DetailMode, serialized_value_size, source_event_detail};
 mod windows;
-pub(crate) use windows::{
-  DisplayImage, FoldedWork, ReadingWindow, SemanticRow, UpdatePayloads, WorkMember, history_cursor_at,
-};
+use windows::ProjectItem;
+pub(crate) use windows::{SemanticRow, UpdatePayloads};
 mod zcode_mcp_apply;
 mod zcode_subagent_config;
 pub use zcode_mcp_apply::{
@@ -120,7 +126,7 @@ const MAX_TRAJECTORY_TOOL_LABEL_CHARS: usize = 96;
 const MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS: usize = 100;
 const MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES: usize = 64 * 1024;
 const MAX_INDEXED_TIMESTAMP_CHARS: usize = 256;
-const INDEX_CATALOG_SOURCE_KEY: &str = "catalog.v1";
+
 const INDEX_MISSING_SOURCE_CURSOR: &str = "missing.v1";
 const INDEX_BODY_SCAN_BATCH_SIZE: usize = 8;
 pub(crate) const INDEX_PENDING_BODY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -149,7 +155,8 @@ pub struct ViewerService {
   /// another process even when this process's next catalog scan is a no-op.
   observed_index_data_version: Arc<Mutex<Option<i64>>>,
   failed_body_jobs: Arc<Mutex<HashMap<(SourceKey, String), FailedBodyJob>>>,
-  loaded_session_cache: Arc<Mutex<Option<CachedSession>>>,
+  #[cfg(test)]
+  fixture_cache: Arc<Mutex<Option<CachedFixture>>>,
   input_broker: crate::input::InputBroker,
   interactions: tokn_interaction_core::InteractionService,
   pub(crate) sessions: crate::session_supervisor::SessionSupervisor,
@@ -389,11 +396,11 @@ impl IndexProgressStore {
   }
 }
 
-struct CachedSession {
+#[cfg(test)]
+struct CachedFixture {
   locator: SessionLocator,
   source_revision: SourceRevision,
-  loaded: Arc<DisplaySession>,
-  retained_start: Option<usize>,
+  loaded: Arc<SessionWindow>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -402,6 +409,7 @@ struct SourceRevision {
   files: Vec<Option<FileRevision>>,
 }
 
+#[cfg(test)]
 impl SourceRevision {
   /// A loaded snapshot already resolved its physical dependencies. Revalidate
   /// those files without rediscovering and parsing the same history lineage
@@ -817,7 +825,7 @@ impl ViewerService {
     owner: crate::runtimes::RuntimeOwnership,
     reviewer: Option<crate::CodexHumanCommandReviewer>,
   ) -> Result<Self, String> {
-    let _stage = crate::timing::stage("start_native_host");
+    let _stage = tokn_session_source::timing::stage("start_native_host");
     let session_index =
       SessionIndex::open(index_path).map_err(|error| format!("failed to open the viewer session index: {error}"))?;
     let mut service = Self::with_repository(Arc::new(NativeRepository::default()), Arc::new(session_index), owner);
@@ -882,7 +890,7 @@ impl ViewerService {
     let interactions = tokn_interaction_core::InteractionService::default();
     let service = Self {
       runtime_owner: owner,
-      relay: crate::relay::ViewerRelay::with_host(Some(session_index.clone()), owner),
+      relay: crate::relay::ViewerRelay::with_host(session_index.clone(), owner),
       indexer_lock: None,
       repository,
       session_index,
@@ -896,7 +904,8 @@ impl ViewerService {
       index_errors: Arc::new(Mutex::new(HashMap::new())),
       observed_index_data_version: Arc::new(Mutex::new(observed_index_data_version)),
       failed_body_jobs: Arc::new(Mutex::new(HashMap::new())),
-      loaded_session_cache: Arc::new(Mutex::new(None)),
+      #[cfg(test)]
+      fixture_cache: Arc::new(Mutex::new(None)),
       updates: Arc::new(Mutex::new(crate::updates::UpdateStore::default())),
       background: Arc::new(Mutex::new(crate::background::BackgroundStore::default())),
       session_lists: Arc::default(),
@@ -1557,7 +1566,7 @@ impl ViewerService {
     self.check_session_scope(key)?;
     let locator = decode_session_key(key)?;
     if !self.relay.external_catalog_covers(locator.provider) {
-      let session = crate::index_queries::admitted_session(&self.session_index, &locator)?
+      let session = tokn_session_service::index::admitted_session(&self.session_index, &locator)?
         .ok_or_else(|| "Session is not in this machine's catalog".to_string())?;
       let header = indexed_session_header(&session)?;
       if header.path != locator.source_path || header.id != locator.session_id {
@@ -3109,7 +3118,9 @@ impl ViewerService {
     if !existing.present || existing.attention_baselined {
       return Ok(BodyJobRefresh::Stale);
     }
-    let activity = self.repository.load_activity(&job.locator)?;
+    let activity = self
+      .repository
+      .load_activity(&job.locator, &indexed_session_header(existing)?)?;
     let presentation = activity.presentation.clone();
     let presentation_changed = existing.title != existing.catalog_title.clone().or(presentation.title.clone())
       || existing.preview != existing.catalog_preview.clone().or(presentation.preview.clone());
@@ -3209,75 +3220,8 @@ impl ViewerService {
     })
   }
 
-  pub fn load_event_page(&self, request: EventPageRequest) -> Result<EventPage, String> {
-    self.check_session_scope(&request.session_key)?;
-    if request.window_mode.is_some() {
-      return self.load_retained_event_page(request);
-    }
-    let limit = bounded_limit(request.limit)?;
-    let locator = decode_session_key(&request.session_key)?;
-    // Capture before parsing the provider source. A later index refresh can
-    // only add attention beyond this revision, which a page acknowledgement
-    // will deliberately leave unread.
-    let attention_revision = self.attention_revision_for_locator(&locator);
-    let loaded = if self.relay.covers(locator.provider) && request.cursor.is_none() && request.offset.is_none() {
-      self.relay.advance(&locator)?
-    } else {
-      self.load_verified(&locator)?
-    };
-    // Preserve the original full-history row API for older clients. Modern
-    // viewers explicitly request retained turn windows above.
-    let loaded = if self
-      .relay
-      .window_info(&locator, &loaded)
-      .is_some_and(|info| info.has_earlier)
-    {
-      self.relay.load_earlier(&locator, 0)?
-    } else {
-      loaded
-    };
-    let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-    let goals = goal_projection::GoalProjection::new(&loaded.events);
-    let timeline = timeline_entries_with_models(&loaded.events, &models, &goals);
-    let identity = self.window_identity(&locator, &loaded, false)?;
-    let total_events = timeline.len();
-    let requested = requested_offset(request.cursor.as_deref(), request.offset, decode_event_cursor)?;
-    let boundary = requested.unwrap_or(match request.direction {
-      PageDirection::Forward => 0,
-      PageDirection::Backward => total_events,
-    });
-    let (start, end) = event_page_bounds(total_events, boundary, request.direction, limit)?;
-    let has_targeted_agent_activity = timeline[start..end]
-      .iter()
-      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events));
-    let delegation_targets = has_targeted_agent_activity
-      .then(|| self.delegation_targets_for_parent(&locator))
-      .unwrap_or_default();
-    let events = timeline[start..end]
-      .iter()
-      .map(|entry| {
-        identity.summary(models.summary(goals.summary(
-          entry,
-          timeline_entry_event_summary(entry, &loaded.events, &delegation_targets),
-        )))
-      })
-      .collect();
-
-    Ok(EventPage {
-      current_model: models.state,
-      events,
-      next_cursor: (end < total_events).then(|| encode_event_cursor(end)),
-      previous_cursor: (start > 0).then(|| encode_event_cursor(start)),
-      total_events,
-      history_status: loaded.history_status.into(),
-      follow_error: self.page_follow_error(&locator),
-      attention_revision,
-      outstanding_questions: outstanding_questions(&loaded.events, &identity),
-    })
-  }
-
   /// Advances the seen cursor only through an attention revision the frontend
-  /// received in, and accepted for, a successful initial event page.
+  /// received in a committed session revision.
   pub fn acknowledge_session_attention(
     &self,
     request: AcknowledgeSessionAttentionRequest,
@@ -3306,193 +3250,7 @@ impl ViewerService {
     Ok(AcknowledgeSessionAttentionResponse { changed })
   }
 
-  /// Returns the ordinary normalized rows represented by one synthetic
-  /// trajectory. The opaque trajectory key pins the request to the run's
-  /// first source position, while a trajectory-specific cursor prevents a
-  /// cursor from one item being replayed against another.
-  pub fn load_trajectory_event_page(
-    &self,
-    request: LoadTrajectoryEventPageRequest,
-  ) -> Result<TrajectoryEventPage, String> {
-    let limit = bounded_limit(request.limit)?;
-    let locator = decode_session_key(&request.session_key)?;
-    let loaded = self.load_for_item(&locator, &request.trajectory_key)?;
-    let identity = self.window_identity(&locator, &loaded, request.trajectory_key.starts_with("window.v1."))?;
-    let local_key = identity.local_key(&request.trajectory_key)?;
-    let start_source_event_index = decode_trajectory_key(&local_key)?;
-    let cursor = request
-      .cursor
-      .as_deref()
-      .map(|value| identity.local_key(value))
-      .transpose()?;
-    let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-    let trajectory = trajectory_for_start_with_models(&loaded.events, start_source_event_index, &models)
-      .ok_or_else(|| "trajectory key is outside the session".to_string())?;
-    let total_events = trajectory.entries.len();
-    let requested = requested_trajectory_offset(cursor.as_deref(), request.offset, start_source_event_index)?;
-    let boundary = requested.unwrap_or(match request.direction {
-      PageDirection::Forward => 0,
-      PageDirection::Backward => total_events,
-    });
-    let (start, end) = event_page_bounds(total_events, boundary, request.direction, limit)?;
-    let has_targeted_agent_activity = trajectory.entries[start..end]
-      .iter()
-      .any(|entry| timeline_entry_has_targeted_agent_activity(entry, &loaded.events));
-    let delegation_targets = has_targeted_agent_activity
-      .then(|| self.delegation_targets_for_parent(&locator))
-      .unwrap_or_default();
-    let events = trajectory.entries[start..end]
-      .iter()
-      .map(|entry| identity.summary(timeline_entry_event_summary(entry, &loaded.events, &delegation_targets)))
-      .collect();
-
-    Ok(TrajectoryEventPage {
-      events,
-      next_cursor: (end < total_events)
-        .then(|| identity.key(&encode_trajectory_event_cursor(start_source_event_index, end))),
-      previous_cursor: (start > 0)
-        .then(|| identity.key(&encode_trajectory_event_cursor(start_source_event_index, start))),
-      total_events,
-    })
-  }
-
-  pub fn load_event_detail(&self, request: LoadEventDetailRequest) -> Result<EventDetail, String> {
-    let locator = decode_session_key(&request.session_key)?;
-    let loaded = self.load_for_item(&locator, &request.event_key)?;
-    let identity = self.window_identity(&locator, &loaded, request.event_key.starts_with("window.v1."))?;
-    let local_key = identity.local_key(&request.event_key)?;
-    let (detail, native_envelope) = self.load_event_detail_local(&locator, &mut loaded.inspect(), local_key)?;
-    Ok(identity.detail(detail, native_envelope))
-  }
-
-  fn load_event_detail_local(
-    &self,
-    locator: &SessionLocator,
-    inspection: &mut Inspection<'_>,
-    event_key: String,
-  ) -> Result<(EventDetail, bool), String> {
-    let loaded = inspection.display;
-    if event_key.starts_with("trajectory.v1.") {
-      let start_source_event_index = decode_trajectory_key(&event_key)?;
-      let models = model_projection::ModelProjection::new(&loaded.events, loaded.reference.model_baseline.as_ref());
-      let trajectory = trajectory_for_start_with_models(&loaded.events, start_source_event_index, &models)
-        .ok_or_else(|| "trajectory key is outside the session".to_string())?;
-      let mut detail = trajectory_detail(event_key, &trajectory, inspection)?;
-      if let Some(native) = self.relay_native_detail(locator, inspection, &trajectory.sources)? {
-        detail.native = Some(native);
-      }
-      return Ok((detail, true));
-    }
-
-    let source_event_index = decode_event_key(&event_key)?;
-    if let Some(operation) = compaction::for_source(&loaded.events, source_event_index) {
-      let mut detail = event_detail(
-        encode_event_key(source_event_index),
-        &AgentEvent::Compaction(operation.event),
-        source_event_index,
-      )?;
-      let mut native_envelope = false;
-      if let Some(native) = self.relay_native_detail(locator, inspection, &operation.source_event_indices)? {
-        detail.native = Some(native);
-        native_envelope = true;
-      }
-      return Ok((detail, native_envelope));
-    }
-    let entry = base_timeline_entry_for_source(&loaded.events, source_event_index)
-      .ok_or_else(|| "event key is outside the session".to_string())?;
-
-    self.timeline_entry_detail(locator, inspection, entry)
-  }
-
-  fn timeline_entry_detail(
-    &self,
-    locator: &SessionLocator,
-    inspection: &mut Inspection<'_>,
-    entry: TimelineEntry,
-  ) -> Result<(EventDetail, bool), String> {
-    let loaded = inspection.display;
-    match entry {
-      TimelineEntry::Event { source_event_index } => {
-        let display = loaded.events.display_event(source_event_index);
-        let event = inspection.detail_event(source_event_index, display)?;
-        let mut detail = event_detail(encode_event_key(source_event_index), event, source_event_index)?;
-        if self.relay.covers(locator.provider) && event.allows_native_detail() {
-          if let Some(range) = loaded.events.text_sources(source_event_index)
-            && let Some(native) = self.relay_native_detail(locator, inspection, &range.collect::<Vec<_>>())?
-          {
-            detail.native = Some(native);
-            return Ok((detail, true));
-          }
-          if let Some(native) = self.relay.native(locator, source_event_index, inspection)? {
-            detail.native = Some(bounded_detail_value(native, "native")?);
-          }
-        }
-        Ok((detail, false))
-      }
-      TimelineEntry::ToolOperation {
-        source_event_index,
-        operation,
-      } => {
-        let operation = inspection.detail_tool(&operation)?;
-        let mut detail = tool_operation_detail(encode_event_key(source_event_index), &operation, &loaded.events)?;
-        if let Some(native) = self.relay_native_detail(locator, inspection, &operation.source_event_indices)? {
-          detail.native = Some(native);
-        }
-        Ok((detail, true))
-      }
-      TimelineEntry::Trajectory { trajectory } => {
-        let mut detail = trajectory_detail(
-          encode_trajectory_key(trajectory.start_source_event_index),
-          &trajectory,
-          inspection,
-        )?;
-        if let Some(native) = self.relay_native_detail(locator, inspection, &trajectory.sources)? {
-          detail.native = Some(native);
-        }
-        Ok((detail, true))
-      }
-    }
-  }
-
-  fn relay_native_detail(
-    &self,
-    locator: &SessionLocator,
-    inspection: &mut Inspection<'_>,
-    indices: &[usize],
-  ) -> Result<Option<Value>, String> {
-    if !self.relay.covers(locator.provider) {
-      return Ok(None);
-    }
-    let mut records = Vec::new();
-    let mut bytes: usize = 0;
-    let mut truncated = indices.len() > MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS;
-    for &index in indices.iter().take(MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS) {
-      let Some(native) = self.relay.native(locator, index, inspection)? else {
-        continue;
-      };
-      let record = bounded_detail_value_with_limit(
-        json!({ "event_key": encode_event_key(index), "native": native }),
-        "relay_native_record",
-        MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES,
-      )?;
-      bytes = bytes.saturating_add(serialized_value_size(&record, "relay native record")?);
-      if bytes > trajectory_detail_record_budget() {
-        truncated = true;
-        break;
-      }
-      records.push(record);
-    }
-    if records.is_empty() {
-      return Ok(None);
-    }
-    bounded_detail_value(
-      json!({ "source_event_count": indices.len(), "source_records": records, "truncated": truncated }),
-      "relay_native_records",
-    )
-    .map(Some)
-  }
-
-  fn load_for_item(&self, locator: &SessionLocator, key: &str) -> Result<Arc<DisplaySession>, String> {
+  fn load_for_item(&self, locator: &SessionLocator, key: &str) -> Result<Arc<SessionWindow>, String> {
     let latest = self.load_verified(locator)?;
     if key.starts_with("window.v1.")
       && let Some((_, position)) = key.rsplit_once('.')
@@ -3506,14 +3264,22 @@ impl ViewerService {
     Ok(latest)
   }
 
-  fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<DisplaySession>, String> {
+  fn load_verified(&self, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
     self.check_session_scope(&encode_session_key(locator)?)?;
     if self.relay.covers(locator.provider) {
       return self.relay.load(locator);
     }
+    #[cfg(test)]
+    return self.fixture_window(locator);
+    #[cfg(not(test))]
+    Err("The session reader is unavailable for this provider".into())
+  }
+
+  #[cfg(test)]
+  fn fixture_window(&self, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
     {
       let cache = self
-        .loaded_session_cache
+        .fixture_cache
         .lock()
         .map_err(|_| "loaded session cache lock is poisoned".to_string())?;
       if let Some(cached) = cache
@@ -3525,7 +3291,7 @@ impl ViewerService {
     }
 
     let revision_before = source_revision(locator);
-    let loaded = Arc::new(DisplaySession::new(self.repository.load_session(locator)?.into(), None));
+    let loaded = Arc::new(SessionWindow::new(self.repository.load_fixture(locator)?.into(), None));
     if loaded.reference.id != locator.session_id {
       return Err("session key no longer matches its source record".to_string());
     }
@@ -3534,266 +3300,19 @@ impl ViewerService {
     // discovery adds no protection once every resolved dependency is checked.
     let stable_revision = revision_before.filter(SourceRevision::is_current);
     let mut cache = self
-      .loaded_session_cache
+      .fixture_cache
       .lock()
       .map_err(|_| "loaded session cache lock is poisoned".to_string())?;
     *cache = match stable_revision {
-      Some(revision) => Some(CachedSession {
+      Some(revision) => Some(CachedFixture {
         locator: locator.clone(),
         source_revision: revision,
         loaded: Arc::clone(&loaded),
-        retained_start: None,
       }),
       _ => None,
     };
     Ok(loaded)
   }
-}
-
-fn event_detail(event_key: String, event: &AgentEvent, source_event_index: usize) -> Result<EventDetail, String> {
-  let mut detail = source_event_detail(event_key, event)?;
-  if !detail.is_hidden && detail.event.get("redacted") != Some(&Value::Bool(true)) {
-    detail.tool_output = tool_output_preview(event, source_event_index);
-  }
-  Ok(detail)
-}
-
-fn source_event_detail(event_key: String, event: &AgentEvent) -> Result<EventDetail, String> {
-  let is_hidden = event.is_hidden();
-  if is_hidden {
-    return Ok(EventDetail {
-      event_key,
-      event: json!({
-        "type": normalized_event_type(event),
-        "provider": provider_for_event(event).as_str(),
-        "redacted": true,
-      }),
-      content_revision: None,
-      native: None,
-      is_hidden: true,
-      tool_output: None,
-    });
-  }
-  if matches!(event, AgentEvent::Reasoning(reasoning) if reasoning.redacted == Some(true)) {
-    return Ok(EventDetail {
-      event_key,
-      event: json!({
-        "type": "reasoning",
-        "provider": provider_for_event(event).as_str(),
-        "redacted": true,
-      }),
-      content_revision: None,
-      native: None,
-      is_hidden: false,
-      tool_output: None,
-    });
-  }
-
-  let native = native_detail(event)
-    .map(|value| bounded_detail_value(value, "provider_native"))
-    .transpose()?;
-  let mut normalized =
-    serde_json::to_value(event).map_err(|error| format!("failed to serialize normalized event: {error}"))?;
-  let images = image_resources::summary_images(event);
-  let has_images = images.as_ref().is_some_and(|images| !images.is_empty());
-  if let Some(images) = &images {
-    normalized["images"] = serde_json::to_value(images).map_err(|_| "Could not serialize image metadata")?;
-  }
-  remove_embedded_native(&mut normalized);
-  let normalized = bounded_detail_value(normalized, "normalized_event")?;
-  let content_revision = match event {
-    AgentEvent::ToolCall(_) => image_resources::event_image_revision(event),
-    AgentEvent::Message(message) if has_images => Some(image_resources::message_revision(message)),
-    AgentEvent::Message(message) if message.text.chars().nth(MAX_MESSAGE_SUMMARY_CHARS).is_some() => {
-      Some(image_resources::message_revision(message))
-    }
-    _ => None,
-  };
-  Ok(EventDetail {
-    event_key,
-    event: normalized,
-    content_revision,
-    native,
-    is_hidden: false,
-    tool_output: None,
-  })
-}
-
-fn tool_operation_detail(event_key: String, operation: &ToolOperation, events: &Events) -> Result<EventDetail, String> {
-  let mut normalized = serde_json::to_value(operation)
-    .map_err(|error| format!("failed to serialize normalized tool operation: {error}"))?;
-  normalized["images"] = serde_json::to_value(image_resources::operation_images(operation))
-    .map_err(|_| "Could not serialize tool image metadata")?;
-  remove_embedded_native(&mut normalized);
-  let normalized = bounded_detail_value(normalized, "normalized_tool_operation")?;
-  let native = tool_operation_native_detail(operation, events)
-    .map(|value| bounded_detail_value(value, "provider_native"))
-    .transpose()?;
-  let tool_output = tool_operation_output_preview(operation);
-
-  Ok(EventDetail {
-    event_key,
-    event: normalized,
-    content_revision: image_resources::operation_image_revision(operation),
-    native,
-    is_hidden: false,
-    tool_output,
-  })
-}
-
-/// Builds one bounded inspector payload over all raw source records represented
-/// by a synthetic trajectory. Source rows retain their own ordinary event keys
-/// so this aggregate never becomes a second identity layer for those records.
-fn trajectory_detail(
-  event_key: String,
-  trajectory: &Trajectory,
-  inspection: &mut Inspection<'_>,
-) -> Result<EventDetail, String> {
-  let events = &inspection.display.events;
-  let source_event_indices = trajectory.sources.as_ref();
-  let source_event_count = source_event_indices.len();
-  let mut normalized_records = Vec::new();
-  let mut native_records = Vec::new();
-  let mut normalized_size_bytes: usize = 0;
-  let mut native_size_bytes: usize = 0;
-  let mut normalized_truncated = false;
-  let mut native_truncated = false;
-
-  for (position, source_event_index) in source_event_indices.iter().copied().enumerate() {
-    if position >= MAX_TRAJECTORY_DETAIL_SOURCE_RECORDS {
-      normalized_truncated = true;
-      native_truncated = true;
-      break;
-    }
-    let Some(event) = events.get(source_event_index) else {
-      normalized_truncated = true;
-      native_truncated = true;
-      continue;
-    };
-    let event = inspection.detail_event(source_event_index, event)?;
-    let detail = event_detail(encode_event_key(source_event_index), event, source_event_index)?;
-    let normalized_record = bounded_detail_value_with_limit(
-      json!({
-        "event_key": detail.event_key,
-        "event": detail.event,
-        "is_hidden": detail.is_hidden,
-      }),
-      "trajectory_normalized_source_record",
-      MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES,
-    )?;
-    let normalized_record_size = serialized_value_size(&normalized_record, "trajectory normalized source record")?;
-    if normalized_size_bytes.saturating_add(normalized_record_size) <= trajectory_detail_record_budget() {
-      normalized_size_bytes = normalized_size_bytes.saturating_add(normalized_record_size);
-      normalized_records.push(normalized_record);
-    } else {
-      normalized_truncated = true;
-    }
-
-    // Direct ToolCall details intentionally aggregate through a logical tool
-    // operation and therefore omit native payloads. A trajectory inspector is
-    // explicitly a source-record view, so retain that raw tool record here.
-    let native = detail.native.or_else(|| match event {
-      AgentEvent::ToolCall(event) => event.native.clone(),
-      _ => None,
-    });
-    let Some(native) = native else {
-      continue;
-    };
-    let native_record = bounded_detail_value_with_limit(
-      json!({
-        "event_key": encode_event_key(source_event_index),
-        "native": native,
-      }),
-      "trajectory_native_source_record",
-      MAX_TRAJECTORY_DETAIL_SOURCE_RECORD_BYTES,
-    )?;
-    let native_record_size = serialized_value_size(&native_record, "trajectory native source record")?;
-    if native_size_bytes.saturating_add(native_record_size) <= trajectory_detail_record_budget() {
-      native_size_bytes = native_size_bytes.saturating_add(native_record_size);
-      native_records.push(native_record);
-    } else {
-      native_truncated = true;
-    }
-  }
-
-  let card = serde_json::to_value(trajectory_card_summary(trajectory, events))
-    .map_err(|error| format!("failed to serialize trajectory summary: {error}"))?;
-  let normalized = bounded_detail_value(
-    json!({
-      "type": "trajectory",
-      "anchor_event_key": encode_event_key(trajectory.start_source_event_index),
-      "summary": card,
-      "source_event_count": source_event_count,
-      "source_records": normalized_records,
-      "truncated": normalized_truncated,
-    }),
-    "trajectory_normalized_records",
-  )?;
-  let native = (!native_records.is_empty() || native_truncated).then(|| {
-    bounded_detail_value(
-      json!({
-        "source_event_count": source_event_count,
-        "source_records": native_records,
-        "truncated": native_truncated,
-      }),
-      "trajectory_native_records",
-    )
-  });
-  let native = native.transpose()?;
-
-  Ok(EventDetail {
-    event_key,
-    event: normalized,
-    content_revision: None,
-    native,
-    is_hidden: false,
-    tool_output: None,
-  })
-}
-
-fn trajectory_detail_record_budget() -> usize {
-  // Leave room for aggregate framing and a final bounded-detail fallback.
-  MAX_DETAIL_VALUE_BYTES.saturating_sub(8 * 1024)
-}
-
-fn serialized_value_size(value: &Value, representation: &'static str) -> Result<usize, String> {
-  encoded_size(value).map_err(|error| format!("failed to size {representation}: {error}"))
-}
-
-fn tool_operation_native_detail(operation: &ToolOperation, events: &Events) -> Option<Value> {
-  let records = operation
-    .source_event_indices
-    .iter()
-    .filter_map(|&source_event_index| {
-      let AgentEvent::ToolCall(event) = events.get(source_event_index)? else {
-        return None;
-      };
-      event.native.as_ref().map(|native| {
-        json!({
-          "event_key": encode_event_key(source_event_index),
-          "record_kind": serialized_label(event.record_kind),
-          "timestamp": event.timestamp,
-          "native": native,
-        })
-      })
-    })
-    .collect::<Vec<_>>();
-  (!records.is_empty()).then(|| json!({ "source_records": records }))
-}
-
-fn tool_operation_output_preview(operation: &ToolOperation) -> Option<ToolOutputPreview> {
-  let output = image_resources::display_tool_output(
-    operation.output.as_ref().filter(|value| !value.is_null())?,
-    operation.tool_name.as_deref(),
-    operation.images.iter().map(|entry| &entry.image),
-  );
-  let sections = project_output(&output, 0);
-  let source_event_index = *operation.source_event_indices.first()?;
-  (!sections.is_empty()).then(|| bound_tool_output(sections, source_event_index))
-}
-
-pub(crate) fn index_catalog_source_key(provider: ViewerProvider) -> SourceKey {
-  SourceKey::new(provider.as_str(), INDEX_CATALOG_SOURCE_KEY)
 }
 
 fn source_cursor_precondition(previous: Option<&SourceState>) -> SourceCursorPrecondition {
@@ -3802,33 +3321,11 @@ fn source_cursor_precondition(previous: Option<&SourceState>) -> SourceCursorPre
     .unwrap_or_else(SourceCursorPrecondition::missing)
 }
 
-pub(crate) fn index_source_key_for_path(provider: ViewerProvider, path: &Path) -> Result<SourceKey, String> {
-  let source_path = index_path_string(path)?;
-  Ok(SourceKey::new(provider.as_str(), format!("path.v1.{source_path}")))
-}
-
 fn is_targeted_file_path(path: &Path) -> bool {
   path
     .extension()
     .and_then(|extension| extension.to_str())
     .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
-}
-
-fn index_session_key(locator: &SessionLocator) -> Result<IndexedSessionKey, String> {
-  let source_key = index_source_key_for_path(locator.provider, &locator.source_path)?;
-  Ok(IndexedSessionKey::new(
-    source_key.provider,
-    source_key.source_key,
-    locator.session_id.clone(),
-  ))
-}
-
-fn index_path_string(path: &Path) -> Result<String, String> {
-  let value = path
-    .to_str()
-    .filter(|value| !value.is_empty())
-    .ok_or_else(|| "session path is not valid UTF-8".to_string())?;
-  Ok(value.to_owned())
 }
 
 fn session_body_priority(session: &IndexedSession) -> i64 {
@@ -3851,26 +3348,6 @@ fn session_catalog_topology(
       .insert(header.id.clone());
   }
   Ok(topology)
-}
-
-pub(crate) fn indexed_session_header(session: &IndexedSession) -> Result<SessionHeader, String> {
-  if session.source_path.is_empty() {
-    return Err("indexed session has no source path".to_string());
-  }
-  Ok(SessionHeader {
-    id: session.key.session_id.clone(),
-    parent_session_id: session.parent_session_id.clone(),
-    agent_path: session.agent_path.clone(),
-    agent_nickname: session.agent_nickname.clone(),
-    agent_role: session.agent_role.clone(),
-    title: session.title.clone(),
-    preview: session.preview.clone(),
-    path: PathBuf::from(&session.source_path),
-    cwd: session.cwd.clone(),
-    timestamp: session.timestamp.clone(),
-    updated_at: session.updated_at.clone(),
-    updated_at_ms: session.updated_at_ms,
-  })
 }
 
 fn session_metadata_from_header(
@@ -4113,6 +3590,7 @@ thread_local! {
   static HISTORY_DEPENDENCY_DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 fn source_revision(locator: &SessionLocator) -> Option<SourceRevision> {
   let mut revision = source_revision_for(locator.provider, &locator.source_path)?;
   if locator.provider == ViewerProvider::Codex {
@@ -4537,15 +4015,8 @@ fn session_summary_with_child_count(
     agent_nickname,
     agent_role,
     child_count,
-    message_count: None,
-    // The listing adapters deliberately inspect only headers. Loading every
-    // normalized body here would make the bounded UI query unbounded.
-    event_count: None,
-    history_status: None,
     has_unread: attention.has_unread,
-    has_unread_descendant: false,
     unread_final_count: attention.unread_final_count,
-    unread_descendant_count: 0,
     is_running: attention.is_running,
     has_running_descendant: attention.has_running_descendant,
     question_attention: attention.question_attention,
@@ -4663,28 +4134,13 @@ fn consume_operating_system_command(characters: &mut std::iter::Peekable<std::st
   }
 }
 
-fn event_page_bounds(
-  total: usize,
-  boundary: usize,
-  direction: PageDirection,
-  limit: usize,
-) -> Result<(usize, usize), String> {
-  if boundary > total {
-    return Err("event cursor is outside the session".to_string());
-  }
-  Ok(match direction {
-    PageDirection::Forward => (boundary, boundary.saturating_add(limit).min(total)),
-    PageDirection::Backward => (boundary.saturating_sub(limit), boundary),
-  })
-}
-
 #[cfg(test)]
 fn project(events: &[AgentEvent]) -> Events {
   events.iter().cloned().collect()
 }
 
 #[cfg(test)]
-fn event_summary(events: &[AgentEvent], index: usize, event: &AgentEvent) -> EventSummary {
+fn event_summary(events: &[AgentEvent], index: usize, event: &AgentEvent) -> TimelineItem {
   let events = &project(events);
   event_summary_with_delegation_targets(events, index, event, &ActivityTargets::default())
 }
@@ -4694,7 +4150,7 @@ fn event_summary_with_delegation_targets(
   index: usize,
   event: &AgentEvent,
   delegation_targets: &ActivityTargets,
-) -> EventSummary {
+) -> TimelineItem {
   let projected = if matches!(event, AgentEvent::Compaction(_)) {
     compaction::for_source(events, index).map(|operation| AgentEvent::Compaction(operation.event))
   } else {
@@ -4760,7 +4216,7 @@ fn event_summary_with_delegation_targets(
       _ => None,
     })
     .flatten();
-  EventSummary {
+  TimelineItem {
     goal: matches!(event, AgentEvent::Message(message) if !hidden && message.is_user_goal())
       .then_some(crate::model::GoalPresentation::Prompt),
     model_change: None,
@@ -4831,7 +4287,7 @@ fn tool_operation_error(operation: &ToolOperation) -> Option<bool> {
     .or(matches!(operation.status, ToolOperationStatus::Failed).then_some(true))
 }
 
-fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOperation) -> EventSummary {
+fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOperation) -> TimelineItem {
   let tool = tool_operation_card_summary(operation);
   let title = truncate(
     operation
@@ -4846,7 +4302,7 @@ fn tool_operation_event_summary(source_event_index: usize, operation: &ToolOpera
     tool_operation_summary(operation, tool.tool_name.as_deref()),
     MAX_TECHNICAL_SUMMARY_CHARS,
   );
-  EventSummary {
+  TimelineItem {
     goal: None,
     model_change: None,
     response_metadata: None,
@@ -5774,11 +5230,11 @@ mod tests {
   };
 
   use super::*;
-  use crate::model::{SessionQuery, decode_event_cursor, decode_session_key};
+  use crate::model::{SessionQuery, decode_session_key};
 
   struct FakeRepository {
     listings: HashMap<ViewerProvider, Result<Vec<SessionHeader>, String>>,
-    loaded: Mutex<Option<LoadedSession>>,
+    loaded: Mutex<Option<Fixture>>,
   }
 
   impl ViewerRepository for FakeRepository {
@@ -5786,7 +5242,7 @@ mod tests {
       self.listings.get(&provider).cloned().unwrap_or_else(|| Ok(Vec::new()))
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self
         .loaded
         .lock()
@@ -5797,7 +5253,7 @@ mod tests {
   }
 
   struct SequenceRepository {
-    loaded: Mutex<VecDeque<LoadedSession>>,
+    loaded: Mutex<VecDeque<Fixture>>,
   }
 
   impl ViewerRepository for SequenceRepository {
@@ -5805,7 +5261,7 @@ mod tests {
       Ok(Vec::new())
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self
         .loaded
         .lock()
@@ -5829,8 +5285,8 @@ mod tests {
   }
 
   impl IndexedLoadSpec {
-    fn load(&self) -> LoadedSession {
-      LoadedSession {
+    fn load(&self) -> Fixture {
+      Fixture {
         reference: SessionRef {
           model_baseline: None,
           id: self.header.id.clone(),
@@ -5945,7 +5401,7 @@ mod tests {
         .ok_or_else(|| "fixture targeted header is not configured".to_string())?
     }
 
-    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
       self.load_calls.fetch_add(1, Ordering::SeqCst);
       self
         .load_order
@@ -6003,7 +5459,7 @@ mod tests {
       Ok(self.header.clone())
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       Err("warm catalog fixture does not load bodies".to_string())
     }
   }
@@ -6039,7 +5495,7 @@ mod tests {
         .ok_or_else(|| "catalog sequence requires at least one Codex listing".to_string())
     }
 
-    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
       let header = self
         .codex_catalogs
         .iter()
@@ -6085,7 +5541,7 @@ mod tests {
       Ok(vec![self.header.clone()])
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       Err("catalog-only test must not load a session body".to_owned())
     }
   }
@@ -6106,7 +5562,7 @@ mod tests {
       }
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self
         .load_started
         .send(())
@@ -6119,6 +5575,27 @@ mod tests {
         .map_err(|_| "body test coordinator stopped before resuming the load".to_owned())?;
       Ok(self.loaded.load())
     }
+  }
+
+  /// Install a verified row without scanning the developer's provider roots.
+  fn indexed_reader(locator: &SessionLocator) -> ViewerService {
+    let service = ViewerService::new(Arc::new(NativeRepository::default()));
+    let key = index_session_key(locator).unwrap();
+    let source = key.source_key();
+    for (key, rows) in [
+      (
+        source,
+        vec![SessionMetadata::new(key, locator.source_path.to_str().unwrap())],
+      ),
+      (index_catalog_source_key(locator.provider), Vec::new()),
+    ] {
+      service
+        .session_index
+        .replace_source(SourceReplacement::baseline(SourceState::new(key, "one", 0), rows))
+        .unwrap();
+    }
+    service.relay.configure(Default::default()).unwrap();
+    service
   }
 
   fn indexing_repository(specs: Vec<IndexedLoadSpec>) -> Arc<IndexingRepository> {
@@ -7976,14 +7453,7 @@ mod tests {
     assert!(unread.sessions[0].has_unread);
 
     let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: unread.sessions[0].session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: None,
-      })
+      .test_timeline(unread.sessions[0].session_key.clone())
       .expect("event page should load");
     let attention_revision = page.attention_revision.expect("unread page should capture attention");
     let acknowledgement = service
@@ -8984,7 +8454,6 @@ mod tests {
       })
       .expect("indexed listing should work");
     assert!(!no_attention.sessions[0].has_unread);
-    assert!(!no_attention.sessions[0].has_unread_descendant);
     assert!(!no_attention.sessions[0].has_running_descendant);
     assert!(!no_attention.sessions[0].is_running);
 
@@ -9024,8 +8493,6 @@ mod tests {
       .expect("indexed listing should work");
     assert_eq!(roots.sessions.len(), 1);
     assert!(!roots.sessions[0].has_unread);
-    assert!(!roots.sessions[0].has_unread_descendant);
-    assert_eq!(roots.sessions[0].unread_descendant_count, 0);
     assert_eq!(roots.sessions[0].unread_final_count, 0);
     assert!(!roots.sessions[0].has_running_descendant);
 
@@ -9063,7 +8530,17 @@ mod tests {
         limit: None,
       })
       .expect("indexed listing should work");
-    assert!(!acknowledged.sessions[0].has_unread_descendant);
+    assert_eq!(acknowledged.sessions[0].unread_final_count, 0);
+    let children = service
+      .list_session_children(ListSessionChildrenRequest {
+        parent_session_key: acknowledged.sessions[0].session_key.clone(),
+        cursor: None,
+        offset: None,
+        limit: None,
+      })
+      .unwrap();
+    assert!(!children.sessions[0].has_unread);
+    assert_eq!(children.sessions[0].unread_final_count, 0);
   }
 
   struct CountingRepository {
@@ -9075,7 +8552,7 @@ mod tests {
       Ok(Vec::new())
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       self.loads.fetch_add(1, Ordering::SeqCst);
       Ok(visible_session(1))
     }
@@ -9157,8 +8634,6 @@ mod tests {
 
     assert_eq!(first.sessions.len(), 1);
     assert_eq!(first.sessions[0].session_id, "root-new");
-    assert_eq!(first.sessions[0].message_count, None);
-    assert!(serde_json::to_value(&first.sessions[0]).unwrap()["message_count"].is_null());
     assert!(first.sessions.iter().all(|session| session.parent_session_id.is_none()));
     assert_eq!(first.source_errors.len(), 1);
     assert_eq!(first.source_errors[0].provider, ViewerProvider::Dsh);
@@ -9376,7 +8851,6 @@ mod tests {
     assert_eq!(first.sessions[0].parent_session_id, None);
     assert!(!first.sessions[0].is_subagent);
     assert_eq!(first.sessions[0].child_count, 0);
-    assert!(!first.sessions[0].has_unread_descendant);
     assert!(first.pending_providers.is_empty());
     assert!(first.source_errors.is_empty());
     let next = shared
@@ -9689,16 +9163,7 @@ mod tests {
     assert_eq!(repository.header_calls.load(Ordering::SeqCst), 0);
     assert_eq!(repository.load_calls.load(Ordering::SeqCst), 0);
 
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: parent_session_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(parent_session_key).unwrap();
     assert_eq!(page.total_events, 1);
     assert_eq!(repository.header_calls.load(Ordering::SeqCst), 0);
     assert_eq!(repository.load_calls.load(Ordering::SeqCst), 1);
@@ -9812,33 +9277,16 @@ mod tests {
   }
 
   #[test]
-  fn event_pages_are_bounded_and_keep_absolute_event_keys() {
+  fn timeline_keeps_absolute_event_keys_in_chronological_order() {
     let service = service_with_session(visible_session(5));
-    let session_key = key_for("fixture");
-
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: None,
-        offset: Some(1),
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-
-    assert_eq!(page.events.len(), 2);
-    assert_eq!(decode_event_key(&page.events[0].event_key).unwrap(), 1);
-    assert_eq!(decode_event_key(&page.events[1].event_key).unwrap(), 2);
-    assert_eq!(page.events[0].role.as_deref(), Some("assistant"));
-    assert_eq!(page.events[0].summary, "message 1");
-    assert!(!page.events[0].summary_truncated);
-    assert_eq!(decode_event_cursor(page.next_cursor.as_deref().unwrap()).unwrap(), 3);
-    assert_eq!(
-      decode_event_cursor(page.previous_cursor.as_deref().unwrap()).unwrap(),
-      1
-    );
-    assert_eq!(page.total_events, 5);
+    let timeline = service.test_timeline(key_for("fixture")).unwrap();
+    assert_eq!(timeline.total_events, 5);
+    for (index, item) in timeline.events.iter().enumerate() {
+      assert_eq!(decode_event_key(&item.event_key).unwrap(), index);
+      assert_eq!(item.role.as_deref(), Some("assistant"));
+      assert_eq!(item.summary, format!("message {index}"));
+      assert!(!item.summary_truncated);
+    }
   }
 
   #[test]
@@ -9897,14 +9345,7 @@ mod tests {
     ];
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -9964,21 +9405,11 @@ mod tests {
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(events));
 
-    let first = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
+    let first = service.test_timeline(session_key.clone()).unwrap();
 
     assert_eq!(first.total_events, 8);
     assert_eq!(
-      first
-        .events
+      first.events[..2]
         .iter()
         .map(|event| (event.event_type.as_str(), event.summary.as_str()))
         .collect::<Vec<_>>(),
@@ -9992,55 +9423,21 @@ mod tests {
     assert_eq!(first_trajectory.duration_ms.as_deref(), Some("30000"));
 
     let trajectory_key = first.events[1].event_key.clone();
-    let trajectory_first_page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: trajectory_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(trajectory_first_page.total_events, 3);
+    let members = service.test_work_members(session_key, trajectory_key).unwrap();
     assert_eq!(
-      trajectory_first_page
-        .events
+      members
         .iter()
         .map(|event| (event.event_type.as_str(), event.summary.as_str()))
         .collect::<Vec<_>>(),
       [
         ("message", "I will inspect this"),
         ("metadata", "[fixture_metadata] turn context"),
+        ("message", "legacy progress")
       ]
     );
-    let trajectory_second_page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key,
-        cursor: trajectory_first_page.next_cursor,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(trajectory_second_page.events.len(), 1);
-    assert_eq!(trajectory_second_page.events[0].summary, "legacy progress");
-    assert_eq!(trajectory_second_page.events[0].role.as_deref(), Some("assistant"));
-
-    let second = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: first.next_cursor,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(6),
-      })
-      .unwrap();
+    assert_eq!(members[2].role.as_deref(), Some("assistant"));
     assert_eq!(
-      second
-        .events
+      first.events[2..]
         .iter()
         .map(|event| (event.event_type.as_str(), event.summary.as_str()))
         .collect::<Vec<_>>(),
@@ -10053,11 +9450,11 @@ mod tests {
         ("message", "Second final answer"),
       ]
     );
-    assert_eq!(second.events[0].role.as_deref(), Some("assistant"));
-    assert_eq!(second.events[1].role.as_deref(), Some("system"));
-    assert_eq!(second.events[2].role.as_deref(), Some("tool"));
-    assert_eq!(second.events[3].role.as_deref(), Some("unknown"));
-    assert_eq!(second.events[4].trajectory.as_ref().unwrap().event_count, 1);
+    assert_eq!(first.events[2].role.as_deref(), Some("assistant"));
+    assert_eq!(first.events[3].role.as_deref(), Some("system"));
+    assert_eq!(first.events[4].role.as_deref(), Some("tool"));
+    assert_eq!(first.events[5].role.as_deref(), Some("unknown"));
+    assert_eq!(first.events[6].trajectory.as_ref().unwrap().event_count, 1);
   }
 
   #[test]
@@ -10074,21 +9471,11 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(events));
-    let first = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(4),
-      })
-      .unwrap();
+    let first = service.test_timeline(session_key.clone()).unwrap();
 
     assert_eq!(first.total_events, 7);
     assert_eq!(
-      first
-        .events
+      first.events[..4]
         .iter()
         .map(|event| event.event_type.as_str())
         .collect::<Vec<_>>(),
@@ -10098,25 +9485,14 @@ mod tests {
     assert_eq!(first.events[3].event_key, encode_event_key(3));
     assert!(first.events[3].trajectory.is_none());
 
-    let second = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: first.next_cursor,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(4),
-      })
-      .unwrap();
     assert_eq!(
-      second
-        .events
+      first.events[4..]
         .iter()
         .map(|event| event.event_type.as_str())
         .collect::<Vec<_>>(),
       ["session_settings_applied", "metadata", "message"]
     );
-    assert!(second.events.iter().all(|event| event.trajectory.is_none()));
+    assert!(first.events[4..].iter().all(|event| event.trajectory.is_none()));
   }
 
   #[test]
@@ -10130,14 +9506,7 @@ mod tests {
       metadata_event("post-final context"),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10174,14 +9543,7 @@ mod tests {
       usage_event(UsageKind::SessionSnapshot, Provider::Codex),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10202,14 +9564,7 @@ mod tests {
       usage_event(UsageKind::ModelCall, Provider::Codex),
       message_event("Answer"),
     ]))
-    .load_event_page(EventPageRequest {
-      window_mode: None,
-      session_key: key_for("fixture"),
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
+    .test_timeline(key_for("fixture"))
     .unwrap();
     assert_eq!(
       pre_final
@@ -10225,14 +9580,7 @@ mod tests {
       message_event("Answer"),
       usage_event(UsageKind::ModelCall, Provider::Codex),
     ]))
-    .load_event_page(EventPageRequest {
-      window_mode: None,
-      session_key: key_for("fixture"),
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
+    .test_timeline(key_for("fixture"))
     .unwrap();
     assert_eq!(
       post_final
@@ -10263,14 +9611,7 @@ mod tests {
       message_event("Second answer"),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10294,14 +9635,7 @@ mod tests {
       message_event_with_role("I am working", Role::Assistant, MessageDelivery::Commentary),
     ];
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10316,7 +9650,7 @@ mod tests {
   }
 
   #[test]
-  fn top_level_trajectory_paging_uses_projected_cards_without_losing_messages() {
+  fn work_groups_preserve_surrounding_messages() {
     let events = vec![
       message_event_with_role("before", Role::User, MessageDelivery::Unspecified),
       with_timestamp(
@@ -10346,62 +9680,20 @@ mod tests {
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(events));
 
-    let first = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(first.total_events, 5);
+    let timeline = service.test_timeline(session_key).unwrap();
+    assert_eq!(timeline.total_events, 5);
     assert_eq!(
-      first
+      timeline
         .events
         .iter()
-        .map(|event| event.event_type.as_str())
+        .map(|item| item.event_type.as_str())
         .collect::<Vec<_>>(),
-      ["message", "trajectory"]
+      ["message", "trajectory", "message", "trajectory", "message"]
     );
-    assert_eq!(first.events[1].event_key, encode_trajectory_key(1));
-
-    let second = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: first.next_cursor.clone(),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(
-      second
-        .events
-        .iter()
-        .map(|event| event.event_type.as_str())
-        .collect::<Vec<_>>(),
-      ["message", "trajectory"]
-    );
-    assert_eq!(second.events[0].summary, "between");
-    assert_eq!(second.events[1].event_key, encode_trajectory_key(4));
-
-    let third = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: second.next_cursor.clone(),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(2),
-      })
-      .unwrap();
-    assert_eq!(third.events.len(), 1);
-    assert_eq!(third.events[0].event_type, "message");
-    assert_eq!(third.events[0].summary, "after");
-    assert!(third.next_cursor.is_none());
+    assert_eq!(timeline.events[1].event_key, encode_trajectory_key(1));
+    assert_eq!(timeline.events[2].summary, "between");
+    assert_eq!(timeline.events[3].event_key, encode_trajectory_key(4));
+    assert_eq!(timeline.events[4].summary, "after");
   }
 
   #[test]
@@ -10458,14 +9750,7 @@ mod tests {
     ];
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(
@@ -10501,14 +9786,7 @@ mod tests {
     ];
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     let missing = page.events[0].trajectory.as_ref().unwrap();
@@ -10554,21 +9832,12 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let session_key = key_for_cached_source(&directory, "fixture");
     let service = service_with_session(loaded_session(vec![invocation, result]));
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
     let trajectory_key = page.events[0].event_key.clone();
     assert_eq!(trajectory_key, encode_trajectory_key(0));
 
     let outer = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: session_key.clone(),
         event_key: trajectory_key.clone(),
       })
@@ -10585,23 +9854,14 @@ mod tests {
       2
     );
 
-    let children = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
-    assert_eq!(children.events.len(), 1);
-    assert_eq!(children.events[0].event_type, "tool_call");
-    let child_key = children.events[0].event_key.clone();
+    let children = service.test_work_members(session_key.clone(), trajectory_key).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].event_type, "tool_call");
+    let child_key = children[0].event_key.clone();
     assert_eq!(child_key, encode_event_key(0));
 
     let inner = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: session_key.clone(),
         event_key: child_key,
       })
@@ -10610,7 +9870,7 @@ mod tests {
     assert_ne!(inner.event["type"], "trajectory");
 
     let terminal_source = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key,
         event_key: encode_event_key(1),
       })
@@ -10619,7 +9879,7 @@ mod tests {
   }
 
   #[test]
-  fn trajectory_pages_are_bounded_and_validate_their_stable_key_and_cursor() {
+  fn work_members_have_unique_stable_ids_and_require_a_known_group() {
     let events = vec![
       reasoning_event(Some("first"), None, None, None, None),
       usage_event(UsageKind::ModelCall, Provider::Codex),
@@ -10630,57 +9890,15 @@ mod tests {
     let service = service_with_session(loaded_session(events));
     let trajectory_key = encode_trajectory_key(0);
 
-    let first = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: trajectory_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap();
-    assert_eq!(first.total_events, 3);
-    assert_eq!(first.events[0].event_key, encode_event_key(0));
-    let cursor = first.next_cursor.clone().unwrap();
-
-    let second = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: trajectory_key.clone(),
-        cursor: Some(cursor),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap();
-    assert_eq!(second.events[0].event_key, encode_event_key(1));
-
-    let wrong_key = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: encode_trajectory_key(1),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap_err();
-    assert_eq!(wrong_key, "trajectory key is outside the session");
-
-    let wrong_cursor = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key,
-        trajectory_key,
-        cursor: Some(encode_trajectory_event_cursor(99, 1)),
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(1),
-      })
-      .unwrap_err();
-    assert_eq!(
-      wrong_cursor,
-      "trajectory cursor does not match the requested trajectory"
+    let children = service.test_work_members(session_key.clone(), trajectory_key).unwrap();
+    assert_eq!(children.len(), 3);
+    for (i, child) in children.iter().enumerate() {
+      assert_eq!(child.event_key, encode_event_key(i));
+    }
+    assert!(
+      service
+        .test_work_members(session_key, encode_trajectory_key(1))
+        .is_err()
     );
   }
 
@@ -10714,35 +9932,17 @@ mod tests {
     }));
     let session_key = key_for("fixture");
 
-    let outer = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let outer = service.test_timeline(session_key.clone()).unwrap();
     let trajectory_key = outer.events[0].event_key.clone();
     assert_eq!(trajectory_key, encode_trajectory_key(0));
 
-    let inner = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key,
-        trajectory_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
-    assert_eq!(inner.total_events, 2);
-    assert!(inner.events.iter().any(|event| event.event_type == "tool_call"));
+    let inner = service.test_work_members(session_key, trajectory_key).unwrap();
+    assert_eq!(inner.len(), 2);
+    assert!(inner.iter().any(|event| event.event_type == "tool_call"));
   }
 
   #[test]
-  fn event_page_resolves_agent_activity_to_its_canonical_direct_child() {
+  fn timeline_resolves_agent_activity_to_its_canonical_direct_child() {
     let parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:00:00Z");
     let mut child = session_header("child", Some("parent"), "/projects/Alpha", "2026-08-31T00:02:00Z");
     child.title = Some("Current child".to_string());
@@ -10765,17 +9965,10 @@ mod tests {
     );
 
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: key_for_header("parent"),
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(key_for_header("parent"), encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should be projected");
@@ -10795,7 +9988,7 @@ mod tests {
   }
 
   #[test]
-  fn event_page_keeps_non_child_agent_activity_target_unlinked() {
+  fn timeline_keeps_non_child_agent_activity_target_unlinked() {
     let parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:00:00Z");
     let unrelated = session_header(
       "target",
@@ -10812,17 +10005,10 @@ mod tests {
     }));
 
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: key_for_header("parent"),
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(key_for_header("parent"), encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should remain visible");
@@ -10832,7 +10018,7 @@ mod tests {
   }
 
   #[test]
-  fn event_page_keeps_agent_activity_unlinked_for_a_noncanonical_parent_source() {
+  fn timeline_keeps_agent_activity_unlinked_for_a_noncanonical_parent_source() {
     let mut stale_parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:00:00Z");
     stale_parent.path = PathBuf::from("/fixtures/parent-stale.jsonl");
     let current_parent = session_header("parent", None, "/projects/Alpha", "2026-08-31T00:01:00Z");
@@ -10853,17 +10039,10 @@ mod tests {
     })
     .unwrap();
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: stale_parent_key,
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(stale_parent_key, encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should remain visible");
@@ -10871,7 +10050,7 @@ mod tests {
   }
 
   #[test]
-  fn event_page_keeps_agent_activity_unlinked_when_header_lookup_fails() {
+  fn timeline_keeps_agent_activity_unlinked_when_header_lookup_fails() {
     let service = ViewerService::new(Arc::new(FakeRepository {
       listings: HashMap::from([(ViewerProvider::Codex, Err("session catalog unavailable".to_string()))]),
       loaded: Mutex::new(Some(loaded_session_for(
@@ -10881,17 +10060,10 @@ mod tests {
     }));
 
     let page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: key_for_header("parent"),
-        trajectory_key: encode_trajectory_key(0),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(key_for_header("parent"), encode_trajectory_key(0))
       .unwrap();
 
-    let activity = page.events[0]
+    let activity = page[0]
       .agent_activity
       .as_ref()
       .expect("nested agent activity card should remain visible");
@@ -10945,26 +10117,16 @@ mod tests {
   }
 
   #[test]
-  fn backward_event_pages_return_chronological_slices() {
+  fn subscription_rejects_an_obsolete_row_cursor() {
+    use tokn_session_service::delivery::{OpenSessionRequest, UpdateLevel};
     let service = service_with_session(visible_session(5));
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Backward,
-        limit: Some(2),
-      })
-      .unwrap();
-
-    assert_eq!(decode_event_key(&page.events[0].event_key).unwrap(), 3);
-    assert_eq!(decode_event_key(&page.events[1].event_key).unwrap(), 4);
-    assert!(page.next_cursor.is_none());
-    assert_eq!(
-      decode_event_cursor(page.previous_cursor.as_deref().unwrap()).unwrap(),
-      3
+    let request = OpenSessionRequest::window(
+      "reader".into(),
+      key_for("fixture"),
+      UpdateLevel::Steps,
+      Some("events.v1.2".into()),
     );
+    assert!(service.open_session(request).is_err());
   }
 
   #[test]
@@ -10991,14 +10153,7 @@ mod tests {
       timestamp: None,
     });
     let page = service_with_session(loaded_session(vec![tool]))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(page.events[0].event_type, "trajectory");
@@ -11102,7 +10257,7 @@ mod tests {
       ),
     ];
 
-    let summaries: Vec<EventSummary> = events
+    let summaries: Vec<TimelineItem> = events
       .iter()
       .enumerate()
       .map(|(index, event)| event_summary(&events, index, event))
@@ -11192,14 +10347,7 @@ mod tests {
     let operation_tool = operation.tool.as_ref().unwrap();
 
     let page = service_with_session(loaded_session(events))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
     assert_eq!(page.total_events, 1);
     assert_eq!(page.events.len(), 1);
@@ -11255,7 +10403,7 @@ mod tests {
       ),
     ];
     let detail = service_with_session(loaded_session(events))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -11339,31 +10487,15 @@ mod tests {
     })
     .unwrap();
     let service = service_with_session(loaded_session(vec![invocation, result]));
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
 
     assert_eq!(page.total_events, 1);
     assert_eq!(page.events[0].event_type, "trajectory");
     let trajectory_page = service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: page.events[0].event_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_work_members(session_key.clone(), page.events[0].event_key.clone())
       .unwrap();
-    assert_eq!(trajectory_page.total_events, 1);
-    let operation = &trajectory_page.events[0];
+    assert_eq!(trajectory_page.len(), 1);
+    let operation = &trajectory_page[0];
     let card = operation.tool.as_ref().unwrap();
     assert_eq!(card.kind, "terminal");
     assert_eq!(card.status, "completed");
@@ -11373,7 +10505,7 @@ mod tests {
     assert_eq!(card.wait_ms, Some(30_000));
 
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key,
         event_key: operation.event_key.clone(),
       })
@@ -11560,14 +10692,7 @@ mod tests {
   fn message_summaries_preserve_markdown_within_the_timeline_cap() {
     let markdown = "# Result\n\n```rust\nfn main() {}\n```\n";
     let page = service_with_session(loaded_session(vec![message_event(markdown)]))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert_eq!(page.events[0].summary, markdown);
@@ -11644,7 +10769,7 @@ mod tests {
     session_snapshot_usage.total_tokens = Some(0);
 
     let events = vec![model_call, operation_total, session_snapshot];
-    let summaries: Vec<EventSummary> = events
+    let summaries: Vec<TimelineItem> = events
       .iter()
       .enumerate()
       .map(|(index, event)| event_summary(&events, index, event))
@@ -11703,7 +10828,7 @@ mod tests {
         Some(true),
       ),
     ];
-    let summaries: Vec<EventSummary> = events
+    let summaries: Vec<TimelineItem> = events
       .iter()
       .enumerate()
       .map(|(index, event)| event_summary(&events, index, event))
@@ -11780,14 +10905,7 @@ mod tests {
   fn truncated_message_summaries_keep_full_bounded_inspector_content() {
     let full_text = "m".repeat(MAX_MESSAGE_SUMMARY_CHARS + 1);
     let page = service_with_session(loaded_session(vec![message_event(&full_text)]))
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: key_for("fixture"),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
+      .test_timeline(key_for("fixture"))
       .unwrap();
 
     assert!(page.events[0].summary_truncated);
@@ -11799,7 +10917,7 @@ mod tests {
     );
 
     let detail = service_with_session(loaded_session(vec![message_event(&full_text)]))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -11813,7 +10931,7 @@ mod tests {
     let text = "x".repeat(MAX_MESSAGE_SUMMARY_CHARS + 20);
     let prompt = message_event_with_role(&text, Role::User, MessageDelivery::Unspecified);
     let summary = event_summary(std::slice::from_ref(&prompt), 0, &prompt);
-    let detail = source_event_detail(summary.event_key.clone(), &prompt).unwrap();
+    let detail = source_event_detail(summary.event_key.clone(), &prompt, DetailMode::Inspect).unwrap();
 
     assert!(summary.summary_truncated);
     assert_eq!(detail.event["text"], text);
@@ -11874,18 +10992,9 @@ mod tests {
       loads: Arc::clone(&loads),
     }));
 
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
     service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: session_key.clone(),
         event_key: page.events[0].event_key.clone(),
       })
@@ -11900,16 +11009,7 @@ mod tests {
       ),
     )
     .unwrap();
-    service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key,
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    service.test_timeline(session_key).unwrap();
     assert_eq!(loads.load(Ordering::SeqCst), 2);
   }
 
@@ -11936,16 +11036,20 @@ mod tests {
     service
       .relay
       .configure(crate::relay::RelaySettings {
-        mode: crate::relay::RelayMode::Local,
+        mode: crate::relay::RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
-    let snapshots =
-      crate::service_server::Service::from_index(crate::RelayConfig::new(Vec::new()), service.session_index.clone())
-        .unwrap();
-    let catalog = crate::service_client::load_catalog_from(&crate::service_client::Connection::Embedded(snapshots))
-      .await
-      .unwrap();
+    let snapshots = tokn_session_service::server::Service::from_index(
+      tokn_session_source::FeedConfig::new(Vec::new()),
+      service.session_index.clone(),
+    )
+    .unwrap();
+    let catalog = tokn_session_service::subscription::load_catalog_from(
+      &tokn_session_service::subscription::Connection::Embedded(snapshots),
+    )
+    .await
+    .unwrap();
     assert!(catalog.warnings.is_empty());
     assert_eq!(catalog.entries.len(), 1);
     assert_eq!(catalog.entries[0].header.id, "indexed");
@@ -12038,6 +11142,54 @@ mod tests {
     drop(second);
   }
 
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn external_handshake_resumes_only_the_remaining_local_providers() {
+    use tokn_session_source::{FeedConfig, ProviderRoot};
+    let root = tempfile::tempdir().unwrap();
+    let config = FeedConfig::new(vec![ProviderRoot::new(ViewerProvider::Pi, root.path().into())]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+    let repository = indexing_repository(Vec::new());
+    let service = ViewerService::new(repository.clone());
+    service
+      .relay
+      .configure(crate::relay::RelaySettings {
+        endpoint,
+        mode: crate::relay::RelayMode::External,
+        ..Default::default()
+      })
+      .unwrap();
+    assert!(!service.relay.needs_local_index());
+    let runtime = crate::runtime::ViewerRuntime::start(service.clone());
+    let server = tokio::spawn(tokn_session_service::server::serve_listener(listener, config));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+      loop {
+        if repository
+          .header_calls_by_provider
+          .lock()
+          .unwrap()
+          .contains_key(&ViewerProvider::Codex)
+        {
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .expect("a partial handshake must wake local discovery");
+    assert!(service.relay.external_catalog_covers(ViewerProvider::Pi));
+    assert!(
+      !repository
+        .header_calls_by_provider
+        .lock()
+        .unwrap()
+        .contains_key(&ViewerProvider::Pi)
+    );
+    drop(runtime);
+    service.relay.shutdown().await;
+    server.abort();
+  }
+
   #[tokio::test]
   async fn relay_covered_provider_never_falls_back_to_the_repository() {
     let loads = Arc::new(AtomicUsize::new(0));
@@ -12075,7 +11227,7 @@ mod tests {
       .relay
       .configure(crate::relay::RelaySettings {
         endpoint: "tcp://127.0.0.1:1".into(),
-        mode: crate::relay::RelayMode::Local,
+        mode: crate::relay::RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
@@ -12111,23 +11263,14 @@ mod tests {
   fn hidden_event_pages_and_details_never_expose_content_or_native_data() {
     let service = service_with_session(hidden_message_session());
     let session_key = key_for("fixture");
-    let page = service
-      .load_event_page(EventPageRequest {
-        window_mode: None,
-        session_key: session_key.clone(),
-        cursor: None,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: None,
-      })
-      .unwrap();
+    let page = service.test_timeline(session_key.clone()).unwrap();
     let page_json = serde_json::to_string(&page).unwrap();
     assert!(page.events[0].is_hidden);
     assert!(!page_json.contains("message-secret"));
     assert!(!page_json.contains("native-secret"));
 
     let detail = service_with_session(hidden_message_session())
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key,
         event_key: page.events[0].event_key.clone(),
       })
@@ -12151,7 +11294,7 @@ mod tests {
     });
     let service = service_with_session(loaded_session(vec![hidden]));
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12186,7 +11329,7 @@ mod tests {
       timestamp: None,
     });
     let detail = service_with_session(loaded_session(vec![event]))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12219,7 +11362,7 @@ mod tests {
     });
     let service = service_with_session(loaded_session(vec![event]));
     let detail = service
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12254,7 +11397,7 @@ mod tests {
       timestamp: None,
     });
     let detail = service_with_session(loaded_session(vec![event]))
-      .load_event_detail(LoadEventDetailRequest {
+      .inspect_session_event(SessionItemRequest {
         session_key: key_for("fixture"),
         event_key: encode_event_key(0),
       })
@@ -12275,14 +11418,14 @@ mod tests {
     assert!(serde_json::to_vec(&detail).unwrap().len() < 4 * 1024);
   }
 
-  pub(super) fn service_with_session(session: LoadedSession) -> ViewerService {
+  pub(super) fn service_with_session(session: Fixture) -> ViewerService {
     ViewerService::new(Arc::new(FakeRepository {
       listings: HashMap::new(),
       loaded: Mutex::new(Some(session)),
     }))
   }
 
-  fn visible_session(count: usize) -> LoadedSession {
+  fn visible_session(count: usize) -> Fixture {
     loaded_session(
       (0..count)
         .map(|index| {
@@ -12494,7 +11637,7 @@ mod tests {
     event
   }
 
-  fn hidden_message_session() -> LoadedSession {
+  fn hidden_message_session() -> Fixture {
     loaded_session(vec![AgentEvent::Message(MessageEvent {
       text_update: tokn_session_core::TextUpdate::Snapshot,
       response_metadata: None,
@@ -12518,12 +11661,12 @@ mod tests {
     })])
   }
 
-  pub(super) fn loaded_session(events: Vec<AgentEvent>) -> LoadedSession {
+  pub(super) fn loaded_session(events: Vec<AgentEvent>) -> Fixture {
     loaded_session_for("fixture", events)
   }
 
-  fn loaded_session_for(id: &str, events: Vec<AgentEvent>) -> LoadedSession {
-    LoadedSession {
+  fn loaded_session_for(id: &str, events: Vec<AgentEvent>) -> Fixture {
+    Fixture {
       reference: session_ref(id, None, "/projects/fixture", "2026-06-01T00:00:00Z"),
       events,
       history_status: SessionHistoryStatus::Complete,

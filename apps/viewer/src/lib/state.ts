@@ -1,17 +1,17 @@
 import type {
   EventDetail,
-  EventSummary,
+  TimelineItem,
   JsonValue,
   SessionChildrenState,
   SessionSummary,
   ViewerProvider,
 } from "./types";
 
-export function isVisiblePrompt(event: Pick<EventSummary, "type" | "role" | "is_hidden" | "prompt_continuation">) {
+export function isVisiblePrompt(event: Pick<TimelineItem, "type" | "role" | "is_hidden" | "prompt_continuation">) {
   return event.type === "message" && event.role === "user" && !event.is_hidden && !event.prompt_continuation;
 }
 
-export function workingTrajectoryEvent(events: readonly EventSummary[]): EventSummary | undefined {
+export function workingTrajectoryEvent(events: readonly TimelineItem[]): TimelineItem | undefined {
   for (let i = events.length - 1; i >= 0; --i) {
     if (events[i].trajectory?.status === "working") return events[i];
   }
@@ -39,7 +39,7 @@ function readableString(value: JsonValue | undefined): string | null {
 }
 
 export function readableEventContent(
-  summary: EventSummary,
+  summary: TimelineItem,
   detail: EventDetail | null,
 ): ReadableEventContent | null {
   if (!detail || detail.event_key !== summary.event_key || detail.is_hidden || summary.is_hidden) {
@@ -156,10 +156,10 @@ export function mergeSessions(
 }
 
 export function mergeEvents(
-  current: EventSummary[],
-  incoming: EventSummary[],
+  current: TimelineItem[],
+  incoming: TimelineItem[],
   position: "before" | "after",
-): EventSummary[] {
+): TimelineItem[] {
   const ordered = position === "before" ? [...incoming, ...current] : [...current, ...incoming];
   const seen = new Set<string>();
   return ordered.filter((event) => {
@@ -255,7 +255,7 @@ export function knownSessionAncestors(
 
 export function preserveEventSelection(
   currentKey: string | null,
-  events: EventSummary[],
+  events: TimelineItem[],
 ): string | null {
   if (currentKey && events.some((event) => event.event_key === currentKey)) {
     return currentKey;

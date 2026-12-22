@@ -69,7 +69,7 @@ struct Tool {
   input: Option<Value>,
 }
 
-pub(crate) fn normalize(reference: &SessionRef, rows: &[Value], positions: &[usize]) -> Vec<Vec<AgentEvent>> {
+pub(crate) fn normalize(reference: &SessionRef, rows: &[Value], positions: &[usize]) -> (Vec<Vec<AgentEvent>>, usize) {
   let mut normalizer = Normalizer {
     reference,
     batches: vec![Vec::new(); rows.len()],
@@ -80,11 +80,21 @@ pub(crate) fn normalize(reference: &SessionRef, rows: &[Value], positions: &[usi
     current_prompt: None,
     last_assistant: None,
   };
+  // A completion can change the delivery of the preceding assistant row.
+  // Only a completion that closed its prompt makes that prefix immutable.
+  let mut sealed = 0;
   for index in active_rows(rows) {
     normalizer.row(&rows[index], index, positions[index]);
+    if normalizer.current_prompt.is_none()
+      && normalizer.batches[index]
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Lifecycle(_)))
+    {
+      sealed = index + 1;
+    }
   }
   normalizer.flush();
-  normalizer.batches
+  (normalizer.batches, sealed)
 }
 
 struct Normalizer<'a> {

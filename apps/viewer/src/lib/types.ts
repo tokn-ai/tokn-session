@@ -271,18 +271,9 @@ export interface SessionSummary {
   agent_role: string | null;
   /** Direct descendants discovered from headers; this is not runtime status. */
   child_count: number;
-  /** Null for metadata-only listings; event pages provide total_events. */
-  message_count: number | null;
-  event_count: number | null;
-  history_status: SessionHistoryStatus | null;
   /** True when this session has a visible message the viewer has not opened. */
   has_unread: boolean;
-  /** Legacy compatibility field; ignored. New servers always return false. */
-  has_unread_descendant?: boolean;
-  /** Additive fields: older remote hosts still expose the boolean indicator. */
   unread_final_count?: number;
-  /** Legacy compatibility field; ignored. New servers always return zero. */
-  unread_descendant_count?: number;
   is_running?: boolean;
   has_running_descendant?: boolean;
   question_attention?: { required_count: number; available_count: number };
@@ -596,17 +587,17 @@ export interface SessionListUpdate {
  */
 export interface SessionIndexChangedEvent {
   catalog_refresh_required?: boolean;
-  updated_session_keys?: string[];
+  updated_session_keys: string[];
   changed: boolean;
   attention_session_keys: string[];
 }
 
-export type RelayMode = "automatic" | "external" | "local";
+export type RelayMode = "automatic" | "external";
 export interface RelaySettings { mode: RelayMode; endpoint: string; include_native: boolean; }
 export interface RelayStatus {
   settings: RelaySettings;
   active_endpoint: string | null;
-  phase: "local" | "starting" | "connecting" | "live" | "reconnecting" | "retrying" | "failed";
+  phase: "starting" | "connecting" | "live" | "reconnecting" | "retrying" | "failed";
   native: boolean;
   error: string | null;
 }
@@ -914,7 +905,7 @@ export interface UploadImageChunkResponse {
 }
 export interface ReleaseImageUploadRequest { target: ImageUploadTarget; upload_id: string }
 
-export interface EventSummary {
+export interface TimelineItem {
   prompt_continuation?: boolean;
   /** Recorded goal associations for the prompt, its work, and its final reply. */
   goal?: { kind: "prompt" } | { kind: "work" } | { kind: "completed"; duration_ms?: string | null };
@@ -969,29 +960,6 @@ export interface CompactionCardSummary {
   }[];
 }
 
-export type EventPageDirection = "forward" | "backward";
-
-export type LoadEventPageRequest = {
-  session_key: string;
-  limit?: number;
-} & ({
-  window_mode?: undefined;
-  cursor?: string;
-  offset?: number;
-  direction?: EventPageDirection;
-} | {
-  /** Refresh the current window of complete user turns. */
-  window_mode: "retained";
-  direction: "backward";
-  cursor?: never;
-  offset?: never;
-} | {
-  window_mode: "earlier";
-  direction: "backward";
-  cursor: string;
-  offset?: never;
-});
-
 export interface SessionViewRequest {
   view_id: string;
   session_key: string | null;
@@ -1009,19 +977,23 @@ export interface AcknowledgeSessionAttentionResponse {
   changed: boolean;
 }
 
-export interface EventPageResponse {
+export interface SessionView extends SessionWindowState {
+  timeline: TimelineItem[];
+}
+
+export interface SessionWindowState {
+  error?: string;
   scope?: SessionUpdateScope;
   current_model?: SessionModelState;
   is_running?: boolean;
   source_revision?: string;
-  events: EventSummary[];
   next_cursor: string | null;
   previous_cursor: string | null;
   total_events: number;
   history_status: SessionHistoryStatus;
   /** Last follow failure while the server keeps its previous good snapshot. */
   follow_error?: string | null;
-  /** Opaque indexed snapshot; absent while connected to an older backend. */
+  /** Attention is acknowledged only after this window is rendered. */
   attention_revision?: string | null;
   outstanding_questions?: OutstandingQuestion[];
 }
@@ -1032,31 +1004,15 @@ export interface OutstandingQuestion {
   unanswered_count: number;
 }
 
-export interface LoadTrajectoryEventPageRequest {
-  session_key: string;
-  trajectory_key: string;
-  cursor?: string;
-  direction?: EventPageDirection;
-  limit?: number;
-}
-
-export interface TrajectoryEventPageResponse {
-  events: EventSummary[];
-  next_cursor: string | null;
-  previous_cursor: string | null;
-  total_events: number;
-}
-
 /** Complete semantic children used to identify independently loaded inner groups. */
-export interface TrajectoryEventPageState {
-  events: EventSummary[];
-  total_events: number | null;
+export interface WorkGroup {
+  members: TimelineItem[];
   has_loaded: boolean;
   is_loading: boolean;
   error: string | null;
 }
 
-export interface LoadEventDetailRequest {
+export interface SessionItemRequest {
   session_key: string;
   event_key: string;
 }
@@ -1088,7 +1044,7 @@ export interface SessionUpdateItem {
   item_id: string;
   kind: "user_message" | "assistant_message" | "notification" | "tool_summary" | "detail" | "work_summary" | "event";
   level: ConversationUpdateLevel;
-  summary?: EventSummary;
+  summary?: TimelineItem;
   event_key?: string;
   detail?: EventDetail;
   event?: EventDetail;
@@ -1112,7 +1068,7 @@ export interface SessionUpdate {
   resource_delta?: { base_source_revision: string; invalidated_keys: string[] };
   item_order?: string[] | null;
   order_edits?: Partial<Record<"item_order" | "semantic_order" | "event_order", SessionOrderEdit>> | null;
-  state: Omit<EventPageResponse, "events"> & { is_running?: boolean; error?: string; scope?: SessionUpdateScope };
+  state: SessionWindowState;
 }
 export interface SessionOrderEdit {
   start: number;

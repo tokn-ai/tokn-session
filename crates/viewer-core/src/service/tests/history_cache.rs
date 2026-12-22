@@ -1,7 +1,8 @@
 use super::*;
+use std::time::Duration;
 
-#[test]
-fn local_codex_cache_tracks_compressed_fallback_and_plain_reappearance() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_codex_reader_tracks_compressed_fallback_and_plain_reappearance() {
   let directory = tempfile::tempdir().unwrap();
   let path = directory.path().join("rollout-compressed.jsonl");
   let compressed_path = path.with_extension("jsonl.zst");
@@ -16,13 +17,13 @@ fn local_codex_cache_tracks_compressed_fallback_and_plain_reappearance() {
   )
   .unwrap();
   for source_path in [&path, &compressed_path] {
-    let service = ViewerService::new(Arc::new(NativeRepository::default()));
     let locator = SessionLocator {
       version: 1,
       provider: ViewerProvider::Codex,
       source_path: source_path.clone(),
       session_id: "compressed".into(),
     };
+    let service = indexed_reader(&locator);
     let initial = service.load_verified(&locator).unwrap();
     assert!(initial.events.iter().any(|event| matches!(event,
       AgentEvent::Message(message) if message.text == "compressed hello"
@@ -35,17 +36,18 @@ fn local_codex_cache_tracks_compressed_fallback_and_plain_reappearance() {
     );
 
     std::fs::write(&path, contents.replace("compressed hello", "plain replacement")).unwrap();
-    let updated = service.load_verified(&locator).unwrap();
+    let updated = next_revision(&service, &locator, &initial).await;
     assert!(!Arc::ptr_eq(&initial, &updated));
     assert!(updated.events.iter().any(|event| matches!(event,
       AgentEvent::Message(message) if message.text == "plain replacement"
     )));
+    service.relay.shutdown().await;
     std::fs::remove_file(&path).unwrap();
   }
 }
 
-#[test]
-fn local_codex_cache_tracks_inherited_history_and_rejects_missing_prefixes() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_codex_reader_tracks_inherited_history_and_rejects_missing_prefixes() {
   let directory = tempfile::tempdir().unwrap();
   let base_path = directory.path().join("rollout-base-linked.jsonl");
   let head_path = directory.path().join("rollout-head-linked.jsonl");
@@ -71,13 +73,13 @@ fn local_codex_cache_tracks_inherited_history_and_rejects_missing_prefixes() {
     ),
   )
   .unwrap();
-  let service = ViewerService::new(Arc::new(NativeRepository::default()));
   let locator = SessionLocator {
     version: 1,
     provider: ViewerProvider::Codex,
     source_path: head_path,
     session_id: "linked".into(),
   };
+  let service = indexed_reader(&locator);
   let initial = service.load_verified(&locator).unwrap();
   let discoveries = HISTORY_DEPENDENCY_DISCOVERIES.with(|count| count.get());
   for _ in 0..100 {
@@ -93,15 +95,43 @@ fn local_codex_cache_tracks_inherited_history_and_rejects_missing_prefixes() {
     .unwrap()
     .set_modified(SystemTime::now() + std::time::Duration::from_secs(1))
     .unwrap();
-  let updated = service.load_verified(&locator).unwrap();
-  assert_eq!(
-    HISTORY_DEPENDENCY_DISCOVERIES.with(|count| count.get()),
-    discoveries + 1
-  );
+  let updated = next_revision(&service, &locator, &initial).await;
+
   assert!(!Arc::ptr_eq(&initial, &updated));
   assert!(updated.events.iter().any(|event| matches!(event,
     AgentEvent::Message(message) if message.text == "new hello"
   )));
   std::fs::remove_file(&base_path).unwrap();
-  assert!(service.load_verified(&locator).is_err());
+  service.relay.wake_sources(&SessionIndexWake::FullCatalog).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while service.relay.follow_error(&locator).is_none() {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("missing lineage must be reported");
+  assert!(
+    Arc::ptr_eq(&updated, &service.load_verified(&locator).unwrap()),
+    "a failed poll preserves the last commit"
+  );
+  service.relay.shutdown().await;
+}
+
+async fn next_revision(
+  service: &ViewerService,
+  locator: &SessionLocator,
+  initial: &Arc<SessionWindow>,
+) -> Arc<SessionWindow> {
+  service.relay.wake_sources(&SessionIndexWake::FullCatalog).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let current = service.relay.advance(locator).unwrap();
+      if !Arc::ptr_eq(&current, initial) {
+        return current;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("replacement should advance the live window")
 }

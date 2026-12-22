@@ -1,17 +1,17 @@
 import { useMemo, useState } from "react";
-import { loadEventDetail } from "./tauri";
-import type { EventSummary } from "./types";
+import { loadSessionDetails } from "./tauri";
+import type { TimelineItem } from "./types";
 
 class MessageSizeLimit extends Error {}
 
 /** Keep a full body only for the mounted message and the exact revision that requested it. */
-function messageSource(session_key: string | undefined, event_key: string, role: EventSummary["role"],
+function messageSource(session_key: string | undefined, event_key: string, role: TimelineItem["role"],
   summary: string, truncated: boolean, revision: string | null, readable: boolean) {
   let pending: Promise<string> | undefined;
 
   async function load() {
     if (!readable || !session_key) throw new Error("Full message unavailable.");
-    const detail = await loadEventDetail({ session_key, event_key });
+    const detail = await loadSessionDetails({ session_key, event_key });
     const value = detail.event;
     const unavailable = "The full message is unavailable or exceeds the viewer’s size limit.";
     const changed = "This message has changed. Refresh the conversation and try again.";
@@ -45,7 +45,7 @@ type ReadingState = { source: MessageSource } & (
   | { status: "error"; message: string } | { status: "limited"; message: string; expanded: boolean }
 );
 
-export function useMessageBody(event: EventSummary, session_key?: string) {
+export function useMessageBody(event: TimelineItem, session_key?: string) {
   const { event_key, role, summary, summary_truncated, is_hidden } = event;
   const readable = !is_hidden && event.type === "message" && (role === "user" || role === "assistant");
   const revision = event.content_revision ?? null;

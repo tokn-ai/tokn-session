@@ -1,7 +1,7 @@
 //! Associate recorded goal work and its outcome with one explicit Codex turn.
 //! The prompt can precede task_started. The goal clock belongs to the goal
 //! receipt and can differ from the work disclosure's elapsed time.
-use super::{AgentEvent, EventSummary, Events, MessageDelivery, Phase, Provider, Role, TimelineEntry};
+use super::{AgentEvent, Events, MessageDelivery, Phase, Provider, Role, TimelineEntry, TimelineItem};
 use crate::model::GoalPresentation;
 use std::collections::{BTreeMap, HashMap};
 use tokn_session_core::LifecycleScope;
@@ -132,7 +132,7 @@ impl GoalProjection {
       .is_some_and(|(_, end)| index < *end)
   }
 
-  pub(super) fn summary(&self, entry: &TimelineEntry, mut summary: EventSummary) -> EventSummary {
+  pub(super) fn summary(&self, entry: &TimelineEntry, mut summary: TimelineItem) -> TimelineItem {
     match entry {
       TimelineEntry::Event { source_event_index } => {
         if let Some(outcome) = self.replies.get(source_event_index) {

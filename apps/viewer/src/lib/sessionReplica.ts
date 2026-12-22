@@ -1,5 +1,5 @@
 import { List, Map as ImmutableMap } from "immutable";
-import type { EventSummary, SessionUpdate, SessionUpdateItem } from "./types";
+import type { SessionView, SessionUpdate, SessionUpdateItem, TimelineItem } from "./types";
 
 function equal(left: unknown, right: unknown): boolean {
   if (left === right) return true;
@@ -101,7 +101,12 @@ function validItem(item: SessionUpdateItem, level: SessionUpdate["level"]): bool
 
 export type SessionItems = ImmutableMap<string, SessionUpdateItem>;
 
-export interface SessionProjection {
+export interface SessionReplica extends SessionView {
+  session_key: string;
+  subscription_id: string;
+  generation: string;
+  revision: string;
+  state_hash: string;
   items: SessionItems;
   order: SessionOrder;
   semantic_order: SessionOrder;
@@ -109,8 +114,18 @@ export interface SessionProjection {
   bytes: number;
 }
 
-interface Previous extends SessionProjection {
-  page: { events: EventSummary[] };
+
+/** Never mix group membership and summaries from different revisions. */
+export function groupMembers(replica: SessionReplica | null, key: string): TimelineItem[] | null {
+  const group = replica?.items.get(key)?.summary;
+  if (!replica || !group?.child_keys || (group.type !== "trajectory" && group.type !== "activity_group")) return null;
+  const members: TimelineItem[] = [];
+  for (const id of group.child_keys) {
+    const summary = replica.items.get(id)?.summary;
+    if (!summary) return null;
+    members.push(summary);
+  }
+  return members;
 }
 
 function resourceKey(id: string, item?: SessionUpdateItem) {
@@ -132,7 +147,7 @@ export function changedResources(before: SessionItems, after: SessionItems): Set
 
 // A page may remain visible through several pushes, or be committed after
 // another update. Build on a persistent map and publish only after validation.
-export function projectSession(update: SessionUpdate, previous?: Previous) {
+export function projectSession(update: SessionUpdate, previous?: SessionReplica) {
   if (!Array.isArray(update.items) || !Array.isArray(update.removed_items)
     || (update.snapshot && update.removed_items.length)
     || (update.groups != null && !Array.isArray(update.groups))) return null;
@@ -208,7 +223,7 @@ export function projectSession(update: SessionUpdate, previous?: Previous) {
   const edit = update.order_edits?.[semantic ? "semantic_order" : "item_order"];
   const unchangedOrder = display === (semantic ? previous?.semantic_order : previous?.order);
   const start = unchangedOrder ? display.ids.size : edit?.start ?? 0;
-  let events = previous?.page.events ?? [];
+  let events = previous?.timeline ?? [];
   if (!unchangedOrder) {
     events = events.slice(0, start);
     for (let i = start; i < display.ids.size; ++i) events.push(items.get(display.ids.get(i)!)!.summary!);
@@ -219,11 +234,20 @@ export function projectSession(update: SessionUpdate, previous?: Previous) {
     const summary = items.get(id)?.summary;
     if (!summary) return null;
     if (events[i] === summary) continue;
-    if (events === previous?.page.events) events = events.slice();
+    if (events === previous?.timeline) events = events.slice();
     events[i] = summary;
   }
-  return {
-    projection: { items: previous && !modified.length ? previous.items : items.asImmutable(), order, semantic_order, event_order, bytes },
-    events, changed,
+  const replica: SessionReplica = {
+    ...update.state,
+    session_key: update.session_key,
+    subscription_id: update.subscription_id,
+    generation: update.generation,
+    revision: update.revision,
+    state_hash: update.state_hash,
+    items: previous && !modified.length ? previous.items : items.asImmutable(),
+    order, semantic_order, event_order, bytes,
+    timeline: events,
+    total_events: semantic ? events.length : update.state.total_events,
   };
+  return { replica, changed };
 }

@@ -4,10 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::event::{PiContentBlock, PiMessage, PiSessionItem, PiSessionLine, PiUserContent};
-use crate::normalize::PiNormalizer;
-use tokn_session_core::{
-  FileSessionCatalog, LoadedSession, SessionHeader, SessionHistoryStatus, SessionRef, SessionRelationCatalog,
-};
+use tokn_session_core::{FileSessionCatalog, SessionHeader, SessionRef, SessionRelationCatalog};
 
 pub struct PiSessionSource {
   session_dir: Option<PathBuf>,
@@ -102,54 +99,6 @@ impl PiSessionSource {
     }
     refs.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.path.cmp(&a.path)));
     Ok(refs)
-  }
-
-  pub fn load_session(&self, id_or_path: &str) -> Result<LoadedSession, String> {
-    let path = self.resolve_session(id_or_path)?;
-    self.load_session_path(&path)
-  }
-
-  pub fn load_session_path(&self, path: &Path) -> Result<LoadedSession, String> {
-    let reference = inspect_session(&path)?;
-    let file = File::open(&path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut normalizer = PiNormalizer::new();
-    let mut events = Vec::new();
-
-    for (index, line) in reader.lines().enumerate() {
-      let line = line.map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-      if line.trim().is_empty() {
-        continue;
-      }
-      let event: PiSessionLine = serde_json::from_str(&line)
-        .map_err(|err| format!("invalid pi jsonl at {}:{}: {err}", path.display(), index + 1))?;
-      events.extend(normalizer.normalize(event));
-    }
-
-    Ok(LoadedSession {
-      reference,
-      events,
-      history_status: SessionHistoryStatus::Complete,
-    })
-  }
-
-  fn resolve_session(&self, id_or_path: &str) -> Result<PathBuf, String> {
-    let candidate = PathBuf::from(id_or_path);
-    if candidate.exists() {
-      return Ok(candidate);
-    }
-
-    let matches: Vec<_> = self
-      .list_sessions()?
-      .into_iter()
-      .filter(|session| session.id == id_or_path || session.id.starts_with(id_or_path))
-      .collect();
-
-    match matches.as_slice() {
-      [session] => Ok(session.path.clone()),
-      [] => Err(format!("no pi session found for `{id_or_path}`")),
-      _ => Err(format!("multiple pi sessions match `{id_or_path}`")),
-    }
   }
 
   fn root(&self) -> Result<PathBuf, String> {

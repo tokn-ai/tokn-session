@@ -19,7 +19,7 @@ use serde_json::Value;
 use source::Source;
 use std::{fmt, ops::Index, sync::Arc};
 use tokn_session_core::{
-  AgentEvent, CompactionOperation, LoadedSession, NormalizedRecord, SessionHistoryStatus, SessionRef, ToolOperation,
+  AgentEvent, CompactionOperation, NormalizedRecord, SessionHistoryStatus, SessionRef, ToolOperation,
 };
 
 #[derive(Clone, Debug)]
@@ -27,16 +27,6 @@ pub struct SessionState {
   pub reference: SessionRef,
   pub events: Events,
   pub history_status: SessionHistoryStatus,
-}
-
-impl From<LoadedSession> for SessionState {
-  fn from(loaded: LoadedSession) -> Self {
-    Self {
-      reference: loaded.reference,
-      history_status: loaded.history_status,
-      events: loaded.events.into(),
-    }
-  }
 }
 
 /// Source indices are local to a retained window. The reader owns its
@@ -321,13 +311,6 @@ pub struct Transaction {
 }
 
 impl Transaction {
-  /// Complete a freshly opened history range with an already validated
-  /// immutable suffix. Rebuild logical items across the join on commit.
-  pub fn append_retained(mut self, suffix: &Events) -> Result<Self, String> {
-    self.append_source(&suffix.source)?;
-    Ok(self)
-  }
-
   pub fn append_batch(mut self, page: &RecordBatch) -> Result<Self, String> {
     self.append_source(&page.0)?;
     Ok(self)

@@ -19,40 +19,28 @@ The [Rust engine](../../crates/session-engine/README.md) assembles messages,
 tools, turns and activity on the host. The Viewer opens recent turns
 and pages automatically in either direction. Adjacent pages overlap to
 keep the current row in place while each tab follows live status. Use a
-matching Viewer protocol 6 host.
+matching Viewer protocol 7 host.
 
 [sessionReplica.ts](src/lib/sessionReplica.ts) applies a complete update to
 persistent item and order maps. It verifies the generation, predecessor,
 references and order edits before publishing a view. A gap requires a new
-snapshot. [sessionDisplayCache.ts](src/lib/sessionDisplayCache.ts) retains
+snapshot. [sessionSubscriptions.ts](src/lib/sessionSubscriptions.ts) retains
 unchanged cards and clears details when their source changes. See the
 [delivery contract](../../docs/viewer-session-updates.md).
 
-## Relay lifetime and data modes
+## Reading modes
 
-By default the viewer uses **Automatic Relay**. Indexed Automatic and Local
-modes share authoritative source readers in `viewer-core` and native file watches;
-there is no second child parsing the same session append. Polling recovers missed
-notifications. Development and packaged builds need no separate Relay install.
+**Automatic** uses the host's embedded session service and per-source
+watchers. Polling recovers missed writes. Enable native Inspector records
+only when needed. **External** connects to a separately started
+`tokn-viewer-api snapshot` endpoint. The embedded service continues to
+handle providers the endpoint does not offer.
 
-The Relay panel offers Automatic, External, and Local modes. Automatic supports
-optional native Inspector records (off by default). External connects to an
-independently configured `tokn-viewer-api snapshot` endpoint; its processes are
-never terminated by the viewer. All six providers use the same provider-root
-environment overrides as local reads.
-
-Conversations receive updates at final, steps, details, or all level.
-The opened session receives all retained source events and display details;
-recent inactive sessions receive final updates.
-The frontend retains eight recent session displays, renders cached content on
-reopening, and catches up through revisioned snapshots/changes. Tool and Inspector details
-come from the active all-level replica. See
-[session update delivery](../../docs/viewer-session-updates.md).
-
-Settings persist in app-config `relay.json`; legacy enabled connections keep
-their external endpoint, and explicit disabled settings remain Local. Missing
-settings default to Automatic. External snapshots retain last-good content while
-reconnecting. Unindexed embeddings still support the managed-stdio Relay child.
+The host applies the requested detail level and scope before delivery.
+The active session can request work members or details on demand.
+Subscriptions and resources follow the same revision as the displayed
+items. Changing the reading position does not expand the live follower.
+Last-good content stays visible during reconnects.
 
 ## Tools on this computer
 

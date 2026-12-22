@@ -108,8 +108,11 @@ async fn sdk_receives_delayed_codex_history_after_daemon_restart() -> TestResult
     .await?
     .ok_or("The passive receipt lookup did not find the published session")?;
   assert_eq!(recovered.mcp_capabilities().await?.session_key, key);
-  let history = client.session_by_key(&key).history(None, 20).await?;
-  assert!(history.events.iter().any(|event| event.summary.contains(PROMPT)));
+  let history = client
+    .session_by_key(&key)
+    .read_window(tokn_session_sdk::viewer::UpdateLevel::Messages, None)
+    .await?;
+  assert!(history.timeline().any(|event| event.summary.contains(PROMPT)));
   assert!(client.runtime_inventory().await?.runtimes.is_empty());
   assert_eq!(peer.requests(), requests, "Passive publication sent a native request");
   drop(events);

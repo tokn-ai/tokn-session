@@ -1,12 +1,12 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { EventDetail, EventSummary } from "../lib/types";
+import type { EventDetail, TimelineItem } from "../lib/types";
 import { Inspector } from "./Inspector";
 import { ViewerVisibility } from "../lib/viewerVisibility";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-const EVENT: EventSummary = {
+const EVENT: TimelineItem = {
   event_key: "event.v1.2",
   type: "message",
   provider: "codex",
@@ -57,7 +57,7 @@ it("compares the same representation across events, resets its scroll, and keeps
   vi.stubGlobal("navigator", { clipboard: { writeText } });
   const first = { ...DETAIL, native: { id: "first" } };
   const second = { ...first, event_key: "another-event", native: { id: "second" } };
-  const tree = (event: EventSummary, detail: EventDetail | null) => <>
+  const tree = (event: TimelineItem, detail: EventDetail | null) => <>
     <button type="button">Inspect next message</button><Inspector {...base} event={event} detail={detail} />
   </>;
   const { rerender } = render(tree(EVENT, first));

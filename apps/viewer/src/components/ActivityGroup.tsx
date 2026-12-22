@@ -1,10 +1,10 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import type { EventSummary } from "../lib/types";
+import type { TimelineItem } from "../lib/types";
 import { ActivityIcon, ChevronIcon } from "./Icons";
 
 /** Messages divide a turn into activity blocks; never reorder captured events. */
-export function groupActivity(events: EventSummary[]): EventSummary[][] {
-  const groups: EventSummary[][] = [];
+export function groupActivity(events: TimelineItem[]): TimelineItem[][] {
+  const groups: TimelineItem[][] = [];
   for (const event of events) {
     const previous = groups[groups.length - 1];
     if (!isActivityBoundary(event) && previous && !isActivityBoundary(previous[0])) previous.push(event);
@@ -13,11 +13,11 @@ export function groupActivity(events: EventSummary[]): EventSummary[][] {
   return groups;
 }
 
-function isActivityBoundary(event: EventSummary): boolean {
+function isActivityBoundary(event: TimelineItem): boolean {
   return event.type === "message" || event.type === "activity_group" || event.type === "model_changed";
 }
 
-export function activitySummary(events: EventSummary[]): string {
+export function activitySummary(events: TimelineItem[]): string {
   const counts = new Map<string, number>();
   for (const event of events) {
     const kind = event.type === "tool_call" ? event.tool?.kind : event.type;
@@ -53,7 +53,7 @@ export function activitySummary(events: EventSummary[]): string {
 }
 
 export function ActivityGroup({ events, selected_event_key, reveal = false, inline = false, parent_visible = true, children }: {
-  events: EventSummary[];
+  events: TimelineItem[];
   selected_event_key?: string | null;
   reveal?: boolean;
   inline?: boolean;

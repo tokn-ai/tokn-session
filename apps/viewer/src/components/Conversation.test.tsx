@@ -28,7 +28,7 @@ it("reuses unchanged cards when selecting a row or loading unrelated work", () =
     const rendered = render(<Conversation {...view} />);
     cards.mockClear();
     rendered.rerender(<Conversation {...view} selected_event_key="two"
-      trajectory_pages={new Map([[SESSION.session_key, new Map()]])} />);
+      work_groups={new Map()} />);
     expect(cards.mock.calls.map(([props]) => props.event.event_key)).toEqual(["one", "two"]);
     cards.mockClear();
     const updated = [...messages.slice(0, 2), { ...messages[2], summary: "updated" }, work];
@@ -388,13 +388,13 @@ describe("Conversation quick filter", () => {
       error_count: 0, unknown_count: 0, started_at: null, ended_at: null, duration_ms: "1000",
     } });
     const view = props({ events: [turn], expanded_event_key: turn.event_key,
-      trajectory_pages: new Map([[SESSION.session_key, new Map([[turn.event_key, {
-        events: [event("Nested lifecycle"), event("Nested mid-turn usage", { type: "usage" }),
+      work_groups: new Map([[turn.event_key, {
+        members: [event("Nested lifecycle"), event("Nested mid-turn usage", { type: "usage" }),
           event("Nested final usage", { type: "usage" }), event("Nested failure", { type: "error", is_error: true })],
-        total_events: 4, has_loaded: true,
+        has_loaded: true,
         is_loading: false,
         error: null,
-      }]])]]) });
+      }]]) });
     render(<Conversation {...view} />);
     const turnButton = screen.getByRole("button", { name: "Worked for 1s" });
     expect(screen.queryByRole("button", { name: "Recorded 1 event" })).not.toBeInTheDocument();

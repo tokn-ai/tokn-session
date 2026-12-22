@@ -403,7 +403,7 @@ mod tests {
       Ok(self.0.lock().unwrap().clone())
     }
 
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       panic!("input should inspect the header, not parse the full conversation")
     }
   }

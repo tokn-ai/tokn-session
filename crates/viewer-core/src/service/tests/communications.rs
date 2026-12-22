@@ -68,9 +68,25 @@ fn communication_detail_is_readable_without_native_and_summary_has_no_body() {
   assert!(card.communication.as_ref().unwrap().has_encrypted_content);
   assert_eq!(card.communication.as_ref().unwrap().trigger_turn, Some(false));
   assert!(!serde_json::to_string(&summary).unwrap().contains("**Ready**"));
-  let detail = event_detail("event-0".into(), &event, 0).unwrap();
+  let detail = source_event_detail("event-0".into(), &event, DetailMode::Display).unwrap();
   assert_eq!(detail.event["communication"]["text"], "## Review\n\n- **Ready**\n");
   assert!(detail.native.is_none());
+}
+
+#[test]
+fn display_and_inspection_share_normalized_details_but_only_inspection_reads_native() {
+  let mut event = communication();
+  let AgentEvent::AgentActivity(activity) = &mut event else {
+    unreachable!()
+  };
+  let native = json!({"provider_field": "inspect only"});
+  activity.native = Some(native.clone());
+  let display = source_event_detail("event-0".into(), &event, DetailMode::Display).unwrap();
+  let inspection = source_event_detail("event-0".into(), &event, DetailMode::Inspect).unwrap();
+  assert_eq!(display.event, inspection.event);
+  assert!(display.event.get("native").is_none());
+  assert!(display.native.is_none());
+  assert_eq!(inspection.native, Some(native));
 }
 
 #[test]
@@ -81,16 +97,9 @@ fn sender_links_use_unique_paths_within_the_current_tree() {
   source_headers.push(unrelated);
   let service = service(source_headers, "parent", communication());
   let page = service
-    .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-      session_key: key_for_header("parent"),
-      trajectory_key: encode_trajectory_key(0),
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
+    .test_work_members(key_for_header("parent"), encode_trajectory_key(0))
     .unwrap();
-  let activity = page.events[0].agent_activity.as_ref().unwrap();
+  let activity = page[0].agent_activity.as_ref().unwrap();
   assert_eq!(activity.actor.as_ref().unwrap().session_id, "child");
   assert!(activity.target.is_none(), "self is not a direct-child link");
 }

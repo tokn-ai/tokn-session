@@ -92,7 +92,7 @@ impl ViewerService {
   }
 
   fn start_first_scan(&self, provider: ViewerProvider) -> Result<Option<FirstScan<'_>>, String> {
-    let _stage = crate::timing::stage("publish_recent");
+    let _stage = tokn_session_source::timing::stage("publish_recent");
     let Some(hints) = self.repository.discovery_hints(provider) else {
       return Ok(None);
     };
@@ -149,7 +149,7 @@ impl ViewerService {
       };
       scan
     };
-    let _stage = crate::timing::stage("discover_files");
+    let _stage = tokn_session_source::timing::stage("discover_files");
     scan.progress(0, None);
     // A directory listing remains authoritative even when Desktop is absent,
     // has a stale path, or has not observed the latest files yet.
@@ -190,7 +190,7 @@ impl ViewerService {
   /// files, large transcripts, failed reads and races stay in the normal
   /// durable queue. Opening a conversation never waits on this worker.
   fn preview_recent_activity(&self, provider: ViewerProvider, sender: &mpsc::Sender<IndexRefresh>) {
-    let _stage = crate::timing::stage("preview_recent_activity");
+    let _stage = tokn_session_source::timing::stage("preview_recent_activity");
     let Ok(jobs) = self.pending_body_jobs(&HashSet::new()) else {
       return;
     };
@@ -333,8 +333,8 @@ impl FirstScan<'_> {
 mod tests {
   use super::*;
   use crate::model::SessionQuery;
+  use crate::repository::Fixture;
   use std::sync::mpsc;
-  use tokn_session_core::LoadedSession;
 
   struct Files {
     paths: Vec<PathBuf>,
@@ -363,7 +363,7 @@ mod tests {
     fn list_session_headers(&self, _: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
       Ok(Vec::new())
     }
-    fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
       panic!("Opening the list must not replay a conversation")
     }
   }

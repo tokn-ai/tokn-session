@@ -206,12 +206,15 @@ async fn sdk_answers_child_questions_and_permissions_from_the_exact_parent() -> 
   assert_eq!(parent.control_status().await?.instance_id, runtime.instance_id);
   assert_admitted(parent.input_receipt(&spawn).await?.status);
 
-  let history = parent.history(None, 100).await?;
+  let history = parent
+    .read_window(tokn_session_sdk::viewer::UpdateLevel::Messages, None)
+    .await?;
   assert_eq!(
     history
-      .events
-      .iter()
-      .filter(|row| row.kind == "message" && row.role.as_deref() == Some("user") && row.summary.contains(SPAWN_PROMPT))
+      .timeline()
+      .filter(|row| row.event_type == "message"
+        && row.role.as_deref() == Some("user")
+        && row.summary.contains(SPAWN_PROMPT))
       .count(),
     1,
     "The parent received the spawn prompt more than once"

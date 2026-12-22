@@ -46,7 +46,7 @@ async function run(browser: Browser, settings: Settings, run: number, source: Pr
     const token = randomBytes(32).toString("hex");
     progress = "start release host";
     const host = spawn(binary, [
-      "--bind", "127.0.0.1:0", "--local", "--web-root", join(viewer, "dist"),
+      "--bind", "127.0.0.1:0", "--web-root", join(viewer, "dist"),
       "--index-path", join(home, "index.sqlite"), ...(settings.native ? ["--native"] : []),
     ], {
       cwd: home, signal, stdio: ["ignore", "ignore", "pipe"],
@@ -76,15 +76,19 @@ async function run(browser: Browser, settings: Settings, run: number, source: Pr
       new URL(route.request().url()).origin === endpoint ? route.continue() : route.abort());
     const page = await context.newPage();
     let page_errors = 0;
-    let api_errors = 0;
-    let image_errors = 0;
+    let failedRequests = 0;
+    const failedImages: Promise<boolean>[] = [];
     page.on("pageerror", () => ++page_errors);
     page.on("response", (response) => {
       if (response.status() < 400) return;
       const path = new URL(response.url()).pathname;
       if (!path.startsWith("/api/v1/")) return;
-      ++api_errors;
-      if (path === "/api/v1/load_session_image") ++image_errors;
+      ++failedRequests;
+      if (path === "/api/v1/load_session_image") {
+        // Classify only the host's fixed local-file error. Never log the
+        // response, which could include private session or provider data.
+        failedImages.push(response.json().then((body) => body?.error === "Image file is unavailable").catch(() => false));
+      }
     });
     await page.addInitScript(installProbe);
     progress = "inbox";
@@ -105,10 +109,15 @@ async function run(browser: Browser, settings: Settings, run: number, source: Pr
       await wait(250);
       const data = await page.evaluate(() => window.sessionProbe.report());
       const host_rss_bytes = await hostResidentBytes(host.pid);
+      const api_errors = failedRequests;
+      failedRequests = 0;
+      const failures = await Promise.all(failedImages.splice(0));
+      const image_errors = failures.length;
+      const unavailable_image_files = failures.filter(Boolean).length;
       const errors = page_errors + api_errors;
       console.log(JSON.stringify({
         run, source: settings.source, source_bytes, ...data,
-        stages_ms: stages, host_rss_bytes, page_errors, api_errors, image_errors, errors,
+        stages_ms: stages, host_rss_bytes, page_errors, api_errors, image_errors, unavailable_image_files, errors,
       }));
       for (const key of Object.keys(stages)) delete stages[key];
       if (errors > image_errors) throw new Error();
@@ -117,8 +126,6 @@ async function run(browser: Browser, settings: Settings, run: number, source: Pr
       if (image_errors) {
         if (!process.exitCode) console.error("A session image request failed. Continuing the trace.");
         process.exitCode = 1;
-        api_errors = 0;
-        image_errors = 0;
       }
     };
     await measure("inbox");

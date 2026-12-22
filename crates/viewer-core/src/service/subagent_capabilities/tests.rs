@@ -1,4 +1,5 @@
 use super::*;
+use crate::repository::Fixture;
 use crate::{
   model::encode_session_key,
   repository::ViewerRepository,
@@ -9,7 +10,7 @@ use crate::{
 };
 use std::{path::Path, sync::Arc};
 use tokn_interaction_core::{Capabilities, ErrorKind, ExecutionState, RuntimeDescriptor, SessionState};
-use tokn_session_core::{LoadedSession, SessionHeader};
+use tokn_session_core::SessionHeader;
 use uuid::Uuid;
 
 use SessionControlAvailability::Available;
@@ -30,7 +31,7 @@ impl ViewerRepository for Headers {
       .ok_or_else(|| "The fixture history is missing".into())
   }
 
-  fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+  fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
     panic!("Support discovery only needs history metadata")
   }
 }

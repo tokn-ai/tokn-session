@@ -43,7 +43,7 @@ impl BackgroundFixture {
       .iter()
       .map(|spec| {
         let locator = locator_for_header(ViewerProvider::Codex, &spec.header);
-        let activity = Activity::from_loaded(spec.load(), &locator.session_id).unwrap();
+        let activity = spec.load().activity(&locator.session_id).unwrap();
         let source_key = index_source_key_for_path(ViewerProvider::Codex, &spec.header.path).unwrap();
         let mut metadata =
           session_metadata_from_header(&source_key, spec.header.clone(), Some(activity.marker()), false).unwrap();

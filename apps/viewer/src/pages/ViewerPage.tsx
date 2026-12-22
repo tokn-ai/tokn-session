@@ -281,7 +281,7 @@ function ViewerContent({ visible = true, remote = false, connection, on_open_mac
           trajectory_expanded_detail_loading={viewer.expandedTrajectoryDetailLoading}
           trajectory_expanded_event_key={viewer.expandedTrajectoryEventKey}
           trajectory_expanded_key={viewer.expandedTrajectoryKey}
-          trajectory_pages={viewer.trajectoryPages}
+          work_groups={viewer.workGroups}
         />}
 
         <Inspector

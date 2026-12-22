@@ -8,15 +8,13 @@ Harness session providers.
 tokn-session-client = "0.1.1"
 ```
 
-Use `AgentClient::list_session_headers` for discovery without conversation
-counts and `list_sessions` for counted listings. `load_session` returns an
-immutable `SessionState` with logical items, turns and source observations.
-Use `read_history` for normalized export or `load_session_tree` to load
-a selected session and its children. `Source` selects a provider. An optional
-directory overrides provider storage discovery.
+Use `AgentClient::list_session_headers` for discovery or
+`recent_session_headers` when only the newest sessions are needed. `resolve_session`
+selects a header by ID, unambiguous prefix or supported path. `resolve_tree`
+selects related headers. These operations leave conversation bodies closed.
+`Source` selects a provider. An optional directory overrides provider storage.
 
-Provider readers preserve native details through the common event model.
-The client also exposes configurable create/append requests for supported
-provider executors; historical readers do not modify stored sessions.
+Use `tokn-session-service` for live windows and full reports. The client
+also exposes creation and append requests for supported provider executors.
 Qoder create/append use ACP stdio, including explicit permission handling.
 Its storage override is the `projects` directory under its configuration root.

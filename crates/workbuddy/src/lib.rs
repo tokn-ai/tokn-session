@@ -3,4 +3,4 @@
 mod normalize;
 mod session_source;
 
-pub use session_source::WorkBuddySessionSource;
+pub use session_source::{WorkBuddyDecoder, WorkBuddySessionSource};

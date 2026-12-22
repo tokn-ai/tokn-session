@@ -201,7 +201,7 @@ impl DaemonClient {
       let response = self.send(&mut connection, Method::POST, &path, body).await?;
       let status = response.status();
       let max_bytes = if status.is_success() {
-        tokn_viewer_core::service_protocol::MAX_RETAINED_WINDOW_BYTES
+        tokn_session_service::protocol::MAX_RETAINED_WINDOW_BYTES
       } else {
         64 * 1024
       };

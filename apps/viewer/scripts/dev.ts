@@ -62,7 +62,7 @@ async function main() {
   if (process.argv.includes("--demo")) {
     demoHome = await mkdtemp(join(tmpdir(), "tokn-reader-demo-"));
     await installDemoRollout(demoHome);
-    args.push("--local", "--native", "--index-path", join(demoHome, "index.sqlite"));
+    args.push("--native", "--index-path", join(demoHome, "index.sqlite"));
   }
   if (stopping) return;
   const api = spawn(executable, args, {

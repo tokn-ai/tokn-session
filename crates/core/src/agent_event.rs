@@ -468,12 +468,11 @@ pub struct UnknownEvent {
   pub timestamp: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
-  Dsh,
-  Pi,
   Codex,
+  Pi,
   #[serde(rename = "opencode")]
   OpenCode,
   #[serde(rename = "zcode")]
@@ -482,6 +481,33 @@ pub enum Provider {
   Grok,
   #[serde(rename = "workbuddy")]
   WorkBuddy,
+  Dsh,
+}
+
+impl Provider {
+  pub const ALL: [Self; 8] = [
+    Self::Codex,
+    Self::Pi,
+    Self::OpenCode,
+    Self::ZCode,
+    Self::Qoder,
+    Self::Grok,
+    Self::WorkBuddy,
+    Self::Dsh,
+  ];
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Codex => "codex",
+      Self::Pi => "pi",
+      Self::OpenCode => "opencode",
+      Self::ZCode => "zcode",
+      Self::Qoder => "qoder",
+      Self::Grok => "grok",
+      Self::WorkBuddy => "workbuddy",
+      Self::Dsh => "dsh",
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]

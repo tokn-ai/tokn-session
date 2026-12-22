@@ -1,6 +1,17 @@
 use super::*;
 use crate::rollout_path::rollout_thread_id;
 
+pub(super) fn unique_rollouts(paths: Vec<PathBuf>) -> Option<HashMap<String, PathBuf>> {
+  let mut owners = HashMap::with_capacity(paths.len());
+  for path in paths {
+    let owner = rollout_thread_id(&path)?.to_owned();
+    if owners.insert(owner, path).is_some() {
+      return None;
+    }
+  }
+  Some(owners)
+}
+
 /// Exported/custom roots may have no Desktop database. Collapse duplicates
 /// only when one verified lineage contains every other file for the same ID.
 /// Independent copies stay ambiguous instead of choosing a branch by date.
@@ -82,6 +93,15 @@ mod tests {
   use super::*;
 
   const ID: &str = "019ff730-9112-7cc0-92c5-1287c3241472";
+
+  #[test]
+  fn only_distinct_native_names_allow_bounded_discovery() {
+    let original = PathBuf::from(format!("rollout-2026-08-13T02-16-23-{ID}.jsonl.zst"));
+    let current = PathBuf::from(format!("rollout-2026-09-18T18-32-33-{ID}_continuation.jsonl"));
+    assert_eq!(unique_rollouts(vec![original.clone()]).unwrap()[ID], original);
+    assert!(unique_rollouts(vec![original.clone(), current]).is_none());
+    assert!(unique_rollouts(vec![original, PathBuf::from("custom.jsonl")]).is_none());
+  }
 
   #[test]
   fn catalog_selects_a_compressed_head_when_desktop_retains_its_plain_path() {

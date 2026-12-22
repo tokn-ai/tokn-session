@@ -139,7 +139,7 @@ describe("remote viewer transport", () => {
     expect(fetcher).toHaveBeenCalledExactlyOnceWith("http://machine:5558/api/v1/update_session_view", expect.objectContaining({
       headers: { Authorization: "Bearer secret", "Content-Type": "application/json" }, keepalive: true,
     }));
-    await expect(captured.invoke("load_event_page", {})).rejects.toThrow("Machine disconnected");
+    await expect(captured.invoke("open_session", {})).rejects.toThrow("Machine disconnected");
     expect(fetcher).toHaveBeenCalledOnce();
   });
   it("shares one stream, waits for readiness, and refreshes after reconnect", async () => {

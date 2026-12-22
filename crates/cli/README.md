@@ -12,13 +12,24 @@ tokn-session show --source pi <session-id> --format jsonl
 tokn-session resume --source opencode
 ```
 
+List results are ordered by most recent update. For native Codex rollouts,
+Pi and Qoder, a positive `--limit` lets discovery skip older headers after
+reading the entire cutoff millisecond. Codex verifies the returned owners.
+Exports and unresolved lineages use complete discovery. `--limit 0` lists all
+readable sessions.
+
 Use `--session-dir` to override provider storage and `--scope tree` when showing
 a root session with its children. Unknown provider records remain visible in
 normalized output. `create` and `append` use a configurable executor for
 supported providers; run `tokn-session --help` for command options.
 
 `resume` opens the terminal session picker. Supply a session ID or path to open
-its history directly. Press `r` to refresh the transcript. Press `s` to steer
+its history directly. The browser follows the latest committed window. Page Up
+and Page Down move across overlapping windows. Press `G` for the latest turns
+and `r` to refresh. `show` requests a full report through the same source reader.
+Pretty output renders engine items and JSONL emits individual observations.
+
+Press `s` to steer
 an active Codex turn or `e` to edit the last user message in a ZCode session.
 The edit composer starts with the message text. Press Ctrl+S to submit or Esc
 to cancel.

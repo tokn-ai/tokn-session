@@ -6886,6 +6886,7 @@ dependencies = [
  "tokn-session-qoder",
  "tokn-session-render",
  "tokn-session-sdk",
+ "tokn-session-service",
  "tokn-session-storage",
  "tokn-session-tools",
  "tokn-session-zcode",
@@ -6907,7 +6908,6 @@ dependencies = [
  "tokn-session-codex",
  "tokn-session-core",
  "tokn-session-dsh",
- "tokn-session-engine",
  "tokn-session-grok",
  "tokn-session-opencode",
  "tokn-session-pi",
@@ -6965,7 +6965,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "tokn-session-relay",
+ "tokn-session-service",
  "tokn-session-storage",
  "tokn-viewer-api",
  "tokn-viewer-core",
@@ -7100,22 +7100,13 @@ dependencies = [
 name = "tokn-session-relay"
 version = "0.1.1"
 dependencies = [
- "notify 8.2.0",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokn-session-client",
- "tokn-session-codex",
  "tokn-session-core",
- "tokn-session-dsh",
- "tokn-session-grok",
- "tokn-session-opencode",
- "tokn-session-pi",
- "tokn-session-qoder",
  "tokn-session-render",
- "tokn-session-workbuddy",
+ "tokn-session-source",
  "zeromq",
 ]
 
@@ -7133,7 +7124,6 @@ name = "tokn-session-sdk"
 version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
- "imbl",
  "serde",
  "serde_json",
  "tokio",
@@ -7142,9 +7132,62 @@ dependencies = [
  "tokn-opencode-protocol",
  "tokn-session-core",
  "tokn-session-daemon",
+ "tokn-session-service",
  "tokn-session-tools",
  "tokn-viewer-core",
  "uuid",
+]
+
+[[package]]
+name = "tokn-session-service"
+version = "0.1.1"
+dependencies = [
+ "imbl",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tokn-interaction-core",
+ "tokn-session-client",
+ "tokn-session-core",
+ "tokn-session-engine",
+ "tokn-session-index",
+ "tokn-session-source",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
+name = "tokn-session-source"
+version = "0.1.1"
+dependencies = [
+ "imbl",
+ "kqueue",
+ "libc",
+ "notify 7.0.0",
+ "notify 8.2.0",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tokn-interaction-core",
+ "tokn-session-client",
+ "tokn-session-codex",
+ "tokn-session-core",
+ "tokn-session-dsh",
+ "tokn-session-engine",
+ "tokn-session-grok",
+ "tokn-session-opencode",
+ "tokn-session-pi",
+ "tokn-session-qoder",
+ "tokn-session-workbuddy",
+ "zstd",
 ]
 
 [[package]]
@@ -7207,7 +7250,6 @@ dependencies = [
  "tokn-hub-remote",
  "tokn-session-daemon",
  "tokn-session-hub",
- "tokn-session-relay",
  "tokn-session-sdk",
  "tokn-session-storage",
  "tokn-session-tools",
@@ -7258,7 +7300,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "tokn-session-relay",
+ "tokn-session-service",
+ "tokn-session-source",
  "tokn-session-storage",
  "tokn-session-tools",
  "tokn-viewer-core",
@@ -7294,10 +7337,7 @@ dependencies = [
  "image",
  "imbl",
  "jsonc-parser",
- "kqueue",
  "libc",
- "notify 7.0.0",
- "notify 8.2.0",
  "pulldown-cmark",
  "rusqlite",
  "serde",
@@ -7327,8 +7367,9 @@ dependencies = [
  "tokn-session-opencode",
  "tokn-session-pi",
  "tokn-session-qoder",
- "tokn-session-relay",
  "tokn-session-render",
+ "tokn-session-service",
+ "tokn-session-source",
  "tokn-session-storage",
  "tokn-session-tools",
  "tokn-session-workbuddy",

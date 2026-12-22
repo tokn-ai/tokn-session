@@ -152,7 +152,7 @@ impl Projection {
     let mut page = self.page.lock().map_err(|_| "Session list projection unavailable")?;
     let epoch = self.target_epoch.load(Ordering::Acquire);
     if page.checked_epoch != epoch {
-      let _stage = crate::timing::stage("read_session_list");
+      let _stage = tokn_session_source::timing::stage("read_session_list");
       #[cfg(test)]
       service.session_lists.reads.fetch_add(1, Ordering::Relaxed);
       drop(page);

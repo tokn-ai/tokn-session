@@ -60,12 +60,13 @@ session into this state.
 closed turn boundary that precedes the earliest affected item. A late tool
 result crossing a boundary revokes it. When the dependency range is uncertain
 the Viewer builds the retained projection in full. This includes skipped
-revisions, cross-session links, pending questions and history expansion.
+revisions, cross-session links, pending questions and history window changes.
 
 An isolated edit to the last visible assistant reply can start replay at the
 reply when its identity, phase, delivery and timestamp stay unchanged. A clock
 change can also affect the preceding work group and needs a wider replay.
 
-See [source delivery](../../docs/relay.md#local-snapshotfollow-service),
+See [the reading service](../session-service/README.md),
+[source delivery](../../docs/relay.md#local-snapshotfollow-service),
 [Viewer subscriptions](../../docs/viewer-session-updates.md) and
 [component benchmarks](../../docs/viewer-performance.md).

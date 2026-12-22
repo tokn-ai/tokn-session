@@ -1,6 +1,7 @@
 import { viewerStorageScope } from "./transport";
-import type { EventPageResponse, EventSummary } from "./types";
-import type { WindowRequest } from "./liveEvents";
+import type { SessionView, TimelineItem } from "./types";
+import type { OpenSessionRequest } from "./types";
+export type WindowRequest = Pick<OpenSessionRequest, "session_key" | "history_cursor">;
 
 export interface ReadingAnchor {
   slot_key: string;
@@ -75,37 +76,37 @@ export function flushReadingPositions() {
   pendingPositions.clear();
 }
 
-export function readingEventKey(event: EventSummary): string {
+export function readingEventKey(event: TimelineItem): string {
   return JSON.stringify([event.slot_key ?? event.event_key, event.type, event.timestamp]);
 }
 
-export function matchesReadingAnchor(event: EventSummary, anchor: ReadingAnchor): boolean {
+export function matchesReadingAnchor(event: TimelineItem, anchor: ReadingAnchor): boolean {
   return (event.slot_key ?? event.event_key) === anchor.slot_key
     && event.type === anchor.type && event.timestamp === anchor.timestamp;
 }
 
 /** Recover retained history before publishing a replacement page to the UI. */
-export async function loadReadingWindow(
+export async function loadReadingWindow<T extends SessionView>(
   session_key: string,
   position: Pick<ReadingPosition, "anchors"> | null,
-  load: (request: WindowRequest) => Promise<EventPageResponse>,
+  load: (request: WindowRequest) => Promise<T>,
   is_current: () => boolean,
-  initial_page?: EventPageResponse,
-): Promise<EventPageResponse> {
+  initial_page?: T,
+): Promise<T> {
   let page = initial_page ?? await load({ session_key });
   let fallback = page;
   const cursors = new Set<string>();
   while (position && is_current() && page.previous_cursor
-    && !page.events.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
+    && !page.timeline.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
     const cursor = page.previous_cursor;
     if (cursors.has(cursor)) break;
     cursors.add(cursor);
     page = await load({ session_key, history_cursor: cursor });
-    if (position.anchors.some((anchor) => page.events.some((event) => matchesReadingAnchor(event, anchor)))) {
+    if (position.anchors.some((anchor) => page.timeline.some((event) => matchesReadingAnchor(event, anchor)))) {
       fallback = page;
     }
   }
-  if (position && !page.events.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
+  if (position && !page.timeline.some((event) => matchesReadingAnchor(event, position.anchors[0]))) {
     // A rollback, changed projection, or removed row can invalidate a bookmark.
     // Never publish the whole backfilled history merely because the search
     // exhausted it: that turns a missing anchor into a jump to session start.

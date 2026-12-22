@@ -80,34 +80,7 @@ pub struct SessionImage {
   pub height: u32,
 }
 
-/// UTF-16 offsets of one complete Markdown image node in canonical message text.
-/// JavaScript uses these host-derived ranges to bind inline images without paths.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct MarkdownImageRange {
-  pub start: usize,
-  pub end: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct MessageImageSummary {
-  pub image_id: String,
-  /// Exact source record owning this resource when its card is assembled
-  /// from several tool events. Absent for ordinary message/raw source rows.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub source_event_key: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub markdown_range: Option<MarkdownImageRange>,
-  pub mime_type: Option<String>,
-  pub name: Option<String>,
-  pub availability: ImageAvailability,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageAvailability {
-  Available,
-  Unavailable,
-}
+pub use tokn_session_service::model::images::{ImageAvailability, MarkdownImageRange, MessageImageSummary};
 
 /// Validated, immutable host bytes. Paths never come from input clients.
 #[derive(Clone, Debug)]

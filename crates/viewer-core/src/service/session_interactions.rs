@@ -402,7 +402,7 @@ mod tests {
       tokn_session_zcode::ZCodeSessionSource::new(Some(self.0.clone())).session_header_exact(id)
     }
 
-    fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
       panic!("interaction inspection must not parse saved messages");
     }
   }
@@ -466,7 +466,7 @@ mod tests {
       tokn_session_qoder::read_session_header_exact(path, id)
     }
 
-    fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
       panic!("Qoder interaction inspection must not parse saved messages");
     }
   }

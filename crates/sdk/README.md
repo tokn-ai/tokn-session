@@ -37,15 +37,32 @@ Use `runtime_profiles` to read the configuration revision and
 
 Call `client.projects()` to discover launch folders and `client.list_sessions()`
 to browse the daemon's indexed sessions. Keep the same `SessionQuery` while
-following `next_cursor`. `pending_providers` identifies catalogs still being
-built, and `source_errors` reports indexing failures. Open a returned
+following `next_cursor`. `pending_providers` identifies providers still being
+indexed, and `source_errors` reports indexing failures. Open a returned
 `session_key` with `client.session_by_key()`. This works for indexed sessions
 created outside the SDK as well.
 
-Use `session.history(None, limit)` to read the newest rows in chronological
-order, then pass `older_cursor` for earlier pages. `session.history_event()`
-loads the normalized payload behind a row. `session.children()` lists indexed
-direct child sessions. History reads are available without starting an agent.
+Use `session.children()` to list direct children. `read_window` opens a
+bounded view and releases its lease before returning. Requesting history
+does not start an agent.
+
+```rust,no_run
+use tokn_session_sdk::{Error, Session, UpdateLevel};
+
+async fn browse(session: &Session) -> Result<(), Error> {
+  let newest = session.read_window(UpdateLevel::Steps, None).await?;
+  if let Some(cursor) = newest.state().previous_cursor.as_deref() {
+    let earlier = session.read_window(UpdateLevel::Steps, Some(cursor)).await?;
+    for item in earlier.timeline() {
+      println!("{}", item.summary);
+    }
+  }
+  Ok(())
+}
+```
+
+Pass `next_cursor` to move forward. For details and observations choose
+`UpdateLevel::All`. Each view is immutable and can outlive its subscription.
 
 ## Follow a conversation
 
@@ -58,7 +75,7 @@ across overlapping pages. They return `false` at the corresponding edge.
 go to release their payloads.
 
 ```rust,no_run
-use tokn_session_sdk::{Error, Session, viewer::UpdateLevel};
+use tokn_session_sdk::{Error, Session, UpdateLevel};
 
 async fn read(session: &Session) -> Result<(), Error> {
   let mut feed = session.follow(UpdateLevel::Steps).await?;
@@ -76,16 +93,27 @@ async fn read(session: &Session) -> Result<(), Error> {
 }
 ```
 
-Cloned views retain their data. `timeline()` returns display rows and
-`semantic()` includes messages inside work. Use `UpdateLevel::All` for
-`observations()` and `detail(event_key)`. An invalid predecessor causes
-the feed to reopen. After transport EOF reconnect the client and follow again.
-Explicitly close finished subscriptions. Abandoned leases expire on the host.
+Cloned views retain their data. `timeline()` returns display rows.
+`semantic()` includes the messages and individual items inside work.
+`view.group_members(key)` looks up one group against that same revision.
+It returns `None` if the requested group or any of its members is missing.
+
+For a `Steps` feed, call `feed.set_expanded_groups(&keys).await?` with
+the activity groups to keep open. Passing `&[]` closes them. The host can
+send just the affected rows. Use `feed.load_detail(key)` for a normalized
+display body or `feed.inspect(key)` for explicit source inspection, including
+native records if the host makes them available. Both are async. An `All`
+feed includes every group member, `observations()` and `detail(event_key)`
+in the current window.
+
+An invalid predecessor causes the feed to reopen. After transport EOF
+reconnect the client and follow again. Explicitly close finished subscriptions.
+Abandoned leases expire on the host.
 
 For a shared event loop use `Event::SessionUpdated`, `Event::HistoryReset`
 and `Event::LiveOutputChanged`. The baseline from
 `client.viewer().open_session(request)` and later timeline events both carry
-`SessionDelta`. Call `SessionView::project(None, baseline)` on open and
+`SessionDelta`. Call `SessionView::for_request(None, &request, baseline)` on open and
 `SessionView::project(Some(&current), update)` as changes arrive. Maintain one
 baseline per subscription. Remote clients can also use `client.viewer()` to
 renew or release a subscription.

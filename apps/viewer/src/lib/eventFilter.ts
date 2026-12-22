@@ -1,7 +1,7 @@
-import type { EventSummary } from "./types";
+import type { TimelineItem } from "./types";
 
 /** Filter only known routine records explicitly classified by the backend. */
-export function isBookkeepingEvent(event: EventSummary): boolean {
+export function isBookkeepingEvent(event: TimelineItem): boolean {
   if (event.is_bookkeeping !== true || event.is_error === true) return false;
   switch (event.type) {
     case "session_started":

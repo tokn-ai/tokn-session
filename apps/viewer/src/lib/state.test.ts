@@ -38,9 +38,6 @@ function session(overrides: Partial<SessionSummary> = {}): SessionSummary {
     agent_nickname: null,
     agent_role: null,
     child_count: 0,
-    message_count: null,
-    event_count: null,
-    history_status: null,
     has_unread: false,
     ...overrides,
   };

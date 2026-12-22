@@ -403,7 +403,7 @@ pub(super) fn timeline_entry_event_summary(
   entry: &TimelineEntry,
   events: &Events,
   delegation_targets: &ActivityTargets,
-) -> EventSummary {
+) -> TimelineItem {
   match entry {
     TimelineEntry::Event { source_event_index } => event_summary_with_delegation_targets(
       events,
@@ -419,7 +419,7 @@ pub(super) fn timeline_entry_event_summary(
   }
 }
 
-pub(super) fn trajectory_event_summary(trajectory: &Trajectory, events: &Events) -> EventSummary {
+pub(super) fn trajectory_event_summary(trajectory: &Trajectory, events: &Events) -> TimelineItem {
   let card = trajectory_card_summary(trajectory, events);
   let provider = trajectory
     .entries
@@ -428,7 +428,7 @@ pub(super) fn trajectory_event_summary(trajectory: &Trajectory, events: &Events)
     .unwrap_or(ViewerProvider::Codex);
   let summary = trajectory_summary(&card);
 
-  EventSummary {
+  TimelineItem {
     goal: None,
     model_change: None,
     response_metadata: None,
@@ -636,22 +636,4 @@ fn trajectory_tool_previews(trajectory: &Trajectory) -> Vec<TrajectoryToolPrevie
     .collect();
   previews.reverse();
   previews
-}
-
-pub(super) fn requested_trajectory_offset(
-  cursor: Option<&str>,
-  offset: Option<usize>,
-  start_source_event_index: usize,
-) -> Result<Option<usize>, String> {
-  match (cursor, offset) {
-    (Some(_), Some(_)) => Err("cursor and offset cannot be used together".to_string()),
-    (Some(cursor), None) => {
-      let (cursor_anchor, offset) = decode_trajectory_event_cursor(cursor)?;
-      if cursor_anchor != start_source_event_index {
-        return Err("trajectory cursor does not match the requested trajectory".to_string());
-      }
-      Ok(Some(offset))
-    }
-    (None, offset) => Ok(offset),
-  }
 }

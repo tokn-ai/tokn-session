@@ -1,7 +1,6 @@
 //! Viewer Relay adapter. Covered providers never fall back to local
 //! body reads while a Relay catalog is authoritative, including reconnects.
 mod cache;
-mod managed;
 #[cfg(test)]
 mod runtime_tests;
 mod runtimes;
@@ -17,17 +16,20 @@ use std::{
   time::{Duration, Instant},
 };
 
-use crate::display_session::DisplaySession;
-use crate::service_source::viewport::{Seek, Viewport};
-use crate::{
-  service_client::{Connection, RelaySubscription, load_catalog_from},
-  service_protocol::CatalogEntry,
-};
 use cache::{CachePolicy, SessionPriority};
 use serde::Serialize;
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
-use tokn_session_core::{Provider, SessionHeader};
+#[cfg(test)]
+use tokn_session_core::Provider;
+use tokn_session_core::SessionHeader;
+pub(crate) use tokn_session_service::reading::WindowInfo;
+use tokn_session_service::{
+  protocol::SourceEntry,
+  subscription::{Connection, SessionSubscription, load_catalog_from},
+};
+use tokn_session_source::reader::viewport::{Seek, Viewport};
+use tokn_session_source::window::SessionWindow;
 
 use crate::model::{SessionLocator, ViewerProvider, encode_session_key};
 
@@ -46,41 +48,15 @@ pub struct RelayChange {
   pub reset: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct WindowInfo {
-  pub revision: String,
-  pub event_offset: usize,
-  pub has_earlier: bool,
-  pub generation: String,
-}
-
-struct PreviousSubscription(Option<CancellationToken>);
-
-impl Drop for PreviousSubscription {
-  fn drop(&mut self) {
-    if let Some(cancel) = self.0.take() {
-      cancel.cancel();
-    }
-  }
-}
-
 struct SnapshotIdentity {
-  loaded: Weak<DisplaySession>,
+  loaded: Weak<SessionWindow>,
   window: WindowInfo,
   reading: bool,
 }
 
-/// Earlier history is optional. A failed request belongs to the waiting
-/// page, while the live subscription continues serving the last good image.
-struct EarlierRead {
-  before: usize,
-  error: Option<String>,
-}
-
 struct CachedSession {
-  earlier: Option<EarlierRead>,
-  loaded: Option<Arc<DisplaySession>>,
-  displayed: Option<Arc<DisplaySession>>,
+  loaded: Option<Arc<SessionWindow>>,
+  displayed: Option<Arc<SessionWindow>>,
   error: Option<String>,
   generation: String,
   window: WindowInfo,
@@ -103,21 +79,20 @@ struct State {
   connection_cancel: CancellationToken,
   active_endpoint: Option<String>,
   connection: Option<Connection>,
+  local: Option<Connection>,
   providers: Vec<ViewerProvider>,
-  entries: Option<Vec<CatalogEntry>>,
+  entries: Option<Vec<SourceEntry>>,
   sessions: HashMap<SessionLocator, CachedSession>,
   cache: CachePolicy,
   instance_id: String,
-  managed_pid: Option<u32>,
   started_at_ms: Option<i64>,
 }
 
 pub struct ViewerRelay {
   owner: crate::runtimes::RuntimeOwnership,
-  index: Option<Arc<tokn_session_index::SessionIndex>>,
-  pub(crate) index_wakes: broadcast::Sender<(ViewerProvider, PathBuf)>,
+  index: Arc<tokn_session_index::SessionIndex>,
+  pub(crate) index_scope_changed: Notify,
   pub configure_lock: tokio::sync::Mutex<()>,
-  managed_lock: tokio::sync::Mutex<()>,
   state: Mutex<State>,
   ready: Condvar,
   prefetch_wake: Notify,
@@ -126,24 +101,25 @@ pub struct ViewerRelay {
 }
 
 impl ViewerRelay {
-  pub fn new() -> Arc<Self> {
-    Self::with_index(None)
+  #[cfg(test)]
+  pub(crate) fn new() -> Arc<Self> {
+    Self::with_index(Arc::new(tokn_session_index::SessionIndex::open_in_memory().unwrap()))
   }
 
-  pub(crate) fn with_index(index: Option<Arc<tokn_session_index::SessionIndex>>) -> Arc<Self> {
+  #[cfg(test)]
+  pub(crate) fn with_index(index: Arc<tokn_session_index::SessionIndex>) -> Arc<Self> {
     Self::with_host(index, crate::runtimes::RuntimeOwnership::Viewer)
   }
 
   pub(crate) fn with_host(
-    index: Option<Arc<tokn_session_index::SessionIndex>>,
+    index: Arc<tokn_session_index::SessionIndex>,
     owner: crate::runtimes::RuntimeOwnership,
   ) -> Arc<Self> {
     Arc::new(Self {
       owner,
       index,
-      index_wakes: broadcast::channel(256).0,
+      index_scope_changed: Notify::new(),
       configure_lock: tokio::sync::Mutex::new(()),
-      managed_lock: tokio::sync::Mutex::new(()),
       state: Mutex::new(State {
         settings: RelaySettings::default(),
         phase: "starting".into(),
@@ -154,12 +130,12 @@ impl ViewerRelay {
         connection_cancel: CancellationToken::new(),
         active_endpoint: None,
         connection: None,
+        local: None,
         providers: Vec::new(),
         entries: None,
         sessions: HashMap::new(),
         cache: CachePolicy::default(),
         instance_id: uuid::Uuid::new_v4().to_string(),
-        managed_pid: None,
         started_at_ms: None,
       }),
       ready: Condvar::new(),
@@ -167,6 +143,21 @@ impl ViewerRelay {
       changes: broadcast::channel(128).0,
       closed: AtomicBool::new(false),
     })
+  }
+
+  pub async fn shutdown(&self) {
+    self.closed.store(true, Ordering::Release);
+    let mut state = self.state.lock().unwrap();
+    state.epoch += 1;
+    state.cancel.cancel();
+    state.connection_cancel.cancel();
+    state.active_endpoint = None;
+    state.connection = None;
+    state.local = None;
+    state.sessions.clear();
+    state.started_at_ms = None;
+    state.phase = "stopped".into();
+    self.ready.notify_all();
   }
 
   pub fn status(&self) -> RelayStatus {
@@ -199,12 +190,17 @@ impl ViewerRelay {
       return Err("The session reader is shutting down".into());
     }
     settings.validate()?;
-    // Prepare the core reader before publishing Automatic mode. No provider
-    // history is read here, and feed startup must not gate snapshot requests.
-    let snapshots = if settings.mode != RelayMode::External && self.index.is_some() {
-      Some(self.snapshot_service(settings.include_native)?)
-    } else {
-      None
+    // The local service owns every provider unless the selected external
+    // endpoint explicitly advertises it. Configuration never reads bodies.
+    let mut config = tokn_session_source::default_config(settings.include_native)?;
+    config.poll_interval = Duration::from_millis(500);
+    let embedded = Connection::Embedded(tokn_session_service::server::Service::from_index(
+      config,
+      self.index.clone(),
+    )?);
+    let (connection, local) = match settings.mode {
+      RelayMode::Automatic => (Some(embedded), None),
+      RelayMode::External => (None, Some(embedded)),
     };
     let (epoch, cancel, reset) = {
       let mut state = self.state.lock().unwrap();
@@ -221,59 +217,44 @@ impl ViewerRelay {
       for session in state.sessions.values() {
         session.cancel.cancel();
       }
-      // Explicit source changes clear snapshots. Child crash/restart does not.
+      // An explicit source change retires old windows. A reader restart keeps them visible.
       let reset = !preserve_sessions && (state.settings != settings || state.entries.is_none());
-      if reset || (!preserve_sessions && settings.mode == RelayMode::Local) {
+      if reset {
         state.entries = None;
         state.providers.clear();
         state.sessions.clear();
       }
-      if (settings.mode != RelayMode::Local || snapshots.is_some()) && state.entries.is_none() {
-        state.providers = tokn_session_relay::PROVIDERS
-          .into_iter()
-          .filter_map(viewer_provider)
-          .collect();
-      }
-      if settings.mode == RelayMode::Local && snapshots.is_none() {
-        state.providers.clear();
+      if state.entries.is_none() {
+        state.providers = ViewerProvider::ALL.to_vec();
       }
       state.epoch += 1;
       state.instance_id = uuid::Uuid::new_v4().to_string();
-      state.managed_pid = None;
-      state.started_at_ms = snapshots.as_ref().map(|_| crate::runtimes::now_ms());
+      state.started_at_ms = connection.as_ref().map(|_| crate::runtimes::now_ms());
       state.cancel = CancellationToken::new();
       state.connection_cancel = state.cancel.child_token();
-      state.active_endpoint = snapshots.as_ref().map(|_| "embedded".into());
-      state.connection = snapshots.map(Connection::Embedded);
+      state.active_endpoint = connection.as_ref().map(|_| "embedded".into());
+      state.connection = connection;
+      state.local = local;
       state.native = state.connection.is_some() && settings.include_native;
       state.settings = settings.clone();
       state.phase = match settings.mode {
-        RelayMode::Automatic if state.connection.is_some() => "live",
-        RelayMode::Automatic => "starting",
+        RelayMode::Automatic => "live",
         RelayMode::External => "connecting",
-        RelayMode::Local => "local",
       }
       .into();
       state.error = None;
       self.ready.notify_all();
       (state.epoch, state.cancel.clone(), reset)
     };
+    self.index_scope_changed.notify_one();
     self.notify(None, reset);
     let maintenance = self.clone();
     let maintenance_cancel = cancel.clone();
     tokio::spawn(async move {
       maintenance.cache_loop(epoch, maintenance_cancel).await;
     });
-    match settings.mode {
-      RelayMode::Automatic if self.index.is_some() => {}
-      RelayMode::Automatic => {
-        let manager = self.clone();
-        tokio::task::spawn(async move {
-          manager.run_managed(epoch, cancel, settings.include_native).await;
-        });
-      }
-      RelayMode::External => self.connect_endpoint(settings.endpoint, epoch),
-      RelayMode::Local => {}
+    if settings.mode == RelayMode::External {
+      self.connect_endpoint(settings.endpoint, epoch);
     }
     if preserve_sessions {
       let retained: Vec<_> = self
@@ -287,25 +268,37 @@ impl ViewerRelay {
       for (locator, priority) in retained {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-          let _ = manager.ensure_session(&locator, priority, None);
+          let _ = manager.ensure_session(&locator, priority);
         });
       }
     }
     Ok(())
   }
 
-  /// The indexed viewer already owns source readers and native file watches.
-  /// Wake those readers directly rather than parsing a second live-feed copy.
-  pub(crate) async fn wake_sources(&self) {
+  /// File and database changes affect only readers of that storage.
+  pub(crate) async fn wake_sources(&self, wake: &crate::service::SessionIndexWake) {
+    use crate::service::SessionIndexWake;
     let service = {
       let state = self.state.lock().unwrap();
-      match &state.connection {
-        Some(Connection::Embedded(service)) => Some(service.clone()),
-        _ => None,
+      match state.local.as_ref().or(state.connection.as_ref()) {
+        Some(Connection::Embedded(service)) => service.clone(),
+        _ => return,
       }
     };
-    if let Some(service) = service {
-      service.invalidate().await;
+    match wake {
+      SessionIndexWake::FullCatalog => service.invalidate().await,
+      SessionIndexWake::ProviderCatalog(providers) => {
+        service.wake_matching(|entry| providers.contains(&entry.provider)).await
+      }
+      SessionIndexWake::ChangedFiles(paths) => {
+        service
+          .wake_matching(|entry| {
+            paths
+              .get(&entry.provider)
+              .is_some_and(|changed| changed.contains(&entry.header.path))
+          })
+          .await
+      }
     }
   }
 
@@ -315,10 +308,7 @@ impl ViewerRelay {
       state.phase = "failed".into();
       state.error = Some(error);
       // Never silently read a different source when saved settings are invalid.
-      state.providers = tokn_session_relay::PROVIDERS
-        .into_iter()
-        .filter_map(viewer_provider)
-        .collect();
+      state.providers = ViewerProvider::ALL.to_vec();
     }
     self.notify(None, false);
   }
@@ -355,22 +345,37 @@ impl ViewerRelay {
         result = load_catalog_from(&connection) => result,
       };
       let mut changed_sources = Vec::new();
-      let (changed, first_catalog, resume) = {
+      let (changed, scope_changed, resume) = {
         let mut state = self.state.lock().unwrap();
         if state.epoch != epoch || cancel.is_cancelled() {
           return;
         }
-        let before = serde_json::to_vec(&state.entries).ok();
+        let mut headers_changed = false;
+        let mut coverage_changed = false;
         let had_catalog = state.entries.is_some();
         let was_live = state.phase == "live";
         let old_error = state.error.clone();
         match result {
           Ok(catalog) => {
-            state.providers = catalog.providers.iter().filter_map(|p| viewer_provider(*p)).collect();
+            coverage_changed = state.providers != catalog.providers;
+            if had_catalog && coverage_changed {
+              let previous = state.providers.clone();
+              state.sessions.retain(|locator, session| {
+                let same = previous.contains(&locator.provider) == catalog.providers.contains(&locator.provider);
+                if !same {
+                  session.cancel.cancel();
+                }
+                same
+              });
+            }
+            state.providers = catalog.providers;
             state.native = catalog.native;
             // Catalog failures keep the last complete catalog rather than
             // presenting partial discovery as authoritative deletion.
-            if catalog.warnings.is_empty() || state.entries.is_none() {
+            if (catalog.warnings.is_empty() || state.entries.is_none())
+              && state.entries.as_ref() != Some(&catalog.entries)
+            {
+              headers_changed = true;
               if let Some(previous) = &state.entries {
                 let previous: HashMap<_, _> = previous.iter().map(|entry| (&entry.key, entry)).collect();
                 changed_sources.extend(
@@ -384,10 +389,7 @@ impl ViewerRelay {
                           || old.header.path != entry.header.path
                       })
                     })
-                    .filter_map(|entry| {
-                      viewer_provider(entry.provider)
-                        .map(|provider| (provider, entry.header.path.clone(), entry.header.id.clone()))
-                    }),
+                    .map(|entry| (entry.provider, entry.header.path.clone(), entry.header.id.clone())),
                 );
               }
               state.entries = Some(catalog.entries);
@@ -412,8 +414,8 @@ impl ViewerRelay {
           Vec::new()
         };
         (
-          before != serde_json::to_vec(&state.entries).ok() || became_live || old_error != state.error,
-          !had_catalog && state.entries.is_some(),
+          coverage_changed || headers_changed || became_live || old_error != state.error,
+          coverage_changed || (!had_catalog && state.entries.is_some()),
           resume,
         )
       };
@@ -421,15 +423,18 @@ impl ViewerRelay {
       for (provider, path, session_id) in changed_sources {
         self.changed_session_source(provider, &path, Some(&session_id));
       }
+      if scope_changed {
+        self.index_scope_changed.notify_one();
+      }
       if changed {
-        self.notify(None, first_catalog);
+        self.notify(None, scope_changed);
       }
       for locator in resume {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
           let priority = manager.state.lock().unwrap().sessions.get(&locator).map(|s| s.priority);
           if let Some(priority) = priority {
-            let _ = manager.ensure_session(&locator, priority, None);
+            let _ = manager.ensure_session(&locator, priority);
           }
         });
       }
@@ -437,8 +442,17 @@ impl ViewerRelay {
     }
   }
 
+  /// Until the first external handshake all providers belong to that source.
+  /// Afterwards the indexer owns each provider the endpoint did not offer.
+  pub(crate) fn needs_local_index(&self) -> bool {
+    let state = self.state.lock().unwrap();
+    state.settings.mode == RelayMode::Automatic
+      || (state.entries.is_some() && ViewerProvider::ALL.iter().any(|p| !state.providers.contains(p)))
+  }
+
   pub fn covers(&self, provider: ViewerProvider) -> bool {
-    self.state.lock().unwrap().providers.contains(&provider)
+    let state = self.state.lock().unwrap();
+    state.providers.contains(&provider) || (state.local.is_some() && state.entries.is_some())
   }
 
   pub(crate) fn external_catalog_covers(&self, provider: ViewerProvider) -> bool {
@@ -459,17 +473,12 @@ impl ViewerRelay {
       .as_ref()
       .into_iter()
       .flatten()
-      .filter(|entry| viewer_provider(entry.provider) == Some(provider))
+      .filter(|entry| entry.provider == provider)
       .map(|entry| entry.header.clone())
       .collect()
   }
 
-  fn ensure_session(
-    self: &Arc<Self>,
-    locator: &SessionLocator,
-    priority: SessionPriority,
-    before_event: Option<usize>,
-  ) -> Result<(), String> {
+  fn ensure_session(self: &Arc<Self>, locator: &SessionLocator, priority: SessionPriority) -> Result<(), String> {
     let mut state = self.state.lock().unwrap();
     state.expire_views(Instant::now());
     if priority == SessionPriority::Explicit
@@ -478,19 +487,12 @@ impl ViewerRelay {
       session.priority = priority;
       session.accessed = Instant::now();
     }
-    if let Some(before) = before_event
-      && let Some(session) = state.sessions.get(locator)
-      && !session.cancel.is_cancelled()
-      && let Some(earlier) = session.earlier.as_ref().filter(|read| read.error.is_none())
-    {
-      return if earlier.before == before {
-        Ok(())
-      } else {
-        Err("Another history page is loading".into())
-      };
-    }
-    let should_start = state.connection.is_some()
-      && (before_event.is_some() || state.sessions.get(locator).is_none_or(|s| s.cancel.is_cancelled()));
+    let use_local = state.local.is_some() && state.entries.is_some() && !state.providers.contains(&locator.provider);
+    let connection = if use_local { &state.local } else { &state.connection };
+    let Some(connection) = connection.clone() else {
+      return Ok(());
+    };
+    let should_start = state.sessions.get(locator).is_none_or(|s| s.cancel.is_cancelled());
     if !should_start {
       return Ok(());
     }
@@ -500,19 +502,18 @@ impl ViewerRelay {
     {
       return Ok(());
     }
-    let entry =
-      if let (RelayMode::Automatic | RelayMode::Local, Some(index)) = (state.settings.mode, self.index.as_ref()) {
-        crate::index_queries::snapshot_entry(index, locator)?
-      } else {
-        state
-          .entries
-          .as_ref()
-          .into_iter()
-          .flatten()
-          .find(|entry| matches_locator(entry, locator))
-          .cloned()
-      }
-      .ok_or("Session is no longer in the index")?;
+    let entry = if use_local || state.settings.mode == RelayMode::Automatic {
+      tokn_session_service::index::snapshot_entry(&self.index, locator)?
+    } else {
+      state
+        .entries
+        .as_ref()
+        .into_iter()
+        .flatten()
+        .find(|entry| matches_locator(entry, locator))
+        .cloned()
+    }
+    .ok_or("Session is no longer in the index")?;
     if !state.sessions.contains_key(locator) && !state.admit(locator, priority) {
       return if priority == SessionPriority::Background {
         Ok(())
@@ -522,12 +523,7 @@ impl ViewerRelay {
     }
     let cancel = state.connection_cancel.child_token();
     let old = state.sessions.remove(locator);
-    let retain_from = old
-      .as_ref()
-      .and_then(|session| session.loaded.as_ref().map(|_| session.window.event_offset));
-    let previous_cancel = old.as_ref().map(|s| s.cancel.clone());
     let mut session = old.unwrap_or_else(|| CachedSession {
-      earlier: None,
       loaded: None,
       displayed: None,
       error: None,
@@ -542,7 +538,6 @@ impl ViewerRelay {
       last_activity: Instant::now(),
     });
     session.cancel = cancel.clone();
-    session.earlier = before_event.map(|before| EarlierRead { before, error: None });
     session.error = None;
     if priority == SessionPriority::Explicit {
       session.priority = priority;
@@ -553,36 +548,22 @@ impl ViewerRelay {
       state.cache.record_prefetch(locator, Instant::now());
     }
     let manager = self.clone();
-    let connection = state.connection.clone().expect("active connection checked above");
     let epoch = state.epoch;
     let locator = locator.clone();
     tokio::task::spawn(async move {
       manager
-        .session_loop(
-          connection,
-          entry.key,
-          locator,
-          epoch,
-          cancel,
-          retain_from,
-          before_event,
-          previous_cancel,
-        )
+        .session_loop(connection, entry.key, locator, epoch, cancel)
         .await;
     });
     Ok(())
   }
 
-  pub(crate) fn load(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<DisplaySession>, String> {
-    self.ensure_session(locator, SessionPriority::Explicit, None)?;
-    self.wait_for_snapshot(locator, None)
+  pub(crate) fn load(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
+    self.ensure_session(locator, SessionPriority::Explicit)?;
+    self.wait_for_snapshot(locator)
   }
 
-  fn wait_for_snapshot(
-    &self,
-    locator: &SessionLocator,
-    before_event: Option<usize>,
-  ) -> Result<Arc<DisplaySession>, String> {
+  fn wait_for_snapshot(&self, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
     let mut state = self.state.lock().unwrap();
     let deadline = Instant::now() + Duration::from_secs(12);
     let epoch = state.epoch;
@@ -595,26 +576,12 @@ impl ViewerRelay {
         .clone()
         .unwrap_or_else(|| "Waiting for Relay; retry once it is live".into());
       let session = state.sessions.get_mut(locator).ok_or_else(|| unavailable.clone())?;
-      let expanded = before_event.is_some_and(|before| {
-        session.loaded.is_some() && (session.window.event_offset < before || !session.window.has_earlier)
-      });
-      if session.displayed.is_none() || expanded {
+      if session.displayed.is_none() {
         session.displayed = session.loaded.clone();
         session.displayed_bytes = session.estimated_bytes;
       }
-      if (before_event.is_none() || expanded)
-        && let Some(loaded) = &session.displayed
-      {
+      if let Some(loaded) = &session.displayed {
         return Ok(loaded.clone());
-      }
-      if let Some(before) = before_event
-        && let Some(error) = session
-          .earlier
-          .as_ref()
-          .filter(|read| read.before == before)
-          .and_then(|read| read.error.as_ref())
-      {
-        return Err(error.clone());
       }
       if let Some(error) = &session.error {
         return Err(error.clone());
@@ -630,25 +597,7 @@ impl ViewerRelay {
     }
   }
 
-  pub(crate) fn load_earlier(
-    self: &Arc<Self>,
-    locator: &SessionLocator,
-    before_event: usize,
-  ) -> Result<Arc<DisplaySession>, String> {
-    self.load(locator)?;
-    {
-      let state = self.state.lock().unwrap();
-      let session = state.sessions.get(locator).ok_or("Session unloaded; reopen it")?;
-      if !session.window.has_earlier || session.window.event_offset < before_event {
-        drop(state);
-        return self.advance(locator);
-      }
-    }
-    self.ensure_session(locator, SessionPriority::Explicit, Some(before_event))?;
-    self.wait_for_snapshot(locator, Some(before_event))
-  }
-
-  pub(crate) fn window_info(&self, locator: &SessionLocator, loaded: &Arc<DisplaySession>) -> Option<WindowInfo> {
+  pub(crate) fn window_info(&self, locator: &SessionLocator, loaded: &Arc<SessionWindow>) -> Option<WindowInfo> {
     let state = self.state.lock().ok()?;
     let session = state.sessions.get(locator)?;
     session.identities.iter().find_map(|identity| {
@@ -663,21 +612,12 @@ impl ViewerRelay {
   pub(crate) fn viewport(
     &self,
     locator: &SessionLocator,
-    tail: &DisplaySession,
+    tail: &SessionWindow,
     info: &WindowInfo,
     seek: Seek,
   ) -> Result<Viewport, String> {
-    if let Some(source) = &tail.source {
-      let reader = source
-        .reader
-        .upgrade()
-        .ok_or("Session reader unavailable; refresh before paging")?;
-      return reader.lock().map_err(|_| "Session reader lock poisoned")?.viewport(
-        tail,
-        &info.generation,
-        info.event_offset,
-        seek,
-      );
+    if tail.source.is_some() {
+      return info.viewport(tail, seek);
     }
     let (connection, key) = {
       let state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
@@ -689,26 +629,17 @@ impl ViewerRelay {
         .ok_or("Session is no longer in the index")?;
       (connection, entry.key.clone())
     };
-    let generation = info.generation.clone();
+    let info = info.clone();
+    let locator = locator.clone();
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let read = tokio::spawn(async move {
-      let page = RelaySubscription::read_window(&connection, key, generation, seek).await;
+      let page = info.remote_viewport(&connection, key, &locator, seek).await;
       let _ = sender.send(page);
     });
-    let (snapshot, anchor, next) = receiver.recv_timeout(Duration::from_secs(12)).map_err(|_| {
+    receiver.recv_timeout(Duration::from_secs(12)).map_err(|_| {
       read.abort();
       "Timed out waiting for a Relay page"
-    })??;
-    if snapshot.loaded.reference.id != locator.session_id || snapshot.loaded.reference.path != locator.source_path {
-      return Err("Relay page does not belong to this session".into());
-    }
-    Ok(Viewport {
-      display: Arc::new(DisplaySession::new(snapshot.loaded, None)),
-      start: snapshot.event_offset,
-      anchor,
-      has_earlier: snapshot.has_earlier,
-      next,
-    })
+    })?
   }
 
   /// Subscriptions own their reading windows. The relay keeps weak lookup
@@ -716,7 +647,7 @@ impl ViewerRelay {
   pub(crate) fn remember_window(
     &self,
     locator: &SessionLocator,
-    loaded: &Arc<DisplaySession>,
+    loaded: &Arc<SessionWindow>,
     window: WindowInfo,
   ) -> Result<(), String> {
     let mut state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
@@ -734,7 +665,7 @@ impl ViewerRelay {
     Ok(())
   }
 
-  pub(crate) fn reading_at(&self, locator: &SessionLocator, position: usize) -> Option<Arc<DisplaySession>> {
+  pub(crate) fn reading_at(&self, locator: &SessionLocator, position: usize) -> Option<Arc<SessionWindow>> {
     let state = self.state.lock().ok()?;
     let session = state.sessions.get(locator)?;
     // The same slot may also occur on a paused tab's last page. The
@@ -761,7 +692,7 @@ impl ViewerRelay {
 
   /// A duplicate wake can arrive after open has already advanced the display.
   /// Only the exact immutable image is reusable, and only while healthy.
-  pub(crate) fn is_current_display(&self, locator: &SessionLocator, image: &Weak<DisplaySession>) -> bool {
+  pub(crate) fn is_current_display(&self, locator: &SessionLocator, image: &Weak<SessionWindow>) -> bool {
     let Some(image) = image.upgrade() else { return false };
     let Ok(state) = self.state.lock() else { return false };
     state.sessions.get(locator).is_some_and(|session| {
@@ -791,38 +722,15 @@ impl ViewerRelay {
     locator: SessionLocator,
     epoch: u64,
     cancel: CancellationToken,
-    retain_from: Option<usize>,
-    before_event: Option<usize>,
-    previous_cancel: Option<CancellationToken>,
   ) {
-    let mut previous_cancel = PreviousSubscription(previous_cancel);
-    let mut earlier = before_event;
     loop {
-      let before_event = earlier.take();
       let result = tokio::select! {
         _ = cancel.cancelled() => return,
-        result = self.consume_session(&connection, &key, &locator, epoch, &cancel, retain_from, before_event, &mut previous_cancel.0) => result,
+        result = self.consume_session(&connection, &key, &locator, epoch, &cancel) => result,
       };
       if let Err(error) = result {
         let mut state = self.state.lock().unwrap();
         if state.epoch != epoch || cancel.is_cancelled() {
-          return;
-        }
-        // Once this follower has published, any pending page belongs to a
-        // newer request. A later transport failure must not clear that read.
-        let pending_page = before_event.filter(|_| previous_cancel.0.is_some());
-        if let Some(before) = pending_page
-          && let Some(previous) = previous_cancel.0.take().filter(|token| !token.is_cancelled())
-          && let Some(session) = state.sessions.get_mut(&locator)
-        {
-          // No replacement snapshot committed. Keep the original follower.
-          session.cancel = previous;
-          session.earlier = Some(EarlierRead {
-            before,
-            error: Some(error),
-          });
-          drop(state);
-          self.ready.notify_all();
           return;
         }
         if state
@@ -838,9 +746,6 @@ impl ViewerRelay {
           return;
         }
         let changed = if let Some(session) = state.sessions.get_mut(&locator) {
-          if pending_page.is_some() {
-            session.earlier = None;
-          }
           let changed = session.error.as_deref() != Some(error.as_str());
           session.error = Some(error);
           changed
@@ -864,34 +769,10 @@ impl ViewerRelay {
     locator: &SessionLocator,
     epoch: u64,
     cancel: &CancellationToken,
-    retain_from: Option<usize>,
-    before_event: Option<usize>,
-    previous_cancel: &mut Option<CancellationToken>,
   ) -> Result<(), String> {
-    let (retain_from, retained) = {
-      let state = self.state.lock().unwrap();
-      let session = state.sessions.get(locator).filter(|s| s.loaded.is_some());
-      let retained = session.and_then(|s| {
-        if !matches!(connection, Connection::Embedded(_)) || before_event.is_none() {
-          return None;
-        }
-        Some(crate::service_client::RetainedWindow {
-          generation: s.generation.clone(),
-          revision: s.window.revision.parse().ok()?,
-          event_offset: s.window.event_offset,
-          events: s.loaded.as_ref()?.events.clone(),
-        })
-      });
-      (session.map(|s| s.window.event_offset).or(retain_from), retained)
-    };
-    let local = crate::service_client::LocalWindow {
-      display_only: true,
-      retained,
-    };
-    let mut subscription = RelaySubscription::open_window(connection, key, retain_from, before_event, local).await?;
-    let mut opening_earlier = before_event.is_some();
+    let mut subscription = SessionSubscription::follow(connection, key).await?;
     loop {
-      let (snapshot, source) = subscription.next_display().await?;
+      let snapshot = subscription.next_window().await?;
       let reset = {
         let mut state = self.state.lock().unwrap();
         if state.epoch != epoch || cancel.is_cancelled() {
@@ -900,17 +781,12 @@ impl ViewerRelay {
         let Some(session) = state.sessions.get_mut(locator) else {
           return Ok(());
         };
-        let reset = !session.generation.is_empty() && session.generation != snapshot.generation;
+        let reset = !session.generation.is_empty() && session.generation != snapshot.info.generation;
         let first_explicit = session.loaded.is_none() && session.priority == SessionPriority::Explicit;
-        session.generation = snapshot.generation.clone();
-        session.window = WindowInfo {
-          revision: snapshot.revision.clone(),
-          event_offset: snapshot.event_offset,
-          has_earlier: snapshot.has_earlier,
-          generation: snapshot.generation,
-        };
+        session.generation = snapshot.info.generation.clone();
+        session.window = snapshot.info;
         session.estimated_bytes = snapshot.estimated_bytes;
-        let loaded = Arc::new(DisplaySession::new(snapshot.loaded, source));
+        let loaded = snapshot.display;
         session.identities.retain(|identity| identity.loaded.strong_count() > 0);
         session.identities.push(SnapshotIdentity {
           loaded: Arc::downgrade(&loaded),
@@ -919,13 +795,6 @@ impl ViewerRelay {
         });
         session.loaded = Some(loaded);
         session.error = None;
-        if opening_earlier {
-          session.earlier = None;
-          opening_earlier = false;
-        }
-        if let Some(previous) = previous_cancel.take() {
-          previous.cancel();
-        }
         state.enforce_budget(first_explicit.then_some(locator));
         reset
       };
@@ -938,7 +807,7 @@ impl ViewerRelay {
     &self,
     locator: &SessionLocator,
     index: usize,
-    inspection: &mut crate::display_session::Inspection<'_>,
+    inspection: &mut tokn_session_source::window::Inspection<'_>,
   ) -> Result<Option<serde_json::Value>, String> {
     let state = self.state.lock().map_err(|_| "Session cache lock poisoned")?;
     if !state.sessions.get(locator).is_some_and(|session| {
@@ -960,7 +829,7 @@ impl ViewerRelay {
 
   /// Only newest-page requests advance the displayed snapshot. Pagination,
   /// expanded trajectories and Inspector requests remain on that same image.
-  pub(crate) fn advance(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<DisplaySession>, String> {
+  pub(crate) fn advance(self: &Arc<Self>, locator: &SessionLocator) -> Result<Arc<SessionWindow>, String> {
     self.load(locator)?;
     let mut state = self.state.lock().unwrap();
     let session = state
@@ -981,23 +850,10 @@ impl ViewerRelay {
   }
 }
 
-fn matches_locator(entry: &CatalogEntry, locator: &SessionLocator) -> bool {
-  viewer_provider(entry.provider) == Some(locator.provider)
+fn matches_locator(entry: &SourceEntry, locator: &SessionLocator) -> bool {
+  entry.provider == locator.provider
     && entry.header.path == locator.source_path
     && entry.header.id == locator.session_id
-}
-
-fn viewer_provider(provider: Provider) -> Option<ViewerProvider> {
-  match provider {
-    Provider::Codex => Some(ViewerProvider::Codex),
-    Provider::Pi => Some(ViewerProvider::Pi),
-    Provider::OpenCode => Some(ViewerProvider::OpenCode),
-    Provider::ZCode => Some(ViewerProvider::ZCode),
-    Provider::Qoder => Some(ViewerProvider::Qoder),
-    Provider::Grok => Some(ViewerProvider::Grok),
-    Provider::WorkBuddy => Some(ViewerProvider::WorkBuddy),
-    Provider::Dsh => Some(ViewerProvider::Dsh),
-  }
 }
 
 pub fn read_settings(path: &PathBuf) -> Result<RelaySettings, String> {
@@ -1021,10 +877,10 @@ pub fn write_settings(path: &PathBuf, settings: &RelaySettings) -> Result<(), St
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::service_protocol::DEFAULT_SERVICE_ENDPOINT;
-  use crate::service_server::serve_listener;
   use std::{fs::OpenOptions, io::Write};
-  use tokn_session_relay::{ProviderRoot, RelayConfig};
+  use tokn_session_service::protocol::DEFAULT_SERVICE_ENDPOINT;
+  use tokn_session_service::server::serve_listener;
+  use tokn_session_source::{FeedConfig, ProviderRoot};
 
   #[test]
   fn saves_settings_and_rejects_nonlocal_endpoint_without_overwriting() {
@@ -1078,7 +934,7 @@ mod tests {
       .await
       .unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Codex, root.path().into())]);
     config.poll_interval = Duration::from_millis(20);
     let server = tokio::spawn(serve_listener(listener, config));
     let manager = ViewerRelay::new();
@@ -1110,7 +966,11 @@ mod tests {
       let info = load.window_info(&key, &initial).unwrap();
       assert!(info.has_earlier);
       let follower = load.state.lock().unwrap().sessions[&key].cancel.clone();
-      assert!(load.load_earlier(&key, info.event_offset).is_err());
+      assert!(
+        load
+          .viewport(&key, &initial, &info, Seek::Before(info.event_offset))
+          .is_err()
+      );
       (initial, info, follower)
     })
     .await
@@ -1152,7 +1012,7 @@ mod tests {
     std::fs::write(&path, format!("{HEADER}{MESSAGE}")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.include_native = true;
     config.poll_interval = Duration::from_millis(20);
     let server = tokio::spawn(serve_listener(listener, config.clone()));
@@ -1173,7 +1033,13 @@ mod tests {
     .await
     .unwrap();
     assert!(manager.covers(ViewerProvider::Pi));
-    assert!(!manager.covers(ViewerProvider::Codex));
+    assert!(manager.needs_local_index());
+    assert!(manager.external_catalog_covers(ViewerProvider::Pi));
+    assert!(!manager.external_catalog_covers(ViewerProvider::Codex));
+    assert!(
+      manager.covers(ViewerProvider::Codex),
+      "other providers use the embedded reader"
+    );
     let locator = SessionLocator {
       version: 1,
       provider: ViewerProvider::Pi,
@@ -1267,18 +1133,18 @@ mod tests {
     manager
       .configure(RelaySettings {
         endpoint,
-        mode: RelayMode::Local,
+        mode: RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
     manager
       .configure(RelaySettings {
         endpoint: "tcp://127.0.0.1:1".into(),
-        mode: RelayMode::Local,
+        mode: RelayMode::Automatic,
         ..Default::default()
       })
       .unwrap();
-    assert!(!manager.covers(ViewerProvider::Pi));
+    assert!(manager.covers(ViewerProvider::Pi));
     assert!(
       manager.load(&locator).is_err(),
       "different services never share cached snapshots"
@@ -1296,7 +1162,7 @@ mod tests {
     std::fs::write(&path, format!("{HEADER}{MESSAGE}")).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(Provider::Pi, root.path().into())]);
     config.poll_interval = Duration::from_millis(20);
     let server = tokio::spawn(serve_listener(listener, config));
     let manager = ViewerRelay::new();

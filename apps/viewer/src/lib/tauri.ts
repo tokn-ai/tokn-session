@@ -5,15 +5,12 @@ import type {
   RelaySettings, RelayStatus, RelayChange,
   AcknowledgeSessionAttentionRequest,
   AcknowledgeSessionAttentionResponse,
-  EventPageResponse,
   ListSessionChildrenRequest,
   ListSessionChildrenResponse,
   ListSessionsRequest,
   ListSessionsResponse,
-  LoadEventDetailRequest,
+  SessionItemRequest,
   EventDetail,
-  LoadEventPageRequest,
-  LoadTrajectoryEventPageRequest,
   SessionViewRequest,
   SessionIndexChangedEvent,
   SessionIndexProgress,
@@ -25,7 +22,6 @@ import type {
   SessionSubscriptionRenewal,
   SubmitSessionInputRequest,
   SubmitSessionInputResponse,
-  TrajectoryEventPageResponse,
   TranslationStatus,
   TranslateTextRequest,
   TranslateTextResponse,
@@ -277,24 +273,9 @@ export function updateSessionView(request: SessionViewRequest, send: CommandInvo
   return send<void>("update_session_view", { request });
 }
 
-export function loadEventPage(request: LoadEventPageRequest, send: CommandInvoker = invoke): Promise<EventPageResponse> {
-  return send<EventPageResponse>("load_event_page", { request });
-}
-
-export function loadTrajectoryEventPage(
-  request: LoadTrajectoryEventPageRequest,
-  send: CommandInvoker = invoke,
-): Promise<TrajectoryEventPageResponse> {
-  return send<TrajectoryEventPageResponse>("load_trajectory_event_page", { request });
-}
-
-export function loadEventDetail(request: LoadEventDetailRequest, send: CommandInvoker = invoke): Promise<EventDetail> {
-  return send<EventDetail>("load_event_detail", { request });
-}
-
 /**
  * Advances the local seen cursor only through the attention revision that was
- * included in an event page the UI actually accepted.
+ * included in the revision the UI actually accepted.
  */
 export function acknowledgeSessionAttention(
   request: AcknowledgeSessionAttentionRequest,
@@ -350,10 +331,10 @@ export function openSession(request: import("./types").OpenSessionRequest, send:
 export async function releaseSession({ session_key, subscription_id }: import("./types").ReleaseSessionRequest, send: CommandInvoker = invoke): Promise<void> {
   await send("release_session", { request: { session_key, subscription_id } });
 }
-export function loadToolDetails(request: LoadEventDetailRequest, send: CommandInvoker = invoke): Promise<EventDetail> {
-  return send("load_session_details", { request: { kind: "tool", request } });
+export function loadSessionDetails(request: SessionItemRequest, send: CommandInvoker = invoke): Promise<EventDetail> {
+  return send("load_session_details", { request });
 }
-export function inspectSessionEvent(request: LoadEventDetailRequest, send: CommandInvoker = invoke): Promise<EventDetail> {
+export function inspectSessionEvent(request: SessionItemRequest, send: CommandInvoker = invoke): Promise<EventDetail> {
   return send("inspect_session_event", { request });
 }
 export function renewSessionSubscriptions(ids: string[], send: CommandInvoker = invoke): Promise<SessionSubscriptionRenewal> {

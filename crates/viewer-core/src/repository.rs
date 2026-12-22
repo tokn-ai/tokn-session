@@ -1,10 +1,10 @@
-pub(crate) mod activity;
-use activity::{Activity, ActivityReaders};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tokn_session_engine::Activity;
+use tokn_session_source::activity::ActivityReaders;
 
 use tokn_session_client::{AgentClient, SessionHeader};
-use tokn_session_core::{FileSessionCatalog, LoadedSession, SessionHeaderCatalog};
+use tokn_session_core::{FileSessionCatalog, SessionHeaderCatalog};
 
 use crate::model::{SessionLocator, ViewerProvider};
 
@@ -122,11 +122,18 @@ pub(crate) trait ViewerRepository: Send + Sync {
     Ok(SessionBodyIndexing::Ready)
   }
 
-  fn load_activity(&self, locator: &SessionLocator) -> Result<Activity, String> {
-    Activity::from_loaded(self.load_session(locator)?, &locator.session_id)
+  #[cfg(not(test))]
+  fn load_activity(&self, locator: &SessionLocator, header: &SessionHeader) -> Result<Activity, String>;
+
+  #[cfg(test)]
+  fn load_activity(&self, locator: &SessionLocator, _header: &SessionHeader) -> Result<Activity, String> {
+    self.load_fixture(locator)?.activity(&locator.session_id)
   }
 
-  fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String>;
+  #[cfg(test)]
+  fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
+    Err("A native session must be opened through the session service".into())
+  }
 }
 
 #[derive(Default)]
@@ -156,35 +163,35 @@ impl ViewerRepository for NativeRepository {
   }
 
   fn session_catalog_roots(&self, provider: ViewerProvider) -> Result<Option<Vec<PathBuf>>, String> {
-    AgentClient::session_catalog_roots(provider.source(), None).map(Some)
+    AgentClient::session_catalog_roots(provider, None).map(Some)
   }
 
   fn list_session_header_catalog(&self, provider: ViewerProvider) -> Result<SessionHeaderCatalog, String> {
-    AgentClient::list_session_header_catalog(provider.source(), None)
+    AgentClient::list_session_header_catalog(provider, None)
   }
 
   fn file_session_catalog(&self, provider: ViewerProvider) -> Result<FileSessionCatalog, String> {
-    AgentClient::file_session_catalog(provider.source(), None)
+    AgentClient::file_session_catalog(provider, None)
   }
 
   fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
-    AgentClient::list_session_headers(provider.source(), None)
+    AgentClient::list_session_headers(provider, None)
   }
 
   fn file_session_roots(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
-    AgentClient::file_session_roots(provider.source(), None)
+    AgentClient::file_session_roots(provider, None)
   }
 
   fn file_session_paths(&self, provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
-    AgentClient::file_session_paths(provider.source(), None)
+    AgentClient::file_session_paths(provider, None)
   }
 
   fn apply_catalog_metadata(&self, provider: ViewerProvider, headers: &mut [SessionHeader]) -> Result<(), String> {
-    AgentClient::apply_catalog_metadata(provider.source(), None, headers)
+    AgentClient::apply_catalog_metadata(provider, None, headers)
   }
 
   fn session_header_at_path(&self, provider: ViewerProvider, path: &Path) -> Result<SessionHeader, String> {
-    AgentClient::session_header_at_path(provider.source(), None, path)
+    AgentClient::session_header_at_path(provider, None, path)
   }
 
   fn session_header_exact(
@@ -241,37 +248,12 @@ impl ViewerRepository for NativeRepository {
     Ok(jsonl_body_indexing(metadata.len(), age))
   }
 
-  fn load_activity(&self, locator: &SessionLocator) -> Result<Activity, String> {
-    if matches!(locator.provider, ViewerProvider::Codex | ViewerProvider::Pi) {
-      return self.activity.lock().map_err(|e| e.to_string())?.read(locator);
-    }
-    Activity::from_loaded(self.load_session(locator)?, &locator.session_id)
-  }
-
-  fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
-    match locator.provider {
-      ViewerProvider::Dsh => tokn_session_dsh::DshSessionSource::new(None)
-        .load_session_path_with_id(&locator.source_path, &locator.session_id),
-      ViewerProvider::Grok => {
-        let loaded = tokn_session_grok::GrokSessionSource::new(None).load_session_path(&locator.source_path)?;
-        if loaded.reference.id != locator.session_id {
-          return Err("Grok Build session history identity changed".into());
-        }
-        Ok(loaded)
-      }
-      ViewerProvider::OpenCode | ViewerProvider::ZCode => AgentClient::read_history(
-        locator.provider.source(),
-        Some(locator.source_path.clone()),
-        &locator.session_id,
-      ),
-      ViewerProvider::Codex | ViewerProvider::Pi | ViewerProvider::WorkBuddy | ViewerProvider::Qoder => {
-        let path = locator
-          .source_path
-          .to_str()
-          .ok_or_else(|| "session path is not valid UTF-8".to_string())?;
-        AgentClient::read_history(locator.provider.source(), None, path)
-      }
-    }
+  fn load_activity(&self, locator: &SessionLocator, header: &SessionHeader) -> Result<Activity, String> {
+    self
+      .activity
+      .lock()
+      .map_err(|e| e.to_string())?
+      .read_header(locator, header)
   }
 }
 
@@ -323,16 +305,23 @@ mod tests {
         repository.session_body_indexing(&locator).unwrap(),
         SessionBodyIndexing::Ready
       );
-      let loaded = match provider {
-        ViewerProvider::Codex => tokn_session_codex::CodexSessionSource::new(Some(directory.path().into()))
-          .load_session_path(&path)
-          .unwrap(),
-        ViewerProvider::Pi => tokn_session_pi::PiSessionSource::new(Some(directory.path().into()))
-          .load_session_path(&path)
-          .unwrap(),
-        _ => unreachable!(),
-      };
-      assert_eq!(loaded.reference.id, "unwritten");
+      let header = tokn_session_client::AgentClient::resolve_session(
+        provider,
+        Some(directory.path().into()),
+        path.to_str().unwrap(),
+      )
+      .unwrap();
+      let entry = tokn_session_source::SourceEntry::new(provider, header).unwrap();
+      let loaded = tokn_session_source::reader::SessionReader::open(
+        entry,
+        tokn_session_source::reader::NativePayloads::Disabled,
+        directory.path().into(),
+        None,
+        tokn_session_source::reader::ReadMode::Window,
+        tokn_session_source::reader::PresentationSource::Provider,
+      )
+      .unwrap();
+      assert_eq!(loaded.snapshot.entry.header.id, "unwritten");
     }
   }
 
@@ -356,5 +345,58 @@ mod tests {
       jsonl_body_indexing(JSONL_EAGER_BODY_MAX_BYTES + 1, std::time::Duration::from_secs(5 * 60)),
       SessionBodyIndexing::CatalogOnly
     );
+  }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct Fixture {
+  pub reference: tokn_session_core::SessionRef,
+  pub events: Vec<tokn_session_core::AgentEvent>,
+  pub history_status: tokn_session_core::SessionHistoryStatus,
+}
+
+#[cfg(test)]
+impl Fixture {
+  pub fn read(provider: ViewerProvider, root: Option<PathBuf>, selector: &str) -> Result<Self, String> {
+    let report = tokn_session_service::local::LocalSession::resolve(provider, root, selector)?.report()?;
+    let mut events = Vec::new();
+    report.observations(|event| {
+      events.push(event.clone());
+      Ok(())
+    })?;
+    let message_count = events
+      .iter()
+      .filter(|e| matches!(e, tokn_session_core::AgentEvent::Message(_)))
+      .count();
+    Ok(Self {
+      reference: report.header.into_reference(None, message_count),
+      events,
+      history_status: report.history_status,
+    })
+  }
+
+  pub fn activity(self, id: &str) -> Result<Activity, String> {
+    if self.reference.id != id {
+      return Err("Session activity owner changed".into());
+    }
+    let mut activity = Activity::default();
+    activity.presentation.title = self.reference.title.map(|v| v.chars().take(160).collect());
+    activity.presentation.preview = self.reference.preview.map(|v| v.chars().take(240).collect());
+    for event in &self.events {
+      activity.observe(event);
+    }
+    Ok(activity)
+  }
+}
+
+#[cfg(test)]
+impl From<Fixture> for tokn_session_engine::SessionState {
+  fn from(value: Fixture) -> Self {
+    Self {
+      reference: value.reference,
+      events: value.events.into(),
+      history_status: value.history_status,
+    }
   }
 }

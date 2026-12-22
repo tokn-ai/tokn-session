@@ -2,7 +2,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { saveReadingPosition } from "./readingPosition";
 import { selectMachine, type ViewerClient } from "./transport";
-import type { EventSummary, SessionListUpdate, SessionSummary, SessionUpdate, OpenSessionRequest } from "./types";
+import type { TimelineItem, SessionListUpdate, SessionSummary, SessionUpdate, OpenSessionRequest } from "./types";
 import { useViewerState } from "./useViewerState";
 import { revisionedSession } from "../../tests/sessionListFixtures";
 
@@ -33,7 +33,7 @@ function listSnapshot(session_key: string, subscription_id: string): SessionList
     session_key, session_id: session_key, parent_session_id: null, is_subagent: false,
     provider: "codex", title: session_key, preview: null, project: "repo", cwd: "/repo",
     updated_at_ms: 1, timestamp: null, agent_path: null, agent_nickname: null, agent_role: null,
-    child_count: 0, message_count: null, event_count: 1, history_status: "complete", has_unread: false,
+    child_count: 0, has_unread: false,
   };
   return { subscription_id, synced_through: "list:first", base_cursor: null, sessions: [revisionedSession(session)], removed_keys: [], next_cursor: null, source_errors: [], pending_providers: [] };
 }
@@ -57,7 +57,7 @@ function remoteMachine() {
 }
 
 function snapshot(request: OpenSessionRequest, revision = "1"): SessionUpdate {
-  const event: EventSummary = {
+  const event: TimelineItem = {
     event_key: "latest-row", type: "message", provider: "codex", timestamp: null,
     phase: "final", role: "assistant", title: "Assistant", summary: "Latest turn",
     summary_truncated: false, is_hidden: false, is_error: false,

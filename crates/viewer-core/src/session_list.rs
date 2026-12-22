@@ -5,7 +5,6 @@ mod projection;
 use crate::{
   ViewerService,
   model::{DEFAULT_PAGE_LIMIT, SessionQuery, SessionSummary, SourceError, ViewerProvider},
-  updates::SessionSubscriptionRenewal,
 };
 use projection::{PageSpec, Projection};
 use serde::{Deserialize, Serialize};
@@ -18,6 +17,7 @@ use std::{
   time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+use tokn_session_service::delivery::SessionSubscriptionRenewal;
 
 const MAX_VIEWS: usize = 64;
 const MAX_LEASES: usize = 1024;

@@ -312,9 +312,9 @@ fn sqlite_history_dispatch_keeps_errors_without_optional_native_loading() {
     .unwrap();
   drop(connection);
   let source = OpenCodeSessionSource::new(Some(database));
-  let loaded = source.load_session_exact("session-1").unwrap();
+  let loaded = source.load_session_records_exact("session-1", false).unwrap();
   assert!(
-    matches!(&loaded.events[..], [AgentEvent::SessionStarted(_), AgentEvent::Error(failure), AgentEvent::Metadata(diagnostic)]
+    matches!(&loaded.observations().collect::<Vec<_>>()[..], [AgentEvent::SessionStarted(_), AgentEvent::Error(failure), AgentEvent::Metadata(diagnostic)]
     if diagnostic.native == json!({"id":"message-1", "data":native})
       && failure.native.as_ref() == Some(&diagnostic.native))
   );

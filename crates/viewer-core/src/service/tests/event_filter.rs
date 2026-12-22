@@ -1,5 +1,5 @@
 use super::*;
-use tokn_session_client::{AgentClient, Source};
+use tokn_session_client::Source;
 use tokn_session_core::{AgentCommunication, CompactionEvent, CompactionState};
 
 fn bookkeeping(event: &AgentEvent) -> bool {
@@ -286,14 +286,17 @@ fn content_variants_never_become_bookkeeping_even_when_empty() {
   assert!(bookkeeping(&settings_event()));
 }
 
-fn load_codex(records: &[Value]) -> LoadedSession {
+fn load_codex(records: &[Value]) -> Fixture {
   let directory = tempfile::tempdir().unwrap();
   let path = directory.path().join("rollout-filter.jsonl");
   let mut lines = vec![json!({"type":"session_meta","payload":{"id":"filter-session","history_mode":"paginated"}})];
   lines.extend_from_slice(records);
+  for (ordinal, line) in lines.iter_mut().enumerate() {
+    line["ordinal"] = json!(ordinal);
+  }
   let text = lines.iter().map(|line| format!("{line}\n")).collect::<String>();
   std::fs::write(&path, text).unwrap();
-  AgentClient::read_history(Source::Codex, Some(directory.path().into()), path.to_str().unwrap()).unwrap()
+  Fixture::read(Source::Codex, Some(directory.path().into()), path.to_str().unwrap()).unwrap()
 }
 
 #[test]
@@ -384,19 +387,10 @@ fn synthetic_rows_stay_visible_and_projection_keeps_raw_page_boundaries() {
     settings_event(),
     usage_event(UsageKind::SessionSnapshot, Provider::Codex),
   ]));
-  let page = service
-    .load_event_page(EventPageRequest {
-      window_mode: None,
-      session_key: key_for("fixture"),
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: Some(1),
-    })
-    .unwrap();
-  assert_eq!(page.events.len(), 1);
+  let page = service.test_timeline(key_for("fixture")).unwrap();
+  assert_eq!(page.events.len(), 2);
   assert!(page.events[0].is_bookkeeping);
   assert_eq!(page.total_events, 2);
   assert_eq!(decode_event_key(&page.events[0].event_key).unwrap(), 0);
-  assert_eq!(decode_event_cursor(page.next_cursor.as_deref().unwrap()).unwrap(), 1);
+  assert_eq!(decode_event_key(&page.events[1].event_key).unwrap(), 1);
 }

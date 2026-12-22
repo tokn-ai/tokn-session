@@ -30,8 +30,7 @@ vi.mock("./tauri", () => ({ getSessionControl: vi.fn(), setSessionControl: vi.fn
 const session: SessionSummary = {
   session_key: "one", session_id: "one", parent_session_id: null, is_subagent: false, provider: "codex",
   title: "Session", preview: null, project: null, cwd: null, updated_at_ms: null, timestamp: null,
-  agent_path: null, agent_nickname: null, agent_role: null, child_count: 0, message_count: null,
-  event_count: null, history_status: null, has_unread: false,
+  agent_path: null, agent_nickname: null, agent_role: null, child_count: 0, has_unread: false,
 };
 const status = (overrides: Partial<SessionControlStatus> = {}): SessionControlStatus => ({
   session_key: "one", provider: "codex", transport: "rpc", can_select: true, can_cancel: true, available: true,

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokn_session_core::Provider;
-use tokn_session_relay::{ProviderRoot, providers::provider_roots};
+use tokn_session_source::{ProviderRoot, providers::provider_roots};
 
 use crate::{ViewerService, model::ViewerProvider, relay::RelayStatus};
 
@@ -69,7 +69,7 @@ impl ViewerService {
         editable: false,
         edit_reason: Some("Reader configuration can be changed in this machine's desktop app.".into()),
       },
-      sources: tokn_session_relay::PROVIDERS
+      sources: tokn_session_source::PROVIDERS
         .into_iter()
         .map(|provider| {
           source_settings(
@@ -156,7 +156,7 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let broken = directory.path().join("invalid.jsonl");
     std::fs::write(&broken, "this is not a session or a database").unwrap();
-    for provider in tokn_session_relay::PROVIDERS {
+    for provider in tokn_session_source::PROVIDERS {
       let location = if matches!(provider, Provider::OpenCode | Provider::ZCode) {
         broken.clone()
       } else {

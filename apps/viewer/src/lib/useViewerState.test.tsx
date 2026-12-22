@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } 
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readingEventKey, saveReadingPosition } from "./readingPosition";
+import { projectSession } from "./sessionReplica";
+import { useWorkGroups } from "./useWorkGroups";
 import { eventButtonId } from "./state";
 import {
   acknowledgeSessionAttention,
@@ -22,11 +24,8 @@ import {
   openSessionList,
   releaseSession,
   inspectSessionEvent,
-  loadToolDetails,
+  loadSessionDetails,
   renewSessionSubscriptions,
-  loadEventDetail,
-  loadEventPage,
-  loadTrajectoryEventPage,
   retrySessionIndex,
   submitSessionInput,
   updateSessionView,
@@ -36,13 +35,11 @@ import {
 } from "./tauri";
 import type {
   EventDetail,
-  EventPageResponse,
   ListSessionsResponse,
   SessionIndexChangedEvent,
   SessionListUpdate,
   SessionIndexProgress,
   SessionSummary,
-  TrajectoryEventPageResponse,
   RelayChange,
 } from "./types";
 import { useViewerState } from "./useViewerState";
@@ -63,8 +60,8 @@ vi.mock("./tauri", () => ({
   releaseSession: vi.fn(async () => {}),
   openSession: vi.fn(() => Promise.reject(new Error("Unknown viewer command"))),
   openSessionList: vi.fn(),
-  loadToolDetails: vi.fn((request, send) => loadEventDetail(request, send)),
-  inspectSessionEvent: vi.fn((request) => loadEventDetail(request)),
+  loadSessionDetails: vi.fn((request, send) => itemFixture(request, send)),
+  inspectSessionEvent: vi.fn((request) => itemFixture(request)),
   renewSessionSubscriptions: vi.fn(() => Promise.resolve()),
   listenForSessionUpdates: vi.fn(() => Promise.resolve(vi.fn())),
   listenForSessionNotifications: vi.fn(() => Promise.resolve(vi.fn())),
@@ -84,11 +81,16 @@ vi.mock("./tauri", () => ({
   listenForSessionIndexChanges: vi.fn(() => Promise.resolve(vi.fn())),
   listenForSessionIndexProgress: vi.fn(() => Promise.resolve(vi.fn())),
   listenForTransportReconnect: vi.fn(() => Promise.resolve(vi.fn())),
-  loadEventDetail: vi.fn(() => new Promise(() => undefined)),
-  loadEventPage: vi.fn(() => new Promise(() => undefined)),
-  loadTrajectoryEventPage: vi.fn(() => new Promise(() => undefined)),
   retrySessionIndex: vi.fn(() => new Promise(() => undefined)),
 }));
+
+type WindowFixture = import("./types").SessionWindowState & {
+  events: import("./types").TimelineItem[];
+};
+type MemberFixture = WindowFixture["events"];
+const windowFixture = vi.fn<(request: import("./readingPosition").WindowRequest, send?: import("./transport").CommandInvoker) => Promise<WindowFixture>>();
+const itemFixture = vi.fn<typeof loadSessionDetails>();
+let fixtureMembers: MemberFixture | undefined;
 
 let listObserver: ((event: { payload: SessionListUpdate }) => void) | undefined;
 vi.mock("./transport", async (original) => {
@@ -127,16 +129,25 @@ beforeEach(() => {
   vi.mocked(subscribeBackgroundUpdates).mockReset().mockImplementation(async (request) => ({ subscription_id: request.subscription_id, generation: "background", revision: "0", scope: request.scope, subscribed: true }));
   vi.mocked(renewBackgroundSubscriptions).mockReset().mockResolvedValue(undefined);
   vi.mocked(listenForBackgroundUpdates).mockReset().mockResolvedValue(vi.fn());
-  vi.mocked(loadToolDetails).mockClear();
-  vi.mocked(inspectSessionEvent).mockReset().mockImplementation((request) => loadEventDetail(request));
-  // Build atomic-open fixtures from the same pages used by the timeline and
+  vi.mocked(loadSessionDetails).mockClear();
+  vi.mocked(inspectSessionEvent).mockReset().mockImplementation((request) => itemFixture(request));
+  // Build subscription snapshots from the same windows used by the timeline and
   // disclosure tests. A disconnected follow exercises indexed refresh/retry.
   vi.mocked(releaseSession).mockClear();
   let revision = 0;
   vi.mocked(openSession).mockReset().mockImplementation(async (request, send) => {
-    const page = await loadEventPage({ session_key: request.session_key, direction: "backward",
-      ...(request.history_cursor ? { cursor: request.history_cursor, window_mode: "earlier" } : { window_mode: "retained" }) }, send);
-    return { ...semanticSnapshot(request, { follow_error: "Follow disconnected", ...page }), revision: String(++revision) };
+    const page = await windowFixture({ session_key: request.session_key,
+      ...(request.history_cursor ? { history_cursor: request.history_cursor } : {}) }, send);
+    const work = page.events.find(event => event.type === "trajectory");
+    const children = work ? fixtureMembers ?? [] : [];
+    const events = page.events.map(row => row === work && children.length
+      ? { ...row, child_keys: children.map(member => member.event_key) } : row);
+    const snapshot = semanticSnapshot(request, { follow_error: "Follow disconnected", ...page, events });
+    if (children.length) {
+      snapshot.items.push(...children.map(summary => ({ item_id: summary.event_key, kind: "tool_summary" as const, level: "steps" as const, summary })));
+      snapshot.semantic_order = children.map(row => row.event_key);
+    }
+    return { ...snapshot, revision: String(++revision) };
   });
   vi.mocked(listenForSessionUpdates).mockReset().mockResolvedValue(vi.fn());
   vi.mocked(listenForSessionNotifications).mockReset().mockResolvedValue(vi.fn());
@@ -156,11 +167,9 @@ beforeEach(() => {
   vi.mocked(listenForSessionIndexChanges).mockReset().mockResolvedValue(vi.fn());
   vi.mocked(listenForSessionIndexProgress).mockReset().mockResolvedValue(vi.fn());
   vi.mocked(listenForTransportReconnect).mockReset().mockResolvedValue(vi.fn());
-  vi.mocked(loadEventPage).mockReset().mockImplementation(() => new Promise(() => undefined));
-  vi.mocked(loadEventDetail).mockReset().mockImplementation(() => new Promise(() => undefined));
-  vi.mocked(loadTrajectoryEventPage).mockReset().mockImplementation(
-    () => new Promise(() => undefined),
-  );
+  windowFixture.mockReset().mockImplementation(() => new Promise(() => undefined));
+  itemFixture.mockReset().mockImplementation(() => new Promise(() => undefined));
+  fixtureMembers = undefined;
   vi.mocked(retrySessionIndex).mockReset().mockImplementation(() => new Promise(() => undefined));
 });
 
@@ -208,9 +217,6 @@ function session(sessionKey: string): SessionSummary {
     agent_nickname: null,
     agent_role: null,
     child_count: 0,
-    message_count: null,
-    event_count: 1,
-    history_status: "complete",
     has_unread: false,
   };
 }
@@ -243,7 +249,7 @@ function indexProgress(overrides: Partial<SessionIndexProgress> = {}): SessionIn
   };
 }
 
-function toolEventPage(): EventPageResponse {
+function toolWindow(): WindowFixture {
   return {
     events: [{
       event_key: "event.v1.1",
@@ -282,8 +288,8 @@ function toolEventPage(): EventPageResponse {
   };
 }
 
-function pendingToolEventPage(): EventPageResponse {
-  const page = toolEventPage();
+function pendingToolWindow(): WindowFixture {
+  const page = toolWindow();
   const event = page.events[0]!;
   return {
     ...page,
@@ -314,7 +320,7 @@ function toolDetail(text: string): EventDetail {
   };
 }
 
-function reasoningEventPage(overrides: Partial<EventPageResponse["events"][number]> = {}): EventPageResponse {
+function reasoningWindow(overrides: Partial<WindowFixture["events"][number]> = {}): WindowFixture {
   return {
     events: [{
       event_key: "event.v1.reasoning",
@@ -346,11 +352,12 @@ function reasoningEventPage(overrides: Partial<EventPageResponse["events"][numbe
   };
 }
 
-function trajectoryEventPage(): EventPageResponse {
+function trajectoryWindow(): WindowFixture {
   return {
     events: [{
       event_key: "trajectory.v1.turn-1",
       type: "trajectory",
+      child_keys: ["event.v1.trajectory-tool"],
       provider: "codex",
       timestamp: "2026-08-31T01:00:00Z",
       phase: null,
@@ -382,47 +389,30 @@ function trajectoryEventPage(): EventPageResponse {
   };
 }
 
-function trajectoryChildPage(): TrajectoryEventPageResponse {
-  const child = toolEventPage().events[0]!;
-  return {
-    events: [{
-      ...child,
-      event_key: "event.v1.trajectory-tool",
-      timestamp: "2026-08-31T00:10:00Z",
-    }],
-    next_cursor: null,
-    previous_cursor: null,
-    total_events: 1,
-  };
+function workMembers(): MemberFixture {
+  return [{
+    ...toolWindow().events[0],
+    event_key: "event.v1.trajectory-tool",
+    timestamp: "2026-08-31T00:10:00Z",
+  }];
 }
 
-function workingTrajectoryPage(event_key = "trajectory.v1.turn-1"): EventPageResponse {
-  const page = trajectoryEventPage();
+function workingTrajectoryWindow(event_key = "trajectory.v1.turn-1"): WindowFixture {
+  const page = trajectoryWindow();
   page.events[0].event_key = event_key;
   page.events[0].trajectory!.status = "working";
   return page;
 }
 
-function trajectoryChildren(
-  prefix: string,
-  start: number,
-  count: number,
-  previous_cursor: string | null = null,
-  total_events = start + count,
-): TrajectoryEventPageResponse {
-  const child = trajectoryChildPage().events[0];
-  return {
-    events: Array.from({ length: count }, (_, index) => ({
-      ...child,
-      event_key: `event.v1.${prefix}-${start + index}`,
-    })),
-    next_cursor: null,
-    previous_cursor,
-    total_events,
-  };
+function numberedMembers(prefix: string, count: number): MemberFixture {
+  const child = workMembers()[0];
+  return Array.from({ length: count }, (_, index) => ({
+    ...child,
+    event_key: `event.v1.${prefix}-${index}`,
+  }));
 }
 
-function ViewerPageCommitProbe() {
+function ViewerWindowCommitProbe() {
   const state = useViewerState();
   return (
     <>
@@ -452,7 +442,7 @@ describe("sidebar view preference", () => {
       return Promise.resolve(vi.fn());
     });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
     await waitFor(() => expect(result.current.sessionsLoading).toBe(false));
     act(() => { for (const provider of result.current.enabledProviders) result.current.toggleProvider(provider); });
@@ -461,7 +451,7 @@ describe("sidebar view preference", () => {
     act(() => result.current.openCreatedSession(created));
     await waitFor(() => expect(result.current.selectedSession).toEqual(created));
     expect(result.current.sessions).toEqual([]);
-    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [] }));
+    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
     act(() => result.current.retrySessions());
     expect(result.current.selectedSessionKey).toBe(created.session_key);
     expect(result.current.selectedSession).toEqual(created);
@@ -476,16 +466,16 @@ describe("sidebar view preference", () => {
     const active = { ...session("settings-open"), updated_at_ms: 20, project_key: "older", project_order_ms: 1 };
     const newestProject = { ...session("settings-other"), updated_at_ms: 10, project_key: "newer", project_order_ms: 2 };
     vi.mocked(listSessions).mockResolvedValue({ sessions: [active, newestProject], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, toolEventPage()));
+    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, toolWindow()));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "settings-open");
-    await waitFor(() => expect(result.current.events).toEqual(toolEventPage().events));
+    await waitFor(() => expect(result.current.events).toEqual(toolWindow().events));
     const historyRequests = vi.mocked(openSession).mock.calls.length;
     act(() => updateViewerPreferences({ sidebar_order: "project", show_lifecycle: true }));
     await waitFor(() => expect(result.current.sessions[0]?.session_key).toBe("settings-other"));
     expect(result.current.sessionOrder).toBe("project");
     expect(result.current.selectedSession?.session_key).toBe("settings-open");
-    expect(result.current.events).toEqual(toolEventPage().events);
+    expect(result.current.events).toEqual(toolWindow().events);
     expect(openSession).toHaveBeenCalledTimes(historyRequests);
     expect(openSessionList).toHaveBeenCalledOnce();
     expect(subscribeBackgroundUpdates).toHaveBeenCalledOnce();
@@ -526,16 +516,16 @@ describe("retained session turns", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const recent = { ...toolEventPage(), previous_cursor: "same-start" };
+    const recent = { ...toolWindow(), previous_cursor: "same-start" };
     const updated = { ...recent, events: [{ ...recent.events[0], event_key: "replacement" }] };
-    vi.mocked(loadEventPage).mockResolvedValueOnce(recent).mockResolvedValue(updated);
+    windowFixture.mockResolvedValueOnce(recent).mockResolvedValue(updated);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "a");
     await waitFor(() => expect(result.current.events).toEqual(recent.events));
     act(() => result.current.setFollowingLive(false));
     act(() => emit?.({ session_key: "a", reset: false }));
     await waitFor(() => expect(result.current.events).toEqual(updated.events));
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(windowFixture).toHaveBeenCalledTimes(2);
     expect(result.current.olderCursor).toBe("same-start");
   });
 
@@ -543,14 +533,14 @@ describe("retained session turns", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation(async handler => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const row = toolEventPage().events[0];
+    const row = toolWindow().events[0];
     const prompt = (key: string) => ({ ...row, event_key: key, slot_key: key, type: "message", role: "user" });
-    const recent = { ...toolEventPage(), events: [prompt("recent")], previous_cursor: "earlier" };
+    const recent = { ...toolWindow(), events: [prompt("recent")], previous_cursor: "earlier" };
     const expanded = { ...recent, events: [prompt("older"), ...recent.events], previous_cursor: null };
     const replacement = { ...recent, events: [...recent.events, prompt("latest")], previous_cursor: "restore" };
     const restored = { ...expanded, events: [...expanded.events, prompt("latest")] };
-    const backfill = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(recent).mockResolvedValueOnce(expanded)
+    const backfill = deferred<WindowFixture>();
+    windowFixture.mockResolvedValueOnce(recent).mockResolvedValueOnce(expanded)
       .mockResolvedValueOnce(replacement).mockReturnValueOnce(backfill.promise);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "a");
@@ -559,9 +549,9 @@ describe("retained session turns", () => {
     await waitFor(() => expect(result.current.events).toEqual(expanded.events));
 
     act(() => emit?.({ session_key: "a", reset }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(4));
     expect(result.current.events).toEqual(expanded.events);
-    expect(loadEventPage).toHaveBeenLastCalledWith({ session_key: "a", window_mode: "earlier", direction: "backward", cursor: "restore" }, expect.any(Function));
+    expect(windowFixture).toHaveBeenLastCalledWith({ session_key: "a", history_cursor: "restore" }, expect.any(Function));
     await act(async () => { backfill.resolve(restored); });
     await waitFor(() => expect(result.current.events).toEqual(restored.events));
     expect(result.current.olderCursor).toBeNull();
@@ -570,13 +560,13 @@ describe("retained session turns", () => {
   it("loads earlier turns as one retained window and restores them on returning to a cached session", async () => {
     const sessions = [session("a"), session("b")];
     vi.mocked(listSessions).mockResolvedValue({ sessions, next_cursor: null, source_errors: [], pending_providers: [] });
-    const row = toolEventPage().events[0];
-    const recent = { ...toolEventPage(), events: [{ ...row, event_key: "recent", summary: "old output" }], previous_cursor: "earlier" };
+    const row = toolWindow().events[0];
+    const recent = { ...toolWindow(), events: [{ ...row, event_key: "recent", summary: "old output" }], previous_cursor: "earlier" };
     const expanded = { ...recent, events: [{ ...row, event_key: "older" }, { ...row, event_key: "recent", summary: "updated output" }], previous_cursor: null, total_events: 2 };
-    let retained: EventPageResponse = recent;
-    vi.mocked(loadEventPage).mockImplementation(async (request) => {
-      if (request.session_key === "b") return toolEventPage();
-      if (request.window_mode === "earlier") retained = expanded;
+    let retained: WindowFixture = recent;
+    windowFixture.mockImplementation(async (request) => {
+      if (request.session_key === "b") return toolWindow();
+      if (request.history_cursor) retained = expanded;
       return retained;
     });
     const { result } = renderHook(() => useViewerState());
@@ -584,12 +574,12 @@ describe("retained session turns", () => {
     await waitFor(() => expect(result.current.events).toEqual(recent.events));
     act(() => result.current.loadOlderEvents());
     await waitFor(() => expect(result.current.events).toEqual(expanded.events));
-    expect(loadEventPage).toHaveBeenLastCalledWith({ session_key: "a", cursor: "earlier", window_mode: "earlier", direction: "backward" }, expect.any(Function));
+    expect(windowFixture).toHaveBeenLastCalledWith({ session_key: "a", history_cursor: "earlier" }, expect.any(Function));
     await selectListedSession(result, "b");
-    await waitFor(() => expect(result.current.events).toEqual(toolEventPage().events));
+    await waitFor(() => expect(result.current.events).toEqual(toolWindow().events));
     await selectListedSession(result, "a");
     await waitFor(() => expect(result.current.events).toEqual(expanded.events));
-    expect(loadEventPage).toHaveBeenLastCalledWith({ session_key: "a", window_mode: "retained", direction: "backward" }, expect.any(Function));
+    expect(windowFixture).toHaveBeenLastCalledWith({ session_key: "a" }, expect.any(Function));
     expect(result.current.olderCursor).toBeNull();
   });
 
@@ -597,58 +587,58 @@ describe("retained session turns", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const initial = { ...toolEventPage(), previous_cursor: "stale" };
-    const refresh = deferred<EventPageResponse>();
+    const initial = { ...toolWindow(), previous_cursor: "stale" };
+    const refresh = deferred<WindowFixture>();
     const older = { ...initial, events: [{ ...initial.events[0], event_key: "older" }], previous_cursor: null };
-    vi.mocked(loadEventPage).mockResolvedValueOnce(initial).mockReturnValueOnce(refresh.promise).mockResolvedValueOnce(older);
+    windowFixture.mockResolvedValueOnce(initial).mockReturnValueOnce(refresh.promise).mockResolvedValueOnce(older);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "a");
     await waitFor(() => expect(result.current.olderCursor).toBe("stale"));
     act(() => emit?.({ session_key: "a", reset: false }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     act(() => { result.current.loadOlderEvents(); result.current.loadOlderEvents(); });
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(windowFixture).toHaveBeenCalledTimes(2);
     await act(async () => refresh.resolve({ ...initial, previous_cursor: "fresh" }));
     await waitFor(() => expect(result.current.events).toEqual(older.events));
-    expect(loadEventPage).toHaveBeenCalledTimes(3);
-    expect(loadEventPage).toHaveBeenLastCalledWith(
-      { session_key: "a", cursor: "fresh", window_mode: "earlier", direction: "backward" }, expect.any(Function));
+    expect(windowFixture).toHaveBeenCalledTimes(3);
+    expect(windowFixture).toHaveBeenLastCalledWith(
+      { session_key: "a", history_cursor: "fresh" }, expect.any(Function));
   });
 
   it("waits for an earlier-window load before refreshing new live activity", async () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const initial = { ...toolEventPage(), previous_cursor: "earlier" };
+    const initial = { ...toolWindow(), previous_cursor: "earlier" };
     const expanded = { ...initial, events: [{ ...initial.events[0], event_key: "older" }, ...initial.events], previous_cursor: null };
     const refreshed = { ...expanded, events: [...expanded.events, { ...initial.events[0], event_key: "latest" }] };
-    const earlier = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(initial).mockReturnValueOnce(earlier.promise).mockResolvedValueOnce(refreshed);
+    const earlier = deferred<WindowFixture>();
+    windowFixture.mockResolvedValueOnce(initial).mockReturnValueOnce(earlier.promise).mockResolvedValueOnce(refreshed);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "a");
     await waitFor(() => expect(result.current.olderCursor).toBe("earlier"));
     act(() => result.current.loadOlderEvents());
     act(() => emit?.({ session_key: "a", reset: false }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     await act(async () => { earlier.resolve(expanded); });
     await waitFor(() => expect(result.current.events).toEqual(refreshed.events));
-    expect(loadEventPage).toHaveBeenLastCalledWith({ session_key: "a", window_mode: "retained", direction: "backward" }, expect.any(Function));
+    expect(windowFixture).toHaveBeenLastCalledWith({ session_key: "a" }, expect.any(Function));
     expect(result.current.olderLoading).toBe(false);
   });
 
   it("ignores an earlier-window result after the selected session changes", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("a"), session("b")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const initial = { ...toolEventPage(), previous_cursor: "earlier" };
-    const earlier = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(initial).mockReturnValueOnce(earlier.promise).mockResolvedValueOnce(reasoningEventPage());
+    const initial = { ...toolWindow(), previous_cursor: "earlier" };
+    const earlier = deferred<WindowFixture>();
+    windowFixture.mockResolvedValueOnce(initial).mockReturnValueOnce(earlier.promise).mockResolvedValueOnce(reasoningWindow());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "a");
     await waitFor(() => expect(result.current.olderCursor).toBe("earlier"));
     act(() => result.current.loadOlderEvents());
     await selectListedSession(result, "b");
-    await waitFor(() => expect(result.current.events).toEqual(reasoningEventPage().events));
+    await waitFor(() => expect(result.current.events).toEqual(reasoningWindow().events));
     await act(async () => { earlier.resolve(initial); });
-    expect(result.current.events).toEqual(reasoningEventPage().events);
+    expect(result.current.events).toEqual(reasoningWindow().events);
     expect(result.current.eventsOwnerKey).toBe("b");
     expect(result.current.olderLoading).toBe(false);
   });
@@ -660,59 +650,53 @@ describe("useViewerState Relay updates", () => {
     vi.mocked(listenForSessionUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     let followError: string | null = null;
-    vi.mocked(loadEventPage).mockImplementation(async () => ({ ...toolEventPage(), follow_error: followError }));
+    windowFixture.mockImplementation(async () => ({ ...toolWindow(), follow_error: followError }));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.events).toEqual(toolEventPage().events));
+    await waitFor(() => expect(result.current.events).toEqual(toolWindow().events));
     const lastGood = result.current.events;
 
     const request = vi.mocked(openSession).mock.calls[0][0];
     followError = "invalid UTF-8 in session source";
-    act(() => emit({ ...semanticSnapshot(request, { ...toolEventPage(), follow_error: followError }), revision: "2" }));
+    act(() => emit({ ...semanticSnapshot(request, { ...toolWindow(), follow_error: followError }), revision: "2" }));
     await waitFor(() => expect(result.current.followError).toBe(followError));
     expect(result.current.events).toEqual(lastGood);
     expect(result.current.eventsError).toBeNull();
 
     followError = null;
-    act(() => emit({ ...semanticSnapshot(request, { ...toolEventPage(), follow_error: null }), revision: "3" }));
+    act(() => emit({ ...semanticSnapshot(request, { ...toolWindow(), follow_error: null }), revision: "3" }));
     await waitFor(() => expect(result.current.followError).toBeNull());
     expect(result.current.events).toEqual(lastGood);
   });
 
-  it("restores disclosure by stable slot while fetching details with the new generation key", async () => {
+  it("restores disclosure by stable slot on the new generation", async () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = trajectoryEventPage();
+    const original = trajectoryWindow();
     original.events[0] = { ...original.events[0], event_key: "window.v1.old.trajectory.v1.1", slot_key: "trajectory.v1.1" };
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    windowFixture.mockResolvedValueOnce(original);
+    fixtureMembers = workMembers();
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toEqual(original.events));
     act(() => result.current.toggleEventExpanded(original.events[0].event_key));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(original.events[0].event_key)?.has_loaded).toBe(true));
+    await waitFor(() => expect(result.current.workGroups.get(original.events[0].event_key)?.has_loaded).toBe(true));
     const replacement = { ...original, events: [{ ...original.events[0], event_key: "window.v1.new.trajectory.v1.1" }] };
-    vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
+    windowFixture.mockResolvedValueOnce(replacement);
     act(() => emit?.({ session_key: "live", reset: true }));
     await waitFor(() => expect(result.current.expandedEventKey).toBe(replacement.events[0].event_key));
-    expect(loadTrajectoryEventPage).toHaveBeenLastCalledWith(expect.objectContaining({ trajectory_key: replacement.events[0].event_key }), expect.any(Function));
-    expect(result.current.trajectoryPages.get("live")?.has(original.events[0].event_key)).toBe(false);
+    expect(result.current.workGroups.has(original.events[0].event_key)).toBe(false);
   });
 
-  it("replaces a reset timeline and its loaded child window together without collapsing to the latest 40", async () => {
+  it("commits a reset and its complete work membership in one render", async () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
+    const original = workingTrajectoryWindow();
     const oldKey = original.events[0].event_key;
-    const oldLatest = trajectoryChildren("old", 40, 40, "old-earlier");
-    const oldEarlier = trajectoryChildren("old", 0, 40, null, 80);
-    const oldRows = [...oldEarlier.events, ...oldLatest.events];
-    const oldDetail = { ...toolDetail("last good output"), event_key: oldRows[79].event_key };
-    vi.mocked(loadEventPage).mockResolvedValue(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce(oldLatest).mockResolvedValueOnce(oldEarlier);
-    vi.mocked(loadEventDetail).mockResolvedValue(oldDetail);
+    windowFixture.mockResolvedValueOnce(original);
+    fixtureMembers = numberedMembers("old", 80);
     const commits: ReturnType<typeof useViewerState>[] = [];
     const { result } = renderHook(() => {
       const state = useViewerState();
@@ -720,388 +704,181 @@ describe("useViewerState Relay updates", () => {
       return state;
     });
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(oldKey)?.events).toHaveLength(80));
-    act(() => result.current.toggleTrajectoryEventExpanded(oldKey, oldDetail.event_key));
-    await waitFor(() => expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail));
+    await waitFor(() => expect(result.current.workGroups.get(oldKey)?.members).toHaveLength(80));
+    const detail = { ...toolDetail("last good output"), event_key: fixtureMembers[79].event_key };
+    itemFixture.mockResolvedValue(detail);
+    act(() => result.current.toggleTrajectoryEventExpanded(oldKey, detail.event_key));
+    await waitFor(() => expect(result.current.expandedTrajectoryDetail).toEqual(detail));
     commits.length = 0;
-
-    const parent = deferred<EventPageResponse>();
-    const latest = deferred<TrajectoryEventPageResponse>();
-    const earlier = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadEventPage).mockReturnValueOnce(parent.promise);
-    vi.mocked(loadTrajectoryEventPage).mockReturnValueOnce(latest.promise).mockReturnValueOnce(earlier.promise);
-    const expectOriginalVisible = () => {
-      expect(result.current.events).toEqual(original.events);
-      expect(result.current.expandedEventKey).toBe(oldKey);
-      expect(result.current.trajectoryPages.get("live")?.get(oldKey)?.events).toEqual(oldRows);
-      expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail);
-    };
+    const replacement = deferred<WindowFixture>();
+    windowFixture.mockReturnValueOnce(replacement.promise);
     act(() => emit?.({ session_key: "live", reset: true }));
-    expectOriginalVisible();
-
-    const replacement = workingTrajectoryPage("trajectory.v1.replacement");
-    const newKey = replacement.events[0].event_key;
-    await act(async () => parent.resolve(replacement));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(3));
-    expectOriginalVisible();
-    expect(loadTrajectoryEventPage).toHaveBeenNthCalledWith(3, {
-      session_key: "live", trajectory_key: newKey, direction: "backward", limit: 40,
-    }, expect.any(Function));
-    const newLatest = trajectoryChildren("fresh", 50, 40, "fresh-earlier");
-    await act(async () => latest.resolve(newLatest));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(4));
-    expectOriginalVisible();
-    expect(loadTrajectoryEventPage).toHaveBeenNthCalledWith(4, {
-      session_key: "live", trajectory_key: newKey, direction: "backward", limit: 40, cursor: "fresh-earlier",
-    }, expect.any(Function));
-    const newEarlier = trajectoryChildren("fresh", 0, 50, null, 90);
-    await act(async () => earlier.resolve(newEarlier));
-    await waitFor(() => expect(result.current.events).toEqual(replacement.events));
-    expect(result.current.expandedEventKey).toBe(newKey);
-    expect(result.current.trajectoryPages.get("live")?.get(newKey)?.events).toEqual([...newEarlier.events, ...newLatest.events]);
-    expect(result.current.trajectoryPages.get("live")?.has(oldKey)).toBe(false);
-    expect(result.current.expandedTrajectoryEventKey).toBeNull();
+    await waitFor(() => expect(openSession).toHaveBeenCalledTimes(2));
+    expect(result.current.workGroups.get(oldKey)?.members).toHaveLength(80);
+    expect(result.current.expandedTrajectoryDetail).toEqual(detail);
+    const newKey = "trajectory.v1.replacement";
+    fixtureMembers = numberedMembers("new", 90);
+    await act(async () => replacement.resolve(workingTrajectoryWindow(newKey)));
+    await waitFor(() => expect(result.current.workGroups.get(newKey)?.members).toEqual(fixtureMembers));
     expect(result.current.expandedTrajectoryDetail).toBeNull();
-    expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(4);
-    expect(commits.length).toBeGreaterThan(0);
+    expect(result.current.workGroups.has(oldKey)).toBe(false);
     for (const state of commits) {
-      const committedKey = state.events[0].event_key;
-      expect(state.expandedEventKey).toBe(committedKey);
-      expect(state.trajectoryPages.get("live")?.get(committedKey)?.events).toHaveLength(committedKey === oldKey ? 80 : 90);
-      expect(state.expandedTrajectoryDetail).toEqual(committedKey === oldKey ? oldDetail : null);
+      const key = state.events[0].event_key;
+      expect(state.workGroups.get(key)?.members).toHaveLength(key === oldKey ? 80 : 90);
     }
   });
 
-  it.each(["parent", "children"] as const)("retains the last good reset presentation after a %s failure and retries the replacement", async (failure) => {
+  it("keeps the last good revision after a failed reset and retries the whole window", async () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
+    const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
-    const oldChildren = trajectoryChildren("old", 0, 40);
-    const oldDetail = { ...toolDetail("last good output"), event_key: oldChildren.events[0].event_key };
-    vi.mocked(loadEventPage).mockResolvedValue(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(oldChildren);
-    vi.mocked(loadEventDetail).mockResolvedValue(oldDetail);
+    windowFixture.mockResolvedValueOnce(original).mockRejectedValueOnce(new Error("refresh unavailable"));
+    fixtureMembers = numberedMembers("old", 40);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
-    act(() => result.current.toggleTrajectoryEventExpanded(key, oldDetail.event_key));
-    await waitFor(() => expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail));
-    const replacement = workingTrajectoryPage();
-    replacement.events[0].summary = "replacement snapshot";
-    if (failure === "parent") vi.mocked(loadEventPage).mockRejectedValueOnce(new Error("refresh unavailable"));
-    else {
-      vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
-      vi.mocked(loadTrajectoryEventPage).mockRejectedValueOnce(new Error("refresh unavailable"));
-    }
+    await waitFor(() => expect(result.current.workGroups.get(key)?.members).toHaveLength(40));
     act(() => emit?.({ session_key: "live", reset: true }));
     await waitFor(() => expect(result.current.eventsError).toContain("refresh unavailable"));
-    expect(result.current.events).toEqual(original.events);
-    expect(result.current.expandedEventKey).toBe(key);
-    expect(result.current.trajectoryPages.get("live")?.get(key)?.events).toEqual(oldChildren.events);
-    expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail);
-
-    const retryChildren = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
-    vi.mocked(loadTrajectoryEventPage).mockReturnValueOnce(retryChildren.promise);
-    act(() => result.current.retryEvents());
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(3));
-    expect(result.current.events).toEqual(original.events);
-    expect(result.current.expandedEventKey).toBe(key);
-    expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail);
-    const freshChildren = trajectoryChildren("fresh", 0, 40);
-    await act(async () => retryChildren.resolve(freshChildren));
-    await waitFor(() => expect(result.current.events).toEqual(replacement.events));
-    expect(result.current.trajectoryPages.get("live")?.get(key)?.events).toEqual(freshChildren.events);
-    expect(result.current.expandedTrajectoryEventKey).toBeNull();
-    expect(result.current.expandedTrajectoryDetail).toBeNull();
+    expect(result.current.workGroups.get(key)?.members).toEqual(fixtureMembers);
+    const pending = deferred<WindowFixture>();
+    windowFixture.mockReturnValueOnce(pending.promise);
+    act(() => emit?.({ session_key: "live", reset: true }));
+    fixtureMembers = numberedMembers("fresh", 10);
+    await act(async () => pending.resolve(workingTrajectoryWindow()));
+    await waitFor(() => expect(result.current.workGroups.get(key)?.members).toEqual(fixtureMembers));
     expect(result.current.eventsError).toBeNull();
   });
 
-  it("keeps reset semantics when jumping to latest supersedes the pending replacement", async () => {
+  it.each(["switch", "collapse", "stop", "jump"] as const)(
+    "honors a reader's %s while a replacement is pending", async (action) => {
+      let emit: ((change: RelayChange) => void) | undefined;
+      vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
+      vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live"), session("next")], next_cursor: null, source_errors: [], pending_providers: [] });
+      const original = workingTrajectoryWindow();
+      const key = original.events[0].event_key;
+      windowFixture.mockResolvedValueOnce(original);
+      fixtureMembers = workMembers();
+      const { result } = renderHook(() => useViewerState());
+      await selectListedSession(result, "live");
+      await waitFor(() => expect(result.current.workGroups.get(key)?.has_loaded).toBe(true));
+      const pending = deferred<WindowFixture>();
+      windowFixture.mockReturnValueOnce(pending.promise);
+      act(() => emit?.({ session_key: "live", reset: true }));
+      await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
+      const fresh = toolWindow();
+      fresh.events[0].summary = "selected session";
+      windowFixture.mockResolvedValue(fresh);
+      act(() => {
+        if (action === "switch") result.current.selectSession("next");
+        if (action === "collapse") result.current.toggleEventExpanded(key);
+        if (action === "stop") result.current.setFollowingLive(false);
+        if (action === "jump") result.current.showLiveActivity();
+      });
+      await act(async () => pending.resolve(workingTrajectoryWindow(action === "collapse" ? key : "replacement")));
+      if (action === "switch" || action === "jump") {
+        await waitFor(() => expect(result.current.events).toEqual(fresh.events));
+        expect(result.current.selectedSessionKey).toBe(action === "switch" ? "next" : "live");
+      }
+      await waitFor(() => expect(result.current.expandedEventKey).toBeNull());
+      expect(result.current.workGroups.size).toBe(0);
+    },
+  );
+
+  it.each([true, false])("preserves a reopened completed turn through replacement while following is %s", async following => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
-    const key = original.events[0].event_key;
-    const oldLatest = trajectoryChildren("old", 40, 40, "old-earlier");
-    const oldEarlier = trajectoryChildren("old", 0, 40, null, 80);
-    const oldDetail = { ...toolDetail("old output"), event_key: oldEarlier.events[0].event_key };
-    vi.mocked(loadEventPage).mockResolvedValue(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce(oldLatest).mockResolvedValueOnce(oldEarlier);
-    vi.mocked(loadEventDetail).mockResolvedValue(oldDetail);
-    const { result } = renderHook(() => useViewerState());
-    await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.events).toHaveLength(80));
-    act(() => {
-      result.current.toggleTrajectoryEventExpanded(key, oldDetail.event_key);
-      result.current.selectEvent(oldDetail.event_key);
-      result.current.setFollowingLive(false);
-    });
-    await waitFor(() => expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail));
-    expect(result.current.detail).toEqual(oldDetail);
-
-    const supersededParent = deferred<EventPageResponse>();
-    const replacement = workingTrajectoryPage();
-    replacement.events[0].summary = "replacement snapshot";
-    const latest = deferred<TrajectoryEventPageResponse>();
-    const earlier = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadEventPage).mockReturnValueOnce(supersededParent.promise).mockResolvedValueOnce(replacement);
-    vi.mocked(loadTrajectoryEventPage).mockReturnValueOnce(latest.promise).mockReturnValueOnce(earlier.promise);
-    act(() => emit?.({ session_key: "live", reset: true }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
-    expect(result.current.pendingLiveActivity).toBe(true);
-    act(() => result.current.showLiveActivity());
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(3));
-    expect(result.current.events).toEqual(original.events);
-    expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail);
-
-    const newLatest = trajectoryChildren("fresh", 40, 40, "fresh-earlier");
-    newLatest.events[0].event_key = oldDetail.event_key;
-    await act(async () => latest.resolve(newLatest));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(4));
-    expect(result.current.events).toEqual(original.events);
-    const newEarlier = trajectoryChildren("fresh", 0, 40, null, 80);
-    await act(async () => earlier.resolve(newEarlier));
-    await waitFor(() => expect(result.current.events).toEqual(replacement.events));
-    expect(result.current.trajectoryPages.get("live")?.get(key)?.events).toEqual([...newEarlier.events, ...newLatest.events]);
-    expect(result.current.expandedTrajectoryEventKey).toBeNull();
-    expect(result.current.expandedTrajectoryDetail).toBeNull();
-    expect(result.current.selectedEventKey).toBeNull();
-    expect(result.current.detail).toBeNull();
-    await act(async () => supersededParent.resolve(original));
-    expect(result.current.events).toEqual(replacement.events);
-    expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(4);
-  });
-
-  it("ignores a staged reset child response after switching sessions", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
-    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live"), session("next")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
-    const key = original.events[0].event_key;
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce(trajectoryChildPage());
-    const { result } = renderHook(() => useViewerState());
-    await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
-    const replacement = workingTrajectoryPage("trajectory.v1.replacement");
-    const children = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
-    vi.mocked(loadTrajectoryEventPage).mockReturnValueOnce(children.promise);
-    act(() => emit?.({ session_key: "live", reset: true }));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(2));
-    const next = toolEventPage();
-    next.events[0].summary = "next session";
-    vi.mocked(loadEventPage).mockResolvedValueOnce(next);
-    act(() => result.current.selectSession("next"));
-    await waitFor(() => expect(result.current.events).toEqual(next.events));
-    await act(async () => children.resolve(trajectoryChildren("fresh", 0, 40)));
-    expect(result.current.selectedSessionKey).toBe("next");
-    expect(result.current.events).toEqual(next.events);
-    expect(result.current.expandedEventKey).toBeNull();
-    expect(result.current.trajectoryPages.size).toBe(0);
-  });
-
-  it.each([true, false])("preserves an expanded completed turn through a reset while following is %s", async (following) => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
-    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = trajectoryEventPage();
+    const original = trajectoryWindow();
     original.events[0].trajectory!.status = "complete";
-    original.events.push(workingTrajectoryPage("trajectory.v1.current").events[0]);
-    original.total_events = 2;
     const key = original.events[0].event_key;
-    const oldChildren = trajectoryChildren("old", 0, 40);
-    const oldDetail = { ...toolDetail("old output"), event_key: oldChildren.events[0].event_key };
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce(trajectoryChildPage()).mockResolvedValueOnce(oldChildren);
-    vi.mocked(loadEventDetail).mockResolvedValue(oldDetail);
-    const commits: ReturnType<typeof useViewerState>[] = [];
-    const { result } = renderHook(() => {
-      const state = useViewerState();
-      useLayoutEffect(() => { commits.push(state); });
-      return state;
-    });
+    fixtureMembers = workMembers();
+    windowFixture.mockResolvedValueOnce(original);
+    const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get("trajectory.v1.current")?.has_loaded).toBe(true));
-    act(() => result.current.toggleEventExpanded(key));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
-    act(() => {
-      result.current.toggleTrajectoryEventExpanded(key, oldDetail.event_key);
-      result.current.selectEvent(oldDetail.event_key);
-      result.current.setFollowingLive(following);
-    });
-    await waitFor(() => expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail));
-    await waitFor(() => expect(result.current.detail).toEqual(oldDetail));
-    commits.length = 0;
-
-    const replacement = {
-      ...original,
-      events: [{ ...original.events[0], summary: "refreshed completed turn" }, original.events[1]],
-    };
-    const children = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
-    vi.mocked(loadTrajectoryEventPage).mockReturnValueOnce(children.promise);
+    await waitFor(() => expect(result.current.events).toHaveLength(1));
+    act(() => { result.current.toggleEventExpanded(key); result.current.setFollowingLive(following); });
+    await waitFor(() => expect(result.current.workGroups.get(key)?.has_loaded).toBe(true));
+    const replacement = trajectoryWindow();
+    replacement.events[0].trajectory!.status = "complete";
+    replacement.events[0].summary = "refreshed completed turn";
+    windowFixture.mockResolvedValueOnce(replacement);
+    fixtureMembers = numberedMembers("fresh", 10);
     act(() => emit?.({ session_key: "live", reset: true }));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(3));
-    expect(result.current.events).toEqual(original.events);
-    expect(result.current.expandedEventKey).toBe(key);
-    expect(result.current.expandedTrajectoryDetail).toEqual(oldDetail);
-
-    const freshChildren = trajectoryChildren("fresh", 0, 40);
-    // An ordinal can be reused after reset. Disclosure survives, but the old
-    // nested expansion and detail must not transfer to its new occupant.
-    freshChildren.events[0].event_key = oldDetail.event_key;
-    await act(async () => children.resolve(freshChildren));
-    await waitFor(() => expect(result.current.events).toEqual(replacement.events));
-    expect(result.current.expandedEventKey).toBe(key);
-    expect(result.current.trajectoryPages.get("live")?.get(key)?.events).toEqual(freshChildren.events);
-    expect(result.current.expandedTrajectoryEventKey).toBeNull();
-    expect(result.current.expandedTrajectoryDetail).toBeNull();
-    expect(result.current.selectedEventKey).toBeNull();
-    expect(result.current.detail).toBeNull();
-    expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(3);
-    for (const state of commits) {
-      expect(state.expandedEventKey).toBe(key);
-      const refreshed = state.events[0].summary === "refreshed completed turn";
-      expect(state.trajectoryPages.get("live")?.get(key)?.events).toEqual(refreshed ? freshChildren.events : oldChildren.events);
-    }
+    await waitFor(() => expect(result.current.events[0].summary).toBe("refreshed completed turn"));
+    expect(result.current.expandedEventKey).toEqual(key);
+    expect(result.current.workGroups.get(key)?.members).toEqual(fixtureMembers);
   });
 
   it("keeps a manually collapsed turn closed through live resets", async () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
+    const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    windowFixture.mockResolvedValueOnce(original);
+    fixtureMembers = workMembers();
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
+    await waitFor(() => expect(result.current.workGroups.get(key)?.has_loaded).toBe(true));
     act(() => result.current.toggleEventExpanded(key));
 
-    const replacement = workingTrajectoryPage();
+    const replacement = workingTrajectoryWindow();
     replacement.events[0].summary = "new progress";
-    vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
+    windowFixture.mockResolvedValueOnce(replacement);
     act(() => emit?.({ session_key: "live", reset: true }));
     await waitFor(() => expect(result.current.events).toEqual(replacement.events));
     expect(result.current.expandedEventKey).toBeNull();
-    expect(loadTrajectoryEventPage).toHaveBeenCalledOnce();
 
     act(() => result.current.showLiveActivity());
     expect(result.current.expandedEventKey).toBe(key);
-  });
-
-  it.each([
-    ["resolve", "same"], ["reject", "same"],
-    ["resolve", "new"], ["reject", "new"],
-  ] as const)("honors a manual collapse when staged children %s for a %s turn key", async (settlement, replacementKind) => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
-    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
-    const key = original.events[0].event_key;
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce(trajectoryChildPage());
-    const { result } = renderHook(() => useViewerState());
-    await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
-    const replacement = workingTrajectoryPage(replacementKind === "same" ? key : "trajectory.v1.replacement");
-    replacement.events[0].summary = "new progress";
-    const children = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
-    vi.mocked(loadTrajectoryEventPage).mockReturnValueOnce(children.promise);
-    act(() => emit?.({ session_key: "live", reset: true }));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(2));
-    expect(result.current.events).toEqual(original.events);
-    act(() => result.current.toggleEventExpanded(key));
-    expect(result.current.expandedEventKey).toBeNull();
-    await act(async () => {
-      if (settlement === "resolve") children.resolve(trajectoryChildren("fresh", 0, 40));
-      else children.reject(new Error("no longer visible"));
-    });
-    await waitFor(() => expect(result.current.events).toEqual(replacement.events));
-    expect(result.current.expandedEventKey).toBeNull();
-    expect(result.current.eventsError).toBeNull();
-    expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(2);
-  });
-
-  it("does not auto-open replacement work after following stops during its staged child load", async () => {
-    let emit: ((change: RelayChange) => void) | undefined;
-    vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
-    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
-    const key = original.events[0].event_key;
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce(trajectoryChildPage());
-    const { result } = renderHook(() => useViewerState());
-    await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
-
-    const replacement = workingTrajectoryPage("trajectory.v1.replacement");
-    const children = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadEventPage).mockResolvedValueOnce(replacement);
-    vi.mocked(loadTrajectoryEventPage).mockReturnValueOnce(children.promise);
-    act(() => emit?.({ session_key: "live", reset: true }));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(2));
-    expect(result.current.events).toEqual(original.events);
-    act(() => result.current.setFollowingLive(false));
-    await act(async () => children.resolve(trajectoryChildren("fresh", 0, 40)));
-    await waitFor(() => expect(result.current.events).toEqual(replacement.events));
-    expect(result.current.expandedEventKey).toBeNull();
-    expect(result.current.eventsError).toBeNull();
-    expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(2);
   });
 
   it.each(["complete", "absent"] as const)("commits a reset with %s working trajectory without reopening stale work", async (status) => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
+    const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce(trajectoryChildPage());
+    windowFixture.mockResolvedValueOnce(original);
+    fixtureMembers = workMembers();
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
-    const parent = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockReturnValueOnce(parent.promise);
+    await waitFor(() => expect(result.current.workGroups.get(key)?.has_loaded).toBe(true));
+    const parent = deferred<WindowFixture>();
+    windowFixture.mockReturnValueOnce(parent.promise);
     act(() => emit?.({ session_key: "live", reset: true }));
     expect(result.current.expandedEventKey).toBe(key);
-    const replacement = status === "complete" ? trajectoryEventPage() : toolEventPage();
+    const replacement = status === "complete" ? trajectoryWindow() : toolWindow();
     if (status === "complete") replacement.events[0].trajectory!.status = "complete";
     await act(async () => parent.resolve(replacement));
     await waitFor(() => expect(result.current.events).toEqual(replacement.events));
     expect(result.current.expandedEventKey).toBeNull();
-    expect(result.current.trajectoryPages.size).toBe(0);
-    expect(loadTrajectoryEventPage).toHaveBeenCalledOnce();
+    expect(result.current.workGroups.size).toBe(0);
   });
 
   it("opens child outputs independently and preserves both through concurrent loading", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = trajectoryEventPage();
+    const page = trajectoryWindow();
     page.events[0].trajectory!.status = "working";
     const key = page.events[0].event_key;
-    const children = trajectoryChildPage();
-    const first = children.events[0].event_key;
+    const children = workMembers();
+    const first = children[0].event_key;
     const second = "event.second";
-    children.events.push({...children.events[0], event_key: second});
-    children.total_events = 2;
-    vi.mocked(loadEventPage).mockResolvedValue(page);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(children);
+    children.push({...children[0], event_key: second});
+    windowFixture.mockResolvedValue(page);
+    fixtureMembers = children;
     const firstResponse = deferred<EventDetail>();
     const secondResponse = deferred<EventDetail>();
-    vi.mocked(loadEventDetail).mockImplementation((request) => request.event_key === first ? firstResponse.promise : secondResponse.promise);
+    itemFixture.mockImplementation((request) => request.event_key === first ? firstResponse.promise : secondResponse.promise);
     const {result} = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
+    await waitFor(() => expect(result.current.workGroups.get(key)?.has_loaded).toBe(true));
     act(() => result.current.toggleTrajectoryEventExpanded(key, first));
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledOnce());
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledOnce());
     act(() => result.current.toggleTrajectoryEventExpanded(key, second));
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledTimes(2));
     await act(async () => firstResponse.resolve({...toolDetail("first output"), event_key: first}));
     await act(async () => secondResponse.resolve({...toolDetail("second output"), event_key: second}));
     await waitFor(() => expect(result.current.expandedActivities.get(first)?.detail?.event_key).toBe(first));
@@ -1116,20 +893,20 @@ describe("useViewerState Relay updates", () => {
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
     const isTrajectory = location === "trajectory";
-    const timelinePage = isTrajectory ? trajectoryEventPage() : toolEventPage();
+    const timelinePage = isTrajectory ? trajectoryWindow() : toolWindow();
     if (isTrajectory) timelinePage.events[0].trajectory!.status = "working";
     const trajectoryKey = timelinePage.events[0].event_key;
-    const eventKey = isTrajectory ? trajectoryChildPage().events[0].event_key : trajectoryKey;
+    const eventKey = isTrajectory ? workMembers()[0].event_key : trajectoryKey;
     const existing = { ...toolDetail("visible output"), event_key: eventKey };
-    vi.mocked(loadEventPage).mockResolvedValue(timelinePage);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
-    vi.mocked(loadEventDetail).mockResolvedValue(existing);
+    windowFixture.mockResolvedValue(timelinePage);
+    fixtureMembers = workMembers();
+    itemFixture.mockResolvedValue(existing);
     vi.mocked(inspectSessionEvent).mockResolvedValue(existing);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     if (isTrajectory) {
-      await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(trajectoryKey)?.has_loaded).toBe(true));
+      await waitFor(() => expect(result.current.workGroups.get(trajectoryKey)?.has_loaded).toBe(true));
       act(() => result.current.toggleTrajectoryEventExpanded(trajectoryKey, eventKey));
     } else {
       act(() => {
@@ -1143,11 +920,11 @@ describe("useViewerState Relay updates", () => {
     await waitFor(() => expect(currentDetail()).toEqual(existing));
 
     const failed = deferred<EventDetail>();
-    vi.mocked(loadEventDetail).mockReturnValue(failed.promise);
+    itemFixture.mockReturnValue(failed.promise);
     vi.mocked(inspectSessionEvent).mockReturnValue(failed.promise);
     act(() => emit?.({ session_key: "live", reset: false }));
     await waitFor(() => {
-      expect(loadEventDetail).toHaveBeenCalledTimes(2);
+      expect(itemFixture).toHaveBeenCalledTimes(2);
       expect(currentLoading()).toBe(true);
     });
     expect(currentDetail()).toEqual(existing);
@@ -1158,10 +935,10 @@ describe("useViewerState Relay updates", () => {
     if (!isTrajectory) expect(result.current.detail).toEqual(existing);
 
     const fresh = deferred<EventDetail>();
-    vi.mocked(loadEventDetail).mockReturnValue(fresh.promise);
+    itemFixture.mockReturnValue(fresh.promise);
     vi.mocked(inspectSessionEvent).mockReturnValue(fresh.promise);
     act(() => emit?.({ session_key: "live", reset: false }));
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledTimes(3));
     expect(currentDetail()).toEqual(existing);
     const replacement = { ...toolDetail("latest output"), event_key: eventKey };
     await act(async () => fresh.resolve(replacement));
@@ -1178,10 +955,10 @@ describe("useViewerState Relay updates", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = toolEventPage();
+    const page = toolWindow();
     page.events.push({ ...page.events[0], event_key: "event.v1.2" });
-    vi.mocked(loadEventPage).mockResolvedValue(page);
-    vi.mocked(loadEventDetail).mockResolvedValue(toolDetail("old owner output"));
+    windowFixture.mockResolvedValue(page);
+    itemFixture.mockResolvedValue(toolDetail("old owner output"));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toHaveLength(2));
@@ -1190,7 +967,7 @@ describe("useViewerState Relay updates", () => {
       result.current.selectEvent("event.v1.1");
     });
     await waitFor(() => expect(result.current.expandedDetail).toEqual(toolDetail("old owner output")));
-    vi.mocked(loadEventDetail).mockReturnValue(deferred<EventDetail>().promise);
+    itemFixture.mockReturnValue(deferred<EventDetail>().promise);
     act(() => {
       result.current.toggleEventExpanded("event.v1.2");
       result.current.selectEvent("event.v1.2");
@@ -1200,7 +977,7 @@ describe("useViewerState Relay updates", () => {
     act(() => result.current.toggleEventExpanded("event.v1.1"));
     await waitFor(() => expect(result.current.expandedDetail).toEqual(toolDetail("old owner output")));
     act(() => emit?.({ session_key: "live", reset: true }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(result.current.expandedEventKey).toBeNull());
     expect(result.current.expandedDetail).toBeNull();
     expect(result.current.detail).toBeNull();
@@ -1213,16 +990,16 @@ describe("useViewerState Relay updates", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const active = trajectoryEventPage();
+    const active = trajectoryWindow();
     active.events[0].trajectory!.status = "working";
-    vi.mocked(loadEventPage).mockResolvedValue(active);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    windowFixture.mockResolvedValue(active);
+    fixtureMembers = workMembers();
     const { container } = await act(async () => render(<ViewerPage />));
     const sessionButton = screen.getByRole("button", { name: /session live/ });
     await act(async () => fireEvent.click(sessionButton));
     await waitFor(() => expect(screen.getByRole("button", { name: /^Working for/ })).toHaveAttribute("aria-expanded", "true"));
     expect(await screen.findByRole("button", { name: "Shell: cargo test", expanded: false })).toBeVisible();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
     const timeline = container.querySelector<HTMLElement>(".conversation__timeline")!;
     Object.defineProperties(timeline, { scrollHeight: { configurable: true, value: 1000 }, clientHeight: { configurable: true, value: 300 } });
     timeline.scrollTop = 120;
@@ -1231,22 +1008,22 @@ describe("useViewerState Relay updates", () => {
       fireEvent.scroll(timeline);
     });
     expect(screen.getByRole("button", { name: "Jump to latest" })).toBeInTheDocument();
-    const updated = trajectoryChildPage();
-    updated.events[0].tool!.command = "cargo check";
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(updated);
-    const refresh = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockReturnValueOnce(refresh.promise);
+    const updated = workMembers();
+    updated[0].tool!.command = "cargo check";
+    fixtureMembers = updated;
+    const refresh = deferred<WindowFixture>();
+    windowFixture.mockReturnValueOnce(refresh.promise);
     await act(async () => emit?.({ session_key: "live", reset: false }));
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(windowFixture).toHaveBeenCalledTimes(2);
     expect(screen.getByText("cargo test")).toBeInTheDocument();
     // Resolve the parent refresh and its child read before checking the visible
     // update, rather than racing the default DOM polling timeout under load.
     await act(async () => refresh.resolve(active));
     expect(screen.getByText("cargo check")).toBeInTheDocument();
     expect(timeline.scrollTop).toBe(120);
-    const finished = trajectoryEventPage();
+    const finished = trajectoryWindow();
     finished.events[0].trajectory!.status = "complete";
-    vi.mocked(loadEventPage).mockResolvedValue(finished);
+    windowFixture.mockResolvedValue(finished);
     await act(async () => emit?.({ session_key: "live", reset: false }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Worked for 1h" })).toHaveAttribute("aria-expanded", "true"));
     expect(screen.getByText("cargo check")).toBeInTheDocument();
@@ -1256,12 +1033,12 @@ describe("useViewerState Relay updates", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const history = trajectoryEventPage().events[0];
+    const history = trajectoryWindow().events[0];
     history.trajectory!.status = "complete";
     const working = { ...history, event_key: "trajectory.v1.current", trajectory: { ...history.trajectory!, status: "working" as const } };
-    const page = { ...trajectoryEventPage(), events: [history, working], total_events: 2 };
-    vi.mocked(loadEventPage).mockResolvedValue(page);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    const page = { ...trajectoryWindow(), events: [history, working], total_events: 2 };
+    windowFixture.mockResolvedValue(page);
+    fixtureMembers = workMembers();
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.expandedEventKey).toBe(working.event_key));
@@ -1270,7 +1047,7 @@ describe("useViewerState Relay updates", () => {
       result.current.toggleEventExpanded(history.event_key);
     });
     const nextWorking = { ...working, event_key: "trajectory.v1.next" };
-    vi.mocked(loadEventPage).mockResolvedValue({
+    windowFixture.mockResolvedValue({
       ...page,
       events: [history, { ...working, trajectory: { ...working.trajectory, status: "complete" } }, nextWorking],
       total_events: 3,
@@ -1286,17 +1063,17 @@ describe("useViewerState Relay updates", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = workingTrajectoryPage();
+    const original = workingTrajectoryWindow();
     const key = original.events[0].event_key;
-    vi.mocked(loadEventPage).mockResolvedValueOnce(original);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    windowFixture.mockResolvedValueOnce(original);
+    fixtureMembers = workMembers();
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
+    await waitFor(() => expect(result.current.workGroups.get(key)?.has_loaded).toBe(true));
 
-    const completed = trajectoryEventPage();
+    const completed = trajectoryWindow();
     completed.events[0].trajectory!.status = "complete";
-    vi.mocked(loadEventPage).mockResolvedValueOnce(completed);
+    windowFixture.mockResolvedValueOnce(completed);
     act(() => emit?.({ session_key: "live", reset: false }));
     await waitFor(() => {
       expect(result.current.events[0].trajectory?.status).toBe("complete");
@@ -1305,9 +1082,9 @@ describe("useViewerState Relay updates", () => {
     act(() => result.current.toggleEventExpanded(key));
     expect(result.current.expandedEventKey).toBe(key);
 
-    const nextWorking = workingTrajectoryPage("trajectory.v1.next").events[0];
+    const nextWorking = workingTrajectoryWindow("trajectory.v1.next").events[0];
     const nextPage = { ...completed, events: [...completed.events, nextWorking], total_events: 2 };
-    vi.mocked(loadEventPage).mockResolvedValueOnce(nextPage);
+    windowFixture.mockResolvedValueOnce(nextPage);
     act(() => emit?.({ session_key: "live", reset: false }));
     await waitFor(() => expect(result.current.events).toEqual(nextPage.events));
     expect(result.current.expandedEventKey).toBe(key);
@@ -1319,33 +1096,31 @@ describe("useViewerState Relay updates", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const active = trajectoryEventPage();
+    const active = trajectoryWindow();
     active.events[0].trajectory!.status = "working";
-    vi.mocked(loadEventPage).mockResolvedValue(active);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    windowFixture.mockResolvedValue(active);
+    fixtureMembers = workMembers();
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     const key = active.events[0].event_key;
     await waitFor(() => expect(result.current.expandedEventKey).toBe(key));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.has_loaded).toBe(true));
-    expect(loadTrajectoryEventPage).toHaveBeenCalledOnce();
-    expect(vi.mocked(loadTrajectoryEventPage).mock.calls[0][0].direction).toBe("backward");
-    const children = trajectoryChildPage();
-    children.events[0].summary = "new progress";
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(children);
+    await waitFor(() => expect(result.current.workGroups.get(key)?.has_loaded).toBe(true));
+    const children = workMembers();
+    children[0].summary = "new progress";
+    fixtureMembers = children;
     await act(async () => emit?.({ session_key: "live", reset: false }));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(key)?.events[0].summary).toBe("new progress"));
+    await waitFor(() => expect(result.current.workGroups.get(key)?.members[0].summary).toBe("new progress"));
     act(() => result.current.toggleEventExpanded(key));
     await act(async () => emit?.({ session_key: "live", reset: false }));
     await waitFor(() => {
-      expect(loadEventPage).toHaveBeenCalledTimes(3);
+      expect(windowFixture).toHaveBeenCalledTimes(3);
       expect(result.current.eventsLoading).toBe(false);
       expect(result.current.expandedEventKey).toBeNull();
     });
     act(() => result.current.toggleEventExpanded(key));
-    const finished = trajectoryEventPage();
+    const finished = trajectoryWindow();
     finished.events[0].trajectory!.status = "complete";
-    vi.mocked(loadEventPage).mockResolvedValue(finished);
+    windowFixture.mockResolvedValue(finished);
     await act(async () => emit?.({ session_key: "live", reset: false }));
     await waitFor(() => {
       expect(result.current.events[0].trajectory?.status).toBe("complete");
@@ -1359,34 +1134,34 @@ describe("useViewerState Relay updates", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
-    const pending = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockReturnValueOnce(pending.promise);
+    const pending = deferred<WindowFixture>();
+    windowFixture.mockReturnValueOnce(pending.promise);
     act(() => emit?.({ session_key: "live", reset: false }));
     act(() => { emit?.({ session_key: "live", reset: false }); emit?.({ session_key: "live", reset: false }); });
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
-    const latest = toolEventPage();
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
+    const latest = toolWindow();
     latest.events[0].summary = "latest";
-    vi.mocked(loadEventPage).mockResolvedValue(latest);
-    await act(async () => pending.resolve(toolEventPage()));
+    windowFixture.mockResolvedValue(latest);
+    await act(async () => pending.resolve(toolWindow()));
     await waitFor(() => expect(result.current.events[0].summary).toBe("latest"));
-    expect(loadEventPage).toHaveBeenCalledTimes(3);
+    expect(windowFixture).toHaveBeenCalledTimes(3);
   });
 
   it("refreshes local progress without requiring an unread attention event", async () => {
     let emit: ((change: SessionIndexChangedEvent) => void) | undefined;
     vi.mocked(listenForSessionIndexChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("local")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "local");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
-    const next = toolEventPage();
+    const next = toolWindow();
     next.events[0].summary = "running progress";
-    vi.mocked(loadEventPage).mockResolvedValue(next);
+    windowFixture.mockResolvedValue(next);
     act(() => emit?.({ changed: true, attention_session_keys: [], updated_session_keys: ["local"] }));
     await waitFor(() => expect(result.current.events[0].summary).toBe("running progress"));
   });
@@ -1398,25 +1173,25 @@ describe("useViewerState Relay updates", () => {
       return Promise.resolve(vi.fn());
     });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
-    vi.mocked(loadEventDetail).mockResolvedValue(toolDetail("done"));
+    windowFixture.mockResolvedValue(toolWindow());
+    itemFixture.mockResolvedValue(toolDetail("done"));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     act(() => result.current.toggleEventExpanded("event.v1.1"));
     act(() => emit?.({ session_key: "live", reset: false }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     expect(result.current.expandedEventKey).toBe("event.v1.1");
     act(() => result.current.setFollowingLive(false));
     act(() => emit?.({ session_key: "live", reset: false }));
     expect(result.current.pendingLiveActivity).toBe(true);
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(3));
     act(() => result.current.showLiveActivity());
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(4));
     expect(result.current.pendingLiveActivity).toBe(false);
     expect(result.current.expandedEventKey).toBe("event.v1.1");
     act(() => emit?.({ session_key: "live", reset: true }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(5));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(5));
     await waitFor(() => expect(result.current.expandedEventKey).toBeNull());
   });
 
@@ -1425,13 +1200,13 @@ describe("useViewerState Relay updates", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(stop); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result, unmount } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     act(() => emit?.({ session_key: "another", reset: true }));
     act(() => emit?.({ session_key: null, reset: false }));
-    expect(loadEventPage).toHaveBeenCalledOnce();
+    expect(windowFixture).toHaveBeenCalledOnce();
     unmount();
     expect(stop).toHaveBeenCalledOnce();
   });
@@ -1442,7 +1217,7 @@ describe("useViewerState refresh after message input", () => {
     const host = viewerHost();
     restore_host = installViewerHost({ ...host, capabilities: { ...host.capabilities, runtime_management: true } });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, toolEventPage()));
+    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, toolWindow()));
     const { container } = render(<ViewerPage remote machine_label="Remote machine" machine_key="remote" />);
     fireEvent.click(await screen.findByRole("button", { name: /session live/ }));
     const input = await screen.findByRole("textbox", { name: "Message this session" });
@@ -1469,8 +1244,8 @@ describe("useViewerState refresh after message input", () => {
 
   it("refreshes after acceptance without a Relay notification and picks up delayed persistence without resending", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const original = toolEventPage();
-    vi.mocked(loadEventPage).mockResolvedValue(original);
+    const original = toolWindow();
+    windowFixture.mockResolvedValue(original);
     const { container } = await act(async () => render(<ViewerPage />));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: /session live/ })));
     const input = screen.getByRole("textbox", { name: "Message this session" });
@@ -1486,88 +1261,88 @@ describe("useViewerState refresh after message input", () => {
     vi.useFakeTimers();
     fireEvent.change(input, { target: { value: "hello" } });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(windowFixture).toHaveBeenCalledTimes(2);
     expect(input).toHaveValue("");
     expect(screen.queryByText("Response after sending")).not.toBeInTheDocument();
     await act(async () => vi.advanceTimersByTimeAsync(1_000));
-    expect(loadEventPage).toHaveBeenCalledTimes(3);
-    const response = { ...reasoningEventPage().events[0], type: "message" as const,
+    expect(windowFixture).toHaveBeenCalledTimes(3);
+    const response = { ...reasoningWindow().events[0], type: "message" as const,
       role: "assistant" as const, summary: "Response after sending", reasoning: null };
-    vi.mocked(loadEventPage).mockResolvedValue({ ...original, events: [...original.events, response], total_events: 2 });
+    windowFixture.mockResolvedValue({ ...original, events: [...original.events, response], total_events: 2 });
     await act(async () => vi.advanceTimersByTimeAsync(2_000));
     expect(within(timeline).getByText("Response after sending")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /session live/ }).querySelector(".session-row__preview")).toHaveTextContent("Response after sending");
     expect(timeline.scrollTop).toBe(120);
     await act(async () => vi.advanceTimersByTimeAsync(5_000));
     await act(async () => vi.advanceTimersByTimeAsync(12_000));
-    expect(loadEventPage).toHaveBeenCalledTimes(6);
+    expect(windowFixture).toHaveBeenCalledTimes(6);
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
-    expect(loadEventPage).toHaveBeenCalledTimes(6);
+    expect(windowFixture).toHaveBeenCalledTimes(6);
     expect(submitSessionInput).toHaveBeenCalledOnce();
   });
 
   it("retains loaded history and open turns while refreshing a reader above the latest event", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const turn = trajectoryEventPage().events[0];
-    const older = { ...toolEventPage().events[0], event_key: "old-event" };
-    const initial = { ...trajectoryEventPage(), events: [older, turn], total_events: 2 };
-    vi.mocked(loadEventPage).mockResolvedValue(initial);
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    const turn = trajectoryWindow().events[0];
+    const older = { ...toolWindow().events[0], event_key: "old-event" };
+    const initial = { ...trajectoryWindow(), events: [older, turn], total_events: 2 };
+    windowFixture.mockResolvedValue(initial);
+    fixtureMembers = workMembers();
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toHaveLength(2));
     act(() => result.current.toggleEventExpanded(turn.event_key));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(turn.event_key)?.has_loaded).toBe(true));
-    const next = { ...reasoningEventPage().events[0], event_key: "new-event" };
-    vi.mocked(loadEventPage).mockResolvedValue({ ...initial, events: [older, turn, next], total_events: 3 });
+    await waitFor(() => expect(result.current.workGroups.get(turn.event_key)?.has_loaded).toBe(true));
+    const next = { ...reasoningWindow().events[0], event_key: "new-event" };
+    windowFixture.mockResolvedValue({ ...initial, events: [older, turn, next], total_events: 3 });
     act(() => { result.current.setFollowingLive(false); result.current.refreshSessionAfterInput("live"); });
     await waitFor(() => expect(result.current.events).toEqual([older, turn, next]));
     expect(result.current.expandedEventKey).toBe(turn.event_key);
     expect(result.current.pendingLiveActivity).toBe(true);
-    expect(result.current.trajectoryPages.get("live")?.get(turn.event_key)?.events).toEqual(trajectoryChildPage().events);
-    expect(loadEventPage).toHaveBeenNthCalledWith(2, { session_key: "live", window_mode: "retained", direction: "backward" }, expect.any(Function));
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(result.current.workGroups.get(turn.event_key)?.members).toEqual(workMembers());
+    expect(windowFixture).toHaveBeenNthCalledWith(2, { session_key: "live" }, expect.any(Function));
+    expect(windowFixture).toHaveBeenCalledTimes(2);
   });
 
   it("coalesces scheduled reads during an in-flight refresh", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
-    const pending = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockReturnValueOnce(pending.promise);
+    const pending = deferred<WindowFixture>();
+    windowFixture.mockReturnValueOnce(pending.promise);
     vi.useFakeTimers();
     act(() => result.current.refreshSessionAfterInput("live"));
     await act(async () => vi.advanceTimersByTimeAsync(3_000));
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
-    await act(async () => pending.resolve(toolEventPage()));
-    expect(loadEventPage).toHaveBeenCalledTimes(3);
+    expect(windowFixture).toHaveBeenCalledTimes(2);
+    await act(async () => pending.resolve(toolWindow()));
+    expect(windowFixture).toHaveBeenCalledTimes(3);
   });
 
   it("cancels delayed reads on session switches and ignores late acceptance for the previous target", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live"), session("other")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
     vi.useFakeTimers();
     await act(async () => result.current.refreshSessionAfterInput("live"));
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(windowFixture).toHaveBeenCalledTimes(2);
     await act(async () => result.current.selectSession("other"));
-    expect(loadEventPage).toHaveBeenCalledTimes(3);
+    expect(windowFixture).toHaveBeenCalledTimes(3);
     act(() => result.current.refreshSessionAfterInput("live"));
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    expect(loadEventPage).toHaveBeenCalledTimes(3);
+    expect(windowFixture).toHaveBeenCalledTimes(3);
     await act(async () => result.current.selectSession("live"));
-    expect(loadEventPage).toHaveBeenCalledTimes(4);
+    expect(windowFixture).toHaveBeenCalledTimes(4);
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    expect(loadEventPage).toHaveBeenCalledTimes(4);
+    expect(windowFixture).toHaveBeenCalledTimes(4);
   });
 
   it("cancels delayed reads when the viewer unmounts to change machines", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result, unmount } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
@@ -1575,7 +1350,7 @@ describe("useViewerState refresh after message input", () => {
     await act(async () => result.current.refreshSessionAfterInput("live"));
     unmount();
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    expect(loadEventPage).toHaveBeenCalledTimes(2);
+    expect(windowFixture).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1588,19 +1363,18 @@ describe("useViewerState session-index signalling", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
 
     await waitFor(() => expect(result.current.sessions).toEqual([indexedSession]));
     expect(result.current.selectedSessionKey).toBeNull();
     expect(result.current.selectedSession).toBeNull();
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
 
     act(() => result.current.selectSession(indexedSession.session_key));
     await waitFor(() => {
-      expect(loadEventPage).toHaveBeenCalledWith({
+      expect(windowFixture).toHaveBeenCalledWith({
         session_key: indexedSession.session_key,
-        window_mode: "retained", direction: "backward",
       }, expect.any(Function));
     });
   });
@@ -1743,7 +1517,7 @@ describe("useViewerState session-index signalling", () => {
 
   it("acknowledges only after React commits an accepted initial event page", async () => {
     const indexedSession = session("codex:indexed");
-    const page = deferred<EventPageResponse>();
+    const page = deferred<WindowFixture>();
     const pageStateAtAcknowledgement: Array<{
       eventsOwnerKey: string | null;
       initialPageLoaded: boolean;
@@ -1755,16 +1529,16 @@ describe("useViewerState session-index signalling", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockImplementationOnce(() => page.promise);
+    windowFixture.mockImplementationOnce(() => page.promise);
 
-    await act(async () => render(<ViewerPageCommitProbe />));
+    await act(async () => render(<ViewerWindowCommitProbe />));
 
     expect(listSessions).toHaveBeenCalledOnce();
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
     const selectionButton = screen.getByRole("button", { name: "Select indexed session" });
     expect(selectionButton).toBeEnabled();
     await act(async () => fireEvent.click(selectionButton));
-    expect(loadEventPage).toHaveBeenCalledOnce();
+    expect(windowFixture).toHaveBeenCalledOnce();
     vi.mocked(acknowledgeSessionAttention).mockImplementation(() => {
       const pageState = screen.getByTestId("viewer-page-commit-state");
       pageStateAtAcknowledgement.push({
@@ -1776,7 +1550,7 @@ describe("useViewerState session-index signalling", () => {
     });
     await act(async () => {
       page.resolve({
-        ...toolEventPage(),
+        ...toolWindow(),
         attention_revision: "7",
       });
       await Promise.resolve();
@@ -1798,29 +1572,29 @@ describe("useViewerState session-index signalling", () => {
 
   it("keeps a hidden machine's new page cached and unread until it is visible", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue({ ...toolEventPage(), attention_revision: "4" });
+    windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "4" });
     const { result, rerender } = renderHook(({ visible }) => useViewerState(visible), { initialProps: { visible: false } });
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.initialPageLoaded).toBe(true));
     expect(acknowledgeSessionAttention).not.toHaveBeenCalled();
     rerender({ visible: true });
     await waitFor(() => expect(acknowledgeSessionAttention).toHaveBeenCalledWith({ session_key: "live", attention_revision: "4" }, expect.any(Function)));
-    expect(loadEventPage).toHaveBeenCalledOnce();
+    expect(windowFixture).toHaveBeenCalledOnce();
   });
 
   it("keeps final replies unread while scrolled up and acknowledges when following resumes", async () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue({ ...toolEventPage(), attention_revision: "1" });
+    windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "1" });
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(acknowledgeSessionAttention).toHaveBeenCalledWith({ session_key: "live", attention_revision: "1" }, expect.any(Function)));
     vi.mocked(acknowledgeSessionAttention).mockClear();
     act(() => result.current.setFollowingLive(false));
-    vi.mocked(loadEventPage).mockResolvedValue({ ...toolEventPage(), attention_revision: "4" });
+    windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "4" });
     act(() => emit?.({ session_key: "live", reset: false }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
     expect(acknowledgeSessionAttention).not.toHaveBeenCalled();
     act(() => result.current.setFollowingLive(true));
@@ -1832,7 +1606,7 @@ describe("useViewerState session-index signalling", () => {
     let emit: ((change: RelayChange) => void) | undefined;
     vi.mocked(listenForRelayChanges).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue({ ...toolEventPage(), attention_revision: "1" });
+    windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "1" });
     const { container } = await act(async () => render(<ViewerPage />));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: /session live/ })));
     await waitFor(() => expect(acknowledgeSessionAttention).toHaveBeenCalledWith({ session_key: "live", attention_revision: "1" }, expect.any(Function)));
@@ -1847,7 +1621,7 @@ describe("useViewerState session-index signalling", () => {
       fireEvent.wheel(timeline, { deltaY: -80 });
       fireEvent.scroll(timeline);
     });
-    vi.mocked(loadEventPage).mockResolvedValue({ ...toolEventPage(), attention_revision: "4" });
+    windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "4" });
     await act(async () => emit?.({ session_key: "live", reset: false }));
     expect(screen.getByRole("button", { name: "New activity · Jump to latest" })).toBeInTheDocument();
     timeline.scrollTop = 700;
@@ -1860,14 +1634,14 @@ describe("useViewerState session-index signalling", () => {
   });
 
   it("reopens at last read without acknowledgement, then marks the committed end read on jump", async () => {
-    const page = { ...toolEventPage(), attention_revision: "9" };
+    const page = { ...toolWindow(), attention_revision: "9" };
     const event = page.events[0];
     saveReadingPosition("saved", {
       anchors: [{ slot_key: event.event_key, type: event.type, timestamp: event.timestamp, top: -40 }],
       last_event: readingEventKey(event), at_end: false,
     });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("saved")], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(page);
+    windowFixture.mockResolvedValue(page);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "saved");
     await waitFor(() => expect(result.current.initialPageLoaded).toBe(true));
@@ -1879,23 +1653,23 @@ describe("useViewerState session-index signalling", () => {
   it("does not acknowledge a page invalidated by a selection change before commit", async () => {
     const first = session("codex:first");
     const second = session("codex:second");
-    const firstPage = deferred<EventPageResponse>();
+    const firstPage = deferred<WindowFixture>();
     vi.mocked(listSessions).mockResolvedValue({
       sessions: [first, second],
       next_cursor: null,
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage)
+    windowFixture
       .mockImplementationOnce(() => firstPage.promise)
       .mockImplementationOnce(() => new Promise(() => undefined));
     const { result } = renderHook(() => useViewerState());
 
     await selectListedSession(result, first.session_key);
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledOnce());
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledOnce());
     await act(async () => {
       firstPage.resolve({
-        ...toolEventPage(),
+        ...toolWindow(),
         attention_revision: "10",
       });
       // The response handler runs in this microtask, but React has not
@@ -1905,32 +1679,32 @@ describe("useViewerState session-index signalling", () => {
       result.current.selectSession(second.session_key);
     });
 
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     expect(acknowledgeSessionAttention).not.toHaveBeenCalled();
   });
 
   it("does not acknowledge an event page React discarded as stale", async () => {
     const first = session("codex:first");
     const second = session("codex:second");
-    const stalePage = deferred<EventPageResponse>();
+    const stalePage = deferred<WindowFixture>();
     vi.mocked(listSessions).mockResolvedValue({
       sessions: [first, second],
       next_cursor: null,
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage)
+    windowFixture
       .mockImplementationOnce(() => stalePage.promise)
-      .mockResolvedValueOnce(toolEventPage());
+      .mockResolvedValueOnce(toolWindow());
     const { result } = renderHook(() => useViewerState());
 
     await selectListedSession(result, first.session_key);
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(1));
     act(() => result.current.selectSession(second.session_key));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     await act(async () => {
       stalePage.resolve({
-        ...toolEventPage(),
+        ...toolWindow(),
         attention_revision: "9",
       });
       await stalePage.promise;
@@ -1952,15 +1726,15 @@ describe("useViewerState session-index signalling", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { unmount } = renderHook(() => useViewerState());
 
     await waitFor(() => expect(emitIndexChange).toBeDefined());
     await waitFor(() => expect(listSessions).toHaveBeenCalledTimes(1));
-    expect(loadEventPage).not.toHaveBeenCalled();
-    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [] }));
+    expect(windowFixture).not.toHaveBeenCalled();
+    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
     expect(openSessionList).toHaveBeenCalledOnce();
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
     unmount();
     expect(unlisten).toHaveBeenCalledOnce();
   });
@@ -1982,7 +1756,7 @@ describe("useViewerState session-index signalling", () => {
     await waitFor(() => expect(listSessions).toHaveBeenCalledOnce());
 
     for (let index = 0; index < 5; index += 1) {
-      act(() => emitIndexChange?.({ changed: true, attention_session_keys: [] }));
+      act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
       act(() => emitRelayChange?.({ session_key: null, reset: false }));
     }
     expect(listSessions).toHaveBeenCalledOnce();
@@ -2011,7 +1785,7 @@ describe("useViewerState session-index signalling", () => {
       .mockReturnValueOnce(newQuery.promise);
     const { result } = renderHook(() => useViewerState());
     await waitFor(() => expect(listSessions).toHaveBeenCalledOnce());
-    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [] }));
+    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
     act(() => result.current.toggleProvider("pi"));
     expect(listSessions).toHaveBeenCalledTimes(2);
     expect(vi.mocked(listSessions).mock.calls[1]![0].query.providers).not.toContain("pi");
@@ -2049,7 +1823,7 @@ describe("useViewerState session-index signalling", () => {
     expect(listSessions).toHaveBeenCalledTimes(2);
     expect(vi.mocked(openSessionList).mock.calls[1]![0].limit).toBeGreaterThan(vi.mocked(openSessionList).mock.calls[0]![0].limit!);
     for (let index = 0; index < 3; index += 1) {
-      act(() => emitIndexChange?.({ changed: true, attention_session_keys: [] }));
+      act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
     }
     expect(listSessions).toHaveBeenCalledTimes(2);
     await act(async () => more.reject(new Error("index temporarily unavailable")));
@@ -2069,7 +1843,7 @@ describe("useViewerState session-index signalling", () => {
     vi.mocked(listSessions).mockReturnValueOnce(pending.promise);
     const { unmount } = renderHook(() => useViewerState());
     await waitFor(() => expect(listSessions).toHaveBeenCalledOnce());
-    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [] }));
+    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
     unmount();
     await act(async () => pending.resolve({
       sessions: [], next_cursor: null, source_errors: [], pending_providers: [],
@@ -2094,21 +1868,21 @@ describe("useViewerState session-index signalling", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
 
     await selectListedSession(result, root.session_key);
     await waitFor(() => expect(result.current.selectedSessionKey).toBe(root.session_key));
     act(() => result.current.openRelatedSession(root.session_key, child));
     await waitFor(() => expect(result.current.selectedSessionKey).toBe(child.session_key));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
 
-    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [] }));
+    act(() => emitIndexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
     act(() => pushListSessions([{ ...root, title: "Renamed parent" }]));
     expect(listSessions).toHaveBeenCalledOnce();
     expect(result.current.selectedSessionKey).toBe(child.session_key);
     expect(result.current.selectedSession?.session_key).toBe(child.session_key);
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
   });
 
   it("keeps the visible session when a list retry fails", async () => {
@@ -2121,11 +1895,11 @@ describe("useViewerState session-index signalling", () => {
         pending_providers: [],
       })
       .mockRejectedValueOnce(new Error("local index is temporarily unavailable"));
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     const { result } = renderHook(() => useViewerState());
 
     await selectListedSession(result, selected.session_key);
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledOnce());
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledOnce());
     act(() => result.current.retrySessions());
 
     await waitFor(() => {
@@ -2134,7 +1908,7 @@ describe("useViewerState session-index signalling", () => {
     expect(result.current.sessions).toEqual([selected]);
     expect(result.current.selectedSessionKey).toBe(selected.session_key);
     expect(result.current.selectedSession?.session_key).toBe(selected.session_key);
-    expect(loadEventPage).toHaveBeenCalledOnce();
+    expect(windowFixture).toHaveBeenCalledOnce();
   });
 
   it("reloads and acknowledges only a selected session named by index attention", async () => {
@@ -2150,19 +1924,20 @@ describe("useViewerState session-index signalling", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage)
-      .mockResolvedValueOnce(toolEventPage())
-      .mockResolvedValueOnce({ ...toolEventPage(), attention_revision: "12" });
+    windowFixture
+      .mockResolvedValueOnce(toolWindow())
+      .mockResolvedValueOnce({ ...toolWindow(), attention_revision: "12" });
 
     const { result } = renderHook(() => useViewerState());
 
     await selectListedSession(result, selected.session_key);
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(1));
     act(() => emitIndexChange?.({
       changed: true,
       attention_session_keys: [selected.session_key],
+      updated_session_keys: [selected.session_key],
     }));
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
     await waitFor(() => {
       expect(acknowledgeSessionAttention).toHaveBeenCalledWith({
         session_key: selected.session_key,
@@ -2214,16 +1989,13 @@ describe("useViewerState expanded tool detail", () => {
         agent_nickname: null,
         agent_role: null,
         child_count: 0,
-        message_count: null,
-        event_count: 1,
-        history_status: "complete",
         has_unread: false,
       }],
       next_cursor: null,
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue({
+    windowFixture.mockResolvedValue({
       events: [{
         event_key: "event.v1.1",
         type: "tool_call",
@@ -2259,7 +2031,7 @@ describe("useViewerState expanded tool detail", () => {
       total_events: 1,
       history_status: "complete",
     });
-    vi.mocked(loadEventDetail).mockResolvedValue({
+    itemFixture.mockResolvedValue({
       event_key: "event.v1.1",
       event: { type: "tool_call" },
       native: null,
@@ -2275,16 +2047,16 @@ describe("useViewerState expanded tool detail", () => {
 
     await selectListedSession(result, "codex:session-1");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
 
     act(() => result.current.toggleEventExpanded("event.v1.1"));
     await waitFor(() => expect(result.current.expandedDetail?.tool_output).not.toBeNull());
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
 
     act(() => result.current.toggleEventExpanded("event.v1.1"));
     act(() => result.current.toggleEventExpanded("event.v1.1"));
     await waitFor(() => expect(result.current.expandedDetail?.tool_output).not.toBeNull());
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
   });
 
   it("ignores stale cache writes without deleting a fresh request for the same session key", async () => {
@@ -2297,10 +2069,10 @@ describe("useViewerState expanded tool detail", () => {
       pending_providers: [],
     });
     vi.mocked(openSession).mockImplementation(async (request) => {
-      const snapshot = semanticSnapshot(request, toolEventPage());
+      const snapshot = semanticSnapshot(request, toolWindow());
       return request.resume ? { ...snapshot, snapshot: false, base_revision: request.resume.revision, base_state_hash: request.resume.state_hash, items: [], item_order: null, semantic_order: null, event_order: null } : snapshot;
     });
-    vi.mocked(loadEventDetail)
+    itemFixture
       .mockImplementationOnce(() => oldA.promise)
       .mockImplementationOnce(() => freshA.promise);
     const { result } = renderHook(() => useViewerState());
@@ -2308,14 +2080,14 @@ describe("useViewerState expanded tool detail", () => {
     await selectListedSession(result, "codex:a");
     await waitFor(() => expect(result.current.eventsOwnerKey).toBe("codex:a"));
     act(() => result.current.toggleEventExpanded("event.v1.1"));
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledTimes(1));
 
     act(() => result.current.selectSession("codex:b"));
     await waitFor(() => expect(result.current.eventsOwnerKey).toBe("codex:b"));
     act(() => result.current.selectSession("codex:a"));
     await waitFor(() => expect(result.current.eventsOwnerKey).toBe("codex:a"));
     // Reopening also restores the disclosure and its pending detail read.
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledTimes(2));
 
     await act(async () => {
       oldA.resolve(toolDetail("stale A"));
@@ -2327,7 +2099,7 @@ describe("useViewerState expanded tool detail", () => {
     act(() => result.current.toggleEventExpanded("event.v1.1"));
     act(() => result.current.toggleEventExpanded("event.v1.1"));
     await waitFor(() => expect(result.current.expandedDetailLoading).toBe(true));
-    expect(loadEventDetail).toHaveBeenCalledTimes(2);
+    expect(itemFixture).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       freshA.resolve(toolDetail("fresh A"));
@@ -2342,7 +2114,7 @@ describe("useViewerState expanded tool detail", () => {
     await waitFor(() => {
       expect(result.current.expandedDetail?.tool_output?.sections[0]?.text).toBe("fresh A");
     });
-    expect(loadEventDetail).toHaveBeenCalledTimes(2);
+    expect(itemFixture).toHaveBeenCalledTimes(2);
   });
 
   it("refreshes expanded and Inspector detail after a same-session event update", async () => {
@@ -2354,10 +2126,10 @@ describe("useViewerState expanded tool detail", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage)
-      .mockResolvedValueOnce(pendingToolEventPage())
-      .mockResolvedValueOnce(toolEventPage());
-    vi.mocked(loadEventDetail)
+    windowFixture
+      .mockResolvedValueOnce(pendingToolWindow())
+      .mockResolvedValueOnce(toolWindow());
+    itemFixture
       .mockImplementationOnce(() => stale.promise)
       .mockImplementationOnce(() => fresh.promise);
     vi.mocked(inspectSessionEvent)
@@ -2369,12 +2141,12 @@ describe("useViewerState expanded tool detail", () => {
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     act(() => result.current.selectEvent("event.v1.1"));
     act(() => result.current.toggleEventExpanded("event.v1.1"));
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledTimes(1));
     expect(inspectSessionEvent).toHaveBeenCalledOnce();
 
     act(() => result.current.retryEvents());
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledTimes(2));
 
     await act(async () => {
       fresh.resolve(toolDetail("fresh output"));
@@ -2405,7 +2177,7 @@ describe("useViewerState expanded tool detail", () => {
     await waitFor(() => {
       expect(result.current.detail?.tool_output?.sections[0]?.text).toBe("fresh output");
     });
-    expect(loadEventDetail).toHaveBeenCalledTimes(2);
+    expect(itemFixture).toHaveBeenCalledTimes(2);
     expect(inspectSessionEvent).toHaveBeenCalledTimes(2);
   });
 });
@@ -2416,26 +2188,26 @@ describe("useViewerState expanded reasoning detail", () => {
       sessions: [session("codex:compaction")], next_cursor: null, source_errors: [], pending_providers: [],
     });
     const compaction = { state: "started", trigger: null, reason: null, has_summary: false, summary_opaque: false, measurements: [] };
-    vi.mocked(loadEventPage)
-      .mockResolvedValueOnce(reasoningEventPage({ type: "compaction", title: "Compacting…", reasoning: null, compaction }))
-      .mockResolvedValue(reasoningEventPage({ type: "compaction", title: "Context compacted", reasoning: null,
+    windowFixture
+      .mockResolvedValueOnce(reasoningWindow({ type: "compaction", title: "Compacting…", reasoning: null, compaction }))
+      .mockResolvedValue(reasoningWindow({ type: "compaction", title: "Context compacted", reasoning: null,
         compaction: { ...compaction, state: "completed", has_summary: true } }));
     const detail: EventDetail = { event_key: "event.v1.reasoning",
       event: { type: "compaction", summary: "Retained decisions" }, native: null, is_hidden: false, tool_output: null };
-    vi.mocked(loadEventDetail).mockResolvedValue(detail);
+    itemFixture.mockResolvedValue(detail);
     vi.mocked(inspectSessionEvent).mockResolvedValue(detail);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "codex:compaction");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     act(() => result.current.toggleEventExpanded("event.v1.reasoning"));
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
     act(() => result.current.retryEvents());
     await waitFor(() => expect(result.current.events[0].title).toBe("Context compacted"));
     await waitFor(() => expect(result.current.expandedDetail?.event).toMatchObject({ summary: "Retained decisions" }));
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
     act(() => result.current.selectEvent("event.v1.reasoning"));
     await waitFor(() => expect(result.current.detail?.event).toMatchObject({ type: "compaction" }));
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
     expect(inspectSessionEvent).toHaveBeenCalledOnce();
   });
 
@@ -2446,7 +2218,7 @@ describe("useViewerState expanded reasoning detail", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue(reasoningEventPage());
+    windowFixture.mockResolvedValue(reasoningWindow());
     const detail: EventDetail = {
       event_key: "event.v1.reasoning",
       event: { type: "reasoning", summary: "Inspect the source" },
@@ -2454,21 +2226,21 @@ describe("useViewerState expanded reasoning detail", () => {
       is_hidden: false,
       tool_output: null,
     };
-    vi.mocked(loadEventDetail).mockResolvedValue(detail);
+    itemFixture.mockResolvedValue(detail);
     vi.mocked(inspectSessionEvent).mockResolvedValue(detail);
     const { result } = renderHook(() => useViewerState());
 
     await selectListedSession(result, "codex:reasoning");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
 
     act(() => result.current.toggleEventExpanded("event.v1.reasoning"));
     await waitFor(() => expect(result.current.expandedDetail?.event).toMatchObject({ type: "reasoning" }));
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
 
     act(() => result.current.selectEvent("event.v1.reasoning"));
     await waitFor(() => expect(result.current.detail?.event).toMatchObject({ type: "reasoning" }));
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
     expect(inspectSessionEvent).toHaveBeenCalledOnce();
   });
 
@@ -2479,7 +2251,7 @@ describe("useViewerState expanded reasoning detail", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue(reasoningEventPage({
+    windowFixture.mockResolvedValue(reasoningWindow({
       event_key: "event.v1.opaque",
       summary: "Reasoning redacted by provider",
       is_hidden: false,
@@ -2498,7 +2270,7 @@ describe("useViewerState expanded reasoning detail", () => {
     act(() => result.current.toggleEventExpanded("event.v1.opaque"));
     await waitFor(() => expect(result.current.expandedEventKey).toBe("event.v1.opaque"));
     expect(result.current.expandedDetailLoading).toBe(false);
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
   });
 });
 
@@ -2511,7 +2283,7 @@ describe("useViewerState related-session navigation", () => {
       sessions: [root], next_cursor: null, source_errors: [], pending_providers: [],
     });
     vi.mocked(listSessionChildren).mockResolvedValue({ sessions: [source], next_cursor: null });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
   });
 
   it.each(["parent", "sibling", "grandchild"])("opens a verified %s sender without changing the sidebar ancestry", async (kind) => {
@@ -2532,7 +2304,7 @@ describe("useViewerState related-session navigation", () => {
     expect(result.current.sessionChildren).toBe(initialTree);
     expect(result.current.sessionChildren.has(source.session_key)).toBe(false);
     expect(listSessionChildren).toHaveBeenCalledOnce();
-    await waitFor(() => expect(loadEventPage).toHaveBeenLastCalledWith(expect.objectContaining({ session_key: target.session_key }), expect.any(Function)));
+    await waitFor(() => expect(windowFixture).toHaveBeenLastCalledWith(expect.objectContaining({ session_key: target.session_key }), expect.any(Function)));
 
     // Background root refreshes must not erase a selected sender whose
     // metadata never belonged to the currently loaded child page.
@@ -2588,8 +2360,8 @@ describe("useViewerState related-session navigation", () => {
 });
 
 describe("useViewerState agent communication detail", () => {
-  function communicationPage(hasText = true, hidden = false): EventPageResponse {
-    return reasoningEventPage({
+  function communicationWindow(hasText = true, hidden = false): WindowFixture {
+    return reasoningWindow({
       event_key: "event.v1.communication", type: "agent_activity", title: "Agent message",
       reasoning: null, is_hidden: hidden,
       agent_activity: {
@@ -2613,15 +2385,15 @@ describe("useViewerState agent communication detail", () => {
   });
 
   it.each(["question_request", "question_reply"])("loads historical %s detail after expansion and inspects it independently", async (type) => {
-    const page = communicationPage();
+    const page = communicationWindow();
     page.events = [{ ...page.events[0], type, agent_activity: null, title: "Questions" }];
     const recorded: EventDetail = { ...communicationDetail(), event: {
       ...(type === "question_reply"
         ? { type, request_id: "call-1", replies: [{ question_id: "storage", question: "Choose storage", answers: ["SQLite"] }] }
         : { type, is_blocking: false, questions: [{ question: "Choose storage", options: null }] }),
     } };
-    vi.mocked(loadEventPage).mockResolvedValue(page);
-    vi.mocked(loadEventDetail).mockResolvedValue(recorded);
+    windowFixture.mockResolvedValue(page);
+    itemFixture.mockResolvedValue(recorded);
     vi.mocked(inspectSessionEvent).mockResolvedValue(recorded);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "codex:communication");
@@ -2630,7 +2402,7 @@ describe("useViewerState agent communication detail", () => {
     await waitFor(() => expect(result.current.expandedDetail).toEqual(recorded));
     act(() => result.current.selectEvent("event.v1.communication"));
     await waitFor(() => expect(result.current.detail).toEqual(recorded));
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
     expect(inspectSessionEvent).toHaveBeenCalledOnce();
   });
 
@@ -2641,11 +2413,11 @@ describe("useViewerState agent communication detail", () => {
     vi.mocked(listenForSessionIndexChanges).mockImplementation((handler) => { indexChange = handler; return Promise.resolve(vi.fn()); });
     const stale = { ...session("codex:communication"), question_attention: { required_count: 0, available_count: 2 } };
     vi.mocked(listSessions).mockResolvedValue({ sessions: [stale, session("codex:next")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const pending = { ...communicationPage(), outstanding_questions: [
+    const pending = { ...communicationWindow(), outstanding_questions: [
       { event_key: "event.v1.communication", requires_input: false, unanswered_count: 2 },
     ] };
-    vi.mocked(loadEventPage).mockResolvedValueOnce(pending)
-      .mockResolvedValue({ ...communicationPage(), events: [{ ...communicationPage().events[0], type }], outstanding_questions: [] });
+    windowFixture.mockResolvedValueOnce(pending)
+      .mockResolvedValue({ ...communicationWindow(), events: [{ ...communicationWindow().events[0], type }], outstanding_questions: [] });
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "codex:communication");
     await waitFor(() => expect(result.current.outstandingQuestions).toHaveLength(1));
@@ -2653,7 +2425,7 @@ describe("useViewerState agent communication detail", () => {
     await waitFor(() => expect(result.current.outstandingQuestions).toEqual([]));
     expect(result.current.sessions[0].question_attention).toEqual({ required_count: 0, available_count: 0 });
     expect(result.current.selectedSession?.question_attention?.available_count).toBe(0);
-    act(() => indexChange?.({ changed: true, attention_session_keys: [] }));
+    act(() => indexChange?.({ changed: true, attention_session_keys: [], updated_session_keys: [] }));
     act(() => pushListSessions([stale]));
     expect(openSessionList).toHaveBeenCalledOnce();
     expect(result.current.sessions[0].question_attention?.available_count).toBe(0);
@@ -2665,7 +2437,7 @@ describe("useViewerState agent communication detail", () => {
       question_attention: { required_count: 1, available_count: 0 } };
     root.child_count = 1;
     vi.mocked(listSessions).mockResolvedValue({ sessions: [root], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue({ ...communicationPage(), outstanding_questions: [] });
+    windowFixture.mockResolvedValue({ ...communicationWindow(), outstanding_questions: [] });
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, root.session_key);
     await waitFor(() => expect(result.current.initialPageLoaded).toBe(true));
@@ -2678,19 +2450,19 @@ describe("useViewerState agent communication detail", () => {
 
   it("returns from an older window to the selected outstanding question on the live edge", async () => {
     const session_key = "codex:communication";
-    const question = { ...communicationPage().events[0], type: "question_request" as const, agent_activity: null, title: "Questions" };
+    const question = { ...communicationWindow().events[0], type: "question_request" as const, agent_activity: null, title: "Questions" };
     const outstanding_questions = [{ event_key: question.event_key, requires_input: true, unanswered_count: 1 }];
     const pin = { history: "retained" as const, window_cursor: "at.history.v1.61.10", group_keys: [] };
-    const earlier = toolEventPage().events[0];
+    const earlier = toolWindow().events[0];
     let revision = 0;
     vi.mocked(openSession).mockImplementation(async request => {
-      const base = { ...communicationPage(), outstanding_questions };
+      const base = { ...communicationWindow(), outstanding_questions };
       const page = request.history_cursor || request.scope?.window_cursor
         ? { ...base, events: [earlier], scope: pin, next_cursor: "next.history.v1.61.20" }
         : { ...base, events: [question], scope: request.scope, previous_cursor: "history.v1.61.20" };
       return { ...semanticSnapshot(request, page), revision: String(++revision) };
     });
-    vi.mocked(loadEventDetail).mockResolvedValue(communicationDetail());
+    itemFixture.mockResolvedValue(communicationDetail());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, session_key);
     await waitFor(() => expect(result.current.events).toEqual([question]));
@@ -2706,11 +2478,11 @@ describe("useViewerState agent communication detail", () => {
   });
 
   it("opens an outstanding question from the sidebar without consuming it and clears navigation on session switches", async () => {
-    const page = communicationPage();
+    const page = communicationWindow();
     page.events = [{ ...page.events[0], type: "question_request", agent_activity: null, title: "Questions" }];
     page.outstanding_questions = [{ event_key: "event.v1.communication", requires_input: false, unanswered_count: 2 }];
-    vi.mocked(loadEventPage).mockResolvedValue(page);
-    vi.mocked(loadEventDetail).mockResolvedValue(communicationDetail());
+    windowFixture.mockResolvedValue(page);
+    itemFixture.mockResolvedValue(communicationDetail());
     const { result } = renderHook(() => useViewerState());
     await waitFor(() => expect(result.current.sessions).toHaveLength(2));
     act(() => result.current.selectQuestionSession("codex:communication"));
@@ -2728,63 +2500,62 @@ describe("useViewerState agent communication detail", () => {
   });
 
   it("loads after expansion, retries failures, and inspects communication independently", async () => {
-    vi.mocked(loadEventPage).mockResolvedValue(communicationPage());
-    vi.mocked(loadEventDetail).mockRejectedValueOnce(new Error("Snapshot changed"))
+    windowFixture.mockResolvedValue(communicationWindow());
+    itemFixture.mockRejectedValueOnce(new Error("Snapshot changed"))
       .mockResolvedValue(communicationDetail());
     vi.mocked(inspectSessionEvent).mockResolvedValue(communicationDetail());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "codex:communication");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
     act(() => result.current.toggleEventExpanded("event.v1.communication"));
     await waitFor(() => expect(result.current.expandedDetailError).toBe("Snapshot changed"));
     act(() => result.current.retryExpandedDetail());
     await waitFor(() => expect(result.current.expandedDetail).toEqual(communicationDetail()));
-    expect(loadEventDetail).toHaveBeenCalledTimes(2);
+    expect(itemFixture).toHaveBeenCalledTimes(2);
     act(() => result.current.selectEvent("event.v1.communication"));
     await waitFor(() => expect(result.current.detail).toEqual(communicationDetail()));
-    expect(loadEventDetail).toHaveBeenCalledTimes(2);
+    expect(itemFixture).toHaveBeenCalledTimes(2);
     expect(inspectSessionEvent).toHaveBeenCalledOnce();
   });
 
   it.each(["encrypted", "hidden"])("does not request %s message content on expansion", async (kind) => {
-    vi.mocked(loadEventPage).mockResolvedValue(communicationPage(kind !== "encrypted", kind === "hidden"));
+    windowFixture.mockResolvedValue(communicationWindow(kind !== "encrypted", kind === "hidden"));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "codex:communication");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     act(() => result.current.toggleEventExpanded("event.v1.communication"));
     expect(result.current.expandedEventKey).toBe("event.v1.communication");
     expect(result.current.expandedDetailLoading).toBe(false);
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
   });
 
   it("loads communication detail through a nested trajectory expansion", async () => {
-    vi.mocked(loadEventPage).mockResolvedValue(trajectoryEventPage());
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(communicationPage());
-    vi.mocked(loadEventDetail).mockResolvedValue(communicationDetail());
+    windowFixture.mockResolvedValue(trajectoryWindow());
+    fixtureMembers = communicationWindow().events;
+    itemFixture.mockResolvedValue(communicationDetail());
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "codex:communication");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     act(() => result.current.toggleEventExpanded("trajectory.v1.turn-1"));
-    await waitFor(() => expect(result.current.trajectoryPages.get("codex:communication")
-      ?.get("trajectory.v1.turn-1")?.events).toHaveLength(1));
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    await waitFor(() => expect(result.current.workGroups.get("trajectory.v1.turn-1")?.members).toHaveLength(1));
+    expect(itemFixture).not.toHaveBeenCalled();
     act(() => result.current.toggleTrajectoryEventExpanded("trajectory.v1.turn-1", "event.v1.communication"));
     await waitFor(() => expect(result.current.expandedTrajectoryDetail).toEqual(communicationDetail()));
-    expect(loadEventDetail).toHaveBeenCalledWith({
+    expect(itemFixture).toHaveBeenCalledWith({
       session_key: "codex:communication", event_key: "event.v1.communication",
     }, expect.any(Function));
   });
 
   it("discards communication detail after switching sessions", async () => {
     const pending = deferred<EventDetail>();
-    vi.mocked(loadEventPage).mockResolvedValue(communicationPage());
-    vi.mocked(loadEventDetail).mockImplementation(() => pending.promise);
+    windowFixture.mockResolvedValue(communicationWindow());
+    itemFixture.mockImplementation(() => pending.promise);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "codex:communication");
     await waitFor(() => expect(result.current.events).toHaveLength(1));
     act(() => result.current.toggleEventExpanded("event.v1.communication"));
-    await waitFor(() => expect(loadEventDetail).toHaveBeenCalledOnce());
+    await waitFor(() => expect(itemFixture).toHaveBeenCalledOnce());
     act(() => result.current.selectSession("codex:next"));
     await act(async () => { pending.resolve(communicationDetail()); await pending.promise; });
     expect(result.current.expandedDetail).toBeNull();
@@ -2793,7 +2564,7 @@ describe("useViewerState agent communication detail", () => {
 });
 
 describe("useViewerState whole-turn trajectories", () => {
-  it("loads a bounded child page only after opening and gives child tools their normal detail path", async () => {
+  it("resolves work in the committed window and requests tool details on expansion", async () => {
     const root = session("codex:trajectory-root");
     vi.mocked(listSessions).mockResolvedValue({
       sessions: [root],
@@ -2801,12 +2572,12 @@ describe("useViewerState whole-turn trajectories", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue(trajectoryEventPage());
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValue(trajectoryChildPage());
+    windowFixture.mockResolvedValue(trajectoryWindow());
+    fixtureMembers = workMembers();
     vi.mocked(inspectSessionEvent).mockResolvedValue({
       ...toolDetail("inspected nested output"), event_key: "event.v1.trajectory-tool", native: { id: "native-tool" },
     });
-    vi.mocked(loadEventDetail).mockResolvedValue({
+    itemFixture.mockResolvedValue({
       event_key: "event.v1.trajectory-tool",
       event: { type: "tool_call" },
       native: null,
@@ -2822,22 +2593,15 @@ describe("useViewerState whole-turn trajectories", () => {
 
     await selectListedSession(result, root.session_key);
     await waitFor(() => expect(result.current.events).toHaveLength(1));
-    expect(loadTrajectoryEventPage).not.toHaveBeenCalled();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
 
     act(() => result.current.toggleEventExpanded("trajectory.v1.turn-1"));
     await waitFor(() => {
-      expect(result.current.trajectoryPages.get(root.session_key)?.get("trajectory.v1.turn-1")?.events)
+      expect(result.current.workGroups.get("trajectory.v1.turn-1")?.members)
         .toHaveLength(1);
     });
-    expect(loadTrajectoryEventPage).toHaveBeenCalledWith({
-      session_key: root.session_key,
-      trajectory_key: "trajectory.v1.turn-1",
-      cursor: undefined,
-      direction: "forward",
-      limit: 40,
-    }, expect.any(Function));
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(openSession).toHaveBeenCalledOnce();
+    expect(itemFixture).not.toHaveBeenCalled();
 
     act(() => result.current.toggleTrajectoryEventExpanded(
       "trajectory.v1.turn-1",
@@ -2849,7 +2613,7 @@ describe("useViewerState whole-turn trajectories", () => {
     });
     expect(result.current.expandedEventKey).toBe("trajectory.v1.turn-1");
     expect(result.current.expandedTrajectoryEventKey).toBe("event.v1.trajectory-tool");
-    expect(loadEventDetail).toHaveBeenCalledWith({
+    expect(itemFixture).toHaveBeenCalledWith({
       session_key: root.session_key,
       event_key: "event.v1.trajectory-tool",
     }, expect.any(Function));
@@ -2859,59 +2623,10 @@ describe("useViewerState whole-turn trajectories", () => {
       expect(result.current.selectedEvent?.event_key).toBe("event.v1.trajectory-tool");
       expect(result.current.detail?.native).toEqual({ id: "native-tool" });
     });
-    expect(loadEventDetail).toHaveBeenCalledOnce();
+    expect(itemFixture).toHaveBeenCalledOnce();
     expect(inspectSessionEvent).toHaveBeenCalledOnce();
   });
 
-  it("ignores a stale child page after the selected session changes", async () => {
-    const root = session("codex:trajectory-root");
-    const nextSession = session("codex:next-session");
-    const childPage = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(listSessions).mockResolvedValue({
-      sessions: [root, nextSession],
-      next_cursor: null,
-      source_errors: [],
-      pending_providers: [],
-    });
-    vi.mocked(loadEventPage).mockResolvedValue(trajectoryEventPage());
-    vi.mocked(loadTrajectoryEventPage).mockImplementation(() => childPage.promise);
-    const { result } = renderHook(() => useViewerState());
-
-    await selectListedSession(result, root.session_key);
-    await waitFor(() => expect(result.current.selectedSessionKey).toBe(root.session_key));
-    act(() => result.current.toggleEventExpanded("trajectory.v1.turn-1"));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledOnce());
-
-    act(() => result.current.selectSession(nextSession.session_key));
-    await waitFor(() => expect(result.current.selectedSessionKey).toBe(nextSession.session_key));
-
-    await act(async () => {
-      childPage.resolve(trajectoryChildPage());
-      await childPage.promise;
-    });
-
-    expect(result.current.trajectoryPages.has(root.session_key)).toBe(false);
-  });
-
-  it("assembles legacy pages atomically without exposing partial inner groups", async () => {
-    const root = session("codex:trajectory-cursors");
-    const child = trajectoryChildPage().events[0];
-    const remaining = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(listSessions).mockResolvedValue({ sessions: [root], next_cursor: null, source_errors: [], pending_providers: [] });
-    vi.mocked(loadEventPage).mockResolvedValue(trajectoryEventPage());
-    vi.mocked(loadTrajectoryEventPage).mockResolvedValueOnce({ events: [child], previous_cursor: null, next_cursor: "more", total_events: 2 })
-      .mockReturnValueOnce(remaining.promise);
-    const { result } = renderHook(() => useViewerState());
-    await selectListedSession(result, root.session_key);
-    act(() => result.current.toggleEventExpanded("trajectory.v1.turn-1"));
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledTimes(2));
-    expect(result.current.trajectoryPages.get(root.session_key)?.get("trajectory.v1.turn-1")).toMatchObject({ events: [], has_loaded: false });
-    const last = { ...child, event_key: "last" };
-    await act(async () => remaining.resolve({ events: [last], previous_cursor: "before", next_cursor: null, total_events: 2 }));
-    await waitFor(() => expect(result.current.trajectoryPages.get(root.session_key)?.get("trajectory.v1.turn-1")).toMatchObject({
-      events: [child, last], has_loaded: true,
-    }));
-  });
 
 });
 
@@ -2967,7 +2682,7 @@ describe("useViewerState subagent discovery", () => {
       source_errors: [],
       pending_providers: [],
     });
-    vi.mocked(loadEventPage).mockResolvedValue(toolEventPage());
+    windowFixture.mockResolvedValue(toolWindow());
     vi.mocked(listSessionChildren).mockImplementation(() => childPage.promise);
 
     const { result } = renderHook(() => useViewerState());
@@ -2997,7 +2712,7 @@ describe("useViewerState subagent discovery", () => {
   });
 });
 
-function semanticSnapshot(request: import("./types").OpenSessionRequest, page: EventPageResponse & { scope?: import("./types").SessionUpdateScope }): import("./types").SessionUpdate {
+function semanticSnapshot(request: import("./types").OpenSessionRequest, page: WindowFixture & { scope?: import("./types").SessionUpdateScope }): import("./types").SessionUpdate {
   const { events, ...state } = page;
   return { subscription_id: request.subscription_id, session_key: request.session_key, level: request.level,
     generation: "fixture", base_revision: null, base_state_hash: null, state_hash: "1".repeat(64), revision: "1", snapshot: true,
@@ -3006,18 +2721,49 @@ function semanticSnapshot(request: import("./types").OpenSessionRequest, page: E
 }
 
 describe("semantic session delivery", () => {
+  it("discards late work group errors after a source replacement and on unmount", async () => {
+    const window = trajectoryWindow();
+    const key = window.events[0].event_key;
+    const baseline = semanticSnapshot({ session_key: "one", subscription_id: "live", level: "steps" }, window);
+    const first = projectSession(baseline)!.replica;
+    const replacement = projectSession({ ...baseline, generation: "replacement" })!.replica;
+    const stale = deferred<void>(), current = deferred<void>(), retry = deferred<void>();
+    const load = vi.fn()
+      .mockReturnValueOnce(stale.promise)
+      .mockReturnValueOnce(current.promise)
+      .mockReturnValueOnce(retry.promise);
+    const { result, rerender, unmount } = renderHook(
+      (replica) => useWorkGroups(replica, key, load), { initialProps: first },
+    );
+    act(() => result.current.request(key));
+    expect(result.current.groups.get(key)?.is_loading).toBe(true);
+    rerender(replacement);
+    expect(result.current.groups.size).toBe(0);
+    act(() => result.current.request(key));
+    await act(async () => stale.reject(new Error("previous generation")));
+    expect(result.current.groups.get(key)?.is_loading).toBe(true);
+    await act(async () => current.reject(new Error("retry this group")));
+    expect(result.current.groups.get(key)?.error).toBe("retry this group");
+    act(() => result.current.request(key));
+    expect(load).toHaveBeenCalledTimes(2);
+    act(() => result.current.request(key, true));
+    expect(load).toHaveBeenCalledTimes(3);
+    unmount();
+    await act(async () => retry.resolve());
+  });
+
   it("reopens a paged bookmark directly, moves forward by replacement and drops the pin on Jump to latest", async () => {
     const session_key = "paged";
     const window_cursor = "at.history.v1.61.10";
     const pin = { history: "retained" as const, window_cursor, group_keys: [] };
-    const row = (key: string) => ({ ...toolEventPage().events[0], event_key: key, slot_key: key });
+    const row = (key: string) => ({ ...toolWindow().events[0], event_key: key, slot_key: key });
     const old = row("old"), common = row("shared"), latest = row("latest");
     saveReadingPosition(session_key, { anchors: [{ slot_key: "old", type: old.type, timestamp: old.timestamp, top: 12 }],
       last_event: readingEventKey(common), at_end: false, window_cursor });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session(session_key)], next_cursor: null, source_errors: [], pending_providers: [] });
     let revision = 0;
     vi.mocked(openSession).mockImplementation(async request => {
-      const base = { ...toolEventPage(), total_events: 2 };
+      const base = { ...toolWindow(), total_events: 2 };
       const page = request.history_cursor ? { ...base, events: [common, latest], previous_cursor: "back",
         scope: { ...pin, window_cursor: "at.history.v1.61.20" } }
         : request.scope?.window_cursor ? { ...base, events: [old, common], next_cursor: "next.history.v1.61.20", scope: pin }
@@ -3037,7 +2783,7 @@ describe("semantic session delivery", () => {
     act(() => result.current.showLiveActivity());
     await waitFor(() => expect(result.current.events).toEqual([latest]));
     expect(vi.mocked(openSession).mock.calls[2][0].scope).toEqual({ history: "recent_turns", group_keys: [] });
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
   });
 
   it("does not reload a timeline for its own initial reader notification", async () => {
@@ -3049,7 +2795,7 @@ describe("semantic session delivery", () => {
     const first = deferred<void>();
     vi.mocked(openSession).mockImplementation(async (request) => {
       await first.promise;
-      return semanticSnapshot(request, toolEventPage());
+      return semanticSnapshot(request, toolWindow());
     });
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
@@ -3059,13 +2805,13 @@ describe("semantic session delivery", () => {
       indexChange?.({ changed: true, catalog_refresh_required: false, attention_session_keys: [], updated_session_keys: ["live"] });
     });
     await act(async () => first.resolve());
-    await waitFor(() => expect(result.current.events).toEqual(toolEventPage().events));
+    await waitFor(() => expect(result.current.events).toEqual(toolWindow().events));
     expect(openSession).toHaveBeenCalledTimes(1);
   });
 
   it("collects simultaneous work groups and waits for the previous open before adding more", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const base = toolEventPage();
+    const base = toolWindow();
     const tools = ["first", "second", "third", "fourth"].map((event_key) => ({ ...base.events[0], event_key }));
     const groups = tools.map((tool) => ({ ...tool, event_key: "activity:" + tool.event_key, type: "activity_group", child_keys: [tool.event_key] }));
     const work = { ...tools[0], event_key: "work", type: "trajectory", child_keys: groups.map((group) => group.event_key) };
@@ -3086,6 +2832,7 @@ describe("semantic session delivery", () => {
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toEqual([work]));
+    act(() => result.current.toggleEventExpanded(work.event_key));
     act(() => groups.slice(0, 2).forEach(({ event_key }) => result.current.loadActivityGroup(event_key)));
     await waitFor(() => expect(openSession).toHaveBeenCalledTimes(2));
     expect(vi.mocked(openSession).mock.calls[1][0].scope?.group_keys).toEqual(groups.slice(0, 2).map((g) => g.event_key));
@@ -3093,7 +2840,7 @@ describe("semantic session delivery", () => {
     expect(openSession).toHaveBeenCalledTimes(2);
     await act(async () => pending.resolve());
     await waitFor(() => groups.forEach((group, i) => {
-      expect(result.current.trajectoryPages.get("live")?.get(group.event_key)?.events).toEqual([tools[i]]);
+      expect(result.current.workGroups.get(group.event_key)?.members).toEqual([tools[i]]);
     }));
     expect(openSession).toHaveBeenCalledTimes(3);
     expect(vi.mocked(openSession).mock.calls[2][0].resume?.revision).toBe("2");
@@ -3104,7 +2851,7 @@ describe("semantic session delivery", () => {
     vi.mocked(listenForSessionUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("levels")], next_cursor: null, source_errors: [], pending_providers: [] });
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, {
-      ...toolEventPage(), events: [{ ...toolEventPage().events[0], event_key: request.level, summary: request.level }],
+      ...toolWindow(), events: [{ ...toolWindow().events[0], event_key: request.level, summary: request.level }],
       scope: request.scope,
     }));
     const { result } = renderHook(() => useViewerState());
@@ -3121,7 +2868,7 @@ describe("semantic session delivery", () => {
     }
     // Each preset remains live, including Final. A late other-level update
     // must not replace the chosen conversation or its error state.
-    act(() => emit({ ...semanticSnapshot(request, { ...toolEventPage(), events: [{ ...toolEventPage().events[0], event_key: `${level}-live` }] }), revision: "2" }));
+    act(() => emit({ ...semanticSnapshot(request, { ...toolWindow(), events: [{ ...toolWindow().events[0], event_key: `${level}-live` }] }), revision: "2" }));
     await waitFor(() => expect(result.current.events[0]?.event_key).toBe(`${level}-live`));
   });
 
@@ -3131,7 +2878,7 @@ describe("semantic session delivery", () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("race-level")], next_cursor: null, source_errors: [], pending_providers: [] });
     vi.mocked(openSession).mockImplementation(async (request) => {
       if (request.level === "steps") { oldRequest = request; return pending.promise; }
-      return semanticSnapshot(request, { ...toolEventPage(), events: [{ ...toolEventPage().events[0], event_key: request.level }],
+      return semanticSnapshot(request, { ...toolWindow(), events: [{ ...toolWindow().events[0], event_key: request.level }],
         previous_cursor: "older", scope: request.scope });
     });
     const { result } = renderHook(() => useViewerState());
@@ -3139,7 +2886,7 @@ describe("semantic session delivery", () => {
     await waitFor(() => expect(oldRequest).toBeDefined());
     act(() => result.current.setConversationUpdateLevel("messages"));
     await waitFor(() => expect(result.current.events[0]?.event_key).toBe("messages"));
-    await act(async () => pending.resolve(semanticSnapshot(oldRequest, toolEventPage())));
+    await act(async () => pending.resolve(semanticSnapshot(oldRequest, toolWindow())));
     expect(result.current.events[0]?.event_key).toBe("messages");
     expect(result.current.eventsError).toBeNull();
     expect(vi.mocked(releaseSession).mock.calls.filter(([request]) => request.subscription_id === oldRequest.subscription_id)).toHaveLength(2);
@@ -3158,7 +2905,7 @@ describe("semantic session delivery", () => {
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("final-preview")], next_cursor: null, source_errors: [], pending_providers: [] });
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, {
-      ...toolEventPage(), events: [{ ...toolEventPage().events[0], type: "message", role: "assistant", delivery: "final", summary: "Earlier final." }],
+      ...toolWindow(), events: [{ ...toolWindow().events[0], type: "message", role: "assistant", delivery: "final", summary: "Earlier final." }],
     }));
     const { result } = renderHook(() => useViewerState());
     await waitFor(() => expect(subscribeBackgroundUpdates).toHaveBeenCalledOnce());
@@ -3177,7 +2924,7 @@ describe("semantic session delivery", () => {
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "unavailable");
     await waitFor(() => expect(result.current.eventsError).toContain("Unknown viewer command"));
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
     expect(result.current.events).toEqual([]);
   });
 
@@ -3193,7 +2940,7 @@ describe("semantic session delivery", () => {
   it("applies a shared Settings level before loading its projection without losing the open session", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("settings-level")], next_cursor: null, source_errors: [], pending_providers: [] });
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, {
-      ...toolEventPage(), events: [{ ...toolEventPage().events[0], event_key: request.level }],
+      ...toolWindow(), events: [{ ...toolWindow().events[0], event_key: request.level }],
     }));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "settings-level");
@@ -3220,8 +2967,7 @@ describe("semantic session delivery", () => {
     expect(result.current.sessions[0].is_running).toBe(true);
     expect(result.current.sessions[0].question_attention?.available_count).toBe(1);
     expect(openSession).not.toHaveBeenCalled();
-    expect(loadEventPage).not.toHaveBeenCalled();
-    expect(loadTrajectoryEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("keeps catalog unread authority after a compact unread update (acknowledgement accepted=%s)", async (accepted) => {
@@ -3230,7 +2976,7 @@ describe("semantic session delivery", () => {
     const unread = { ...session("unread"), has_unread: true, unread_final_count: 1 };
     const catalog = (row: SessionSummary) => ({ sessions: [row], next_cursor: null, source_errors: [], pending_providers: [] });
     vi.mocked(listSessions).mockResolvedValue(catalog(unread));
-    vi.mocked(loadEventPage).mockResolvedValue({ ...toolEventPage(), attention_revision: "10" });
+    windowFixture.mockResolvedValue({ ...toolWindow(), attention_revision: "10" });
     vi.mocked(acknowledgeSessionAttention).mockImplementation(async () => {
       if (!accepted) throw new Error("Acknowledgement rejected");
       pushListSessions([{ ...unread, has_unread: false, unread_final_count: 0 }]);
@@ -3257,9 +3003,9 @@ describe("semantic session delivery", () => {
     let emit!: (update: import("./types").BackgroundSessionUpdate) => void;
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("answered")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = { ...toolEventPage(), outstanding_questions: [] };
+    const page = { ...toolWindow(), outstanding_questions: [] };
     if (semantic) vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
-    else vi.mocked(loadEventPage).mockResolvedValue(page);
+    else windowFixture.mockResolvedValue(page);
     const { result } = renderHook(() => useViewerState());
     await waitFor(() => expect(result.current.sessions).toHaveLength(1));
     await waitFor(() => expect(subscribeBackgroundUpdates).toHaveBeenCalledOnce());
@@ -3282,7 +3028,7 @@ describe("semantic session delivery", () => {
     let emit!: (update: import("./types").BackgroundSessionUpdate) => void;
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("reset")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = { ...toolEventPage(), events: [], total_events: 0, outstanding_questions: [], source_revision: "source:2" };
+    const page = { ...toolWindow(), events: [], total_events: 0, outstanding_questions: [], source_revision: "source:2" };
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
     const { result } = renderHook(() => useViewerState());
     await waitFor(() => expect(result.current.sessions).toHaveLength(1));
@@ -3305,7 +3051,7 @@ describe("semantic session delivery", () => {
     let emit!: (update: import("./types").BackgroundSessionUpdate) => void;
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("active"), session("other")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const base = toolEventPage();
+    const base = toolWindow();
     const page = { ...base, events: [{ ...base.events[0], type: "message", role: "assistant", tool: null, summary: "Newest semantic reply." }] };
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
     const { result } = renderHook(() => useViewerState());
@@ -3329,11 +3075,11 @@ describe("semantic session delivery", () => {
     let emit!: (update: import("./types").BackgroundSessionUpdate) => void;
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("streaming")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const base = toolEventPage();
+    const base = toolWindow();
     const full = { ...base.events[0], event_key: "event.v1.1", type: "message", role: "assistant", provider: "codex" as const, phase: "finished", tool: null, summary: "Last full response." };
     const page = { ...base, events: [full, { ...full, event_key: "event.v1.2", phase: "delta", summary: "Still working..." }] };
     if (semantic) vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
-    else vi.mocked(loadEventPage).mockResolvedValue(page);
+    else windowFixture.mockResolvedValue(page);
     const { result } = renderHook(() => useViewerState());
     await waitFor(() => expect(result.current.sessions).toHaveLength(1));
     await waitFor(() => expect(subscribeBackgroundUpdates).toHaveBeenCalledOnce());
@@ -3352,16 +3098,16 @@ describe("semantic session delivery", () => {
     let emit!: (update: import("./types").BackgroundSessionUpdate) => void;
     vi.mocked(listenForBackgroundUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("race")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const opening = deferred<EventPageResponse>();
-    vi.mocked(loadEventPage).mockReturnValue(opening.promise);
+    const opening = deferred<WindowFixture>();
+    windowFixture.mockReturnValue(opening.promise);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "race");
-    await waitFor(() => expect(loadEventPage).toHaveBeenCalledOnce());
+    await waitFor(() => expect(windowFixture).toHaveBeenCalledOnce());
     const request = vi.mocked(subscribeBackgroundUpdates).mock.calls[0][0];
     act(() => emit({ subscription_id: request.subscription_id, generation: "background", revision: "1", session_key: "race",
       message_revision: "body:2", latest_assistant_message: { message_id: "new", delivery: "commentary", phase: null, preview: "Newer live message." },
       has_unread: false, unread_final_count: 0, is_running: true, question_attention: { required_count: 0, available_count: 0 } }));
-    const base = toolEventPage();
+    const base = toolWindow();
     await act(async () => opening.resolve({ ...base, events: [{ ...base.events[0], type: "message", role: "assistant", tool: null, summary: "Older initial message." }] }));
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
     expect(result.current.sessions[0].latest_assistant_preview).toBe("Newer live message.");
@@ -3372,7 +3118,7 @@ describe("semantic session delivery", () => {
     vi.mocked(listSessions).mockResolvedValue({
       sessions: [{ ...verified, discovery_pending: true }], next_cursor: null, source_errors: [], pending_providers: [],
     });
-    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, toolEventPage()));
+    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, toolWindow()));
     const view = render(<ViewerPage />);
     fireEvent.click(await screen.findByRole("button", { name: /early, Codex session early/ }));
     await screen.findByText(/Read-only while the Viewer verifies/);
@@ -3388,7 +3134,7 @@ describe("semantic session delivery", () => {
 
   it("renders a separate preview including this session folded intermediate message", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("folded")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const base = toolEventPage();
+    const base = toolWindow();
     const page = { ...base, events: [{ ...base.events[0], event_key: "event.v1.2", type: "message", role: "assistant", tool: null, summary: "Main conversation reply." }] };
     const message = { ...page.events[0], event_key: "window.v1.source.event.v1.5", type: "message", role: "assistant", tool: null,
       summary: "Latest assistant line inside work.\nDetails" };
@@ -3405,18 +3151,17 @@ describe("semantic session delivery", () => {
     expect(row.querySelector(".session-row__title")).toHaveTextContent("folded");
     expect(view.container.querySelector(".conversation__timeline")).not.toHaveTextContent("Latest assistant line inside work.");
     expect(openSession).toHaveBeenCalledOnce();
-    expect(loadTrajectoryEventPage).not.toHaveBeenCalled();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("updates the sidebar preview from the opened page (semantic=%s) without more reads", async (semantic) => {
     const listed = session("preview");
     vi.mocked(listSessions).mockResolvedValue({ sessions: [listed, session("other")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const base = toolEventPage();
+    const base = toolWindow();
     const page = { ...base, events: [{ ...base.events[0], type: "message", role: "assistant", tool: null,
       summary: "Latest answer.\nFull details belong in the conversation." }] };
     if (semantic) vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
-    else vi.mocked(loadEventPage).mockResolvedValue(page);
+    else windowFixture.mockResolvedValue(page);
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "preview");
     await waitFor(() => expect(result.current.events).toEqual(page.events));
@@ -3424,7 +3169,7 @@ describe("semantic session delivery", () => {
     await waitFor(() => expect(listedPreview()).toBe("Latest answer."));
     expect(result.current.selectedSession?.latest_assistant_preview).toBe("Latest answer.");
     expect(openSession).toHaveBeenCalledOnce();
-    expect(loadEventPage).toHaveBeenCalledTimes(semantic ? 0 : 1);
+    expect(windowFixture).toHaveBeenCalledTimes(semantic ? 0 : 1);
     act(() => result.current.selectSession("other"));
     await waitFor(() => expect(result.current.selectedSessionKey).toBe("other"));
     expect(listedPreview()).toBe("Latest answer.");
@@ -3437,7 +3182,7 @@ describe("semantic session delivery", () => {
     vi.mocked(listenForSessionNotifications).mockImplementation((handler) => { notify = handler; return Promise.resolve(vi.fn()); });
     const indexed = { ...session("live"), is_running: false };
     vi.mocked(listSessions).mockResolvedValue({ sessions: [indexed], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = { ...toolEventPage(), is_running: true, source_revision: "source:10" };
+    const page = { ...toolWindow(), is_running: true, source_revision: "source:10" };
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
@@ -3495,7 +3240,7 @@ describe("semantic session delivery", () => {
     let emit: ((update: import("./types").SessionUpdate) => void) | undefined;
     vi.mocked(listenForSessionUpdates).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = toolEventPage();
+    const page = toolWindow();
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, request.level === "steps" ? page : { ...page, events: [], total_events: 0 }));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
@@ -3505,7 +3250,7 @@ describe("semantic session delivery", () => {
     act(() => emit?.({ ...update, snapshot: false, base_revision: "1", base_state_hash: "1".repeat(64), revision: "2", state_hash: "2".repeat(64), item_order: null, semantic_order: null, event_order: null,
       items: [{ ...update.items[0], summary: { ...page.events[0], summary: "pushed progress" } }] }));
     await waitFor(() => expect(result.current.events[0].summary).toBe("pushed progress"));
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
     expect(vi.mocked(openSession).mock.calls.filter(([request]) => request.level === "steps")).toHaveLength(1);
   });
 
@@ -3513,8 +3258,8 @@ describe("semantic session delivery", () => {
     let emit: ((update: import("./types").SessionUpdate) => void) | undefined;
     vi.mocked(listenForSessionUpdates).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = trajectoryEventPage();
-    const child = trajectoryChildPage().events[0];
+    const page = trajectoryWindow();
+    const child = workMembers()[0];
     page.events[0] = { ...page.events[0], child_keys: [child.event_key] };
     const makeUpdate = (request: import("./types").OpenSessionRequest): import("./types").SessionUpdate => ({ ...semanticSnapshot(request, page),
       items: [{ item_id: child.event_key, kind: "tool_summary", level: "steps", summary: child }],
@@ -3524,13 +3269,12 @@ describe("semantic session delivery", () => {
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toEqual(page.events));
     act(() => result.current.toggleEventExpanded(page.events[0].event_key));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(page.events[0].event_key)?.events).toEqual([child]));
+    await waitFor(() => expect(result.current.workGroups.get(page.events[0].event_key)?.members).toEqual([child]));
     const request = vi.mocked(openSession).mock.calls.find(([request]) => request.level === "steps")![0];
     act(() => emit?.({ ...makeUpdate(request), snapshot: false, base_revision: "1", base_state_hash: "1".repeat(64), revision: "2", state_hash: "2".repeat(64), item_order: null, semantic_order: null, event_order: null, groups: [],
       items: [{ item_id: child.event_key, kind: "tool_summary", level: "steps", summary: { ...child, summary: "cached progress" } }] }));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(page.events[0].event_key)?.events[0].summary).toBe("cached progress"));
-    expect(loadTrajectoryEventPage).not.toHaveBeenCalled();
-    expect(loadEventPage).not.toHaveBeenCalled();
+    await waitFor(() => expect(result.current.workGroups.get(page.events[0].event_key)?.members[0].summary).toBe("cached progress"));
+    expect(windowFixture).not.toHaveBeenCalled();
   });
 
   it.each([true, false])("uses compact attention only when notification delivery is available (%s)", async (available) => {
@@ -3538,7 +3282,7 @@ describe("semantic session delivery", () => {
     let indexChange: ((change: SessionIndexChangedEvent) => void) | undefined;
     vi.mocked(listenForSessionIndexChanges).mockImplementation((handler) => { indexChange = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = toolEventPage();
+    const page = toolWindow();
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
@@ -3550,12 +3294,12 @@ describe("semantic session delivery", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
     expect(listSessions).toHaveBeenCalledTimes(catalogCalls);
     expect(openSession).toHaveBeenCalledTimes(updateCalls);
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
   });
 
   it("renders cached content immediately while reopening catches up", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("one"), session("two")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = toolEventPage();
+    const page = toolWindow();
     const catchup = deferred<import("./types").SessionUpdate>();
     let firstRequests = 0;
     vi.mocked(openSession).mockImplementation(async (request) => {
@@ -3568,20 +3312,20 @@ describe("semantic session delivery", () => {
     act(() => result.current.selectSession("two")); await waitFor(() => expect(result.current.events[0].summary).toBe("two"));
     act(() => result.current.selectSession("one"));
     expect(result.current.events[0].summary).toBe("one");
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
   });
   it("opens only the latest screen despite a missing saved bookmark and renews without fetching history", async () => {
     const timers = vi.spyOn(window, "setInterval");
     saveReadingPosition("live", { anchors: [{ slot_key: "removed", type: "message", timestamp: null, top: 0 }],
       last_event: "old-final", at_end: true });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = { ...toolEventPage(), previous_cursor: "older" };
+    const page = { ...toolWindow(), previous_cursor: "older" };
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toEqual(page.events));
     expect(openSession).toHaveBeenCalledOnce();
-    expect(loadEventPage).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
     await waitFor(() => expect(result.current.eventsLoading).toBe(false));
     await act(async () => {
       for (const [callback, delay] of timers.mock.calls) if (delay === 30_000 && typeof callback === "function") callback();
@@ -3592,9 +3336,9 @@ describe("semantic session delivery", () => {
 
   it("loads display payload and inspection independently for the same event", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = toolEventPage();
+    const page = toolWindow();
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
-    vi.mocked(loadToolDetails).mockResolvedValueOnce(toolDetail("display payload"));
+    vi.mocked(loadSessionDetails).mockResolvedValueOnce(toolDetail("display payload"));
     vi.mocked(inspectSessionEvent).mockResolvedValueOnce({ ...toolDetail("inspection"), native: { source: "native record" } });
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "live");
@@ -3605,12 +3349,12 @@ describe("semantic session delivery", () => {
     act(() => result.current.selectEvent(page.events[0].event_key));
     await waitFor(() => expect(result.current.detail?.native).toEqual({ source: "native record" }));
     expect(result.current.expandedDetail?.tool_output?.sections[0].text).toBe("display payload");
-    expect(loadToolDetails).toHaveBeenCalledOnce();
+    expect(loadSessionDetails).toHaveBeenCalledOnce();
     expect(inspectSessionEvent).toHaveBeenCalledOnce();
     vi.mocked(inspectSessionEvent).mockResolvedValueOnce({ ...toolDetail("updated inspection"), native: { source: "new revision" } });
     act(() => result.current.retryDetail());
     await waitFor(() => expect(result.current.detail?.native).toEqual({ source: "new revision" }));
-    expect(loadToolDetails).toHaveBeenCalledOnce();
+    expect(loadSessionDetails).toHaveBeenCalledOnce();
     expect(inspectSessionEvent).toHaveBeenCalledTimes(2);
   });
 
@@ -3618,9 +3362,9 @@ describe("semantic session delivery", () => {
     let lose: ((loss: { subscription_ids: string[] }) => void) | undefined;
     vi.mocked(listenForSubscriptionLoss).mockImplementation((handler) => { lose = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = toolEventPage();
+    const page = toolWindow();
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
-    vi.mocked(loadToolDetails).mockResolvedValueOnce(toolDetail("display without native"));
+    vi.mocked(loadSessionDetails).mockResolvedValueOnce(toolDetail("display without native"));
     const inspection = deferred<EventDetail>();
     vi.mocked(inspectSessionEvent).mockReturnValueOnce(inspection.promise)
       .mockResolvedValueOnce({ ...toolDetail("inspected"), native: { id: "native-error-42", error: "Provider request failed" } });
@@ -3646,8 +3390,8 @@ describe("semantic session delivery", () => {
     act(() => result.current.retryDetail());
     await waitFor(() => expect(result.current.detail?.native).toEqual({ id: "native-error-42", error: "Provider request failed" }));
     expect(inspectSessionEvent).toHaveBeenCalledTimes(2);
-    expect(loadToolDetails).toHaveBeenCalledOnce();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(loadSessionDetails).toHaveBeenCalledOnce();
+    expect(itemFixture).not.toHaveBeenCalled();
     act(() => result.current.closeInspector());
     act(() => result.current.toggleInspector());
     await waitFor(() => expect(result.current.detail?.native).toEqual({ id: "native-error-42", error: "Provider request failed" }));
@@ -3658,7 +3402,7 @@ describe("semantic session delivery", () => {
     let emit: ((update: import("./types").SessionUpdate) => void) | undefined;
     vi.mocked(listenForSessionUpdates).mockImplementation((handler) => { emit = handler; return Promise.resolve(vi.fn()); });
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const page = toolEventPage();
+    const page = toolWindow();
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
     vi.mocked(inspectSessionEvent).mockResolvedValueOnce(toolDetail("inspected"))
       .mockResolvedValueOnce(toolDetail("updated inspection"));
@@ -3673,38 +3417,12 @@ describe("semantic session delivery", () => {
     act(() => emit?.({ ...initial, snapshot: false, base_revision: "1", base_state_hash: "1".repeat(64), revision: "2", state_hash: "2".repeat(64), item_order: null, semantic_order: null, event_order: null,
       items: [{ ...initial.items[0], summary: { ...page.events[0], summary: "changed" } }] }));
     await waitFor(() => expect(result.current.detail?.tool_output?.sections[0].text).toBe("updated inspection"));
-    expect(loadToolDetails).not.toHaveBeenCalled();
-  });
-
-  it("keeps a pending work group read while a different row updates", async () => {
-    let emit!: (update: import("./types").SessionUpdate) => void;
-    vi.mocked(listenForSessionUpdates).mockImplementation(async (handler) => { emit = handler; return () => {}; });
-    vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const work = workingTrajectoryPage().events[0];
-    const tool = toolEventPage().events[0];
-    const page = { ...toolEventPage(), events: [tool, work], total_events: 2 };
-    const children = deferred<TrajectoryEventPageResponse>();
-    vi.mocked(loadTrajectoryEventPage).mockReturnValue(children.promise);
-    vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, page));
-    const { result } = renderHook(() => useViewerState());
-    await selectListedSession(result, "live");
-    await waitFor(() => expect(loadTrajectoryEventPage).toHaveBeenCalledOnce());
-    const request = vi.mocked(openSession).mock.calls.find(([request]) => request.level === "steps")![0];
-    const initial = semanticSnapshot(request, page);
-    act(() => emit({ ...initial, snapshot: false, revision: "2", state_hash: "2".repeat(64),
-      base_revision: initial.revision, base_state_hash: initial.state_hash, item_order: null, semantic_order: null, event_order: null,
-      items: [{ ...initial.items[0], summary: { ...tool, summary: "updated" } }] }));
-    await waitFor(() => expect(result.current.events[0]?.summary).toBe("updated"));
-    const current = () => result.current.trajectoryPages.get("live")?.get(work.event_key);
-    expect(current()?.is_loading).toBe(true);
-    await act(async () => children.resolve(trajectoryChildPage()));
-    await waitFor(() => expect(current()?.events).toEqual(trajectoryChildPage().events));
-    expect(loadTrajectoryEventPage).toHaveBeenCalledOnce();
+    expect(loadSessionDetails).not.toHaveBeenCalled();
   });
 
   it("loads one complete inner group on demand without fetching its details", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("live")], next_cursor: null, source_errors: [], pending_providers: [] });
-    const base = { ...toolEventPage(), previous_cursor: "older-turn" };
+    const base = { ...toolWindow(), previous_cursor: "older-turn" };
     const tool = base.events[0];
     const group = { ...tool, event_key: "activity:child", type: "activity_group", child_keys: [tool.event_key] };
     const other = { ...group, event_key: "activity:other", child_keys: ["other"] };
@@ -3721,25 +3439,25 @@ describe("semantic session delivery", () => {
     await selectListedSession(result, "live");
     await waitFor(() => expect(result.current.events).toEqual([work]));
     expect(vi.mocked(openSession).mock.calls[0][0].scope?.group_keys).toEqual([]);
+    act(() => result.current.toggleEventExpanded(work.event_key));
     act(() => result.current.loadActivityGroup(group.event_key));
-    await waitFor(() => expect(result.current.trajectoryPages.get("live")?.get(group.event_key)?.events).toEqual([tool]));
-    expect(result.current.trajectoryPages.get("live")?.get(other.event_key)).toBeUndefined();
+    await waitFor(() => expect(result.current.workGroups.get(group.event_key)?.members).toEqual([tool]));
+    expect(result.current.workGroups.get(other.event_key)).toBeUndefined();
     act(() => result.current.loadOlderEvents());
     await waitFor(() => expect(vi.mocked(openSession).mock.calls.some(([request]) =>
       request.history_cursor === "older-turn" && request.scope?.history === "retained")).toBe(true));
-    expect(loadEventPage).not.toHaveBeenCalled();
-    expect(loadTrajectoryEventPage).not.toHaveBeenCalled();
-    expect(loadEventDetail).not.toHaveBeenCalled();
+    expect(windowFixture).not.toHaveBeenCalled();
+    expect(itemFixture).not.toHaveBeenCalled();
     expect(vi.mocked(openSession).mock.calls.some(([request]) => request.level === "all")).toBe(false);
   });
 
   it("releases the previous timeline without a final history read and opens the next at steps", async () => {
     vi.mocked(listSessions).mockResolvedValue({ sessions: [session("one"), session("two")], next_cursor: null, source_errors: [], pending_providers: [] });
     vi.mocked(openSession).mockImplementation(async (request) => semanticSnapshot(request, request.level === "steps"
-      ? toolEventPage() : { ...toolEventPage(), events: [], total_events: 0 }));
+      ? toolWindow() : { ...toolWindow(), events: [], total_events: 0 }));
     const { result } = renderHook(() => useViewerState());
     await selectListedSession(result, "one");
-    await waitFor(() => expect(result.current.events).toEqual(toolEventPage().events));
+    await waitFor(() => expect(result.current.events).toEqual(toolWindow().events));
     act(() => result.current.selectSession("two"));
     await waitFor(() => expect(vi.mocked(openSession).mock.calls.some(([request]) => request.session_key === "two" && request.level === "steps")).toBe(true));
     const requests = vi.mocked(openSession).mock.calls.map(([request]) => request);
@@ -3757,7 +3475,7 @@ describe("workspace activity queues", () => {
     vi.mocked(listSessions).mockImplementation(async ({ query }) => ({
       sessions: query.activity === "unread" ? [child] : [root], next_cursor: null, pending_providers: [], source_errors: [],
     }));
-    vi.mocked(loadEventPage).mockResolvedValue(reasoningEventPage({ type: "message", role: "assistant", summary: "Review complete." }));
+    windowFixture.mockResolvedValue(reasoningWindow({ type: "message", role: "assistant", summary: "Review complete." }));
     render(<ViewerPage remote />);
     const inbox = screen.getByRole("main", { name: "Session workspace" });
     await within(inbox).findByText("Parent conversation");

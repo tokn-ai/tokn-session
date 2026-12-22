@@ -190,22 +190,28 @@ async fn check_history_discovery(
   assert_eq!(Some(indexed.session_key.as_str()), snapshot.session_key.as_deref());
 
   let reopened = client.session_by_key(indexed.session_key);
-  let latest = reopened.history(None, 1).await?;
-  let mut older = latest.older_cursor.ok_or("Missing older history cursor")?;
-  let older_page = loop {
-    let page = reopened.history(Some(&older), 1).await?;
-    if page.events.iter().any(|entry| entry.summary.contains(INITIAL_PROMPT)) {
-      break page;
-    }
-    let next = page.older_cursor.ok_or("First prompt missing from paginated history")?;
-    assert_ne!(next, older);
-    older = next;
-  };
-  assert_eq!(older_page.events.len(), 1);
-  let prompt = &older_page.events[0];
-  assert_eq!(prompt.kind, "message");
+  let mut window = reopened
+    .read_window(tokn_session_sdk::viewer::UpdateLevel::All, None)
+    .await?;
+  while !window.timeline().any(|entry| entry.summary.contains(INITIAL_PROMPT)) {
+    let older = window
+      .state()
+      .previous_cursor
+      .as_deref()
+      .ok_or("Missing initial prompt in session")?;
+    let next = reopened
+      .read_window(tokn_session_sdk::viewer::UpdateLevel::All, Some(older))
+      .await?;
+    assert_ne!(next.state().previous_cursor.as_deref(), Some(older));
+    window = next;
+  }
+  let prompt = window
+    .timeline()
+    .find(|entry| entry.summary.contains(INITIAL_PROMPT))
+    .unwrap();
+  assert_eq!(prompt.event_type, "message");
   assert_eq!(prompt.role.as_deref(), Some("user"));
-  let detail = reopened.history_event(&prompt.event_key).await?;
+  let detail = window.detail(&prompt.event_key).ok_or("Missing prompt detail")?;
   assert_eq!(detail.event_key, prompt.event_key);
   assert_eq!(detail.event["text"], INITIAL_PROMPT);
   Ok(())

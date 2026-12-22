@@ -695,6 +695,7 @@ mod tests {
   async fn a_cold_created_session_opens_through_the_existing_snapshot_reader() {
     let (_directory, service, project, locator) = fixture();
     let key = encode_session_key(&locator).unwrap();
+    service.relay.configure(Default::default()).unwrap();
     let reader = service.clone();
     let expected = key.clone();
     tokio::task::spawn_blocking(move || {
@@ -702,7 +703,7 @@ mod tests {
         .index_managed_pi_session(&key, Some(&locator.session_id), &project.project_id)
         .unwrap()
         .unwrap();
-      let request = serde_json::from_value::<crate::updates::OpenSessionRequest>(json!({
+      let request = serde_json::from_value::<tokn_session_service::delivery::OpenSessionRequest>(json!({
         "subscription_id":"created-pi", "session_key":key, "level":"steps",
       }))
       .unwrap();
@@ -953,7 +954,7 @@ for line in sys.stdin:
         self.resume.lock().unwrap().recv().unwrap();
         Ok(self.header.clone())
       }
-      fn load_session(&self, _: &SessionLocator) -> Result<LoadedSession, String> {
+      fn load_fixture(&self, _: &SessionLocator) -> Result<Fixture, String> {
         panic!("creation binding must not load bodies")
       }
     }

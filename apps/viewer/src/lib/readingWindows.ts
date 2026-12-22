@@ -1,10 +1,11 @@
-import type { SessionDisplayCache } from "./sessionDisplayCache";
+import type { SessionReplica } from "./sessionReplica";
+import type { SessionSubscriptions } from "./sessionSubscriptions";
 import type {
-  ConversationUpdateLevel, EventPageResponse, OpenSessionRequest, ReleaseSessionRequest, SessionUpdate,
+  ConversationUpdateLevel, OpenSessionRequest, ReleaseSessionRequest, SessionUpdate,
 } from "./types";
 
 type Window = {
-  cache: SessionDisplayCache;
+  cache: SessionSubscriptions;
   request: OpenSessionRequest;
   cursor: string | null;
   opening?: Promise<void>;
@@ -23,7 +24,7 @@ export class ReadingWindows {
   private ahead?: Window;
 
   constructor(
-    private active: SessionDisplayCache,
+    private active: SessionSubscriptions,
     private open: (request: OpenSessionRequest) => Promise<SessionUpdate>,
     private release: (request: ReleaseSessionRequest) => Promise<void>,
   ) {}
@@ -142,7 +143,7 @@ export class ReadingWindows {
     return this.activate(this.tail, false);
   }
 
-  private activate(entry: Window, earlier: boolean): EventPageResponse | null {
+  private activate(entry: Window, earlier: boolean): SessionReplica | null {
     const { session_key, level } = entry.request;
     const swap = this.active.exchangeWindow(entry.cache, session_key, level);
     if (!swap) {

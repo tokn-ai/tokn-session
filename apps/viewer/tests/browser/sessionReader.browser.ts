@@ -10,7 +10,7 @@ test("reads a clipped transcript and retries an interrupted detail request", asy
   const errors: Error[] = [];
   page.on("pageerror", error => errors.push(error));
   let detailRequests = 0;
-  await page.route("**/api/v1/load_event_detail", async route => {
+  await page.route("**/api/v1/load_session_details", async route => {
     detailRequests++;
     if (detailRequests === 1) await route.fulfill({ status: 503, body: "Unavailable" });
     else await route.continue();

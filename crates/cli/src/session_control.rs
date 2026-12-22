@@ -179,26 +179,27 @@ mod tests {
 
   #[test]
   fn edit_targets_the_last_visible_user_message_and_preserves_its_text() {
-    let session: tokn_session_core::LoadedSession = serde_json::from_value(json!({
-      "reference": { "id": "fixture", "path": "fixture.db", "message_count": 4 },
-      "history_status": "Complete",
-      "events": [
-        message(Some("older"), "user", "Earlier", true),
-        message(Some("latest"), "user", "Last\nask", true),
-        message(Some("answer"), "assistant", "A reply", true),
-        message(Some("hidden"), "user", "Internal context", false),
-      ],
-    }))
+    let mut events: Vec<AgentEvent> = serde_json::from_value(json!([
+      message(Some("older"), "user", "Earlier", true),
+      message(Some("latest"), "user", "Last\nask", true),
+      message(Some("answer"), "assistant", "A reply", true),
+      message(Some("hidden"), "user", "Internal context", false),
+    ]))
     .unwrap();
-    let (target, text) = ControlKind::Edit.prepare(&session.clone().into()).unwrap();
+    let state = |events: Vec<AgentEvent>| SessionState {
+      reference: serde_json::from_value(
+        json!({ "id": "fixture", "path": "fixture.db", "message_count": events.len() }),
+      )
+      .unwrap(),
+      history_status: tokn_session_core::SessionHistoryStatus::Complete,
+      events: events.into(),
+    };
+    let (target, text) = ControlKind::Edit.prepare(&state(events.clone())).unwrap();
     assert_eq!(text, "Last\nask");
     assert!(matches!(target, ControlTarget::LastMessage(id) if id == "latest"));
 
-    let mut unaddressable = session;
-    unaddressable
-      .events
-      .push(serde_json::from_value(message(None, "user", "Missing ID", true)).unwrap());
-    assert!(ControlKind::Edit.prepare(&unaddressable.into()).is_err());
+    events.push(serde_json::from_value(message(None, "user", "Missing ID", true)).unwrap());
+    assert!(ControlKind::Edit.prepare(&state(events)).is_err());
   }
 
   fn message(id: Option<&str>, role: &str, text: &str, display: bool) -> serde_json::Value {

@@ -35,13 +35,10 @@ viewer_commands! {
   renew_session_subscriptions(ids: Vec<String> => &ids) -> SessionSubscriptionRenewal;
   subscribe_background_updates(request: BackgroundUpdatesRequest) -> BackgroundUpdatesSubscription;
   renew_background_subscriptions(ids: Vec<String> => &ids) -> BackgroundSubscriptionRenewal;
-  load_event_page(request: EventPageRequest) -> EventPage;
-  load_event_detail(request: LoadEventDetailRequest) -> EventDetail;
-  load_trajectory_event_page(request: LoadTrajectoryEventPageRequest) -> TrajectoryEventPage;
   acknowledge_session_attention(request: AcknowledgeSessionAttentionRequest) -> AcknowledgeSessionAttentionResponse;
   update_session_view(request: SessionViewRequest) -> ();
-  load_session_details(request: SessionDetailsRequest) -> EventDetail;
-  inspect_session_event(request: LoadEventDetailRequest) -> EventDetail;
+  load_session_details(request: SessionItemRequest) -> EventDetail;
+  inspect_session_event(request: SessionItemRequest) -> EventDetail;
   get_session_index_progress() -> SessionIndexProgress;
   retry_session_index() -> SessionIndexProgress;
   get_relay_status() -> RelayStatus;

@@ -337,7 +337,7 @@ impl ViewerRelay {
         return;
       }
     }
-    if self.ensure_session(&locator, SessionPriority::Background, None).is_ok() {
+    if self.ensure_session(&locator, SessionPriority::Background).is_ok() {
       let mut state = self.state.lock().unwrap();
       if state.epoch == epoch && state.sessions.contains_key(&locator) {
         state.cache.versions.insert(locator, version);
@@ -362,7 +362,6 @@ mod tests {
 
   fn cached(priority: SessionPriority, accessed: Instant, estimated_bytes: usize) -> CachedSession {
     CachedSession {
-      earlier: None,
       loaded: None,
       displayed: None,
       error: None,
@@ -382,7 +381,7 @@ mod tests {
     use tokn_session_core::{SessionHistoryStatus, SessionRef};
     use tokn_session_engine::SessionState;
     let mut session = cached(SessionPriority::Background, accessed, 1);
-    session.loaded = Some(Arc::new(crate::display_session::DisplaySession::new(
+    session.loaded = Some(Arc::new(tokn_session_source::window::SessionWindow::new(
       SessionState {
         reference: SessionRef {
           model_baseline: None,
@@ -630,12 +629,12 @@ mod tests {
   }
 
   async fn embedded_manager(root: &Path) -> Arc<ViewerRelay> {
-    use crate::{
-      service_client::{Connection, load_catalog_from},
-      service_server::Service,
+    use tokn_session_service::{
+      server::Service,
+      subscription::{Connection, load_catalog_from},
     };
-    use tokn_session_relay::{ProviderRoot, RelayConfig};
-    let mut config = RelayConfig::new(vec![ProviderRoot::new(tokn_session_core::Provider::Pi, root.into())]);
+    use tokn_session_source::{FeedConfig, ProviderRoot};
+    let mut config = FeedConfig::new(vec![ProviderRoot::new(tokn_session_core::Provider::Pi, root.into())]);
     config.poll_interval = Duration::from_millis(20);
     config.include_native = true;
     let connection = Connection::Embedded(Service::new(config).unwrap());
@@ -662,7 +661,7 @@ mod tests {
     std::fs::write(path, text).unwrap();
   }
 
-  fn user_count(loaded: &crate::display_session::DisplaySession) -> usize {
+  fn user_count(loaded: &tokn_session_source::window::SessionWindow) -> usize {
     loaded.events.iter().filter(|event| matches!(event, tokn_session_core::AgentEvent::Message(message) if message.role == tokn_session_core::Role::User)).count()
   }
 
@@ -687,22 +686,41 @@ mod tests {
     assert!(initial_window.has_earlier);
     let loader = manager.clone();
     let key = target.clone();
-    let expanded = tokio::task::spawn_blocking(move || loader.load_earlier(&key, initial_window.event_offset))
-      .await
-      .unwrap()
-      .unwrap();
+    let info = initial_window.clone();
+    let tail = initial.clone();
+    let expanded = tokio::task::spawn_blocking(move || {
+      let view = loader.viewport(
+        &key,
+        &tail,
+        &info,
+        tokn_session_source::WindowSeek::Before(info.event_offset),
+      )?;
+      loader.remember_window(
+        &key,
+        &view.display,
+        WindowInfo {
+          event_offset: view.start,
+          has_earlier: view.has_earlier,
+          ..info
+        },
+      )?;
+      Ok::<_, String>(view.display)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(user_count(&expanded), 6);
     let expanded_window = manager.window_info(&target, &expanded).unwrap();
     assert_eq!(expanded_window.generation, initial_window.generation);
     assert!(expanded_window.event_offset < initial_window.event_offset);
     assert!(manager.native(&target, 0, &mut expanded.inspect()).unwrap().is_some());
-    assert!(manager.native(&target, 0, &mut initial.inspect()).unwrap().is_none());
+    assert!(manager.native(&target, 0, &mut initial.inspect()).unwrap().is_some());
     assert_eq!(
       manager.window_info(&target, &initial).unwrap().event_offset,
       initial_window.event_offset,
       "concurrent requests retain old identity offsets without keeping history alive"
     );
-    assert!(Arc::ptr_eq(&expanded, &manager.load(&target).unwrap()));
+    assert!(Arc::ptr_eq(&initial, &manager.load(&target).unwrap()));
     let mut changes = manager.changes.subscribe();
     std::fs::OpenOptions::new()
       .append(true)
@@ -718,7 +736,7 @@ mod tests {
         if manager.state.lock().unwrap().sessions[&target]
           .loaded
           .as_ref()
-          .is_some_and(|loaded| user_count(loaded) == 7)
+          .is_some_and(|loaded| user_count(loaded) == 4)
         {
           break;
         }
@@ -727,10 +745,10 @@ mod tests {
     .await
     .unwrap();
     let advanced = manager.advance(&target).unwrap();
-    assert_eq!(user_count(&advanced), 7);
+    assert_eq!(user_count(&advanced), 4);
     assert_eq!(
       manager.window_info(&target, &advanced).unwrap().event_offset,
-      expanded_window.event_offset
+      initial_window.event_offset
     );
     // Unloading owns cancellation; retained UI snapshots do not keep the reader
     // or subscription alive. A new admission starts at the latest three turns.
@@ -746,7 +764,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn reconnect_resumes_a_resident_preload_during_cooldown_and_retains_its_window() {
+  async fn reconnect_keeps_the_last_preload_until_the_fresh_tail_arrives() {
     use std::io::Write;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("reconnect.jsonl");
@@ -756,9 +774,7 @@ mod tests {
     target.source_path = path.clone();
     manager.update_view("view", 1, None, vec![target.clone()]).unwrap();
     let mut changes = manager.changes.subscribe();
-    manager
-      .ensure_session(&target, SessionPriority::Background, None)
-      .unwrap();
+    manager.ensure_session(&target, SessionPriority::Background).unwrap();
     tokio::time::timeout(Duration::from_secs(3), changes.recv())
       .await
       .unwrap()
@@ -781,9 +797,7 @@ mod tests {
       .unwrap()
       .write_all(b"{\"type\":\"message\",\"id\":\"after-reconnect\",\"message\":{\"role\":\"user\",\"content\":\"next question\"}}\n")
       .unwrap();
-    manager
-      .ensure_session(&target, SessionPriority::Background, None)
-      .unwrap();
+    manager.ensure_session(&target, SessionPriority::Background).unwrap();
     {
       let state = manager.state.lock().unwrap();
       let session = &state.sessions[&target];
@@ -801,8 +815,10 @@ mod tests {
         changes.recv().await.unwrap();
         let state = manager.state.lock().unwrap();
         let session = &state.sessions[&target];
-        if user_count(session.loaded.as_ref().unwrap()) == 4 {
-          assert_eq!(session.window.event_offset, offset);
+        let loaded = session.loaded.as_ref().unwrap();
+        if serde_json::to_string(&loaded.events).unwrap().contains("next question") {
+          assert_eq!(user_count(loaded), 3);
+          assert!(session.window.event_offset > offset);
           assert!(session.displayed.is_none());
           break;
         }

@@ -2,7 +2,7 @@
 // as the Viewer. No transport or component rendering is involved.
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
-import { SessionDisplayCache } from "../src/lib/sessionDisplayCache";
+import { SessionSubscriptions } from "../src/lib/sessionSubscriptions";
 import type { SessionUpdate, SessionUpdateItem } from "../src/lib/types";
 
 const session = "fixture";
@@ -23,7 +23,7 @@ function reply(index: number, revision: number): SessionUpdateItem {
 }
 
 function reader(size: number) {
-  const cache = new SessionDisplayCache("client");
+  const cache = new SessionSubscriptions("client");
   cache.select(session);
   const request = cache.request(session, "steps");
   let previous = 0;
@@ -55,10 +55,10 @@ function reader(size: number) {
     const changed = cache.commit(session, page);
     const preview = cache.assistantPreview(session);
     const elapsed = performance.now() - start;
-    first ??= page.events[0];
-    assert.equal(page.events.length, size);
-    assert.equal(page.events[0], first);
-    assert.equal(page.events.at(-1)?.summary, latest.summary?.summary);
+    first ??= page.timeline[0];
+    assert.equal(page.timeline.length, size);
+    assert.equal(page.timeline[0], first);
+    assert.equal(page.timeline.at(-1)?.summary, latest.summary?.summary);
     assert.equal(preview, latest.summary?.summary);
     if (!snapshot) assert.deepEqual([...(changed ?? [])], [latest.item_id]);
     previous = revision;

@@ -123,7 +123,9 @@ fn compressed_standalone_rollout_loads_lists_and_hydrates_through_its_plain_alia
   assert_eq!(texts(&loaded.records), ["first prompt"]);
   assert_eq!(loaded.reference.path, compressed);
   assert!(loaded.records.iter().all(|record| record.native.is_some()));
-  let session = source.load_session(plain.to_str().unwrap()).unwrap();
+  let session = source
+    .load_session_records_path(&plain, false, 128 * 1024 * 1024)
+    .unwrap();
   assert_eq!(session.reference.path, compressed);
   assert_eq!(session.reference.message_count, 1);
   assert!(
@@ -283,7 +285,11 @@ fn corrupt_and_truncated_compressed_storage_never_publish_a_partial_snapshot() {
       fs::write(&compressed, broken).unwrap();
       assert!(reader.poll(&source).is_err());
       assert!(source.load_session_records_path(&path, true, SNAPSHOT_LIMIT).is_err());
-      assert!(source.load_session_path(&path).is_err());
+      assert!(
+        source
+          .load_session_records_path(&path, false, 128 * 1024 * 1024)
+          .is_err()
+      );
 
       write(root.path(), "old.jsonl.zst", &prefix);
       let repaired = reader.poll(&source).unwrap().unwrap();
@@ -352,15 +358,12 @@ fn lazy_windows_select_latest_turns_and_expand_across_compressed_prefixes() {
     assert_eq!(latest.records.len(), 3);
     assert!(reader.stats().rows_parsed < 10);
     assert!(reader.poll(&source).unwrap().is_none());
-    reader.expand(Some(1));
-    let expanded = reader.poll(&source).unwrap().unwrap();
-    assert!(expanded.reset);
-    assert_eq!(
-      texts(&expanded.records),
-      ["prompt-1", "answer-1", "prompt-2", "answer-2"]
-    );
-    assert_eq!(expanded.records.len(), 6);
-    assert_eq!(record_ids(&expanded.records[3..]), record_ids(&latest.records));
+    let edge = reader.window_boundary().unwrap();
+    let mut earlier = Vec::new();
+    reader.read_before_into(&source, edge, 1, 1, &mut earlier).unwrap();
+    assert_eq!(texts(&earlier), ["prompt-1", "answer-1"]);
+    assert_eq!(earlier.len(), 3);
+    assert_eq!(reader.window_boundary(), Some(edge));
   }
 }
 

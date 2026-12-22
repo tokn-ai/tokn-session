@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct WorkWindow {
-  pub loaded: Arc<DisplaySession>,
+  pub loaded: Arc<SessionWindow>,
   pub targets: Arc<ActivityTargets>,
   pub identity: WindowIdentity,
 }
@@ -14,16 +14,6 @@ pub(crate) struct FoldedWork {
   window: Arc<WorkWindow>,
   position: usize,
   operation: Option<Arc<ToolOperation>>,
-}
-
-pub(crate) struct WorkMember<'a> {
-  pub kind: &'a str,
-  pub tool: Option<&'a str>,
-  pub status: Option<&'a str>,
-  pub exit_code: Option<i64>,
-  pub routine: bool,
-  pub error: bool,
-  pub hidden: bool,
 }
 
 impl WorkWindow {
@@ -106,7 +96,7 @@ impl FoldedWork {
     }
   }
 
-  pub fn summary(&self) -> EventSummary {
+  pub fn summary(&self) -> TimelineItem {
     let card = if let Some(operation) = &self.operation {
       tool_operation_event_summary(self.position, operation)
     } else {
@@ -118,5 +108,23 @@ impl FoldedWork {
       )
     };
     self.window.identity.summary(card)
+  }
+}
+
+impl tokn_session_service::delivery::DeferredMember for FoldedWork {
+  fn key(&self) -> &str {
+    &self.key
+  }
+  fn kind(&self) -> &str {
+    self.kind()
+  }
+  fn origin(&self) -> (ViewerProvider, Option<&str>) {
+    self.origin()
+  }
+  fn member(&self) -> WorkMember<'_> {
+    self.member()
+  }
+  fn summary(&self) -> Value {
+    json!(self.summary())
   }
 }

@@ -8,7 +8,7 @@ use std::{
 };
 
 pub const BOOTSTRAP_VERSION: u8 = 1;
-pub const VIEWER_PROTOCOL_VERSION: u32 = 6;
+pub const VIEWER_PROTOCOL_VERSION: u32 = 7;
 pub const MAX_ENDPOINT_BYTES: u64 = 1024;
 const ENDPOINT_FILE: &str = "viewer-host.json";
 const OWNER_LOCK: &str = "viewer-host-owner.lock";

@@ -7,8 +7,7 @@ function session(session_key: string, updated_at_ms: number | null, overrides: P
     session_key, session_id: session_key, updated_at_ms, provider: "codex",
     parent_session_id: null, is_subagent: false, title: null, preview: null,
     project: null, cwd: null, timestamp: null, agent_path: null, agent_nickname: null,
-    agent_role: null, child_count: 0, message_count: null, event_count: null,
-    history_status: null, has_unread: false, ...overrides,
+    agent_role: null, child_count: 0, has_unread: false, ...overrides,
   };
 }
 const keys = (entries: { session_key: string }[]) => entries.map((entry) => entry.session_key);

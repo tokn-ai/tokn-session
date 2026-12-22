@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokn_session_core::{MessageProvenance, RecordedImage, RecordedImageSource, ToolRecordKind};
 
 struct ImageRepository {
-  sessions: HashMap<String, LoadedSession>,
+  sessions: HashMap<String, Fixture>,
   loads: Arc<AtomicUsize>,
 }
 
@@ -18,7 +18,7 @@ impl ViewerRepository for ImageRepository {
     Err("Image resource reads must use the indexed catalog".into())
   }
 
-  fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+  fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
     self.loads.fetch_add(1, Ordering::SeqCst);
     self
       .sessions
@@ -53,7 +53,7 @@ fn fixture(events: Vec<AgentEvent>) -> (ViewerService, String, String, Arc<Atomi
   fixture_for(ViewerProvider::Codex, loaded_session(events))
 }
 
-fn fixture_for(provider: ViewerProvider, session: LoadedSession) -> (ViewerService, String, String, Arc<AtomicUsize>) {
+fn fixture_for(provider: ViewerProvider, session: Fixture) -> (ViewerService, String, String, Arc<AtomicUsize>) {
   let mut other = session.clone();
   other.reference.id = "unshared".into();
   other.reference.path = "/fixtures/unshared.jsonl".into();
@@ -103,7 +103,7 @@ fn fixture_for(provider: ViewerProvider, session: LoadedSession) -> (ViewerServi
   (service, session_key, other_key, loads)
 }
 
-fn locator_for_reference(session: &LoadedSession, provider: ViewerProvider) -> SessionLocator {
+fn locator_for_reference(session: &Fixture, provider: ViewerProvider) -> SessionLocator {
   SessionLocator {
     version: 1,
     provider,
@@ -271,7 +271,7 @@ fn zcode_artifact_images_are_lazy_owner_scoped_resources_in_messages_and_tools()
   loaded.reference.path = database;
   let (service, key, other, _) = fixture_for(ViewerProvider::ZCode, loaded);
   let detail = service
-    .load_event_detail(LoadEventDetailRequest {
+    .inspect_session_event(SessionItemRequest {
       session_key: key.clone(),
       event_key: encode_event_key(0),
     })
@@ -462,7 +462,7 @@ fn details_and_all_delivery_contain_image_metadata_without_image_bytes() {
   }
   let (service, key, _, _) = fixture(vec![event]);
   let detail = service
-    .load_event_detail(LoadEventDetailRequest {
+    .inspect_session_event(SessionItemRequest {
       session_key: key.clone(),
       event_key: encode_event_key(0),
     })
@@ -558,7 +558,7 @@ fn assembled_tool_images_read_their_exact_source_and_keep_binary_out_of_projecti
   let image = &summary.images.as_ref().unwrap()[0];
   assert_eq!(image.source_event_key.as_deref(), Some(encode_event_key(1).as_str()));
   let revision = summary.content_revision.clone().unwrap();
-  let detail = tool_operation_detail(encode_event_key(0), operation, &project(&events)).unwrap();
+  let detail = tool_operation_detail(encode_event_key(0), operation, &project(&events), DetailMode::Inspect).unwrap();
   assert_eq!(detail.content_revision.as_deref(), Some(revision.as_str()));
   let serialized = serde_json::to_string(&detail).unwrap();
   assert!(!serialized.contains(&encoded));
@@ -712,7 +712,7 @@ fn markdown_images_use_authoritative_message_ranges_and_the_existing_scoped_load
   let revision = summary.content_revision.as_ref().unwrap();
   let (service, key, other_key, _) = fixture(events);
   let detail = service
-    .load_event_detail(LoadEventDetailRequest {
+    .inspect_session_event(SessionItemRequest {
       session_key: key.clone(),
       event_key: encode_event_key(0),
     })

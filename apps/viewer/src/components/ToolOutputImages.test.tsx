@@ -3,20 +3,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventCard } from "./EventCard";
 import { loadSessionImage } from "../lib/tauri";
 import { captureTransport, viewerStorageScope } from "../lib/transport";
-import type { EventDetail, EventSummary, LoadSessionImageResponse, MessageImageSummary, ToolCardSummary } from "../lib/types";
+import type { EventDetail, TimelineItem, LoadSessionImageResponse, MessageImageSummary, ToolCardSummary } from "../lib/types";
 vi.mock("../lib/tauri", () => ({ loadSessionImage: vi.fn() }));
 vi.mock("../lib/transport", async (original) => ({ ...await original<typeof import("../lib/transport")>(), captureTransport: vi.fn(), viewerStorageScope: vi.fn() }));
 const image: MessageImageSummary = { image_id: "image.v1.0", name: "result.png", mime_type: "image/png", availability: "available" };
 const tool = { kind: "other", tool_name: "image_tool", tool_call_id: "call", command: null, cwd: null, path: null, query: null, url: null,
   task_title: null, exit_code: null, bytes: null, added: null, removed: null } as ToolCardSummary;
-function event(overrides: Partial<EventSummary> = {}): EventSummary {
+function event(overrides: Partial<TimelineItem> = {}): TimelineItem {
   return { event_key: "event.v1.2", type: "tool_call", provider: "pi", timestamp: null, phase: "finished", role: null,
     title: "Image tool", summary: "", summary_truncated: false, is_hidden: false, is_error: false, tool, usage: null, reasoning: null, ...overrides };
 }
 function detail(overrides: Partial<EventDetail> = {}): EventDetail {
   return { event_key: "event.v1.2", event: { type: "tool_call" }, native: null, is_hidden: false, tool_output: null, ...overrides };
 }
-function card(value: EventSummary, extra: Partial<React.ComponentProps<typeof EventCard>> = {}) {
+function card(value: TimelineItem, extra: Partial<React.ComponentProps<typeof EventCard>> = {}) {
   return <EventCard session_key="session" event={value} button_id="inspect-tool" is_selected={false} is_expanded
     detail={null} detail_error={null} detail_loading={false} on_select={vi.fn()} on_toggle={vi.fn()} on_retry_detail={vi.fn()} {...extra} />;
 }

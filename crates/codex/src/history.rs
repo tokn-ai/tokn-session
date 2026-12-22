@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use tokn_codex_protocol::rollout::{HistoryPosition, RolloutItem};
-use tokn_session_core::{AgentEvent, LoadedSessionRecords, NormalizedRecord};
+use tokn_session_core::{AgentEvent, NormalizedRecord, SessionRecords};
 
 use crate::CodexSessionSource;
 use crate::event::CodexLine;
@@ -131,11 +131,11 @@ impl CodexSessionSource {
     path: &Path,
     include_native: bool,
     max_bytes: usize,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     let update = CodexHistoryReader::new(path.to_path_buf(), include_native, max_bytes)
       .poll(self)?
       .ok_or("Codex history produced no initial snapshot")?;
-    Ok(LoadedSessionRecords {
+    Ok(SessionRecords {
       reference: update.reference,
       records: update.records,
       history_status: update.history_status,

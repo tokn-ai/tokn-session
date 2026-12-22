@@ -90,7 +90,7 @@ fn retained_suffix_rebases_empty_records_native_owners_and_cross_page_tools() {
     .transaction()
     .apply(RecordEdit::Append, record(0, tool(ToolRecordKind::Invocation)), 7)
     .unwrap()
-    .append_retained(&suffix)
+    .append_batch(&suffix.record_batch())
     .unwrap()
     .commit();
   assert_eq!(joined.retained_bytes(), 22);
@@ -103,7 +103,7 @@ fn retained_suffix_rebases_empty_records_native_owners_and_cross_page_tools() {
   assert_eq!(joined.tool_anchor(1), Some(0));
   assert!(std::ptr::eq(&joined[1], &suffix[0]));
   assert_eq!(suffix.len(), 1);
-  assert!(joined.transaction().append_retained(&suffix).is_err());
+  assert!(joined.transaction().append_batch(&suffix.record_batch()).is_err());
 }
 
 #[test]

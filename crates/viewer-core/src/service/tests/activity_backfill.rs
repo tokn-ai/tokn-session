@@ -22,8 +22,8 @@ impl ViewerRepository for ColdBodyRepository {
     })
   }
 
-  fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
-    self.inner.load_session(locator)
+  fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
+    self.inner.load_fixture(locator)
   }
 }
 
@@ -70,8 +70,8 @@ fn empty_rollouts_do_not_fail_background_indexing_and_resume_when_written() {
     fn session_body_indexing(&self, locator: &SessionLocator) -> Result<SessionBodyIndexing, String> {
       self.native.session_body_indexing(locator)
     }
-    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
-      self.inner.load_session(locator)
+    fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
+      self.inner.load_fixture(locator)
     }
   }
   let directory = tempfile::tempdir().unwrap();
@@ -177,16 +177,9 @@ fn provider_outcome_upgrade_repairs_unchanged_activity_once_without_unread_repli
         vec![]
       })
     }
-    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
       self.loads.fetch_add(1, Ordering::SeqCst);
-      match self.provider {
-        ViewerProvider::Pi => tokn_session_pi::PiSessionSource::new(None).load_session_path(&locator.source_path),
-        ViewerProvider::WorkBuddy => {
-          tokn_session_workbuddy::WorkBuddySessionSource::new(None).load_session_path(&locator.source_path)
-        }
-        ViewerProvider::Dsh => tokn_session_dsh::DshSessionSource::new(None).load_session_path(&locator.source_path),
-        _ => unreachable!(),
-      }
+      Fixture::read(self.provider, None, locator.source_path.to_str().unwrap())
     }
   }
 
@@ -298,9 +291,9 @@ fn assert_pi_body_upgrade(old_prefix: &str) {
         vec![]
       })
     }
-    fn load_session(&self, locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, locator: &SessionLocator) -> Result<Fixture, String> {
       self.loads.fetch_add(1, Ordering::SeqCst);
-      tokn_session_pi::PiSessionSource::new(None).load_session_path(&locator.source_path)
+      Fixture::read(ViewerProvider::Pi, None, locator.source_path.to_str().unwrap())
     }
   }
 

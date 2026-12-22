@@ -66,6 +66,7 @@ impl ViewerService {
   /// Resolve identities only inside this canonical session's relation tree.
   /// Identical agent paths in other root tasks are unrelated; duplicate paths
   /// inside this tree remain ambiguous unless an explicit session ID agrees.
+  #[cfg(test)]
   pub(super) fn delegation_targets_for_parent(&self, locator: &SessionLocator) -> ActivityTargets {
     self.read_delegation_targets(locator).unwrap_or_default()
   }

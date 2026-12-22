@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { EventDetail, EventSummary } from "../lib/types";
+import type { EventDetail, TimelineItem } from "../lib/types";
 import { formatTimestamp, providerLabel, readableEventContent } from "../lib/state";
 import { CloseIcon, WarningIcon } from "./Icons";
 import { MarkdownContent } from "./MarkdownContent";
@@ -10,7 +10,7 @@ import "./Inspector.css";
 
 interface InspectorProps {
   is_open: boolean;
-  event: EventSummary | null;
+  event: TimelineItem | null;
   detail: EventDetail | null;
   is_loading: boolean;
   error: string | null;

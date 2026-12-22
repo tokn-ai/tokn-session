@@ -15,9 +15,9 @@ fn tool_group(events: &[AgentEvent]) -> TrajectoryCardSummary {
 fn saved_dsh_and_workbuddy_calls_show_recorded_targets_in_closed_groups() {
   let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
   let dsh = tokn_session_dsh::DshSessionSource::new(None)
-    .load_session_path(&fixtures.join("dsh/basic/session.jsonl"))
+    .load_session_records_path(&fixtures.join("dsh/basic/session.jsonl"), false, 128 * 1024 * 1024)
     .unwrap();
-  let group = tool_group(&dsh.events);
+  let group = tool_group(&dsh.observations().cloned().collect::<Vec<_>>());
   assert_eq!(group.status, "complete");
   assert_eq!(group.tool_count, 1);
   assert_eq!(
@@ -26,9 +26,13 @@ fn saved_dsh_and_workbuddy_calls_show_recorded_targets_in_closed_groups() {
   );
 
   let workbuddy = tokn_session_workbuddy::WorkBuddySessionSource::new(None)
-    .load_session_path(&fixtures.join("workbuddy/projects/fixture-workspace/wb-shell-command.jsonl"))
+    .load_session_records_path(
+      &fixtures.join("workbuddy/projects/fixture-workspace/wb-shell-command.jsonl"),
+      false,
+      128 * 1024 * 1024,
+    )
     .unwrap();
-  let group = tool_group(&workbuddy.events);
+  let group = tool_group(&workbuddy.observations().cloned().collect::<Vec<_>>());
   assert_eq!(group.status, "complete");
   assert_eq!(group.tool_count, 2);
   assert_eq!(

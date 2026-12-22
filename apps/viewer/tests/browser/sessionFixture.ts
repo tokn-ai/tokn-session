@@ -71,7 +71,7 @@ export async function serveFixture(home: string, use: (url: string, restart: () 
   const target = resolve(root, process.env.CARGO_TARGET_DIR || "target");
   const executable = process.platform === "win32" ? "tokn-viewer-api.exe" : "tokn-viewer-api";
   const start = (bind: string) => spawn(join(target, "debug", executable), [
-    "--local", "--bind", bind, "--web-root", join(root, "apps/viewer/dist"),
+    "--bind", bind, "--web-root", join(root, "apps/viewer/dist"),
     "--index-path", join(home, "index.sqlite"), ...(includeNative ? ["--native"] : []),
   ], {
     cwd: home,

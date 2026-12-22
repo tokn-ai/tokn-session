@@ -155,7 +155,7 @@ describe("SettingsPage", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Reader mode" }), { target: { value: "external" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Relay endpoint" }), { target: { value: "tcp://127.0.0.1:9000" } });
     expect(current.on_reader_apply).not.toHaveBeenCalled();
-    const updated: MachineSettingsSnapshot = { ...snapshot, reader: { ...snapshot.reader, status: { ...snapshot.reader.status, settings: { ...snapshot.reader.status.settings, mode: "local" }, phase: "reconnecting" } } };
+    const updated: MachineSettingsSnapshot = { ...snapshot, reader: { ...snapshot.reader, status: { ...snapshot.reader.status, settings: { ...snapshot.reader.status.settings, mode: "automatic" }, phase: "reconnecting" } } };
     view.rerender(<SettingsPage {...current} settings={updated} />);
     expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("external");
     expect(screen.getByRole("textbox", { name: "Relay endpoint" })).toHaveValue("tcp://127.0.0.1:9000");
@@ -164,7 +164,7 @@ describe("SettingsPage", () => {
     view.rerender(<SettingsPage {...current} settings={updated} settings_error="Status refresh failed." />);
     expect(screen.getByRole("textbox", { name: "Relay endpoint" })).toHaveValue("tcp://127.0.0.1:9000");
     fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("local");
+    expect(screen.getByRole("combobox", { name: "Reader mode" })).toHaveValue("automatic");
     expect(screen.getByRole("button", { name: "Apply reader settings" })).toBeDisabled();
   });
 

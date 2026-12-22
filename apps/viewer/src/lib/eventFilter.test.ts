@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { EventSummary } from "./types";
+import type { TimelineItem } from "./types";
 import { isBookkeepingEvent } from "./eventFilter";
 
-function event(overrides: Partial<EventSummary>): EventSummary {
+function event(overrides: Partial<TimelineItem>): TimelineItem {
   return {
     event_key: "event", type: "lifecycle", provider: "codex", timestamp: null,
     phase: null, role: null, title: "Turn started", summary: "Turn started",

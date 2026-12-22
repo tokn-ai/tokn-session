@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke, type CommandInvoker } from "./transport";
-import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadToolDetails, renewSessionSubscriptions, prepareSessionInputReceipt, submitSessionInput, lookupSessionInputReceipt, getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
+import { getSessionModelStatus, listSessionModels, listSessionCreationModels, createProjectSession, inspectSessionEvent, openSession, releaseSession, loadSessionDetails, renewSessionSubscriptions, prepareSessionInputReceipt, submitSessionInput, lookupSessionInputReceipt, getSessionControl, setSessionControl, cancelSessionTurn } from "./tauri";
 import type { OpenSessionRequest, SessionUpdate } from "./types";
 
 vi.mock("./transport", () => ({ invoke: vi.fn(), listen: vi.fn(), isDesktop: () => false }));
@@ -79,9 +79,9 @@ it("opens cold and retained projections in one request each on their captured ma
 it("keeps tool display and source inspection requests distinct", async () => {
   vi.mocked(invoke).mockResolvedValue({});
   const event = { session_key: "one", event_key: "tool" };
-  await loadToolDetails(event); await inspectSessionEvent(event);
+  await loadSessionDetails(event); await inspectSessionEvent(event);
   expect(vi.mocked(invoke).mock.calls).toEqual([
-    ["load_session_details", { request: { kind: "tool", request: event } }],
+    ["load_session_details", { request: event }],
     ["inspect_session_event", { request: event }],
   ]);
 });

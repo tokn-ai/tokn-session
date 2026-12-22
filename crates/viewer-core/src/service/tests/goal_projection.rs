@@ -10,16 +10,9 @@ fn goal_events() -> Vec<AgentEvent> {
     .collect()
 }
 
-fn goal_page(events: Vec<AgentEvent>) -> Vec<EventSummary> {
+fn goal_page(events: Vec<AgentEvent>) -> Vec<TimelineItem> {
   service_with_session(loaded_session(events))
-    .load_event_page(EventPageRequest {
-      session_key: key_for("fixture"),
-      window_mode: None,
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
+    .test_timeline(key_for("fixture"))
     .unwrap()
     .events
 }

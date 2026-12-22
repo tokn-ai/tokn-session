@@ -1,3 +1,5 @@
+mod common;
+use common::SelectFixture;
 use std::fs;
 use std::path::PathBuf;
 
@@ -21,13 +23,12 @@ fn discovers_and_normalizes_historical_session_without_duplicate_streams() {
   assert_eq!(references[0].cwd.as_deref(), Some("/project/demo"));
   assert_eq!(references[0].title.as_deref(), Some("Reading a guide"));
   assert_eq!(references[0].preview.as_deref(), Some("Read the guide."));
-  let loaded = source.load_session("dsh-fixt").unwrap();
+  let loaded = source.read_id("dsh-fixt").unwrap();
   assert_eq!(loaded.history_status, SessionHistoryStatus::Complete);
   assert_eq!(loaded.reference.title.as_deref(), Some("Reading a guide"));
   assert_eq!(loaded.reference.preview.as_deref(), Some("Read the guide."));
   let messages: Vec<_> = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| match event {
       AgentEvent::Message(message) => Some(message),
       _ => None,
@@ -41,8 +42,7 @@ fn discovers_and_normalizes_historical_session_without_duplicate_streams() {
   assert!(matches!(messages[3].phase, Phase::Delta));
   assert_eq!(messages[5].timestamp.as_deref(), Some("1025"));
   let tools: Vec<_> = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| match event {
       AgentEvent::ToolCall(tool) => Some(tool),
       _ => None,
@@ -56,30 +56,26 @@ fn discovers_and_normalizes_historical_session_without_duplicate_streams() {
   assert_eq!(tools[1].input.as_ref().unwrap()["path"], "guide.md");
   assert!(
     loaded
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event, AgentEvent::ProviderChanged(value)
     if value.model_id.as_deref() == Some("deepseek-v4-flash") && value.thinking_level.as_deref() == Some("high")
       && value.model_origin == Some(tokn_session_core::ModelOrigin::Request)))
   );
   assert!(
     loaded
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event, AgentEvent::Unknown(value)
     if value.native_type.as_deref() == Some("plugin/future")))
   );
   assert!(
     loaded
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event, AgentEvent::Unknown(value)
     if value.native_type.as_deref() == Some("user/message")))
   );
   assert_eq!(
     loaded
-      .events
-      .iter()
+      .observations()
       .filter(|event| matches!(event, AgentEvent::Reasoning(_)))
       .count(),
     1
@@ -115,13 +111,13 @@ fn reads_concatenated_zstd_frames_and_never_modifies_input() {
     .unwrap();
   assert_eq!(hydrated.title.as_deref(), Some("Reading a guide"));
   assert_eq!(hydrated.preview.as_deref(), Some("Read the guide."));
-  let compressed_session = source.load_session("dsh-fixture").unwrap();
+  let compressed_session = source.read_id("dsh-fixture").unwrap();
   let plain_session = DshSessionSource::new(Some(fixture_dir()))
-    .load_session("dsh-fixture")
+    .read_id("dsh-fixture")
     .unwrap();
   assert_eq!(
-    serde_json::to_value(compressed_session.events).unwrap(),
-    serde_json::to_value(plain_session.events).unwrap()
+    serde_json::to_value(compressed_session.observations().collect::<Vec<_>>()).unwrap(),
+    serde_json::to_value(plain_session.observations().collect::<Vec<_>>()).unwrap()
   );
   assert_eq!(fs::read(path).unwrap(), compressed);
 }
@@ -132,25 +128,32 @@ fn rejects_corruption_and_supports_explicit_files() {
   let path = dir.path().join("session.jsonl");
   fs::write(&path, FIXTURE).unwrap();
   let source = DshSessionSource::new(Some(dir.path().into()));
-  assert_eq!(source.load_session_path(&path).unwrap().reference.id, "dsh-fixture");
+  assert_eq!(
+    source
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
+      .unwrap()
+      .reference
+      .id,
+    "dsh-fixture"
+  );
   fs::write(&path, FIXTURE.replace("\"version\":0", "\"version\":42")).unwrap();
   assert!(
     source
-      .load_session_path(&path)
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
       .unwrap_err()
       .contains("unsupported dsh session version 42")
   );
   fs::write(&path, FIXTURE.replace("\"dt\":[1,-2]", "\"dt\":[]")).unwrap();
   assert!(
     source
-      .load_session_path(&path)
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
       .unwrap_err()
       .contains("malformed text-chunks")
   );
   fs::write(&path, format!("{FIXTURE}{{broken\n")).unwrap();
   assert!(
     source
-      .load_session_path(&path)
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
       .unwrap_err()
       .contains("invalid dsh JSON")
   );
@@ -160,7 +163,7 @@ fn rejects_corruption_and_supports_explicit_files() {
   fs::write(&zipped, compressed).unwrap();
   assert!(
     source
-      .load_session_path(&zipped)
+      .load_session_records_path(&zipped, false, 128 * 1024 * 1024)
       .unwrap_err()
       .contains("failed to read")
   );
@@ -172,7 +175,7 @@ fn rejects_corruption_and_supports_explicit_files() {
   fs::write(&zipped, checksummed).unwrap();
   assert!(
     source
-      .load_session_path(&zipped)
+      .load_session_records_path(&zipped, false, 128 * 1024 * 1024)
       .unwrap_err()
       .contains("failed to read")
   );
@@ -201,7 +204,7 @@ fn distinguishes_subagent_seed_from_fork_and_resume_history() {
     .unwrap();
   }
   let source = DshSessionSource::new(Some(dir.path().into()));
-  let child = source.load_session("child").unwrap();
+  let child = source.read_id("child").unwrap();
   assert_eq!(child.reference.parent_session_id.as_deref(), Some("root"));
   assert_eq!(child.history_status, SessionHistoryStatus::FilteredSubagent);
   assert_eq!(child.reference.message_count, 1);
@@ -209,11 +212,10 @@ fn distinguishes_subagent_seed_from_fork_and_resume_history() {
   assert_eq!(child.reference.preview.as_deref(), Some("own history"));
   assert!(
     child
-      .events
-      .iter()
+      .observations()
       .any(|event| matches!(event, AgentEvent::Message(message) if message.text == "own history"))
   );
-  let fork = source.load_session("fork").unwrap();
+  let fork = source.read_id("fork").unwrap();
   assert_eq!(fork.reference.parent_session_id, None);
   assert_eq!(fork.reference.message_count, 2);
   let relation = &source.list_session_relations().unwrap()[0];
@@ -270,7 +272,11 @@ fn preserves_unknown_content_and_failure_without_treating_cancellation_as_error(
     format!("{header}\n{}\n", records.map(|record| record.to_string()).join("\n")),
   )
   .unwrap();
-  let events = DshSessionSource::new(None).load_session_path(&path).unwrap().events;
+  let events = DshSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap()
+    .into_observations()
+    .collect::<Vec<_>>();
   assert_eq!(
     events
       .iter()
@@ -297,14 +303,9 @@ fn missing_root_is_empty_and_prefixes_must_be_unambiguous() {
     fs::write(folder.join("session.jsonl"), FIXTURE.replace("dsh-fixture", id)).unwrap();
   }
   let source = DshSessionSource::new(Some(dir.path().into()));
-  assert_eq!(source.load_session("same").unwrap().reference.id, "same");
-  assert!(
-    source
-      .load_session("sam")
-      .unwrap_err()
-      .contains("multiple dsh sessions")
-  );
-  assert!(source.load_session("missing").unwrap_err().contains("no dsh session"));
+  assert_eq!(source.read_id("same").unwrap().reference.id, "same");
+  assert!(source.read_id("sam").unwrap_err().contains("multiple dsh sessions"));
+  assert!(source.read_id("missing").unwrap_err().contains("no dsh session"));
 }
 
 #[test]
@@ -340,11 +341,17 @@ fn relay_batches_match_history_and_retain_packed_native_in_compressed_logs() {
         ]
       );
     }
-    let flattened: tokn_session_core::LoadedSession = records.into();
-    let history = source.load_session_path(&path).unwrap();
+    let history = source
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
+      .unwrap();
+    assert_eq!(records.history_status, history.history_status);
     assert_eq!(
-      serde_json::to_value(flattened).unwrap(),
-      serde_json::to_value(history).unwrap()
+      serde_json::to_value(&records.reference).unwrap(),
+      serde_json::to_value(&history.reference).unwrap()
+    );
+    assert_eq!(
+      serde_json::to_value(records.observations().collect::<Vec<_>>()).unwrap(),
+      serde_json::to_value(history.observations().collect::<Vec<_>>()).unwrap()
     );
   }
   assert!(

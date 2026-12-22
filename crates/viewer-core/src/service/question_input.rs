@@ -440,7 +440,7 @@ mod tests {
   }
   struct QuestionRepository {
     header: SessionHeader,
-    loaded: Mutex<LoadedSession>,
+    loaded: Mutex<Fixture>,
   }
   impl ViewerRepository for QuestionRepository {
     fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
@@ -453,7 +453,7 @@ mod tests {
     fn session_header_at_path(&self, _provider: ViewerProvider, _path: &Path) -> Result<SessionHeader, String> {
       Ok(self.header.clone())
     }
-    fn load_session(&self, _locator: &SessionLocator) -> Result<LoadedSession, String> {
+    fn load_fixture(&self, _locator: &SessionLocator) -> Result<Fixture, String> {
       Ok(self.loaded.lock().unwrap().clone())
     }
   }
@@ -493,7 +493,7 @@ mod tests {
         }
       }
     }
-    *service.loaded_session_cache.lock().unwrap() = None;
+    *service.fixture_cache.lock().unwrap() = None;
     assert!(service.pending_question_input(&request).is_err());
     {
       let mut loaded = repository.loaded.lock().unwrap();
@@ -509,7 +509,7 @@ mod tests {
         .flat_map(|line| normalizer.normalize(serde_json::from_str(line).unwrap()))
         .collect();
     }
-    *service.loaded_session_cache.lock().unwrap() = None;
+    *service.fixture_cache.lock().unwrap() = None;
     assert!(service.pending_question_input(&request).is_err());
   }
 }

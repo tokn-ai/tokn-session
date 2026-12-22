@@ -1,5 +1,5 @@
-use crate::service_protocol::{DEFAULT_SERVICE_ENDPOINT, local_endpoint};
 use serde::{Deserialize, Serialize};
+use tokn_session_service::protocol::{DEFAULT_SERVICE_ENDPOINT, local_endpoint};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -7,39 +7,15 @@ pub enum RelayMode {
   #[default]
   Automatic,
   External,
-  Local,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(from = "StoredSettings")]
+#[serde(deny_unknown_fields)]
 pub struct RelaySettings {
   pub mode: RelayMode,
-  /// Saved external endpoint, never overwritten by the managed stdio connection.
+  /// Saved external endpoint, kept while using the embedded service.
   pub endpoint: String,
   pub include_native: bool,
-}
-
-#[derive(Deserialize)]
-struct StoredSettings {
-  mode: Option<RelayMode>,
-  endpoint: Option<String>,
-  enabled: Option<bool>,
-  #[serde(default)]
-  include_native: bool,
-}
-
-impl From<StoredSettings> for RelaySettings {
-  fn from(saved: StoredSettings) -> Self {
-    Self {
-      mode: saved.mode.unwrap_or(match saved.enabled {
-        Some(true) => RelayMode::External,
-        Some(false) => RelayMode::Local,
-        None => RelayMode::Automatic,
-      }),
-      endpoint: saved.endpoint.unwrap_or_else(|| DEFAULT_SERVICE_ENDPOINT.into()),
-      include_native: saved.include_native,
-    }
-  }
 }
 
 impl Default for RelaySettings {
@@ -66,25 +42,20 @@ mod tests {
   use super::*;
 
   #[test]
-  fn migrates_explicit_legacy_choices_but_defaults_new_installs_to_automatic() {
-    assert_eq!(RelaySettings::default().mode, RelayMode::Automatic);
-    for (enabled, mode) in [(true, RelayMode::External), (false, RelayMode::Local)] {
-      let settings: RelaySettings = serde_json::from_value(serde_json::json!({
-        "endpoint": "tcp://127.0.0.1:9557", "enabled": enabled
-      }))
-      .unwrap();
-      assert_eq!(settings.mode, mode);
-      assert_eq!(settings.endpoint, "tcp://127.0.0.1:9557");
-      assert!(!settings.include_native);
-      let roundtrip: RelaySettings = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
-      assert_eq!(roundtrip, settings);
-    }
+  fn settings_round_trip_and_reject_removed_modes() {
+    let settings = RelaySettings::default();
+    assert_eq!(settings.mode, RelayMode::Automatic);
+    let mut json = serde_json::to_value(&settings).unwrap();
+    let saved: RelaySettings = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(saved, settings);
+    json["mode"] = "local".into();
+    assert!(serde_json::from_value::<RelaySettings>(json).is_err());
   }
 
   #[test]
-  fn local_mode_does_not_require_a_working_external_endpoint() {
+  fn embedded_mode_does_not_require_a_working_external_endpoint() {
     let mut settings = RelaySettings {
-      mode: RelayMode::Local,
+      mode: RelayMode::Automatic,
       endpoint: "invalid".into(),
       ..Default::default()
     };

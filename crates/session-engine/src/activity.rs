@@ -120,24 +120,6 @@ impl Default for Activity {
 }
 
 impl Activity {
-  pub fn from_loaded(loaded: tokn_session_core::LoadedSession, session_id: &str) -> Result<Self, String> {
-    if loaded.reference.id != session_id {
-      return Err("Session activity owner changed".into());
-    }
-    let mut activity = Self {
-      presentation: SessionPresentation {
-        title: loaded.reference.title.map(|v| v.chars().take(160).collect()),
-        preview: loaded.reference.preview.map(|v| v.chars().take(240).collect()),
-        latest_message: Some("null".into()),
-      },
-      ..Self::default()
-    };
-    for event in &loaded.events {
-      activity.observe(event);
-    }
-    Ok(activity)
-  }
-
   pub fn questions(&self) -> &Questions {
     &self.questions
   }

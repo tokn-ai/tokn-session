@@ -24,7 +24,7 @@ struct Checkpoint {
 }
 
 /// Keeps no raw rows, decoded objects, or normalized message bodies. The one
-/// catalog preview is retained, and equal normalization states share an Arc.
+/// sidebar preview is retained, and equal normalization states share an Arc.
 #[derive(Default)]
 pub struct OpenCodeCompactCache {
   identity: Option<(PathBuf, Provider, String, bool)>,
@@ -60,7 +60,37 @@ impl OpenCodeCompactCache {
     session_id: &str,
     native: bool,
   ) -> Result<CompactSessionRecords, String> {
-    let (session, raw, current_models) = read_snapshot_rows(source, &path, session_id, self.max_source_bytes)?;
+    let rows = read_snapshot_rows(source, &path, session_id, self.max_source_bytes)?;
+    self.reconcile(source, path, session_id, native, rows)
+  }
+
+  pub(crate) fn scan(
+    &mut self,
+    reader: &mut OpenCodeScanReader<'_>,
+    session_id: &str,
+    native: bool,
+  ) -> Result<CompactSessionRecords, String> {
+    let transaction = reader
+      .connection
+      .transaction()
+      .map_err(|err| format!("failed to start session snapshot: {err}"))?;
+    let rows = read_session_rows(
+      reader.source,
+      transaction,
+      reader.capabilities,
+      session_id,
+      self.max_source_bytes,
+    )?;
+    self.reconcile(reader.source, reader.database_path.clone(), session_id, native, rows)
+  }
+  fn reconcile(
+    &mut self,
+    source: &OpenCodeSessionSource,
+    path: PathBuf,
+    session_id: &str,
+    native: bool,
+    (session, raw, current_models): (OpenCodeSessionRow, Vec<RawRecord>, bool),
+  ) -> Result<CompactSessionRecords, String> {
     let identity = (path.clone(), source.flavor.provider(), session_id.to_owned(), native);
     let compatible = self.identity.as_ref() == Some(&identity);
     let mut normalizer = Arc::new(

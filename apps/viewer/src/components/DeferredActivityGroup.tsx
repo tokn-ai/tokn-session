@@ -1,11 +1,11 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import type { EventSummary, TrajectoryEventPageState } from "../lib/types";
+import type { TimelineItem, WorkGroup } from "../lib/types";
 import { ActivityIcon, ChevronIcon } from "./Icons";
 
 /** Unloaded groups have summaries, never a partial set of child rows. */
 export function DeferredActivityGroup({ event, page, selected_event_key, on_load, on_retry, on_visibility, parent_visible, inline = false, reveal = false, children }: {
-  event: EventSummary;
-  page?: TrajectoryEventPageState;
+  event: TimelineItem;
+  page?: WorkGroup;
   selected_event_key?: string | null;
   on_load?: (group_key: string) => void;
   on_retry?: (group_key: string) => void;
@@ -13,7 +13,7 @@ export function DeferredActivityGroup({ event, page, selected_event_key, on_load
   parent_visible: boolean;
   inline?: boolean;
   reveal?: boolean;
-  children: (events: EventSummary[]) => ReactNode;
+  children: (events: TimelineItem[]) => ReactNode;
 }) {
   const id = useId();
   const running = event.phase === "running";
@@ -34,7 +34,7 @@ export function DeferredActivityGroup({ event, page, selected_event_key, on_load
   // outer turn closes. Reopening uses the retained data without a read.
   if (!parent_visible) return null;
   const contents = <>
-    {page?.events.length ? children(page.events) : open && !page?.error
+    {page?.members.length ? children(page.members) : open && !page?.error
       ? <p role="status">{page?.has_loaded ? "No activity in this group." : "Loading activity…"}</p> : null}
     {page?.error ? <div role="alert">{page.error}<button type="button" className="text-button"
       onClick={() => on_retry?.(event.event_key)}>Try again</button></div> : null}

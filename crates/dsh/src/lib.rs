@@ -9,5 +9,5 @@ mod sqlite;
 mod storage;
 
 pub use identity::read_session_header_exact;
-pub use session_source::DshSessionSource;
+pub use session_source::{DshDecoder, DshSessionSource};
 pub use sqlite::storage_dependency_paths;

@@ -1,6 +1,8 @@
 use super::*;
+use std::time::Instant;
 use tokn_session_core::{AgentEvent, NormalizedRecord};
 use tokn_session_engine::{Events, RecordEdit};
+use tokn_session_service::testing::Subscription;
 
 fn message(role: &str, text: &str, delivery: &str) -> AgentEvent {
   serde_json::from_value(json!({
@@ -73,7 +75,7 @@ fn project(service: &ViewerService, events: &Events, sub: &Subscription, increme
       cursor.as_ref(),
     )
     .unwrap();
-  Projection::encode(page, semantic, payloads).unwrap()
+  encode(page, semantic, payloads).unwrap()
 }
 
 fn verify(service: &ViewerService, sub: &mut Subscription, events: &Events) -> Option<usize> {
@@ -126,7 +128,7 @@ fn expanding_and_evicting_work_groups_revisits_only_the_affected_turns() {
   assert_eq!(groups.len(), 5);
   let render = |events: &Events, cursor: Option<&ProjectionCursor>| {
     let (page, semantic, payloads) = service.project_test_window(events.clone(), 1, false, cursor).unwrap();
-    Projection::encode(page, semantic, payloads).unwrap()
+    encode(page, semantic, payloads).unwrap()
   };
   for (keys, turn) in [(vec![groups[3].clone()], 3), (vec![groups[4].clone()], 3), (vec![], 4)] {
     let mut request = sub.request.clone();

@@ -41,10 +41,9 @@ fn assistant(id: &str, text: &str) -> Value {
     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
   )
 }
-fn messages(loaded: &LoadedSession) -> Vec<&MessageEvent> {
+fn messages(loaded: &SessionRecords) -> Vec<&MessageEvent> {
   loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| {
       if let AgentEvent::Message(message) = event {
         Some(message)
@@ -81,13 +80,17 @@ fn sanitized_native_fixture_reads_only_durable_updates() {
   assert_eq!(headers.headers.len(), 1);
   assert_eq!(headers.headers[0].title.as_deref(), Some("Say hello fixture"));
   assert!(headers.headers[0].preview.is_none());
-  let loaded = source.load_session_exact("session-fixture").unwrap();
+  let loaded = source
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   let messages = messages(&loaded);
   assert_eq!(messages.len(), 2);
   assert_eq!(messages[0].text, "Say hello fixture");
   assert_eq!(messages[1].text, "Fixture greeting.");
   assert_eq!(messages[1].delivery, MessageDelivery::Final);
-  assert!(matches!(loaded.events.last(), Some(AgentEvent::Lifecycle(event)) if event.turn_id == "fixture-prompt"));
+  assert!(
+    matches!(loaded.observations().next_back(), Some(AgentEvent::Lifecycle(event)) if event.turn_id == "fixture-prompt")
+  );
   assert_eq!(
     storage_dependency_paths(&path).unwrap(),
     vec![path.clone(), path.with_file_name("summary.json")]
@@ -103,11 +106,17 @@ fn discovery_and_exact_header_do_not_read_body_and_summary_only_is_empty() {
   assert!(source.list_session_header_catalog().unwrap().complete);
   assert!(read_session_header_exact(&path, "empty").is_ok());
   assert!(read_session_header_exact(&path, "other").is_err());
-  assert!(source.load_session_path(&path).is_err());
+  assert!(
+    source
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
+      .is_err()
+  );
   fs::remove_file(&path).unwrap();
-  let loaded = source.load_session_path(&path).unwrap();
+  let loaded = source
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   assert!(messages(&loaded).is_empty());
-  assert_eq!(loaded.events.len(), 1);
+  assert_eq!(loaded.observations().count(), 1);
   let mut metadata = summary("empty", Path::new("/workspace/project"));
   metadata["generated_title"] = json!("  Preferred\u{202e} title\n  ");
   metadata["session_kind"] = json!("future_kind");
@@ -163,7 +172,9 @@ fn chunks_reasoning_tool_progress_images_and_usage_keep_native_scope() {
     ),
   ];
   let path = create(temporary.path(), Path::new("/workspace/project"), id, &rows);
-  let loaded = GrokSessionSource::new(None).load_session_path(&path).unwrap();
+  let loaded = GrokSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   let messages = messages(&loaded);
   assert_eq!(messages.len(), 3);
   assert_eq!(messages[0].images.len(), 1);
@@ -181,8 +192,7 @@ fn chunks_reasoning_tool_progress_images_and_usage_keep_native_scope() {
     ModelOrigin::Response
   );
   let calls: Vec<_> = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| {
       if let AgentEvent::ToolCall(call) = event {
         Some(call)
@@ -196,8 +206,7 @@ fn chunks_reasoning_tool_progress_images_and_usage_keep_native_scope() {
   assert_eq!(calls[1].input.as_ref().unwrap()["path"], "fixture.txt");
   assert_eq!(calls[1].record_kind, ToolRecordKind::Result);
   let usage: Vec<_> = loaded
-    .events
-    .iter()
+    .observations()
     .filter_map(|event| {
       if let AgentEvent::Usage(usage) = event {
         Some(usage)
@@ -246,7 +255,7 @@ fn rewind_discards_abandoned_branch_but_native_records_remain_and_partial_tail_w
   assert!(records.records[3].events.is_empty());
   assert_eq!(records.records[3].native.as_ref().unwrap(), &rows[2]);
   assert!(records.records[5].events.is_empty());
-  let loaded: LoadedSession = records.into();
+  let loaded = records;
   assert_eq!(
     messages(&loaded)
       .iter()
@@ -255,7 +264,7 @@ fn rewind_discards_abandoned_branch_but_native_records_remain_and_partial_tail_w
     ["Keep", "First", "Replacement", "Current"]
   );
   assert!(
-    matches!(loaded.events.last(), Some(AgentEvent::Unknown(event)) if event.native.as_ref().unwrap() == rows.last().unwrap())
+    matches!(loaded.observations().next_back(), Some(AgentEvent::Unknown(event)) if event.native.as_ref().unwrap() == rows.last().unwrap())
   );
 }
 
@@ -280,9 +289,11 @@ fn legacy_unwrapped_updates_and_host_turns_do_not_change_rewind_numbering() {
     legacy("New second"),
   ];
   let path = create(temporary.path(), Path::new("/workspace/project"), "legacy", &rows);
-  let loaded = GrokSessionSource::new(None).load_session_path(&path).unwrap();
+  let loaded = GrokSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   assert!(!messages(&loaded).iter().any(|message| message.text == "Discard"));
-  assert!(loaded.events.iter().any(|event| event.is_hidden()));
+  assert!(loaded.observations().any(|event| event.is_hidden()));
   assert_eq!(messages(&loaded).last().unwrap().text, "New second");
 }
 
@@ -296,11 +307,22 @@ fn identity_conflicts_duplicate_ids_size_limits_and_invalid_shapes_fail_safely()
     &[assistant("other", "Wrong owner")],
   );
   let source = GrokSessionSource::new(Some(temporary.path().into()));
-  assert!(source.load_session_path(&path).unwrap_err().contains("conflicting"));
+  assert!(
+    source
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
+      .unwrap_err()
+      .contains("conflicting")
+  );
   write_rows(&path, &[assistant("same", "Large enough")]);
   assert!(source.load_session_records_path(&path, false, 10).is_err());
   create(temporary.path(), Path::new("/workspace/b"), "same", &[]);
-  assert!(source.load_session_exact("same").unwrap_err().contains("multiple"));
+  assert!(
+    select_session(Provider::Grok, &source.list_session_relations().unwrap(), "same", |s| {
+      &s.id
+    })
+    .unwrap_err()
+    .contains("multiple")
+  );
   write_rows(
     &path,
     &[acp(
@@ -308,8 +330,13 @@ fn identity_conflicts_duplicate_ids_size_limits_and_invalid_shapes_fail_safely()
       json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":7}}),
     )],
   );
-  let loaded = source.load_session_path(&path).unwrap();
-  assert!(matches!(loaded.events.last(), Some(AgentEvent::Unknown(_))));
+  let loaded = source
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
+  assert!(matches!(
+    loaded.observations().next_back(),
+    Some(AgentEvent::Unknown(_))
+  ));
   fs::write(path.with_file_name("summary.json"), "bad summary").unwrap();
   assert!(!source.list_session_header_catalog().unwrap().complete);
 }
@@ -384,11 +411,16 @@ fn failed_turn_retains_error_and_does_not_promote_work_commentary_or_hidden_prev
     ),
   ];
   let path = create(temporary.path(), Path::new("/workspace/project"), "failure", &rows);
-  let loaded = GrokSessionSource::new(None).load_session_path(&path).unwrap();
+  let loaded = GrokSessionSource::new(None)
+    .load_session_records_path(&path, false, 128 * 1024 * 1024)
+    .unwrap();
   assert_eq!(loaded.reference.preview.as_deref(), Some("User prompt"));
   assert_eq!(messages(&loaded).last().unwrap().delivery, MessageDelivery::Commentary);
-  assert!(loaded.events.iter().any(|event| matches!(event, AgentEvent::Error(error) if error.message == "Fixture model failed" && error.native.as_ref() == Some(&rows[4]))));
-  assert!(matches!(loaded.events.last(), Some(AgentEvent::Unknown(_))));
+  assert!(loaded.observations().any(|event| matches!(event, AgentEvent::Error(error) if error.message == "Fixture model failed" && error.native.as_ref() == Some(&rows[4]))));
+  assert!(matches!(
+    loaded.observations().next_back(),
+    Some(AgentEvent::Unknown(_))
+  ));
 }
 
 #[cfg(unix)]

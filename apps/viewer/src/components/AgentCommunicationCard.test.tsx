@@ -1,12 +1,12 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentActivityCardSummary, EventDetail, EventSummary, SessionSummary } from "../lib/types";
+import type { AgentActivityCardSummary, EventDetail, TimelineItem, SessionSummary } from "../lib/types";
 import { EventCard } from "./EventCard";
 import { Inspector } from "./Inspector";
 
 afterEach(cleanup);
 
-function communication(overrides: Partial<AgentActivityCardSummary> = {}): EventSummary {
+function communication(overrides: Partial<AgentActivityCardSummary> = {}): TimelineItem {
   return {
     event_key: "event.v1.communication", type: "agent_activity", provider: "codex",
     timestamp: null, phase: "finished", role: null, title: "Agent message",
@@ -159,8 +159,7 @@ describe("agent communication cards", () => {
       is_subagent: true, provider: "codex", title: "Review task", preview: null,
       project: null, cwd: null, updated_at_ms: null, timestamp: null,
       agent_path: "/root/reviewer", agent_nickname: null, agent_role: null,
-      child_count: 0, message_count: null, event_count: null, history_status: null,
-      has_unread: false,
+      child_count: 0, has_unread: false,
     };
     const onOpen = vi.fn();
     const { rerender } = render(card({ event: communication({ actor,
@@ -191,7 +190,7 @@ describe("agent communication cards", () => {
           error_count: 0, unknown_count: 0, started_at: null, ended_at: null, duration_ms: null,
         } },
       is_expanded: true,
-      trajectory_page: { events: [communication()], total_events: 1, has_loaded: true, is_loading: false, error: null },
+      work_group: { members: [communication()], has_loaded: true, is_loading: false, error: null },
       trajectory_expanded_event_key: "event.v1.communication",
       trajectory_expanded_detail: detail(), on_trajectory_event_toggle: onToggle,
     }));

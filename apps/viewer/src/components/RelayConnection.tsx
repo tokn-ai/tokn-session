@@ -7,7 +7,6 @@ import type { RelayMode, RelaySettings, RelayStatus } from "../lib/types";
 import "./ConnectionPanel.css";
 
 const PHASE_LABELS: Record<RelayStatus["phase"], string> = {
-  local: "Local history",
   starting: "Connecting",
   connecting: "Connecting",
   live: "Live updates",
@@ -127,7 +126,7 @@ export function RelayConnection({ on_open_machines }: { on_open_machines?: () =>
   const error = saveError ?? loadError;
   const label = saveError ? "Settings need attention"
     : loadError ? "Connection unavailable"
-    : mode === "local" ? "Local history" : PHASE_LABELS[phase];
+    : PHASE_LABELS[phase];
 
   return (
     <div className="relay-connection">
@@ -161,7 +160,7 @@ export function RelayConnection({ on_open_machines }: { on_open_machines?: () =>
         <header className="connection-panel__header">
           <div>
             <h2 id={`${panel_id}-title`}>Connection</h2>
-            <p className="connection-panel__summary">{label} · {mode === "automatic" ? "Automatic" : mode === "external" ? "External" : "Local"}</p>
+            <p className="connection-panel__summary">{label} · {mode === "automatic" ? "Automatic" : "External"}</p>
           </div>
           <button aria-label="Close connection settings" className="icon-button" onClick={close} type="button"><CloseIcon /></button>
         </header>
@@ -177,7 +176,6 @@ export function RelayConnection({ on_open_machines }: { on_open_machines?: () =>
               <select aria-describedby={`${panel_id}-description`} id={`${panel_id}-mode`} value={settings.mode} disabled={busy || !status} onChange={(event) => setSettings({ ...settings, mode: event.target.value as RelayMode })}>
                 <option value="automatic">Automatic (recommended)</option>
                 <option value="external">External Relay</option>
-                <option value="local">Local history only</option>
               </select>
               <ChevronIcon />
             </div>
@@ -192,9 +190,7 @@ export function RelayConnection({ on_open_machines }: { on_open_machines?: () =>
           </label>}
           <p id={`${panel_id}-description`}>{settings.mode === "automatic"
             ? "Read saved sessions and receive live updates automatically. Native records add provider-specific details to the inspector."
-            : settings.mode === "external"
-              ? "Connect to a Relay snapshot service running on this machine. You manage that service separately."
-              : "Read saved sessions without starting a live Relay connection."}</p>
+            : "Connect to a Relay snapshot service running on this machine. You manage that service separately."}</p>
           {status?.active_endpoint && mode === "external" && <p>Connected to <code>{status.active_endpoint}</code></p>}
           {status && ["reconnecting", "retrying", "failed"].includes(phase) && <p>{mode === "automatic"
             ? phase === "failed"

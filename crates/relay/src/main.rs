@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use tokn_session_core::Provider;
-use tokn_session_relay::{
-  DEFAULT_POLL_INTERVAL, DEFAULT_REPLAY_MESSAGES, NewFileReplay, ProviderRoot, RelayConfig, RelayEvent, RelayRecord,
-  SessionRelay, TailUpdate, ZmqPublisher,
-};
+use tokn_session_relay::ZmqPublisher;
 use tokn_session_render::{render_event_pretty, render_event_summary};
+use tokn_session_source::{
+  DEFAULT_POLL_INTERVAL, DEFAULT_REPLAY_MESSAGES, FeedConfig, NewFileReplay, ProviderRoot, SourceEvent, SourceFeed,
+  SourceRecord, TailUpdate,
+};
 
 const DEFAULT_ENDPOINT: &str = "tcp://127.0.0.1:5556";
 
@@ -30,7 +31,7 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
-  let config = RelayConfig {
+  let config = FeedConfig {
     roots: args.roots()?,
     poll_interval: args.poll_interval,
     new_file_replay: args.new_file_replay,
@@ -39,7 +40,7 @@ async fn run(args: Args) -> Result<(), String> {
   if let Command::Serve { .. } = &args.command {
     return Err("Snapshot serving moved to tokn-viewer-api snapshot --bind <endpoint>".into());
   }
-  let mut relay = SessionRelay::new(config).await?;
+  let mut relay = SourceFeed::new(config).await?;
   let mut output = match args.command {
     Command::Serve { .. } => unreachable!(),
     Command::ZeroMq { endpoint } => {
@@ -106,7 +107,7 @@ impl Output {
   }
 }
 
-fn write_jsonl_event(writer: &mut impl Write, event: &RelayRecord) -> Result<(), String> {
+fn write_jsonl_event(writer: &mut impl Write, event: &SourceRecord) -> Result<(), String> {
   serde_json::to_writer(&mut *writer, event).map_err(|err| format!("failed to serialize relay event: {err}"))?;
   writer
     .write_all(b"\n")
@@ -116,7 +117,7 @@ fn write_jsonl_event(writer: &mut impl Write, event: &RelayRecord) -> Result<(),
 
 fn write_stdout_record(
   writer: &mut impl Write,
-  record: RelayRecord,
+  record: SourceRecord,
   format: StdoutFormat,
   color: bool,
   seen_sessions: &mut HashSet<String>,
@@ -133,7 +134,7 @@ fn write_stdout_record(
 
 fn write_stdout_event(
   writer: &mut impl Write,
-  event: &RelayEvent,
+  event: &SourceEvent,
   format: StdoutFormat,
   color: bool,
   show_context: bool,
@@ -166,7 +167,7 @@ fn write_stdout_event(
     .map_err(|err| format!("failed to write relay event: {err}"))
 }
 
-fn prefix_human_output(event: &RelayEvent, rendered: &str, color: bool, show_agent_path: bool) -> String {
+fn prefix_human_output(event: &SourceEvent, rendered: &str, color: bool, show_agent_path: bool) -> String {
   let (first_line, remainder) = rendered.split_once('\n').unwrap_or((rendered, ""));
   let mut output = String::new();
   let prefix = human_event_prefix(event, show_agent_path);
@@ -192,7 +193,7 @@ fn prefix_human_output(event: &RelayEvent, rendered: &str, color: bool, show_age
   output
 }
 
-fn human_event_prefix(event: &RelayEvent, show_agent_path: bool) -> String {
+fn human_event_prefix(event: &SourceEvent, show_agent_path: bool) -> String {
   let mut parts = Vec::new();
   if let Some(timestamp) = event_timestamp(&event.event).and_then(display_timestamp) {
     parts.push(timestamp);
@@ -217,7 +218,7 @@ fn human_event_prefix(event: &RelayEvent, show_agent_path: bool) -> String {
   parts.join(" ")
 }
 
-fn render_session_context(event: &RelayEvent, color: bool) -> String {
+fn render_session_context(event: &SourceEvent, color: bool) -> String {
   let context = &event.session;
   let mut output = String::new();
   if color {
@@ -262,11 +263,11 @@ fn render_session_context(event: &RelayEvent, color: bool) -> String {
   output
 }
 
-fn visible_agent_path(event: &RelayEvent) -> Option<&str> {
+fn visible_agent_path(event: &SourceEvent) -> Option<&str> {
   event.session.agent_path.as_deref().filter(|path| *path != "/root")
 }
 
-fn display_project_name(project: &tokn_session_relay::ProjectContext) -> Option<&str> {
+fn display_project_name(project: &tokn_session_source::ProjectContext) -> Option<&str> {
   project
     .project_name
     .as_deref()
@@ -588,7 +589,7 @@ impl Args {
       (Provider::WorkBuddy, &self.workbuddy_dir),
       (Provider::Dsh, &self.dsh_dir),
     ] {
-      roots.extend(tokn_session_relay::provider_roots(provider, path.clone())?);
+      roots.extend(tokn_session_source::provider_roots(provider, path.clone())?);
     }
     Ok(roots)
   }
@@ -677,7 +678,7 @@ Options:
 
 Messages use two frames:
   1. topic: <provider>.<session_id>
-  2. JSON: RelayRecord envelope with session context, events array, and optional native"
+  2. JSON: SourceRecord envelope with session context, events array, and optional native"
     ),
     Help::Stdout => println!(
       "\
@@ -713,7 +714,7 @@ mod tests {
   use std::time::Duration;
 
   use tokn_session_core::{AgentEvent, MessageDelivery, MessageEvent, Phase, Provider, Role, SessionStarted};
-  use tokn_session_relay::{NewFileReplay, ProjectContext, RelayEvent, SessionContext};
+  use tokn_session_source::{NewFileReplay, ProjectContext, SessionContext, SourceEvent};
 
   use super::{Args, ArgsParse, Command, StdoutFormat, write_jsonl_event, write_stdout_event};
 
@@ -1007,7 +1008,7 @@ mod tests {
 
   #[test]
   fn pretty_keeps_session_start_events_visible() {
-    let event = RelayEvent {
+    let event = SourceEvent {
       path: PathBuf::from("session.jsonl"),
       topic: "pi.session-1".to_string(),
       session: session_context(),
@@ -1026,12 +1027,12 @@ mod tests {
     );
   }
 
-  fn as_record(event: RelayEvent) -> tokn_session_relay::RelayRecord {
-    tokn_session_relay::RelayRecord {
+  fn as_record(event: SourceEvent) -> tokn_session_source::SourceRecord {
+    tokn_session_source::SourceRecord {
       path: event.path,
       topic: event.topic,
       session: event.session,
-      operation: tokn_session_relay::RecordOperation::Upsert,
+      operation: tokn_session_source::RecordOperation::Upsert,
       record: tokn_session_core::NormalizedRecord {
         record_id: "jsonl:0".into(),
         native: None,
@@ -1040,8 +1041,8 @@ mod tests {
     }
   }
 
-  fn message_event() -> RelayEvent {
-    RelayEvent {
+  fn message_event() -> SourceEvent {
+    SourceEvent {
       path: PathBuf::from("session.jsonl"),
       topic: "pi.session-1".to_string(),
       session: session_context(),

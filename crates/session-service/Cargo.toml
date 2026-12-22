@@ -1,0 +1,33 @@
+[package]
+name = "tokn-session-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared session subscriptions, indexed lookups and history delivery."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[features]
+test-support = []
+
+[dependencies]
+tokn-interaction-core.workspace = true
+imbl.workspace = true
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokn-session-client.workspace = true
+tokn-session-core.workspace = true
+tokn-session-engine.workspace = true
+tokn-session-index.workspace = true
+tokn-session-source.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+rusqlite = { version = "0.40", features = ["bundled"] }
+tokio = { workspace = true, features = ["test-util"] }
+zstd = "0.13"

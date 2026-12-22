@@ -7,8 +7,8 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, OpenFlags, Row};
 use tokn_session_core::{
-  FileSessionCatalog, LoadedSession, LoadedSessionRecords, NormalizedRecord, SessionHeader, SessionHeaderCatalog,
-  SessionHistoryStatus, SessionRef,
+  FileSessionCatalog, NormalizedRecord, SessionHeader, SessionHeaderCatalog, SessionHistoryStatus, SessionRecords,
+  SessionRef, TranscriptCheckpoint, TranscriptDecoder,
 };
 use tokn_workbuddy_protocol::rollout::{WorkBuddySessionItem, WorkBuddySessionLine};
 
@@ -153,32 +153,18 @@ impl WorkBuddySessionSource {
       headers.push(header_from_catalog(row, path));
     }
 
-    for (id, paths) in histories_by_id {
+    for paths in histories_by_id.into_values() {
       for path in paths {
-        let summary = match read_history_head(&path, &id) {
-          Ok(summary) => summary,
+        let header = match self.session_header_at_path(&path) {
+          Ok(header) => header,
           Err(_) if allow_partial => {
             complete = false;
             continue;
           }
           Err(error) => return Err(error),
         };
-        let updated_at_ms = file_modified_ms(&path);
-        complete &= updated_at_ms.is_some();
-        headers.push(SessionHeader {
-          id: summary.id,
-          parent_session_id: None,
-          agent_path: None,
-          agent_nickname: None,
-          agent_role: None,
-          title: None,
-          preview: None,
-          path,
-          cwd: summary.cwd,
-          timestamp: timestamp(summary.timestamp),
-          updated_at: updated_at_ms.map(|value| value.to_string()),
-          updated_at_ms,
-        });
+        complete &= header.updated_at_ms.is_some();
+        headers.push(header);
       }
     }
 
@@ -189,6 +175,27 @@ impl WorkBuddySessionSource {
     }
     sort_headers(&mut headers);
     Ok(SessionHeaderCatalog { headers, complete })
+  }
+
+  pub fn session_header_at_path(&self, path: &Path) -> Result<SessionHeader, String> {
+    let id = history_id(path).ok_or("Missing WorkBuddy history file name")?;
+    let summary = read_history_head(path, &id)?;
+    let path = path.to_path_buf();
+    let updated_at_ms = file_modified_ms(&path);
+    Ok(SessionHeader {
+      id: summary.id,
+      parent_session_id: None,
+      agent_path: None,
+      agent_nickname: None,
+      agent_role: None,
+      title: None,
+      preview: None,
+      path,
+      cwd: summary.cwd,
+      timestamp: timestamp(summary.timestamp),
+      updated_at: updated_at_ms.map(|value| value.to_string()),
+      updated_at_ms,
+    })
   }
 
   pub fn hydrate_session_header(&self, mut header: SessionHeader) -> Result<SessionHeader, String> {
@@ -205,60 +212,28 @@ impl WorkBuddySessionSource {
     Ok(header)
   }
 
-  pub fn load_session(&self, id_or_path: &str) -> Result<LoadedSession, String> {
-    let candidate = Path::new(id_or_path);
-    if candidate.is_file() {
-      return self.load_session_path(candidate);
-    }
-
-    let references = self.list_session_relations()?;
-    let exact: Vec<_> = references
-      .iter()
-      .filter(|reference| reference.id == id_or_path)
-      .collect();
-    let matches = if exact.is_empty() {
-      references
-        .iter()
-        .filter(|reference| reference.id.starts_with(id_or_path))
-        .collect()
-    } else {
-      exact
-    };
-    match matches.as_slice() {
-      [reference] => self.load_session_path(&reference.path),
-      [] => Err(format!("no workbuddy session found for `{id_or_path}`")),
-      _ => Err(format!(
-        "multiple workbuddy sessions match `{id_or_path}`; use an exact id or path"
-      )),
-    }
+  pub fn decoder(&self, path: &Path, include_native: bool) -> Result<WorkBuddyDecoder, String> {
+    Ok(WorkBuddyDecoder {
+      source: Self::new(self.config_dir.clone()),
+      path: path.to_path_buf(),
+      include_native,
+      checkpoint: TranscriptCheckpoint::default(),
+      summary: HistorySummary {
+        id: history_id(path).ok_or_else(|| format!("invalid workbuddy session path {}", path.display()))?,
+        ..HistorySummary::default()
+      },
+      normalizer: None,
+      start: None,
+    })
   }
 
-  pub fn load_session_exact(&self, session_id: &str) -> Result<LoadedSession, String> {
-    let matches: Vec<_> = self
-      .list_session_relations()?
-      .into_iter()
-      .filter(|reference| reference.id == session_id)
-      .collect();
-    match matches.as_slice() {
-      [reference] => self.load_session_path(&reference.path),
-      [] => Err(format!("no workbuddy session found for `{session_id}`")),
-      _ => Err(format!(
-        "multiple workbuddy sessions have id `{session_id}`; use an explicit path"
-      )),
-    }
-  }
-
-  pub fn load_session_path(&self, path: &Path) -> Result<LoadedSession, String> {
-    Ok(self.normalize_records(path, read_history(path)?, false)?.into())
-  }
-
-  /// Complete-line snapshot for Relay. Record ordinals preserve duplicate native IDs.
+  /// Record ordinals preserve duplicate native IDs.
   pub fn load_session_records_path(
     &self,
     path: &Path,
     include_native: bool,
     max_bytes: usize,
-  ) -> Result<LoadedSessionRecords, String> {
+  ) -> Result<SessionRecords, String> {
     use std::io::Read;
     let file = File::open(path).map_err(|err| err.to_string())?;
     let len = file.metadata().map_err(|err| err.to_string())?.len();
@@ -271,79 +246,10 @@ impl WorkBuddySessionSource {
       .iter()
       .rposition(|byte| *byte == b'\n')
       .map_or(0, |index| index + 1);
-    let lines = bytes[..complete]
-      .split(|byte| *byte == b'\n')
-      .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-      .map(serde_json::from_slice)
-      .collect::<Result<Vec<_>, _>>()
-      .map_err(|err| format!("invalid WorkBuddy JSONL: {err}"))?;
-    self.normalize_records(path, lines, include_native)
-  }
-
-  fn normalize_records(
-    &self,
-    path: &Path,
-    lines: Vec<WorkBuddySessionLine>,
-    include_native: bool,
-  ) -> Result<LoadedSessionRecords, String> {
-    let fallback_id = history_id(path).ok_or_else(|| format!("invalid workbuddy session path {}", path.display()))?;
-    let summary = summarize_history(&lines, fallback_id);
-    // An explicit JSONL can live outside the configured WorkBuddy root. Only
-    // consult a catalog when the source was configured or the standard
-    // `projects/<encoded-cwd>/<id>.jsonl` ancestry identifies its owning root.
-    let catalog = self
-      .config_dir_for_history(path)?
-      .map(|config_dir| self.catalog_rows(&config_dir))
-      .transpose()?
-      .unwrap_or_default()
-      .into_iter()
-      .find(|row| row.id == summary.id);
-    let title = catalog.as_ref().and_then(|row| row.title.clone()).or(summary.title);
-    let cwd = catalog.as_ref().map(|row| row.cwd.clone()).or(summary.cwd);
-    let created_at = catalog
-      .as_ref()
-      .and_then(|row| row.created_at)
-      .and_then(to_u64)
-      .or(summary.timestamp);
-    let updated_at = catalog
-      .as_ref()
-      .and_then(CatalogRow::updated_at)
-      .and_then(to_u64)
-      .or(summary.updated_at);
-    let model = catalog.as_ref().and_then(|row| row.model.as_deref());
-    let reference = SessionRef {
-      model_baseline: None,
-      id: summary.id.clone(),
-      parent_session_id: None,
-      agent_path: None,
-      agent_nickname: None,
-      agent_role: None,
-      title,
-      preview: summary.preview,
-      path: path.to_path_buf(),
-      cwd: cwd.clone(),
-      timestamp: timestamp(updated_at.or(created_at)),
-      message_count: summary.message_count,
-    };
-
-    let mut normalizer = WorkBuddyNormalizer::new(summary.id);
-    let mut records = vec![NormalizedRecord {
-      record_id: format!("session:{}", reference.id),
-      native: None,
-      events: normalizer.start(cwd, timestamp(created_at), model),
-    }];
-    for (index, line) in lines.into_iter().enumerate() {
-      records.push(NormalizedRecord {
-        record_id: format!("row:{index}"),
-        native: include_native.then(|| line.native().clone()),
-        events: normalizer.normalize_line(line),
-      });
-    }
-    Ok(LoadedSessionRecords {
-      reference,
-      records,
-      history_status: SessionHistoryStatus::Complete,
-    })
+    self
+      .decoder(path, include_native)?
+      .decode(&bytes[..complete])?
+      .ok_or_else(|| "could not start WorkBuddy reader".to_string())
   }
 
   pub fn database_path(&self) -> Result<PathBuf, String> {
@@ -384,6 +290,131 @@ impl WorkBuddySessionSource {
     }
     let connection = connect_database(&database_path)?;
     load_catalog(&connection)
+  }
+}
+
+pub struct WorkBuddyDecoder {
+  source: WorkBuddySessionSource,
+  path: PathBuf,
+  include_native: bool,
+  checkpoint: TranscriptCheckpoint,
+  summary: HistorySummary,
+  start: Option<SessionStart>,
+  normalizer: Option<WorkBuddyNormalizer>,
+}
+
+#[derive(PartialEq)]
+struct SessionStart {
+  id: String,
+  cwd: Option<String>,
+  time: Option<String>,
+  model: Option<String>,
+}
+
+impl TranscriptDecoder for WorkBuddyDecoder {
+  fn checkpoint(&self) -> TranscriptCheckpoint {
+    self.checkpoint
+  }
+
+  fn decode(&mut self, bytes: &[u8]) -> Result<Option<SessionRecords>, String> {
+    let lines = bytes
+      .split(|byte| *byte == b'\n')
+      .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+      .map(serde_json::from_slice)
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|err| format!("invalid WorkBuddy JSONL: {err}"))?;
+    self.checkpoint.offset += bytes.len();
+    self.decode_rows(lines)
+  }
+}
+
+impl WorkBuddyDecoder {
+  fn decode_rows(&mut self, lines: Vec<WorkBuddySessionLine>) -> Result<Option<SessionRecords>, String> {
+    let path = &self.path;
+    extend_summary(&mut self.summary, &lines);
+    let summary = &self.summary;
+    // An explicit JSONL can live outside the configured WorkBuddy root. Only
+    // consult a catalog when the source was configured or the standard
+    // `projects/<encoded-cwd>/<id>.jsonl` ancestry identifies its owning root.
+    let catalog = self
+      .source
+      .config_dir_for_history(path)?
+      .map(|config_dir| self.source.catalog_rows(&config_dir))
+      .transpose()?
+      .unwrap_or_default()
+      .into_iter()
+      .find(|row| row.id == summary.id);
+    let title = catalog
+      .as_ref()
+      .and_then(|row| row.title.clone())
+      .or_else(|| summary.title.clone());
+    let cwd = catalog
+      .as_ref()
+      .map(|row| row.cwd.clone())
+      .or_else(|| summary.cwd.clone());
+    let created_at = catalog
+      .as_ref()
+      .and_then(|row| row.created_at)
+      .and_then(to_u64)
+      .or(summary.timestamp);
+    let updated_at = catalog
+      .as_ref()
+      .and_then(CatalogRow::updated_at)
+      .and_then(to_u64)
+      .or(summary.updated_at);
+    let model = catalog.as_ref().and_then(|row| row.model.as_deref());
+    let reference = SessionRef {
+      model_baseline: None,
+      id: summary.id.clone(),
+      parent_session_id: None,
+      agent_path: None,
+      agent_nickname: None,
+      agent_role: None,
+      title,
+      preview: summary.preview.clone(),
+      path: path.to_path_buf(),
+      cwd: cwd.clone(),
+      timestamp: timestamp(updated_at.or(created_at)),
+      message_count: summary.message_count,
+    };
+
+    let start = SessionStart {
+      id: reference.id.clone(),
+      cwd: cwd.clone(),
+      time: timestamp(created_at),
+      model: model.map(str::to_owned),
+    };
+    let mut records = Vec::new();
+    if let Some(original) = &self.start {
+      if original != &start {
+        return Ok(None);
+      }
+    } else {
+      let mut normalizer = WorkBuddyNormalizer::new(reference.id.clone());
+      records.push(NormalizedRecord {
+        record_id: format!("session:{}", reference.id),
+        native: None,
+        events: normalizer.start(cwd, timestamp(created_at), model),
+      });
+      self.start = Some(start);
+      self.normalizer = Some(normalizer);
+    }
+    let normalizer = self.normalizer.as_mut().expect("initialized from session start");
+    let first = self.checkpoint.records.saturating_sub(1);
+    for (index, line) in lines.into_iter().enumerate() {
+      records.push(NormalizedRecord {
+        record_id: format!("row:{}", first + index),
+        native: self.include_native.then(|| line.native().clone()),
+        events: normalizer.normalize_line(line),
+      });
+    }
+
+    self.checkpoint.records += records.len();
+    Ok(Some(SessionRecords {
+      reference,
+      records,
+      history_status: SessionHistoryStatus::Complete,
+    }))
   }
 }
 
@@ -781,6 +812,11 @@ fn summarize_history(lines: &[WorkBuddySessionLine], fallback_id: String) -> His
     id: fallback_id,
     ..HistorySummary::default()
   };
+  extend_summary(&mut summary, lines);
+  summary
+}
+
+fn extend_summary(summary: &mut HistorySummary, lines: &[WorkBuddySessionLine]) {
   for line in lines {
     if let Some(id) = line.session_id().filter(|id| !id.is_empty()) {
       summary.id = id.to_string();
@@ -813,7 +849,6 @@ fn summarize_history(lines: &[WorkBuddySessionLine], fallback_id: String) -> His
       _ => {}
     }
   }
-  summary
 }
 
 fn non_blank_string(value: Option<String>) -> Option<String> {
@@ -916,21 +951,25 @@ mod tests {
   #[test]
   fn resolves_exact_prefix_and_explicit_path() {
     let source = WorkBuddySessionSource::new(Some(fixture_root()));
-    let exact = source.load_session("wb-file-read").expect("exact orphan id should win");
+    let sessions = source.list_session_relations().unwrap();
+    let select = |id: &str| tokn_session_core::select_session(Provider::WorkBuddy, &sessions, id, |s| &s.id);
+    let exact = source
+      .load_session_records_path(&select("wb-file-read").unwrap().path, false, 128 * 1024 * 1024)
+      .expect("exact orphan id should win");
     assert_eq!(exact.reference.id, "wb-file-read");
-    assert!(exact.events.iter().any(|event| matches!(event, AgentEvent::Error(_))));
+    assert!(exact.observations().any(|event| matches!(event, AgentEvent::Error(_))));
 
-    let prefix = source.load_session("wb-chat-b").expect("unique prefix should resolve");
+    let prefix = source
+      .load_session_records_path(&select("wb-chat-b").unwrap().path, false, 128 * 1024 * 1024)
+      .expect("unique prefix should resolve");
     assert_eq!(prefix.reference.id, "wb-chat-basic");
 
-    let error = source
-      .load_session("wb-file")
-      .expect_err("shared prefix should be ambiguous");
+    let error = select("wb-file").expect_err("shared prefix should be ambiguous");
     assert!(error.contains("multiple workbuddy sessions"));
 
     let path = fixture_root().join("projects/fixture-workspace/wb-shell-command.jsonl");
     let explicit = source
-      .load_session(path.to_str().expect("fixture path should be UTF-8"))
+      .load_session_records_path(&path, false, 128 * 1024 * 1024)
       .expect("explicit path should load");
     assert_eq!(explicit.reference.id, "wb-shell-command");
   }
@@ -939,16 +978,21 @@ mod tests {
   fn loads_normalized_catalog_session() {
     let source = WorkBuddySessionSource::new(Some(fixture_root()));
     let session = source
-      .load_session_exact("wb-shell-command")
+      .load_session_records_path(
+        &fixture_root().join("projects/fixture-workspace/wb-shell-command.jsonl"),
+        false,
+        128 * 1024 * 1024,
+      )
       .expect("shell fixture should load");
 
     assert_eq!(session.reference.message_count, 2);
     assert_eq!(session.reference.title.as_deref(), Some("Run pwd and uname in Bash"));
-    assert!(matches!(&session.events[0], AgentEvent::SessionStarted(event)
-      if matches!(event.provider, Provider::WorkBuddy)));
+    assert!(
+      matches!(session.observations().nth(0).unwrap(), AgentEvent::SessionStarted(event)
+      if matches!(event.provider, Provider::WorkBuddy))
+    );
     let calls = session
-      .events
-      .iter()
+      .observations()
       .filter_map(|event| match event {
         AgentEvent::ToolCall(call) => Some(call),
         _ => None,
@@ -972,16 +1016,14 @@ mod tests {
     );
     assert!(
       session
-        .events
-        .iter()
+        .observations()
         .any(|event| matches!(event, AgentEvent::Metadata(metadata)
       if matches!(metadata.kind, MetadataKind::Context)
         && metadata.native_type == "file-history-snapshot"))
     );
     assert!(
       session
-        .events
-        .iter()
+        .observations()
         .any(|event| matches!(event, AgentEvent::Message(message)
       if matches!(message.role, Role::Assistant)
         && message.text.contains("operating-system name")))

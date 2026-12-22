@@ -42,16 +42,9 @@ fn goal(status: &str, timestamp: &str) -> AgentEvent {
   })
 }
 
-fn page(events: &[AgentEvent]) -> EventPage {
+fn page(events: &[AgentEvent]) -> TimelineWindow {
   service_with_session(loaded_session(events.to_vec()))
-    .load_event_page(EventPageRequest {
-      session_key: key_for("fixture"),
-      window_mode: None,
-      cursor: None,
-      offset: None,
-      direction: PageDirection::Forward,
-      limit: None,
-    })
+    .test_timeline(key_for("fixture"))
     .unwrap()
 }
 
@@ -125,21 +118,7 @@ fn identified_turn_keeps_compaction_and_accounting_in_one_stable_inspectable_run
   let directory = tempfile::tempdir().unwrap();
   let session_key = key_for_cached_source(&directory, "fixture");
   let service = service_with_session(loaded_session(events));
-  let load_children = |cursor| {
-    service
-      .load_trajectory_event_page(LoadTrajectoryEventPageRequest {
-        session_key: session_key.clone(),
-        trajectory_key: work_key.clone(),
-        cursor,
-        offset: None,
-        direction: PageDirection::Forward,
-        limit: Some(4),
-      })
-      .unwrap()
-  };
-  let before = load_children(None);
-  let after = load_children(before.next_cursor);
-  let children: Vec<_> = before.events.iter().chain(&after.events).collect();
+  let children = service.test_work_members(session_key, work_key.clone()).unwrap();
   assert_eq!(
     children.iter().map(|c| c.event_type.as_str()).collect::<Vec<_>>(),
     [
