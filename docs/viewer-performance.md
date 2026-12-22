@@ -123,7 +123,9 @@ the newer cursor back toward the tail with the same page limit. Each
 current window. These counts can decrease as pages leave memory.
 The profiler reports page exceptions and HTTP errors for each action.
 `image_errors` counts the subset of API errors from lazy image requests,
-which can finish after the originating action. The profiler still exits
+which can finish after the originating action. Within that count,
+`unavailable_image_files` counts responses where the host could not
+open a referenced local file or read its metadata. The profiler still exits
 unsuccessfully for those errors, but finishes the trace so a missing
 attachment cannot hide later measurements. Other failures stop the run.
 
@@ -133,6 +135,34 @@ and include nested work. For example, `open_session` can wait for a reader
 while `engine_apply` consumes its records. Compare stages independently.
 For Codex, `journal_append` and `journal_prepend` sum the writes and index
 work for each staged range. `journal_details` sums reads for Inspector or All.
+
+## Shared reader and live Viewer
+
+These release measurements used a 144.1 MiB plain Codex rollout. They are
+individual runs on one machine. The process and workload differ by row.
+
+| Workload | Time | Resident memory |
+| --- | --- | --- |
+| [Local reader](viewer-session-updates.md#local-opening-diagnostics), open and traverse both ways | 74 ms to open, 3.48 s for the run | 37.4 MiB peak |
+| Viewer host and production UI, open and replay 18 withheld records | 95 ms to the first frame, 51 ms to show the append | 30.6 MiB at open, 57.4 MiB highest host sample over the round trip |
+| CLI `show --format jsonl`, including all 32,181 observations | 1.56 s | 26.2 MiB peak |
+
+The reader and CLI peaks use macOS `time -l`. The Viewer samples include
+the host's index and display projections and exclude the browser. To repeat
+the live test, use `--replay-lines 18 --pages 100` on the same file with the
+[session profiler](#profile-a-session-end-to-end). One open returned its
+first response after 39 ms. The timeline mounted at most 33 rows. Median
+time to a frame was 80 ms over 35 moves toward the beginning and 94 ms over
+34 moves back. Host RSS was 46.5 MiB at the beginning and 51.4 MiB on return.
+The profiler exited unsuccessfully for eight unavailable local image files.
+It recorded no other API errors or page exceptions.
+
+The local directory held over 15,500 logical Codex sessions. Before the
+limited query, `list --source codex --limit 1` opened every header and took
+7.53 s. Two later runs took 0.38 and 0.64 s. A complete listing still took
+7.28 to 8.68 s. File modification times narrow the read. The entire cutoff
+millisecond participates in tie breaking. Explicit Codex directories,
+unrecognized filenames and unresolved lineages use full discovery.
 
 ## Saved-session comparison
 
@@ -539,7 +569,7 @@ sizes during development.
 
 | Type | Inline payload slots | Separate optional payloads |
 | --- | ---: | ---: |
-| Viewer `EventSummary` | 2,504 bytes | 512 bytes |
+| Viewer `TimelineItem` | 2,504 bytes | 512 bytes |
 | SDK `SessionItem` | 2,976 bytes | 88 bytes |
 
 The SDK row contains a pointer to its summary, detail, event or notification.
@@ -775,10 +805,8 @@ and the source workload could have affected the result.
   Long single turns, open questions and linked sessions can still require
   scanning a large range for presentation. Measure these cases separately
   from repeated small turns.
-- Indexed Local and Automatic now share the windowed provider reader. Ordinary
-  standalone historical Codex/Pi loads still perform separate metadata/count
-  and normalization passes.
-- Managed Relay normalizes full payloads that Automatic consumes as path hints.
-  A compact invalidation feed would avoid that duplicate work.
+- Interactive windows and explicit full reports use the same session
+  reader. Full reports scan the source and spool the journal before rendering.
+  Large explicit exports should be measured separately from initial opens.
 - Sidebar relation rebuilding and unwatched-provider recovery scans remain
   candidates for profiling after the current changes are loaded.

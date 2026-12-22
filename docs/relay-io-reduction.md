@@ -98,7 +98,7 @@ A two-session follow regression appends to both sources, then sends 100 hints
 for one source. It observes one poll for that reader and zero for the unrelated
 reader. Quiet batching is 50 ms, bounded at 200 ms for continuous updates;
 500 ms polling still recovers omitted hints. Run `cargo test -p tokn-viewer-core
-service_server::tests` for those checks.
+server::tests` for those checks.
 
 Cold Codex startup still reads only its header and trailing partial line.
 The first append to a preexisting rollout now restores its original prefix

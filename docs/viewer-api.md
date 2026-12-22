@@ -30,14 +30,12 @@ with SSE and the hosted authorization policy, including scoped sharing. The
 standalone server and registered SSH endpoint use the same builder with hosted
 access.
 
-`viewer-core` owns index queries, semantic session updates, history, paging,
-trajectories, native Inspector detail, live input, and the indexer. Indexed
-Automatic and Local modes share authoritative readers and native file watches;
-conversations load on demand. One indexer holds the database lease, while other
-API or daemon processes follow its durable index. Polling recovers missed source
-notifications. Relay retains standalone normalization/feed transports and the
-managed child for unindexed embeddings. See [session update delivery](viewer-session-updates.md)
-for levels, frontend caches, revisions, and remaining serialization costs.
+The [session service](../crates/session-service/README.md) resolves indexed
+selections and manages subscriptions, revisions, scopes and navigation.
+The [source reader](../crates/session-source/README.md) follows provider
+files and databases. `viewer-core` projects timeline cards and owns the
+index scheduler, inspection resources and live input. One process holds
+the indexing lease. Other processes follow the shared index.
 
 ## Run locally
 
@@ -73,7 +71,7 @@ reason. Code, links, and Markdown formatting are preserved, and **Show original*
 switches back without another request. The desktop app continues to use Apple
 Translation on supported Macs.
 
-For truncated assistant responses, event page summaries and matching details
+For truncated assistant responses, timeline summaries and matching details
 include an optional `content_revision` digest of the complete text. A client
 can use it to keep a translation across unchanged page refreshes and detect a
 response that changed before its detail loaded.
@@ -129,7 +127,6 @@ Options:
 - `--index-path <file>`: defaults to `~/.tokn/sessions/index.sqlite`. Hosts sharing
   this file share one indexer; use a separate path for different provider roots.
 - `--native`: include provider-native Inspector records in automatic mode.
-- `--local`: read/index history directly without a managed Relay child.
 - `TOKN_VIEWER_TOKEN`: access token (also accepted through `--token`).
 
 Provider roots use the existing environment overrides in [relay.md](relay.md).
@@ -147,19 +144,18 @@ See [message input behavior](../apps/viewer/README.md#sending-messages).
 
 ## API contract
 
-Hosted `GET /api/v1/health` reports Viewer protocol `6`. Clients check it
+Hosted `GET /api/v1/health` reports Viewer protocol `7`. Clients check it
 before starting an event stream. `POST /api/v1/sdk_info` reports SDK protocol
-`38` on both listeners. Deploy matching builds of the host and clients.
+`39` on both listeners. Deploy matching builds of the host and clients.
 Commands are `POST /api/v1/<command>` with the same snake_case payload as the
 Tauri adapter, normally `{"request":{...}}`. Commands without a request take
-`{}`. Responses use the shared viewer-core models. Supported commands:
+`{}`. Responses use the shared service and Viewer models. Supported commands:
 
 - `list_sessions`, `list_session_children`
 - `open_session_list`, `renew_session_lists`, `release_session_list`
 - `open_session`, `release_session`, `renew_session_subscriptions`
 - `load_session_details`, `inspect_session_event`
 - `subscribe_background_updates`, `renew_background_subscriptions`
-- `load_event_page`, `load_trajectory_event_page`, `load_event_detail`
 - `acknowledge_session_attention`
 - `update_session_view`
 - `get_session_index_progress`, `retry_session_index`, `get_relay_status`
@@ -220,7 +216,7 @@ level (`final`, `messages`, `steps` or `all`), an optional `scope` and an option
 `history_cursor`. It starts live delivery and returns the initial three-turn
 window in one response. Pass the cached `{subscription_id, generation, revision, state_hash}`
 in `resume` to receive changes against a retained baseline. The response is a
-snapshot when the baseline is unavailable. The same command can add older
+snapshot when the baseline is unavailable. The same command can move to earlier
 turns or expand a group. `release_session` takes the current subscription ID and
 session key. A released projection can still satisfy a later resume.
 
@@ -246,16 +242,20 @@ discard the details and images named by `invalidated_keys`. Clear all cached
 resources when the source changes without a matching base. A content-only
 revision can change an inspector even when the timeline text is identical.
 
-For a one-shot read, use `load_event_page` with `window_mode: "retained"` and
-`direction: "backward"` to receive the full retained window, initially
-targeting the latest three turns. `window_mode: "earlier"` with the previous cursor extends
-that window by three turns and returns the expanded window.
-Both window modes require explicit `direction: "backward"` and omit `offset`;
-omitting direction selects the legacy default `forward` and is rejected.
-`total_events` counts projected rows in this retained window; a non-null
-`previous_cursor` means older source history remains. Row pagination without
-`window_mode` preserves the full-history API. Window keys/cursors are opaque
-and generation-scoped; clients must not construct or modify them.
+A one-shot read uses the same `open_session` request as a subscription.
+Apply the baseline, then call `release_session` even if validation fails.
+For interactive reading, keep the lease and use the response's
+`state.previous_cursor` or `state.next_cursor` as `history_cursor` with
+`scope.history` set to `retained`. A move replaces the window. Keep
+`state.scope.window_cursor` when reopening the pinned view. Use
+`recent_turns` without a history cursor to return to the live edge.
+Treat every cursor as opaque. `total_events` counts projected rows in the
+current window. A missing previous cursor means the start was reached.
+
+`load_session_details` takes `session_key` and `event_key` for an item's
+display payload. `inspect_session_event` reads the underlying observation
+and permitted native data. Ask for work members in `scope.group_keys` on
+the existing subscription. Each response is a complete revision.
 
 `subscribe_background_updates` takes `{"request":{"subscription_id":"…",
 "scope":"all","session_keys":[]}}`. Scope defaults to `all`; `sidebar` uses
@@ -330,14 +330,14 @@ Streams begin with `ready` and use 15-second SSE comments to keep idle
 connections alive. Shared list updates include only sessions visible to the grant.
 A lagging subscriber disconnects. On reconnect the viewer revalidates its open list
 windows and selected timeline, renews background interests, and reads current status.
-Event pages include `follow_error` while followers retry, preserving last-good cards with a
+Session updates include `follow_error` while followers retry, preserving last-good cards with a
 visible stale-data warning until recovery. The browser shows its
 connection state and preserves last-received data during temporary outages.
 Ctrl-C closes event streams and stops background readers.
 
-External mode uses the loopback snapshot/follow service in viewer-core.
+External mode uses the loopback snapshot/follow service in `tokn-session-service`.
 Start it with `tokn-viewer-api snapshot --bind <loopback-address> [--native]`.
-Protocol `2` carries ordered record edits and a commit. Embedded readers use
+Protocol `4` carries ordered record edits and a commit. Embedded readers use
 the same transactions over bounded in-process channels. See the
 [snapshot protocol](relay.md#local-snapshotfollow-service).
 
@@ -348,7 +348,7 @@ represent only this session’s completed final assistant messages, not index
 refreshes or subagent replies. Compatibility fields `has_unread_descendant` and
 `unread_descendant_count` always return false and zero; clients ignore values
 from older servers. Acknowledgement
-revisions remain opaque and must come from the displayed newest event page.
+revisions remain opaque and must come from the displayed latest window.
 
 Session list requests accept `query.order` (`time`, the default, or `project`)
 to select which sessions fall inside a page. Project ranking groups folder identities by

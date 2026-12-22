@@ -152,11 +152,11 @@ the last committed window.
 
 ## Modes and limits
 
-Automatic and indexed Local mode share the same embedded window reader and
-native index watches. External mode uses snapshot protocol 3 with
-`follow_latest` and `read_window`. The public `follow_window` request still
-supports explicit expansion. Full history remains available through
-`follow` and row-based event-page requests.
+Automatic mode uses the embedded service. External mode uses protocol 4
+for the providers advertised by the selected endpoint. Both use `follow`
+for the live edge and `read_window` for history. The active follower owns
+the source generation. Browsing an earlier range never changes its scope.
+An explicit CLI report can scan the full history independently.
 
 Selected indexed sessions have a separate wakeup from sidebar discovery.
 JSONL readers watch the selected file. SQLite readers on macOS, Linux,
@@ -175,7 +175,7 @@ parsing allocations. Three turns can themselves be large. Session lists and
 retained client windows have independent 128 MiB payload budgets. Embedded
 Codex windows charge the compact records passed to the engine, including
 live appends and shared suffixes. Public readers charge complete records.
-The full journal has its own disk and index limits. Legacy readers that
+The full journal has its own disk and index limits. Readers that
 buffer a whole source retain a separate 128 MiB materialization budget.
 
 Codex source length is unrestricted by these payload budgets. Sequential

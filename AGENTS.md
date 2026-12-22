@@ -26,7 +26,9 @@ and export. See [session engine](crates/session-engine/README.md).
 
 ## Workspace
 
-- `crates/core`: shared historical/display IR types such as `AgentEvent`, `SessionRef`, and `LoadedSession`.
+- `crates/core`: shared historical/display IR types such as `AgentEvent`, `SessionRef`, and `NormalizedRecord`.
+- `crates/session-source` owns provider readers, watchers, activity folds, journals and history seeks.
+- `crates/session-service` owns local reads, subscriptions, queries, windows, publication and Rust replicas.
 - `crates/session-engine` owns record transactions, logical items, turn boundaries, activity, questions and revision invalidation.
 - `crates/interaction-core`: provider-independent live contracts, managed-session and durable multi-provider creation orchestration, runtime lifecycle/bind recovery, native ownership, pending interactions, and bounded admission receipts.
 - `crates/interaction-tests`: private real-agent RPC capture/replay harness and loopback scripted model server.
@@ -35,7 +37,7 @@ and export. See [session engine](crates/session-engine/README.md).
 - `crates/{codex,pi,opencode,zcode,dsh}-adapter`: Rust native transports and runtime implementations of the interaction contract.
 - `crates/dsh`: read-only DSH JSONL/Zstandard session discovery and normalization.
 - `crates/tools`: host executable inventory and private tool installations.
-- `crates/client`: source dispatch and public client API.
+- `crates/client`: provider discovery, header selection, creation and append requests.
 - `crates/sdk`: typed downstream client for daemon-owned sessions and human interactions.
 - `crates/cli`: argument parsing and terminal rendering.
 - `crates/pi`: Pi JSONL session source and normalization.
@@ -46,13 +48,13 @@ and export. See [session engine](crates/session-engine/README.md).
 - `crates/grok`: read-only Grok Build session summaries and update logs.
 - `crates/{qoder,grok}-adapter`: managed ACP runtimes with provider-specific session and permission handling.
 - `crates/workbuddy`: read-only WorkBuddy SQLite catalog and JSONL session source.
-- `crates/relay`: provider live feeds and stdout/ZeroMQ/managed-stdio transports.
+- `crates/relay`: stdout and ZeroMQ transports for standalone provider feeds.
 - `crates/hub`: account-owned machines, host-verified authenticator pairing, saved device trust, encrypted client/host tunnels, and optional passkey administration.
 - `crates/hub-client-core`: shared native/WASM pairing and Noise encryption without networking.
 - `crates/hub-transport`: bounded ordered record interface and native WebRTC carrier.
 - `crates/hub-remote`: native direct-to-Hub client, remembered identities, requests, and live events.
 - `crates/storage`: shared native paths, bounded private configuration files, and conservative offline bundle migration.
-- `crates/viewer-core`: shared viewer domain, index scheduler, snapshot/follow readers, and Relay supervision.
+- `crates/viewer-core`: Viewer presentation, index scheduling, resource inspection and runtime integration.
 - `crates/daemon`: per-user native runtime owner, private daemon client, Desktop review channel, and independently authenticated hosted listener.
 - `crates/viewer-api`: HTTP/SSE adapter and optional static web UI host for browser clients.
 - `crates/viewer-connection`: native SSH bootstrap and transport for Desktop and CLI clients.

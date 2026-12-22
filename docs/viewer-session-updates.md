@@ -2,9 +2,12 @@
 
 The [session engine](../crates/session-engine/README.md) owns normalized
 observations, logical items, user turns, tool correlation and activity.
-Viewer-core projects one committed revision into work groups, attention,
-resource identities and subscription updates. The frontend owns loaded history,
-display preferences and per-resource coverage.
+[Source readers](../crates/session-source/README.md) follow provider files
+and databases. The [session service](../crates/session-service/README.md)
+owns window selection, subscription leases, revision checks and delivery.
+Viewer-core supplies the timeline projection, attention and resource links.
+React and the Rust SDK apply changes to a single replica per subscription.
+The terminal reader uses the same committed windows and cursor checks.
 
 | Delivery level | What the client receives |
 | --- | --- |
@@ -161,8 +164,8 @@ shared-index followers compare present compact metadata against that baseline.
 Subscription and reconnect therefore do not replay existing sidebar data.
 
 The frontend keeps up to 2,048 compact previews independently of its eight rich
-conversation replicas. Accepted first-screen pages can seed previews, but late
-page responses cannot overwrite newer compact messages. Active semantic replicas
+conversation replicas. Accepted session revisions can seed previews. Stale updates cannot
+overwrite newer compact messages. Active semantic replicas
 at Messages/Steps/All own their previews while subscribed, because their source
 pipeline can be ahead of indexing. Subscription changes retain bounded preview text while
 retiring live activity authority; stale IDs/generations are ignored. Gaps and
@@ -171,13 +174,14 @@ The scope and level preferences persist locally. The live-updates popup
 controls the background subscription and the open conversation independently.
 Changing conversation levels sends a single open for the requested projection.
 The desktop External reader has no compact metadata feed and reports background
-updates unavailable. Local and Automatic readers support compact updates.
+updates unavailable. The embedded reader supports compact updates.
 
 ## Explicit resources and cache coverage
 
 `open_session` with `scope.group_keys` requests complete group membership
-at the active projection's revision. `load_session_details` with kind `tool`
-takes an event key and returns its display payload.
+at the active projection's revision. The Viewer resolves members directly
+from the replica's item map. `load_session_details` takes `session_key` and
+`event_key` and returns the display payload for a message or tool.
 
 `inspect_session_event` independently returns normalized/source inspection
 and opted-in native records. It applies the existing redaction and payload
@@ -197,7 +201,7 @@ in addition to the existing bounded display replicas.
 
 ## Adapters and limits
 
-Viewer protocol revision 6 uses the same open, release, resource and renewal
+Viewer protocol revision 7 uses the same open, release, resource and renewal
 commands on Tauri and HTTP. The Hub transports HTTP-shaped commands and SSE
 through the encrypted connection. Shared grants restrict access to their
 explicit session keys and namespace subscription IDs per recipient and grant.
@@ -242,16 +246,17 @@ filtering also use the full reader. Inherited prefix metadata, cutoffs and file
 guards remain verified; omitted body parsing/validation waits until loading.
 The tolerant decoder avoids temporary payload clones.
 
-For a read-only source timing probe, save a JSON object containing `source_path`
-and `session_id`, then run:
+To measure selection, open and navigation on a local file, set
+`TOKN_PROFILE_PATH` to the rollout path and run the ignored test in release mode.
 
 ```sh
-TOKN_PROFILE_SOURCE=/path/to/source-metadata.json TOKN_PROFILE_ROOT=/path/to/codex/sessions \
-  cargo test -p tokn-viewer-core profile_local_codex_open -- --ignored --nocapture
+cargo test --release -p tokn-session-service profile_local_codex_open -- --ignored --nocapture
 ```
 
-It prints lineage/decode/reader timings and source/window counts, never message
-contents. Debug timings are diagnostic, not desktop release benchmarks.
+`TOKN_PROFILE_PAGES` controls how far to read back before returning to the
+latest event. The default is three moves. The test prints times, event
+counts and estimated retained payload sizes. Measure the test executable
+separately to exclude Cargo and compiler memory.
 
 ## Remaining costs
 

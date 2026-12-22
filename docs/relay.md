@@ -1,6 +1,6 @@
 # Relay records
 
-`tokn-session-relay stdout --format json` emits one `RelayRecord` per JSONL
+`tokn-session-relay stdout --format json` emits one `SourceRecord` per JSONL
 line. ZeroMQ publishes the same JSON as its second frame; the first frame is
 the unchanged `provider.session_id` topic. Use `--native` with either output
 mode to include provider data alongside the normalized events.
@@ -17,8 +17,8 @@ exceeds the path limit triggers a full recovery scan. File and provider read
 failures produce warnings without discarding successful records from the same
 scan. See [Relay I/O reduction](relay-io-reduction.md) for a reproducible
 comparison with the merged implementation.
-The viewer-managed child uses a five-minute polling interval because the
-viewer has its own index watcher and recovery scheduler.
+The Viewer embeds the same source readers and uses its own index watcher
+and recovery scheduler. It does not start a child process for reading.
 
 ```json
 {
@@ -39,7 +39,7 @@ without native data. Batches follow source records, not a timer or arbitrary
 number of messages. Replay windows retain entire records, including events
 before the selected message within the same record.
 
-`native` is omitted by default (`RelayConfig.include_native = false`), and is
+`native` is omitted by default (`FeedConfig.include_native = false`), and is
 not added to every `AgentEvent` variant. Existing native/provenance fields in
 the IR remain unchanged. Opting in can expose additional provider metadata;
 neither mode is a redaction or security boundary.
@@ -88,36 +88,22 @@ whole batch at that key, rather than appending every event again.
 - Grok Build: the catalog uses `summary.json` and the timeline uses complete
   records in `updates.jsonl`. Both file revisions trigger snapshot refresh.
 
-The reader shares its grouped normalization with historical OpenCode/ZCode
-loading; historical APIs still flatten to the existing `LoadedSession` shape.
-Relay supports Codex, Pi, OpenCode, ZCode, Qoder, Grok Build, WorkBuddy, and DSH.
-
-Qoder, Grok Build, WorkBuddy, and DSH snapshots reload and normalize changed files; unchanged file
-revisions are cached. Unfinished lines wait for a newline. Invalid complete
-rows and incomplete/corrupt compressed frames fail without committing partial
-snapshots. A later complete source can be followed after reconnecting.
-
-The stdout/ZeroMQ output is a best-effort live feed, not a durable replication protocol: no ack,
-resume cursor, or complete history on startup. JSONL offsets are not stable
-across file truncation/replacement; whole-session deletion and database/file
-replacement do not emit a complete set of tombstones. Viewers should use the
-separate snapshot/follow service below instead of treating PUB as authoritative.
-JSONL updates only decode appended complete lines. OpenCode still reloads
-changed sessions (and can perform its existing correctness fallback); this
-wire migration does not add incremental SQLite parsing.
+Standalone stdout and ZeroMQ feeds carry provider updates for consumers
+such as pets. There are no delivery acknowledgements or durable replay
+cursors. Use the session service for reading and inspecting history.
 
 ## Local snapshot/follow service
 
-Snapshot ownership lives in `viewer-core`. For browser access use the separate
-[viewer HTTP API](viewer-api.md). Desktop External mode can use this local
-compatibility endpoint:
+[Session service](../crates/session-service/README.md) owns the local
+protocol. The Viewer embeds the service by default. Browser clients use
+the [Viewer API](viewer-api.md). To run the service independently, use
 
 ```sh
 tokn-viewer-api snapshot --bind tcp://127.0.0.1:5557 --native
 ```
 
 `--native` is optional. Snapshot roots use provider-owned environment
-overrides, shared with the viewer's automatic Relay:
+overrides, shared with the embedded reader:
 
 | Provider | Default storage | Environment override |
 | --- | --- | --- |
@@ -130,53 +116,24 @@ overrides, shared with the viewer's automatic Relay:
 | WorkBuddy | `~/.workbuddy-ai` catalog and `projects` histories | `WORKBUDDY_CONFIG_DIR`, `CODEBUDDY_CONFIG_DIR` |
 | DSH | `~/.dsh/sessions` | `DSH_HOME` |
 
-The snapshot polling interval is 500ms
-for active sessions; the shared metadata catalog is cached for two seconds.
-Legacy `follow` supplies complete history; `follow_window` supplies a retained
-turn window. Replay-window CLI flags apply only to live feeds.
-It does not start a PUB socket: pets can continue using an independently
-configured `zeromq` process on port 5556, without changing their wire format.
+TCP uses snapshot protocol 4. A big-endian u32 length precedes each JSON
+frame. The embedded connection passes the same transactions through a
+bounded channel. A handshake advertises providers and native availability.
 
-TCP uses snapshot protocol 3. A big-endian u32 byte length precedes each
-UTF-8 JSON frame. A typical request is
-`{"version":3,"action":"follow_latest","session_key":"<session-key>"}`.
-Embedded readers exchange the same typed frames through a bounded channel.
-Both readers validate the same transaction and charge retained payload bytes.
-The server answers `hello` with its version, providers and native capability.
-Catalog responses contain `header` frames followed by `catalog_end`, including
-discovery warnings. Follow requests accept only keys from the discovered
-catalog, never arbitrary paths.
+- Request a list of headers, then use a discovered `session_key`.
+- Send `{"version":4,"action":"follow","session_key":"<session-key>"}`
+  to hold the rolling live edge. The initial window targets three visible
+  prompts with enough context to display work crossing a turn boundary.
+- Use `read_window` on a separate connection with the same key, generation
+  and a `seek` value. A `page` frame supplies the anchor and next position.
+  The live follower continues while clients page in either direction.
+  A replaced generation invalidates those positions.
 
-The Viewer uses `follow_latest` for the shared tail. It targets three recent
-prompts. After six it resets to the most recent three, keeping any required
-context. Long Codex executions can change the prompt count per
-[page](viewer-session-cache.md#history-windows). A one-shot `read_window`
-takes the same `session_key`, a live `generation` and a `seek` of
-`{"before":position}` or `{"at":position}`.
-The response starts with `hello` and `page`, then sends one complete reset
-transaction. The page's `anchor` is the selected turn boundary. Its optional
-`next` points to the overlapping page toward the tail. The transaction can
-start earlier than the anchor to include tool dependencies. A read does
-not change the range of any other subscriber.
+The CLI, SDK and Viewer use the same [reading mechanics](viewer-session-cache.md).
+Applications should keep cursor strings opaque. A full report is a separate
+local operation. Standalone feed replay options never affect a reading window.
 
-The explicit `follow_window` action takes the same `session_key`, optional
-`retain_from` generation-scoped event position, and optional `before_event`
-for loading three earlier user turns. With both absent it starts at the latest
-three user turns. Each transaction includes one `window` frame after `begin`,
-containing `event_offset`, `has_earlier` and the preceding model observation
-when available, before any records. Clients using `follow_window` retain
-that start across appends. Lazy Codex ranges use a positive opaque anchor plus
-contiguous event offsets, rather than counting all omitted normalized events.
-A fully loaded range can therefore retain a positive `event_offset`:
-`has_earlier` is authoritative. Prepending preserves positions when the previous
-normalized suffix is unchanged; context that changes its shape starts a new
-generation. Upgrade source service and clients together for this window contract.
-A late tool/compaction dependency can widen the
-window with an atomic reset within the same source generation. An older
-server that does not support this action fails explicitly; it does not silently
-fall back to loading full history. See [session cache](viewer-session-cache.md).
-
-Only the embedded Viewer can receive a compact Codex page and a reference
+Embedded clients can receive a compact Codex page and a reference
 to its committed journal. Its native data is limited to records Inspector
 can address. The socket protocol and public snapshot readers always deliver
 complete normalized rows. For these readers, a full source record, including
@@ -195,9 +152,9 @@ bodies; work runs in bounded batches off the request path. Failed reads preserve
 last-good metadata and retry on source changes. It is in-memory and backfills
 again after service restart. Followed Pi names can update in header-only commits.
 
-A follow connection receives `begin`, zero or more `record` frames, then
+A follow connection receives `begin`, `window`, zero or more `record` frames, then
 `commit`. Begin and commit carry matching generation and decimal-string
-revision values; begin also carries the session header and `reset` flag.
+revision values; begin also carries the session header, history status and `reset` flag.
 The first transaction has `reset: true`. Subsequent JSONL transactions append
 new records in the same generation. File replacement, truncation and detected
 same-length rewrites start a fresh generation and replace the entire snapshot.
@@ -263,47 +220,15 @@ Any local process can connect; `--native` may expose sensitive provider data.
 
 ### Viewer connection
 
-The indexed viewer defaults to **Automatic Relay**, using viewer-core's shared
-source readers and native index watches directly. Local uses the same readers.
-Polling recovers missed notifications; a second live-feed child no longer parses
-the same append. The shipped app needs no separate Relay installation or PATH
-lookup. Codex roots verified as the active home's `sessions` or
-`archived_sessions` retain that home's title/preview metadata without parsing
-transcript bodies. Unrelated explicit directories do not inherit this metadata.
+Automatic mode uses an embedded reader and a shared local index. External
+mode uses the configured endpoint for the providers it advertises. Other
+providers continue to use the local index and the same reading service.
+The host retains the last good revision when a source disconnects. It
+discards incompatible baselines after a source or native-policy change.
 
-Unindexed embeddings retain the managed Relay child: versioned stdout JSONL,
-stdin EOF lifetime, a ten-second readiness timeout, and up to three startup
-attempts. Oversized 8 MiB pipe records are skipped with a stderr warning.
-Standalone Relay stdout/ZeroMQ behavior is unchanged. Other Relay processes are
-never stopped. See [session update delivery](viewer-session-updates.md) for the
-viewer contract and cache ownership.
-
-The panel persists `mode` (`automatic`, `external`, or `local`), external
-`endpoint`, and `include_native` in `~/.tokn/sessions/viewer/relay.json`. Native is off by
-default and optional for Automatic; External uses the service's capability.
-Legacy `enabled: true` settings migrate to External with the same endpoint;
-explicitly disabled settings migrate to Local. Missing settings use Automatic.
-Invalid settings produce a visible error instead of silent fallback.
-
-External connects to a separately started `tokn-viewer-api snapshot` and never
-owns that process. Local explicitly clears Relay snapshots, stops any owned
-child, and wakes the local catalog/index path. Switching mode, external endpoint,
-or native inclusion clears snapshots to avoid mixing data sources.
-Catalog polling updates the sidebar; up to eight recently opened sessions share
-received snapshots between timeline, trajectories and Inspector. Covered providers
-bypass local body indexing/reading. Uncovered providers retain local history.
-Connection failures and automatic child restarts retain last-good committed
-data without local fallback. Catalog and session connections are cancelled
-before reattaching core snapshots (and the feed in unindexed embeddings).
-
-Live updates refresh the loaded event window and expanded trajectory items,
-including while reading older events. Scrolling follows only at the bottom;
-otherwise the reading position is preserved and “New activity” jumps to the
-latest page. Each refresh uses one pinned snapshot for its bounded pages.
-Append refreshes preserve expansion keys, while a replacement
-generation clears them. Optional native records are available in bounded
-Inspector details, excluding records containing redacted reasoning. Local
-durable unread/seen indexing is not applied to Relay-backed sessions yet.
+The [Viewer contract](viewer-session-updates.md) adds per-subscription
+revisions, item orders, resource invalidation and scoped sharing. Reading
+the current window never starts an agent. Native inspection is opt-in.
 
 ## Consumer migration
 

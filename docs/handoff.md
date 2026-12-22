@@ -4,34 +4,36 @@ Read `AGENTS.md` first for the project goal, stable architecture, and working ru
 
 ## Viewer and session engine
 
-Begin with the [engine](../crates/session-engine/README.md), [source transactions](relay.md#local-snapshotfollow-service),
-[client delivery](viewer-session-updates.md) and [measurements](viewer-performance.md).
-Build the host, Viewer and SDK together. Snapshot protocol 3 carries ordered
-record edits and independent history reads. Viewer protocol 6 and SDK
-protocol 38 carry the reading window and live status in one subscription.
-Normalized text declares `text_update`.
+Build the host and clients together. Snapshot protocol 4, Viewer protocol 7
+and SDK protocol 39 use generation-scoped reading windows. The old row
+page and expanding follow commands have been removed.
 
-`SessionState` owns the observations and logical items for a committed session.
-Embedded readers pass typed frames through a bounded channel. Compatible SQLite
-edits preserve identity. Unknown dependencies and structural edits fall back
-to a fresh projection or source image. The host serializes publication per
-session and keeps immutable subscription baselines. Browser and SDK readers
-apply items and order edits atomically. Pending native output is transient and
-scoped to the provider instance and session.
+1. [Source](../crates/session-source/README.md) owns directory and session
+   watchers, provider checkpoints, temporary journals and bounded page seeks.
+2. [Engine](../crates/session-engine/README.md) commits `NormalizedRecord`
+   transactions into immutable `SessionState` revisions. `AgentEvent` remains
+   the individual observation for inspection and export.
+3. [Service](../crates/session-service/README.md) owns selection, window
+   navigation, revision checks, subscription leases and publishing.
+4. `viewer-core` runs the index scheduler, provides timeline projections
+   and handles resources, input and runtime state. The React
+   [replica](../apps/viewer/src/lib/sessionReplica.ts) applies complete
+   revisions. Expanded work resolves its members from the same item map.
+5. The [SDK](../crates/sdk/README.md) uses `Session::read_window` and
+   `Session::follow`. A Steps feed can expand activity groups and fetch
+   display details or inspect source records individually.
+   The CLI uses `LocalSession::follow` for interactive
+   reading and `LocalSession::report` for complete output. `AgentClient`
+   selects headers without materializing conversation bodies. For an
+   isolated cross-client test run `cargo test -p tokn-session-cli --test session_feed`.
+   Set `TOKN_TEST_DESKTOP` to the packaged executable to run its daemon instead.
 
-The CLI and Viewer read the same messages, turns and assembled tools. Use
-`AgentClient::read_history` for an export, `AgentClient::load_session` for
-a static conversation, and SDK `Session::follow` for local live history.
-Keep provider data separate from disposable views. For a release host and
-Firefox trace, start with [the session profiler](viewer-performance.md#profile-a-session-end-to-end).
-It uses an isolated copy and records timings and host memory samples without
-conversation contents. Embedded Codex windows retain presentation fields
-and a handle to the exact committed journal. Inspector and All read the
-original records there. Keep the journal, compact display and public
-snapshot paths distinct. See [window retention](viewer-session-cache.md)
-and the [large Codex measurements](viewer-performance.md#sliding-codex-windows).
-Full scans remain possible for SQLite change detection, inherited histories
-and changed cross-session dependencies.
+The shared live follower continues while clients read older turns. Only
+retained windows pin records. Use [the local reader probe](viewer-session-updates.md#local-opening-diagnostics)
+for read-only host timings and [the Viewer profiler](viewer-performance.md#profile-a-session-end-to-end)
+for UI measurements. Keep source-specific costs visible. SQLite still scans
+row fingerprints on changes. Long executions, dependent tools, inherited
+histories and compressed sources can require extra decoding or disk space.
 
 ## Current Status
 
@@ -938,7 +940,7 @@ errors retire remaining attention. Clicking a sidebar badge/session notice
 opens and focuses the outstanding question card. Retained windows preserve
 outstanding request context. Compact `session-activity.v4` markers persist counts;
 older final-only markers migrate quietly without resetting unread replies.
-Accepted event pages synchronize sidebar question counts, including cached child
+Accepted revisions synchronize sidebar question counts, including cached child
 rows; the selected timeline overrides catalog counts while indexing catches up.
 
 `tokn-session` can list and show existing sessions from Pi, Codex, OpenCode,
@@ -1148,18 +1150,14 @@ the discovered catalog before history can be read. Browser tokens stay in memory
 switching machines aborts old requests and clears the UI. SSE reconnects trigger
 catalog/timeline refreshes. Desktop does not consume HTTP for local viewing.
 
-Core owns the viewer domain, native index scheduler, and authoritative
-snapshot/follow readers. Indexed Automatic and Local modes share those readers
-and native file watches; neither starts a redundant Relay feed child. Polling
-recovers missed notifications. Unindexed Automatic embeddings retain the bounded
-managed-stdio feed and supervisor. External desktop mode connects to
-`tokn-viewer-api snapshot --bind tcp://127.0.0.1:5557 [--native]`.
-`tokn-session-relay serve` reports migration guidance. Relay remains the
-provider-normalization/feed component and never serves a web UI.
+The embedded session service reads local provider data. External mode
+connects to `tokn-viewer-api snapshot` and uses its advertised providers.
+The indexer handles the other providers. Standalone stdout and ZeroMQ
+feeds are independent of the Viewer.
 
 Unchanged Relay status is not rebroadcast. Browser reconnects refresh progress/status
-and catalog/timeline, establishing a fresh progress baseline after restarts. Event
-pages expose `follow_error` while retaining last-good cards during follower retries.
+and catalog/timeline, establishing a fresh progress baseline after restarts. Session
+windows expose `follow_error` while retaining last-good cards during follower retries.
 
 ## Session snapshots
 
@@ -1170,9 +1168,9 @@ ranges from verified source boundaries kept in a temporary SQLite index.
 Only active page owners pin their journals. Releasing a subscription drops
 its reading window while preserving a bounded resume projection.
 The eight-session LRU protects selected sessions and supports two lower-priority
-activity preloads. Automatic and indexed Local share the window reader.
-External uses `follow_latest` and `read_window`. Raw history exports and the
-explicit `follow_window` API remain separate. See [session cache](viewer-session-cache.md).
+activity preloads. Embedded and socket readers use `follow` for the live
+edge and `read_window` to read earlier or later ranges without moving it.
+See [session cache](viewer-session-cache.md).
 
 Activity preloads keep their slots while loading or actively changing; only
 settled preloads idle for 30 seconds can be replaced by another background
@@ -1181,7 +1179,7 @@ eviction/failure. Explicit opening bypasses that cooldown. Sidebar updates
 that arrive before a list open completes are buffered. Changing filters
 opens a new query.
 
-Metadata catalogs are shared; event snapshots load on demand. Concurrent clients
+Readers share header discovery and load session windows on demand. Concurrent clients
 reuse one JSONL normalizer per session. Appends decode new complete lines;
 replacement/truncation starts an atomic generation. OpenCode/ZCode reconcile raw
 DB/WAL snapshots and reuse unchanged records/checkpoints. Unrelated changes are
@@ -1222,7 +1220,7 @@ paths instead of rediscovering history. Plain rollouts retain incremental
 decoding; standalone Relay feeds remain per-file. The native append-only
 assumption and measured limits are in [viewer performance](viewer-performance.md).
 
-Automatic and Local modes use durable index queries for lists, search, trees,
+Embedded sources use durable index queries for lists, search, trees,
 and snapshot admission. The viewer-core indexer discovers provider headers and
 backfills bounded titles/previews and attention in the existing SQLite index.
 After the first catalog, Codex and Pi recovery scans enumerate paths and compare
@@ -1231,8 +1229,7 @@ only new or modified JSONL files are opened. This preserves changes made while
 the watcher was offline without repeating a cold header parse on API restart.
 Known-file notifications use indexed source/session lookups; duplicate revisions
 skip header reads. Provider-local scans exclude unrelated indexed sessions.
-Relay hints coalesce for 200 ms of quiet, capped at one second and scheduled
-deadlines, so streaming records do not each start a catalog pass.
+The directory watcher coalesces bursts and targets affected file paths.
 Active Codex/Pi body indexing uses a bounded LRU of incremental activity readers,
 retaining normalization cursors and reply counts instead of transcript bodies.
 Codex activity folds validated records one at a time across inherited segments,
@@ -1248,13 +1245,9 @@ Pi and grouped readers that still buffer a full source retain their 128 MiB
 materialization budget. Pi metadata scans instead use bounded batches at any
 source size. The pending queue reads 16 sessions and their source revisions
 at a time. It looks farther when a source is unavailable, deferred or failed.
-Automatic snapshots no longer run a separate discovery or metadata-backfill
-cache. Conversation/native payloads still come from on-demand snapshot readers,
-which remain usable while the advisory Relay child starts or fails. Automatic
-configuration installs the reader before publishing the mode and gives each
-configuration a fresh cancellation scope; the supervisor reuses that reader. The legacy
-External snapshot server retains its independent catalog and presentation cache
-for explicitly configured provider roots.
+The embedded reader gets header metadata from the shared index.
+Explicit external servers discover and hydrate their own headers.
+Selection and polling never require a second feed process.
 
 History journals share 2 GiB of scratch disk, 64 MiB of estimated compact-index
 storage, and one million index records across the process. Clones share storage
@@ -1262,17 +1255,11 @@ credits; failed/cancelled writes roll back. These replace the old per-history
 128 MiB journal gate. Catalog and retained client-window payloads remain bounded
 at 128 MiB, independently of the journal and source; wire records remain 8 MiB.
 
-Viewer mode (`automatic`/`external`/`local`), external endpoint, and optional
-native inclusion persist in `~/.tokn/sessions/viewer/relay.json`. Missing settings default
-to Automatic with native off; legacy enabled connections migrate to External,
-explicit disabled choices to Local. Automatic uses provider-owned root
-resolution and environment overrides. Codex's explicitly resolved active/archive
-roots retain their home-owned title/preview metadata; unrelated explicit roots
-remain isolated from the active home's database and session-name index.
-Local uses embedded snapshots without the Relay feed and keeps the same durable indexer.
-Only External providers bypass the native index. Automatic timeline, trajectories,
-and Inspector share viewer-core snapshots; External uses received snapshots. Failures/child restarts retain last-good data; explicit
-mode/endpoint/native changes clear it. External services are never terminated.
+Reader settings choose `automatic` or `external` and an optional native
+inspection policy. Changing the source retires the old snapshots.
+A transient failure preserves the last committed window. The viewer
+does not own an external service's lifetime.
+
 Live updates refresh loaded timeline/trajectory items even when scrolled up,
 retaining the reading position; New activity jumps to latest. Reading positions
 persist locally for up to 200 machine/session pairs, using source-slot, type,
@@ -1332,9 +1319,7 @@ mutable records as well as OpenCode/ZCode.
 Native filesystem watching is registered between the initial file snapshot and
 the EOF-seeding pass, so appends during startup remain visible. The periodic
 scan is a 30-second fallback for missed notifications and roots created after
-startup in standalone Relay feeds. The viewer-managed stdio child uses a
-five-minute fallback because viewer-core already owns native index watches and
-durable recovery; this avoids duplicate whole-history scans while idle.
+startup in standalone Relay feeds.
 Watcher notifications retain and coalesce their affected paths, so
 normal updates inspect only changed files instead of rescanning every session.
 The callback inbox bounds unique paths and coalesces bursts before scanning;
@@ -1347,7 +1332,7 @@ relay. Unrelated logs, snapshots, and auth files do not trigger database work.
 macOS uses the kqueue backend because FSEvents can omit these session-file
 writes. Native watcher creation, registration, or runtime failure retires the
 backend and reports one warning while Relay continues at its configured polling
-interval (30 seconds standalone, five minutes for the viewer-managed child).
+interval (30 seconds by default for the standalone feed).
 This includes macOS descriptor exhaustion on large recursive session trees.
 Partial registrations are released before session discovery; failed backends
 are not repeatedly recreated. The viewer's independent FSEvents index watcher
@@ -1362,16 +1347,16 @@ Human-readable formats include the event timestamp, Codex Desktop project name
 when available, abbreviated session id, and message id/parent when available.
 Pretty output also prints the full session context before the first event
 observed for each session. `--color` adds ANSI color to human output. JSON
-remains colorless `RelayRecord` JSONL even when `--color` is present. JSON
+remains colorless `SourceRecord` JSONL even when `--color` is present. JSON
 flushes after each record, human output after each event; diagnostics stay on stderr.
 
 `zeromq` binds `tcp://127.0.0.1:5556` by default. Each publication is a two-frame
 ZeroMQ message:
 
 1. `codex.<session_id>`, `pi.<session_id>`, or `opencode.<session_id>` topic
-2. serialized `RelayRecord` JSON
+2. serialized `SourceRecord` JSON
 
-`RelayRecord` wraps zero or more ordered `AgentEvent`s in `events`, with a
+`SourceRecord` wraps zero or more ordered `AgentEvent`s in `events`, with a
 source-scoped `record_id`, `operation`, optional sibling `native` (opt-in),
 source path, topic, and `SessionContext`. This replaces the single `event`
 wire field; all bundled pets migrate together via `apps/shared/relay.ts`.
@@ -1435,7 +1420,7 @@ retain file state for retry.
 The database is opened read-only with WAL visibility and an immutable fallback;
 the relay never runs provider migrations.
 
-The reusable relay loop lives in the library as `SessionRelay`. `RelayConfig`
+The shared feed runs in `tokn-session-source` as `SourceFeed`. `FeedConfig`
 controls provider roots, native inclusion, new-file replay, and the periodic recovery interval.
 Library consumers call `next_update().await`; notification and scan failures
 that can be retried are returned as warnings alongside `TailUpdate.records`.
@@ -1748,12 +1733,12 @@ redaction is visible metadata rather than a hidden event.
 Desktop Local uses the daemon's Viewer service. The session engine projects
 provider history for both the native and HTTP command surfaces.
 The frontend receives source-neutral snake-case
-DTOs with opaque, source-aware session keys. Session and event pages keep IPC
+DTOs with opaque, source-aware session keys. Lists and timeline windows keep IPC
 responses bounded, including tool-card command and query fields, while expanded
 native event detail and inline tool output are fetched lazily and hidden Pi
 content stays redacted.
 
-For Automatic and Local modes, viewer-core owns a SQLite index at
+For embedded sources, viewer-core owns a SQLite index at
 `~/.tokn/sessions/index.sqlite`. It stores
 opaque source checkpoints; source/session identity and paths; bounded sidebar
 metadata (title, preview, cwd, timestamps, parent, and agent labels); and
@@ -1772,9 +1757,8 @@ with attention, while later blank lightweight headers preserve that backfill
 until a successful body refresh replaces it. The initial viewer leaves its main
 pane unselected; an explicit selection opens its conversation snapshot while
 the background indexer separately reads bodies for bounded metadata and attention. The selected session's normalized `total_events` arrives
-with its first event page. The existing CLI continues to use the counted
-`list_sessions` API. The scheduler emits its sidebar refresh as soon as that
-catalog transaction commits, before later bounded body work.
+with its first window. CLI listings use lightweight headers. Committed
+header batches publish before detail indexing continues.
 
 One viewer-core indexer owns each database through an OS-held sidecar lock
 (`index.sqlite.indexer.lock`). Other viewer/API processes query SQLite WAL, poll
@@ -1908,7 +1892,7 @@ otherwise one unread reply is a dot, multiple replies show a count, and read
 sessions have no indicator. Unread counts belong only to the session itself;
 subagent replies never contribute to an ancestor’s unread state or count.
 Canonical ancestors still aggregate descendant running state.
-A newest event page acknowledges only its captured revision after React commits
+A live window acknowledges only its captured revision after React commits
 it and the view is following latest; scrolling up retains unread counts.
 A downward scroll to the physical end clears the New activity action and
 acknowledges that page, even when the final wheel gesture has no scroll delta.
@@ -1917,7 +1901,7 @@ Successful body refreshes separately name `updated_session_keys`, letting the se
 refresh tool/progress/lifecycle changes without creating unread attention.
 Unrelated indexing does not reload the conversation.
 
-An index cursor is an opaque source revision, not a byte offset or event-page
+An index cursor is an opaque source revision, not a byte offset or timeline
 cursor. File-backed sources use a metadata fingerprint; OpenCode uses its
 database and WAL, deliberately excluding its reader-writable SHM file. A
 header-only metadata change is written without replaying an unchanged session

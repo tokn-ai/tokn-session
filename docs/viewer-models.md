@@ -1,10 +1,9 @@
 # Session models
 
 The viewer keeps model context separate from timeline richness, expanded work,
-and raw source records. `EventPage.current_model` and `SessionUpdate.state.current_model`
-carry a compact `SessionModelState`: model provider, ID, optional display name,
+and raw source records. `SessionUpdate.state.current_model`
+carries a compact `SessionModelState`: model provider, ID, optional display name,
 source (`live`, `recorded`, `catalog`, or `unknown`), and opaque revision.
-An older host omitting this additive field does not clear cached context.
 Recorded context is explicitly labelled and does not assert a currently running
 runtime. Live status falls back to that context when unavailable.
 
