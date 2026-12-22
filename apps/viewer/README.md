@@ -351,13 +351,23 @@ state falls back to rollout headers. Subagents use their own nickname, role
 or path because Desktop can copy their parent's title and preview.
 
 The host checks a few small recent files for activity while discovery runs.
-The normal worker takes up to eight pending sessions in newest-first order.
-It yields for 150 ms between successful batches and waits five seconds when
-work stalls. After the first scan, new visible replies can become unread
-once activity is confirmed. An unread session keeps its state during a move.
-Selecting a session reads its history independently of the background queue.
+One worker drains ready details continuously. Opening a session uses an
+independent history reader and moves its pending details to the front.
+Changed files follow, then recent history. After three priority reads the
+worker gives ordinary history a turn. It finishes the current read before
+handling a watcher wake. The 150 ms progress limit applies only to UI updates.
 
-Native filesystem notifications target changed Codex and Pi files. Providers
+In notifications, a provider moves from **Queued** to **Loading details**
+when its first read starts. That state lasts across commits and short file
+checks. **Waiting for files** means the remaining files need to settle.
+After the first scan, new visible replies can become unread
+once activity is confirmed. An unread session keeps its state during a move.
+
+Native filesystem notifications target changed Codex and Pi files. New
+JSONL files under a verified root can join the index immediately when both
+the path and session identity are new. Moves and ambiguous identities still
+require a full scan. Activity readers retain recently written files while
+the worker processes older sessions. Providers
 without file notifications refresh every ten seconds. Startup, recovery,
 explicit Retry and a five-minute safety sweep check all providers. A source
 cursor and an index generation guard each replacement against concurrent

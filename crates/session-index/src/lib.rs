@@ -748,6 +748,9 @@ pub enum SourceCursorPrecondition {
   /// Require the current cursor and index generation to exactly match this
   /// checkpoint. `None` requires that the source does not exist in the index.
   Exact(Option<SourceCheckpoint>),
+  /// A watcher discovered one new file. Both its path and its provider's
+  /// session identity must be new, including any previous tombstone.
+  UnseenSession,
 }
 
 impl SourceCursorPrecondition {
@@ -765,6 +768,7 @@ impl SourceCursorPrecondition {
     match self {
       Self::Any => true,
       Self::Exact(expected) => expected.as_ref() == actual,
+      Self::UnseenSession => actual.is_none(),
     }
   }
 }
@@ -1491,16 +1495,29 @@ impl SessionIndex {
     let mut statement = connection.prepare_cached(&pending_batch_query())?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-    collect_rows(statement.query_map(params![limit, offset], |row| {
-      let session = indexed_session_from_row(row)?;
-      let source = SourceState {
-        key: session.key.source_key(),
-        cursor: session.source_cursor.clone(),
-        generation: session.source_generation,
-        scanned_at_ms: row.get("scanned_at_ms")?,
-      };
-      Ok((session, source))
-    })?)
+    collect_rows(statement.query_map(params![limit, offset], pending_session_from_row)?)
+  }
+
+  /// Resolve a priority hint against the same durable queue as the ordered
+  /// batch. A completed or removed session is no longer eligible.
+  pub fn pending_session(&self, key: &SessionKey) -> Result<Option<(IndexedSession, SourceState)>> {
+    let connection = self.connection()?;
+    let sql = format!(
+      "SELECT {SESSION_COLUMNS}, source.scanned_at_ms
+       FROM sources AS source
+       INNER JOIN sessions AS session ON session.source_id = source.id
+       WHERE source.provider = ?1 AND source.source_key = ?2 AND session.session_id = ?3
+         AND session.present = 1 AND session.attention_baselined = 0"
+    );
+    let mut statement = connection.prepare_cached(&sql)?;
+    Ok(
+      statement
+        .query_row(
+          params![key.provider, key.source_key, key.session_id],
+          pending_session_from_row,
+        )
+        .optional()?,
+    )
   }
 
   /// Lists every indexed session, including tombstoned rows.
@@ -1792,6 +1809,7 @@ fn validate_source_cursor_preconditions(
 ) -> Result<()> {
   let mut statement =
     transaction.prepare_cached("SELECT cursor, generation FROM sources WHERE provider = ?1 AND source_key = ?2")?;
+  let mut additions = HashSet::new();
   for replacement in replacements {
     if matches!(replacement.source_cursor_precondition, SourceCursorPrecondition::Any) {
       continue;
@@ -1807,13 +1825,48 @@ fn validate_source_cursor_preconditions(
         },
       )
       .optional()?;
-    if !replacement.source_cursor_precondition.is_satisfied_by(actual.as_ref()) {
+    // Check identity under the same write lock as insertion. Two files in
+    // this transaction can also claim the same previously unknown identity.
+    let new_identity = if replacement.source_cursor_precondition == SourceCursorPrecondition::UnseenSession {
+      let [session] = replacement.sessions.as_slice() else {
+        return Err(SessionIndexError::InvalidReplacement(
+          "An unseen file must contain one session".into(),
+        ));
+      };
+      let key = &session.key;
+      additions.insert((&key.provider, &key.session_id))
+        && !transaction
+          .prepare_cached(
+            "SELECT EXISTS(
+             SELECT 1 FROM sessions AS session INDEXED BY sessions_by_identity
+             INNER JOIN sources AS source ON source.id = session.source_id
+             WHERE session.session_id = ?1 AND source.provider = ?2
+           )",
+          )?
+          .query_row(params![key.session_id, key.provider], |row| row.get::<_, bool>(0))?
+    } else {
+      true
+    };
+    if !new_identity || !replacement.source_cursor_precondition.is_satisfied_by(actual.as_ref()) {
       return Err(SessionIndexError::SourceCursorConflict {
         source: replacement.source.key.clone(),
         expected: replacement.source_cursor_precondition.clone(),
         actual,
       });
     }
+  }
+  if !additions.is_empty()
+    && replacements.iter().any(|replacement| {
+      replacement.source_cursor_precondition != SourceCursorPrecondition::UnseenSession
+        && replacement
+          .sessions
+          .iter()
+          .any(|session| additions.contains(&(&session.key.provider, &session.key.session_id)))
+    })
+  {
+    return Err(SessionIndexError::InvalidReplacement(
+      "An unseen identity occurs in another replacement".into(),
+    ));
   }
   Ok(())
 }
@@ -2302,6 +2355,17 @@ fn pending_sessions_query() -> String {
      WHERE session.present = 1 AND session.attention_baselined = 0
      {SESSION_ORDER}"
   )
+}
+
+fn pending_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(IndexedSession, SourceState)> {
+  let session = indexed_session_from_row(row)?;
+  let source = SourceState {
+    key: session.key.source_key(),
+    cursor: session.source_cursor.clone(),
+    generation: session.source_generation,
+    scanned_at_ms: row.get("scanned_at_ms")?,
+  };
+  Ok((session, source))
 }
 
 fn pending_batch_query() -> String {
@@ -3063,6 +3127,30 @@ mod tests {
   }
 
   #[test]
+  fn unseen_file_guard_rejects_ambiguous_moves_and_tombstones_atomically() {
+    let index = SessionIndex::open_in_memory().unwrap();
+    let addition = |provider: &str, path: &str| {
+      SourceReplacement::new(
+        source_for(provider, path, "live", 1),
+        vec![session_for(provider, path, "new", None)],
+      )
+      .with_source_cursor_precondition(SourceCursorPrecondition::UnseenSession)
+    };
+    assert!(matches!(
+      index.replace_sources(&[addition(PROVIDER, "a"), addition(PROVIDER, "b")]),
+      Err(SessionIndexError::SourceCursorConflict { .. })
+    ));
+    assert!(index.list_sources(PROVIDER).unwrap().is_empty());
+    index.replace_source(addition(PROVIDER, SOURCE_KEY)).unwrap();
+    assert!(index.replace_source(addition(PROVIDER, "moved")).is_err());
+    index.replace_source(replacement("gone", 2, vec![])).unwrap();
+    assert!(index.replace_source(addition(PROVIDER, "moved")).is_err());
+    assert!(index.replace_source(addition(PROVIDER, SOURCE_KEY)).is_err());
+    index.replace_source(addition("pi", "a")).unwrap();
+    assert_eq!(index.list_present_sessions().unwrap().len(), 1);
+  }
+
+  #[test]
   fn pending_batch_is_bounded_newest_first_and_includes_matching_checkpoints() {
     let index = SessionIndex::open_in_memory().unwrap();
     let rows = (0..40)
@@ -3076,6 +3164,10 @@ mod tests {
     let head = index.pending_session_batch(8, 0).unwrap();
     assert_eq!(head.len(), 8);
     assert_eq!(head[0].0.updated_at_ms, Some(39));
+    assert_eq!(index.pending_session(&head[0].0.key).unwrap().as_ref(), Some(&head[0]));
+    let last = index.pending_session_batch(1, 39).unwrap();
+    let key = &last[0].0.key;
+    assert_eq!(index.pending_session(key).unwrap().as_ref(), Some(&last[0]));
     assert_eq!(head[7].0.updated_at_ms, Some(32));
     assert_eq!(
       head[0].1,
@@ -3083,6 +3175,16 @@ mod tests {
     );
     assert_eq!(index.pending_session_batch(8, 8).unwrap()[0].0.updated_at_ms, Some(31));
     assert!(index.pending_session_batch(8, 40).unwrap().is_empty());
+    index
+      .complete_session_baseline(
+        &last[0].1,
+        101,
+        SessionBaselineCompletionRequest::new(key.clone(), None),
+      )
+      .unwrap();
+    assert!(index.pending_session(key).unwrap().is_none());
+    index.replace_source(replacement("removed", 102, vec![])).unwrap();
+    assert!(index.pending_session(&head[0].0.key).unwrap().is_none());
   }
 
   #[test]

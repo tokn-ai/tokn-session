@@ -1,6 +1,6 @@
 import { useMemo, type RefObject } from "react";
 import { PROVIDERS } from "../lib/types";
-import { detailBacklog, discoveryProgress } from "../lib/discoveryProgress";
+import { detailBacklog, detailTotals, discoveryProgress, loadingDetails } from "../lib/discoveryProgress";
 import type {
   SessionIndexBodyProviderProgress,
   SessionIndexProgress,
@@ -94,7 +94,7 @@ function workerErrorMessage(workerError: SessionIndexWorkerError): string {
 
 interface ProviderIndexStatus {
   provider: ViewerProvider;
-  label: CatalogStatusLabel | "Loading details" | "Queued" | "Up to date" | "Needs attention";
+  label: CatalogStatusLabel | "Loading details" | "Waiting for files" | "Retry scheduled" | "Queued" | "Up to date" | "Needs attention";
   display_label: string;
   detail: string;
   tone: "active" | "neutral" | "warning";
@@ -121,8 +121,10 @@ function providerStatuses(
       || (body?.failed_jobs ?? 0) > 0;
     const failureDetail = sourceError?.message
       ?? "A previous indexing attempt needs attention; retry indexing to try it again.";
-    const isActiveCatalogProvider = progress?.catalog.active_provider === provider;
-    if (isActiveCatalogProvider) {
+    const hasWork = body && body.pending_jobs > body.failed_jobs;
+    const isLoadingDetails = hasWork && body.in_progress
+      && (progress?.activity === "body" || progress?.activity === "catalog");
+    if (progress?.catalog.active_provider === provider && (!isLoadingDetails || progress.catalog.discovery)) {
       const scan = discoveryProgress(progress);
       if (scan && !hasFailure) {
         return { provider, label: "Finding sessions", display_label: scan.label, detail: scan.detail, tone: "active" };
@@ -142,8 +144,7 @@ function providerStatuses(
         tone: hasFailure ? "warning" : "active",
       };
     }
-    const isActiveBodyProvider = progress?.body.active_provider === provider;
-    if (isActiveBodyProvider) {
+    if (isLoadingDetails) {
       return {
         provider,
         label: "Loading details",
@@ -161,6 +162,17 @@ function providerStatuses(
         display_label: "Needs attention",
         detail: failureDetail,
         tone: "warning",
+      };
+    }
+    if (hasWork && (progress?.activity === "waiting_for_files" || progress?.activity === "waiting_to_retry")) {
+      const waiting = progress.activity === "waiting_for_files";
+      const label = waiting ? "Waiting for files" : "Retry scheduled";
+      return {
+        provider,
+        label,
+        display_label: `${label} · ${detailProgress(body)}`,
+        detail: waiting ? "Waiting for saved sessions to finish writing." : "Indexing will try again shortly.",
+        tone: "neutral",
       };
     }
     if (progress?.catalog.pending_providers.includes(provider)) {
@@ -244,7 +256,7 @@ export function describeSessionIndexProgress(
   // The first durable catalog pass can publish a pending-provider snapshot a
   // moment before the scheduler changes its activity enum. Do not falsely say
   // the index is current during that small but visible window.
-  if (progress.catalog.pending_providers.length > 0) {
+  if (progress.catalog.pending_providers.length > 0 && (progress.activity === "catalog" || progress.activity === "idle")) {
     return {
       label: catalogSummaryLabel(progress),
       detail: activeCatalogProvider
@@ -254,35 +266,28 @@ export function describeSessionIndexProgress(
     };
   }
   const backlog = detailBacklog(progress);
-  if (backlog && progress.activity !== "catalog") {
+  if (backlog) {
     return {
       label: `Session details · ${backlog.completed.toLocaleString()} / ${backlog.total.toLocaleString()}`,
       detail: activeBodyProvider ? `Updating ${activeBodyProvider} activity and previews.` : backlog.detail,
       tone,
     };
   }
-  if (progress.body.pending_jobs > 0 && progress.activity === "idle") {
+  if (progress.body.pending_jobs > progress.body.failed_jobs && progress.activity === "idle") {
     return {
       label: `Details queued · ${progress.body.pending_jobs} remaining`,
       detail: "Session details are waiting to be loaded.",
       tone,
     };
   }
-  if (progress.body.pending_jobs > 0 && progress.activity === "waiting_to_retry") {
+  if (progress.activity === "waiting_for_files") {
     return {
-      label: `Details queued · ${progress.body.pending_jobs} remaining`,
-      detail: "The next batch is scheduled.",
+      label: `Waiting for files · ${progress.body.pending_jobs} remaining`,
+      detail: "Indexing will continue when saved sessions finish writing.",
       tone: failures ? "warning" : "neutral",
     };
   }
-
-  switch (progress.activity) {
-    case "catalog":
-      return {
-        label: catalogSummaryLabel(progress),
-        detail: catalogDetail(progress, progress.catalog.active_provider),
-        tone,
-      };
+  switch (loadingDetails(progress) ? "body" : progress.activity) {
     case "body":
       return {
         label: progress.body.pending_jobs > 0
@@ -291,6 +296,12 @@ export function describeSessionIndexProgress(
         detail: activeBodyProvider
           ? `Loading ${activeBodyProvider} session details.`
           : "Loading saved session details.",
+        tone,
+      };
+    case "catalog":
+      return {
+        label: catalogSummaryLabel(progress),
+        detail: catalogDetail(progress, progress.catalog.active_provider),
         tone,
       };
     case "waiting_to_retry":
@@ -372,6 +383,7 @@ export function NotificationCenter({
   if (!is_open) {
     return null;
   }
+  const totals = progress && detailTotals(progress);
 
   return (
     <div
@@ -404,19 +416,19 @@ export function NotificationCenter({
         </div>
         <p className="notification-task__detail">{summary.detail}</p>
 
-        {progress ? (
+        {progress && totals ? (
           <dl className="notification-task__metrics">
             <div>
               <dt>Providers checked</dt>
               <dd>{progress.catalog.processed_providers} / {progress.catalog.total_providers} providers</dd>
             </div>
             <div>
-              <dt>Details queued</dt>
+              <dt>Remaining</dt>
               <dd>{progress.body.pending_jobs} pending</dd>
             </div>
             <div>
-              <dt>This batch</dt>
-              <dd>{progress.body.completed_in_run} indexed{progress.body.stale_in_run > 0 ? ` · ${progress.body.stale_in_run} outdated attempts` : ""}</dd>
+              <dt>Details checked</dt>
+              <dd>{totals.completed.toLocaleString()} / {totals.total.toLocaleString()}</dd>
             </div>
           </dl>
         ) : null}

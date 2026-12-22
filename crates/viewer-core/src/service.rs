@@ -48,6 +48,7 @@ pub(crate) use event_filter::metadata_needs_body;
 mod goal_projection;
 mod grok_project_override;
 mod image_resources;
+mod index_priority;
 mod input;
 mod managed_sessions;
 mod mcp_capabilities;
@@ -122,6 +123,7 @@ const MAX_INDEXED_TIMESTAMP_CHARS: usize = 256;
 const INDEX_CATALOG_SOURCE_KEY: &str = "catalog.v1";
 const INDEX_MISSING_SOURCE_CURSOR: &str = "missing.v1";
 const INDEX_BODY_SCAN_BATCH_SIZE: usize = 8;
+pub(crate) const INDEX_PENDING_BODY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const TOOL_OUTPUT_TRUNCATION_MARKER: &str = "\n\u{2026} output truncated \u{2026}\n";
 
 #[derive(Clone)]
@@ -134,6 +136,7 @@ pub struct ViewerService {
   pub(crate) project_registry: Arc<crate::projects::ProjectRegistryState>,
   index_refresh_gate: Arc<Mutex<()>>,
   index_progress: IndexProgressStore,
+  pub(crate) index_priorities: Arc<index_priority::IndexPriorities>,
   /// Only the scheduler's clone publishes incremental first-run changes.
   pub(crate) discovery_updates: Option<mpsc::Sender<IndexRefresh>>,
   index_retry_sender: Arc<Mutex<Option<mpsc::UnboundedSender<SessionIndexWake>>>>,
@@ -196,6 +199,8 @@ struct ManualRetryRequest {
 
 enum IndexProgressSettlement {
   Idle,
+  LoadingDetails,
+  WaitingForFiles,
   WaitingToRetry {
     retry_at_ms: Option<i64>,
     worker_error: Option<IndexWorkerError>,
@@ -228,6 +233,15 @@ impl IndexProgressSettlement {
   fn apply(self, progress: &mut SessionIndexProgress) {
     match self {
       Self::Idle => set_index_progress_idle(progress),
+      Self::LoadingDetails => {
+        set_index_progress_idle(progress);
+        progress.is_refreshing = true;
+        progress.activity = IndexActivity::Body;
+      }
+      Self::WaitingForFiles => {
+        set_index_progress_idle(progress);
+        progress.activity = IndexActivity::WaitingForFiles;
+      }
       Self::WaitingToRetry {
         retry_at_ms,
         worker_error,
@@ -501,6 +515,9 @@ pub(crate) struct IndexRefresh {
   /// frontend only needs the existing compact refresh payload.
   #[serde(skip)]
   pub has_pending_body_jobs: bool,
+  /// The remaining sources could not advance until their writes settle.
+  #[serde(skip)]
+  pub waiting_for_files: bool,
   /// Internal scheduler hint for a catalog that changed structurally while it
   /// was being observed. This is not a provider-read error; the previous
   /// committed catalog remains safe to show.
@@ -549,6 +566,16 @@ struct ProviderIndexRefresh {
 }
 
 impl IndexRefresh {
+  fn observe_queue(&mut self, jobs: &[PendingBodyJob]) {
+    self.has_pending_body_jobs = jobs.iter().any(|job| job.state != BodyJobState::Failed);
+    self.waiting_for_files = self.has_pending_body_jobs && !jobs.iter().any(|job| job.state == BodyJobState::Ready);
+  }
+
+  pub(crate) fn needs_retry(&self) -> bool {
+    !self.has_pending_body_jobs
+      && (self.retry_catalog_soon || !self.retry_changed_file_paths.is_empty() || self.has_catalog_errors)
+  }
+
   fn record_details(&mut self, key: String, update: &ProviderIndexRefresh) {
     self.changed = true;
     self.catalog_refresh_required |= update.presentation_changed;
@@ -588,7 +615,20 @@ struct PendingBodyJob {
   source: SourceState,
   locator: SessionLocator,
   priority: i64,
-  deprioritized: bool,
+  state: BodyJobState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum BodyJobState {
+  Ready,
+  Failed,
+  WaitingForFile,
+}
+
+impl BodyJobState {
+  fn runnable(self, retry_failed: bool) -> bool {
+    self == Self::Ready || (retry_failed && self == Self::Failed)
+  }
 }
 
 #[derive(Clone)]
@@ -622,6 +662,7 @@ fn body_queue_progress(jobs: &[PendingBodyJob]) -> (usize, usize, Vec<ProviderBo
     .into_iter()
     .map(|provider| ProviderBody {
       provider,
+      in_progress: false,
       total_jobs: 0,
       completed_jobs: 0,
       pending_jobs: 0,
@@ -634,7 +675,7 @@ fn body_queue_progress(jobs: &[PendingBodyJob]) -> (usize, usize, Vec<ProviderBo
       .find(|current| current.provider == job.provider)
       .expect("every pending body job should use a known viewer provider");
     current.pending_jobs = current.pending_jobs.saturating_add(1);
-    if job.deprioritized {
+    if job.state == BodyJobState::Failed {
       current.failed_jobs = current.failed_jobs.saturating_add(1);
     }
   }
@@ -649,6 +690,7 @@ fn indexed_body_queue_progress(counts: &[SessionProgress]) -> (usize, Vec<Provid
     .into_iter()
     .map(|provider| ProviderBody {
       provider,
+      in_progress: false,
       total_jobs: 0,
       completed_jobs: 0,
       pending_jobs: 0,
@@ -680,6 +722,9 @@ fn provider_body_mut(providers: &mut [ProviderBody], provider: ViewerProvider) -
 }
 
 fn update_body_progress_totals(body: &mut crate::model::BodyIndexProgress) {
+  for provider in &mut body.providers {
+    provider.in_progress &= provider.pending_jobs > provider.failed_jobs;
+  }
   body.pending_jobs = body.providers.iter().map(|provider| provider.pending_jobs).sum();
   body.failed_jobs = body.providers.iter().map(|provider| provider.failed_jobs).sum();
 }
@@ -688,7 +733,7 @@ fn record_body_progress_handled(body: &mut crate::model::BodyIndexProgress, job:
   let current = provider_body_mut(&mut body.providers, job.provider);
   current.completed_jobs = current.completed_jobs.saturating_add(1);
   current.pending_jobs = current.pending_jobs.saturating_sub(1);
-  if job.deprioritized {
+  if job.state == BodyJobState::Failed {
     current.failed_jobs = current.failed_jobs.saturating_sub(1);
   }
   // A valid durable snapshot has `total = completed + pending`. Keep that
@@ -844,6 +889,7 @@ impl ViewerService {
       project_registry: Arc::new(crate::projects::ProjectRegistryState::default()),
       index_refresh_gate: Arc::new(Mutex::new(())),
       index_progress: IndexProgressStore::new(INDEX_BODY_SCAN_BATCH_SIZE),
+      index_priorities: Arc::default(),
       discovery_updates: None,
       index_retry_sender: Arc::new(Mutex::new(None)),
       catalog_errors: Arc::new(Mutex::new(HashMap::new())),
@@ -971,9 +1017,17 @@ impl ViewerService {
     *current = Some(sender);
   }
 
-  /// Enqueues an immediate scheduler wake for a user-requested retry. The
-  /// resulting snapshot intentionally says `waiting_to_retry`: acceptance by
-  /// the queue is not evidence that a provider scan has begun.
+  /// A manual retry releases failures for the current revision. Automatic
+  /// passes keep them parked until the source changes.
+  pub(crate) fn allow_index_retries(&self) {
+    if let Ok(mut failures) = self.failed_body_jobs.lock() {
+      failures.clear();
+    }
+    self.index_priorities.release_files(true);
+  }
+
+  /// Enqueues an immediate manual retry. The worker sets the active state
+  /// when it actually begins reading.
   pub fn request_session_index_retry(&self) -> Result<SessionIndexProgress, String> {
     let sender = self
       .index_retry_sender
@@ -981,11 +1035,6 @@ impl ViewerService {
       .unwrap_or_else(|poisoned| poisoned.into_inner())
       .clone()
       .ok_or_else(|| "session index scheduler is not available".to_string())?;
-    // An explicit retry makes unchanged failed bodies eligible again. Automatic
-    // passes retain those failures until the source changes.
-    if let Ok(mut failures) = self.failed_body_jobs.lock() {
-      failures.clear();
-    }
     // Publish before waking an idle scheduler. If work is already active, do
     // not overwrite its truthful catalog/body state; the internal generation
     // still ensures the queued wake cannot be erased by that pass finishing.
@@ -994,6 +1043,7 @@ impl ViewerService {
     {
       lock.request_retry()?;
     }
+    self.allow_index_retries();
     let request = self.index_progress.request_manual_retry();
     if sender.send(SessionIndexWake::FullCatalog).is_ok() {
       return Ok(request.snapshot);
@@ -1095,32 +1145,17 @@ impl ViewerService {
     });
   }
 
-  /// Settles the synchronous worker transition without producing a false
-  /// up-to-date state between a completed pass and the scheduler choosing its
-  /// next delay. The scheduler replaces a `None` retry time with its exact
-  /// deadline immediately after it receives the refresh result.
+  /// Committing a slice of healthy work is a continuation. Only the scheduler
+  /// knows the deadline for an actual recovery attempt.
   fn finish_session_index_refresh(&self, result: &Result<IndexRefresh, String>) {
-    let catalog_has_errors = self
-      .catalog_errors
-      .lock()
-      .map(|errors| !errors.is_empty())
-      .unwrap_or(true);
-    let needs_retry = match result {
-      Ok(refresh) => {
-        refresh.has_pending_body_jobs
-          || refresh.retry_catalog_soon
-          || !refresh.retry_changed_file_paths.is_empty()
-          || catalog_has_errors
-      }
-      Err(_) => true,
-    };
-    let settlement = if needs_retry {
-      IndexProgressSettlement::WaitingToRetry {
+    let settlement = match result {
+      Ok(refresh) if refresh.waiting_for_files => IndexProgressSettlement::WaitingForFiles,
+      Ok(refresh) if refresh.has_pending_body_jobs => IndexProgressSettlement::LoadingDetails,
+      Ok(refresh) if !refresh.needs_retry() => IndexProgressSettlement::Idle,
+      _ => IndexProgressSettlement::WaitingToRetry {
         retry_at_ms: None,
         worker_error: None,
-      }
-    } else {
-      IndexProgressSettlement::Idle
+      },
     };
     self.index_progress.settle_after_latest_refresh(settlement);
   }
@@ -1245,6 +1280,9 @@ impl ViewerService {
       current.failed_jobs = queued.failed_jobs.min(current.pending_jobs);
     }
     self.index_progress.update(|progress| {
+      for provider in &mut providers {
+        provider.in_progress = provider_body_mut(&mut progress.body.providers, provider.provider).in_progress;
+      }
       progress.body.active_provider = None;
       progress.body.batch_size = INDEX_BODY_SCAN_BATCH_SIZE;
       progress.body.providers = providers;
@@ -1280,6 +1318,7 @@ impl ViewerService {
       progress.worker_error = None;
       progress.retry_at_ms = None;
       progress.body.active_provider = Some(provider);
+      provider_body_mut(&mut progress.body.providers, provider).in_progress = true;
     });
   }
 
@@ -1300,7 +1339,7 @@ impl ViewerService {
   }
 
   fn record_body_progress_failure(&self, job: &PendingBodyJob) {
-    if job.deprioritized {
+    if job.state == BodyJobState::Failed {
       return;
     }
     self.index_progress.update(|progress| {
@@ -1511,13 +1550,23 @@ impl ViewerService {
   }
 
   pub fn validate_session_key(&self, key: &str) -> Result<(), String> {
+    self.validated_session(key, false).map(drop)
+  }
+
+  pub(crate) fn validated_session(&self, key: &str, opening: bool) -> Result<SessionLocator, String> {
     self.check_session_scope(key)?;
     let locator = decode_session_key(key)?;
     if !self.relay.external_catalog_covers(locator.provider) {
-      return crate::index_queries::snapshot_entry(&self.session_index, &locator)?
-        .filter(|entry| entry.header.path == locator.source_path && entry.header.id == locator.session_id)
-        .map(|_| ())
-        .ok_or_else(|| "Session is not in this machine's catalog".into());
+      let session = crate::index_queries::admitted_session(&self.session_index, &locator)?
+        .ok_or_else(|| "Session is not in this machine's catalog".to_string())?;
+      let header = indexed_session_header(&session)?;
+      if header.path != locator.source_path || header.id != locator.session_id {
+        return Err("Session is not in this machine's catalog".into());
+      }
+      if opening && !session.attention_baselined {
+        self.index_priorities.selected(locator.clone());
+      }
+      return Ok(locator);
     }
     let inventory = self
       .indexed_session_inventory(locator.provider)?
@@ -1527,7 +1576,7 @@ impl ViewerService {
       .iter()
       .any(|header| locator_for_header(locator.provider, header) == locator)
     {
-      Ok(())
+      Ok(locator)
     } else {
       Err("Session is not in this machine's catalog".into())
     }
@@ -1731,6 +1780,7 @@ impl ViewerService {
           .extend(paths);
       }
       refresh.has_pending_body_jobs = body_refresh.refresh.has_pending_body_jobs;
+      refresh.waiting_for_files = body_refresh.refresh.waiting_for_files;
       refresh.attention_session_keys.sort();
       refresh.attention_session_keys.dedup();
       self.finalize_index_refresh(
@@ -1758,7 +1808,7 @@ impl ViewerService {
       let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
       self.replace_body_progress_after_catalog(&remaining_jobs, catalog_refresh.refresh.changed)?;
       let mut refresh = catalog_refresh.refresh;
-      refresh.has_pending_body_jobs = !remaining_jobs.is_empty();
+      refresh.observe_queue(&remaining_jobs);
       self.finalize_index_refresh(
         refresh,
         combined_index_errors(
@@ -1790,7 +1840,7 @@ impl ViewerService {
       let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
       self.replace_body_progress_after_catalog(&remaining_jobs, catalog_refresh.refresh.changed)?;
       let mut refresh = catalog_refresh.refresh;
-      refresh.has_pending_body_jobs = !remaining_jobs.is_empty();
+      refresh.observe_queue(&remaining_jobs);
       let catalog_errors = self.catalog_errors_snapshot();
       refresh.has_catalog_errors = !catalog_errors.is_empty();
       self.finalize_index_refresh(
@@ -1890,11 +1940,9 @@ impl ViewerService {
     }
   }
 
-  /// The catalog commits first, so even a large historical provider becomes
-  /// listable before its message bodies are inspected. Process a bounded,
-  /// global newest-first batch afterwards; a malformed rollout cannot starve
-  /// older pending sources and no one refresh can become a whole-history
-  /// parse again.
+  /// Publish after a small number of commits or a time budget. The scheduler
+  /// immediately continues draining eligible work, with priority reconsidered
+  /// before each read and live file notifications handled between commits.
   fn refresh_pending_body_jobs(
     &self,
     unavailable: &HashSet<ViewerProvider>,
@@ -1904,26 +1952,25 @@ impl ViewerService {
     let mut attention_session_keys = HashSet::new();
     let mut pending_jobs = self.pending_body_jobs(unavailable)?;
     self.replace_body_progress_queue(&pending_jobs)?;
-    let mut processed = 0;
     let started = std::time::Instant::now();
-    for index in 0..pending_jobs.len() {
-      if processed >= INDEX_BODY_SCAN_BATCH_SIZE
-        || (!retry_failed && processed > 0 && started.elapsed() >= std::time::Duration::from_millis(200))
+    for processed in 0..INDEX_BODY_SCAN_BATCH_SIZE {
+      if !retry_failed
+        && processed > 0
+        && (self.index_priorities.headers_pending() || started.elapsed() >= std::time::Duration::from_millis(200))
       {
         break;
       }
-      let job = pending_jobs[index].clone();
-      if job.deprioritized && !retry_failed {
-        continue;
-      }
+      let Some(job) = self.next_body_job(&mut pending_jobs, unavailable, retry_failed)? else {
+        break;
+      };
       self.set_body_active_provider(job.provider);
       match self.refresh_pending_body_job(&job) {
-        Ok(BodyJobRefresh::Deferred) => continue,
+        Ok(BodyJobRefresh::Deferred) => self.index_priorities.wait_for_file(&job.source),
         Ok(BodyJobRefresh::SourceChanged)
           if matches!(job.provider, ViewerProvider::Codex | ViewerProvider::Pi)
             && is_targeted_file_path(&job.locator.source_path) =>
         {
-          processed += 1;
+          self.index_priorities.wait_for_file(&job.source);
           self.clear_failed_body_job(&job);
           self.record_body_progress_stale();
           // A normal append can outrun the staged source both before and
@@ -1936,7 +1983,7 @@ impl ViewerService {
             .insert(job.locator.source_path.clone());
         }
         Ok(BodyJobRefresh::SourceChanged | BodyJobRefresh::Stale) => {
-          processed += 1;
+          self.index_priorities.wait_for_file(&job.source);
           self.clear_failed_body_job(&job);
           self.record_body_progress_stale();
           // Another indexed generation can carry unknown title, preview,
@@ -1950,15 +1997,13 @@ impl ViewerService {
           provider_refresh,
           next_source,
         }) => {
-          processed += 1;
           self.clear_failed_body_job(&job);
           self.record_body_progress_completion(&job);
           refresh.record_details(encode_session_key(&job.locator)?, &provider_refresh);
           attention_session_keys.extend(provider_refresh.attention_session_keys);
-          Self::retarget_pending_body_jobs(&mut pending_jobs[index + 1..], &job.source, next_source);
+          Self::retarget_pending_body_jobs(&mut pending_jobs, &job.source, next_source);
         }
         Err(message) => {
-          processed += 1;
           self.record_failed_body_job(&job, message);
           self.record_body_progress_failure(&job);
         }
@@ -1969,7 +2014,7 @@ impl ViewerService {
     // body-only pass can make progress without waiting for another catalog.
     let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
     self.replace_body_progress_queue(&remaining_jobs)?;
-    refresh.has_pending_body_jobs = remaining_jobs.iter().any(|job| !job.deprioritized);
+    refresh.observe_queue(&remaining_jobs);
     refresh.attention_session_keys = attention_session_keys.into_iter().collect();
     Ok(BodyBackfillRefresh {
       refresh,
@@ -2527,12 +2572,8 @@ impl ViewerService {
     })
   }
 
-  /// Reconciles ordinary writes to already-indexed file-backed session
-  /// sources. This deliberately does not create or tombstone sources: a
-  /// create, remove, or move can change a provider's membership and must go
-  /// through [`Self::refresh_provider_catalog`] so relocation and unread state
-  /// remain atomic. A target that cannot prove its old source is still the
-  /// same source simply asks the scheduler for that full path.
+  /// Stage appends and verified new files without walking the entire tree.
+  /// Only full reconciliation may move or tombstone an existing identity.
   fn refresh_changed_file_provider_catalog(
     &self,
     provider: ViewerProvider,
@@ -2585,6 +2626,11 @@ impl ViewerService {
     let mut replacements = Vec::new();
     let mut retry_catalog_soon = false;
     let mut retry_changed_file_paths = BTreeSet::new();
+    let mut changed = Vec::new();
+    let mut new_headers = Vec::new();
+    let mut new_files = HashMap::new();
+    let mut new_folders = BTreeSet::new();
+    let mut roots = None;
     let mut background_reconciliation_required = false;
     let indexed_at_ms = current_time_ms();
 
@@ -2605,9 +2651,15 @@ impl ViewerService {
         .source_state(&source_key)
         .map_err(|error| format!("failed to read indexed {provider:?} source: {error}"))?
       else {
-        // A watcher can race initial discovery, a session move, or a previous
-        // full scan. Do not turn an unfamiliar path into a new source here.
-        retry_catalog_soon = true;
+        let roots = roots.get_or_insert_with(|| self.repository.file_session_roots(provider).unwrap_or_default());
+        if !provider_ready || !discovery::new_file_in_roots(path, roots) {
+          retry_catalog_soon = true;
+        } else if let Some((header, cursor)) = self.new_file_header(provider, path) {
+          new_files.insert(path.clone(), (source_key, cursor));
+          new_headers.push(header);
+        } else {
+          retry_changed_file_paths.insert(path.clone());
+        }
         continue;
       };
       if previous.cursor == INDEX_MISSING_SOURCE_CURSOR {
@@ -2703,6 +2755,7 @@ impl ViewerService {
         continue;
       }
 
+      changed.push(locator_for_header(provider, &header));
       let metadata = catalog_session_metadata(&source_key, header, Some(&existing), true, true)?;
       background_reconciliation_required |= metadata.parent_session_id != existing.parent_session_id;
       // Ordinary appends remain path-only. A changed launch folder needs a
@@ -2714,6 +2767,33 @@ impl ViewerService {
       );
     }
 
+    if !new_headers.is_empty() {
+      self.repository.apply_discovery_metadata(provider, &mut new_headers);
+      for header in new_headers {
+        let Some((key, cursor)) = new_files.remove(&header.path) else {
+          retry_catalog_soon = true;
+          continue;
+        };
+        if source_cursor(provider, &header.path).ok().as_ref() != Some(&cursor) {
+          retry_changed_file_paths.insert(header.path);
+          continue;
+        }
+        if let Some(cwd) = header
+          .cwd
+          .as_deref()
+          .filter(|cwd| crate::projects::valid_discovered_cwd(cwd))
+        {
+          new_folders.insert(cwd.to_owned());
+        }
+        changed.push(locator_for_header(provider, &header));
+        let metadata = catalog_session_metadata(&key, header, None, true, true)?;
+        replacements.push(
+          SourceReplacement::new(SourceState::new(key, cursor, indexed_at_ms), vec![metadata])
+            .with_source_cursor_precondition(SourceCursorPrecondition::UnseenSession),
+        );
+        background_reconciliation_required = true;
+      }
+    }
     if replacements.is_empty() {
       return Ok(ProviderIndexRefresh {
         retry_catalog_soon,
@@ -2722,16 +2802,28 @@ impl ViewerService {
       });
     }
     match self.session_index.replace_sources(&replacements) {
-      Ok(_) => Ok(ProviderIndexRefresh {
-        changed: true,
-        background_reconciliation_required,
-        retry_catalog_soon,
-        retry_changed_file_paths,
-        ..Default::default()
-      }),
+      Ok(_) => {
+        self.index_priorities.changed(changed);
+        // A new folder is a positive observation only. Missing folders
+        // require a complete scan before their membership can change.
+        if !new_folders.is_empty()
+          && self
+            .reconcile_discovered_project_folders(provider, &new_folders, false)
+            .is_err()
+        {
+          retry_catalog_soon = true;
+        }
+        Ok(ProviderIndexRefresh {
+          changed: true,
+          background_reconciliation_required,
+          retry_catalog_soon,
+          retry_changed_file_paths,
+          ..Default::default()
+        })
+      }
       Err(SessionIndexError::SourceCursorConflict { .. }) => Ok(ProviderIndexRefresh {
-        // A sibling viewer committed a newer indexed source. Reread SQLite
-        // and use the full topology path before replacing anything else.
+        // A competing revision, duplicate identity or relocation needs a
+        // complete pass before replacing anything.
         changed: true,
         background_reconciliation_required: true,
         retry_catalog_soon: true,
@@ -2741,7 +2833,7 @@ impl ViewerService {
     }
   }
 
-  /// Refreshes only known file-backed source paths reported by the native
+  /// Refreshes only the file-backed source paths reported by the native
   /// watcher. The body queue stays shared and bounded exactly as it does after
   /// a complete catalog pass; this method merely avoids re-enumerating every
   /// rollout to stage work for an active session append.
@@ -2803,7 +2895,7 @@ impl ViewerService {
       }
       let remaining_jobs = self.pending_body_jobs(&HashSet::new())?;
       self.replace_body_progress_after_catalog(&remaining_jobs, refresh.changed)?;
-      refresh.has_pending_body_jobs = !remaining_jobs.is_empty();
+      refresh.observe_queue(&remaining_jobs);
       let catalog_errors = self
         .catalog_errors
         .lock()
@@ -2832,6 +2924,8 @@ impl ViewerService {
     let mut jobs = Vec::new();
     let mut offset = 0;
     let mut ready = 0;
+    let mut waiting = false;
+    self.index_priorities.release_files(false);
     let provider_for = |key: &SourceKey| {
       ViewerProvider::ALL
         .into_iter()
@@ -2849,25 +2943,29 @@ impl ViewerService {
           continue;
         };
         let locator = locator_for_header(provider, &indexed_session_header(&session)?);
-        let deprioritized = failures
+        let failed = failures
           .remove(&(source.key.clone(), locator.session_id.clone()))
           .is_some_and(|failure| failure.cursor == source.cursor && failure.source_generation == source.generation);
-        if !deprioritized && !last && ready < INDEX_BODY_SCAN_BATCH_SIZE {
-          // Look beyond a run of just-created files, but retain only one
-          // deferred item to keep the scheduler alive if all are quieting.
-          let deferred = session.attention_marker.is_none()
-            && self.repository.session_body_indexing(&locator) == Ok(SessionBodyIndexing::Deferred);
-          if deferred && jobs.iter().any(|j: &PendingBodyJob| !j.deprioritized) {
+        let state = if failed {
+          BodyJobState::Failed
+        } else if self.index_priorities.waiting_for_file(&source) {
+          // One marker keeps the scheduler alive even when every source is
+          // waiting. Continue to older pages in search of eligible work.
+          if waiting {
             continue;
           }
-          ready += usize::from(!deferred);
-        }
+          waiting = true;
+          BodyJobState::WaitingForFile
+        } else {
+          ready += 1;
+          BodyJobState::Ready
+        };
         jobs.push(PendingBodyJob {
           provider,
           source,
           locator,
           priority: session_body_priority(&session),
-          deprioritized,
+          state,
         });
       }
       if last || ready >= INDEX_BODY_SCAN_BATCH_SIZE {
@@ -2877,17 +2975,11 @@ impl ViewerService {
     for ((key, id), failure) in failures {
       let Some(provider) = provider_for(&key) else { continue };
       let session_key = IndexedSessionKey::new(&key.provider, &key.source_key, id);
-      let Some(session) = self.session_index.session(&session_key).map_err(|e| e.to_string())? else {
-        continue;
-      };
-      if !session.present
-        || session.attention_baselined
-        || session.source_generation != failure.source_generation
-        || session.source_cursor != failure.cursor
-      {
-        continue;
-      }
-      let Some(source) = self.session_index.source_state(&key).map_err(|e| e.to_string())? else {
+      let Some((session, source)) = self
+        .session_index
+        .pending_session(&session_key)
+        .map_err(|e| e.to_string())?
+      else {
         continue;
       };
       if source.generation != failure.source_generation || source.cursor != failure.cursor {
@@ -2898,13 +2990,13 @@ impl ViewerService {
         source,
         locator: locator_for_header(provider, &indexed_session_header(&session)?),
         priority: session_body_priority(&session),
-        deprioritized: true,
+        state: BodyJobState::Failed,
       });
     }
     jobs.sort_by(|left, right| {
       left
-        .deprioritized
-        .cmp(&right.deprioritized)
+        .state
+        .cmp(&right.state)
         .then_with(|| right.priority.cmp(&left.priority))
         .then_with(|| left.provider.as_str().cmp(right.provider.as_str()))
         .then_with(|| left.source.key.source_key.cmp(&right.source.key.source_key))
@@ -5787,6 +5879,8 @@ mod tests {
   }
 
   struct IndexingRepository {
+    watched_roots: Mutex<Vec<PathBuf>>,
+    deferred: Mutex<HashSet<String>>,
     listings: Mutex<HashMap<ViewerProvider, Vec<SessionHeader>>>,
     targeted_headers: Mutex<HashMap<(ViewerProvider, PathBuf), Result<SessionHeader, String>>>,
     loads: Mutex<HashMap<SessionLocator, Result<IndexedLoadSpec, String>>>,
@@ -5800,6 +5894,18 @@ mod tests {
   }
 
   impl ViewerRepository for IndexingRepository {
+    fn file_session_roots(&self, _provider: ViewerProvider) -> Result<Vec<PathBuf>, String> {
+      Ok(self.watched_roots.lock().unwrap().clone())
+    }
+
+    fn session_body_indexing(&self, locator: &SessionLocator) -> Result<SessionBodyIndexing, String> {
+      Ok(if self.deferred.lock().unwrap().contains(&locator.session_id) {
+        SessionBodyIndexing::Deferred
+      } else {
+        SessionBodyIndexing::Ready
+      })
+    }
+
     fn list_session_headers(&self, provider: ViewerProvider) -> Result<Vec<SessionHeader>, String> {
       self.header_calls.fetch_add(1, Ordering::SeqCst);
       *self
@@ -6030,6 +6136,8 @@ mod tests {
       .map(|spec| (locator_for_header(provider, &spec.header), Ok(spec)))
       .collect();
     Arc::new(IndexingRepository {
+      watched_roots: Mutex::default(),
+      deferred: Mutex::default(),
       listings: Mutex::new(HashMap::from([(provider, headers)])),
       targeted_headers: Mutex::new(targeted_headers),
       loads: Mutex::new(loads),
@@ -6248,13 +6356,11 @@ mod tests {
     assert_eq!(child.project.as_deref(), Some("independent-project"));
   }
 
-  #[test]
-  fn session_index_catalogs_every_header_then_backfills_newest_bodies_in_batches() {
-    let directory = tempfile::tempdir().expect("temporary directory should exist");
+  fn ordered_indexing_repository(directory: &Path, count: usize) -> Arc<IndexingRepository> {
     let mut specs = Vec::new();
-    for index in 0..=INDEX_BODY_SCAN_BATCH_SIZE {
+    for index in 0..count {
       let id = format!("session-{index}");
-      let path = directory.path().join(format!("{id}.jsonl"));
+      let path = directory.join(format!("{id}.jsonl"));
       std::fs::write(&path, format!("fixture {index}")).expect("fixture source should be written");
       let mut header = indexed_header(path, &id, None);
       header.updated_at = Some(format!("2026-09-01T00:00:{index:02}Z"));
@@ -6264,7 +6370,148 @@ mod tests {
         messages: vec![indexed_message(Role::User, MessageDelivery::Unspecified)],
       });
     }
-    let repository = indexing_repository(specs);
+    indexing_repository(specs)
+  }
+
+  #[test]
+  fn selected_and_changed_sessions_outside_the_first_page_precede_recent_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = INDEX_BODY_SCAN_BATCH_SIZE * 3;
+    let repository = ordered_indexing_repository(directory.path(), count);
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    let locate = |i| SessionLocator {
+      version: 1,
+      provider: ViewerProvider::Codex,
+      session_id: format!("session-{i}"),
+      source_path: directory.path().join(format!("session-{i}.jsonl")),
+    };
+    let changed = locate(1);
+    std::fs::write(&changed.source_path, "new live revision").unwrap();
+    let wake = BTreeMap::from([(changed.provider, BTreeSet::from([changed.source_path.clone()]))]);
+    assert!(service.refresh_changed_file_catalogs(wake.clone()).unwrap().changed);
+    let selected = locate(0);
+    let key = encode_session_key(&selected).unwrap();
+    service.validated_session(&key, true).unwrap();
+    service.validated_session(&key, true).unwrap();
+    service
+      .validate_session_key(&encode_session_key(&locate(2)).unwrap())
+      .unwrap();
+    assert!(
+      service
+        .validated_session(&encode_session_key(&locate(100)).unwrap(), true)
+        .is_err()
+    );
+
+    // A header notification cuts the slice short at the first safe boundary.
+    service.index_priorities.set_headers_pending(true);
+    let first = service.refresh_pending_session_index_automated().unwrap();
+    assert_eq!(first.updated_session_keys, [key]);
+    assert!(!first.needs_retry());
+    let progress = service.session_index_progress();
+    assert!(progress.body.providers[0].in_progress);
+    assert_eq!(progress.body.pending_jobs, count - 1);
+    assert_eq!(progress.body.active_provider, None);
+
+    service.index_priorities.set_headers_pending(false);
+    service.refresh_changed_file_catalogs(wake).unwrap();
+    assert!(service.session_index_progress().body.providers[0].in_progress);
+    // A late hint for an already committed revision is harmless.
+    service.index_priorities.selected(selected.clone());
+    service.refresh_pending_session_index().unwrap();
+    let order = repository.load_order.lock().unwrap();
+    assert_eq!(order[..3], [selected, changed, locate(count - 1)]);
+    assert_eq!(order.len(), INDEX_BODY_SCAN_BATCH_SIZE + 1);
+  }
+
+  #[test]
+  fn continuous_priority_writes_leave_regular_turns_for_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = ordered_indexing_repository(directory.path(), 32);
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    let headers = &repository.listings.lock().unwrap()[&ViewerProvider::Codex];
+    let locators: Vec<_> = headers
+      .iter()
+      .map(|h| locator_for_header(ViewerProvider::Codex, h))
+      .collect();
+    service.index_priorities.changed(locators[..12].iter().cloned());
+    service.refresh_pending_session_index().unwrap();
+    let order = repository.load_order.lock().unwrap();
+    assert_eq!(order[0], locators[0]);
+    assert_eq!(order[3], locators[31]);
+    assert_eq!(order[7], locators[30]);
+  }
+
+  #[test]
+  fn quiet_sources_wait_without_claiming_a_failed_or_cancelled_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = ordered_indexing_repository(directory.path(), 1);
+    repository.deferred.lock().unwrap().insert("session-0".into());
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    let quiet = service.refresh_pending_session_index_automated().unwrap();
+    assert!(quiet.waiting_for_files);
+    assert!(!quiet.needs_retry());
+    assert_eq!(repository.load_calls.load(Ordering::SeqCst), 0);
+    let progress = service.session_index_progress();
+    assert_eq!(progress.activity, IndexActivity::WaitingForFiles);
+    assert!(!progress.is_refreshing);
+    assert_eq!(progress.retry_at_ms, None);
+    assert_eq!(progress.body.failed_jobs, 0);
+    repository.deferred.lock().unwrap().clear();
+    assert!(
+      service
+        .refresh_pending_session_index_automated()
+        .unwrap()
+        .waiting_for_files
+    );
+    let path = directory.path().join("session-0.jsonl");
+    std::fs::write(&path, "ready file revision").unwrap();
+    let wake = BTreeMap::from([(ViewerProvider::Codex, BTreeSet::from([path]))]);
+    assert!(!service.refresh_changed_file_catalogs(wake).unwrap().waiting_for_files);
+    service.refresh_pending_session_index_automated().unwrap();
+    let progress = service.session_index_progress();
+    assert_eq!(progress.activity, IndexActivity::Idle);
+    assert!(!progress.body.providers[0].in_progress);
+    assert_eq!(progress.body.pending_jobs, 0);
+  }
+
+  #[test]
+  fn a_page_of_racing_writes_does_not_delay_or_reprocess_older_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = INDEX_BODY_SCAN_BATCH_SIZE * 3;
+    let repository = ordered_indexing_repository(directory.path(), count);
+    let service = ViewerService::new_with_index(repository.clone(), Arc::new(SessionIndex::open_in_memory().unwrap()));
+    service.refresh_session_catalog().unwrap();
+    for i in INDEX_BODY_SCAN_BATCH_SIZE..count {
+      std::fs::write(
+        directory.path().join(format!("session-{i}.jsonl")),
+        "live file has advanced",
+      )
+      .unwrap();
+    }
+    for _ in 0..2 {
+      let stale = service.refresh_pending_session_index().unwrap();
+      assert!(!stale.waiting_for_files);
+      assert_eq!(
+        stale.retry_changed_file_paths[&ViewerProvider::Codex].len(),
+        INDEX_BODY_SCAN_BATCH_SIZE
+      );
+      assert!(stale.updated_session_keys.is_empty());
+    }
+    let older = service.refresh_pending_session_index().unwrap();
+    assert_eq!(older.updated_session_keys.len(), INDEX_BODY_SCAN_BATCH_SIZE);
+    assert!(older.retry_changed_file_paths.is_empty());
+    assert!(older.waiting_for_files);
+    assert_eq!(service.session_index_progress().body.stale_in_run, 0);
+    assert_eq!(repository.load_calls.load(Ordering::SeqCst), INDEX_BODY_SCAN_BATCH_SIZE);
+  }
+
+  #[test]
+  fn session_index_catalogs_every_header_then_backfills_newest_bodies_in_batches() {
+    let directory = tempfile::tempdir().expect("temporary directory should exist");
+    let repository = ordered_indexing_repository(directory.path(), INDEX_BODY_SCAN_BATCH_SIZE + 1);
     let index = Arc::new(SessionIndex::open_in_memory().expect("test index should open"));
     let service = ViewerService::new_with_index(repository.clone(), Arc::clone(&index));
 
@@ -6547,6 +6794,84 @@ mod tests {
     assert_eq!(session.catalog_preview.as_deref(), Some("Desktop catalog preview"));
     assert_eq!(session.title.as_deref(), Some("Desktop catalog title"));
     assert_eq!(session.preview.as_deref(), Some("Desktop catalog preview"));
+  }
+
+  #[test]
+  fn new_watched_files_stage_once_without_rediscovering_history() {
+    for provider in [ViewerProvider::Codex, ViewerProvider::Pi] {
+      let directory = tempfile::tempdir().unwrap();
+      let path = directory.path().join("created.jsonl");
+      let header = indexed_header(path.clone(), "fresh", None);
+      let repository = indexing_repository_for(
+        provider,
+        vec![IndexedLoadSpec {
+          header: header.clone(),
+          messages: vec![indexed_message(Role::Assistant, MessageDelivery::Final)],
+        }],
+      );
+      repository.listings.lock().unwrap().clear();
+      repository
+        .watched_roots
+        .lock()
+        .unwrap()
+        .push(directory.path().to_owned());
+      let index = Arc::new(SessionIndex::open_in_memory().unwrap());
+      let service = ViewerService::new_with_index(repository.clone(), index.clone());
+      service.refresh_session_catalog().unwrap();
+      let baseline = repository.header_calls.load(Ordering::SeqCst);
+      let wake = |path: &Path| BTreeMap::from([(provider, BTreeSet::from([path.to_owned()]))]);
+      let key = index_session_key(&locator_for_header(provider, &header)).unwrap();
+      std::fs::write(&path, "created").unwrap();
+      *repository.mutate_source_on_next_targeted_header.lock().unwrap() = Some(path.clone());
+      let race = service.refresh_changed_file_catalogs(wake(&path)).unwrap();
+      assert!(!race.retry_catalog_soon);
+      assert!(race.retry_changed_file_paths[&provider].contains(&path));
+      assert!(index.session(&key).unwrap().is_none());
+      let observed = service.refresh_changed_file_catalogs(wake(&path)).unwrap();
+      assert!(observed.changed && observed.has_pending_body_jobs);
+      assert!(observed.background_reconciliation_required);
+      assert!(!observed.retry_catalog_soon);
+      assert!(index.session(&key).unwrap().unwrap().notify_on_baseline);
+      assert!(!service.refresh_changed_file_catalogs(wake(&path)).unwrap().changed);
+      let refresh = service.refresh_pending_session_index_automated().unwrap();
+      assert_eq!(refresh.attention_session_keys.len(), 1);
+      assert!(index.session(&key).unwrap().unwrap().attention_baselined);
+      assert_eq!(repository.load_calls.load(Ordering::SeqCst), 1);
+      assert_eq!(repository.header_calls.load(Ordering::SeqCst), baseline);
+
+      let duplicate = directory.path().join("duplicate.jsonl");
+      std::fs::write(&duplicate, "possible move").unwrap();
+      repository.targeted_headers.lock().unwrap().insert(
+        (provider, duplicate.clone()),
+        Ok(SessionHeader {
+          path: duplicate.clone(),
+          ..header
+        }),
+      );
+      let conflict = service.refresh_changed_file_catalogs(wake(&duplicate)).unwrap();
+      assert!(conflict.retry_catalog_soon);
+      assert_eq!(
+        index
+          .list_present_sessions_for_provider(provider.as_str())
+          .unwrap()
+          .len(),
+        1
+      );
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn live_discovery_never_follows_a_link_outside_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("session.jsonl");
+    std::fs::write(&file, "outside").unwrap();
+    let link = root.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let roots = [root.path().to_owned()];
+    assert!(!discovery::new_file_in_roots(&link, &roots));
+    assert!(!discovery::new_file_in_roots(&file, &roots));
   }
 
   #[test]
@@ -7760,8 +8085,10 @@ mod tests {
     service.refresh_session_catalog().expect("catalog should refresh");
     let cataloged = service.session_index_progress();
     assert_ne!(cataloged.revision, cold.revision);
-    assert_eq!(cataloged.activity, IndexActivity::WaitingToRetry);
-    assert!(!cataloged.is_refreshing);
+    assert_eq!(cataloged.activity, IndexActivity::Body);
+    assert!(cataloged.is_refreshing);
+    assert_eq!(cataloged.retry_at_ms, None);
+    assert!(!cataloged.body.providers[0].in_progress);
     assert!(cataloged.catalog.pending_providers.is_empty());
     assert_eq!(cataloged.catalog.processed_providers, ViewerProvider::ALL.len());
     assert_eq!(cataloged.body.pending_jobs, INDEX_BODY_SCAN_BATCH_SIZE + 1);
@@ -7776,7 +8103,11 @@ mod tests {
       .refresh_pending_session_index()
       .expect("first body batch should refresh");
     let first_body_batch = service.session_index_progress();
-    assert_eq!(first_body_batch.activity, IndexActivity::WaitingToRetry);
+    assert_eq!(first_body_batch.activity, IndexActivity::Body);
+    assert!(first_body_batch.is_refreshing);
+    assert_eq!(first_body_batch.retry_at_ms, None);
+    assert_eq!(first_body_batch.body.active_provider, None);
+    assert!(first_body_batch.body.providers[0].in_progress);
     assert_eq!(first_body_batch.body.pending_jobs, 1);
     assert_eq!(first_body_batch.body.completed_in_run, INDEX_BODY_SCAN_BATCH_SIZE);
     assert_eq!(first_body_batch.body.stale_in_run, 0);
@@ -8220,6 +8551,7 @@ mod tests {
           let completed = usize::from(provider == ViewerProvider::ZCode);
           ProviderBody {
             provider,
+            in_progress: false,
             total_jobs: pending + completed,
             completed_jobs: completed,
             pending_jobs: pending,
@@ -8586,7 +8918,7 @@ mod tests {
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].source.generation > failed_generation);
     assert!(
-      !jobs[0].deprioritized,
+      jobs[0].state == BodyJobState::Ready,
       "a failure from an earlier same-cursor generation must not delay the refreshed body job"
     );
   }
@@ -11689,8 +12021,17 @@ mod tests {
       "shared"
     );
     let before = first_repository.header_calls.load(Ordering::SeqCst);
+    first.service.failed_body_jobs.lock().unwrap().insert(
+      (SourceKey::new("codex", "failed"), "failed".into()),
+      FailedBodyJob {
+        cursor: "old".into(),
+        source_generation: 1,
+        message: "failed".into(),
+      },
+    );
     second.service.request_session_index_retry().unwrap();
     until(|| first_repository.header_calls.load(Ordering::SeqCst) > before).await;
+    assert!(first.service.failed_body_jobs.lock().unwrap().is_empty());
     assert_eq!(second_repository.header_calls.load(Ordering::SeqCst), 0);
     drop(first);
     until(|| second_repository.header_calls.load(Ordering::SeqCst) > 0).await;

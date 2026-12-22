@@ -19,17 +19,32 @@ export function discoveryProgress(progress: SessionIndexProgress | null) {
   return { label, detail, total_files, checked_files };
 }
 
-/** Keep the same progress line between batches. An ordinary append fits in
- * one batch and should never push the inbox down for a fraction of a second. */
-export function detailBacklog(progress: SessionIndexProgress | null) {
-  if (!progress || progress.worker_error || progress.activity === "waiting_for_indexer") return null;
-  const { batch_size, pending_jobs, failed_jobs, providers } = progress.body;
-  if (pending_jobs <= batch_size || failed_jobs === pending_jobs) return null;
+/** Keep an active import visible during short checks for live changes. */
+export function loadingDetails(progress: SessionIndexProgress) {
+  if (progress.worker_error) return false;
+  if (progress.activity === "body") return true;
+  return progress.activity === "catalog"
+    && !progress.catalog.discovery
+    && progress.catalog.pending_providers.length === 0
+    && progress.body.providers.some(row => row.in_progress);
+}
+
+export function detailTotals(progress: SessionIndexProgress) {
   let completed = 0, total = 0;
-  for (const row of providers) {
+  for (const row of progress.body.providers) {
     completed += row.completed_jobs;
     total += row.total_jobs;
   }
+  return { completed, total };
+}
+
+/** Keep the same progress line between commits. Ordinary appends should
+ * never push the inbox down for a fraction of a second. */
+export function detailBacklog(progress: SessionIndexProgress | null) {
+  if (!progress || !loadingDetails(progress)) return null;
+  const { batch_size, pending_jobs, failed_jobs } = progress.body;
+  if (pending_jobs <= batch_size || failed_jobs === pending_jobs) return null;
+  const { completed, total } = detailTotals(progress);
   if (!total || completed >= total) return null;
   return { completed, total, detail: `${completed.toLocaleString()} of ${total.toLocaleString()} sessions checked` };
 }

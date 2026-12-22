@@ -191,6 +191,7 @@ impl SessionIndexProgress {
           .into_iter()
           .map(|provider| ProviderBody {
             provider,
+            in_progress: false,
             total_jobs: 0,
             completed_jobs: 0,
             pending_jobs: 0,
@@ -210,6 +211,7 @@ pub enum IndexActivity {
   Idle,
   Catalog,
   Body,
+  WaitingForFiles,
   WaitingToRetry,
   WaitingForIndexer,
 }
@@ -282,6 +284,9 @@ pub struct BodyIndexProgress {
 #[serde(rename_all = "snake_case")]
 pub struct ProviderBody {
   pub provider: ViewerProvider,
+  /// This worker has started draining the provider's current queue. Stays
+  /// true between commits and while other providers take a turn.
+  pub in_progress: bool,
   /// Present session baselines in the current catalog, completed or queued.
   /// New/removed sessions change this total; source revisions can requeue
   /// completed work without changing the number of present sessions.

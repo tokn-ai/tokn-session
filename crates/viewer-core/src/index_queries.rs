@@ -33,6 +33,17 @@ pub(crate) fn snapshot_entries(index: &SessionIndex) -> Result<Vec<CatalogEntry>
 }
 
 pub(crate) fn snapshot_entry(index: &SessionIndex, locator: &SessionLocator) -> Result<Option<CatalogEntry>, String> {
+  admitted_session(index, locator)?
+    .map(|session| snapshot_entry_from_row(&session))
+    .transpose()
+}
+
+/// Admission and scheduling share the same row so opening a session never
+/// needs a second query to decide whether its details should move up.
+pub(crate) fn admitted_session(
+  index: &SessionIndex,
+  locator: &SessionLocator,
+) -> Result<Option<IndexedSession>, String> {
   let source = index_source_key_for_path(locator.provider, &locator.source_path)?;
   let key = SessionKey::new(source.provider, source.source_key, &locator.session_id);
   // A verified batch may be opened while discovery continues. Before the
@@ -47,12 +58,12 @@ pub(crate) fn snapshot_entry(index: &SessionIndex, locator: &SessionLocator) -> 
   {
     return Ok(None);
   }
-  index
-    .session(&key)
-    .map_err(|e| e.to_string())?
-    .filter(|session| session.present)
-    .map(|session| snapshot_entry_from_row(&session))
-    .transpose()
+  Ok(
+    index
+      .session(&key)
+      .map_err(|e| e.to_string())?
+      .filter(|session| session.present),
+  )
 }
 
 pub(crate) fn snapshot_entry_for_key(index: &SessionIndex, key: &str) -> Result<Option<CatalogEntry>, String> {

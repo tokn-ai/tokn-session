@@ -20,6 +20,17 @@ directly. If a session was running or is now running, the same update checks
 related sessions to preserve the parent's activity indicator. Search and
 activity filters still check for newly matching rows.
 
+Measure indexing throughput from committed counts in `session_progress`.
+The UI samples progress every 150 ms during a large import. The worker
+publishes changes after up to eight attempts or about 200 ms and continues
+immediately. To check priority, open a pending session outside the newest
+page and watch its next detail update. During live writes, compare source
+revisions before counting repeated session IDs as duplicate work. A provider
+with an active backlog should remain on **Loading details** between commits.
+An ordinary append after 32 or more older reads should parse only the new
+records. Creating a file with a previously unseen identity under a watched
+root should leave the full discovery count unchanged.
+
 With `TOKN_VIEWER_PROFILE=1`, compare `publish_recent`, `register_watches`,
 `discover_files`, `preview_recent_activity` and `read_session_list` to the
 first rendered row. Some spans overlap. Time navigation and the first open

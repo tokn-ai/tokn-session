@@ -751,7 +751,7 @@ export interface InstalledToolRequest { tool: string; source: "tokn_installed"; 
  * an event that arrives while the initial command snapshot is still in flight
  * from being replaced by that older snapshot.
  */
-export type SessionIndexActivity = "idle" | "catalog" | "body" | "waiting_to_retry" | "waiting_for_indexer";
+export type SessionIndexActivity = "idle" | "catalog" | "body" | "waiting_for_files" | "waiting_to_retry" | "waiting_for_indexer";
 /** Whether a catalog activity is complete discovery or a targeted change check. */
 export type SessionIndexCatalogScope = "full" | "targeted";
 /** Sanitized scheduler-wide failure categories; no provider path or raw error crosses IPC. */
@@ -777,6 +777,8 @@ export interface SessionIndexCatalogProgress {
 
 export interface SessionIndexBodyProviderProgress {
   provider: ViewerProvider;
+  /** This worker has started this provider's current detail queue. */
+  in_progress: boolean;
   pending_jobs: number;
   failed_jobs: number;
   /** Present sessions whose detail baseline is durably current. */

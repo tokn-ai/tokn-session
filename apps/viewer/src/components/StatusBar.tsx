@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState, type ReactNode, type RefObject } from "react";
+import { loadingDetails } from "../lib/discoveryProgress";
 import type { BackgroundUpdateLevel, BackgroundUpdatesScope, ConversationUpdateLevel, SessionIndexProgress, SourceError } from "../lib/types";
 import { BackgroundUpdatesControl } from "./BackgroundUpdatesControl";
 import { BellIcon, SettingsIcon } from "./Icons";
@@ -58,22 +59,23 @@ function describeStatusAnnouncement(
   if (progress.activity === "waiting_for_indexer") {
     return { key: "shared-index", text: "Reading the shared session index. Another viewer process owns indexing." };
   }
+  if (progress.activity === "waiting_for_files") {
+    return { key: "waiting-for-files", text: "Waiting for saved sessions to finish writing." };
+  }
+  if (progress.activity === "waiting_to_retry") {
+    return { key: "refresh-waiting", text: "Session index refresh scheduled." };
+  }
+  if (loadingDetails(progress)) {
+    return { key: "details", text: "Loading session details started." };
+  }
   if (progress.catalog.pending_providers.length > 0 || progress.activity === "catalog") {
     if (isTargetedCatalog(progress)) {
       return { key: "checking-changes", text: "Checking saved sessions for changes started." };
     }
     return { key: "finding-sessions", text: "Finding saved sessions started." };
   }
-  if (progress.body.pending_jobs > 0 || progress.activity === "body") {
-    return progress.activity === "waiting_to_retry"
-      ? {
-        key: "details-waiting",
-        text: "Session details are queued for the next batch.",
-      }
-      : { key: "details", text: "Loading session details started." };
-  }
-  if (progress.activity === "waiting_to_retry") {
-    return { key: "refresh-waiting", text: "Session index refresh scheduled." };
+  if (progress.body.pending_jobs > 0) {
+    return { key: "details-waiting", text: "Waiting to load saved session details." };
   }
   return { key: "up-to-date", text: "Session index is up to date." };
 }

@@ -1148,17 +1148,17 @@ impl ViewerService {
 
     // Reserve the identity before the cold source read. Release or a newer
     // request can cancel this ticket without waiting for another session's I/O.
-    let (ticket, gate) = {
+    let (ticket, gate, opening) = {
       let mut store = self.updates.lock().map_err(|_| "Update store lock poisoned")?;
       (
         store.begin_open(&request, &self.session_scope)?,
         store.gate(&request.session_key),
+        !store.subscriptions.contains_key(&request.subscription_id) && request.history_cursor.is_none(),
       )
     };
     let id = request.subscription_id.clone();
     let prepared = (|| {
-      self.validate_session_key(&request.session_key)?;
-      let locator = crate::model::decode_session_key(&request.session_key)?;
+      let locator = self.validated_session(&request.session_key, opening)?;
       if self.relay.covers(locator.provider) {
         self.relay.load(&locator)?;
       }

@@ -1,10 +1,8 @@
 //! Native filesystem watching for the indexed file-backed session providers.
 //!
-//! The index worker is the source of truth: filesystem notifications only
-//! decide whether it may safely inspect a known JSONL file directly or must
-//! fall back to its durable catalog pass. This module intentionally knows
-//! nothing about SQLite, session decoding, or Tauri events so it can stay
-//! small and testable.
+//! Filesystem notifications suggest individual JSONL reads or a complete
+//! scan. The index worker checks membership, identity and source revisions
+//! before committing changes.
 
 use std::{
   collections::{BTreeSet, HashMap, HashSet},
@@ -46,10 +44,9 @@ const NATIVE_WATCH_CHANNEL_CAPACITY: usize = 1_024;
 
 /// Work requested by a filesystem notification.
 ///
-/// `ChangedFiles` covers ordinary JSONL writes plus file creations that will
-/// be identity-checked by the indexer. An unfamiliar, moved, or replaced file
-/// fails that targeted check and immediately requests `FullCatalog`; this lets
-/// FSEvents' stale initial file-create records avoid a redundant startup scan.
+/// `ChangedFiles` covers appends and creations. The indexer verifies new
+/// identities under a configured root. Ambiguous moves and replacements
+/// require full reconciliation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WatchRequest {
   ChangedFiles(Vec<(ViewerProvider, PathBuf)>),

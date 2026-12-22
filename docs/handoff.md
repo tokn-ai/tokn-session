@@ -47,6 +47,9 @@ publish verified headers in batches. Codex can use recent Desktop paths
 before directory enumeration. File progress, usable rows and pending activity
 counts advance independently. A provisional row opens for reading and gains
 controls after reconciliation. Only a complete pass can remove missing files.
+One worker continuously drains ready details. It prioritizes opened sessions
+and live file changes, with regular turns for recent history. Provider progress
+persists across short checks and publication boundaries.
 On macOS a bounded kqueue also watches recent JSONL writes if FSEvents is quiet.
 The **Needs input**, **Running** and **Unread** queues filter indexed activity
 before pagination and include matching subagents directly. The sidebar shares
@@ -1801,13 +1804,13 @@ categories; it never reads provider storage or caches historical bodies.
 update does not reload the session list. The React client subscribes before it
 reads the snapshot and ignores an older revision that arrives afterward.
 
-A persistent bottom status bar describes the work in plain language: `Finding
-sessions`, `Checking for changes`, `Loading details`, `Queued`, or `Up to date`.
-`Finding sessions` is reserved for provider discovery; a watcher-led check of
-an already indexed Codex or Pi rollout file says `Checking for changes`.
-Its bell opens a
-non-modal operational center with every provider's state, readable warnings,
-and a durable `completed / total` detail count for current sessions.
+The footer and notification panel distinguish discovery, live checks and
+detail loading. A provider is `Queued` until its first read. Its `in_progress`
+flag keeps `Loading details` stable across commits and short checks while
+`active_provider` identifies the current read. The flag clears when only
+failed work remains or the queue drains. `Waiting for files` describes
+deferred writes. A pending queue by itself never schedules a retry.
+The panel shows readable warnings and cumulative `completed / total` counts.
 `session_progress` stores one row per provider. Transactional triggers maintain
 present and pending counts. Source cursors record provider revisions. A
 separate generation rejects stale writes from an earlier read.
@@ -1820,23 +1823,23 @@ provider scan.
 `indexed_sessions` is a read-only SQLite view that joins those fields onto every
 session row for diagnostics and future read-only consumers.
 
-After cataloging, reconciliation backfills bodies, bounded presentation
-metadata, and attention in newest-first batches of at most eight attempts.
-Provider fractions count present sessions with durable body baselines, including
-completed sources, so unchanged catalogs and restarts retain progress. Source
-changes can requeue sessions and removals reduce the inventory. Discarded stale
-attempts remain separate from completions; the notification's “This batch” metric
-describes only the current or latest pass. Live catalog activity preserves the
-body deadline, and an overdue body pass runs before more catalog/file work after
-allowing one full recovery catalog. Compressed archive eligibility is unchanged.
+SQLite owns pending work and durable completion counts. The worker rechecks
+priority before each detail read. An admitted session open comes first,
+followed by changed files and then newest history. Bounded hints resolve
+outside the first page by exact key. After three priority choices the next
+slot goes to the ordinary queue. Live header requests and ready details take
+turns. A watcher wake lets the current transaction finish before staging
+the change. Only committed details count toward completion. Source changes
+can requeue sessions and removals reduce the inventory.
 Codex and Pi session roots use
 the cross-platform `notify` watcher: an ordinary data or metadata change to an
 already indexed JSONL file reads only that file's header and stages only its
 body source. Notifications coalesce for 200 ms (with a one-second maximum
-batch age), so one appended record does not produce several reads. A created
-JSONL path receives that same identity-checked direct read; it commits only if
-it is the existing one-to-one source, while a new, moved, replaced, or unknown
-source immediately requests a complete catalog. A direct header read that races
+batch age), including while the worker drains ready details. After initial
+discovery, a new regular JSONL file under a configured root can be added
+directly. The transaction checks for an unseen path and session identity,
+including tombstones. Duplicate IDs and possible moves require a complete
+scan. New folders can establish presence but never absence. A header read that races
 a write retries that same source after one second, up to three times, before it
 uses the full recovery path. Remove, rename, directory, overflow/rescan, and
 source-identity events deliberately use complete cataloging, preserving atomic
@@ -1857,12 +1860,17 @@ JSONL files and six directories.
 OpenCode, ZCode, WorkBuddy, and DSH retain a ten-second *provider-local*
 catalog cadence, and a Codex/Pi root with no working native registration joins
 that subset. This preserves their update latency without repeatedly discovering
-large watched rollout trees. A successful detail batch yields for 150 ms.
-When work stalls, the scheduler waits five seconds before checking again.
+large watched rollout trees. The worker publishes after eight attempts or
+roughly 200 ms and continues immediately while work is ready. Busy progress
+events to the UI are limited to one per 150 ms. Routine checks from idle
+are coalesced before publication to avoid flashing the queue. A file that changes during
+a read or needs quiet time waits up to five seconds for another check.
+A newly staged generation bypasses that delay.
 For a batch of idle sessions, the host reads only the affected IDs. Changes
 to details outside an unfiltered page skip the list query unless they
 affect a visible ancestor or the page may have changed membership.
-Active Codex/Pi JSONL uses retained incremental readers; cold backfill keeps its
+The 32 retained Codex and Pi activity readers favor recent source writes
+so a run of older files cannot evict a live cursor. Cold backfill keeps its
 quiet-period and size limits. A body failure remains visible but is not retried each batch;
 a source-generation change or explicit retry makes it eligible again. When no
 body work is eligible, the one-second lease tick checks only SQLite's cheap data

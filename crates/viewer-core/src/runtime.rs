@@ -1,6 +1,6 @@
 use crate::{
-  model::{IndexWorkerError, ViewerProvider},
-  service::{IndexRefresh, SessionIndexWake, ViewerService},
+  model::{IndexActivity, IndexWorkerError, SessionIndexProgress, ViewerProvider},
+  service::{INDEX_PENDING_BODY_REFRESH_INTERVAL, IndexRefresh, SessionIndexWake, ViewerService},
   session_list::SessionListUpdate,
   watcher::{SessionFileWatcher, WatchRequest},
 };
@@ -491,7 +491,7 @@ impl ViewerRuntime {
     }));
     let (retry_sender, mut retry_receiver) = tokio::sync::mpsc::unbounded_channel();
     service.set_session_index_retry_sender(retry_sender);
-    let mut index_wakes = service.relay.index_wakes.subscribe();
+    let mut index_wakes = RelayIndexWakes::new(service.relay.index_wakes.subscribe());
     // Filesystem registration can block (FSEventStreamStart on macOS).
     // Serve cached pages and the UI immediately, while still establishing
     // watches before the scan which consumes the initial directory snapshot.
@@ -519,28 +519,10 @@ impl ViewerRuntime {
       }
     }));
     let scheduler_events = events.clone();
-    let mut progress_receiver = service.subscribe_session_index_progress();
-    let progress_events = events.clone();
-
-    // Progress is deliberately a separate event stream from
-    // `session-index-changed`: changing an active provider or remaining
-    // queue count must not make the sidebar reread SQLite. A new subscriber
-    // also receives the latest watch snapshot immediately.
-    tasks.push(tokio::spawn(async move {
-      let initial_progress = progress_receiver.borrow_and_update().clone();
-      let _ = emit(&progress_events, "session-index-progress", initial_progress);
-      while progress_receiver.changed().await.is_ok() {
-        let progress = progress_receiver.borrow_and_update().clone();
-        let busy = progress.catalog.discovery.is_some() || progress.body.pending_jobs > progress.body.batch_size;
-        let _ = emit(&progress_events, "session-index-progress", progress);
-        // One count-only update per file batch or completed detail would
-        // otherwise rerender every connected timeline dozens of times a second.
-        // The watch channel retains the newest value, including completion.
-        if busy {
-          tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-      }
-    }));
+    tasks.push(tokio::spawn(forward_index_progress(
+      service.subscribe_session_index_progress(),
+      events.clone(),
+    )));
 
     tasks.push(tokio::spawn(async move {
       if refresh_service.relay.status().settings.mode != crate::relay::RelayMode::External {
@@ -569,7 +551,7 @@ impl ViewerRuntime {
           lease = None;
           refresh_service.pause_native_index();
           while retry_receiver.try_recv().is_ok() {}
-          while index_wakes.try_recv().is_ok() {}
+          index_wakes.discard();
           tokio::time::sleep(Duration::from_secs(1)).await;
           continue;
         }
@@ -613,7 +595,7 @@ impl ViewerRuntime {
               // Followers never consume provider work. The owner has its own
               // watcher/feed; explicit retries use the shared generation file.
               while retry_receiver.try_recv().is_ok() {}
-              while index_wakes.try_recv().is_ok() {}
+              index_wakes.discard();
               tokio::time::sleep(Duration::from_secs(1)).await;
               continue;
             }
@@ -659,6 +641,9 @@ impl ViewerRuntime {
           match lock.retry_generation() {
             Ok(generation) if generation != retry_generation => {
               retry_generation = generation;
+              // The requester can be a different process following this
+              // lease. Only the owner can release its failed revisions.
+              refresh_service.allow_index_retries();
               pending_wake = Some(SessionIndexWake::FullCatalog);
             }
             Ok(_) => {}
@@ -670,9 +655,9 @@ impl ViewerRuntime {
         let unwatched_provider_catalog_due = now >= next_unwatched_provider_catalog_refresh;
         let changed_file_retry_due = next_changed_file_retry.is_some_and(|deadline| now >= deadline);
         let pending_body_due = pending_bodies.is_due(now);
-        let full_catalog_requested =
-          catalog_due || matches!(pending_wake.as_ref(), Some(SessionIndexWake::FullCatalog));
-        let body_before_catalog = pending_bodies.should_run_before_catalog(now, full_catalog_requested);
+        let headers_due =
+          catalog_due || changed_file_retry_due || pending_wake.is_some() || unwatched_provider_catalog_due;
+        let body_before_catalog = pending_bodies.should_run_before_catalog(now, headers_due);
         let work = if body_before_catalog {
           // Leave all catalog/file requests queued while this bounded body
           // pass runs. A busy live source must not starve older histories.
@@ -692,18 +677,18 @@ impl ViewerRuntime {
             .take()
             .or_else(|| pending_wake.take())
             .map(session_index_work_from_wake)
-        } else if let Some(wake) = pending_wake.take() {
-          Some(session_index_work_from_wake(wake))
         } else if unwatched_provider_catalog_due {
+          // A steady stream of appends cannot starve providers without a
+          // watcher. Keep pending file notifications for the following turn.
           let providers = providers_without_native_watch(&session_watcher);
           if providers.is_empty() {
             next_unwatched_provider_catalog_refresh = now + INDEX_FULL_CATALOG_RECOVERY_INTERVAL;
-            None
+            pending_wake.take().map(session_index_work_from_wake)
           } else {
             Some(SessionIndexWork::ProviderCatalog(providers))
           }
         } else {
-          None
+          pending_wake.take().map(session_index_work_from_wake)
         };
         if work.is_none() && !pending_body_due {
           match refresh_service.observe_shared_index_change() {
@@ -740,7 +725,10 @@ impl ViewerRuntime {
         let body_refresh = work.is_none();
         let service = refresh_service.clone();
         let worker_lease = lease.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        service
+          .index_priorities
+          .set_headers_pending(body_refresh && headers_due);
+        let mut task = tokio::task::spawn_blocking(move || {
           // Aborting an async runtime cannot stop a blocking scan. Retain the
           // lease until that scan has actually finished writing.
           let _lease = worker_lease;
@@ -750,12 +738,24 @@ impl ViewerRuntime {
             Some(SessionIndexWork::ChangedFiles(paths)) => service.refresh_changed_file_catalogs(paths),
             None => service.refresh_pending_session_index_automated(),
           }
-        })
-        .await;
+        });
+        let result = if body_refresh && !headers_due {
+          // Listen during a read as well as between publications. Never drop
+          // the blocking worker or its lease on a higher-priority wake.
+          tokio::select! {
+            result = &mut task => result,
+            wake = next_index_wake(&mut retry_receiver, &mut session_watcher, &mut index_wakes) => {
+              merge_session_index_wake(&mut pending_wake, wake);
+              refresh_service.index_priorities.set_headers_pending(true);
+              refresh_service.relay.wake_sources().await;
+              task.await
+            }
+          }
+        } else {
+          task.await
+        };
         if body_refresh {
-          // Failures also receive a cooldown, without changing the catalog
-          // retry deadlines established by their own passes.
-          let advanced = matches!(&result, Ok(Ok(refresh)) if !refresh.updated_session_keys.is_empty());
+          let advanced = matches!(&result, Ok(Ok(refresh)) if !refresh.waiting_for_files);
           pending_bodies.finish_body_refresh(Instant::now(), advanced);
         }
         match result {
@@ -812,11 +812,12 @@ impl ViewerRuntime {
               // membership shortly.
               consecutive_catalog_retries = 0;
               consecutive_changed_file_retries = 0;
-              next_full_catalog_refresh = Instant::now() + INDEX_CATALOG_RETRY_INTERVAL;
+              next_full_catalog_refresh = next_full_catalog_refresh.min(Instant::now() + INDEX_CATALOG_RETRY_INTERVAL);
               delayed_changed_file_wake = None;
               next_changed_file_retry = None;
             } else if !refresh.retry_changed_file_paths.is_empty()
-              && consecutive_changed_file_retries < MAX_CONSECUTIVE_CHANGED_FILE_RETRIES
+              && (next_changed_file_retry.is_some()
+                || consecutive_changed_file_retries < MAX_CONSECUTIVE_CHANGED_FILE_RETRIES)
             {
               // An ordinary append happened during the tiny direct-header
               // read window. Recheck that one known file shortly instead of
@@ -825,20 +826,29 @@ impl ViewerRuntime {
                 &mut delayed_changed_file_wake,
                 SessionIndexWake::ChangedFiles(refresh.retry_changed_file_paths.clone()),
               );
-              consecutive_changed_file_retries += 1;
-              next_changed_file_retry = Some(Instant::now() + INDEX_CATALOG_RETRY_INTERVAL);
+              // Other sessions can complete many times before this deadline.
+              // Count attempts, never observations of the same stale revision.
+              if next_changed_file_retry.is_none() {
+                consecutive_changed_file_retries += 1;
+                next_changed_file_retry = Some(Instant::now() + INDEX_CATALOG_RETRY_INTERVAL);
+              }
             } else if !refresh.retry_changed_file_paths.is_empty() {
               // If a file never stays still long enough for a direct header
               // snapshot, avoid a permanent one-second target loop. The
               // full catalog's per-source cursor checks remain the bounded
               // recovery path.
               consecutive_changed_file_retries = 0;
-              next_full_catalog_refresh = Instant::now() + INDEX_CATALOG_RETRY_INTERVAL;
-            } else if !full_catalog {
+              next_full_catalog_refresh = next_full_catalog_refresh.min(Instant::now() + INDEX_CATALOG_RETRY_INTERVAL);
+            } else if !body_refresh && next_changed_file_retry.is_none() {
               consecutive_changed_file_retries = 0;
             }
-            pending_bodies.update_pending(refresh.has_pending_body_jobs, Instant::now());
-            let needs_retry = session_index_needs_retry(&refresh);
+            pending_bodies.update_pending(
+              refresh.has_pending_body_jobs,
+              !body_refresh && refresh.changed && !refresh.waiting_for_files,
+              Instant::now(),
+            );
+            let needs_retry = refresh.needs_retry();
+            let details_pending = refresh.has_pending_body_jobs;
             publish_index_refresh(&refresh_service, &scheduler_events, refresh).await;
             let until_full_catalog = next_full_catalog_refresh.saturating_duration_since(Instant::now());
             let until_unwatched_provider_catalog =
@@ -850,10 +860,16 @@ impl ViewerRuntime {
             let body_or_catalog_delay = pending_bodies
               .delay(Instant::now())
               .map_or(until_catalog, |body| body.min(until_catalog));
-            let delay = body_or_catalog_delay.min(until_changed_file_retry);
-            if needs_retry {
-              refresh_service.settle_session_index_waiting_to_retry_after_refresh(retry_at_ms_after(delay));
+            let delay = if pending_wake.is_some() {
+              Duration::ZERO
             } else {
+              body_or_catalog_delay.min(until_changed_file_retry)
+            };
+            if needs_retry {
+              refresh_service.settle_session_index_waiting_to_retry_after_refresh(retry_at_ms_after(
+                until_catalog.min(until_changed_file_retry),
+              ));
+            } else if !details_pending {
               refresh_service.settle_session_index_idle_after_refresh();
             }
             if let Some(wake) = wait_for_session_index_work(
@@ -970,6 +986,42 @@ impl ViewerRuntime {
   }
 }
 
+/// Sample only the progress channel. SQLite commits, list updates and live
+/// session notifications never wait on this presentation timer.
+async fn forward_index_progress(
+  mut receiver: tokio::sync::watch::Receiver<SessionIndexProgress>,
+  events: broadcast::Sender<ViewerEvent>,
+) {
+  const INTERVAL: Duration = Duration::from_millis(150);
+  let initial = receiver.borrow_and_update().clone();
+  let at_rest = |activity| matches!(activity, IndexActivity::Idle | IndexActivity::WaitingForFiles);
+  let mut idle = at_rest(initial.activity);
+  let _ = emit(&events, "session-index-progress", initial);
+  while receiver.changed().await.is_ok() {
+    // A routine append typically finishes before one UI tick. Coalesce its
+    // header, queued, reading and completed snapshots into the latest state.
+    // First discovery, manual retry and failures remain immediately visible.
+    let routine = idle && {
+      let next = receiver.borrow();
+      next.is_refreshing
+        && next.catalog.pending_providers.is_empty()
+        && next.catalog.discovery.is_none()
+        && next.body.pending_jobs <= next.body.batch_size
+        && next.worker_error.is_none()
+    };
+    if routine {
+      tokio::time::sleep(INTERVAL).await;
+    }
+    let progress = receiver.borrow_and_update().clone();
+    let busy = progress.is_refreshing;
+    idle = at_rest(progress.activity);
+    let _ = emit(&events, "session-index-progress", progress);
+    if busy {
+      tokio::time::sleep(INTERVAL).await;
+    }
+  }
+}
+
 fn emit_changed_relay_status(
   events: &broadcast::Sender<ViewerEvent>,
   previous: &mut Option<crate::relay::RelayStatus>,
@@ -991,10 +1043,6 @@ const INDEX_FULL_CATALOG_RECOVERY_INTERVAL: Duration = Duration::from_secs(5 * 6
 /// rollout tree from being rediscovered just to notice a SQLite- or
 /// compressed-log-backed provider update.
 const INDEX_UNWATCHED_PROVIDER_CATALOG_INTERVAL: Duration = Duration::from_secs(10);
-const INDEX_PENDING_BODY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-// Yield to file changes and interactive work between successful batches.
-// Quieting files and failed passes keep the longer retry delay.
-const BODY_BATCH_YIELD: Duration = Duration::from_millis(150);
 const INDEX_CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONSECUTIVE_CATALOG_RETRIES: u8 = 2;
 const MAX_CONSECUTIVE_CHANGED_FILE_RETRIES: u8 = 3;
@@ -1003,9 +1051,8 @@ const MAX_CONSECUTIVE_CHANGED_FILE_RETRIES: u8 = 3;
 const RELAY_INDEX_QUIET_PERIOD: Duration = Duration::from_millis(200);
 const RELAY_INDEX_MAX_BATCH_AGE: Duration = Duration::from_secs(1);
 
-/// Body work owns its deadline independently of live catalog activity. An
-/// initial or explicit full catalog may go first once, but repeated recovery
-/// requests must then yield a slot to an already overdue body pass.
+/// Alternate live header requests and ready details when both are busy.
+/// A publication boundary never imposes a delay on eligible work.
 struct PendingBodySchedule {
   pending: bool,
   next_refresh: Instant,
@@ -1029,11 +1076,11 @@ impl PendingBodySchedule {
     self.yielded_to_catalog = false;
   }
 
-  fn should_run_before_catalog(&mut self, now: Instant, full_catalog_requested: bool) -> bool {
+  fn should_run_before_catalog(&mut self, now: Instant, headers_due: bool) -> bool {
     if !self.is_due(now) {
       return false;
     }
-    if full_catalog_requested && !self.yielded_to_catalog {
+    if headers_due && !self.yielded_to_catalog {
       self.yielded_to_catalog = true;
       return false;
     }
@@ -1041,18 +1088,17 @@ impl PendingBodySchedule {
   }
 
   fn finish_body_refresh(&mut self, now: Instant, advanced: bool) {
-    self.next_refresh = now
-      + if advanced {
-        BODY_BATCH_YIELD
-      } else {
-        INDEX_PENDING_BODY_REFRESH_INTERVAL
-      };
+    self.next_refresh = if advanced {
+      now
+    } else {
+      now + INDEX_PENDING_BODY_REFRESH_INTERVAL
+    };
     self.yielded_to_catalog = false;
   }
 
-  fn update_pending(&mut self, pending: bool, now: Instant) {
-    if pending && !self.pending {
-      self.next_refresh = now + BODY_BATCH_YIELD;
+  fn update_pending(&mut self, pending: bool, new_work: bool, now: Instant) {
+    if pending && (!self.pending || new_work) {
+      self.next_refresh = now;
     }
     if !pending {
       self.yielded_to_catalog = false;
@@ -1073,13 +1119,6 @@ fn retry_at_ms_after(delay: Duration) -> Option<i64> {
     .as_millis()
     .try_into()
     .ok()
-}
-
-fn session_index_needs_retry(refresh: &IndexRefresh) -> bool {
-  refresh.has_pending_body_jobs
-    || refresh.retry_catalog_soon
-    || !refresh.retry_changed_file_paths.is_empty()
-    || refresh.has_catalog_errors
 }
 
 /// A complete catalog must retry promptly when a provider could not be read
@@ -1154,13 +1193,6 @@ fn drain_session_index_wakes(
   }
 }
 
-enum SessionIndexWaitSignal {
-  TimedOut,
-  Scheduler(Option<SessionIndexWake>),
-  Relay(Result<(ViewerProvider, PathBuf), broadcast::error::RecvError>),
-  Watcher(Option<WatchRequest>),
-}
-
 /// One pass selected by the scheduler. Provider-local discovery preserves the
 /// pre-watcher update cadence for SQLite and compressed-log providers without
 /// making an active Codex/Pi append pay for a whole inventory scan.
@@ -1205,104 +1237,128 @@ fn index_wake_from_relay(
   }
 }
 
+/// Keep the debounce window across worker turns. In particular a ready
+/// detail queue must not flush a live stream once per publication. The
+/// scheduler can cancel `ready` safely because each receive is recorded
+/// before the next await.
+struct RelayIndexWakes {
+  receiver: broadcast::Receiver<(ViewerProvider, PathBuf)>,
+  pending: Option<SessionIndexWake>,
+  deadline: tokio::time::Instant,
+  max_deadline: tokio::time::Instant,
+}
+
+impl RelayIndexWakes {
+  fn new(receiver: broadcast::Receiver<(ViewerProvider, PathBuf)>) -> Self {
+    let now = tokio::time::Instant::now();
+    Self {
+      receiver,
+      pending: None,
+      deadline: now,
+      max_deadline: now,
+    }
+  }
+
+  fn discard(&mut self) {
+    self.pending = None;
+    self.receiver = self.receiver.resubscribe();
+  }
+
+  async fn ready(&mut self) {
+    loop {
+      let hint = if self.pending.is_none() {
+        self.receiver.recv().await
+      } else if tokio::time::Instant::now() >= self.deadline {
+        return;
+      } else {
+        tokio::select! {
+          biased;
+          _ = tokio::time::sleep_until(self.deadline) => return,
+          hint = self.receiver.recv() => hint,
+        }
+      };
+      if matches!(hint, Err(broadcast::error::RecvError::Closed)) {
+        if self.pending.is_some() {
+          return;
+        }
+        return std::future::pending().await;
+      }
+      if let Some(wake) = index_wake_from_relay(hint) {
+        let now = tokio::time::Instant::now();
+        if self.pending.is_none() {
+          self.max_deadline = now + RELAY_INDEX_MAX_BATCH_AGE;
+        }
+        self.deadline = (now + RELAY_INDEX_QUIET_PERIOD).min(self.max_deadline);
+        merge_session_index_wake(&mut self.pending, wake);
+      }
+    }
+  }
+
+  fn flush_into(&mut self, current: &mut Option<SessionIndexWake>) {
+    if let Some(wake) = self.pending.take() {
+      merge_session_index_wake(current, wake);
+    }
+    // Only drain the batch already queued. New arrivals belong to the
+    // next bounded wait even if a provider streams continuously.
+    for _ in 0..self.receiver.len() {
+      let hint = match self.receiver.try_recv() {
+        Ok(hint) => hint,
+        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+        Err(_) => break,
+      };
+      if let Some(wake) = index_wake_from_relay(Ok(hint)) {
+        merge_session_index_wake(current, wake);
+      }
+    }
+  }
+}
+
+async fn next_index_wake(
+  receiver: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIndexWake>,
+  watcher: &mut Option<SessionFileWatcher>,
+  relay: &mut RelayIndexWakes,
+) -> SessionIndexWake {
+  let mut current = tokio::select! {
+    biased;
+    Some(wake) = next_header_wake(receiver, watcher) => Some(wake),
+    _ = relay.ready() => None,
+  };
+  drain_session_index_wakes(receiver, &mut current);
+  relay.flush_into(&mut current);
+  current.expect("a ready watcher, scheduler or Relay batch always carries a wake")
+}
+
 async fn wait_for_session_index_work(
   receiver: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIndexWake>,
   watcher: &mut Option<SessionFileWatcher>,
-  relay: &mut broadcast::Receiver<(ViewerProvider, PathBuf)>,
+  relay: &mut RelayIndexWakes,
   delay: Duration,
 ) -> Option<SessionIndexWake> {
-  let scheduled_deadline = tokio::time::Instant::now() + delay;
-  let mut batch_deadline = None;
-  let mut quiet_deadline = None;
-  let mut current = None;
-  loop {
-    let deadline = batch_deadline
-      .into_iter()
-      .chain(quiet_deadline)
-      .fold(scheduled_deadline, tokio::time::Instant::min);
-    let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let signal = next_session_index_signal(receiver, watcher, relay, wait).await;
-    match signal {
-      SessionIndexWaitSignal::TimedOut => break,
-      SessionIndexWaitSignal::Scheduler(Some(request)) => {
-        // Explicit retry requests and mandatory recovery never wait for a
-        // stream to become quiet.
-        merge_session_index_wake(&mut current, request);
-        break;
+  // Poll inputs even with a permanently ready backlog. Zero never creates
+  // a timer or cuts short the Relay quiet period.
+  tokio::select! {
+    biased;
+    wake = next_index_wake(receiver, watcher, relay) => Some(wake),
+    _ = async { if !delay.is_zero() { tokio::time::sleep(delay).await } } => {
+      let mut pending = None;
+      if !delay.is_zero() {
+        relay.flush_into(&mut pending);
       }
-      SessionIndexWaitSignal::Scheduler(None) => {
-        // Shutdown normally stops the runtime too. Avoid spinning if its
-        // sender disappears just before that happens.
-        if current.is_none() {
-          tokio::time::sleep(wait).await;
-        }
-        break;
-      }
-      SessionIndexWaitSignal::Relay(hint) => {
-        if matches!(hint, Err(broadcast::error::RecvError::Closed)) {
-          if current.is_none() {
-            tokio::time::sleep(wait).await;
-          }
-          break;
-        }
-        if let Some(wake) = index_wake_from_relay(hint) {
-          merge_session_index_wake(&mut current, wake);
-          let now = tokio::time::Instant::now();
-          batch_deadline.get_or_insert(now + RELAY_INDEX_MAX_BATCH_AGE);
-          quiet_deadline = Some(now + RELAY_INDEX_QUIET_PERIOD);
-        }
-      }
-      SessionIndexWaitSignal::Watcher(request) => {
-        let wake = index_wake_from_watcher(request, watcher);
-        merge_session_index_wake(&mut current, wake);
-        // A file watcher already debounced its batch. It can join a pending
-        // Relay batch, but does not restart that batch's quiet period.
-        if batch_deadline.is_none() || matches!(current, Some(SessionIndexWake::FullCatalog)) {
-          break;
-        }
-      }
-    }
-    // An always-ready Relay stream must still yield at the maximum batch age
-    // or a scheduled recovery deadline; select fairness is not a time bound.
-    if tokio::time::Instant::now() >= deadline {
-      break;
+      pending
     }
   }
-  drain_session_index_wakes(receiver, &mut current);
-  // Drain only the batch already queued. New arrivals belong to the next
-  // bounded wait rather than extending a busy stream past its deadline.
-  for _ in 0..relay.len() {
-    let wake = match relay.try_recv() {
-      Ok(hint) => index_wake_from_relay(Ok(hint)),
-      Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-      Err(_) => break,
-    };
-    if let Some(wake) = wake {
-      merge_session_index_wake(&mut current, wake);
-    }
-  }
-  current
 }
 
-async fn next_session_index_signal(
+async fn next_header_wake(
   receiver: &mut tokio::sync::mpsc::UnboundedReceiver<SessionIndexWake>,
   watcher: &mut Option<SessionFileWatcher>,
-  relay: &mut broadcast::Receiver<(ViewerProvider, PathBuf)>,
-  delay: Duration,
-) -> SessionIndexWaitSignal {
-  if let Some(file_watcher) = watcher.as_mut() {
-    tokio::select! {
-      _ = tokio::time::sleep(delay) => SessionIndexWaitSignal::TimedOut,
-      request = receiver.recv() => SessionIndexWaitSignal::Scheduler(request),
-      hint = relay.recv() => SessionIndexWaitSignal::Relay(hint),
-      request = file_watcher.next_request() => SessionIndexWaitSignal::Watcher(request),
-    }
-  } else {
-    tokio::select! {
-      _ = tokio::time::sleep(delay) => SessionIndexWaitSignal::TimedOut,
-      request = receiver.recv() => SessionIndexWaitSignal::Scheduler(request),
-      hint = relay.recv() => SessionIndexWaitSignal::Relay(hint),
-    }
+) -> Option<SessionIndexWake> {
+  let Some(file_watcher) = watcher.as_mut() else {
+    return receiver.recv().await;
+  };
+  tokio::select! {
+    request = receiver.recv() => request,
+    request = file_watcher.next_request() => Some(index_wake_from_watcher(request, watcher)),
   }
 }
 
@@ -1355,8 +1411,7 @@ mod tests {
   use super::{
     INDEX_PENDING_BODY_REFRESH_INTERVAL, IndexRefresh, PendingBodySchedule, SessionIndexWake,
     full_catalog_needs_prompt_retry, index_wake_from_relay, index_wake_from_watch_request, merge_session_index_wake,
-    session_index_needs_retry, session_index_path_for_home, wait_for_session_index_work,
-    watcher_wake_after_backend_failure,
+    session_index_path_for_home, wait_for_session_index_work, watcher_wake_after_backend_failure,
   };
   use crate::{model::ViewerProvider, watcher::WatchRequest};
 
@@ -1493,25 +1548,50 @@ mod tests {
     assert!(receiver.try_recv().is_err());
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn short_live_checks_publish_the_final_state_without_flashing_the_queue() {
+    let mut state = super::SessionIndexProgress::initial(8);
+    state.catalog.pending_providers.clear();
+    let (sender, receiver) = tokio::sync::watch::channel(state.clone());
+    let (events, mut updates) = tokio::sync::broadcast::channel(8);
+    let task = tokio::spawn(super::forward_index_progress(receiver, events));
+    assert_eq!(updates.recv().await.unwrap().payload["activity"], "idle");
+    state.activity = super::IndexActivity::Catalog;
+    state.is_refreshing = true;
+    sender.send_replace(state.clone());
+    tokio::task::yield_now().await;
+    state.activity = super::IndexActivity::Body;
+    state.body.pending_jobs = 1;
+    sender.send_replace(state.clone());
+    tokio::task::yield_now().await;
+    assert!(updates.try_recv().is_err());
+    state.activity = super::IndexActivity::Idle;
+    state.is_refreshing = false;
+    state.body.pending_jobs = 0;
+    state.revision = "3".into();
+    sender.send_replace(state);
+    let finished = updates.recv().await.unwrap();
+    assert_eq!(finished.payload["revision"], "3");
+    assert_eq!(finished.payload["activity"], "idle");
+    assert!(updates.try_recv().is_err());
+    drop(sender);
+    task.await.unwrap();
+  }
+
   #[test]
-  fn live_catalog_refreshes_do_not_postpone_queued_bodies() {
+  fn ready_bodies_drain_without_a_timer_and_take_turns_with_live_changes() {
     let started = Instant::now();
     let mut schedule = PendingBodySchedule::new(false, started);
-    schedule.update_pending(true, started);
-    for ms in [20, 50, 100] {
-      let now = started + Duration::from_millis(ms);
-      schedule.update_pending(true, now);
-      assert!(!schedule.should_run_before_catalog(now, false));
-      assert_eq!(
-        schedule.delay(now),
-        Some(super::BODY_BATCH_YIELD - Duration::from_millis(ms))
-      );
+    schedule.update_pending(true, true, started);
+    for _ in 0..100 {
+      assert_eq!(schedule.delay(started), Some(Duration::ZERO));
+      assert!(schedule.should_run_before_catalog(started, false));
+      schedule.finish_body_refresh(started, true);
+      assert!(!schedule.should_run_before_catalog(started, true));
+      schedule.update_pending(true, true, started);
+      assert!(schedule.should_run_before_catalog(started, true));
+      schedule.finish_body_refresh(started, true);
     }
-    let due = started + super::BODY_BATCH_YIELD;
-    schedule.update_pending(true, due);
-    assert!(schedule.should_run_before_catalog(due, false));
-    schedule.finish_body_refresh(due, true);
-    assert_eq!(schedule.delay(due), Some(super::BODY_BATCH_YIELD));
   }
 
   #[test]
@@ -1522,19 +1602,17 @@ mod tests {
 
     // Even a long initial scan leaves the already queued body pass due.
     let catalog_finished = started + Duration::from_secs(20);
-    schedule.update_pending(true, catalog_finished);
+    schedule.update_pending(true, true, catalog_finished);
     assert!(schedule.should_run_before_catalog(catalog_finished, true));
 
     schedule.finish_body_refresh(catalog_finished, true);
     assert!(!schedule.should_run_before_catalog(catalog_finished, true));
-    let due = catalog_finished + super::BODY_BATCH_YIELD;
-    assert!(!schedule.should_run_before_catalog(due, true));
-    assert!(schedule.should_run_before_catalog(due, true));
+    assert!(schedule.should_run_before_catalog(catalog_finished, true));
 
     // Taking over the index lease always reconciles the catalog first,
     // including after this runtime previously yielded a recovery slot.
     schedule.require_initial_catalog();
-    assert!(!schedule.should_run_before_catalog(due, true));
+    assert!(!schedule.should_run_before_catalog(catalog_finished, true));
   }
 
   #[test]
@@ -1546,7 +1624,7 @@ mod tests {
 
     for seconds in 1..5 {
       let now = started + Duration::from_secs(seconds);
-      schedule.update_pending(true, now);
+      schedule.update_pending(true, false, now);
       assert!(!schedule.should_run_before_catalog(now, true));
       assert_eq!(schedule.delay(now), Some(Duration::from_secs(5 - seconds)));
     }
@@ -1555,19 +1633,16 @@ mod tests {
   }
 
   #[test]
-  fn newly_discovered_work_gets_its_own_body_deadline() {
+  fn newly_discovered_work_wakes_a_quiet_queue_immediately() {
     let started = Instant::now();
     let mut schedule = PendingBodySchedule::new(true, started);
-    assert!(!schedule.should_run_before_catalog(started, true));
-    schedule.update_pending(false, started);
-    assert_eq!(schedule.delay(started), None);
-
-    let discovered = started + Duration::from_secs(30);
-    schedule.update_pending(true, discovered);
-    assert_eq!(schedule.delay(discovered), Some(super::BODY_BATCH_YIELD));
-    let due = discovered + super::BODY_BATCH_YIELD;
-    assert!(!schedule.should_run_before_catalog(due, true));
-    assert!(schedule.should_run_before_catalog(due, true));
+    schedule.finish_body_refresh(started, false);
+    let discovered = started + Duration::from_millis(10);
+    assert!(!schedule.is_due(discovered));
+    schedule.update_pending(true, true, discovered);
+    assert_eq!(schedule.delay(discovered), Some(Duration::ZERO));
+    schedule.update_pending(false, false, discovered);
+    assert_eq!(schedule.delay(discovered), None);
   }
 
   #[tokio::test]
@@ -1613,9 +1688,45 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn busy_worker_polls_live_and_manual_wakes_without_advancing_time() {
+    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (relay_tx, relay_rx) = tokio::sync::broadcast::channel(8);
+    let mut relay_rx = super::RelayIndexWakes::new(relay_rx);
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+      wait_for_session_index_work(&mut retry_rx, &mut None, &mut relay_rx, Duration::ZERO).await,
+      None
+    );
+    let file = PathBuf::from("live.jsonl");
+    for _ in 0..12 {
+      relay_tx.send((ViewerProvider::Codex, file.clone())).unwrap();
+      assert_eq!(
+        wait_for_session_index_work(&mut retry_rx, &mut None, &mut relay_rx, Duration::ZERO).await,
+        None
+      );
+    }
+    assert_eq!(tokio::time::Instant::now(), start);
+    tokio::time::advance(super::RELAY_INDEX_QUIET_PERIOD).await;
+    assert_eq!(
+      wait_for_session_index_work(&mut retry_rx, &mut None, &mut relay_rx, Duration::ZERO).await,
+      Some(SessionIndexWake::ChangedFiles(BTreeMap::from([(
+        ViewerProvider::Codex,
+        BTreeSet::from([file])
+      )])))
+    );
+    retry_tx.send(SessionIndexWake::FullCatalog).unwrap();
+    assert_eq!(
+      wait_for_session_index_work(&mut retry_rx, &mut None, &mut relay_rx, Duration::ZERO).await,
+      Some(SessionIndexWake::FullCatalog)
+    );
+    assert_eq!(start.elapsed(), super::RELAY_INDEX_QUIET_PERIOD);
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn relay_event_burst_produces_one_deduplicated_index_pass() {
     let (_retry_tx, mut retry_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (relay_tx, mut relay_rx) = tokio::sync::broadcast::channel(256);
+    let (relay_tx, relay_rx) = tokio::sync::broadcast::channel(256);
+    let mut relay_rx = super::RelayIndexWakes::new(relay_rx);
     let paths = [
       PathBuf::from("/sessions/first.jsonl"),
       PathBuf::from("/sessions/second.jsonl"),
@@ -1650,7 +1761,8 @@ mod tests {
   #[tokio::test(start_paused = true)]
   async fn continuous_relay_hints_yield_at_the_maximum_batch_age() {
     let (_retry_tx, mut retry_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (relay_tx, mut relay_rx) = tokio::sync::broadcast::channel(256);
+    let (relay_tx, relay_rx) = tokio::sync::broadcast::channel(256);
+    let mut relay_rx = super::RelayIndexWakes::new(relay_rx);
     let producer = tokio::spawn(async move {
       loop {
         relay_tx
@@ -1669,7 +1781,8 @@ mod tests {
   #[tokio::test(start_paused = true)]
   async fn relay_batch_does_not_postpone_a_scheduled_deadline() {
     let (_retry_tx, mut retry_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (relay_tx, mut relay_rx) = tokio::sync::broadcast::channel(256);
+    let (relay_tx, relay_rx) = tokio::sync::broadcast::channel(256);
+    let mut relay_rx = super::RelayIndexWakes::new(relay_rx);
     relay_tx
       .send((ViewerProvider::Codex, PathBuf::from("/sessions/active.jsonl")))
       .unwrap();
@@ -1682,7 +1795,8 @@ mod tests {
   #[tokio::test(start_paused = true)]
   async fn explicit_recovery_interrupts_and_subsumes_a_relay_batch() {
     let (retry_tx, mut retry_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (relay_tx, mut relay_rx) = tokio::sync::broadcast::channel(256);
+    let (relay_tx, relay_rx) = tokio::sync::broadcast::channel(256);
+    let mut relay_rx = super::RelayIndexWakes::new(relay_rx);
     relay_tx
       .send((ViewerProvider::Codex, PathBuf::from("/sessions/active.jsonl")))
       .unwrap();
@@ -1708,11 +1822,21 @@ mod tests {
 
   #[test]
   fn scheduler_keeps_catalog_failures_in_a_waiting_state() {
-    assert!(session_index_needs_retry(&IndexRefresh {
-      has_catalog_errors: true,
-      ..Default::default()
-    }));
-    assert!(!session_index_needs_retry(&IndexRefresh::default()));
+    assert!(
+      IndexRefresh {
+        has_catalog_errors: true,
+        ..Default::default()
+      }
+      .needs_retry()
+    );
+    assert!(!IndexRefresh::default().needs_retry());
+    assert!(
+      !IndexRefresh {
+        has_pending_body_jobs: true,
+        ..Default::default()
+      }
+      .needs_retry()
+    );
   }
 
   #[test]
@@ -1730,13 +1854,16 @@ mod tests {
 
   #[test]
   fn scheduler_keeps_a_changed_file_retry_visible() {
-    assert!(session_index_needs_retry(&IndexRefresh {
-      retry_changed_file_paths: BTreeMap::from([(
-        ViewerProvider::Codex,
-        BTreeSet::from([PathBuf::from("/sessions/codex/active.jsonl")]),
-      )]),
-      ..Default::default()
-    }));
+    assert!(
+      IndexRefresh {
+        retry_changed_file_paths: BTreeMap::from([(
+          ViewerProvider::Codex,
+          BTreeSet::from([PathBuf::from("/sessions/codex/active.jsonl")]),
+        )]),
+        ..Default::default()
+      }
+      .needs_retry()
+    );
   }
 
   #[test]

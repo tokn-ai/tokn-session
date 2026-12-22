@@ -2,7 +2,8 @@ use std::{path::PathBuf, time::SystemTime};
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileVersion {
   pub length: u64,
-  modified: SystemTime,
+  /// The source's write time, independent of when a reader last ran.
+  pub modified: SystemTime,
   #[cfg(unix)]
   pub identity: (u64, u64),
 }

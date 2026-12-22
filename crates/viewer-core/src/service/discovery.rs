@@ -18,6 +18,48 @@ const MAX_PUBLISH_INTERVAL: Duration = Duration::from_secs(4);
 const PREVIEW_FILE_BYTES: u64 = 1024 * 1024;
 const PREVIEW_TOTAL_BYTES: u64 = 4 * PREVIEW_FILE_BYTES;
 
+/// A live hint does not grant permission to open a new path. Require an
+/// ordinary JSONL file reached directly beneath a configured discovery root.
+/// Aliases, moves and incomplete identities stay with full reconciliation.
+pub(super) fn new_file_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
+  if path.extension() != Some(std::ffi::OsStr::new("jsonl")) || !path.is_absolute() {
+    return false;
+  }
+  roots.iter().any(|root| {
+    let Ok(relative) = path.strip_prefix(root) else {
+      return false;
+    };
+    if !relative
+      .components()
+      .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+      return false;
+    }
+    let (Ok(root), Ok(file)) = (root.canonicalize(), path.canonicalize()) else {
+      return false;
+    };
+    file == root.join(relative) && file.is_file()
+  })
+}
+
+impl ViewerService {
+  /// Watchers can observe creation before the writer finishes the first
+  /// record. Never admit a filename fallback as a verified session.
+  pub(super) fn new_file_header(&self, provider: ViewerProvider, path: &Path) -> Option<(SessionHeader, String)> {
+    let cursor = source_cursor(provider, path).ok()?;
+    let header = self.repository.session_header_at_path(provider, path).ok()?;
+    if header.path != path
+      || header.id.is_empty()
+      || header.timestamp.is_none()
+      || header.updated_at_ms.is_none()
+      || validate_session_header(provider, &header).is_err()
+    {
+      return None;
+    }
+    Some((header, cursor))
+  }
+}
+
 struct FirstScan<'a> {
   service: &'a ViewerService,
   provider: ViewerProvider,

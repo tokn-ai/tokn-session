@@ -1,6 +1,9 @@
 //! Compact body projection: attention, latest assistant line, and turn state.
 //! JSONL readers retain decoding cursors, never completed transcript records.
-use std::{collections::HashMap, time::Instant};
+use std::{
+  collections::HashMap,
+  time::{Instant, SystemTime},
+};
 
 use tokn_session_core::{AgentEvent, Provider, Role};
 #[cfg(test)]
@@ -15,6 +18,7 @@ use crate::{
 };
 
 const MAX_QUESTION_STATE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ACTIVITY_READERS: usize = 32;
 
 enum Reader {
   Codex(Box<tokn_session_codex::CodexHistoryProjectionReader>),
@@ -26,6 +30,22 @@ struct Entry {
   activity: Activity,
   version: Vec<Option<FileVersion>>,
   used: Instant,
+}
+
+impl Entry {
+  /// Backfill may inspect hundreds of old files between two appends to a
+  /// large live rollout. Retain cursors by source recency, using read time
+  /// only to break ties on filesystems with coarse timestamps.
+  fn recency(&self) -> (Option<SystemTime>, Instant) {
+    (
+      self
+        .version
+        .first()
+        .and_then(Option::as_ref)
+        .map(|version| version.modified),
+      self.used,
+    )
+  }
 }
 
 #[derive(Default)]
@@ -164,17 +184,14 @@ impl ActivityReaders {
     entry.version = version;
     entry.used = Instant::now();
     let activity = entry.activity.clone();
-    // Only hot sources need a cursor. Cold entries can be reconstructed from
-    // provider history without keeping thousands of normalizers resident.
-    if self.entries.len() >= 32 {
-      if let Some(oldest) = self
-        .entries
-        .iter()
-        .min_by_key(|(_, e)| e.used)
-        .map(|(key, _)| key.clone())
-      {
-        self.entries.remove(&oldest);
+    if self.entries.len() >= MAX_ACTIVITY_READERS
+      && let Some((key, oldest)) = self.entries.iter().min_by_key(|(_, e)| e.recency())
+    {
+      if entry.recency() <= oldest.recency() {
+        return Ok(activity);
       }
+      let key = key.clone();
+      self.entries.remove(&key);
     }
     self.entries.insert(locator.clone(), entry);
     Ok(activity)
@@ -655,6 +672,56 @@ mod tests {
     ] {
       assert!(ActivitySummary::parse(Some(marker)).is_none());
     }
+  }
+
+  #[test]
+  fn old_backfill_cannot_evict_a_live_append_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let mut readers = ActivityReaders::default();
+    let create = |id: &str, age: u64| {
+      let source_path = root.path().join(format!("{id}.jsonl"));
+      let mut file = std::fs::File::create(&source_path).unwrap();
+      writeln!(file, "{}", json!({"type":"session_meta","payload":{"id":id}})).unwrap();
+      file
+        .set_modified(SystemTime::now() - std::time::Duration::from_secs(age))
+        .unwrap();
+      SessionLocator {
+        version: 1,
+        provider: ViewerProvider::Codex,
+        session_id: id.into(),
+        source_path,
+      }
+    };
+    let live = create("live", 0);
+    readers.read(&live).unwrap();
+    for i in 0..MAX_ACTIVITY_READERS * 2 {
+      let old = create(&format!("old-{i}"), 3600 + i as u64);
+      readers.read(&old).unwrap();
+    }
+    assert_eq!(readers.entries.len(), MAX_ACTIVITY_READERS);
+    let stats = |readers: &ActivityReaders| match &readers.entries[&live].reader {
+      Reader::Codex(reader) => reader.stats(),
+      _ => unreachable!(),
+    };
+    let before = stats(&readers);
+    let mut file = std::fs::OpenOptions::new()
+      .append(true)
+      .open(&live.source_path)
+      .unwrap();
+    writeln!(
+      file,
+      "{}",
+      json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+      "phase":"final_answer","content":[{"type":"output_text","text":"done"}]}})
+    )
+    .unwrap();
+    assert_eq!(readers.read(&live).unwrap().final_count, 1);
+    assert_eq!(stats(&readers).rows_parsed, before.rows_parsed + 1);
+    let newer = create("newer", 0);
+    readers.read(&newer).unwrap();
+    assert!(readers.contains(&newer));
+    assert!(readers.contains(&live));
+    assert_eq!(readers.entries.len(), MAX_ACTIVITY_READERS);
   }
 
   #[test]
